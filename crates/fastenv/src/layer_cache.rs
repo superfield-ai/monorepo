@@ -56,6 +56,10 @@ pub struct SourceRequest<'a> {
     pub repository: &'a str,
     pub digest: &'a str,
     pub policy_revision: u64,
+    /// When this preparation ends (`ExpansionLimits::max_time` from its
+    /// start). A source that waits on a network stops waiting then. `None`: the
+    /// question belongs to no preparation.
+    pub deadline: Option<Instant>,
 }
 
 /// What an allowed request returns: an open file whose content matched
@@ -216,7 +220,8 @@ pub struct ExpansionLimits {
     pub max_bytes: u64,
     /// Files, directories and links, implicit parents included.
     pub max_files: u64,
-    /// Wall-clock budget for the whole extraction.
+    /// Wall-clock budget for one preparation: the source's answers and the
+    /// whole extraction.
     pub max_time: Duration,
 }
 
@@ -443,17 +448,26 @@ impl LayerCache {
             return Err(CacheRefusal::HolderInvalid);
         }
 
+        // The one deadline of this preparation.
+        let deadline = Instant::now() + req.limits.max_time;
         let ask = SourceRequest {
             repository: req.repository,
             digest: req.digest,
             policy_revision: req.policy_revision,
+            deadline: Some(deadline),
+        };
+        // A source cut off by the deadline is the time bound, not its own refusal.
+        let refused = |r: SourceRefusal| {
+            if Instant::now() >= deadline {
+                CacheRefusal::ExpansionExceeded("time")
+            } else {
+                CacheRefusal::Source(r)
+            }
         };
         let described = if self.skip_auth_for(&hex) {
             None
         } else {
-            let d = source
-                .describe(grant, &ask, now)
-                .map_err(CacheRefusal::Source)?;
+            let d = source.describe(grant, &ask, now).map_err(refused)?;
             if d.digest != req.digest {
                 return Err(CacheRefusal::SourceDigestMismatch);
             }
@@ -462,15 +476,10 @@ impl LayerCache {
 
         let pin_id = self.take_pin(&hex, req.holder, req.principal, PinKind::Launching)?;
         let outcome = self.ensure_tree(&hex, described, |d, stage| {
-            match source
-                .layers(grant, &ask, now)
-                .map_err(CacheRefusal::Source)?
-            {
-                None => extract(d.file, &hex, &req.limits, stage),
-                Some(layers) => extract_image(&layers, &req.limits, stage, |layer| {
-                    source
-                        .open_layer(grant, &ask, layer, now)
-                        .map_err(CacheRefusal::Source)
+            match source.layers(grant, &ask, now).map_err(refused)? {
+                None => extract(d.file, &hex, &req.limits, deadline, stage),
+                Some(layers) => extract_image(&layers, &req.limits, deadline, stage, |layer| {
+                    source.open_layer(grant, &ask, layer, now).map_err(refused)
                 }),
             }
         });
@@ -939,9 +948,9 @@ struct Guard {
 }
 
 impl Guard {
-    fn new(limits: &ExpansionLimits) -> Rc<Guard> {
+    fn new(deadline: Instant) -> Rc<Guard> {
         Rc::new(Guard {
-            deadline: Instant::now() + limits.max_time,
+            deadline,
             tripped: Cell::new(None),
         })
     }
@@ -949,6 +958,27 @@ impl Guard {
     fn trip(&self, what: &'static str) -> io::Error {
         self.tripped.set(Some(what));
         io::Error::other(format!("expansion bound: {what}"))
+    }
+}
+
+/// The time bound directly around the layer's own bytes, under the gzip
+/// decoder: a stream that decodes to nothing, or trickles, never returns to a
+/// reader above the decoder.
+struct DeadlineRead<R> {
+    inner: R,
+    guard: Rc<Guard>,
+}
+
+impl<R: Read> Read for DeadlineRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.guard.deadline {
+            return Err(self.guard.trip("time"));
+        }
+        match self.inner.read(buf) {
+            // A transport timeout set to the same deadline.
+            Err(_) if Instant::now() >= self.guard.deadline => Err(self.guard.trip("time")),
+            r => r,
+        }
     }
 }
 
@@ -1024,8 +1054,14 @@ impl<'a> Counters<'a> {
 
 /// Expand `file` into the empty `tree`. Hashes the compressed bytes and
 /// compares them with `hex` before returning Ok.
-fn extract(file: File, hex: &str, limits: &ExpansionLimits, tree: &Path) -> Res<()> {
-    let guard = Guard::new(limits);
+fn extract(
+    file: File,
+    hex: &str,
+    limits: &ExpansionLimits,
+    deadline: Instant,
+    tree: &Path,
+) -> Res<()> {
+    let guard = Guard::new(deadline);
     let mut c = Counters::new(limits, &guard);
     extract_layer(file, hex, tree, &guard, &mut c, false)?;
     check_on_disk(tree, limits)
@@ -1042,10 +1078,11 @@ const LAUNCHER_MOUNT_POINTS: [&str; 3] = ["proc", "dev", "tmp"];
 fn extract_image<'s>(
     layers: &[ImageLayer],
     limits: &ExpansionLimits,
+    deadline: Instant,
     tree: &Path,
     mut open: impl FnMut(&ImageLayer) -> Res<Box<dyn Read + 's>>,
 ) -> Res<()> {
-    let guard = Guard::new(limits);
+    let guard = Guard::new(deadline);
     let mut c = Counters::new(limits, &guard);
     for layer in layers {
         let hex = parse_digest(&layer.digest).ok_or(CacheRefusal::MalformedDigest)?;
@@ -1075,18 +1112,33 @@ fn check_on_disk(tree: &Path, limits: &ExpansionLimits) -> Res<()> {
     Ok(())
 }
 
+/// A failed read of a layer: the time bound when it tripped.
+fn read_err(guard: &Guard, e: io::Error) -> CacheRefusal {
+    match guard.tripped.get() {
+        Some(w) => CacheRefusal::ExpansionExceeded(w),
+        None => e.into(),
+    }
+}
+
 /// One layer stream, gzip or plain tar, hashed against `hex`. With `merge`
 /// the layer is applied over what `tree` already holds.
 fn extract_layer(
-    mut input: impl Read,
+    input: impl Read,
     hex: &str,
     tree: &Path,
     guard: &Rc<Guard>,
     c: &mut Counters<'_>,
     merge: bool,
 ) -> Res<()> {
+    let mut input = DeadlineRead {
+        inner: input,
+        guard: Rc::clone(guard),
+    };
     let mut magic = Vec::with_capacity(2);
-    (&mut input).take(2).read_to_end(&mut magic)?;
+    (&mut input)
+        .take(2)
+        .read_to_end(&mut magic)
+        .map_err(|e| read_err(guard, e))?;
     let gzip = magic == [0x1f, 0x8b];
 
     let mut hashed = HashRead {
@@ -1127,7 +1179,7 @@ fn extract_layer(
     r?;
     drained.map_err(|e| CacheRefusal::BadArchive(e.to_string()))?;
     // Whatever the decoder left unread still counts toward the digest.
-    io::copy(&mut hashed, &mut io::sink())?;
+    io::copy(&mut hashed, &mut io::sink()).map_err(|e| read_err(guard, e))?;
     if hex::encode(hashed.hasher.finalize()) != hex {
         return Err(CacheRefusal::BlobDigestMismatch);
     }

@@ -1223,6 +1223,8 @@ names from that registry over the OCI distribution protocol, by digest only.
   platform. Layers are tar or gzip tar. A zstd or any other layer media type is `source-error`, and the server's log
   names it. Each layer is hashed while it is expanded (`blob-digest-mismatch`). An unreachable registry is
   `authority-unavailable`.
+- `max_secs` is one deadline for the whole `prepare`. Every registry request ends by it, and each layer is read under
+  it below the decompressor, so a trickling registry or a stream of empty gzip members is `expansion-exceeded`.
 - The layers are expanded bottom first into the one tree the image digest names, with the layer cache's rules and
   one set of bounds for the whole image. A `.wh.<name>` entry removes that name from the layers below, and
   `.wh..wh..opq` empties its directory of them. A later entry replaces a lower one. Two directories merge.
@@ -1248,8 +1250,8 @@ registry product, a `melt deploy` against this server, and a protected runner.
 **Recording the native-service run.** `fastenv record-profile --out DIR [--launcher PATH] [--work DIR]` is the
 shipped way to make the file `profile_evidence` names, with no checkout. It starts a throwaway server as the invoking
 user, runs every case the profile requires against it once, writes
-`DIR/fastenv-native-throwaway-native-service.native.json`, and applies the gate `serve` applies. It prints that path
-and exits 0 only when the run proves the profile. Otherwise it exits 1 with `profile-evidence:` and each cause.
+`DIR/fastenv-native-throwaway-native-service.native.json`, and applies the gate `serve` applies. It prints that path, alone,
+on stdout (its log lines go to stderr) and exits 0 only when the run proves the profile. Otherwise it exits 1 with `profile-evidence:` and each cause.
 `--launcher` is the launcher the operator file names (default `grant::GRANT_PATH`). `--work` is a short directory for
 sockets (default `$HOME/tmp/ft`). The host needs the installed `fastenv-ns` under its grant, a delegated cgroup v2
 subtree, `/bin/sh`, `/bin/bash` and `/usr/bin/python3`. A second principal's process is the same binary run as
@@ -1495,7 +1497,9 @@ Rules as implemented:
   or retained pin from a pin the caller holds. GC keeps a layer while any pin
   file exists, and an unreadable pin file counts as a pin.
 - Expansion is bounded by regular-file bytes, entry count (implicit parents
-  included) and wall-clock time. All three limits are required. The decompressed
+  included) and wall-clock time. All three limits are required. The time limit is
+  one deadline per preparation: the source's requests end by it, and the layer's
+  own bytes are read under it, below the decompressor. The decompressed
   stream is also capped, so a header-only bomb stops. The compressed bytes are
   hashed while read and compared with the digest before anything is published.
 - Archive entries: normal relative paths only (no `..`, no absolute path, no

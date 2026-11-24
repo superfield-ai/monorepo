@@ -18,7 +18,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oci_spec::image::{ImageIndex, ImageManifest};
 use sha2::{Digest as _, Sha256};
@@ -39,8 +39,12 @@ application/vnd.docker.distribution.manifest.v2+json";
 pub struct NodeRegistry {
     /// `host[:port]`, exactly as an image repository names it.
     host: String,
-    agent: ureq::Agent,
 }
+
+/// The longest wait for a loopback connect.
+const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+/// The longest wait for one read of a question that belongs to no preparation.
+const READ_LIMIT: Duration = Duration::from_secs(30);
 
 fn is_loopback(host: &str) -> bool {
     if let Ok(a) = host.parse::<SocketAddr>() {
@@ -126,12 +130,6 @@ impl NodeRegistry {
             })?;
         Ok(NodeRegistry {
             host: host.to_owned(),
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(5))
-                .timeout_read(Duration::from_secs(30))
-                // A redirect could leave loopback.
-                .redirects(0)
-                .build(),
         })
     }
 
@@ -171,9 +169,35 @@ impl NodeRegistry {
         self.path_of(req.repository)
     }
 
-    fn get(&self, path: &str, accept: Option<&str>) -> Result<ureq::Response, SourceRefusal> {
+    /// One GET. With a deadline, the whole request, the body included, ends by
+    /// then.
+    fn get(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<ureq::Response, SourceRefusal> {
         let url = format!("http://{}/v2/{path}", self.host);
-        let mut req = self.agent.get(&url);
+        let left = match deadline {
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => Some(left),
+                // The cache reports the time bound.
+                _ => return Err(SourceRefusal::AuthorityUnavailable),
+            },
+            None => None,
+        };
+        // An agent per request: `ureq` puts the connect timeout ahead of the
+        // request's own, so it must be no longer than what is left.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(left.map_or(CONNECT_LIMIT, |l| l.min(CONNECT_LIMIT)))
+            .timeout_read(READ_LIMIT)
+            // A redirect could leave loopback.
+            .redirects(0)
+            .build();
+        let mut req = agent.get(&url);
+        if let Some(left) = left {
+            req = req.timeout(left);
+        }
         if let Some(a) = accept {
             req = req.set("Accept", a);
         }
@@ -190,8 +214,17 @@ impl NodeRegistry {
     }
 
     /// The manifest or index `digest` names, verified against it.
-    fn manifest(&self, path: &str, digest: &str) -> Result<Vec<u8>, SourceRefusal> {
-        let resp = self.get(&format!("{path}/manifests/{digest}"), Some(MANIFEST_ACCEPT))?;
+    fn manifest(
+        &self,
+        path: &str,
+        digest: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, SourceRefusal> {
+        let resp = self.get(
+            &format!("{path}/manifests/{digest}"),
+            Some(MANIFEST_ACCEPT),
+            deadline,
+        )?;
         let mut bytes = Vec::new();
         resp.into_reader()
             .take(MANIFEST_LIMIT + 1)
@@ -227,7 +260,7 @@ impl DescriptorSource for NodeRegistry {
         now: u64,
     ) -> Result<Described, SourceRefusal> {
         let path = self.authorize(grant, req, now)?;
-        let bytes = self.manifest(path, req.digest)?;
+        let bytes = self.manifest(path, req.digest, req.deadline)?;
         Ok(Described {
             digest: req.digest.to_owned(),
             size: bytes.len() as u64,
@@ -246,7 +279,7 @@ impl DescriptorSource for NodeRegistry {
         let mut digest = req.digest.to_owned();
         // An index names a manifest, or one more index.
         for _ in 0..3 {
-            match parse(&self.manifest(path, &digest)?, &digest)? {
+            match parse(&self.manifest(path, &digest, req.deadline)?, &digest)? {
                 Top::Index(index) => {
                     // An index of one manifest with no platform means that
                     // manifest, as some layout writers emit.
@@ -318,7 +351,11 @@ impl DescriptorSource for NodeRegistry {
         if hex_of(&layer.digest).is_none() {
             return Err(SourceRefusal::MalformedDigest);
         }
-        let resp = self.get(&format!("{path}/blobs/{}", layer.digest), None)?;
+        let resp = self.get(
+            &format!("{path}/blobs/{}", layer.digest),
+            None,
+            req.deadline,
+        )?;
         Ok(Box::new(resp.into_reader()))
     }
 }

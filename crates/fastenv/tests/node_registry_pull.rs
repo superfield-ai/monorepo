@@ -13,7 +13,7 @@
 //! Two tiers.
 //! - Everywhere, the CI lane included: the image admission `wire_serve::server_config` wires from the
 //!   operator file pulls the pushed image and refuses by name. No job runs.
-//! - With `FASTENV_HOST_GRANT=1` on a host with a delegated cgroup v2 subtree: the shipped
+//! - With `FASTENV_HOST_GRANT=1` on a host with a delegated cgroup v2 subtree (`grant_host_*`): the shipped
 //!   `fastenv serve` with the installed `fastenv-ns` starts the workload from the pulled image, and the
 //!   defeat run starts the same workload with the node registry wiring taken out of the operator file.
 //!   Elsewhere these print `not run:`. Advisory developer-host evidence, never protected-runner proof.
@@ -55,7 +55,12 @@ struct NodeRegistry {
     port: u16,
     blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     log: Arc<Mutex<Vec<String>>>,
+    /// A request path containing this is answered one byte at a time.
+    trickle: Arc<Mutex<Option<String>>>,
 }
+
+/// The pause between two bytes of a trickled answer.
+const TRICKLE: Duration = Duration::from_millis(200);
 
 impl NodeRegistry {
     fn start() -> NodeRegistry {
@@ -64,6 +69,7 @@ impl NodeRegistry {
             port: l.local_addr().unwrap().port(),
             blobs: Arc::default(),
             log: Arc::default(),
+            trickle: Arc::default(),
         };
         let r = reg.clone();
         std::thread::spawn(move || {
@@ -128,7 +134,17 @@ impl NodeRegistry {
             "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
             out.len()
         );
-        if method != "HEAD" {
+        let slow = self.trickle.lock().unwrap().clone();
+        if method == "GET" && slow.is_some_and(|s| path.contains(&s)) {
+            std::thread::spawn(move || {
+                for byte in out {
+                    if conn.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(TRICKLE);
+                }
+            });
+        } else if method != "HEAD" {
             let _ = conn.write_all(&out);
         }
     }
@@ -292,20 +308,29 @@ fn unseal(p: &Path) {
     }
 }
 
-fn images_section(dir: &Path, source: (&str, &str), repository: &str) -> Value {
+fn images_section(dir: &Path, source: (&str, &str), repository: &str, max_secs: u64) -> Value {
     let mut v = json!({
         "cache_dir": dir.join("cache"), "policy_revision": 1,
         "principals": {PRINCIPAL: [repository]},
-        "max_bytes": 1u64 << 30, "max_files": 100_000, "max_secs": 120,
+        "max_bytes": 1u64 << 30, "max_files": 100_000, "max_secs": max_secs,
     });
     v[source.0] = json!(source.1);
     v
 }
 
 fn admission(dir: &Path, source: (&str, &str), repository: &str) -> Arc<dyn ImageAdmission> {
+    admission_within(dir, source, repository, 120)
+}
+
+fn admission_within(
+    dir: &Path,
+    source: (&str, &str),
+    repository: &str,
+    max_secs: u64,
+) -> Arc<dyn ImageAdmission> {
     let cfg = OperatorConfig::parse(
         &json!({"state_dir": dir.join("op"),
-                "images": images_section(dir, source, repository)})
+                "images": images_section(dir, source, repository, max_secs)})
         .to_string(),
     )
     .unwrap();
@@ -442,6 +467,35 @@ fn the_wired_admission_refuses_by_name_and_publishes_nothing() {
     }
 }
 
+/// `max_secs` bounds the whole `prepare`, the registry's answers included: a registry that sends a
+/// manifest or a layer one byte at a time, each well inside any per-read timeout, is cut off.
+#[test]
+fn a_trickling_registry_is_refused_when_the_prepare_deadline_passes() {
+    let img = image();
+    let digest = img.digest();
+    for part in ["/manifests/", "/blobs/"] {
+        let registry = NodeRegistry::start();
+        registry.push("acme/app", &img);
+        *registry.trickle.lock().unwrap() = Some(part.to_owned());
+        let repo = format!("{}/acme/app", registry.host());
+        let dir = home_dir("trickle");
+        let a = admission_within(dir.path(), ("node_registry", &registry.url()), &repo, 1);
+        let (done, outcome) = std::sync::mpsc::channel();
+        let (r, d) = (repo.clone(), digest.clone());
+        std::thread::spawn(move || {
+            let _ = done.send(admit(a.as_ref(), &d, &r, &d));
+        });
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(Err("expansion-exceeded".to_owned())),
+            "{part}: the prepare did not end at its deadline"
+        );
+        let trees = std::fs::read_dir(dir.path().join("cache/trees")).unwrap();
+        assert_eq!(trees.count(), 0, "{part}: nothing is published");
+        unseal(dir.path());
+    }
+}
+
 /// Defeat run, every host: with the node registry wiring taken out of the operator file, leaving the
 /// descriptor socket that no shipped binary serves, the same pushed image is not pulled.
 #[test]
@@ -466,7 +520,9 @@ fn defeat_without_the_node_registry_wiring_the_pushed_image_is_refused() {
 
 // ---- the shipped `fastenv serve` ---------------------------------------------------------------
 
-/// True when the grant-host runs should run.
+/// True when the grant-host runs should run. Each `grant_host_*` test is named in
+/// `ci/not-run-in-ci.tsv`, so the CI lane never starts it. With the grant asked for, a missing
+/// prerequisite fails the test.
 fn host_ready(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
         eprintln!(
@@ -478,9 +534,8 @@ fn host_ready(test: &str) -> bool {
     if let Err(e) = fastenv::grant::probe() {
         panic!("FASTENV_HOST_GRANT=1, yet the probe refuses: {e}");
     }
-    if fastenv::wire_serve::delegated_placement().is_err() {
-        eprintln!("not run: {test}: needs a cgroup v2 subtree delegated to this uid");
-        return false;
+    if let Err(e) = fastenv::wire_serve::delegated_placement() {
+        panic!("FASTENV_HOST_GRANT=1, yet this uid has no delegated cgroup v2 subtree: {e}");
     }
     true
 }
@@ -515,7 +570,7 @@ fn start_serve(tag: &str, source: (&str, &str), repository: &str, digest: &str) 
     let config = json!({
         "state_dir": dir.path().join("op"),
         "cgroup_root": format!("fe-nrp-{tag}-{}", std::process::id()),
-        "images": images_section(dir.path(), source, repository),
+        "images": images_section(dir.path(), source, repository, 120),
         "capture": {"max_raw_bytes": 1u64 << 20},
         "controllers": {PRINCIPAL: {
             "ops": ["create","prepare","activate","stop","remove","status","operation",
@@ -642,8 +697,8 @@ fn create_and_prepare(serve: &Serve, token: &str, repository: &str, digest: &str
 }
 
 #[test]
-fn the_shipped_serve_starts_a_workload_from_the_image_pulled_from_the_node_registry() {
-    let name = "the_shipped_serve_starts_a_workload_from_the_image_pulled_from_the_node_registry";
+fn grant_host_the_shipped_serve_starts_a_workload_from_the_image_pulled_from_the_node_registry() {
+    let name = "grant_host_the_shipped_serve_starts_a_workload_from_the_image_pulled_from_the_node_registry";
     if !host_ready(name) {
         return;
     }
@@ -713,8 +768,9 @@ fn the_shipped_serve_starts_a_workload_from_the_image_pulled_from_the_node_regis
 }
 
 #[test]
-fn defeat_the_shipped_serve_without_the_node_registry_wiring_refuses_the_pull() {
-    let name = "defeat_the_shipped_serve_without_the_node_registry_wiring_refuses_the_pull";
+fn grant_host_defeat_the_shipped_serve_without_the_node_registry_wiring_refuses_the_pull() {
+    let name =
+        "grant_host_defeat_the_shipped_serve_without_the_node_registry_wiring_refuses_the_pull";
     if !host_ready(name) {
         return;
     }

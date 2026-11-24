@@ -494,12 +494,17 @@ enum Commands {
     },
 }
 
-fn init_tracing() {
-    tracing_subscriber::fmt()
+/// JSON log lines, on stdout. `to_stderr` keeps stdout for a command whose output a caller reads.
+fn init_tracing(to_stderr: bool) {
+    let log = tracing_subscriber::fmt()
         .json()
         .with_current_span(false)
-        .with_span_list(false)
-        .init();
+        .with_span_list(false);
+    if to_stderr {
+        log.with_writer(std::io::stderr).init();
+    } else {
+        log.init();
+    }
 }
 
 /// `record-profile`: the run is written whatever its verdict, and its path is printed only when it
@@ -558,9 +563,9 @@ fn main() -> Result<()> {
         };
         return Ok(fastenv::conformance::native::line_client(socket, requests)?);
     }
-    init_tracing();
-
     let cli = Cli::parse();
+    // `record-profile` prints the run's path, and nothing else, on stdout.
+    init_tracing(matches!(cli.command, Commands::RecordProfile { .. }));
     #[cfg(feature = "redesign-pending")]
     let host = LocalHostControlPlane::new();
     #[cfg(feature = "redesign-pending")]

@@ -1788,6 +1788,10 @@ pub fn record_native_service(
     opts: &NativeOptions,
     out: &Path,
 ) -> Result<(PathBuf, NativeRun), NativeRefusal> {
+    // A launcher that cannot be used is refused before anything is built or served.
+    if matches!(opts.server.launcher, throwaway::Launcher::Named(_)) {
+        throwaway::resolve_launcher(&opts.server.launcher).map_err(NativeRefusal::Server)?;
+    }
     let harness = NativeHarness::start_integrated(opts, Integrated::native_service())?;
     let run = harness.run("native-service");
     drop(harness);

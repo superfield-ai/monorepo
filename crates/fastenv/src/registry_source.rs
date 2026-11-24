@@ -867,6 +867,8 @@ impl<'a, S: DescriptorSource<Grant = RegistryGrant>> Preparation<'a, S> {
             .describe(
                 &grant,
                 &SourceRequest {
+                    // A recheck is no preparation, so it has no deadline.
+                    deadline: None,
                     repository: &image.repository,
                     digest: &image.digest,
                     policy_revision,

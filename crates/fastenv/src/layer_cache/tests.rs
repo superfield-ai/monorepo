@@ -1420,7 +1420,8 @@ fn merge(layers: &[Vec<It>], max_files: u64, max_bytes: u64) -> (Tmp, Result<(),
         max_files,
         max_time: Duration::from_secs(30),
     };
-    let r = extract_image(&order, &limits, &tree, |l| {
+    let deadline = Instant::now() + limits.max_time;
+    let r = extract_image(&order, &limits, deadline, &tree, |l| {
         Ok(Box::new(io::Cursor::new(blobs[&l.digest].clone())))
     });
     (tmp, r)
@@ -1525,6 +1526,54 @@ fn a_hostile_upper_layer_is_refused_by_name() {
         let e = r.unwrap_err();
         assert_eq!(e.name(), want, "{name}: {e:?}");
     }
+}
+
+/// A reader that counts what was taken from it.
+struct Counted(io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.fetch_add(n, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+/// Empty gzip members decode to nothing, so no read above the decoder returns between them. The
+/// time bound is checked under the decoder: the expansion stops with most of the layer unread.
+#[test]
+fn many_empty_gzip_members_are_stopped_by_the_time_bound() {
+    let blob = gz(b"").repeat(200_000);
+    let layer = ImageLayer {
+        digest: format!("sha256:{}", hex::encode(Sha256::digest(&blob))),
+        size: blob.len() as u64,
+    };
+    let tmp = Tmp::new("members");
+    let limits = ExpansionLimits {
+        max_bytes: 1 << 20,
+        max_files: 100,
+        max_time: Duration::from_millis(5),
+    };
+    let taken = Arc::new(AtomicUsize::new(0));
+    let r = extract_image(
+        &[layer],
+        &limits,
+        Instant::now() + limits.max_time,
+        &tmp.0,
+        |_| {
+            Ok(Box::new(Counted(
+                io::Cursor::new(blob.clone()),
+                Arc::clone(&taken),
+            )))
+        },
+    );
+    assert_eq!(r.unwrap_err(), CacheRefusal::ExpansionExceeded("time"));
+    let taken = taken.load(Ordering::SeqCst);
+    assert!(
+        taken < blob.len() / 2,
+        "{taken} of {} bytes were read past the deadline",
+        blob.len()
+    );
 }
 
 #[test]
