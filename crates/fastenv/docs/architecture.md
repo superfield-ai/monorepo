@@ -598,7 +598,9 @@ designed by `fastenv-redesign-architecture`.
 
 **Images.** fastenv pulls OCI images by digest from the node registry that
 flowd optionally hosts, through its loopback host listener (`127.0.0.1:5005` by
-default). The docker backend reaches the same store. The registry is pull-only
+default). The version 1 server pulls from whatever loopback registry its operator
+file names, including one a `layout` is pushed to
+([service-seam.md](service-seam.md), "The node registry pull, as implemented"). The docker backend reaches the same store. The registry is pull-only
 and digest-only, keeps upstream repository paths, and is off unless flowd's
 node config has an `oci_registry:` section. The redesign says what fastenv does
 when it is off.

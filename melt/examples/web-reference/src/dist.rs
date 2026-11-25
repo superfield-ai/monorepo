@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use melt_http::Bytes;
+use melt_web_bundle::{content_type, is_hashed};
 
 /// The entry page of a signed-in session.
 pub const INDEX: &str = "index.html";
@@ -34,32 +35,6 @@ pub struct Dist {
     signin: Bytes,
     signin_failed: Bytes,
     inline_script_hashes: Vec<String>,
-}
-
-fn content_type(name: &str) -> Option<&'static str> {
-    match name.rsplit_once('.')?.1 {
-        "js" => Some("text/javascript; charset=utf-8"),
-        "css" => Some("text/css; charset=utf-8"),
-        "html" => Some("text/html; charset=utf-8"),
-        "json" => Some("application/json; charset=utf-8"),
-        "svg" => Some("image/svg+xml"),
-        "png" => Some("image/png"),
-        "woff2" => Some("font/woff2"),
-        _ => None,
-    }
-}
-
-/// True for `name-<hash>.ext`, the shape the build gives every script and stylesheet.
-fn is_hashed(name: &str) -> bool {
-    let Some((stem, _)) = name.rsplit_once('.') else {
-        return false;
-    };
-    stem.rsplit_once('-').is_some_and(|(_, hash)| {
-        hash.len() >= 8
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    })
 }
 
 impl Dist {
@@ -198,15 +173,6 @@ fn check_references(html: &str, assets: &BTreeMap<String, Asset>) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hashed_names_are_recognized() {
-        assert!(is_hashed("index-390wstww.js"));
-        assert!(is_hashed("melt-telemetry-54d4fe7e.js"));
-        assert!(!is_hashed("index.html"));
-        assert!(!is_hashed("main.js"));
-        assert!(!is_hashed("a-b.js"));
-    }
 
     #[test]
     fn a_script_without_integrity_is_refused() {

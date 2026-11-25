@@ -2,7 +2,7 @@
 
 A Melt app that ships a static web bundle signs it once and verifies it wherever it is served. The library is `melt-web-bundle` (`crates/melt-web-bundle`). The command is `melt web-bundle verify`. The decision is in [../decisions.md](../decisions.md), 2026-11-24.
 
-The library holds no private key and makes no CCSD call. The signing key lives in CCSD. The `melt web-bundle sign` command and its CCSD signer are the plan feature `melt-web-bundle-sign-through-ccsd`, which is not built. Serving a bundle is the plan feature `melt-static-web-host-workload`, which is not built.
+The library holds no private key and makes no CCSD call. The signing key lives in CCSD. The `melt web-bundle sign` command and its CCSD signer are the plan feature `melt-web-bundle-sign-through-ccsd`, which is not built. `melt-web-host` serves a verified bundle ([web-host.md](web-host.md)).
 
 ## Layout
 
@@ -65,6 +65,8 @@ Until the signature verifies, a refusal names nothing read from the bundle excep
 ## Trusted keys
 
 A trusted key file is a PEM SubjectPublicKeyInfo P-256 public key, the form `ccsd-ctl signing-key public` writes (ccsd ADR 0040). It is public, not secret. The deploy side supplies it. `TrustedKey::read` refuses any other file, curve or encoding as `trusted key <path>`. More than one trusted key is allowed, so a key change can overlap.
+
+`content_type` and `is_hashed` give a bundle file's content type and say whether its name carries a content hash.
 
 ## Command
 

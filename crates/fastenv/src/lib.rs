@@ -120,6 +120,7 @@ pub mod protocol_compat;
 // `ctl-registry-descriptor-transport` wire protocol and the verified
 // enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
 // implemented"). Links no ctl crate.
+pub mod node_registry;
 pub mod registry_source;
 // reservations — the deployment controller lease, its monotonically fenced
 // epochs, and atomic worker-type and ancestry-budget replica reservations

@@ -783,18 +783,18 @@ impl std::error::Error for PrepareRefusal {}
 /// the verified authority, ask the registry, pin before any byte is used, and
 /// expand under the cache's bounds. The cache does the unpack, the pin and the
 /// GC; this is the authorization in front of it.
-pub struct Preparation<'a, T: DescriptorTransport> {
+pub struct Preparation<'a, S: DescriptorSource<Grant = RegistryGrant>> {
     pub cache: &'a LayerCache,
-    pub source: &'a LiveRegistrySource<T>,
+    pub source: &'a S,
     pub authority: &'a RegistryAuthority,
 }
 
-impl<'a, T: DescriptorTransport> Preparation<'a, T> {
+impl<'a, S: DescriptorSource<Grant = RegistryGrant>> Preparation<'a, S> {
     pub fn new(
         cache: &'a LayerCache,
-        source: &'a LiveRegistrySource<T>,
+        source: &'a S,
         authority: &'a RegistryAuthority,
-    ) -> Preparation<'a, T> {
+    ) -> Preparation<'a, S> {
         Preparation {
             cache,
             source,
@@ -867,6 +867,8 @@ impl<'a, T: DescriptorTransport> Preparation<'a, T> {
             .describe(
                 &grant,
                 &SourceRequest {
+                    // A recheck is no preparation, so it has no deadline.
+                    deadline: None,
                     repository: &image.repository,
                     digest: &image.digest,
                     policy_revision,

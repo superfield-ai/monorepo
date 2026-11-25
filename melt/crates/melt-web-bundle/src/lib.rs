@@ -21,3 +21,45 @@ pub use signature::{
     fingerprint, signed_bytes, ManifestSignature, ManifestSigner, SignerError, TrustedKey,
     FORMAT_MELT_RELEASE_MANIFEST,
 };
+
+/// The content type of a bundle file, by its extension.
+pub fn content_type(name: &str) -> Option<&'static str> {
+    match name.rsplit_once('.')?.1 {
+        "js" => Some("text/javascript; charset=utf-8"),
+        "css" => Some("text/css; charset=utf-8"),
+        "html" => Some("text/html; charset=utf-8"),
+        "json" => Some("application/json; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "woff2" => Some("font/woff2"),
+        _ => None,
+    }
+}
+
+/// True for `name-<hash>.ext`, the shape the build gives every script and stylesheet. Such a name changes with its
+/// contents, so it may be cached for good.
+pub fn is_hashed(name: &str) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    stem.rsplit_once('-').is_some_and(|(_, hash)| {
+        hash.len() >= 8
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashed_names_are_recognized() {
+        assert!(is_hashed("index-390wstww.js"));
+        assert!(is_hashed("melt-telemetry-54d4fe7e.js"));
+        assert!(!is_hashed("index.html"));
+        assert!(!is_hashed("main.js"));
+        assert!(!is_hashed("a-b.js"));
+    }
+}
