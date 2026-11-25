@@ -9,9 +9,8 @@
 //! and the machine reopened from its log between steps. After item 1 the old
 //! writer A, still running, can no longer read its vault.
 //!
-//! ONE UID: the processes share this test's UID. The second-user probe below
-//! records whether `sudo -n` could run a command as another user. It was not
-//! used: the run is separated by process, directory and key only.
+//! ONE UID, by design: the processes share this test's UID and are separated
+//! by process, directory and key only.
 //!
 //! NOT PROVEN: a real two-host network, a real hardware or host seal,
 //! separate machines, protection from a host root, or a partitioned (rather
@@ -220,28 +219,9 @@ fn private(base: &Path, name: &str) -> PathBuf {
     p
 }
 
-fn second_user_probe() -> bool {
-    Command::new("sudo")
-        .args(["-n", "-u", "nobody", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 #[test]
 fn a_running_old_writer_is_fenced_out_and_the_new_store_activates_only_with_evidence() {
-    let usable = second_user_probe();
-    eprintln!(
-        "evidence tier: advisory, local two-process, ONE UID (second-user probe via sudo -n: {})",
-        if usable {
-            "possible, not used"
-        } else {
-            "not possible without root"
-        }
-    );
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
     let root = {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         std::fs::create_dir_all(&base).unwrap();

@@ -68,7 +68,12 @@ fn run() -> Result<(), String> {
     let listener = ccsd_peercred::bind_private(&socket).map_err(|e| format!("bind: {e}"))?;
     // 0600 by default. With --socket-gid the group may connect (mode 0660) so a
     // core under another UID in that group can reach the service (ADR 0038).
-    ccsd_core::operator_seal::set_socket_access(&socket, gid).map_err(|e| e.to_string())?;
+    if let Err(e) = ccsd_core::operator_seal::set_socket_access(&socket, gid) {
+        // Leave no socket behind that is not open to the group asked for.
+        let _ = std::fs::remove_file(&socket);
+        let group = gid.map_or_else(String::new, |g| format!(" for --socket-gid {g}"));
+        return Err(format!("cannot set access on {socket:?}{group}: {e}"));
+    }
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     // The public key is not a secret. Core pins it as --seal-service-key.
     let key: String = svc

@@ -22,10 +22,8 @@
 //! DEFEAT RUN: `ccsd --test-defeat-fence-gate` serves with no evidence, and the
 //! dual-writer detector of this file (A and B both issue) sees it.
 //!
-//! ONE UID. The host has no `newuidmap` and no unprivileged user namespaces,
-//! and `sudo -n` cannot run as another user, so every process here runs as the
-//! test's own UID. They are separated by process, 0700 directory and key only
-//! (the probe result is printed).
+//! ONE UID, by design: every process here runs as the test's own UID. They are
+//! separated by process, 0700 directory and key only.
 //!
 //! The provider fixture is this file's stand-in for a provider's issuance
 //! interface: it issues for an instance unless the marker core's item 1 wrote
@@ -444,17 +442,6 @@ fn provider_issues(provider_dir: &Path, instance: [u8; 16]) -> bool {
         .exists()
 }
 
-fn second_user_probe() -> bool {
-    Command::new("sudo")
-        .args(["-n", "-u", "nobody", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 /// Two live daemons: A serving and partitioned, B restored into incarnation 2.
 struct Pair {
     _root: tempfile::TempDir,
@@ -477,14 +464,7 @@ struct Pair {
 /// Builds the world up to: A partitioned (SIGSTOP), B restored, B daemon up and
 /// shipping, B's stream retained. A is left stopped.
 fn pair(tag: u8, mode: FencingMode, lifetime: u64, defeat: bool) -> Pair {
-    eprintln!(
-        "evidence tier: advisory, local two-process, ONE UID (second-user probe via sudo -n: {})",
-        if second_user_probe() {
-            "works, but that is root, so not used"
-        } else {
-            "not possible without root"
-        }
-    );
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
     let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
     std::fs::create_dir_all(&base).unwrap();
     let d = tempfile::Builder::new()
