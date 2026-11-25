@@ -374,8 +374,14 @@ async fn put_manifest(
     let Some(blobs) = named_blobs(&bytes) else {
         return bad("the body is neither an image manifest nor an image index");
     };
-    if let Some(absent) = blobs.iter().find(|b| !node.store.has_blob(b)) {
-        return bad(&format!("the manifest names {absent}, which is not here"));
+    // Absent means not readable under this repository: naming a digest never grants another repository its blob.
+    if let Some(absent) = blobs
+        .iter()
+        .find(|b| !node.record(&repository, "_blobs", b).is_file())
+    {
+        return bad(&format!(
+            "the manifest names {absent}, which {repository} never uploaded"
+        ));
     }
     let store = move || {
         let held = if node.store.has_blob(&digest) {
@@ -400,12 +406,7 @@ async fn put_manifest(
         if let Err(e) = stored {
             return failed(&e);
         }
-        // The manifest's record comes last: it is served only once its blobs are.
-        let linked = blobs
-            .iter()
-            .try_for_each(|b| node.link(&repository, "_blobs", b, b""))
-            .and_then(|()| node.link(&repository, "_manifests", &digest, content_type.as_bytes()));
-        match linked {
+        match node.link(&repository, "_manifests", &digest, content_type.as_bytes()) {
             Ok(()) => answer(
                 StatusCode::CREATED,
                 Some(&format!("/v2/{repository}/manifests/{digest}")),

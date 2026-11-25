@@ -390,6 +390,38 @@ fn content_is_served_only_under_the_repository_that_pushed_it() {
             assert_eq!(server.head(&path).status, 404, "{path}");
         }
     }
+    // A manifest that names another repository's blobs is refused, so knowing a digest reads nothing.
+    let refused = server.put_manifest("acme/other", MANIFEST_TYPE, &image.manifest);
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(
+        refused.text().contains("never uploaded"),
+        "{}",
+        refused.text()
+    );
+    // Holding all but one of them is not enough.
+    for b in &image.blobs[..2] {
+        assert_eq!(server.upload("acme/other", &sha(b), b).status, 201);
+    }
+    let refused = server.put_manifest("acme/other", MANIFEST_TYPE, &image.manifest);
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(
+        refused.text().contains(&sha(&image.blobs[2])),
+        "{}",
+        refused.text()
+    );
+    let held_back = [
+        format!("/v2/acme/other/blobs/{}", sha(&image.blobs[2])),
+        format!("/v2/acme/other/manifests/{}", image.digest()),
+    ];
+    for path in held_back {
+        assert_eq!(server.get(&path).status, 404, "{path}");
+    }
+    // melt's own push of the same layout uploads each blob under the new repository, and is then served.
+    server
+        .client()
+        .push_layout(&layout, "acme/second", &image.digest())
+        .expect("a push under a second repository");
+    image.assert_served(&server, "acme/second");
 }
 
 #[test]
