@@ -622,6 +622,7 @@ pub fn ingress_declarations(host_port: u16) -> Vec<crate::relay::Declared> {
             listen_port: Some(host_port),
             to: to.clone(),
             slots: 4,
+            max_connections: None,
             max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
             health_paths: Vec::new(),
         },
@@ -632,6 +633,7 @@ pub fn ingress_declarations(host_port: u16) -> Vec<crate::relay::Declared> {
             listen_port: None,
             to,
             slots: 48,
+            max_connections: None,
             max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
             health_paths: vec![HEALTH_PATH.to_owned()],
         },
@@ -680,6 +682,7 @@ pub fn peer_declaration(port: u16) -> crate::relay::Declared {
             port,
         },
         slots: 2,
+        max_connections: None,
         max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
         health_paths: Vec::new(),
     }
@@ -849,6 +852,9 @@ impl HoldLauncher for CountingLauncher {
     }
     fn reuses_refused_probe_pairs(&self) -> bool {
         self.inner.reuses_refused_probe_pairs()
+    }
+    fn reuses_relay_pairs(&self) -> bool {
+        self.inner.reuses_relay_pairs()
     }
     fn serves_datagram_ingress(&self) -> bool {
         self.inner.serves_datagram_ingress()

@@ -61,9 +61,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastenv::backend::{
-    Backend, Credentials, DeploymentId, Envelope, Generation, ImageRef, IncarnationId, Limits,
-    Mutation, NetworkSpec, Operation, OperationState, ReadinessProbe, RequestId, Scope, ServiceId,
-    ServiceSpec, SessionId, UnixTransport, WireBackend,
+    Backend, Credentials, DeploymentId, Envelope, Generation, HealthState, ImageRef, IncarnationId,
+    Limits, Mutation, NetworkSpec, Operation, OperationState, ReadinessProbe, RequestId, Scope,
+    ServiceId, ServiceSpec, SessionId, UnixTransport, WireBackend,
 };
 use fastenv::journal::{Clock, SystemClock};
 use fastenv::launcher::barrier::{host_boot_id, read_line, Held, HoldLauncher};
@@ -419,6 +419,13 @@ impl HoldLauncher for RelayHold {
         "relay-hold".into()
     }
 
+    /// The fixture agent is this build's, which reuses its pairs. A daemon
+    /// started with [`OLD_AGENT`] stands for a launcher that does not list
+    /// `relay-pair-reuse`.
+    fn reuses_relay_pairs(&self) -> bool {
+        std::env::var_os(OLD_AGENT).is_none()
+    }
+
     fn sentinel(&self, tag: &str) -> (String, PathBuf) {
         let p = self.dir.join(format!("sentinel-{tag}"));
         (p.display().to_string(), p)
@@ -539,6 +546,10 @@ impl HoldLauncher for RelayHold {
         })
     }
 }
+
+/// The variable that makes the fixture launcher an older one, whose agent
+/// cannot reuse a pair.
+const OLD_AGENT: &str = "FASTENV_NR_OLD_AGENT";
 
 /// A job's own port space, for a daemon started with [`PORTSPACE`]. This
 /// fixture unshares no network namespace, so two jobs cannot both bind one
@@ -1526,9 +1537,28 @@ impl Direct {
         ledger: Option<(Arc<Ledger>, String)>,
         defeat: relay::Defeat,
     ) -> Result<Direct, fastenv::backend::Refusal> {
+        Direct::build(
+            tag, decls, granted, health, resolver, ttl_ms, ledger, defeat, false,
+        )
+    }
+
+    /// [`Direct::new`], with `reuse` saying the agent reuses its pairs, as the
+    /// daemon says for a launcher that lists `relay-pair-reuse`.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        tag: &str,
+        decls: Vec<Declared>,
+        granted: &[&str],
+        health: Option<u16>,
+        resolver: Arc<dyn Resolve>,
+        ttl_ms: u64,
+        ledger: Option<(Arc<Ledger>, String)>,
+        defeat: relay::Defeat,
+        reuse: bool,
+    ) -> Result<Direct, fastenv::backend::Refusal> {
         let tmp = tmpdir(tag);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let pairs = Setup {
+        let mut pairs = Setup {
             incarnation: format!("inc-{tag}"),
             declarations: Arc::new(Declarations::load(decls)?),
             granted: granted.iter().map(|s| s.to_string()).collect(),
@@ -1540,6 +1570,9 @@ impl Direct {
             defeat,
         }
         .open()?;
+        if reuse {
+            pairs.reuse_pairs();
+        }
         pairs.relay.start()?;
         Ok(Direct { _tmp: tmp, pairs })
     }
@@ -1583,6 +1616,7 @@ fn egress_decl(name: &str, class: Class, listen: u16, to: u16) -> Declared {
             port: to,
         },
         slots: 2,
+        max_connections: None,
         max_buffer_bytes: 65536,
         health_paths: vec![],
     }
@@ -1610,6 +1644,7 @@ fn a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused(
             port: first.port,
         },
         slots: 2,
+        max_connections: None,
         max_buffer_bytes: 65536,
         health_paths: vec![],
     };
@@ -1882,6 +1917,7 @@ fn a_revoke_during_connect_lets_no_byte_flow() {
             port: db.port,
         },
         slots: 2,
+        max_connections: None,
         max_buffer_bytes: 65536,
         health_paths: vec![],
     };
@@ -2267,6 +2303,7 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
             listen_port: Some(port),
             to: Target::JobPort { port: 8080 },
             slots: 1,
+            max_connections: None,
             max_buffer_bytes: 65536,
             health_paths: vec![],
         }],
@@ -2332,6 +2369,7 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
             listen_port: None,
             to: Target::JobPort { port: serve },
             slots: 4,
+            max_connections: None,
             max_buffer_bytes: 4096,
             health_paths: vec!["/healthz".to_owned()],
         }],
@@ -2818,6 +2856,463 @@ fn in_job_under(spaces: &Path, helper: &str, port: u16) -> String {
         .unwrap_or_else(|| panic!("{helper} was given no job port {port}"))
 }
 
+// ---- pairs reused after close ------------------------------------------------
+//
+// `slots` bounds the connections an endpoint carries at once under an agent
+// that reuses its pairs (`fastenv-relay-pairs-reused-after-close`).
+
+/// A server standing where the job's own port is, serving each connection with
+/// `serve` on a thread. The fixture shares the host's network namespace, so the
+/// agent reaches it on loopback.
+fn job_server(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let serve = Arc::new(serve);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let serve = Arc::clone(&serve);
+            std::thread::spawn(move || serve(stream));
+        }
+    });
+    port
+}
+
+/// Answer every line with `HELLO <line>` until the client stops sending.
+fn greet(stream: TcpStream) {
+    let mut w = stream.try_clone().expect("clone");
+    let mut r = BufReader::new(stream);
+    let mut line = String::new();
+    while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+        if w.write_all(format!("HELLO {line}").as_bytes()).is_err() {
+            return;
+        }
+        line.clear();
+    }
+}
+
+fn ingress_decl(listen: u16, job: u16, slots: u32) -> Declared {
+    Declared {
+        name: "web".to_owned(),
+        class: Class::Ingress,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(listen),
+        to: Target::JobPort { port: job },
+        slots,
+        max_connections: None,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    }
+}
+
+/// One ingress relay with a real agent process in front of `job`.
+fn ingress_relay(tag: &str, decl: Declared, reuse: bool, defeat: relay::Defeat) -> (Direct, u32) {
+    let mut d = Direct::build(
+        tag,
+        vec![decl],
+        &["web"],
+        None,
+        Arc::new(SystemResolver),
+        120_000,
+        None,
+        defeat,
+        reuse,
+    )
+    .expect("setup");
+    let agent = d.start_agent();
+    (d, agent)
+}
+
+fn stop_agent(agent: u32) {
+    // SAFETY: a kill and a reap of the exact pid this test started.
+    unsafe {
+        libc::kill(agent as i32, libc::SIGKILL);
+        libc::waitpid(agent as i32, std::ptr::null_mut(), 0);
+    }
+}
+
+fn client(port: u16) -> TcpStream {
+    let s = TcpStream::connect_timeout(&localhost(port), Duration::from_secs(10)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s
+}
+
+/// Send one line and read one back. An empty answer is a closed connection.
+fn exchange_line(s: &mut TcpStream, line: &str) -> String {
+    let _ = s.write_all(format!("{line}\n").as_bytes());
+    let mut out = String::new();
+    let _ = BufReader::new(s.try_clone().expect("clone")).read_line(&mut out);
+    out.trim_end().to_owned()
+}
+
+fn refused_times(d: &Direct, reason: &str) -> u64 {
+    d.pairs
+        .relay
+        .stats()
+        .reasons
+        .get(reason)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// One HTTP request on its own connection: the whole reply.
+fn get_health(port: u16) -> String {
+    let mut s = client(port);
+    s.write_all(b"GET /healthz HTTP/1.0\r\n\r\n").expect("send");
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).expect("the reply");
+    reply
+}
+
+/// The daemon serving [`table`] with its `web` ingress at `slots` pairs, and the
+/// worker job activated behind it.
+fn activated_web(
+    dir: &Path,
+    slots: u32,
+    extra: &[(&str, &str)],
+) -> (Daemon, Table, [PeerProcess; 3]) {
+    let queue = PeerProcess::start(dir, "queue", "JOB render-1");
+    let db = PeerProcess::start(dir, "database", "");
+    let collector = PeerProcess::start(dir, "collector", "");
+    let mut t = table(queue.port, db.port, collector.port);
+    let mut declared: Value = serde_json::from_str(&t.json).unwrap();
+    for e in declared.as_array_mut().unwrap() {
+        if e["name"] == "web" {
+            e["slots"] = json!(slots);
+        }
+    }
+    t.json = declared.to_string();
+    let done = dir.join("worker.report");
+    let d = start_daemon(dir, &t, &done, extra);
+    let c = d.client();
+    let session = SessionId::parse(&uuid(960)).unwrap();
+    let s = spec(&t, &["queue-api", "app-db", "collector"], &["web"], None);
+    c.submit(&envelope(
+        &session,
+        1,
+        None,
+        None,
+        Mutation::Create { spec: s },
+    ))
+    .expect("create");
+    let prepared = c
+        .submit(&envelope(&session, 2, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    c.submit(&envelope(
+        &session,
+        3,
+        Some(1),
+        Some(&inc),
+        Mutation::Activate,
+    ))
+    .expect("activate");
+    assert!(
+        db.wait_for("INSERT render-1", Duration::from_secs(30)),
+        "the job never worked through the relay: {:?}",
+        db.lines()
+    );
+    (d, t, [queue, db, collector])
+}
+
+/// Two pairs carry five hundred connections, one after another.
+#[test]
+fn an_ingress_with_two_slots_carries_five_hundred_sequential_connections() {
+    let tmp = tmpdir("reuse-500");
+    let (_d, t, _peers) = activated_web(tmp.path(), 2, &[]);
+    for n in 0..500 {
+        let reply = get_health(t.host_ingress);
+        assert!(
+            reply.starts_with("HTTP/1.0 200 OK") && reply.ends_with("ready"),
+            "request {n} was answered {reply:?}"
+        );
+    }
+}
+
+/// `slots` bounds the connections at once: a third one waits while two are
+/// open, is refused when none of them closes, and is carried once one does.
+#[test]
+fn slots_bound_concurrent_connections_only() {
+    let listen = free_port();
+    let (d, agent) = ingress_relay(
+        "reuse-bound",
+        ingress_decl(listen, job_server(greet), 2),
+        true,
+        relay::Defeat::None,
+    );
+    let (mut a, mut b) = (client(listen), client(listen));
+    assert_eq!(exchange_line(&mut a, "a"), "HELLO a");
+    assert_eq!(exchange_line(&mut b, "b"), "HELLO b");
+
+    let mut c = client(listen);
+    c.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert_eq!(
+        exchange_line(&mut c, "c"),
+        "",
+        "a third was carried beside two"
+    );
+    assert_eq!(d.pairs.relay.stats().opened, 2);
+    drop(a);
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut answer = String::new();
+    BufReader::new(c.try_clone().unwrap())
+        .read_line(&mut answer)
+        .expect("the waiting connection's answer");
+    assert_eq!(answer, "HELLO c\n");
+
+    // Two are open again, and neither closes: the next is refused by name.
+    let mut late = client(listen);
+    assert!(read_to_eof(late.as_raw_fd(), relay::SLOT_WAIT * 2));
+    assert_eq!(exchange_line(&mut late, "late"), "");
+    assert_eq!(refused_times(&d, relay::SLOTS_EXHAUSTED), 1);
+    assert_eq!(exchange_line(&mut b, "still"), "HELLO still");
+    drop((b, c));
+    d.pairs.relay.close();
+    stop_agent(agent);
+}
+
+/// A client that shuts down its write side still reads the whole reply, much
+/// larger than the relay's buffers, and the one pair carries the next.
+#[test]
+fn a_half_close_is_carried_and_the_pair_is_reused() {
+    let reply: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let served = reply.clone();
+    // The server answers only once the client's half-close reaches it.
+    let job = job_server(move |mut s| {
+        let mut request = Vec::new();
+        if s.read_to_end(&mut request).is_ok() && request == b"the request" {
+            let _ = s.write_all(&served);
+        }
+    });
+    let listen = free_port();
+    let (d, agent) = ingress_relay(
+        "reuse-half",
+        ingress_decl(listen, job, 1),
+        true,
+        relay::Defeat::None,
+    );
+    for n in 0..3 {
+        let mut s = client(listen);
+        s.write_all(b"the request").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).expect("the reply");
+        assert!(got == reply, "connection {n} read {} bytes", got.len());
+    }
+    assert_eq!(d.pairs.relay.stats().opened, 3);
+    assert_eq!(d.pairs.relay.stats().refused, 0);
+    d.pairs.relay.close();
+    stop_agent(agent);
+}
+
+/// One egress pair carries two hundred database connections, one after another.
+#[test]
+fn an_egress_pair_is_reused_after_each_connection() {
+    let tmp = tmpdir("reuse-egress");
+    let db = PeerProcess::start(tmp.path(), "database", "");
+    let listen = free_port();
+    let mut decl = egress_decl("app-db", Class::Database, listen, db.port);
+    decl.slots = 1;
+    let mut d = Direct::build(
+        "reuse-egress",
+        vec![decl],
+        &["app-db"],
+        None,
+        Arc::new(SystemResolver),
+        120_000,
+        None,
+        relay::Defeat::None,
+        true,
+    )
+    .expect("setup");
+    let agent = d.start_agent();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut first = loop {
+        match TcpStream::connect_timeout(&localhost(listen), Duration::from_millis(200)) {
+            Ok(s) => break Some(s),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("the agent never listened on 127.0.0.1:{listen}: {e}"),
+        }
+    };
+    for n in 0..200 {
+        let mut s = first.take().unwrap_or_else(|| client(listen));
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(
+            exchange_line(&mut s, &format!("INSERT {n}")),
+            "OK",
+            "connection {n}"
+        );
+    }
+    assert_eq!(db.lines().len(), 200);
+    assert_eq!(d.pairs.relay.stats().connections.get("app-db"), Some(&200));
+    assert_eq!(d.pairs.relay.stats().refused, 0);
+    d.pairs.relay.close();
+    stop_agent(agent);
+}
+
+/// `max_connections` bounds an endpoint's whole life, and a frame the relay
+/// cannot read spends the pair it came on and no other.
+#[test]
+fn max_connections_and_a_bad_frame_still_spend() {
+    let listen = free_port();
+    let mut decl = ingress_decl(listen, job_server(greet), 2);
+    decl.max_connections = Some(3);
+    let (d, agent) = ingress_relay("reuse-max", decl.clone(), true, relay::Defeat::None);
+    for n in 0..3 {
+        let mut s = client(listen);
+        assert_eq!(exchange_line(&mut s, "in"), "HELLO in", "connection {n}");
+    }
+    let mut fourth = client(listen);
+    assert_eq!(exchange_line(&mut fourth, "in"), "");
+    assert_eq!(refused_times(&d, relay::CONNECTIONS_EXHAUSTED), 1);
+    assert_eq!(d.pairs.relay.stats().connections.get("web"), Some(&3));
+    d.pairs.relay.close();
+    stop_agent(agent);
+
+    // The bound belongs to a stream endpoint, and zero is no bound at all.
+    let mut zero = decl.clone();
+    zero.max_connections = Some(0);
+    let refusal = Declarations::load(vec![zero]).expect_err("a bound of zero");
+    assert!(refusal
+        .reason
+        .starts_with(relay::CONNECTION_LIMIT_OUT_OF_RANGE));
+    let mut health = decl;
+    health.class = Class::Health;
+    health.listen_port = None;
+    let refusal = Declarations::load(vec![health]).expect_err("a bounded health endpoint");
+    assert!(refusal.reason.starts_with(relay::CLASS_FLOW_MISMATCH));
+
+    // Here the test holds the job's ends and is the agent.
+    let tmp = tmpdir("reuse-frame");
+    let db = PeerProcess::start(tmp.path(), "database", "");
+    let d = Direct::build(
+        "reuse-frame",
+        vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
+        &["app-db"],
+        None,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+        true,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    let (bad, good) = (d.job_fd("app-db", 0), d.job_fd("app-db", 1));
+    assert!(relay::job::open(bad, &Open::of(&id, 0)).expect("open").ok);
+    // A frame of no known kind.
+    relay::job::send(bad, &[9, 0, 0, 0, 0]).expect("send");
+    assert!(
+        read_to_eof(bad, Duration::from_secs(5)),
+        "a pair with a malformed frame stayed open"
+    );
+    assert!(relay::job::open(bad, &Open::of(&id, 0)).is_err());
+    // The other pair ends one connection after another in band: this side's
+    // `END` is answered with the relay's, and the pair takes the next open.
+    for n in 0..3 {
+        let reply = relay::job::open(good, &Open::of(&id, 1)).expect("open");
+        assert!(reply.ok, "open {n}: {reply:?}");
+        relay::job::send(good, &[3, 0, 0, 0, 0]).expect("END");
+        let mut end = [0u8; 5];
+        let mut at = 0;
+        while at < end.len() {
+            let got = relay::job::recv(good, &mut end[at..], Duration::from_secs(5)).expect("END");
+            assert!(got > 0, "the pair closed instead of answering END");
+            at += got;
+        }
+        assert_eq!(end, [3, 0, 0, 0, 0]);
+    }
+    // An open frame the relay cannot read spends its pair too.
+    assert!(d.pairs.relay.has_slot("app-db"), "the other pair was spent");
+    relay::job::send(good, &[0, 0, 0, 1, b'x']).expect("send");
+    assert!(read_to_eof(good, Duration::from_secs(5)));
+    assert!(!d.pairs.relay.has_slot("app-db"));
+}
+
+/// An agent without `relay-pair-reuse` keeps spend-on-close: its table names no
+/// wire version, 64 pairs carry 64 connections and the 65th is refused. The
+/// daemon picks that behaviour from the launcher.
+#[test]
+fn an_old_agent_keeps_spend_on_close() {
+    let listen = free_port();
+    let (d, agent) = ingress_relay(
+        "reuse-old",
+        ingress_decl(listen, job_server(greet), 64),
+        false,
+        relay::Defeat::None,
+    );
+    assert!(!d.pairs.agent.to_arg().contains("wire"));
+    for n in 0..64 {
+        let mut s = client(listen);
+        assert_eq!(exchange_line(&mut s, "in"), "HELLO in", "connection {n}");
+    }
+    let mut last = client(listen);
+    assert_eq!(exchange_line(&mut last, "in"), "");
+    assert_eq!(refused_times(&d, relay::SLOTS_EXHAUSTED), 1);
+    d.pairs.relay.close();
+    stop_agent(agent);
+
+    // The shipped daemon, in front of a launcher that does not list the
+    // feature.
+    let tmp = tmpdir("reuse-old-daemon");
+    let (_d, t, _peers) = activated_web(tmp.path(), 2, &[(OLD_AGENT, "1")]);
+    for _ in 0..2 {
+        assert!(get_health(t.host_ingress).ends_with("ready"));
+    }
+    let mut third = client(t.host_ingress);
+    let _ = third.write_all(b"GET /healthz HTTP/1.0\r\n\r\n");
+    let mut reply = String::new();
+    let _ = third.read_to_string(&mut reply);
+    assert_eq!(reply, "", "a spent pair carried a third connection");
+}
+
+/// Connection A sends a line and stops sending; the job answers it late.
+/// Connection B comes next on the only pair. Returns what B reads.
+#[cfg(debug_assertions)]
+fn second_connection_reads(tag: &str, defeat: relay::Defeat) -> String {
+    let job = job_server(|mut s| {
+        let mut r = BufReader::new(s.try_clone().expect("clone"));
+        let mut line = String::new();
+        if r.read_line(&mut line).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = s.write_all(format!("reply to {line}").as_bytes());
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+    });
+    let listen = free_port();
+    let (d, agent) = ingress_relay(tag, ingress_decl(listen, job, 1), true, defeat);
+    let mut a = client(listen);
+    a.write_all(b"A\n").unwrap();
+    a.shutdown(std::net::Shutdown::Write).unwrap();
+    drop(a);
+    let mut b = client(listen);
+    b.write_all(b"B\n").unwrap();
+    let mut got = String::new();
+    b.read_to_string(&mut got).expect("B's reply");
+    d.pairs.relay.close();
+    stop_agent(agent);
+    got
+}
+
+/// A relay that hands a pair back before the other side's `END` mixes two
+/// connections: the next one reads the earlier one's reply. The real path
+/// waits, so the next one reads its own.
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_returning_a_pair_before_its_end_frame_mixes_two_connections() {
+    assert_eq!(
+        second_connection_reads("reuse-real", relay::Defeat::None),
+        "reply to B\n"
+    );
+    assert_eq!(
+        second_connection_reads("reuse-defeat", relay::Defeat::ReturnBeforeEnd),
+        "reply to A\n"
+    );
+}
+
 // ---- the defeat runs --------------------------------------------------------
 
 /// The table the defeat runs share: one granted database endpoint, and one
@@ -3153,6 +3648,7 @@ fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
             port: db.port,
         },
         slots: 2,
+        max_connections: None,
         max_buffer_bytes: 65536,
         health_paths: vec![],
     }];
@@ -3269,6 +3765,140 @@ fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
     pairs.relay.close();
 }
 
+/// The job-side port of the long-running service on a grant host.
+const THOUSAND_PORT: u16 = 8093;
+const THOUSAND_HELPER: &str = "network_relay_thousand_service_helper";
+
+/// A long-running HTTP service: not a test.
+#[test]
+fn network_relay_thousand_service_helper() {
+    if std::env::var(SAME_PORT_RUN).as_deref() != Ok("1") {
+        return;
+    }
+    let report = PathBuf::from(std::env::var_os(SAME_PORT_REPORT).expect("the report"));
+    serve_pages(THOUSAND_HELPER, THOUSAND_PORT);
+    publish(&report, "serving");
+    std::thread::sleep(Duration::from_secs(600));
+}
+
+/// The grant-tier run: the shipped `fastenv serve` with the installed
+/// `fastenv-ns` runs an HTTP service whose ingress has 4 slots, and 1,000
+/// sequential requests from the host each succeed. Its `tcp` readiness probe
+/// passes and the snapshot reads it healthy after the last request.
+///
+/// It runs only with FASTENV_HOST_GRANT=1 on a grant host, in a delegated cgroup
+/// (`ci/not-run-in-ci.tsv` lists it with the reason). Otherwise it reports
+/// itself not run. With the variable set, a missing prerequisite fails it, and
+/// so does an installed launcher that does not list `relay-pair-reuse`.
+#[test]
+fn grant_host_a_long_running_service_takes_a_thousand_connections() {
+    let test = "grant_host_a_long_running_service_takes_a_thousand_connections";
+    if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
+        eprintln!("not run: {test}: {GRANT_REASON}");
+        return;
+    }
+    let probe = fastenv::grant::probe();
+    assert!(
+        probe.is_ok(),
+        "FASTENV_HOST_GRANT=1, yet the probe refuses: {}",
+        probe.unwrap_err()
+    );
+    let features = Command::new(fastenv::grant::GRANT_PATH)
+        .arg("features")
+        .output()
+        .expect("ask the installed launcher");
+    let features = String::from_utf8_lossy(&features.stdout);
+    assert!(
+        features.split_whitespace().any(|f| f == "relay-pair-reuse"),
+        "{test} needs an installed fastenv-ns that lists relay-pair-reuse; {} lists: {features}",
+        fastenv::grant::GRANT_PATH
+    );
+    let tmp = tmpdir("grant-thousand");
+    let dir = tmp.path();
+    let (peer, workspace) = (dir.join("peer"), dir.join("ws"));
+    std::fs::create_dir_all(&peer).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), peer.join("network_relay"))
+        .expect("copy this test binary");
+    let mut host_binds = vec![json!({"source": peer, "target": "/peer"})];
+    for top in ["/usr", "/bin", "/lib", "/lib64"] {
+        if Path::new(top).exists() {
+            host_binds.push(json!({"source": top, "target": top}));
+        }
+    }
+    let host = free_port();
+    let job_port = json!({"kind": "job_port", "port": THOUSAND_PORT});
+    let config = json!({
+        "state_dir": dir.join("op"),
+        "workspace": workspace,
+        "host_binds": host_binds,
+        "cgroup_root": format!("fe-nr-thousand-{}", std::process::id()),
+        "relay": [
+            {"name": "b", "class": "ingress", "protocol": "tcp", "listen_port": host,
+             "to": job_port, "slots": 4, "max_buffer_bytes": 65_536},
+            {"name": "b-health", "class": "health", "protocol": "tcp", "to": job_port,
+             "slots": 2, "max_buffer_bytes": 4_096},
+        ],
+        "controllers": {"deployer": {
+            "ops": ["capabilities", "status", "operation", "create", "prepare", "activate",
+                    "stop", "remove"],
+            "deployments": [DEPLOYMENT], "services": [SAME_PORT_S],
+            "images": [digest()], "endpoints": ["b"], "tiers": ["grant"],
+            "profiles": ["native-worker"],
+            "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                         "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+        }},
+    });
+    let (_serve, client) = shipped_serve(dir, &config);
+
+    let report = workspace.join("s.report");
+    let t = table(9, 9, 9);
+    let mut service = same_port_spec(
+        spec(&t, &[], &[], None),
+        "/peer/network_relay",
+        THOUSAND_HELPER,
+        &[],
+        &["b"],
+        THOUSAND_PORT,
+    );
+    service.readiness = Some(ReadinessProbe::Tcp {
+        port: THOUSAND_PORT,
+    });
+    service.env = [
+        (SAME_PORT_RUN, "1"),
+        (SAME_PORT_REPORT, "/workspace/s.report"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into_iter()
+    .collect();
+    let mut request = 0;
+    run_until(&client, &mut request, SAME_PORT_S, service, &report);
+    let scope = Scope {
+        deployment_id: DeploymentId::parse(DEPLOYMENT).unwrap(),
+        service_id: ServiceId::parse(SAME_PORT_S).unwrap(),
+    };
+    let view = || client.snapshot(&scope).expect("snapshot").services[0].clone();
+    assert_eq!(view().health, HealthState::Healthy);
+    for n in 0..1_000 {
+        let reply = get_health(host);
+        assert!(
+            reply.starts_with("HTTP/1.0 200 OK") && reply.ends_with("ready"),
+            "request {n} was answered {reply:?}"
+        );
+    }
+    let after = view();
+    assert_eq!(after.health, HealthState::Healthy);
+    eprintln!("{test}: 1000 sequential requests answered through 4 slots");
+
+    let session = SessionId::parse(&uuid(950)).unwrap();
+    for body in [Mutation::Stop { grace_secs: 2 }, Mutation::Remove] {
+        request += 1;
+        let mut e = envelope(&session, request, Some(1), after.incarnation.as_ref(), body);
+        e.scope = scope.clone();
+        succeeded(&client.submit(&e).expect("stop and remove"));
+    }
+}
+
 /// A running shipped `fastenv serve`, killed on drop with its reserved cgroup
 /// root removed.
 struct Serve {
@@ -3282,6 +3912,55 @@ impl Drop for Serve {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir(&self.cgroup_root);
     }
+}
+
+/// Start the shipped `fastenv serve` on the operator file `config` and enroll
+/// this process as its `deployer`.
+fn shipped_serve(dir: &Path, config: &Value) -> (Serve, WireBackend<UnixTransport>) {
+    let config_path = dir.join("op.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let parsed =
+        fastenv::wire_serve::OperatorConfig::parse(&config.to_string()).expect("the operator file");
+    let placement = match fastenv::wire_serve::placement_for(&parsed) {
+        Ok(p) => p,
+        // Only a run with FASTENV_HOST_GRANT=1 reaches here.
+        Err(e) => panic!("not run: needs named prerequisites: {}", e.0),
+    };
+
+    let v1 = dir.join("v1.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+        .arg("serve")
+        .arg("--wire-config")
+        .arg(&config_path)
+        .arg("--wire-socket")
+        .arg(&v1)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start fastenv serve");
+    let mut serve = Serve {
+        child,
+        cgroup_root: placement.root,
+    };
+    let operator = fastenv::wire_serve::operator_socket(&parsed);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(operator.exists() && v1.exists()) {
+        let exited = serve.child.try_wait().unwrap();
+        assert!(exited.is_none(), "fastenv serve exited {exited:?}");
+        assert!(Instant::now() < deadline, "fastenv serve opened no socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Recovery marks the authority ready a moment after the sockets open.
+    std::thread::sleep(Duration::from_millis(500));
+    let token =
+        fastenv::watcher_token::request_enroll(&operator, "deployer", std::process::id(), None)
+            .expect("enroll this process");
+    let client = WireBackend::connect_with_token(
+        UnixTransport::connect(&v1).expect("connect"),
+        &[1],
+        token.token.expose(),
+    )
+    .expect("negotiate");
+    (serve, client)
 }
 
 /// The grant-tier run: the shipped `fastenv serve` with the installed
@@ -3335,49 +4014,7 @@ fn grant_host_a_job_follows_another_services_absolute_url_on_the_same_port() {
                          "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
         }},
     });
-    let config_path = dir.join("op.json");
-    std::fs::write(&config_path, config.to_string()).unwrap();
-    let parsed =
-        fastenv::wire_serve::OperatorConfig::parse(&config.to_string()).expect("the operator file");
-    let placement = match fastenv::wire_serve::placement_for(&parsed) {
-        Ok(p) => p,
-        // Only a run with FASTENV_HOST_GRANT=1 reaches here.
-        Err(e) => panic!("not run: {test}: needs named prerequisites: {}", e.0),
-    };
-
-    let v1 = dir.join("v1.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
-        .arg("serve")
-        .arg("--wire-config")
-        .arg(&config_path)
-        .arg("--wire-socket")
-        .arg(&v1)
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("start fastenv serve");
-    let mut serve = Serve {
-        child,
-        cgroup_root: placement.root,
-    };
-    let operator = fastenv::wire_serve::operator_socket(&parsed);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !(operator.exists() && v1.exists()) {
-        let exited = serve.child.try_wait().unwrap();
-        assert!(exited.is_none(), "fastenv serve exited {exited:?}");
-        assert!(Instant::now() < deadline, "fastenv serve opened no socket");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Recovery marks the authority ready a moment after the sockets open.
-    std::thread::sleep(Duration::from_millis(500));
-    let token =
-        fastenv::watcher_token::request_enroll(&operator, "deployer", std::process::id(), None)
-            .expect("enroll this process");
-    let client = WireBackend::connect_with_token(
-        UnixTransport::connect(&v1).expect("connect"),
-        &[1],
-        token.token.expose(),
-    )
-    .expect("negotiate");
+    let (_serve, client) = shipped_serve(dir, &config);
 
     let report = workspace.join("w.report");
     let t = table(9, 9, 9);

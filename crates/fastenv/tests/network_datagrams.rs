@@ -189,6 +189,7 @@ fn decl(name: &str, peer: SocketAddr, b: &Bounds) -> Declared {
             idle_timeout_ms: b.idle_timeout_ms,
         },
         slots: 1,
+        max_connections: None,
         max_buffer_bytes: 64 << 10,
         health_paths: vec![],
     }
@@ -1116,6 +1117,7 @@ fn ingress_decl(name: &str, job_port: u16, max_flows: u32, b: &Bounds) -> Declar
             max_flows,
         },
         slots: max_flows,
+        max_connections: None,
         max_buffer_bytes: 64 << 10,
         health_paths: vec![],
     }

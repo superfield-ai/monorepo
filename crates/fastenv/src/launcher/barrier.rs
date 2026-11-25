@@ -293,6 +293,13 @@ pub trait HoldLauncher: Send + Sync {
         false
     }
 
+    /// True only for a launcher whose relay agent speaks wire version 2: it frames each stream
+    /// connection and reuses its pair (`fastenv-relay-pairs-reused-after-close`). The default is
+    /// `false`: an older agent carries raw bytes, and a pair is spent when its connection closes.
+    fn reuses_relay_pairs(&self) -> bool {
+        false
+    }
+
     /// True only for a launcher whose relay agent serves the `datagram_ingress` class
     /// (`fastenv-relay-carries-quic-into-a-job`). The default is `false`: the server then advertises no
     /// such endpoint and refuses a spec that names one as unsupported, by name.

@@ -543,6 +543,13 @@ impl HoldLauncher for NsHold {
             .is_ok_and(|f| f.iter().any(|x| x == "relay-probe-reuse"))
     }
 
+    /// True only when the installed fastenv-ns printed `relay-pair-reuse`.
+    fn reuses_relay_pairs(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_ok_and(|f| f.iter().any(|x| x == "relay-pair-reuse"))
+    }
+
     /// True only when the installed fastenv-ns printed `relay-datagram-ingress`.
     fn serves_datagram_ingress(&self) -> bool {
         self.features

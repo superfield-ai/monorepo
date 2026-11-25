@@ -153,6 +153,7 @@ fn datagram_decl(server: SocketAddr, listen: u16) -> Declared {
             idle_timeout_ms: 60_000,
         },
         slots: 1,
+        max_connections: None,
         max_buffer_bytes: 64 << 10,
         health_paths: vec![],
     }
@@ -411,6 +412,7 @@ fn defeat_run_a_tcp_only_relay_for_the_quic_need_is_refused() {
             port: server.local_addr().port(),
         },
         slots: 4,
+        max_connections: None,
         max_buffer_bytes: 64 << 10,
         health_paths: vec![],
     };
