@@ -31,9 +31,9 @@ non-selection-verbs = []
 [dependencies]
 # The one git library (docs/git-backed-design.md §3). Only gitlib.rs touches it.
 # Umbrella pinned to the release whose sub-crates match the gix-* pins below.
-gix = { version = "0.89", default-features = false, features = [
+gix = { version = "0.90", default-features = false, features = [
     "sha1",
-    "max-performance-safe",
+    "max-performance",
     "revision",
     "blob-diff",
     "merge",
@@ -62,9 +62,9 @@ libc = { workspace = true }
 # Two gix sub-crates are named directly because the umbrella does not enable
 # what gitlib.rs's send-pack needs: "generate" is gix-pack's pack writer, and
 # gix-zlib names the compression level that writer takes. The versions are the
-# ones gix 0.89 resolves to, so no second copy enters the graph.
-gix-pack = { version = "0.76", default-features = false, features = ["sha1", "sha256", "pack-cache-lru-dynamic", "generate"] }
-gix-zlib = "0.3"
+# ones gix 0.90 resolves to, so no second copy enters the graph.
+gix-pack = { version = "0.77", default-features = false, features = ["sha1", "sha256", "pack-cache-lru-dynamic", "generate"] }
+gix-zlib = "0.4"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
