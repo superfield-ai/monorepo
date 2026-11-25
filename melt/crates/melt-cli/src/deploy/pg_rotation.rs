@@ -43,7 +43,9 @@ const PG_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// A Unix socket path holds at most 107 bytes and a NUL.
 const MAX_SOCKET_PATH: usize = 107;
-pub(super) const BROKER_PROGRAM: &str = "ccsd-pg-broker";
+const BROKER_PROGRAM: &str = "ccsd-pg-broker";
+/// Set to `1` it turns `melt deploy resume` off, for the defeat run.
+pub(super) const NO_RESUME: &str = "MELT_TEST_NO_PG_RESUME";
 
 /// One broker endpoint: the socket `<endpoint>/.s.PGSQL.<socket>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,7 +445,7 @@ pub(crate) fn ensure(spec: &Spec) -> Result<Vec<String>, String> {
         // A supervisor that runs would start the broker again behind this call, so it ends first.
         super::pg_session::stop_supervisor(spec, d);
         lines.push(start_broker(spec, d)?);
-        lines.extend(super::pg_session::ensure_supervisor(spec, d)?);
+        lines.extend(super::pg_session::ensure_supervisor(spec, d, false)?);
     }
     Ok(lines)
 }
@@ -677,13 +679,6 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
             )
         })?;
     }
-    fs::create_dir_all(&d.broker.endpoint).map_err(|e| {
-        format!(
-            "pg_rotation {}: cannot make the endpoint directory {}: {e}",
-            d.role,
-            d.broker.endpoint.display()
-        )
-    })?;
     let child = launch(spec, d, false)?;
     // Detached: the broker is its own process, and nothing here waits on it.
     drop(child);
@@ -761,6 +756,14 @@ pub(super) fn launch(
             let _ = fs::remove_file(&sock);
         }
     }
+    // A host restart can take the endpoint directory with it.
+    fs::create_dir_all(&d.broker.endpoint).map_err(|e| {
+        format!(
+            "pg_rotation {}: cannot make the endpoint directory {}: {e}",
+            d.role,
+            d.broker.endpoint.display()
+        )
+    })?;
     let record = format!("{} {}\n", hex(&session), hex(&incarnation));
     let sf = session_file(spec, d);
     fs::OpenOptions::new()
@@ -849,7 +852,7 @@ pub(super) fn launch(
 }
 
 /// The pid in `file`, when it is a live process whose command line is `program`. A zombie is not live.
-pub(super) fn live_pid(file: &Path, program_suffix: &str) -> Option<i32> {
+fn live_pid(file: &Path, program_suffix: &str) -> Option<i32> {
     let pid = fs::read_to_string(file)
         .ok()
         .and_then(|t| t.trim().parse::<i32>().ok())
@@ -861,11 +864,24 @@ pub(super) fn live_pid(file: &Path, program_suffix: &str) -> Option<i32> {
         .then_some(pid)
 }
 
+/// The pid of the running broker this deploy started for `d`: the broker program, started with the session the
+/// deploy state records. After a reboot the recorded pid may be any process, another declaration's broker included.
+pub(super) fn broker_pid(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
+    let pid = live_pid(&pid_file(spec, d), BROKER_PROGRAM)?;
+    let record = fs::read_to_string(session_file(spec, d)).ok()?;
+    let session = record.split_whitespace().next()?.as_bytes();
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+    args.windows(2)
+        .any(|w| w[0] == b"--session-id" && w[1] == session)
+        .then_some(pid)
+}
+
 /// End the broker this deploy started, if one runs, and wait until it is gone so its socket can be reused.
 pub(super) fn kill_broker(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
     let file = pid_file(spec, d);
-    let pid = live_pid(&file, BROKER_PROGRAM)?;
-    // SAFETY: kill on a pid whose command line is the broker's, read just above.
+    let pid = broker_pid(spec, d)?;
+    // SAFETY: kill on a pid whose command line is this broker's, read just above.
     unsafe { libc::kill(pid, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(10);
     // A reaped process has no /proc entry, and a zombie has an empty command line.
@@ -885,6 +901,38 @@ pub(crate) fn status(spec: &Spec) -> Vec<String> {
         .iter()
         .map(|d| super::pg_session::status_line(spec, d))
         .collect()
+}
+
+/// `melt deploy resume`: melt's startup path after a host restart. Starts the session supervisor of each declaration
+/// again from the deploy state, and the supervisor starts the broker. Nothing is provisioned or deployed. The code
+/// is 1 when a supervisor could not be started. `disabled` is the defeat run's switch, [`NO_RESUME`].
+pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
+    if disabled {
+        return (
+            1,
+            vec![format!(
+                "pg_rotation: the restart path is disabled by {NO_RESUME}, so nothing was resumed"
+            )],
+        );
+    }
+    if spec.pg_rotation.is_empty() {
+        return (
+            0,
+            vec!["the spec declares no pg_rotation, so nothing was resumed".into()],
+        );
+    }
+    let mut code = 0;
+    let mut lines = Vec::new();
+    for d in &spec.pg_rotation {
+        match super::pg_session::resume(spec, d) {
+            Ok(l) => lines.extend(l),
+            Err(e) => {
+                code = 1;
+                lines.push(format!("error: {e}"));
+            }
+        }
+    }
+    (code, lines)
 }
 
 /// `melt deploy stop`: end each broker this deploy started, found by its pid file and checked by its command line.

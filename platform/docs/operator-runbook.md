@@ -301,7 +301,19 @@ A rotation that fails leaves the old password active. A refused stage (the admin
 
 **Not proven:** one host UID is administrator, broker, workload and test. One Postgres version, and a plaintext loopback upstream (the TLS upstream is not run). Retire stops new logins as the old role. A session already open on it is not ended, so a connection Platform holds open keeps its old credential until it closes (CCSD ADR 0014, section 6). The test does not hold a Platform connection open across a retire, so the effect on one is not proven.
 
-**Session renewal:** `melt deploy` starts a session supervisor beside the broker. It renews the broker's 60 second CCSD session every 20 seconds, rebinds it and restarts the broker when core refuses the renewal (a crash restart), and ends the broker and records the failure when it cannot. `melt deploy status` prints one `pg_rotation` line that says `broker serving`, `DEGRADED` or `FAILED` with the reason (CCSD ADR 0035). The supervisor does not survive a reboot, so run `melt deploy` again then. **Not built:** the CCSD daemon can tick a scheduled rotation (`--rotation-schedule`, `--rotation-adapter`, `--rotation-tick-ms`). `melt deploy` does not write a schedule, so the operator passes those flags to `ccsd`. The broker runs as the deploying UID, so a separate broker UID is not built.
+**Session renewal:** `melt deploy` starts a session supervisor beside the broker. It renews the broker's 60 second CCSD session every 20 seconds, rebinds it and restarts the broker when core refuses the renewal (a crash restart), and ends the broker and records the failure when it cannot. `melt deploy status` prints one `pg_rotation` line that says `broker serving`, `DEGRADED` or `FAILED` with the reason (CCSD ADR 0035). 
+
+**After a host restart:** a restart ends the supervisor and the broker. Start `ccsd` again first. Then run melt's startup path, with the same spec, as the UID that deployed:
+
+```sh
+melt deploy resume deploy.yaml
+```
+
+It reads the deploy state under the runtime root and starts the supervisor again. The supervisor binds a new session and starts the broker. It provisions nothing, deploys nothing, and does not need the Postgres administrator's broker. It starts nothing when a supervisor already runs, or after `melt deploy stop`. Evidence: it prints `pg_rotation <role>: started the session supervisor`, and `melt deploy status` then prints `broker serving`. While the restart is in progress the status says `DEGRADED: restart in progress`. A supervisor that cannot start makes the command exit 1, and the status says `FAILED: the session supervisor restart failed` with the reason. A supervisor with no serving broker after 60 seconds, for example while `ccsd` is down, makes the status say `FAILED: the restart failed` with the reason. It keeps trying, so the broker serves once `ccsd` answers. `resume` restores the broker only. It starts no workload of the spec. Melt installs no boot unit, so you or the host's own start-up script must run the command after each restart (CCSD ADR 0035).
+
+`melt/crates/melt-cli/tests/deploy_pg_rotation.rs` simulates the restart by killing the deploy's processes and `ccsd`. No real host was rebooted. Evidence tier: advisory.
+
+**Not built:** one gap is the rotation schedule and the broker UID. The CCSD daemon can tick a scheduled rotation (`--rotation-schedule`, `--rotation-adapter`, `--rotation-tick-ms`). `melt deploy` does not write a schedule, so the operator passes those flags to `ccsd`. The broker runs as the deploying UID, so a separate broker UID is not built.
 
 ## Probe the edge from outside
 
