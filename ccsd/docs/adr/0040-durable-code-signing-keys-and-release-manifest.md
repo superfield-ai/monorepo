@@ -42,7 +42,7 @@ ADR 0036 section 2 kept every key in memory on four facts. For this class each i
 | 216 | `SigningKeyPublic` | `[name]` | owner or administrator | `KeyInfo` |
 | 217 | `SigningKeyDelete` | `[name]` | administrator | `ControlOk` |
 
-All four need a runtime. A refusal is `RuntimeRefused`. Every signing key fault has code 126 and the reason names it: `BadName`, `RootOwner`, `Tier2SigningCeremonyMissing`, `UnsupportedTier`, `NameTaken`, `KeyAlreadyHeld`, `NoSuchKey`, `Secp256k1KeyRefused`, `Ed25519KeyRefused`, `NotAP256Key`, `MalformedPkcs8Der`. A peer that is neither the owner nor an administrator gets `Unauthorized` from 216 whether or not the name exists. A change needs the `Normal` state and no store-wide or owner denial.
+All four need a runtime. A refusal is `RuntimeRefused`. Every signing key fault has code 126 and the reason names it: `BadName`, `RootOwner`, `Tier2SigningCeremonyMissing`, `UnsupportedTier`, `NameTaken`, `KeyAlreadyHeld`, `NoSuchKey`, `Secp256k1KeyRefused`, `Ed25519KeyRefused`, `NotAP256Key`, `MalformedPkcs8Der`. A peer that is neither the owner nor an administrator gets `Unauthorized` from 216 whether or not the name exists. A change needs the `Normal` state and no store-wide denial. Create and import also refuse a denied owner.
 
 `ccsd-ctl signing-key create|import|public|delete`. `import` reads one PKCS#8 DER P-256 private key from a pipe on standard input, once. No flag and no environment variable takes key bytes, and a terminal is refused. `public` writes a PEM SubjectPublicKeyInfo file and refuses a path that exists. `create` and `import` make the vault first when there is none, as `vault import` does.
 
@@ -68,6 +68,7 @@ Refusal codes: format 110, digest 111, size or parse 112, nonce 118, version use
 * **Ledger and restore.** The ledger path is in the `--typed-sign` file, outside the store. A store restored on a new host gets the vault and may not get the ledger. Such a core would sign a version it had signed before. The operator must carry the ledger. The deploy side's check that a version is above the one it serves is the second guard.
 * The nonce is per key, so one key that signs for two environments or names shares one counter. Use one key per environment and name.
 * After an unclean shutdown the key is loaded and `signing-key public` answers, but nothing is signed until a responder reconciles (ADR 0010).
+* Core now parses peer-supplied JSON: any allowed UID reaches the manifest parser while a `release_manifest` policy is configured. The input is bounded at 61440 bytes and has one fixed shape with unknown fields refused. It is an attack surface to fuzz, and no fuzz test exists.
 * A signature is lasting authority (ADR 0018 section 5). Deleting the key withdraws nothing already signed.
 * **Production tier is open.** The PRD places sensitive signing in Tier 2. This is a Tier 1 key for development. A Tier 2 key with a quorum ceremony per signature is later work, and core does not today restrict this class to a development policy.
 * Rotation is a new name and a delete of the old one. A verifier may pin more than one key so the change can overlap.
