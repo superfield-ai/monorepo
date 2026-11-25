@@ -4913,8 +4913,8 @@ mod tests {
             e.contains("seed and web name the same database endpoint"),
             "{e}"
         );
-        // Each workload's own endpoint is mapped: its provider volume read-only at the endpoint, the legacy settings,
-        // no password.
+        // Each workload's own endpoint is mapped: its provider volume read-only at the in-job path, which MELT_DB_HOST
+        // names, and no password.
         let native = ok_native_text(&with_volumes(&text.replacen(
             &format!("{EP}/x"),
             &format!("{EP}/seed"),
@@ -4926,20 +4926,21 @@ mod tests {
         );
         let spec = Spec::parse(&native).unwrap();
         let d = crate::native_deploy::desired(&spec).unwrap();
-        for (spec, volume, endpoint, role) in [
-            (&d.jobs[0].spec, "pg-seed", format!("{EP}/seed"), "postgres"),
-            (&d.services[0].spec, "pg-web", format!("{EP}/x"), "app_rw"),
+        for (spec, volume, role) in [
+            (&d.jobs[0].spec, "pg-seed", "postgres"),
+            (&d.services[0].spec, "pg-web", "app_rw"),
         ] {
+            let path = format!("{BROKER_MOUNT_DIR}/{volume}");
             assert_eq!(
                 spec.volumes,
                 vec![fastenv::backend::VolumeMount {
                     name: volume.into(),
-                    path: endpoint.clone(),
+                    path: path.clone(),
                     read_only: true,
                 }]
             );
             assert_eq!(spec.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
-            assert_eq!(spec.env["MELT_DB_HOST"], endpoint);
+            assert_eq!(spec.env["MELT_DB_HOST"], path);
             assert_eq!(spec.env["MELT_DB_USER"], role);
             assert!(!spec.env.keys().any(|k| k.contains("PASSWORD")));
             assert_eq!(spec.credentials.mode, "none");

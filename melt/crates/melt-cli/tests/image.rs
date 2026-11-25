@@ -348,7 +348,7 @@ fn points_from_a_spec_cover_every_workload_of_the_repository() {
     assert!(before.is_subset(&after), "{before:?} {after:?}");
     let added: Vec<&str> = after.difference(&before).map(String::as_str).collect();
     // The union of the secret files, volume paths, broker in-job paths and lease volume path of `seed`, `api` and
-    // `worker`, with their missing parents. Nothing of `db`.
+    // `worker`, with their missing parents. Nothing of `db`, and not the scaled worker's secret, which is leased.
     assert_eq!(
         added,
         vec![
@@ -357,7 +357,6 @@ fn points_from_a_spec_cover_every_workload_of_the_repository() {
             "run/melt-db/pg-seed",
             "run/melt-lease",
             "run/secrets",
-            "run/secrets/model-key",
             "run/secrets/token",
             "var",
             "var/lib",

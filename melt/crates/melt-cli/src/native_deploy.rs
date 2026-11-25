@@ -309,13 +309,15 @@ pub struct ImagePoint {
 }
 
 /// Every path the native mapping binds something onto in `w`'s image: each secret file, each volume path, each broker
-/// entry's in-job path, and a scaled service's lease volume path. A pinned tree is never written, so the image holds
+/// entry's in-job path, and a scaled service's lease volume path. A scaled service's secrets are leased to each
+/// replica and never delivered as files (`wire_configs`), so they are no points. A pinned tree is never written, so the image holds
 /// them (`melt image build --points-from`). Paths only: no secret file is read and no host path is looked at.
 pub fn image_points(w: &Workload) -> Vec<ImagePoint> {
     let point = |field: String, path: String, kind| ImagePoint { field, path, kind };
     let secrets = w
         .secrets
         .keys()
+        .filter(|_| w.native.scale.is_none())
         .map(|n| point(format!("secrets.{n}"), secret_path(n), PointKind::File));
     let volumes = w
         .volumes
@@ -4117,8 +4119,15 @@ mod tests {
 
     #[test]
     fn image_points_match_the_paths_the_native_mapping_mounts() {
-        let (typical, dir) = typical_with(|t| t);
+        // The scaled worker names a secret too: it is leased to each replica, so it is no file and no point.
+        let (mut typical, dir) = typical_with(|t| t);
         let secret = dir.join("secrets").join("db_password");
+        let worker = typical
+            .services
+            .iter_mut()
+            .find(|w| w.name == "worker")
+            .unwrap();
+        worker.secrets.insert("model-key".into(), secret.clone());
         let brokered = Spec::parse(&points_text(
             POINTS_TOP,
             POINTS_DB,
@@ -4154,6 +4163,32 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 6, "every workload of both specs was compared");
+        // A layout that holds only what the replicas mount passes the deploy's check.
+        let binary = dir.join("app");
+        let mut elf = vec![0u8; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        fs::write(&binary, elf).unwrap();
+        let layout = dir.join("worker-layout");
+        let built = crate::image::build(
+            &crate::image::BuildSpec {
+                binary,
+                assets: None,
+                user: "65532".into(),
+                env: Vec::new(),
+                mount_dirs: vec!["/run/melt-lease".into()],
+                mount_files: Vec::new(),
+            },
+            &layout,
+        )
+        .unwrap();
+        let worker = typical
+            .services
+            .iter_mut()
+            .find(|w| w.name == "worker")
+            .unwrap();
+        worker.layout = Some(layout);
+        worker.image = format!("registry.example/app:1@{}", built.digest);
+        assert_eq!(layout_point_refusals(&typical), Vec::<String>::new());
         let _ = fs::remove_dir_all(dir);
     }
 
