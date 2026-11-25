@@ -209,6 +209,7 @@ pub fn probe_relay(protocol: Protocol) -> Evidence {
             port: 9,
         },
         slots: 1,
+        max_connections: None,
         max_buffer_bytes: 4096,
         health_paths: vec![],
     };

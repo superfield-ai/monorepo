@@ -67,6 +67,7 @@ fn rig(agent: bool, granted: &[&str]) -> Rig {
                 idle_timeout_ms: 10_000,
             },
             slots: 4,
+            max_connections: None,
             max_buffer_bytes: 64 << 10,
             health_paths: vec![],
         }])
