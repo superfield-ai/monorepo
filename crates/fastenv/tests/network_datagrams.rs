@@ -36,7 +36,8 @@
 // `defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result`. The one grant-tier test,
 // `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job`, needs a
 // grant host whose installed launcher lists `relay-datagram-ingress`. Without FASTENV_HOST_GRANT=1
-// it says `not run:` and passes. With it, a missing prerequisite fails the test.
+// it says `not run:` and passes. With it, a missing prerequisite fails the test. It has not run
+// on a grant host: feature `fastenv-relay-quic-grant-host-proof` owns that run.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -1922,6 +1923,8 @@ impl Drop for Serve {
 /// each job in its own loopback-only network namespace. A host client completes a handshake and a
 /// request through the ingress, and a second job completes the same through a `datagram` egress
 /// endpoint aimed at the ingress host port.
+///
+/// Not yet run: feature `fastenv-relay-quic-grant-host-proof` owns the run.
 #[test]
 fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job() {
     use fastenv::backend::{
