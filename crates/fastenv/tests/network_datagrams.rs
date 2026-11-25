@@ -223,7 +223,7 @@ fn setup(
         incarnation: format!("inc-nd-{tag}"),
         declarations: Arc::new(Declarations::load(decls)?),
         granted: granted.iter().map(|s| s.to_string()).collect(),
-        health: false,
+        health: None,
         expires_unix_ms: clock.now_ms() + o.ttl_ms,
         clock,
         resolver: o.resolver,

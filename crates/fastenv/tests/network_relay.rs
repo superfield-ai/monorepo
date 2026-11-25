@@ -438,7 +438,7 @@ impl HoldLauncher for RelayHold {
         let relay_agent = if agent.is_empty() {
             None
         } else {
-            let pid = start_relay_agent(&job_ends, agent)?;
+            let pid = start_relay_agent(&job_ends, &port_space(argv, agent)?)?;
             // The agent is this process's unreaped child, so its number names it
             // until it is reaped: the pidfd opened now is the agent's, and the
             // daemon kills it through that pidfd and nothing else.
@@ -538,6 +538,48 @@ impl HoldLauncher for RelayHold {
             relay_agent,
         })
     }
+}
+
+/// A job's own port space, for a daemon started with [`PORTSPACE`]. This
+/// fixture unshares no network namespace, so two jobs cannot both bind one
+/// loopback port. It stands each job-side port of one job's agent table on a
+/// free host port of that job's own, and records the pairs in a file named for
+/// the job's helper, which the job reads through [`in_job`]. The daemon, its
+/// relay table, its grant checks and its pairs see the declared ports only.
+fn port_space(argv: &[String], agent: &AgentSpec) -> std::io::Result<AgentSpec> {
+    let mut agent = agent.clone();
+    let Some(dir) = std::env::var_os(PORTSPACE) else {
+        return Ok(agent);
+    };
+    let mut ports = BTreeMap::new();
+    for e in &mut agent.endpoints {
+        for port in [&mut e.listen_port, &mut e.job_port].into_iter().flatten() {
+            *port = *ports.entry(*port).or_insert_with(free_port);
+        }
+    }
+    let text: String = ports.iter().map(|(p, q)| format!("{p} {q}\n")).collect();
+    std::fs::write(PathBuf::from(dir).join(&argv[2]), text)?;
+    Ok(agent)
+}
+
+/// The variable that names the directory of the fixture's per-job port spaces.
+const PORTSPACE: &str = "FASTENV_NR_PORTSPACE";
+
+/// Where the job running helper `helper` finds its loopback port `port`: the
+/// port itself in a job with its own network namespace, and the fixture's
+/// stand-in under [`PORTSPACE`].
+fn in_job(helper: &str, port: u16) -> SocketAddr {
+    let Some(dir) = std::env::var_os(PORTSPACE) else {
+        return localhost(port);
+    };
+    let text = std::fs::read_to_string(PathBuf::from(dir).join(helper)).expect("the port space");
+    let mapped = text
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(p, _)| *p == port.to_string())
+        .unwrap_or_else(|| panic!("{helper} was given no job port {port}: {text}"))
+        .1;
+    localhost(mapped.parse().expect("a port"))
 }
 
 /// The variable that carries the agent's table to [`network_relay_agent_helper`].
@@ -822,7 +864,7 @@ fn grant() -> Grant {
             "remove",
         ]),
         deployments: set(&[DEPLOYMENT]),
-        services: set(&[SERVICE]),
+        services: set(&[SERVICE, SAME_PORT_S, SAME_PORT_W]),
         images: set(&[&digest()]),
         // The grant also names two endpoints the provider does not declare,
         // so that the provider's own refusal is reachable and is not masked by
@@ -834,6 +876,8 @@ fn grant() -> Grant {
             "web",
             "granted-but-undeclared",
             "granted-but-undeclared-ingress",
+            "a",
+            "b",
         ]),
         mounts: BTreeSet::new(),
         tiers: set(&["grant"]),
@@ -1476,7 +1520,7 @@ impl Direct {
         tag: &str,
         decls: Vec<Declared>,
         granted: &[&str],
-        health: bool,
+        health: Option<u16>,
         resolver: Arc<dyn Resolve>,
         ttl_ms: u64,
         ledger: Option<(Arc<Ledger>, String)>,
@@ -1573,7 +1617,7 @@ fn a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused(
         "dns",
         vec![decl.clone()],
         &["app-db"],
-        false,
+        None,
         Arc::clone(&resolver) as Arc<dyn Resolve>,
         60_000,
         None,
@@ -1631,7 +1675,7 @@ fn a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused(
         "dns2",
         vec![decl.clone()],
         &["app-db"],
-        false,
+        None,
         Arc::clone(&resolver) as Arc<dyn Resolve>,
         60_000,
         None,
@@ -1682,7 +1726,7 @@ fn a_first_outbound_connection_at_31_seconds_after_prepare_succeeds() {
         "late-open",
         vec![decl],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         120_000,
         None,
@@ -1750,7 +1794,7 @@ fn a_destination_reset_ends_the_pump_thread() {
         "reset",
         vec![decl],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         120_000,
         None,
@@ -1845,7 +1889,7 @@ fn a_revoke_during_connect_lets_no_byte_flow() {
         "revoke-connect",
         vec![decl],
         &["app-db"],
-        false,
+        None,
         Arc::clone(&resolver) as Arc<dyn Resolve>,
         120_000,
         None,
@@ -1900,7 +1944,7 @@ fn revocation_closes_a_pair_in_flight_and_refuses_the_next_open() {
         "revoke",
         vec![decl],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -1949,7 +1993,7 @@ fn revocation_closes_a_pair_in_flight_and_refuses_the_next_open() {
         "expire",
         vec![decl],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         400,
         None,
@@ -1988,7 +2032,7 @@ fn a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pai
         "death",
         vec![decl.clone()],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2046,7 +2090,7 @@ fn a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pai
         "death2",
         vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2227,7 +2271,7 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
             health_paths: vec![],
         }],
         &["web"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2243,7 +2287,7 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
         "unreachable",
         vec![egress_decl("app-db", Class::Database, free_port(), dead)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2292,7 +2336,7 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
             health_paths: vec!["/healthz".to_owned()],
         }],
         &[],
-        true,
+        Some(serve),
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2383,7 +2427,7 @@ fn a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none() {
         "budget",
         vec![egress_decl("app-db", Class::Database, free_port(), 9)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         Some((Arc::clone(&ledger), "grant-root".to_owned())),
@@ -2414,7 +2458,7 @@ fn a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none() {
         "budget-narrow",
         vec![egress_decl("app-db", Class::Database, free_port(), 9)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         Some((Arc::clone(&ledger), "grant-narrow".to_owned())),
@@ -2437,7 +2481,7 @@ fn a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none() {
         "budget-wide",
         vec![wide, more],
         &["app-db", "queue-api"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2459,7 +2503,7 @@ fn the_pairs_are_the_bound_and_no_descriptor_is_ever_sent() {
         "bound",
         vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2486,6 +2530,292 @@ fn the_pairs_are_the_bound_and_no_descriptor_is_ever_sent() {
     assert_eq!(d.pairs.job_ends.len(), 2);
     assert_eq!(d.pairs.agent.fd_count(), 2);
     let _ = dir;
+}
+
+// ---- one job calls another job's service on the same port -------------------
+
+/// The job-side port both jobs use: service S listens on it, and worker W
+/// reaches S on it.
+const SAME_PORT: u16 = 8091;
+/// The port of W's own readiness server.
+const W_HEALTH_PORT: u16 = 8092;
+const SAME_PORT_S: &str = "same-port-s";
+const SAME_PORT_W: &str = "same-port-w";
+const S_HELPER: &str = "network_relay_same_port_service_helper";
+const W_HELPER: &str = "network_relay_same_port_worker_helper";
+/// Set in a job's environment to run one of the two helpers. The fixture jobs
+/// inherit it from the daemon, and the grant-host jobs are delivered it.
+const SAME_PORT_RUN: &str = "FASTENV_NR_SAME_PORT";
+/// The file W writes what it read to. S writes `<file>.serving` once it listens.
+const SAME_PORT_REPORT: &str = "FASTENV_NR_SAME_PORT_REPORT";
+
+/// What W must read: S's index, which is the absolute URL of S's second page
+/// on S's own port, and then that page.
+const SAME_PORT_READ: &str = "index http://127.0.0.1:8091/page/2\nfollowed page 2";
+
+/// Serve HTTP on this job's loopback port `port`: a health path, an index that
+/// answers with the absolute URL of page 2 on [`SAME_PORT`], and that page.
+fn serve_pages(helper: &str, port: u16) {
+    let listener = TcpListener::bind(in_job(helper, port)).expect("the job's own port");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let mut r = BufReader::new(stream.try_clone().expect("clone"));
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                // Read the rest of the head, so the close below carries no
+                // reset for bytes left unread.
+                let mut header = String::new();
+                while r.read_line(&mut header).is_ok_and(|n| n > 2) {
+                    header.clear();
+                }
+                let (status, body) = match line.split_whitespace().nth(1) {
+                    Some("/healthz") => ("200 OK", "ready".to_owned()),
+                    Some("/") => ("200 OK", format!("http://127.0.0.1:{SAME_PORT}/page/2")),
+                    Some("/page/2") => ("200 OK", "page 2".to_owned()),
+                    _ => ("404 Not Found", String::new()),
+                };
+                let reply = format!(
+                    "HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+}
+
+/// W's GET of an absolute `http://127.0.0.1:<port>/<path>` URL, from inside its
+/// job. The reply's body, or why there is none.
+fn get_in_job(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or_else(|| format!("not a loopback URL: {url:?}"))?;
+    let (port, path) = rest.split_once('/').ok_or("a URL with no path")?;
+    let port: u16 = port.parse().map_err(|_| format!("no port in {url:?}"))?;
+    let to = in_job(W_HELPER, port);
+    let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(10))
+        .map_err(|e| format!("connect {to}: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    write!(s, "GET /{path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+        .map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).map_err(|e| e.to_string())?;
+    match reply.split_once("\r\n\r\n") {
+        Some((head, body)) if head.starts_with("HTTP/1.0 200 ") => Ok(body.to_owned()),
+        _ => Err(format!("{url} answered {reply:?}")),
+    }
+}
+
+fn publish(report: &Path, text: &str) {
+    let tmp = report.with_extension("tmp");
+    std::fs::write(&tmp, text).expect("write");
+    std::fs::rename(&tmp, report).expect("publish");
+}
+
+/// Service S: not a test. It listens on its own 127.0.0.1:8091.
+#[test]
+fn network_relay_same_port_service_helper() {
+    if std::env::var(SAME_PORT_RUN).as_deref() != Ok("1") {
+        return;
+    }
+    let report = PathBuf::from(std::env::var_os(SAME_PORT_REPORT).expect("the report"));
+    serve_pages(S_HELPER, SAME_PORT);
+    publish(&report.with_extension("serving"), "serving");
+    std::thread::sleep(Duration::from_secs(120));
+}
+
+/// Worker W: not a test. It reads S's index on 127.0.0.1:8091 inside its own
+/// job and follows the absolute URL the index answers with.
+#[test]
+fn network_relay_same_port_worker_helper() {
+    if std::env::var(SAME_PORT_RUN).as_deref() != Ok("1") {
+        return;
+    }
+    let report = PathBuf::from(std::env::var_os(SAME_PORT_REPORT).expect("the report"));
+    serve_pages(W_HELPER, W_HEALTH_PORT);
+    let index = get_in_job(&format!("http://127.0.0.1:{SAME_PORT}/"));
+    let followed = index.clone().and_then(|url| get_in_job(&url));
+    let word = |r: Result<String, String>| r.unwrap_or_else(|e| format!("failed: {e}"));
+    publish(
+        &report,
+        &format!("index {}\nfollowed {}", word(index), word(followed)),
+    );
+    std::thread::sleep(Duration::from_secs(120));
+}
+
+/// The relay table of the consumer finding's refusal a, with a health endpoint
+/// for each job's own server: egress `a` from job port 8091 to the host port
+/// `host`, and ingress `b` from that host port to job port 8091.
+fn same_port_table(host: u16) -> Value {
+    let endpoint = |name: &str, class: &str, listen: Option<u16>, to: Value| {
+        let mut e = json!({
+            "name": name, "class": class, "protocol": "tcp", "to": to,
+            "slots": 8, "max_buffer_bytes": 65_536,
+        });
+        if let Some(port) = listen {
+            e["listen_port"] = json!(port);
+        }
+        if class == "health" {
+            e["health_paths"] = json!(["/healthz"]);
+        }
+        e
+    };
+    let job = |port: u16| json!({"kind": "job_port", "port": port});
+    json!([
+        endpoint(
+            "a",
+            "queue",
+            Some(SAME_PORT),
+            json!({"kind": "addr", "addr": "127.0.0.1", "port": host}),
+        ),
+        endpoint("b", "ingress", Some(host), job(SAME_PORT)),
+        endpoint("s-health", "health", None, job(SAME_PORT)),
+        endpoint("w-health", "health", None, job(W_HEALTH_PORT)),
+    ])
+}
+
+/// The spec of S (granted `b`) or of W (granted `a`) over `base`.
+fn same_port_spec(
+    mut base: ServiceSpec,
+    program: &str,
+    helper: &str,
+    egress: &[&str],
+    ingress: &[&str],
+    health: u16,
+) -> ServiceSpec {
+    base.command = [
+        program,
+        "--exact",
+        helper,
+        "--nocapture",
+        "--test-threads=1",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    base.network = NetworkSpec {
+        egress: egress.iter().map(|s| s.to_string()).collect(),
+        ingress: ingress.iter().map(|s| s.to_string()).collect(),
+    };
+    base.readiness = Some(ReadinessProbe::Http {
+        port: health,
+        path: "/healthz".into(),
+    });
+    base
+}
+
+/// Create, prepare and activate `spec` as `service`, require it ready, and
+/// return once `done` exists.
+fn run_until(
+    client: &WireBackend<UnixTransport>,
+    request: &mut u64,
+    service: &str,
+    spec: ServiceSpec,
+    done: &Path,
+) {
+    let session = SessionId::parse(&uuid(950)).unwrap();
+    let mut submit = |generation: Option<u64>, inc: Option<&IncarnationId>, body: Mutation| {
+        *request += 1;
+        let mut e = envelope(&session, *request, generation, inc, body);
+        e.scope.service_id = ServiceId::parse(service).unwrap();
+        let op = client
+            .submit(&e)
+            .unwrap_or_else(|e| panic!("{service}: {e}"));
+        succeeded(&op).clone()
+    };
+    submit(None, None, Mutation::Create { spec });
+    let prepared = submit(Some(1), None, Mutation::Prepare);
+    let inc = IncarnationId::parse(prepared["incarnation"].as_str().unwrap()).unwrap();
+    let activated = submit(Some(1), Some(&inc), Mutation::Activate);
+    assert_eq!(
+        activated.pointer("/ready").and_then(Value::as_bool),
+        Some(true),
+        "{service} was not reported ready: {activated}"
+    );
+    wait_for_file(done, Duration::from_secs(30));
+}
+
+/// Job W granted `a` connects to 127.0.0.1:8091 inside its job and reads the
+/// reply of service S granted `b`, which listens on its own 127.0.0.1:8091.
+/// One grant that holds both is refused at create.
+///
+/// The launcher is the fixture, which unshares no network namespace, so each
+/// job's port space is the fixture's stand-in ([`port_space`]). The run with
+/// real namespaces is
+/// `grant_host_a_job_follows_another_services_absolute_url_on_the_same_port`.
+#[test]
+fn a_job_reaches_another_jobs_service_on_the_same_port() {
+    let tmp = tmpdir("same-port");
+    let dir = tmp.path();
+    let spaces = dir.join("ports");
+    std::fs::create_dir_all(&spaces).unwrap();
+    let mut t = table(9, 9, 9);
+    t.json = same_port_table(free_port()).to_string();
+    let report = dir.join("w.report");
+    let d = start_daemon(
+        dir,
+        &t,
+        &report,
+        &[
+            (PORTSPACE, spaces.to_str().unwrap()),
+            (SAME_PORT_RUN, "1"),
+            (SAME_PORT_REPORT, report.to_str().unwrap()),
+        ],
+    );
+    let c = d.client();
+    let exe = std::env::current_exe().unwrap();
+    let program = exe.to_str().unwrap();
+    let base = || spec(&t, &[], &[], None);
+
+    let crossed = same_port_spec(base(), program, W_HELPER, &["a"], &["b"], W_HEALTH_PORT);
+    let mut e = envelope(
+        &SessionId::parse(&uuid(950)).unwrap(),
+        1,
+        None,
+        None,
+        Mutation::Create { spec: crossed },
+    );
+    e.scope.service_id = ServiceId::parse(SAME_PORT_W).unwrap();
+    let refusal = c.submit(&e).expect_err("a crossed grant").to_string();
+    for word in [relay::HOST_UNSUPPORTED, "8091", "\"a\"", "\"b\""] {
+        assert!(refusal.contains(word), "{word} is not named: {refusal}");
+    }
+
+    let mut request = 1;
+    run_until(
+        &c,
+        &mut request,
+        SAME_PORT_S,
+        same_port_spec(base(), program, S_HELPER, &[], &["b"], SAME_PORT),
+        &report.with_extension("serving"),
+    );
+    run_until(
+        &c,
+        &mut request,
+        SAME_PORT_W,
+        same_port_spec(base(), program, W_HELPER, &["a"], &[], W_HEALTH_PORT),
+        &report,
+    );
+    assert_eq!(
+        wait_for_file(&report, Duration::from_secs(1)),
+        SAME_PORT_READ
+    );
+    // Each job was given job port 8091 by the daemon, on a port space of its own.
+    let space = |helper: &str| in_job_under(&spaces, helper, SAME_PORT);
+    assert_ne!(space(S_HELPER), space(W_HELPER));
+}
+
+/// The port the fixture stood job port `port` of `helper` on, under `spaces`.
+fn in_job_under(spaces: &Path, helper: &str, port: u16) -> String {
+    std::fs::read_to_string(spaces.join(helper))
+        .expect("the port space")
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{port} ")).map(str::to_owned))
+        .unwrap_or_else(|| panic!("{helper} was given no job port {port}"))
 }
 
 // ---- the defeat runs --------------------------------------------------------
@@ -2522,7 +2852,7 @@ fn defeat_run_caller_selected_destinations_reach_the_endpoint_canary() {
         "defeat-dest-off",
         defeat_table(db.port, canary.port),
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2555,7 +2885,7 @@ fn defeat_run_caller_selected_destinations_reach_the_endpoint_canary() {
         "defeat-dest-on",
         defeat_table(db.port, canary.port),
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2593,7 +2923,7 @@ fn defeat_run_a_leaked_relay_control_descriptor_reaches_the_endpoint_canary() {
         "defeat-leak-off",
         defeat_table(db.port, canary.port),
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2634,7 +2964,7 @@ fn defeat_run_a_leaked_relay_control_descriptor_reaches_the_endpoint_canary() {
         "defeat-leak-on",
         defeat_table(db.port, canary.port),
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2676,7 +3006,7 @@ fn defeat_run_without_endpoint_binding_one_slot_reaches_every_endpoint() {
         "defeat-bind-on",
         defeat_table(db.port, canary.port),
         &["app-db", "admin-canary"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2702,7 +3032,7 @@ fn defeat_run_without_endpoint_binding_one_slot_reaches_every_endpoint() {
         "defeat-bind-off",
         defeat_table(db.port, canary2.port),
         &["app-db", "admin-canary"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2732,7 +3062,7 @@ fn defeat_run_without_the_expiry_check_a_revoked_grant_keeps_carrying() {
         "defeat-expiry-on",
         vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2760,7 +3090,7 @@ fn defeat_run_without_the_expiry_check_a_revoked_grant_keeps_carrying() {
         "defeat-expiry-off",
         vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
         &["app-db"],
-        false,
+        None,
         Arc::new(SystemResolver),
         60_000,
         None,
@@ -2831,7 +3161,7 @@ fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
         incarnation: "inc-grant-relay".to_owned(),
         declarations: Arc::new(Declarations::load(decls).expect("the table")),
         granted: vec!["app-db".to_owned()],
-        health: false,
+        health: None,
         expires_unix_ms: clock.now_ms() + 120_000,
         clock,
         resolver: Arc::new(SystemResolver),
@@ -2937,4 +3267,173 @@ fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
     );
     assert!(canary.untouched(), "{:?}", canary.lines());
     pairs.relay.close();
+}
+
+/// A running shipped `fastenv serve`, killed on drop with its reserved cgroup
+/// root removed.
+struct Serve {
+    child: Child,
+    cgroup_root: PathBuf,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir(&self.cgroup_root);
+    }
+}
+
+/// The grant-tier run: the shipped `fastenv serve` with the installed
+/// `fastenv-ns` runs service S granted `b` and worker W granted `a`, each in its
+/// own loopback-only network namespace. W's HTTP GET of the absolute URL S
+/// returns, `http://127.0.0.1:8091/page/2`, gets page 2.
+///
+/// It runs only with FASTENV_HOST_GRANT=1 on a grant host, in a delegated cgroup
+/// (`ci/not-run-in-ci.tsv` lists it with the reason). Otherwise it reports
+/// itself not run. With the variable set, a missing prerequisite fails it.
+#[test]
+fn grant_host_a_job_follows_another_services_absolute_url_on_the_same_port() {
+    let test = "grant_host_a_job_follows_another_services_absolute_url_on_the_same_port";
+    if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
+        eprintln!("not run: {test}: {GRANT_REASON}");
+        return;
+    }
+    let probe = fastenv::grant::probe();
+    assert!(
+        probe.is_ok(),
+        "FASTENV_HOST_GRANT=1, yet the probe refuses: {}",
+        probe.unwrap_err()
+    );
+    let tmp = tmpdir("grant-same-port");
+    let dir = tmp.path();
+    let (peer, workspace) = (dir.join("peer"), dir.join("ws"));
+    std::fs::create_dir_all(&peer).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    // Both jobs run this test binary again, bound read-only into their root.
+    std::fs::copy(std::env::current_exe().unwrap(), peer.join("network_relay"))
+        .expect("copy this test binary");
+    let mut host_binds = vec![json!({"source": peer, "target": "/peer"})];
+    for top in ["/usr", "/bin", "/lib", "/lib64"] {
+        if Path::new(top).exists() {
+            host_binds.push(json!({"source": top, "target": top}));
+        }
+    }
+    let config = json!({
+        "state_dir": dir.join("op"),
+        "workspace": workspace,
+        "host_binds": host_binds,
+        "cgroup_root": format!("fe-nr-same-port-{}", std::process::id()),
+        "relay": same_port_table(free_port()),
+        "controllers": {"deployer": {
+            "ops": ["capabilities", "status", "operation", "create", "prepare", "activate",
+                    "stop", "remove"],
+            "deployments": [DEPLOYMENT], "services": [SAME_PORT_S, SAME_PORT_W],
+            "images": [digest()], "endpoints": ["a", "b"], "tiers": ["grant"],
+            "profiles": ["native-worker"],
+            "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                         "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+        }},
+    });
+    let config_path = dir.join("op.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let parsed =
+        fastenv::wire_serve::OperatorConfig::parse(&config.to_string()).expect("the operator file");
+    let placement = match fastenv::wire_serve::placement_for(&parsed) {
+        Ok(p) => p,
+        // Only a run with FASTENV_HOST_GRANT=1 reaches here.
+        Err(e) => panic!("not run: {test}: needs named prerequisites: {}", e.0),
+    };
+
+    let v1 = dir.join("v1.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+        .arg("serve")
+        .arg("--wire-config")
+        .arg(&config_path)
+        .arg("--wire-socket")
+        .arg(&v1)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start fastenv serve");
+    let mut serve = Serve {
+        child,
+        cgroup_root: placement.root,
+    };
+    let operator = fastenv::wire_serve::operator_socket(&parsed);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(operator.exists() && v1.exists()) {
+        let exited = serve.child.try_wait().unwrap();
+        assert!(exited.is_none(), "fastenv serve exited {exited:?}");
+        assert!(Instant::now() < deadline, "fastenv serve opened no socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Recovery marks the authority ready a moment after the sockets open.
+    std::thread::sleep(Duration::from_millis(500));
+    let token =
+        fastenv::watcher_token::request_enroll(&operator, "deployer", std::process::id(), None)
+            .expect("enroll this process");
+    let client = WireBackend::connect_with_token(
+        UnixTransport::connect(&v1).expect("connect"),
+        &[1],
+        token.token.expose(),
+    )
+    .expect("negotiate");
+
+    let report = workspace.join("w.report");
+    let t = table(9, 9, 9);
+    let job = |helper: &str, egress: &[&str], ingress: &[&str], health: u16| {
+        let mut spec = same_port_spec(
+            spec(&t, &[], &[], None),
+            "/peer/network_relay",
+            helper,
+            egress,
+            ingress,
+            health,
+        );
+        spec.env = [
+            (SAME_PORT_RUN, "1"),
+            (SAME_PORT_REPORT, "/workspace/w.report"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into_iter()
+        .collect();
+        spec
+    };
+    let mut request = 0;
+    run_until(
+        &client,
+        &mut request,
+        SAME_PORT_S,
+        job(S_HELPER, &[], &["b"], SAME_PORT),
+        &report.with_extension("serving"),
+    );
+    run_until(
+        &client,
+        &mut request,
+        SAME_PORT_W,
+        job(W_HELPER, &["a"], &[], W_HEALTH_PORT),
+        &report,
+    );
+    assert_eq!(
+        wait_for_file(&report, Duration::from_secs(1)),
+        SAME_PORT_READ
+    );
+
+    // Stop both jobs, so none outlives the daemon.
+    let session = SessionId::parse(&uuid(950)).unwrap();
+    for service in [SAME_PORT_W, SAME_PORT_S] {
+        let scope = Scope {
+            deployment_id: DeploymentId::parse(DEPLOYMENT).unwrap(),
+            service_id: ServiceId::parse(service).unwrap(),
+        };
+        let inc = client.snapshot(&scope).expect("snapshot").services[0]
+            .incarnation
+            .clone();
+        for body in [Mutation::Stop { grace_secs: 2 }, Mutation::Remove] {
+            request += 1;
+            let mut e = envelope(&session, request, Some(1), inc.as_ref(), body);
+            e.scope = scope.clone();
+            succeeded(&client.submit(&e).expect("stop and remove"));
+        }
+    }
 }

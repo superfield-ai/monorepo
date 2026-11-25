@@ -1984,6 +1984,12 @@ impl Server {
         if let Err(r) = self.caps.admit(env) {
             return refusal_reply(&r);
         }
+        // The endpoints one incarnation holds must fit one network namespace.
+        if let Mutation::Create { spec } | Mutation::Replace { spec } = &env.body {
+            if let Err(r) = self.admit_relay_grant(spec) {
+                return refusal_reply(&r);
+            }
+        }
         // A spec's env and files reach the job or the spec is refused here, by field, before any side
         // effect. The server never accepts a field it would drop.
         if let Mutation::Create { spec } | Mutation::Replace { spec } = &env.body {
@@ -2521,6 +2527,14 @@ impl Server {
         })
     }
 
+    /// The endpoints `spec` names, with its health endpoint, are ones one job may hold together
+    /// (`relay::Declarations::admit_grant`). A daemon with no table refuses at prepare.
+    fn admit_relay_grant(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        self.cfg.relay.as_deref().map_or(Ok(()), |table| {
+            table.admit_grant(&relay_granted(spec), readiness_port(spec))
+        })
+    }
+
     /// Make every pair this incarnation's spec is granted, charged to the
     /// ledger, before the launcher starts the job. `Ok(None)` is a daemon with
     /// no relay table, or a spec that named no endpoint: the job gets loopback
@@ -2548,12 +2562,11 @@ impl Server {
         // Asked again at prepare: a spec journaled under a newer launcher gets no pair from an
         // older one.
         self.admit_ingress_classes(spec)?;
-        let mut granted: Vec<String> = spec.network.egress.clone();
-        granted.extend(spec.network.ingress.iter().cloned());
-        // Readiness is the daemon's own, so the health endpoints are granted
-        // to the daemon and never to the spec.
-        let health = spec.readiness.is_some();
-        if granted.is_empty() && !health {
+        let granted = relay_granted(spec);
+        // Readiness is the daemon's own, so the health endpoint on its port is
+        // granted to the daemon and never to the spec.
+        let health = readiness_port(spec);
+        if granted.is_empty() && health.is_none() {
             return Ok(None);
         }
         let clock: Arc<dyn crate::journal::Clock> = Arc::new(crate::journal::SystemClock);
@@ -4565,6 +4578,26 @@ pub const DEFAULT_FILE_MODE: u32 = 0o400;
 /// The top-level directories a delivered file may not name. The launcher mounts `/proc`, `/dev` and
 /// `/tmp` after the files, which would hide a file there, and `/sys` is never the job's.
 const FILE_PATH_RESERVED: [&str; 4] = ["proc", "sys", "dev", "tmp"];
+
+/// The relay endpoints a spec names.
+fn relay_granted(spec: &ServiceSpec) -> Vec<String> {
+    let network = &spec.network;
+    network
+        .egress
+        .iter()
+        .chain(&network.ingress)
+        .cloned()
+        .collect()
+}
+
+/// The job port a spec's readiness probe connects to. An exec probe has none.
+fn readiness_port(spec: &ServiceSpec) -> Option<u16> {
+    match spec.readiness.as_ref()? {
+        crate::backend::ReadinessProbe::Tcp { port }
+        | crate::backend::ReadinessProbe::Http { port, .. } => Some(*port),
+        crate::backend::ReadinessProbe::Exec { .. } => None,
+    }
+}
 
 /// A `datagram_ingress` endpoint needs a relay agent that serves the class, which a launcher says by
 /// listing `relay-datagram-ingress`. Any other name passes: the shared admission rule judges it.
