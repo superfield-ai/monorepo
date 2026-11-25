@@ -22,11 +22,22 @@
 // melt crate (redesign-architecture.md, M-1). All of this file is
 // developer-host (advisory) evidence.
 //
-// Defeat runs, at the end of this file:
+// Defeat runs of the egress class:
 //   - `defeat_run_without_destination_binding_a_caller_chosen_peer_reaches_the_canary`
 //     honours a peer the job named in its open frame.
 //   - `defeat_run_without_a_flow_budget_the_budget_check_fails` stops
 //     enforcing packet size, packet count and idle time.
+//
+// The `datagram_ingress` class (feature `fastenv-relay-carries-quic-into-a-job`), at the end of
+// this file: host loopback clients into a job's UDP port, one flow per client, with the real
+// relay agent as its own process (the fixture launcher's half), and a real QUIC handshake in the
+// test of its defeat run. Its defeat runs are
+// `defeat_run_one_job_socket_for_every_flow_breaks_the_second_handshake` and
+// `defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result`. The one grant-tier test,
+// `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job`, needs a
+// grant host whose installed launcher lists `relay-datagram-ingress`. Without FASTENV_HOST_GRANT=1
+// it says `not run:` and passes. With it, a missing prerequisite fails the test. It has not run
+// on a grant host: feature `fastenv-relay-quic-grant-host-proof` owns that run.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -1086,4 +1097,1037 @@ fn defeat_run_without_a_flow_budget_the_budget_check_fails() {
         v.iter().any(|s| s.contains("idle")),
         "the idle bound still held: {v:?}"
     );
+}
+
+// ---- datagram ingress: host loopback into the job ------------------------------
+
+/// A `datagram_ingress` declaration: host loopback `listen` into the job's UDP port.
+fn ingress_decl(name: &str, job_port: u16, max_flows: u32, b: &Bounds) -> Declared {
+    Declared {
+        name: name.to_owned(),
+        class: Class::DatagramIngress,
+        protocol: "quic".to_owned(),
+        listen_port: Some(free_udp_port()),
+        to: Target::JobDatagram {
+            port: job_port,
+            max_packet_bytes: b.max_packet_bytes,
+            max_packets: b.max_packets,
+            idle_timeout_ms: b.idle_timeout_ms,
+            max_flows,
+        },
+        slots: max_flows,
+        max_buffer_bytes: 64 << 10,
+        health_paths: vec![],
+    }
+}
+
+/// A relay serving one datagram ingress, with the real agent as its own process holding the job's
+/// ends, as the fixture launcher leaves them. The agent shares the host's network namespace, so the
+/// "job's" port is a loopback port of this host.
+struct Inbound {
+    pairs: Pairs,
+    /// The host address clients send to.
+    to: SocketAddr,
+    agent: u32,
+}
+
+impl Inbound {
+    fn start(tag: &str, d: Declared, o: Opts) -> Inbound {
+        let name = d.name.clone();
+        let mut pairs = setup(tag, vec![d], &[&name], o).unwrap();
+        let to = pairs.relay.ingress_addrs()[&name];
+        let ends = std::mem::take(&mut pairs.job_ends);
+        let agent = start_relay_agent(&ends, &pairs.agent);
+        drop(ends);
+        Inbound { pairs, to, agent }
+    }
+
+    fn stats(&self) -> relay::Stats {
+        self.pairs.relay.stats()
+    }
+
+    fn dropped(&self, why: &str) -> u64 {
+        self.stats().packets_dropped.get(why).copied().unwrap_or(0)
+    }
+
+    fn ended(&self, why: &str) -> u64 {
+        self.stats().flow_ends.get(why).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for Inbound {
+    fn drop(&mut self) {
+        self.pairs.relay.close();
+        // SAFETY: a kill and a reap of the exact pid this test started.
+        unsafe {
+            libc::kill(self.agent as i32, libc::SIGKILL);
+            libc::waitpid(self.agent as i32, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// A host client: one UDP socket, so one source address.
+fn host_client() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+/// The next packet a client receives within `within`, with its source.
+fn client_recv(c: &UdpSocket, within: Duration) -> Option<(Vec<u8>, SocketAddr)> {
+    c.set_read_timeout(Some(within)).unwrap();
+    let mut buf = [0u8; 4_096];
+    c.recv_from(&mut buf)
+        .ok()
+        .map(|(n, from)| (buf[..n].to_vec(), from))
+}
+
+/// Send `packet` and require its echo back from the declared host address.
+fn exchange(c: &UdpSocket, to: SocketAddr, packet: &[u8]) {
+    c.send_to(packet, to).unwrap();
+    assert_eq!(
+        client_recv(c, Duration::from_secs(5)),
+        Some((packet.to_vec(), to)),
+        "{}",
+        String::from_utf8_lossy(packet)
+    );
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn distinct(addrs: &[SocketAddr]) -> BTreeSet<SocketAddr> {
+    addrs.iter().copied().collect()
+}
+
+/// Three host clients each hold a flow to an echo server on the job's UDP port: each reply reaches
+/// its own client only, and the server sees one source port per client.
+#[test]
+fn three_clients_reach_a_job_udp_server_as_three_flows() {
+    let server = UdpPeer::start(true);
+    let r = Inbound::start(
+        "in-three",
+        ingress_decl("in", server.addr.port(), 3, &WIDE),
+        Opts::default(),
+    );
+    let clients = [host_client(), host_client(), host_client()];
+    for round in 0..3 {
+        // All three send before any of them reads, so a crossed reply has somewhere to land.
+        for (i, c) in clients.iter().enumerate() {
+            c.send_to(format!("client-{i}-{round}").as_bytes(), r.to)
+                .unwrap();
+        }
+        for (i, c) in clients.iter().enumerate() {
+            assert_eq!(
+                client_recv(c, Duration::from_secs(5)),
+                Some((format!("client-{i}-{round}").into_bytes(), r.to))
+            );
+        }
+    }
+    for c in &clients {
+        assert_eq!(client_recv(c, Duration::from_millis(200)), None);
+    }
+    assert_eq!(server.packets().len(), 9);
+    let sources = distinct(&server.senders());
+    assert_eq!(sources.len(), 3, "one source port per client: {sources:?}");
+    // Each client's packets kept one source port for the whole flow.
+    for i in 0..3 {
+        let mine: Vec<SocketAddr> = server
+            .record
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.starts_with(format!("client-{i}-").as_bytes()))
+            .map(|(a, _)| *a)
+            .collect();
+        assert_eq!(distinct(&mine).len(), 1, "client {i}: {mine:?}");
+    }
+    let st = r.stats();
+    assert_eq!((st.opened, st.live), (3, 3), "{st:?}");
+    assert_eq!((st.packets_to_job, st.packets_to_destination), (9, 9));
+    assert_eq!(r.pairs.relay.live_pairs(), 3);
+}
+
+/// With `max_flows` 2 a third client gets no answer and is counted `flows-busy`. Once one flow ends
+/// `flow-idle`, its pair carries the third client's next packet.
+#[test]
+fn a_flow_past_max_flows_waits_for_an_ended_flow() {
+    let server = UdpPeer::start(true);
+    let idle = Bounds {
+        idle_timeout_ms: 1_000,
+        ..WIDE
+    };
+    let r = Inbound::start(
+        "in-busy",
+        ingress_decl("in", server.addr.port(), 2, &idle),
+        Opts::default(),
+    );
+    let (a, b, c) = (host_client(), host_client(), host_client());
+    exchange(&a, r.to, b"a-1");
+    exchange(&b, r.to, b"b-1");
+    c.send_to(b"c-refused", r.to).unwrap();
+    assert_eq!(client_recv(&c, Duration::from_millis(300)), None);
+    assert_eq!(r.dropped(relay::FLOWS_BUSY), 1);
+    assert_eq!(distinct(&server.senders()).len(), 2);
+
+    // `a` goes quiet and `b` keeps talking, so exactly `a`'s flow ends.
+    wait_until("one idle flow", || {
+        exchange(&b, r.to, b"b-keep");
+        std::thread::sleep(Duration::from_millis(50));
+        r.ended(relay::FLOW_IDLE) == 1
+    });
+    // The agent's answer to the end gives the pair back.
+    std::thread::sleep(Duration::from_millis(100));
+    exchange(&c, r.to, b"c-carried");
+    exchange(&b, r.to, b"b-after");
+    assert_eq!(r.ended(relay::FLOW_IDLE), 1);
+    assert_eq!(r.dropped(relay::FLOWS_BUSY), 1);
+    assert!(!server.packets().iter().any(|p| p == b"c-refused"));
+    assert_eq!(
+        distinct(&server.senders()).len(),
+        3,
+        "a new flow, a new port"
+    );
+}
+
+/// A flow that spends its packets ends by name, its pair takes the next new flow, and a reply the
+/// job sends late to the ended flow reaches no later client.
+#[test]
+fn a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses() {
+    let server = UdpPeer::start(false);
+    let two = Bounds {
+        max_packets: 2,
+        ..WIDE
+    };
+    let r = Inbound::start(
+        "in-spent",
+        ingress_decl("in", server.addr.port(), 1, &two),
+        Opts::default(),
+    );
+    let (a, b) = (host_client(), host_client());
+    a.send_to(b"a-1", r.to).unwrap();
+    a.send_to(b"a-2", r.to).unwrap();
+    assert!(server.wait_for(2, Duration::from_secs(5)));
+    a.send_to(b"a-3", r.to).unwrap();
+    wait_until("the spent flow to end", || {
+        r.ended(relay::FLOW_PACKETS_EXHAUSTED) == 1
+    });
+    let old = server.senders()[0];
+    server.sock.send_to(b"late-for-a", old).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    b.send_to(b"b-1", r.to).unwrap();
+    assert!(server.wait_for(3, Duration::from_secs(5)));
+    assert_eq!(server.packets()[2], b"b-1".to_vec());
+    let new = server.senders()[2];
+    assert_ne!(old, new, "the next flow has its own socket");
+    server.sock.send_to(b"for-b", new).unwrap();
+    assert_eq!(
+        client_recv(&b, Duration::from_secs(5)),
+        Some((b"for-b".to_vec(), r.to))
+    );
+    assert_eq!(client_recv(&a, Duration::from_millis(200)), None);
+}
+
+/// Revocation ends every live flow, and the next packet from any client, old or new, is dropped,
+/// counted `flow-revoked` and never reaches the job.
+#[test]
+fn revocation_ends_every_inbound_flow() {
+    let server = UdpPeer::start(true);
+    let r = Inbound::start(
+        "in-revoke",
+        ingress_decl("in", server.addr.port(), 4, &WIDE),
+        Opts::default(),
+    );
+    let live = [host_client(), host_client(), host_client()];
+    for (i, c) in live.iter().enumerate() {
+        exchange(c, r.to, format!("before-{i}").as_bytes());
+    }
+    assert_eq!(r.pairs.relay.live_pairs(), 3);
+    r.pairs.relay.revoke();
+    wait_until("every flow to end", || r.ended(relay::FLOW_REVOKED) == 3);
+    assert_eq!(r.pairs.relay.live_pairs(), 0);
+    assert_eq!(r.stats().live, 0);
+    // The three old clients and one that never had a flow.
+    let newcomer = host_client();
+    let all: Vec<&UdpSocket> = live.iter().chain([&newcomer]).collect();
+    for c in &all {
+        c.send_to(b"after-revocation", r.to).unwrap();
+    }
+    wait_until("the drops to be counted", || {
+        r.dropped(relay::FLOW_REVOKED) == 4
+    });
+    for c in &all {
+        assert_eq!(client_recv(c, Duration::from_millis(100)), None);
+    }
+    assert!(!server.packets().iter().any(|p| p == b"after-revocation"));
+    assert_eq!(server.packets().len(), 3);
+}
+
+/// A packet over `max_packet_bytes` is dropped whole in both directions and counted
+/// `flow-packet-too-large`, and the flow goes on carrying packets within the bound.
+#[test]
+fn an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on() {
+    let server = UdpPeer::start(false);
+    let narrow = Bounds {
+        max_packet_bytes: 1_200,
+        ..WIDE
+    };
+    let r = Inbound::start(
+        "in-size",
+        ingress_decl("in", server.addr.port(), 1, &narrow),
+        Opts::default(),
+    );
+    let client = host_client();
+    let full = vec![b'f'; 1_200];
+    client.send_to(&full, r.to).unwrap();
+    assert!(server.wait_for(1, Duration::from_secs(5)));
+    let flow = server.senders()[0];
+
+    // Host to job: one byte over.
+    client.send_to(&[b'h'; 1_201], r.to).unwrap();
+    wait_until("the oversized host packet to be counted", || {
+        r.dropped(relay::FLOW_PACKET_TOO_LARGE) == 1
+    });
+    // Job to host: one byte over.
+    server.sock.send_to(&[b'j'; 1_201], flow).unwrap();
+    wait_until("the oversized job reply to be counted", || {
+        r.dropped(relay::FLOW_PACKET_TOO_LARGE) == 2
+    });
+    assert_eq!(client_recv(&client, Duration::from_millis(200)), None);
+
+    // The same flow still carries both ways.
+    client.send_to(b"normal", r.to).unwrap();
+    assert!(server.wait_for(2, Duration::from_secs(5)));
+    server.sock.send_to(&full, flow).unwrap();
+    assert_eq!(
+        client_recv(&client, Duration::from_secs(5)),
+        Some((full.clone(), r.to))
+    );
+    assert_eq!(server.packets(), vec![full, b"normal".to_vec()]);
+    assert_eq!(server.senders()[1], flow);
+    assert_eq!(r.dropped(relay::FLOW_PACKET_TOO_LARGE), 2);
+    let st = r.stats();
+    assert_eq!((st.opened, st.live), (1, 1), "{st:?}");
+}
+
+/// A pair the agent does not read holds no more than the endpoint's buffer past what the socket
+/// takes: later packets are dropped and counted `flow-pair-full`, and every frame on the pair is
+/// whole. The test holds the job's end itself and reads nothing until the pair is full.
+#[test]
+fn a_full_pair_drops_whole_packets_and_counts_them() {
+    let d = ingress_decl("in", 9, 1, &WIDE);
+    let p = setup("in-full", vec![d], &["in"], Opts::default()).unwrap();
+    let to = p.relay.ingress_addrs()["in"];
+    let client = host_client();
+    let packet = vec![b'p'; 1_200];
+    let full = || {
+        let dropped = p.relay.stats().packets_dropped;
+        dropped.get(relay::FLOW_PAIR_FULL).copied().unwrap_or(0)
+    };
+    wait_until("the pair to fill", || {
+        client.send_to(&packet, to).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        full() > 0
+    });
+
+    // Read what the daemon wrote: the open frame, then whole packets only.
+    let fd = p.job_ends[0].as_raw_fd();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 65_536];
+    while job::recv(fd, &mut chunk, Duration::from_millis(300))
+        .map(|n| bytes.extend_from_slice(&chunk[..n]))
+        .is_ok()
+    {}
+    let mut frames = Vec::new();
+    let mut rest = &bytes[..];
+    while !rest.is_empty() {
+        let len = u16::from_be_bytes([rest[1], rest[2]]) as usize;
+        frames.push((rest[0], &rest[3..3 + len]));
+        rest = &rest[3 + len..];
+    }
+    assert!(frames.len() > 1, "{} frames", frames.len());
+    assert_eq!(frames[0].0, 2, "the open frame comes first");
+    assert!(frames[1..]
+        .iter()
+        .all(|(kind, body)| *kind == 0 && *body == &packet[..]));
+    assert_eq!(p.relay.stats().live, 1, "the flow goes on");
+    p.relay.close();
+}
+
+/// A job whose agent is gone ends its live flow `flow-job-closed`, counted as a gone agent, and a
+/// later packet is carried nowhere.
+#[test]
+fn a_gone_agent_ends_its_inbound_flow_as_job_closed() {
+    let server = UdpPeer::start(true);
+    let r = Inbound::start(
+        "in-gone",
+        ingress_decl("in", server.addr.port(), 1, &WIDE),
+        Opts::default(),
+    );
+    let client = host_client();
+    exchange(&client, r.to, b"before");
+    // SAFETY: a kill of the exact pid this test started. `Inbound`'s drop reaps it.
+    unsafe { libc::kill(r.agent as i32, libc::SIGKILL) };
+    wait_until("the flow to end", || r.ended(relay::FLOW_JOB_CLOSED) == 1);
+    assert_eq!(r.stats().live, 0);
+    assert_eq!(r.pairs.relay.live_pairs(), 0);
+    assert_eq!(r.pairs.relay.agent_gone(), 1);
+    client.send_to(b"after", r.to).unwrap();
+    wait_until("the later packet to be counted", || {
+        r.dropped(relay::FLOWS_BUSY) == 1
+    });
+    assert_eq!(client_recv(&client, Duration::from_millis(200)), None);
+    assert_eq!(server.packets(), vec![b"before".to_vec()]);
+}
+
+// ---- datagram ingress: the launcher feature ------------------------------------
+
+/// A launcher that answers only the question the capability report and a create ask. Nothing here
+/// prepares a job.
+struct FeatureLauncher {
+    serves: bool,
+}
+
+impl fastenv::launcher::barrier::HoldLauncher for FeatureLauncher {
+    fn name(&self) -> String {
+        "feature-launcher".into()
+    }
+    fn sentinel(&self, tag: &str) -> (String, PathBuf) {
+        (tag.to_owned(), PathBuf::from(tag))
+    }
+    fn prepare(
+        &self,
+        _argv: &[String],
+        _barrier: OwnedFd,
+    ) -> std::io::Result<fastenv::launcher::barrier::Held> {
+        Err(std::io::Error::other("this launcher starts no job"))
+    }
+    fn serves_datagram_ingress(&self) -> bool {
+        self.serves
+    }
+}
+
+/// A server whose launcher does not list `relay-datagram-ingress` advertises no such endpoint and
+/// refuses a spec that names one as unsupported, by name. A launcher that lists it is advertised.
+#[test]
+fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported() {
+    use fastenv::backend::Mutation;
+    use fastenv::socket_grant::{Enrollment, Grant, Peer};
+    use fastenv::wire_server;
+    use std::io::{BufRead, BufReader, Write};
+
+    assert!(fastenv::ns::FEATURES
+        .split_whitespace()
+        .any(|f| f == "relay-datagram-ingress"));
+    let boot = fastenv::launcher::barrier::host_boot_id().unwrap();
+    for serves in [false, true] {
+        let tmp = tmpdir("feature");
+        let dir = tmp.path();
+        let host = fastenv::wire_server::fixture::Host::new(&dir.join("host")).expect("host");
+        let mut cfg = wire_server::Config::new(
+            dir.join("state"),
+            &boot,
+            host.cgroup_root().to_path_buf(),
+            &host.reported_root(),
+        );
+        cfg.relay = Some(Arc::new(
+            Declarations::load(vec![ingress_decl("queue-in", 7_443, 2, &WIDE)]).unwrap(),
+        ));
+        let server = wire_server::Server::open(
+            cfg,
+            Arc::new(FeatureLauncher { serves }),
+            Box::new(host.probe()),
+        )
+        .expect("open the server");
+        assert_eq!(
+            server.capabilities().ingress_endpoints,
+            if serves {
+                vec!["queue-in".to_owned()]
+            } else {
+                Vec::new()
+            }
+        );
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let pid = std::process::id();
+        let seen = fastenv::recovery::observe_proc(std::path::Path::new("/proc"), pid)
+            .unwrap()
+            .unwrap();
+        let peer = Peer {
+            uid,
+            pid,
+            start_time: seen.start_time,
+            cgroup: seen.cgroup,
+        };
+        server
+            .authority()
+            .enroll(Enrollment::controller("caller", &peer, &boot))
+            .expect("enroll");
+        let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let grant = Grant {
+            ops: set(&["capabilities", "create"]),
+            deployments: set(&["shop"]),
+            services: set(&["queue"]),
+            images: set(&[&digest]),
+            endpoints: set(&["queue-in"]),
+            mounts: BTreeSet::new(),
+            tiers: set(&["grant"]),
+            profiles: set(&["native-worker"]),
+            ceilings: [
+                ("memory_bytes", 1u64 << 40),
+                ("cpus", 8_000),
+                ("pids", 4_096),
+                ("disk_bytes", 1 << 40),
+                ("wall_clock_secs", 86_400),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+            mutation_budget: None,
+        };
+        let token = server
+            .authority()
+            .issue_root("caller", "job-ingress", grant, None, None)
+            .expect("a token");
+        // Named through the open directory, so the path stays under the unix socket limit however
+        // long HOME is.
+        let held = std::fs::File::open(dir).expect("the directory");
+        let sock = PathBuf::from(format!("/proc/self/fd/{}/s", held.as_raw_fd()));
+        let listener = fastenv::service::bind(&sock).expect("bind");
+        let serving = Arc::clone(&server);
+        std::thread::spawn(move || {
+            let _ = serving.serve(listener);
+        });
+        let spec = wire_spec(&digest, &["/bin/true"], &[], &["queue-in"]);
+        let create = serde_json::json!({
+            "protocol": 1,
+            "session": "00000000-0000-4000-8000-000000000001",
+            "request": "00000000-0000-4000-8000-000000000002",
+            "scope": {"deployment_id": "shop", "service_id": "queue"},
+            "body": serde_json::to_value(Mutation::Create { spec }).unwrap(),
+            "token": token.token.expose(),
+        });
+        let stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
+        let mut w = stream.try_clone().unwrap();
+        writeln!(w, "{create}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .expect("a reply");
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if serves {
+            assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
+        } else {
+            let r = &reply["error"]["refusal"];
+            assert_eq!(r["field"], "network.ingress", "{reply}");
+            assert_eq!(r["missing_capability"], "relay-datagram-ingress", "{reply}");
+            let why = r["reason"].as_str().unwrap_or_default();
+            assert!(why.contains("\"queue-in\" is unsupported"), "{reply}");
+        }
+    }
+}
+
+/// A bounded spec for a job of the version 1 server.
+fn wire_spec(
+    digest: &str,
+    command: &[&str],
+    egress: &[&str],
+    ingress: &[&str],
+) -> fastenv::backend::ServiceSpec {
+    use fastenv::backend::{Credentials, ImageRef, Limits, NetworkSpec, ServiceSpec};
+    ServiceSpec {
+        image: ImageRef {
+            repository: "acme/queue".into(),
+            digest: digest.to_owned(),
+        },
+        command: command.iter().map(|s| s.to_string()).collect(),
+        env: Default::default(),
+        network: NetworkSpec {
+            egress: egress.iter().map(|s| s.to_string()).collect(),
+            ingress: ingress.iter().map(|s| s.to_string()).collect(),
+        },
+        limits: Limits {
+            memory_bytes: Some(1 << 28),
+            cpus: Some(1.0),
+            pids: Some(64),
+            disk_bytes: Some(64 << 20),
+            wall_clock_secs: Some(0),
+        },
+        tier: "grant".into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
+        incarnation_env: None,
+    }
+}
+
+// ---- datagram ingress: defeat runs ----------------------------------------------
+
+/// A QUIC server on loopback that answers one stream per request, and the roots that trust it.
+/// Real QUIC and real TLS (`quinn`, `rustls`); `runtime` drives it.
+fn quic_server(
+    runtime: &tokio::runtime::Runtime,
+) -> (SocketAddr, quinn::ClientConfig, quinn::Endpoint) {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let signed = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = signed.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der()));
+    let server = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    let endpoint = runtime.block_on(async {
+        quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+    });
+    let accepting = endpoint.clone();
+    runtime.spawn(async move {
+        while let Some(incoming) = accepting.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let Ok(body) = recv.read_to_end(1 << 10).await else {
+                        return;
+                    };
+                    let _ = send.write_all(&body).await;
+                    let _ = send.finish();
+                }
+            });
+        }
+    });
+    (endpoint.local_addr().unwrap(), client, endpoint)
+}
+
+/// How long one QUIC handshake and request may take on loopback.
+const QUIC_WITHIN: Duration = Duration::from_secs(4);
+
+/// One QUIC client of its own socket: a handshake, then one request. The connection is returned so
+/// that its flow stays in use while the next client connects.
+fn quic_call(
+    runtime: &tokio::runtime::Runtime,
+    to: SocketAddr,
+    config: &quinn::ClientConfig,
+    body: &[u8],
+) -> Result<(quinn::Endpoint, quinn::Connection), String> {
+    runtime.block_on(async {
+        let mut endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).map_err(|e| e.to_string())?;
+        endpoint.set_default_client_config(config.clone());
+        let connecting = endpoint
+            .connect(to, "localhost")
+            .map_err(|e| e.to_string())?;
+        let conn = tokio::time::timeout(QUIC_WITHIN, connecting)
+            .await
+            .map_err(|_| "handshake timed out".to_owned())?
+            .map_err(|e| format!("handshake: {e}"))?;
+        let answered = tokio::time::timeout(QUIC_WITHIN, async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            send.write_all(body).await.map_err(|e| e.to_string())?;
+            send.finish().map_err(|e| e.to_string())?;
+            recv.read_to_end(1 << 10).await.map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "request timed out".to_owned())??;
+        if answered != body {
+            return Err(format!("a wrong answer: {answered:?}"));
+        }
+        Ok((endpoint, conn))
+    })
+}
+
+/// Two QUIC clients through one datagram ingress under `defeat`: whether each completed a
+/// handshake and a request.
+fn two_quic_clients(tag: &str, defeat: relay::Defeat) -> (Result<(), String>, Result<(), String>) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (server, config, _endpoint) = quic_server(&runtime);
+    let wide = Bounds {
+        max_packet_bytes: 1_500,
+        ..WIDE
+    };
+    let r = Inbound::start(
+        tag,
+        ingress_decl("in", server.port(), 2, &wide),
+        Opts {
+            defeat,
+            ..Opts::default()
+        },
+    );
+    let first = quic_call(&runtime, r.to, &config, b"claim-1");
+    let second = quic_call(&runtime, r.to, &config, b"claim-2");
+    assert_eq!(r.stats().opened, 2, "each client is a flow");
+    (first.map(|_| ()), second.map(|_| ()))
+}
+
+/// With one job socket for every flow (`relay::Defeat::OneJobSocket`, which acts in the agent) the
+/// second QUIC client's handshake fails: its replies cannot be told from the first client's. With
+/// a socket for each flow both clients complete a handshake and a request.
+#[test]
+fn defeat_run_one_job_socket_for_every_flow_breaks_the_second_handshake() {
+    assert_eq!(
+        two_quic_clients("quic-flows", relay::Defeat::None),
+        (Ok(()), Ok(()))
+    );
+    let (first, second) = two_quic_clients("quic-one-socket", relay::Defeat::OneJobSocket);
+    assert_eq!(first, Ok(()), "the first client holds the one socket");
+    assert_eq!(second, Err("handshake timed out".to_owned()));
+}
+
+/// A TCP listener on the job's port number accepts, and nothing answers QUIC there. That reach,
+/// offered as the QUIC result, is refused by `judge`.
+#[test]
+fn defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result() {
+    use fastenv::protocol_compat::{
+        judge, Disposition, Evidence, Need, Protocol, TCP_IS_NOT_DATAGRAM,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let job_port = listener.local_addr().unwrap().port();
+    let r = Inbound::start(
+        "in-tcp",
+        ingress_decl("in", job_port, 1, &WIDE),
+        Opts::default(),
+    );
+    let client = host_client();
+    client.send_to(&[0u8; 1_200], r.to).unwrap();
+    assert_eq!(client_recv(&client, Duration::from_millis(500)), None);
+    let job = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), job_port);
+    std::net::TcpStream::connect_timeout(&job, Duration::from_secs(2))
+        .expect("the TCP port is reachable");
+    let need = Need {
+        workload: "melt-queue-api-in-job",
+        protocol: Protocol::Quic,
+        endpoint: "a datagram_ingress endpoint into the job",
+        user: "a host client of the app's queue API",
+        source: "crates/fastenv/docs/service-seam.md (the datagram class)",
+        topology: None,
+    };
+    assert_eq!(
+        judge(&need, &Evidence::TcpConnect { port: job_port }),
+        Disposition::Refused {
+            reason: TCP_IS_NOT_DATAGRAM.to_owned()
+        }
+    );
+}
+
+// ---- datagram ingress: the grant-tier run ----------------------------------------
+
+/// What the grant-tier run needs, each named. `false` has printed `not run:` and why, which only
+/// a run without FASTENV_HOST_GRANT=1 does. With it, a missing prerequisite panics.
+fn grant_prerequisites(test: &str) -> bool {
+    let grant_path = fastenv::grant::GRANT_PATH;
+    if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
+        eprintln!(
+            "not run: {test}: needs named prerequisites: fastenv-ns at {grant_path} with its AppArmor \
+             userns profile, owned by the protected runner grant profile; set FASTENV_HOST_GRANT=1 on a \
+             grant host"
+        );
+        return false;
+    }
+    let probe = fastenv::grant::probe();
+    assert!(
+        probe.is_ok(),
+        "FASTENV_HOST_GRANT=1, yet the probe refuses: {}",
+        probe.unwrap_err()
+    );
+    let out = Command::new(grant_path).arg("features").output().unwrap();
+    let features = String::from_utf8_lossy(&out.stdout).into_owned();
+    for needed in ["relay-datagram", "relay-datagram-ingress"] {
+        if !features.split_whitespace().any(|f| f == needed) {
+            panic!(
+                "not run: {test}: needs named prerequisites: the fastenv-ns installed at {grant_path} \
+                 predates the `{needed}` launcher protocol; an operator must reinstall it from this commit \
+                 (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"
+            );
+        }
+    }
+    true
+}
+
+/// Build melt-quic's `relay_peer` example into this run's own target directory. fastenv links no
+/// melt crate, so the melt-quic server and client are a program the jobs run.
+fn build_relay_peer() -> PathBuf {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("the workspace root");
+    // This test binary is <target>/<profile>/deps/<name>.
+    let target = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .nth(3)
+        .expect("the target directory")
+        .to_path_buf();
+    let built = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["build", "-p", "melt-quic", "--example", "relay_peer"])
+        .arg("--manifest-path")
+        .arg(workspace.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target)
+        .status()
+        .expect("run cargo");
+    assert!(built.success(), "building relay_peer: {built}");
+    target.join("debug").join("examples").join("relay_peer")
+}
+
+/// A test authority with one server and one client leaf, written as the files `relay_peer` reads.
+fn write_pki(dir: &std::path::Path) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca.distinguished_name
+        .push(DnType::CommonName, "relay-ingress-test-ca");
+    std::fs::write(dir.join("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    for who in ["server", "client"] {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        p.distinguished_name.push(DnType::CommonName, who);
+        p.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let cert = p.signed_by(&key, &issuer).unwrap();
+        std::fs::write(dir.join(format!("{who}.pem")), cert.pem()).unwrap();
+        std::fs::write(dir.join(format!("{who}.key")), key.serialize_pem()).unwrap();
+    }
+}
+
+/// A running shipped `fastenv serve`, killed on drop with its reserved cgroup root removed.
+struct Serve {
+    child: std::process::Child,
+    cgroup_root: PathBuf,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir(&self.cgroup_root);
+    }
+}
+
+/// The grant-tier run: the shipped `fastenv serve` with the installed `fastenv-ns` runs one job
+/// that serves melt-quic with mutual TLS on a UDP port declared as a `datagram_ingress` endpoint,
+/// each job in its own loopback-only network namespace. A host client completes a handshake and a
+/// request through the ingress, and a second job completes the same through a `datagram` egress
+/// endpoint aimed at the ingress host port.
+///
+/// Not yet run: feature `fastenv-relay-quic-grant-host-proof` owns the run.
+#[test]
+fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job() {
+    use fastenv::backend::{
+        Backend, DeploymentId, Envelope, Generation, IncarnationId, Mutation, OperationState,
+        RequestId, Scope, ServiceId, SessionId, UnixTransport, WireBackend,
+    };
+    let test =
+        "grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job";
+    if !grant_prerequisites(test) {
+        return;
+    }
+    let tmp = tmpdir("grant-in");
+    let dir = tmp.path();
+    let (peer_dir, workspace) = (dir.join("peer"), dir.join("ws"));
+    std::fs::create_dir_all(&peer_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let host_port = free_udp_port();
+    // Inside each job's own namespace, so fixed ports are free.
+    let (job_port, out_port) = (7_443u16, 17_443u16);
+    let mut host_binds = vec![serde_json::json!({"source": peer_dir, "target": "/peer"})];
+    for top in ["/usr", "/bin", "/lib", "/lib64"] {
+        if std::path::Path::new(top).exists() {
+            host_binds.push(serde_json::json!({"source": top, "target": top}));
+        }
+    }
+    let endpoint = |name: &str, class: &str, listen: u16, to: serde_json::Value, slots: u32| {
+        serde_json::json!({
+            "name": name, "class": class, "protocol": "quic", "listen_port": listen, "to": to,
+            "slots": slots, "max_buffer_bytes": 65_536,
+        })
+    };
+    let config = serde_json::json!({
+        "state_dir": dir.join("op"),
+        "workspace": workspace,
+        "host_binds": host_binds,
+        "cgroup_root": format!("fe-nd-in-{}", std::process::id()),
+        "relay": [
+            endpoint("queue-in", "datagram_ingress", host_port, serde_json::json!({
+                "kind": "job_datagram", "port": job_port, "max_packet_bytes": 1_500,
+                "max_packets": 100_000, "idle_timeout_ms": 30_000, "max_flows": 4,
+            }), 4),
+            endpoint("queue-out", "datagram", out_port, serde_json::json!({
+                "kind": "datagram", "addr": "127.0.0.1", "port": host_port,
+                "max_packet_bytes": 1_500, "max_packets": 100_000, "idle_timeout_ms": 30_000,
+            }), 1),
+        ],
+        "controllers": {"deployer": {
+            "ops": ["capabilities", "status", "operation", "create", "prepare", "activate",
+                    "stop", "remove"],
+            "deployments": ["shop"], "services": ["queue", "worker"], "images": [digest],
+            "endpoints": ["queue-in", "queue-out"], "tiers": ["grant"],
+            "profiles": ["native-worker"],
+            "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                         "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+        }},
+    });
+    let config_path = dir.join("op.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let parsed =
+        fastenv::wire_serve::OperatorConfig::parse(&config.to_string()).expect("the operator file");
+    let placement = match fastenv::wire_serve::placement_for(&parsed) {
+        Ok(p) => p,
+        // Only a run with FASTENV_HOST_GRANT=1 reaches here.
+        Err(e) => panic!("not run: {test}: needs named prerequisites: {}", e.0),
+    };
+    std::fs::copy(build_relay_peer(), peer_dir.join("relay_peer")).expect("copy relay_peer");
+    write_pki(&workspace);
+
+    let v1 = dir.join("v1.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+        .arg("serve")
+        .arg("--wire-config")
+        .arg(&config_path)
+        .arg("--wire-socket")
+        .arg(&v1)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start fastenv serve");
+    let mut serve = Serve {
+        child,
+        cgroup_root: placement.root,
+    };
+    let operator = fastenv::wire_serve::operator_socket(&parsed);
+    wait_until("fastenv serve's sockets", || {
+        let exited = serve.child.try_wait().unwrap();
+        assert!(exited.is_none(), "fastenv serve exited {exited:?}");
+        operator.exists() && v1.exists()
+    });
+    // Recovery marks the authority ready a moment after the sockets open.
+    std::thread::sleep(Duration::from_millis(500));
+    let token =
+        fastenv::watcher_token::request_enroll(&operator, "deployer", std::process::id(), None)
+            .expect("enroll this process");
+    let client = WireBackend::connect_with_token(
+        UnixTransport::connect(&v1).expect("connect"),
+        &[1],
+        token.token.expose(),
+    )
+    .expect("negotiate");
+    let caps = client.capabilities().unwrap();
+    assert_eq!(caps.ingress_endpoints, vec!["queue-in".to_owned()]);
+
+    let mut request = 0u64;
+    let mut submit = |service: &str, generation: Option<u64>, inc: Option<&IncarnationId>, body| {
+        request += 1;
+        let uuid = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
+        let op = client
+            .submit(&Envelope {
+                protocol: 1,
+                session: SessionId::parse(&uuid(1)).unwrap(),
+                request: RequestId::parse(&uuid(100 + request)).unwrap(),
+                scope: Scope {
+                    deployment_id: DeploymentId::parse("shop").unwrap(),
+                    service_id: ServiceId::parse(service).unwrap(),
+                },
+                expected_generation: generation.and_then(Generation::new),
+                incarnation: inc.cloned(),
+                body,
+            })
+            .unwrap_or_else(|e| panic!("{service}: {e}"));
+        match op.state {
+            OperationState::Succeeded { result } => result,
+            other => panic!("{service}: expected success, got {other:?}"),
+        }
+    };
+    let mut start = |service: &str, spec| {
+        submit(service, None, None, Mutation::Create { spec });
+        let prepared = submit(service, Some(1), None, Mutation::Prepare);
+        let inc = IncarnationId::parse(prepared["incarnation"].as_str().unwrap()).unwrap();
+        submit(service, Some(1), Some(&inc), Mutation::Activate);
+        inc
+    };
+
+    let job_listen = format!("127.0.0.1:{job_port}");
+    let server_job = start(
+        "queue",
+        wire_spec(
+            &digest,
+            &["/peer/relay_peer", "serve", &job_listen, "/workspace"],
+            &[],
+            &["queue-in"],
+        ),
+    );
+
+    // A host client, through the ingress.
+    let from_host = Command::new(peer_dir.join("relay_peer"))
+        .args(["call", &format!("127.0.0.1:{host_port}")])
+        .arg(&workspace)
+        .arg("from-the-host")
+        .output()
+        .expect("the host client");
+    assert_eq!(
+        String::from_utf8_lossy(&from_host.stdout).trim(),
+        "200 served:from-the-host",
+        "{}",
+        String::from_utf8_lossy(&from_host.stderr)
+    );
+
+    // A second job, through its own datagram egress endpoint aimed at the ingress host port.
+    let out_listen = format!("127.0.0.1:{out_port}");
+    let client_job = start(
+        "worker",
+        wire_spec(
+            &digest,
+            &[
+                "/peer/relay_peer",
+                "call",
+                &out_listen,
+                "/workspace",
+                "from-a-job",
+                "/workspace/from-job",
+            ],
+            &["queue-out"],
+            &[],
+        ),
+    );
+    let report = workspace.join("from-job");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !report.exists() {
+        assert!(Instant::now() < deadline, "the second job reported nothing");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap(),
+        "200 served:from-a-job"
+    );
+
+    // The client job ends by itself, so it is only removed. The server job is stopped first.
+    submit(
+        "queue",
+        Some(1),
+        Some(&server_job),
+        Mutation::Stop { grace_secs: 2 },
+    );
+    submit("queue", Some(1), Some(&server_job), Mutation::Remove);
+    let scope = Scope {
+        deployment_id: DeploymentId::parse("shop").unwrap(),
+        service_id: ServiceId::parse("worker").unwrap(),
+    };
+    wait_until("the client job's exit", || {
+        client.snapshot(&scope).unwrap().services[0].lifecycle
+            == fastenv::backend::Lifecycle::Exited
+    });
+    submit("worker", Some(1), Some(&client_job), Mutation::Remove);
 }

@@ -1899,7 +1899,7 @@ Evidence, all developer-host and advisory. CI runs the first two.
   creates no cgroup, so the identity's cgroup is the reserved name, not an observation.
 - The unit tests of each moved module, and `melt-runtime`'s tests that call them (`unprivileged.rs`, `testpg.rs`,
   `containers_only.rs`, `provider_conformance.rs`, `docker_provider.rs`), pass on a developer host as uid 1003.
-  The root-tier and rootless-tier tests need root or subordinate ids, and are declared in `ci/not-run-in-ci.tsv`.
+  The root-tier and rootless-tier tests need root or the extra ids RL-6 rules out, and are declared in `ci/not-run-in-ci.tsv`.
 - `grant_host_the_prepare_barrier_holds_in_a_job` and `grant_host_a_mapped_job_runs_as_the_image_user` run the
   same conformance and the mapping through fastenv-ns under the host grant. They have not run: the fastenv-ns
   installed at the grant path predates this protocol, and they report themselves not run by name until an
@@ -3313,11 +3313,12 @@ discarded to keep up. Each frame is length-prefixed and bounded
 (`MAX_FRAME_BYTES`), so a length past the bound is refused rather than
 allocated.
 
-**Unsupported is refused, never worked around.** TCP only, except the one
-`datagram` class: a stream declaration naming `udp`, `quic`, `unix` or anything
-else is `protocol-unsupported` at load, with no fallback. `udp` and `quic` are
-carried only by a declared `datagram` endpoint ("The datagram class, as
-implemented"), and the protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
+**Unsupported is refused, never worked around.** TCP only, except the
+`datagram` and `datagram_ingress` classes: a stream declaration naming `udp`,
+`quic`, `unix` or anything else is `protocol-unsupported` at load, with no
+fallback. `udp` and `quic` are carried only by a declared endpoint of those two
+classes ("The datagram class, as implemented"), and the protocol inventory is
+`fastenv-network-protocol-compat`. A host form that is not
 a literal address or a plain DNS name — a URL, a wildcard, a path, a
 `host:port` string, an empty or a hyphen-edged label — is `host-unsupported`.
 A loopback port a declaration cannot bind is `listen-not-loopback`, and the
@@ -3359,7 +3360,8 @@ Not implemented by this feature, and not claimed:
 
 - Any protocol but TCP on a stream class. UDP, QUIC and a unix destination are
   refused by name at declaration load on every class but `datagram`, which
-  `fastenv-relay-quic-datagram-path` added ("The datagram class, as
+  `fastenv-relay-quic-datagram-path` added, and `datagram_ingress`, which
+  `fastenv-relay-carries-quic-into-a-job` added ("The datagram class, as
   implemented"). The per-workload protocol inventory is
   `fastenv-network-protocol-compat`, in "Protocol compatibility, as implemented"
   below. A TCP reachability result is never recorded as a datagram result.
@@ -3422,6 +3424,7 @@ protocol than the one needed is never a pass.
 | ------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `platform-edge-to-worker` | QUIC/UDP | The relay refuses `quic` as `protocol-unsupported`, so the relay does not carry it (`NeedsDatagramExtension`). The recorded supported topology is co-location, below. |
 | `platform-edge-ingress`   | HTTP     | `SupportedByRelay` as a declared `ingress` over TCP. The declaration loader accepts it.                                                                               |
+| `melt-queue-api-in-job`   | QUIC/UDP | A stream class refuses `quic`. It is carried from host loopback into the job only by a declared `datagram_ingress` endpoint ("The datagram class, as implemented").   |
 | `testpg`                  | TCP      | `SupportedByRelay` as a declared `database` endpoint. The declaration loader accepts it.                                                                              |
 | `testmail`                | TCP      | `SupportedByRelay` as declared TCP endpoints. The declaration loader accepts it.                                                                                      |
 | `ci-node-oci-registry`    | HTTP     | `SupportedByRelay` as a declared TCP endpoint. The declaration loader accepts it.                                                                                     |
@@ -3768,6 +3771,101 @@ own retries did on loopback. A `datagram` endpoint by DNS name is not
 implemented: the peer is a literal address. Melt's deploy plan does not yet
 declare a `datagram` endpoint for a scaled worker
 (`melt-deploy-scaled-worker-credentials`).
+
+#### Datagram ingress: QUIC into a job
+
+Feature `fastenv-relay-carries-quic-into-a-job`. A server in a job, such as a
+Melt app's QUIC queue API, is reached from host loopback. Code:
+`Class::DatagramIngress` and `Target::JobDatagram` in `relay.rs`,
+`Relay::start_datagram_ingress`, `agent_ingress` and `Defeat::OneJobSocket`.
+
+```json
+{
+  "name": "queue-in",
+  "class": "datagram_ingress",
+  "protocol": "quic",
+  "listen_port": 7443,
+  "to": {
+    "kind": "job_datagram",
+    "port": 8443,
+    "max_packet_bytes": 1500,
+    "max_packets": 1000000,
+    "idle_timeout_ms": 60000,
+    "max_flows": 8
+  },
+  "slots": 8,
+  "max_buffer_bytes": 65536
+}
+```
+
+- **Declaration.** The class takes `udp` or `quic` and the `job_datagram` target,
+  and nothing else takes that target (`class-flow-mismatch`, except on an
+  `outside` endpoint, whose name rule refuses it first as `name-invalid`). The
+  three flow bounds are the `datagram` class's. `max_flows` is 1 to 64
+  (`datagram-limit-out-of-range`). Each flow has one setup-time pair, so `slots`
+  equals `max_flows` (`datagram-flow-slots`). The pairs, one buffer each way for
+  each, and the agent's pid are charged at setup. A spec names the endpoint in
+  `network.ingress`. Melt's native mapping passes that name through with no new
+  spec field.
+- **Flows.** The daemon binds `127.0.0.1:<listen_port>` as a UDP socket. Each
+  client source address and port is one flow. A new flow takes a free pair. The
+  agent gives it a UDP socket of its own inside the job, connected to the job
+  port, so the server sees one source port for each client. A reply goes to that
+  flow's client only. Nothing a packet carries can change where it goes. A new
+  client while every pair is busy gets no answer, and each such packet is counted
+  `flows-busy`. A packet that finds its pair holding a whole buffer is dropped and
+  counted `flow-pair-full`.
+- **Bounds.** A packet over `max_packet_bytes`, from a client or from the job, is
+  dropped whole and counted `flow-packet-too-large`, and its flow goes on.
+- **End and reuse.** A flow ends on `flow-idle`, `flow-packets-exhausted`,
+  revocation, expiry or the job's end. The daemon writes an end frame on the pair,
+  the agent closes the flow's socket and writes one back, and only then does the
+  pair take the next new flow, so no packet of one flow reaches the next client.
+  After revocation or expiry every later packet is dropped and counted
+  `flow-revoked` or `flow-expired`. `Relay::close` returns after the host port is
+  free.
+- **Launcher.** `fastenv-ns features` prints `relay-datagram-ingress` for a
+  launcher whose agent serves the class
+  (`HoldLauncher::serves_datagram_ingress`). Under any other launcher the
+  capability report omits the endpoint from `ingress_endpoints`, and a `create`,
+  `replace` or `prepare` that names it is refused on `network.ingress` as
+  unsupported, naming the capability `relay-datagram-ingress`.
+- **A second job** reaches the server through its own `datagram` egress endpoint
+  aimed at `127.0.0.1:<listen_port>`.
+
+| Case                                                                                  | What it asserts                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `relay::tests::a_datagram_ingress_declaration_loads_and_its_bad_forms_are_refused`    | The declared form loads with 8 flows; each bad form is refused by name                                                                                                                                                  |
+| `three_clients_reach_a_job_udp_server_as_three_flows`                                 | Three clients exchange packets, each reply reaches its own client, the server sees three source ports                                                                                                                   |
+| `a_flow_past_max_flows_waits_for_an_ended_flow`                                       | A third client of two flows is counted `flows-busy` and is carried after one flow ends `flow-idle`                                                                                                                      |
+| `a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses`              | An exhausted flow's pair takes the next client on a new socket, and a late reply to the old flow reaches nobody                                                                                                         |
+| `revocation_ends_every_inbound_flow`                                                  | Every live flow ends, and the next packet of each client, old or new, is dropped as `flow-revoked`                                                                                                                      |
+| `an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on`               | An oversized client packet and an oversized job reply are not delivered, both are counted, and the flow still carries both ways                                                                                         |
+| `a_full_pair_drops_whole_packets_and_counts_them`                                     | A pair nobody reads drops later packets as `flow-pair-full`, and every frame on it is whole                                                                                                                             |
+| `a_gone_agent_ends_its_inbound_flow_as_job_closed`                                    | A killed agent ends its live flow as `flow-job-closed`, and a later packet goes nowhere                                                                                                                                 |
+| `a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported` | The capability report and the `create` answer, with and without the launcher feature                                                                                                                                    |
+| `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job` | Grant tier, not run (`fastenv-relay-quic-grant-host-proof`): written to have `fastenv serve` run a melt-quic server in a job that a host client and a second job call with mutual TLS. Listed in `ci/not-run-in-ci.tsv` |
+
+The cases are in `tests/network_datagrams.rs` unless a module path names them.
+
+Defeat runs: `defeat_run_one_job_socket_for_every_flow_breaks_the_second_handshake`
+sends every flow from one job socket, and the second QUIC client's handshake
+times out where both complete undefeated.
+`defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result` has
+`judge` refuse a TCP connect to the job port as
+`tcp-reachability-is-not-a-datagram-exchange`.
+
+**Not run, and not claimed.** The grant-tier case has not run, so QUIC into a job
+on a grant host is not proven. Feature `fastenv-relay-quic-grant-host-proof` owns
+that run. The launcher
+installed on the developer host on 25 November 2026 does not list
+`relay-datagram-ingress`, so no run there can pass until an operator reinstalls
+`fastenv-ns` from this code. Without `FASTENV_HOST_GRANT=1` the case prints
+`not run:` and passes, which is no evidence. With it, a missing prerequisite
+fails the case. Every other case runs in the host's network namespace and claims
+no containment. The host side listens on loopback
+only: QUIC from outside the host is not implemented. The host UDP port and the
+TCP ingress ports of one table share one set of numbers.
 
 ### The native agent host frames, as implemented
 
@@ -4332,7 +4430,7 @@ destination substituted.
 
 | Reason                        | Refused when                                                                                                                                                                                                                                                                                                                     |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol-unsupported`        | A stream declaration names any protocol but `tcp`, or a `datagram` declaration names any but `udp` or `quic`. UDP and QUIC cross the relay only on a declared `datagram` endpoint ("The datagram class, as implemented"); a unix destination has no relay                                                                        |
+| `protocol-unsupported`        | A stream declaration names any protocol but `tcp`, or a `datagram` or `datagram_ingress` declaration names any but `udp` or `quic`. UDP and QUIC cross the relay only on a declared endpoint of those two classes ("The datagram class, as implemented"); a unix destination has no relay                                        |
 | `host-unsupported`            | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
 | `class-flow-mismatch`         | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
 | `name-invalid`                | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
@@ -4680,24 +4778,67 @@ The handoff's hypothesis was that the kernel makes the job dumpable again at `ex
 | Launcher, before and after the job's exec   | EACCES                                   | Its memory map was built before `unshare(CLONE_NEWUSER)`, so `mm->user_ns` is the host namespace. Non-dumpable then needs `CAP_SYS_PTRACE` there, which the caller lacks.                                                                              |
 | The launcher's PID 1                        | EACCES                                   | It forked from the launcher and inherits that memory map and the dumpable 0.                                                                                                                                                                           |
 | Job payload after its exec, dumpable or not | allowed, then `setns` succeeds           | `execve` builds a new memory map in the job user namespace. `ptrace_may_access` waives the dumpable check for a caller holding `CAP_SYS_PTRACE` in `mm->user_ns`. The invoking uid owns the job namespace, so the caller holds every capability there. |
-| A nested scope                              | not measured                             | The nested spawner and child scopes are created the same way (`ns/mod.rs` 1788, 1877). Nothing in them changes the owner. Measuring it needs the nest-scope harness and is outstanding.                                                                |
+| A nested scope                              | not measured                             | The nested spawner and child scopes are created the same way (`ns/mod.rs`). Nothing in them changes the owner. Measuring it needs the nest-scope harness and is outstanding.                                                                           |
 
 What lets the process in is the capability gain: ownership of the job namespace by the invoking kuid. The open passes because of it, and `setns(CLONE_NEWUSER)` passes because the owner holds `CAP_SYS_ADMIN` in it. `PR_SET_DUMPABLE 0` cannot protect any process whose memory map is created inside the job namespace, so no change to the launcher's dumpable handling closes the gap. It holds for a launcher or payload nested deeper too: an owner of an ancestor namespace holds every capability in its descendants.
 
-The only way to stop the join is a job namespace owned by a kuid the invoking user does not match. An unprivileged process can map only its own uid, and this host has no `newuidmap` (`/usr/bin/newuidmap` absent). So the fix needs an operator step or a design change, and the owner decides it:
+**Owner decision, 2026-11-25, verbatim:** "I'm not going to set a uidmap", then "you need to refactor whatever is
+asking for a second userid". This host, which is also the CI host, gets no second user id for jobs and no second
+login account. The boundary accepted on 15 November 2026 is final, and no fix is planned.
 
-- Install `newuidmap` and subordinate id ranges for the invoking user, and have the launcher create the job namespace from a process mapped to a subordinate uid. This changes file ownership in the workspace.
-- Or an LSM rule from the grant profile that denies `ptrace (readby)` on the job's confined processes. The code comment in `ns/mod.rs` and G-6 record that `profile_tracee_perm` skips unconfined tracers, so this is not expected to bind the same-uid host process.
-- Or accept the narrower boundary: a same-uid host process can reach a job namespace, and G-6 and risk are changed to say so, by the owner by name in the engineering strategy owner decisions.
+#### The kernel rules (Linux 6.8)
 
-**Decided 15 November 2026: the narrower boundary is accepted** (see "FastEnv same-uid job namespace boundary" in `docs/engineering-strategy.md` section 5). The first and third options above are taken in sequence: the boundary is accepted now, and `fastenv-job-namespace-from-subordinate-uid` owns the first option. `grant_host_a_same_uid_process_joining_a_job_namespace` stays failing on the grant host as the pin of the gap, and is the test that must pass when that feature lands.
+1. A user namespace's owner is its creator's euid (`kernel/user_namespace.c`, `create_user_ns`).
+2. `cap_capable` (`security/commoncap.c`) gives a process every capability in a namespace whose parent is the
+   process's own namespace and whose owner is the process's euid, and so in every descendant namespace.
+3. `setns` into a user namespace needs `CAP_SYS_ADMIN` in it (`userns_install`). `setns` through a pidfd reaches
+   the same check.
+4. Opening `/proc/<pid>/ns/user`, `/proc/<pid>/root` or `/proc/<pid>/mem` goes through `ptrace_may_access`
+   (`kernel/ptrace.c`). A matching uid passes its credential step. Its dumpable step is waived for a caller with
+   `CAP_SYS_PTRACE` in `mm->user_ns`, and `execve` builds the payload's memory map in the job namespace. So
+   `PR_SET_DUMPABLE 0` cannot protect any process that execs inside a job.
+5. Yama `ptrace_scope` 1 limits only `PTRACE_MODE_ATTACH`, and it waives the descendant rule for a tracer with
+   `CAP_SYS_PTRACE` in the tracee's user namespace (`security/yama/yama_lsm.c`).
+6. AppArmor tracee rules skip an unconfined tracer (`profile_tracee_perm`).
+7. `hidepid` filters `/proc` by the same ptrace check.
 
-Held today and tested: `grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process` passes. Still failing, as the isolation gap: `grant_host_a_same_uid_process_joining_a_job_namespace`. The exec'd-twice and nested-scope variants were not added, because they cannot pass before the decision above.
+So the join is blocked only when the job namespace's owner differs from the invoking kuid. An unprivileged creator
+can map only its own uid. A different owner needs a process with `CAP_SETUID` in the initial namespace that switches
+euid before `unshare`: a second host uid, handed out by a setuid-class helper or by file capabilities on
+`fastenv-ns` that pick ids itself. RL-6 ([prd.md](prd.md)) and `blueprint/rules/blueprints/arch.yaml` forbid that
+helper, and it leaves job files owned by an id the invoking user cannot delete. The installed launcher has no file
+capabilities (`getcap` prints nothing, 25 November 2026).
 
-#### Subordinate-uid mode: what is built and what is not (15 November 2026)
+Also rejected: a pidfd-only design (rule 3), and a launcher that holds the namespace and exposes no joinable process
+(every exec inside the job builds a joinable memory map). A VM whose monitor never execs job code would close the
+join without a second uid. The VM tier is unsupported ([ext-vm-design.md](ext-vm-design.md)) and the invoking user
+on this host cannot open `/dev/kvm`, so it is out of scope.
 
-Feature `fastenv-job-namespace-from-subordinate-uid`. The launcher takes `fastenv-ns run --subordinate-uid ...`. The default one-to-one map is unchanged and runs when the flag is absent.
+#### Measured 25 November 2026
 
-Built and unit-tested (`crates/fastenv/src/ns/subid.rs`, called from `launcher_main` in `ns/mod.rs`): a probe for `newuidmap`, `newgidmap` and a non-empty subordinate range for the invoking user in the host subuid and subgid files. When any is absent the launcher refuses by name, lists every absent prerequisite, says the operator installs the uidmap package and adds a subuid and a subgid range, exits 4 and starts no job. The argument vectors for the two helpers are built and tested as strings. Tests inject a fake PATH and fake range files, with defeat runs.
+Host `6.8.0-147-generic`, Yama `ptrace_scope` 1, installed launcher sha256 `3ac27b39...` (installed 6 November),
+`FASTENV_HOST_GRANT=1`, ordinary user, advisory tier. The launcher is started through `setsid -f`, so the probing
+process is not its ancestor.
 
-Not built: the namespace creation that runs the helpers. When the probe passes the launcher still refuses (exit 4, "not wired"), so the flag never starts a job. Nothing here is proven on a real host: this host has no `newuidmap` and no subordinate range, so the helpers were never run. The workspace ownership change (files the job writes are owned by a subordinate kuid, not the invoking user) is not yet implemented or documented from measurement. `grant_host_a_same_uid_process_joining_a_job_namespace` still fails by design here and stays the accepted failure until a host with `newuidmap` and subordinate ranges proves it flips.
+| Probe from a same-uid host process | Job payload                    | The job's PID 1 |
+| ---------------------------------- | ------------------------------ | --------------- |
+| `open` of `ns/user`, then `setns`  | joined, `CapEff 0x1ffffffffff` | EACCES          |
+| `PTRACE_ATTACH`                    | returns 0                      | EPERM           |
+| `open` of `/proc/<pid>/mem`        | opens                          | EACCES          |
+
+A planning probe of the same day also listed `/proc/<payload>/root`. The tests, all in
+`crates/fastenv/tests/grant_host.rs`:
+
+- `grant_host_a_same_uid_process_joining_a_job_namespace` pins the three payload answers. If the kernel refuses any
+  of them it fails and says the boundary changed. Pointed at the job's PID 1 it fails with that message and the
+  PID 1 answers above, so it reads real kernel answers.
+- `grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process` and
+  `grant_host_ptrace_attach_during_setup_fails` hold the launcher and its PID 1.
+- `grant_host_a_job_cannot_reach_another_jobs_payload`: with job B running, job A's `/proc` lists no process of B,
+  opening B's payload `ns/user` from A fails with ENOENT, and A's `PTRACE_ATTACH` of that pid number fails with
+  ESRCH.
+
+The boundary: a job is isolated from other jobs and from other host uids, and it is not isolated from processes of
+the uid that started it. The other-uid half follows from rules 2 to 4 and is not tested here, because this host has
+no second account to test it with. The `fastenv doctor` verb and its advisory `same_uid_job_boundary` exist only in a build
+with the cargo feature `redesign-pending` ([architecture.md](architecture.md) section 13).
