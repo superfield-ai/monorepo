@@ -488,7 +488,9 @@ pub(super) const STORE_FLAG: &str = "--db";
 ///    stops one contested feature from wedging a long-running process — the
 ///    rejected mutation stays in the database and would otherwise be in every
 ///    projection it ever makes again, so an all-or-nothing refusal turns into
-///    a permanent one, for entities the user never touched.
+///    a permanent one, for entities the user never touched. Entities bound
+///    together ([`StoreState::bound`]) are the one case where a contested file
+///    holds back others.
 /// 7. **write, stage, commit once**, adopting each path into the baseline as
 ///    it lands so our own write is not a conflict for our next save — and if
 ///    anything from the write onwards fails, put back exactly what this save
@@ -595,7 +597,8 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // One read of every touched path, answering both of the questions the
     // rest of this function has about it: has somebody else moved it since we
     // loaded, and what is in it right now.
-    let before = Inspection::of(&change, store, &state.baseline);
+    let mut before = Inspection::of(&change, store, &state.baseline);
+    before.hold_bound(&change, &state.bound);
     let change = change.minus_contested(&before);
 
     if change.is_empty() {
@@ -629,6 +632,7 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     state.completed = completed;
 
     if before.contested.is_empty() {
+        state.bound.clear();
         return Ok(());
     }
     // The uncontested entities are saved and committed; the caller still has
@@ -1034,6 +1038,8 @@ pub(super) enum Contest {
     /// created it after we read the store. Two processes reaching for the same
     /// new id is the ordinary way into this.
     Created,
+    /// Nobody touched it, but it is bound to an entity somebody did.
+    Bound,
 }
 
 /// What one pass over the touched paths found, just before the save writes.
@@ -1158,6 +1164,19 @@ impl Inspection {
         }
     }
 
+    /// Hold back every touched path of a bound set that has a contested member.
+    fn hold_bound(&mut self, change: &Changes, bound: &[BTreeSet<(String, String)>]) {
+        let contested: BTreeSet<(String, String)> =
+            self.contested.keys().map(|path| entity_of(path)).collect();
+        for set in bound.iter().filter(|set| !set.is_disjoint(&contested)) {
+            for path in change.touched() {
+                if set.contains(&entity_of(path)) {
+                    self.contested.entry(path.clone()).or_insert(Contest::Bound);
+                }
+            }
+        }
+    }
+
     /// The message for the entities that were left alone.
     ///
     /// `the_rest_was_saved` changes the ending and nothing else, and it has to
@@ -1177,6 +1196,11 @@ impl Inspection {
                 Contest::Created => format!(
                     "{} appeared on disk after this plan was loaded — another forgectl \
                      or workctl process created that entity first.",
+                    relative.display()
+                ),
+                Contest::Bound => format!(
+                    "{} was held back, because it is saved only together with a file \
+                     above.",
                     relative.display()
                 ),
             })

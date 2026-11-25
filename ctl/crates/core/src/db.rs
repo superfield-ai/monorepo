@@ -361,6 +361,30 @@ impl Database {
         crate::plan::adopt_baseline(path, &mut state)
     }
 
+    /// Make later saves write the changes to `feature` and to the flake audits
+    /// together or not at all. A save normally leaves only a contested entity
+    /// out; for an adoption that would keep the merge record and lose the audit
+    /// change, which no rerun repairs
+    /// (`adopt-merged-skips-flake-audit-merge-hook`).
+    pub fn save_feature_with_flake_audits(&self, feature: &str) {
+        let mut set: std::collections::BTreeSet<(String, String)> = self
+            .flake_audits
+            .keys()
+            .map(|id| ("flake-audits".to_string(), id.clone()))
+            .collect();
+        set.insert(("features".to_string(), feature.to_string()));
+        let bound = &mut self.store.borrow_mut().bound;
+        // Overlapping sets become one, so a save needs one pass over them.
+        bound.retain(|other| {
+            let overlaps = !other.is_disjoint(&set);
+            if overlaps {
+                set.extend(other.iter().cloned());
+            }
+            !overlaps
+        });
+        bound.push(set);
+    }
+
     // --- The archive ---
 
     /// Read an archived feature's file and put the real record in place of the

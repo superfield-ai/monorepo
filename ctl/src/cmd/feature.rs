@@ -226,11 +226,13 @@ pub(super) fn execute(
                 .get(&id)
                 .and_then(|f| local_branch_tip(&f.branch_name, &sha));
             // Read before the adoption, as merge-feature reads it before the merge.
-            let admission = super::flake_audit::Admission::adopted(
-                db,
-                &id,
-                branch.as_ref().map(|b| b.tip.as_str()),
-            );
+            // The branch's recorded CI result describes the admission only when
+            // the adopted tree is the tip's tree.
+            let tested = branch
+                .as_ref()
+                .map(|b| b.tip.as_str())
+                .filter(|tip| same_tree(tip, &sha));
+            let admission = super::flake_audit::Admission::adopted(db, &id, tested);
             let adoption = forge_core::adopt::Adoption {
                 sha: &sha,
                 on_trunk,
@@ -249,9 +251,11 @@ pub(super) fn execute(
                     }
                     super::build_output::release_feature(db, &id);
                     // Only a new record is an admission: a repeat is
-                    // `Unchanged` below and touches no audit. The audits are
-                    // saved with the adoption, in the one plan write.
+                    // `Unchanged` below and touches no audit. The adoption and
+                    // the audits are saved together or not at all, so a save
+                    // refused as contested leaves a rerun to record both.
                     super::completion::flake_audits_after_merge(db, &id, &admission, now);
+                    db.save_feature_with_flake_audits(&id);
                     if let Some(code) = ci_exit.filter(|c| *c != 0) {
                         println!(
                             "  advisory: external CI exited {}; recorded as evidence, not a block.",
@@ -1115,9 +1119,18 @@ pub(super) fn execute(
 /// describe the same feature's progress differently.
 /// The full sha a commit-ish names in this repository, if it names one.
 fn resolve_commit(commit: &str) -> Option<String> {
-    let spec = format!("{}^{{commit}}", commit);
-    let resolved = forge_git::run("git", &["rev-parse", "--verify", "--quiet", &spec]);
+    resolve_object(&format!("{}^{{commit}}", commit))
+}
+
+fn resolve_object(spec: &str) -> Option<String> {
+    let resolved = forge_git::run("git", &["rev-parse", "--verify", "--quiet", spec]);
     resolved.exit_ok.then(|| resolved.stdout.trim().to_string())
+}
+
+/// Whether two commits hold the same tree. `false` when either will not resolve.
+fn same_tree(a: &str, b: &str) -> bool {
+    let tree = |commit: &str| resolve_object(&format!("{commit}^{{tree}}"));
+    tree(a).is_some_and(|t| tree(b) == Some(t))
 }
 
 /// The feature's local branch, if it resolves here, with its tip and whether

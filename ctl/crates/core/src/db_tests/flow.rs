@@ -1426,3 +1426,38 @@ fn a_run_step_reply_concludes_the_same_way_in_the_ledger_and_in_reduce() {
     run.expect = crate::types::FlowExpect::Json;
     assert_ledger_and_reduce_agree(vec![run], &[r#"{"success": false}"#]);
 }
+
+/// A bound set stays held, save after save, while one member is contested, and
+/// what is outside it is still written: a long-running process is not wedged.
+#[test]
+fn a_contested_member_holds_back_its_bound_set_and_nothing_else() {
+    let store = std::env::temp_dir().join(scratch_name("forgectl-bound-save"));
+    let _ = std::fs::remove_dir_all(&store);
+    let mut first = Database::new();
+    for id in ["x", "y", "z"] {
+        first.add_feature(make_feature(id));
+    }
+    first.save(&store).unwrap();
+    let mut held = Database::load(&store).unwrap();
+    let mut other = Database::load(&store).unwrap();
+    other.features.get_mut("x").unwrap().agent_handoff = "theirs".to_string();
+    other.save(&store).unwrap();
+
+    held.store.borrow_mut().bound.push(
+        ["x", "y"]
+            .map(|id| ("features".to_string(), id.to_string()))
+            .into(),
+    );
+    for id in ["x", "y", "z"] {
+        held.features.get_mut(id).unwrap().agent_handoff = "ours".to_string();
+    }
+    for _ in 0..2 {
+        let why = held.save(&store).unwrap_err();
+        assert!(why.contains("y.yaml was held back"), "{why}");
+        let disk = Database::load(&store).unwrap();
+        assert_eq!(disk.features["x"].agent_handoff, "theirs");
+        assert_eq!(disk.features["y"].agent_handoff, "do stuff");
+        assert_eq!(disk.features["z"].agent_handoff, "ours");
+    }
+    let _ = std::fs::remove_dir_all(&store);
+}

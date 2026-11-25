@@ -507,3 +507,249 @@ fn a_repeated_adopt_merged_of_the_same_commit_changes_no_audit() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// An empty commit on trunk, distinct from every other.
+fn trunk_commit(repo: &Path, message: &str) -> String {
+    git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+/// Run `adopt-merged id` while another process adopts `other` between this
+/// one's plan load and its save. The `git` on its `PATH` makes that second
+/// adoption on the first ancestry question, which `adopt-merged` asks after
+/// it has loaded the plan.
+fn adopt_raced(
+    root: &Path,
+    repo: &Path,
+    store: &Path,
+    (id, commit): (&str, &str),
+    (other, other_commit): (&str, &str),
+) -> Output {
+    let real_path = std::env::var("PATH").unwrap();
+    let armed = root.join("armed");
+    std::fs::write(&armed, "").unwrap();
+    let forgectl_bin = crate::support::forgectl();
+    let shim = format!(
+        "#!/bin/sh\n\
+         PATH='{real_path}'\n\
+         case \" $* \" in *\" --is-ancestor \"*)\n\
+         if [ -e '{armed}' ]; then\n\
+         rm '{armed}'\n\
+         '{bin}' --db '{store}' adopt-merged {other} --commit {other_commit} >&2 || exit 1\n\
+         fi;;\n\
+         esac\n\
+         exec git \"$@\"\n",
+        armed = armed.display(),
+        bin = forgectl_bin.get_program().to_string_lossy(),
+        store = store.display(),
+    );
+    crate::support::write_executable_atomic(&root.join("shim/git"), shim.as_bytes());
+    let mut cmd = crate::support::forgectl();
+    cmd.current_dir(repo)
+        .arg("--db")
+        .arg(store)
+        .args(["adopt-merged", id, "--commit", commit])
+        .env(
+            "PATH",
+            format!("{}:{real_path}", root.join("shim").display()),
+        )
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("XDG_CONFIG_HOME");
+    let o = cmd.output().unwrap();
+    assert!(!armed.exists(), "the second writer never ran: {}", out(&o));
+    o
+}
+
+/// Another writer changes an audit between the load and the save: the whole
+/// adoption is refused, and the rerun records it with its log entry, and for
+/// the repair with the lift.
+#[test]
+fn a_contested_audit_refuses_the_whole_adoption_and_the_rerun_records_both() {
+    let (root, repo, store, on_trunk, _) = setup("flake-race");
+    for id in ["third", "fourth"] {
+        let o = forgectl(&repo, &store, None, &["add-feature", id, "work", id]);
+        assert!(o.status.success(), "add-feature: {}", out(&o));
+    }
+    let third = trunk_commit(&repo, "third");
+    let repair = trunk_commit(&repo, "repair");
+    let fourth = trunk_commit(&repo, "fourth");
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+
+    let before = feature_yaml(&store, "dependent");
+    let refused = adopt_raced(
+        &root,
+        &repo,
+        &store,
+        ("dependent", &on_trunk),
+        ("third", &third),
+    );
+    assert_eq!(refused.status.code(), Some(4), "{}", out(&refused));
+    assert!(
+        out(&refused).contains("flake-audits/skipped.yaml changed on disk"),
+        "{}",
+        out(&refused)
+    );
+    assert_eq!(before, feature_yaml(&store, "dependent"));
+
+    let said = adopt(&repo, &store, "dependent", &on_trunk);
+    assert!(said.contains("Adopted dependent"), "{said}");
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("recheck log 2"), "{shown}");
+    assert!(
+        shown.contains(&format!("logged: {on_trunk} by dependent")),
+        "{shown}"
+    );
+
+    let before = feature_yaml(&store, "ext");
+    let refused = adopt_raced(&root, &repo, &store, ("ext", &repair), ("fourth", &fourth));
+    assert_eq!(refused.status.code(), Some(4), "{}", out(&refused));
+    assert_eq!(before, feature_yaml(&store, "ext"));
+    assert!(audit_shown(&repo, &store, "skipped").contains("[skipped]"));
+
+    let said = adopt(&repo, &store, "ext", &repair);
+    assert!(said.contains("Adopted ext"), "{said}");
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("[rechecking]"), "{shown}");
+    assert!(shown.contains("skip lifted at"), "{shown}");
+    assert!(shown.contains("recheck log 3"), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A `--replace` is a new record: the replacing commit is logged, and the
+/// replaced one stays in the log.
+#[test]
+fn adopt_merged_replace_logs_the_replacing_commit() {
+    let (root, repo, store, wrong, _) = setup("flake-replace");
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+    adopt(&repo, &store, "dependent", &wrong);
+    let real = trunk_commit(&repo, "the real merge");
+
+    let o = forgectl(
+        &repo,
+        &store,
+        None,
+        &[
+            "adopt-merged",
+            "dependent",
+            "--commit",
+            &real,
+            "--replace",
+            &wrong,
+        ],
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("recheck log 2"), "{shown}");
+    for commit in [&wrong, &real] {
+        assert!(
+            shown.contains(&format!("logged: {commit} by dependent")),
+            "{shown}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Record a green CI result on the synced head of `id` whose selection holds
+/// only `melt`.
+fn record_melt_only_run(repo: &Path, store: &Path, id: &str, head: &str) {
+    use forge_core::plan::results::{
+        write_step_result, StepResultFile, RESULT_FORMAT_VERSION, WORKFLOW_NAME,
+    };
+    let synced = forgectl(repo, store, None, &["sync-branch", id]);
+    // The scratch repository has no manifest, so forgectl runs on defaults.
+    let config = forge_core::config::Config::default();
+    let db = forge_core::Database::load_with_config(store, config).unwrap();
+    assert_eq!(
+        db.features[id].branch_sha.as_deref(),
+        Some(head),
+        "{}",
+        out(&synced)
+    );
+    let selection = forge_core::package_selection::PackageSelection {
+        mode: "scoped".to_string(),
+        selected: [("melt".to_string(), "changed".to_string())].into(),
+        ..Default::default()
+    };
+    write_step_result(
+        store,
+        &StepResultFile {
+            format_version: RESULT_FORMAT_VERSION,
+            sha: head.to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: db.config().ci_cost_workflow_hash(),
+            image: db.effective_ci_image().to_string(),
+            step: "ci".to_string(),
+            conclusion: forge_core::StepConclusion::Success,
+            tests_collected: 1,
+            tests_executed: 1,
+            tests_skipped: 0,
+            recorded_at: 1,
+            receipt: None,
+            selection: Vec::new(),
+            profile: None,
+            job_evidence: None,
+            sandbox: None,
+            prefetch: None,
+            package_selection: Some(selection),
+            trace_id: None,
+            speculative_tree: None,
+            speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
+        },
+    )
+    .unwrap();
+}
+
+/// A recorded selection reaches the hook only when the adopted tree is the
+/// tested one. A merge that also carries newer trunk work reads as every
+/// package.
+#[test]
+fn adopt_merged_reads_a_recorded_selection_only_for_the_tested_tree() {
+    let (root, repo, store, _, _) = setup("flake-selection");
+    let o = forgectl(
+        &repo,
+        &store,
+        None,
+        &["add-feature", "third", "work", "third"],
+    );
+    assert!(o.status.success(), "add-feature: {}", out(&o));
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "third", true);
+    let commit_file = |name: &str| {
+        std::fs::write(repo.join(name), name).unwrap();
+        git(&repo, &["add", name]);
+        git(&repo, &["commit", "-q", "-m", name]);
+        git(&repo, &["rev-parse", "HEAD"])
+    };
+
+    git(&repo, &["checkout", "-q", "-b", "ext"]);
+    let tip = commit_file("ext.txt");
+    record_melt_only_run(&repo, &store, "ext", &tip);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "-q", "--no-ff", "-m", "merge ext", "ext"]);
+    let same_tree = git(&repo, &["rev-parse", "HEAD"]);
+    let said = adopt(&repo, &store, "ext", &same_tree);
+    assert!(!said.contains("logged"), "melt only: {said}");
+
+    git(&repo, &["checkout", "-q", "-b", "dep"]);
+    let tip = commit_file("dep.txt");
+    record_melt_only_run(&repo, &store, "dependent", &tip);
+    git(&repo, &["checkout", "-q", "main"]);
+    commit_file("trunk.txt");
+    git(&repo, &["merge", "-q", "--no-ff", "-m", "merge dep", "dep"]);
+    let other_tree = git(&repo, &["rev-parse", "HEAD"]);
+    adopt(&repo, &store, "dependent", &other_tree);
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(
+        shown.contains(&format!(
+            "logged: {other_tree} by dependent (no selection recorded (every package assumed))"
+        )),
+        "{shown}"
+    );
+    assert!(shown.contains("recheck log 1"), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}

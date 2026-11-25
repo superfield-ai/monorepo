@@ -69,7 +69,7 @@
 //! of its children's syncs, claims and flow registrations land in the
 //! meantime. See [`write`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -1074,6 +1074,10 @@ pub struct StoreState {
     /// the two failing arms mean. Every call to `save` sets it, success
     /// included, so it can never be read as stale news from an earlier one.
     pub last_save: SaveOutcome,
+    /// Sets of `(kind, id)` entities a [`save`] writes together or not at all:
+    /// one contested member holds back the others. A set is kept until a save
+    /// finds none of it contested.
+    pub bound: Vec<BTreeSet<(String, String)>>,
 }
 
 /// The archived entities a save must leave exactly where it found them, by

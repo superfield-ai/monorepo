@@ -419,8 +419,9 @@ impl Admission {
 
     /// The admission `adopt-merged` records. Nothing re-verified the branch
     /// the way `merge-feature` does, so the recorded result counts only when
-    /// it is for `tip`, the branch tip being adopted. Otherwise no selection
-    /// is recorded, which reads as every package.
+    /// it is for `tip`, the local branch tip whose tree is the adopted tree.
+    /// Otherwise (`None`, or another head) no selection is recorded, which
+    /// reads as every package.
     pub(crate) fn adopted(db: &Database, id: &str, tip: Option<&str>) -> Admission {
         let recorded = db.features.get(id).and_then(|f| f.branch_sha.as_deref());
         if tip.is_some() && tip == recorded {
