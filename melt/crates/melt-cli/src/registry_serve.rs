@@ -534,12 +534,12 @@ async fn handle(node: Arc<Node>, req: Request) -> Response {
 /// The address to bind. Anything but loopback is refused, because fastenv's `images.node_registry` accepts only
 /// loopback and the registry asks for no credential.
 fn loopback(listen: &str) -> Result<SocketAddr, String> {
-    let address = match listen.strip_prefix("localhost:") {
-        Some(port) => port
+    let address = match listen.rsplit_once(':') {
+        Some(("localhost", port)) => port
             .parse::<u16>()
             .ok()
             .map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)),
-        None => listen.parse::<SocketAddr>().ok(),
+        _ => listen.parse::<SocketAddr>().ok(),
     };
     address.filter(|a| a.ip().is_loopback()).ok_or_else(|| {
         format!(

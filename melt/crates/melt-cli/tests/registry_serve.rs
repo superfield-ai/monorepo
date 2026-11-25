@@ -289,11 +289,10 @@ fn tags_bad_digests_and_a_non_loopback_listen_are_refused_by_name() {
         assert!(err.contains("binds only a loopback address"), "{err}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("listening:"));
     }
-    assert!(
-        Served::start(&dir.path().join("local"), "localhost:0", &[], &[])
-            .host
-            .starts_with("127.0.0.1:")
-    );
+    // The one name the rule takes, which binds 127.0.0.1.
+    let by_name = ["localhost", "0"].join(":");
+    let local = Served::start(&dir.path().join("local"), &by_name, &[], &[]);
+    assert!(local.host.starts_with("127.0.0.1:"), "{}", local.host);
 
     let server = Served::on(&dir.path().join("store"));
     let image = Image::new();
