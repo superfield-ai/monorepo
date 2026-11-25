@@ -1,5 +1,6 @@
 # The typical app profile on the native provider (feature melt-native-provider-typical-app-profile):
-# a server, a worker, Postgres with a durable volume, secrets, and one seed job.
+# a server, a worker, Postgres with a durable volume, secrets, a one-shot initdb job that writes that volume
+# before Postgres starts, and one seed job.
 # @ROOT@ is replaced by the test with a directory that holds the secret files.
 # Design: melt/docs/design/deploy.md, "The typical app profile on the native provider".
 # Every workload declares all four bounds a fastenv server admits it with ("Native resource bounds").
@@ -14,6 +15,15 @@ runtime:
   root: "@ROOT@/melt"
   cgroup: /sys/fs/cgroup/melt
 jobs:
+  - name: initdb
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
+    entrypoint: [/usr/lib/postgresql/16/bin/initdb, -D, /var/lib/postgresql/data, -U, app_admin, --auth=scram-sha-256, --pwfile=/run/secrets/db_admin_password]
+    profile: native-service
+    volumes: {pgdata: /var/lib/postgresql/data}
+    secrets: {db_admin_password: "@ROOT@/secrets/db_admin_password"}
+    run_once: true
+    timeout_secs: 120
+    limits: {memory_mb: 512, pids: 128, cpu_millis: 1000, disk_mb: 2048}
   - name: seed
     image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
     entrypoint: [/app, seed]
@@ -29,6 +39,7 @@ services:
     image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
     entrypoint: [/usr/local/bin/postgres, -p, "6543", -D, /var/lib/postgresql/data]
     profile: native-service
+    after: [initdb]
     volumes: {pgdata: /var/lib/postgresql/data}
     secrets: {db_admin_password: "@ROOT@/secrets/db_admin_password"}
     health: {kind: tcp, port: 6543}

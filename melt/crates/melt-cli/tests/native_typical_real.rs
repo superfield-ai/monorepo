@@ -58,7 +58,7 @@ const STEPS: [&str; 8] = [
     "answer: the helper's version 1 server answers with the deploy grant",
     "delivery: the server declares incarnation_env, so the worker can register",
     "deploy: melt deploy of the typical profile through the native deployment client",
-    "evidence: the seed job ran to exit 0 before the api was ready",
+    "evidence: the initdb job wrote pgdata and ran to exit 0 before postgres was healthy, and the seed job before the api",
     "idempotent: a second melt deploy of the same spec changes nothing",
     "rollback: a deploy whose api health check fails rolls back to the previous spec",
 ];
@@ -561,16 +561,22 @@ fn run() -> (Run, Option<String>) {
     r.ran.push(STEPS[4].into());
     // 6. The order the run printed.
     let at = |l: &str| first.stdout.lines().position(|x| x == l);
-    match (at("job seed: ran to exit 0"), at("api: healthy")) {
-        (Some(a), Some(b)) if a < b => r.ran.push(STEPS[5].into()),
-        _ => r.not_run.push((
-            STEPS[5].into(),
-            format!(
-                "the run did not print the seed job before the api: {}",
-                first.stdout
-            ),
-        )),
+    // The deploy ran, so the order is asserted. Postgres makes no cluster of its own, so its health says it
+    // started on the data the initdb job wrote.
+    for (job, service) in [("initdb", "postgres"), ("seed", "api")] {
+        let (a, b) = (
+            at(&format!("job {job}: ran to exit 0")),
+            at(&format!("{service}: healthy")),
+        );
+        assert!(
+            matches!((a, b), (Some(a), Some(b)) if a < b),
+            "{}: job {job} before {service}: {}",
+            STEPS[5],
+            first.stdout
+        );
     }
+    println!("first deploy:\n{}", first.stdout);
+    r.ran.push(STEPS[5].into());
     // 7. Idempotence. The host allowed the deploy, so a change here is a failure, not a skip.
     let second = deploy(&server, &spec, &grant, &token_file).expect("the second deploy runs");
     if let Err(e) = check_idempotent(second.code, &second.stdout) {
@@ -663,6 +669,7 @@ fn the_deploy_grant_covers_every_name_the_typical_profile_sends() {
         "api",
         "worker",
         "seed",
+        "initdb",
         "worker-r1",
         "worker-r2",
     ] {

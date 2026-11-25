@@ -260,14 +260,15 @@ below is a versioned acceptance contract. A provider supports a profile only
 when every required positive and negative test passes. A correct refusal means
 the profile is unsupported.
 
-| Field               | Allowed values                                                                                       | Notes                                                                                                                                                                                                                                                                                                  |
-| ------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `tier`              | `grant`                                                                                              | The only native tier. `trusted` is rejected and never accepted                                                                                                                                                                                                                                         |
-| `profile`           | `native-worker`, `native-agent-proxy`, `native-service`, `native-nested`, `local-app`, `ci-isolated` | `local-app` is Docker only. `native-agent-proxy` waits for CCSD and storage. `native-nested` requires recursive containment, aggregate cgroup accounting, parent-owned lifetime and independent non-escalation enforcement                                                                             |
-| `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                                         | `ccsd-proxy` is served only by a daemon with an enrolled CCSD receipt issuer, as a fail-closed activation gate ("Credential activation, as implemented"). `file` is refused by the native server                                                                                                       |
-| `network.egress`    | Names of operator-declared endpoints, for example `queue-api`, `collector`                           | Empty unless explicitly granted. Collector egress is never automatic                                                                                                                                                                                                                                   |
-| `limits.disk_bytes` | With a declared `hard` or `observed` capability                                                      | `observed` never claims a hard bound                                                                                                                                                                                                                                                                   |
-| `incarnation_env`   | An environment name, `[A-Z_][A-Z0-9_]*`, not also set in `env`                                       | The provider hands the job the incarnation it allocated at `prepare` under this name. Admitted only with `Capabilities::incarnation_env`, else refused as `incarnation-env`. Absent from the encoding when unset, so older specs keep their digest. Feature `melt-native-provider-typical-app-profile` |
+| Field                      | Allowed values                                                                                       | Notes                                                                                                                                                                                                                                                                                                  |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tier`                     | `grant`                                                                                              | The only native tier. `trusted` is rejected and never accepted                                                                                                                                                                                                                                         |
+| `profile`                  | `native-worker`, `native-agent-proxy`, `native-service`, `native-nested`, `local-app`, `ci-isolated` | `local-app` is Docker only. `native-agent-proxy` waits for CCSD and storage. `native-nested` requires recursive containment, aggregate cgroup accounting, parent-owned lifetime and independent non-escalation enforcement                                                                             |
+| `credentials.mode`         | `none`, `file`, `ccsd-proxy`                                                                         | `ccsd-proxy` is served only by a daemon with an enrolled CCSD receipt issuer, as a fail-closed activation gate ("Credential activation, as implemented"). `file` is refused by the native server                                                                                                       |
+| `network.egress`           | Names of operator-declared endpoints, for example `queue-api`, `collector`                           | Empty unless explicitly granted. Collector egress is never automatic                                                                                                                                                                                                                                   |
+| `limits.disk_bytes`        | With a declared `hard` or `observed` capability                                                      | `observed` never claims a hard bound                                                                                                                                                                                                                                                                   |
+| `volumes[].before_service` | A service id of the job's deployment, on a writable mount of a bounded job                           | The setup-job volume hand-over ("The setup-job volume hand-over"). Absent from the encoding when unset                                                                                                                                                                                                 |
+| `incarnation_env`          | An environment name, `[A-Z_][A-Z0-9_]*`, not also set in `env`                                       | The provider hands the job the incarnation it allocated at `prepare` under this name. Admitted only with `Capabilities::incarnation_env`, else refused as `incarnation-env`. Absent from the encoding when unset, so older specs keep their digest. Feature `melt-native-provider-typical-app-profile` |
 
 A request for a tier, profile, mode, field or protocol the provider has not
 proven is refused before side effects, naming the field, the reason and the
@@ -967,7 +968,8 @@ How the three new integrations behave, all failing closed:
   current one, so the fence is the liveness proof of the old writer from the journal: a live, failed or
   uncertain writer refuses the handover. A name with no volume is refused `unknown-volume`, and a daemon
   with no volumes refuses a spec that names one (`volumes-not-served`). `remove` detaches with the journal
-  as proof and never deletes data.
+  as proof and never deletes data. One writer comes from another scope: the setup job of
+  "The setup-job volume hand-over".
 - **Telemetry.** `Config::telemetry` names one enrolled collector. The spec never names a destination. An
   incarnation is exported only when its own `network.egress` lists `collector`, which the shared gate admits
   only when the operator's relay table declares a `collector` endpoint. `RuntimeTelemetry` then records
@@ -1833,6 +1835,37 @@ Defeat runs, both in `runtime_admission.rs`:
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Ancestor accounting (`Defeat::SkipAncestors`)            | Two child grants that each fit, together over the domain. The defeated ledger admits both and `audit` reports `Oversubscribed` on the domain. The undefeated ledger refuses the second and its audit is empty |
 | Exclusive attachment fencing (`VolumeDefeat::NoFencing`) | A stale-generation attach over a live writer. The defeated registry admits a second writer and `audit` reports `TwoWriters`. The undefeated registry refuses it                                               |
+
+#### The setup-job volume hand-over
+
+Feature `native-setup-job-writes-its-service-volume`. A volume registered to a service's scope is written by that
+service, and by one other kind of writer: a setup job that declares it ends before the service starts. The job's
+mount carries `before_service: <service_id>`, a service of the job's own deployment (`ServiceSpec`,
+`volumes[]`). The field is absent from the encoding when unset, so older specs keep their digest, and an older
+server refuses a spec that sets it. `create` refuses it by name (`volumes.before_service`) on a read-only mount,
+on a spec without `limits.wall_clock_secs` above zero, and on a name that is no service id. The gate admits it
+only when the token's grant holds that service too (`scope-denied` on field `volumes`).
+
+At `prepare` the server attaches the job as the volume's one exclusive writer
+(`Volumes::attach_hand_over`), under the same compare-and-swap fence as any writer. The grant holds only while
+the service has no live incarnation: none in the journal in a state other than `exited`, `removed` or `failed`,
+and no attachment of the volume's scope that is not proven terminated. A `failed` incarnation that still holds
+the volume is caught by the second test. The write is revoked as every writer's is: the volume detaches when the
+job's exit is recorded, or on `stop`, `remove` or an abandoned prepare, each only after its cgroup read empty.
+The service then attaches as the writer, and its scope is the only one that holds the volume.
+
+Refused, each with no job code run:
+
+| Refusal           | When                                                                                            |
+| ----------------- | ----------------------------------------------------------------------------------------------- |
+| `foreign`         | A writable mount of another scope's volume with no `before_service`                             |
+| `not-ordered`     | `before_service` names a service that is not the volume's scope (reported under `foreign`)      |
+| `service-live`    | The service has a live incarnation                                                              |
+| `writer-attached` | Another writer holds the volume. Also the service's own writer or reader while the job holds it |
+
+The server does not know the client's run order. `before_service` is the job's declaration of it, and what the
+server enforces is that the two never hold the volume together. Shared writes between two running workloads stay
+unsupported.
 
 ### Launcher moved from Melt, as implemented
 

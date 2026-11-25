@@ -20,6 +20,10 @@
 //   4. Multiwriter access, and any access other than `exclusive-write` and `read-only`,
 //      is refused by name. Only an explicitly shared read-only volume crosses service
 //      scopes, and only for its owner principal. A foreign principal is always refused.
+//      One exception, the setup-job hand-over (`attach_hand_over`): a job that declares it ends
+//      before the owning service starts writes the volume, only while that service has no live
+//      incarnation. It is fenced like any writer (rules 1 to 3), and the service's scope attaches
+//      nothing until the job is proven terminated.
 //   5. Removing a service detaches. It never deletes data. A volume is deleted only on
 //      the owner's explicit request, only while detached, and only if its retain policy
 //      says `delete-on-request`.
@@ -155,6 +159,15 @@ struct VState {
     volumes: BTreeMap<String, VolumeRecord>,
 }
 
+/// A setup job's declared hand-over of a volume to the service that owns it.
+pub struct HandOver<'a> {
+    /// The scope (`deployment/service`) the job declares it ends before.
+    pub service_scope: &'a str,
+    /// An incarnation of that scope that is not proven ended, when there is one. It is asked under
+    /// the registry's lock, so it sits in the same step as the grant.
+    pub service_live: &'a dyn Fn() -> Option<String>,
+}
+
 /// What a writer holds. `check_write` verifies it at the point of use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteToken {
@@ -191,6 +204,12 @@ pub enum VolumeError {
     WriterAttached {
         incarnation: String,
         life: Life,
+    },
+    /// A setup job asked to write while the volume's service has a live incarnation.
+    ServiceLive {
+        volume: String,
+        scope: String,
+        incarnation: String,
     },
     /// The token's generation or incarnation is no longer the writer's.
     StaleWriter {
@@ -229,6 +248,18 @@ impl VolumeError {
                 &format!(
                     "writer-attached: incarnation {incarnation} holds the exclusive write and is \
                      {life:?}, not proven terminated"
+                ),
+                None,
+            ),
+            VolumeError::ServiceLive {
+                volume,
+                scope,
+                incarnation,
+            } => Refusal::new(
+                "volume",
+                &format!(
+                    "service-live: {volume} belongs to {scope}, whose incarnation {incarnation} is \
+                     not proven terminated; a setup job writes it only before the service starts"
                 ),
                 None,
             ),
@@ -532,6 +563,57 @@ impl Volumes {
         expected_generation: u64,
         life: &dyn Liveness,
     ) -> Result<WriteToken, VolumeError> {
+        self.attach_as(
+            principal,
+            scope,
+            id,
+            incarnation,
+            access,
+            expected_generation,
+            life,
+            None,
+        )
+    }
+
+    /// Attach a setup job as the one exclusive writer of a volume that belongs to the service it
+    /// ends before. Everything `attach` fences holds. Refused by name besides: a declared service
+    /// that is not the volume's scope (`not-ordered`), and a service with a live incarnation or an
+    /// attachment not proven terminated (`service-live`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_hand_over(
+        &self,
+        principal: &str,
+        scope: &str,
+        id: &str,
+        incarnation: &str,
+        expected_generation: u64,
+        life: &dyn Liveness,
+        hand_over: &HandOver<'_>,
+    ) -> Result<WriteToken, VolumeError> {
+        self.attach_as(
+            principal,
+            scope,
+            id,
+            incarnation,
+            Access::ExclusiveWrite,
+            expected_generation,
+            life,
+            Some(hand_over),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_as(
+        &self,
+        principal: &str,
+        scope: &str,
+        id: &str,
+        incarnation: &str,
+        access: Access,
+        expected_generation: u64,
+        life: &dyn Liveness,
+        hand_over: Option<&HandOver<'_>>,
+    ) -> Result<WriteToken, VolumeError> {
         valid("incarnation", incarnation)?;
         let mut g = self.lock();
         let v = g
@@ -546,9 +628,32 @@ impl Volumes {
         let in_scope = v.scope == scope;
         match access {
             Access::ExclusiveWrite if !in_scope => {
-                return Err(VolumeError::Foreign(format!(
-                    "{id} may be written only by its own service scope"
-                )))
+                let Some(h) = hand_over else {
+                    return Err(VolumeError::Foreign(format!(
+                        "{id} may be written only by its own service scope, or by a setup job \
+                         ordered before that service"
+                    )));
+                };
+                if v.scope != h.service_scope {
+                    return Err(VolumeError::Foreign(format!(
+                        "{id} may be written only by its own service scope: not-ordered: this job \
+                         is ordered before {}, and the volume belongs to {}",
+                        h.service_scope, v.scope
+                    )));
+                }
+                let attached = v
+                    .attachments
+                    .iter()
+                    .filter(|a| a.scope == v.scope)
+                    .find(|a| life.life(&a.incarnation) != Life::Terminated)
+                    .map(|a| a.incarnation.clone());
+                if let Some(live) = attached.or_else(|| (h.service_live)()) {
+                    return Err(VolumeError::ServiceLive {
+                        volume: id.to_owned(),
+                        scope: v.scope.clone(),
+                        incarnation: live,
+                    });
+                }
             }
             Access::ReadOnly if !in_scope && !v.shared_readonly => {
                 return Err(VolumeError::Foreign(format!(
@@ -556,6 +661,22 @@ impl Volumes {
                 )))
             }
             _ => {}
+        }
+        // The service reads nothing a setup job is still writing. Its writer is refused by the
+        // fence below.
+        if in_scope && access == Access::ReadOnly {
+            if let Some((w, state)) = v
+                .attachments
+                .iter()
+                .filter(|a| a.access == Access::ExclusiveWrite && a.scope != v.scope)
+                .map(|a| (a, life.life(&a.incarnation)))
+                .find(|(_, l)| *l != Life::Terminated)
+            {
+                return Err(VolumeError::WriterAttached {
+                    incarnation: w.incarnation.clone(),
+                    life: state,
+                });
+            }
         }
         if v.attachments.iter().any(|a| a.incarnation == incarnation) {
             return Err(VolumeError::Invalid(format!(

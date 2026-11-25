@@ -45,7 +45,7 @@ use crate::deploy::{
 };
 use crate::scheduler_wiring::{ScaleDeps, WireConfig};
 use melt_cred::ccsd::{CcsdClient, CcsdError, SessionRequest};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The principal the scheduler loop of `melt deploy` acts as in its reservation authority.
 pub const SCHEDULER_PRINCIPAL: &str = "melt-deploy-scheduler";
@@ -445,12 +445,6 @@ pub fn map_workload(w: &Workload, tier: &str, node: Option<&str>) -> Result<Wire
 /// `timeout_secs`, which is also its provider deadline.
 pub fn map_job(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
-    if w.volumes_of.is_some() {
-        no.push(format!(
-            "jobs.{}.volumes_of: a host volume directory has no native mapping; name the provider volume in volumes",
-            w.name
-        ));
-    }
     if w.skip_if_exists.is_some() {
         no.push(format!(
             "jobs.{}.skip_if_exists: it reads a host path, and a native volume is not on the host. Use run_once: true, which reads the native deployment record (deploy.md, \"Native replacements\")",
@@ -460,6 +454,13 @@ pub fn map_job(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec,
     match map_as(w, tier, "jobs", node) {
         Ok(mut spec) if no.is_empty() => {
             spec.limits.wall_clock_secs = Some(w.timeout_secs);
+            // `volumes_of` names the service this job writes the volumes for (`hand_overs` checks it
+            // against the spec's services and run order).
+            if let Some(service) = &w.volumes_of {
+                for m in spec.volumes.iter_mut().filter(|m| !m.read_only) {
+                    m.before_service = Some(service.clone());
+                }
+            }
             Ok(spec)
         }
         Ok(_) => Err(no),
@@ -733,6 +734,7 @@ fn map_as(
                 name: name.clone(),
                 path: path.clone(),
                 read_only: false,
+                before_service: None,
             })
             .chain(broker_mounts)
             .collect(),
@@ -844,6 +846,7 @@ fn broker_mounts(w: &Workload, refuse: &mut impl FnMut(&str, &str)) -> Vec<Volum
             name: name.to_string(),
             path,
             read_only: true,
+            before_service: None,
         })
         .collect()
 }
@@ -901,6 +904,104 @@ pub(crate) fn database_broker_refusals(spec: &Spec) -> Vec<String> {
     out
 }
 
+/// Whether `name` runs after `job`: its `after` names the job, directly or through other workloads.
+fn runs_after(spec: &Spec, name: &str, job: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut next = vec![name];
+    while let Some(n) = next.pop() {
+        for w in spec
+            .jobs
+            .iter()
+            .chain(&spec.services)
+            .filter(|w| w.name == n)
+        {
+            for a in &w.after {
+                if a == job {
+                    return true;
+                }
+                if seen.insert(a.as_str()) {
+                    next.push(a);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The setup-job hand-over (`docs/design/deploy.md`, "A setup job writes its service's volume"). A job
+/// volume that a service also mounts is that service's provider volume, so the job's mount names the
+/// service (`before_service`) and fastenv grants the write only before the service starts. The service
+/// is `volumes_of` when the job names one, else the one service mounting the volume that runs after
+/// the job. Every refusal is by the spec field to change.
+fn hand_overs(spec: &Spec, jobs: &mut [DesiredJob]) -> Vec<String> {
+    let mut no = Vec::new();
+    for w in &spec.jobs {
+        let mut targets = BTreeMap::new();
+        for volume in w.volumes.keys() {
+            let writers: Vec<&Workload> = spec
+                .services
+                .iter()
+                .filter(|s| s.volumes.contains_key(volume))
+                .collect();
+            let at = format!("jobs.{}.volumes.{volume}", w.name);
+            let target = if let Some(named) = &w.volumes_of {
+                let Some(s) = writers.iter().find(|s| &s.name == named) else {
+                    no.push(format!(
+                        "{at}: volumes_of names {named}, which does not mount {volume}; a job writes only a volume its service mounts"
+                    ));
+                    continue;
+                };
+                *s
+            } else if writers.is_empty() {
+                continue;
+            } else {
+                let ordered: Vec<&Workload> = writers
+                    .iter()
+                    .copied()
+                    .filter(|s| runs_after(spec, &s.name, &w.name))
+                    .collect();
+                match ordered.as_slice() {
+                    [one] => *one,
+                    [] => {
+                        let names: Vec<&str> = writers.iter().map(|s| s.name.as_str()).collect();
+                        no.push(format!(
+                            "{at}: {} writes this volume and does not run after the job. A setup job writes a service's volume only before the service starts: name {} in that service's after",
+                            names.join(", "),
+                            w.name
+                        ));
+                        continue;
+                    }
+                    _ => {
+                        no.push(format!(
+                            "{at}: more than one service that mounts this volume runs after the job; name the one that owns it in volumes_of"
+                        ));
+                        continue;
+                    }
+                }
+            };
+            if !runs_after(spec, &target.name, &w.name) {
+                no.push(format!(
+                    "{at}: {} does not run after the job. A setup job writes a service's volume only before the service starts: name {} in services.{}.after",
+                    target.name, w.name, target.name
+                ));
+            } else if target.native.scale.is_some() {
+                no.push(format!(
+                    "{at}: {} is scaled, and each replica is a service of its own; a job writes no scaled service's volume",
+                    target.name
+                ));
+            } else {
+                targets.insert(volume.as_str(), target.name.clone());
+            }
+        }
+        if let Some(job) = jobs.iter_mut().find(|j| j.name == w.name) {
+            for m in job.spec.volumes.iter_mut().filter(|m| !m.read_only) {
+                m.before_service = targets.get(m.name.as_str()).cloned();
+            }
+        }
+    }
+    no
+}
+
 /// The whole desired state of a native spec. Every refusal is returned at once.
 pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     let Ok(Selection::Native { tier, .. }) =
@@ -921,6 +1022,7 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
             Err(mut e) => refusals.append(&mut e),
         }
     }
+    refusals.extend(hand_overs(spec, &mut jobs));
     let conn = spec
         .fastenv
         .as_ref()
@@ -1371,6 +1473,8 @@ pub enum NativeDefeat {
     SkipPointsCheck,
     /// Leave an upstream image under its own name and import nothing for it, as a deploy once did.
     SkipUpstreamImport,
+    /// Send a setup job's mounts with no hand-over, as a deploy once did.
+    NoVolumeHandOver,
 }
 
 /// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
@@ -1904,6 +2008,11 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             return Ok(Report { code: 2, lines });
         }
     };
+    if defeat == NativeDefeat::NoVolumeHandOver {
+        for m in want.jobs.iter_mut().flat_map(|j| j.spec.volumes.iter_mut()) {
+            m.before_service = None;
+        }
+    }
     // A layout that lacks a point is refused before any push and any provider mutation.
     if defeat != NativeDefeat::SkipPointsCheck {
         let points = layout_point_refusals(spec);
@@ -2579,17 +2688,26 @@ mod tests {
             vec!["postgres", "api"],
             "the worker is the scheduler's"
         );
-        assert_eq!(d.jobs.len(), 1);
-        let seed = &d.jobs[0];
+        assert_eq!(d.jobs.len(), 2);
+        // The initdb job writes Postgres's volume on its behalf, and Postgres writes its own.
+        let initdb = &d.jobs[0];
+        assert_eq!(initdb.name, "initdb");
+        assert_eq!(
+            initdb.spec.volumes[0].before_service.as_deref(),
+            Some("postgres")
+        );
+        assert!(d.services[0].spec.volumes[0].before_service.is_none());
+        let seed = &d.jobs[1];
         assert_eq!(seed.name, "seed");
         assert_eq!(seed.timeout, Duration::from_secs(120));
         assert_eq!(seed.spec.limits.wall_clock_secs, Some(120));
         assert_eq!(seed.spec.command, vec!["/app", "seed"]);
         assert!(seed.spec.readiness.is_none());
-        // The seed job waits for Postgres, and the api waits for the seed job.
+        // Postgres waits for initdb, the seed job for Postgres, and the api for the seed job.
         assert_eq!(
             d.order,
             vec![
+                RunStep::Job("initdb".into()),
                 RunStep::Service("postgres".into()),
                 RunStep::Job("seed".into()),
                 RunStep::Service("api".into()),
@@ -2660,7 +2778,7 @@ mod tests {
             "services.postgres.user",
             "services.postgres.ports",
             "jobs.seed.skip_if_exists",
-            "jobs.seed.volumes_of",
+            "jobs.seed.volumes.pgdata",
             "services.api.after",
         ] {
             assert!(r.iter().any(|x| x.starts_with(want)), "{want}: {r:?}");
@@ -2675,6 +2793,79 @@ mod tests {
             );
         let e = Spec::parse(&text).unwrap_err();
         assert!(e.contains("retries"), "{e}");
+    }
+
+    // ---- a setup job writes its service's volume (native-setup-job-writes-its-service-volume) -------------------
+
+    /// The initdb job's `before_service` for `pgdata`, or the refusals, of the edited typical profile.
+    fn hand_over_of(edit: impl Fn(String) -> String) -> Result<Option<String>, Vec<String>> {
+        let (s, dir) = typical_with(edit);
+        let r = desired(&s).map(|d| d.jobs[0].spec.volumes[0].before_service.clone());
+        let _ = fs::remove_dir_all(dir);
+        r
+    }
+
+    #[test]
+    fn a_setup_job_volume_is_handed_over_by_volumes_or_by_volumes_of() {
+        let postgres = Some("postgres".to_string());
+        assert_eq!(hand_over_of(|t| t).unwrap(), postgres);
+        let named = |t: String| {
+            t.replace(
+                "    run_once: true\n",
+                "    run_once: true\n    volumes_of: postgres\n",
+            )
+        };
+        assert_eq!(hand_over_of(named).unwrap(), postgres);
+        // Ordered through another workload counts.
+        let through = |t: String| {
+            t.replace("    after: [initdb]\n", "    after: [check]\n").replace(
+                "jobs:\n",
+                "jobs:\n  - name: check\n    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1\n    entrypoint: [/app, seed]\n    profile: native-service\n    after: [initdb]\n    limits: {cpu_millis: 500, disk_mb: 256}\n",
+            )
+        };
+        let (s, dir) = typical_with(through);
+        let d = desired(&s).unwrap();
+        let initdb = d.jobs.iter().find(|j| j.name == "initdb").unwrap();
+        assert_eq!(initdb.spec.volumes[0].before_service, postgres);
+        let _ = fs::remove_dir_all(dir);
+        // A job volume no service mounts is the job's own, and nothing is handed over.
+        let own = |t: String| t.replacen("volumes: {pgdata:", "volumes: {scratch:", 1);
+        assert_eq!(hand_over_of(own).unwrap(), None);
+    }
+
+    #[test]
+    fn a_setup_job_volume_with_no_ordering_before_its_service_is_refused_by_name() {
+        let unordered = |t: String| t.replace("    after: [initdb]\n", "");
+        let r = hand_over_of(unordered).unwrap_err();
+        assert!(
+            r.iter().any(|x| x.starts_with("jobs.initdb.volumes.pgdata")
+                && x.contains("does not run after the job")),
+            "{r:?}"
+        );
+        let named = |t: String| {
+            unordered(t).replace(
+                "    run_once: true\n",
+                "    run_once: true\n    volumes_of: postgres\n",
+            )
+        };
+        let r = hand_over_of(named).unwrap_err();
+        assert!(
+            r.iter()
+                .any(|x| x.contains("postgres does not run after the job")),
+            "{r:?}"
+        );
+        let foreign = |t: String| {
+            t.replace(
+                "    run_once: true\n",
+                "    run_once: true\n    volumes_of: api\n",
+            )
+        };
+        let r = hand_over_of(foreign).unwrap_err();
+        assert!(
+            r.iter()
+                .any(|x| x.contains("api, which does not mount pgdata")),
+            "{r:?}"
+        );
     }
 
     // ---- native resource bounds (feature melt-native-spec-disk-and-cpu-bounds) ----------------------------------
@@ -2701,6 +2892,10 @@ mod tests {
         assert_eq!(
             got,
             vec![
+                (
+                    "initdb",
+                    (Some(512 * MIB), Some(1.0), Some(128), Some(2048 * MIB))
+                ),
                 (
                     "seed",
                     (Some(256 * MIB), Some(0.5), Some(64), Some(256 * MIB))
@@ -4065,6 +4260,7 @@ mod tests {
             name: name.into(),
             path: path.into(),
             read_only: true,
+            before_service: None,
         };
         assert_eq!(
             api.volumes,
@@ -4257,7 +4453,7 @@ mod tests {
             assert_points_are_the_wire_paths(w, &c.template, lease);
             seen += 1;
         }
-        assert_eq!(seen, 6, "every workload of both specs was compared");
+        assert_eq!(seen, 7, "every workload of both specs was compared");
         // A layout that holds only what the replicas mount passes the deploy's check.
         let binary = dir.join("app");
         let mut elf = vec![0u8; 64];

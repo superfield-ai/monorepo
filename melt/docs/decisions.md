@@ -1505,3 +1505,12 @@ Choice: `CcsdSigner` in melt-cli is the CCSD signer behind `ManifestSigner` (`do
 Alternatives: a key ID flag (refused: the name is what an operator knows); connecting before the dist is read (refused: it contacts CCSD for a release that is never signed).
 Not proven: two UIDs on the real binaries and a deployed host. Evidence tier: advisory.
 Tests: `cargo test --locked -p melt-cli --test web_bundle_ccsd` and `--test web_bundle`. Defeat runs, 25 November 2026, each by changing the request that melt-cred's `sign_release_manifest` sends for `CcsdSigner`. Format 1 makes CCSD refuse with `code 112: Malformed`, because it parses a format 1 payload as a transaction before it looks at the key class, so `wrong key class` is not reached. Nonce 0 makes CCSD refuse with `code 118: NonceMismatch`. Each fails the end-to-end test.
+
+## 2026-11-25: a native setup job writes its service's volume by naming the service it ends before
+
+Status: engineering choice inside the strategy, for feature `native-setup-job-writes-its-service-volume`. It changes no direction.
+Choice: a job's writable volume mount carries `before_service`, and `fastenv` makes that job the volume's one writer only while the named service owns the volume and has no live incarnation (`crates/fastenv/docs/service-seam.md`, "The setup-job volume hand-over"). `melt deploy` sets it from `volumes_of`, or from a volume the job and a later service both mount (`docs/design/deploy.md`, "A setup job writes its service's volume").
+- Reason: every native deploy with a database was refused `foreign`, because a job and a service are two scopes and the volume has one. The operator still registers it once, to the service.
+- The grant is temporary by construction. It is an ordinary exclusive attachment, so it ends when the job's exit is recorded, and the existing fence keeps the service out until then.
+Alternatives: a second writer scope on the registry record (refused: it outlives the job, and the operator must name every setup job); registering the volume to the job (refused: the service is then refused); `melt deploy` filling the volume itself (refused: it needs a host path and an identity the native provider owns).
+Not proven: no protected runner. A job killed part way can leave partial data in the volume, which no deploy rolls back.

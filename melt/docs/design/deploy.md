@@ -62,7 +62,7 @@ services: # rolled out in order
 - A volume is a host directory at `<root>/volumes/<service>/<name>`, read-write, mode 0700, owned by the service's user. It survives every release.
 - `entrypoint: [program, ..]` replaces the image's entrypoint, as `docker run --entrypoint` does. The image's own command is then dropped unless `args` is given, because it was written for the image's entrypoint. On the unprivileged tier the program runs with the image's own loader and libraries, like every program of the image (`docs/design/runtime-unprivileged.md`). A changed `entrypoint` changes the fingerprint. A workload without one keeps the fingerprint it had before the field existed.
 - `network: bridge` puts the workload on the runtime root's bridge (`docs/design/runtime.md`, "Bridge network"). `peers: [<name>, ..]` names the other jobs and services of the same spec it may reach. A link is both ways, so a database that names nobody is still reached by the api that names it, and a workload that neither names nor is named by the database cannot reach it, by name or by address. The host has no route into the bridge. `peers` is refused on any other network, and a peer that is not a job or service of the spec, the workload's own name, or a name listed twice is refused by name. The root tier alone makes a bridge: on any other tier a spec that names `network: bridge` fails the run before an image is fetched, a job runs, or a service is stopped, with `network: bridge needs the root tier` and the names of the bridged workloads. A workload that names neither field keeps the fingerprint it had before they existed. Naming either one changes it.
-- Jobs only: `volumes_of: <service>` puts the job's volumes in that service's volume directory (`<root>/volumes/<service>/<name>`), so a setup job writes where the service reads. `skip_if_exists: <path>` names a path at or under one of the job's volume targets. The job is skipped when that file exists on the host, and the run prints `job <name>: skipped, <host path> exists`. Every run that changes a service runs the jobs again, so this is what makes a one-shot setup such as `initdb` run once. On the native provider, `run_once: true` does this from the deployment record ("Native replacements").
+- Jobs only: `volumes_of: <service>` puts the job's volumes in that service's volume directory (`<root>/volumes/<service>/<name>`), so a setup job writes where the service reads. On the native provider it names the service the job writes its provider volumes for ("A setup job writes its service's volume"). `skip_if_exists: <path>` names a path at or under one of the job's volume targets. The job is skipped when that file exists on the host, and the run prints `job <name>: skipped, <host path> exists`. Every run that changes a service runs the jobs again, so this is what makes a one-shot setup such as `initdb` run once. On the native provider, `run_once: true` does this from the deployment record ("Native replacements").
 
 ## Ordering: `after`
 
@@ -397,7 +397,7 @@ Every step is a shipped command (feature `ccsd-ctl-imports-admin-password`). No 
 2. Import the Postgres admin password with `ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator UID> --tier 1 --provider melt-pg`. The value is read once, from a prompt with echo off or from standard input, so a generator can pipe it in and nobody sees it.
 3. Apply the CCSD policy with `ccsd-ctl policy apply`: the workloads' UID may reach `/melt/db/postgres` and `/melt/db/app_rw` through a broker, the operator may reach `/melt/db/postgres` through a broker, and the operator may have a SCRAM verifier of `/melt/db/postgres` (delivery mode `scram-verifier`).
 4. Bind a session for the operator with `ccsd-ctl session bind` and start the admin role's `ccsd-pg-broker` on the `postgres` database, for the health check.
-5. `melt deploy` a spec with the database alone. `initdb` gets CCSD's verifier of the admin password through `scram_verifier`, and the `pg` health check logs in through the broker of step 4.
+5. `melt deploy` a spec with the database alone. `initdb` gets CCSD's verifier of the admin password through `scram_verifier`, and the `pg` health check logs in through the broker of step 4. On the native provider the database's data volume is registered once, to the database service, and `initdb` runs before it ("A setup job writes its service's volume").
 6. Start one admin broker per database `melt init-host` touches, then run `melt init-host --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...` against that database. It creates the application roles through those brokers (the three defaults, or those `--roles FILE` declares), stores every role password in CCSD, and writes the key file (`kms/master.keys`). A later epoch also takes `--previous-keys FILE` and carries every older master key version forward ("Rotating the master key"). It reads no admin password.
 7. Bind a CCSD session for each workload with a `database` block with `ccsd-ctl session bind`, and start `ccsd-pg-broker` on its endpoint ("Database passwords", "What the operator still does by hand").
 8. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role through its own broker, once the database is healthy in the same run. Each service reaches Postgres through its own broker endpoint. The database is unchanged, so it is left alone.
@@ -530,6 +530,31 @@ Not run, and why. No run used the real fastenv server. Its fixture is a helper d
 
 Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. It composes CCSD sessions and stays a library. A scaled replica's queue API identity is issued, enrolled and revoked by the scheduler instead ("Replica credentials"). `credentials: { mode: ccsd-proxy }` is admitted only by a provider that lists it, which a fastenv server does only with an enrolled CCSD receipt issuer. `melt deploy` binds such a workload's CCSD session only for the lower-security database opt-in, through `Deployer::with_before_activate` between `prepare` and `activate` ("Database passwords", feature `melt-deploy-accepts-env-opt-in`). Any other `ccsd-proxy` workload is held at its barrier, and its `activate` is refused `activation-receipt-required`. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
 
+
+## A setup job writes its service's volume
+
+Feature `native-setup-job-writes-its-service-volume`. The operator registers a provider volume once, to the scope of the service that uses it (`fastenv register-volume --scope <deployment>/<service>`). A setup job such as `initdb` writes it before that service starts:
+
+```yaml
+jobs:
+  - name: initdb
+    volumes: {pgdata: /var/lib/postgresql/data}
+    run_once: true
+services:
+  - name: postgres
+    after: [initdb]
+    volumes: {pgdata: /var/lib/postgresql/data}
+```
+
+- A job volume that a service also mounts is handed over. The job's mount names that service (`volumes[].before_service` on the wire, `crates/fastenv/docs/service-seam.md`, "The setup-job volume hand-over"). `volumes_of: <service>` names the service outright, and is needed only when more than one service that mounts the volume runs after the job.
+- The service must run after the job: its `after` names the job, directly or through other workloads. `after` is the only ordering that counts. The order of the spec's lists is not one.
+- fastenv grants the job the one writer only while the service has no live incarnation. The write ends with the job, before the deploy prepares the service. The volume is then the service's alone.
+- The deploy token's grant names the service as well as the job and the volume.
+- A job runs whenever a service changes. A job that writes a running service's volume is refused `service-live`, so give a setup job `run_once: true`.
+
+Refused by `melt deploy` and `melt deploy plan` before any provider call, by the spec field: a service that mounts the job's volume and does not run after the job, `volumes_of` naming a service that does not mount the volume, a scaled service, and two or more services that mount the volume and run after the job with no `volumes_of`. Refused by fastenv at `prepare`, with no code of the job run: `service-live`, `writer-attached` (another writer holds the volume), `foreign` (no hand-over, or one naming a service that does not own the volume, `not-ordered`).
+
+Tests: `native_deploy::tests::a_setup_job_volume_is_handed_over_by_volumes_or_by_volumes_of` and `a_setup_job_volume_with_no_ordering_before_its_service_is_refused_by_name`; the server and the volume registry in `crates/fastenv/tests/native_seam_services.rs` and `runtime_admission.rs` (fixture launcher, advisory); the real write in `tests/native_typical_real.rs` on a grant host.
 
 ## Native resource bounds
 
@@ -708,7 +733,7 @@ The gate is the check in front of the production default switch. It is not the s
 
 ## The typical app profile on the native provider
 
-Feature `melt-native-provider-typical-app-profile`. Decision: `docs/decisions.md`, 2026-11-04 "a native deploy maps jobs and secrets, and a native worker is handed its incarnation". Fixture: `melt/crates/melt-cli/tests/fixtures/native/typical-app.yaml`: an api, a scaled worker, Postgres with a durable volume, secrets, and one seed job after Postgres that the api waits for. Every workload of it declares `limits` with `memory_mb`, `pids`, `cpu_millis` and `disk_mb` ("Native resource bounds"). The default provider is unchanged: a spec without `provider` runs on the legacy launcher.
+Feature `melt-native-provider-typical-app-profile`. Decision: `docs/decisions.md`, 2026-11-04 "a native deploy maps jobs and secrets, and a native worker is handed its incarnation". Fixture: `melt/crates/melt-cli/tests/fixtures/native/typical-app.yaml`: an api, a scaled worker, Postgres with a durable volume, secrets, a `run_once` `initdb` job that writes that volume before Postgres starts ("A setup job writes its service's volume"), and one seed job after Postgres that the api waits for. Every workload of it declares `limits` with `memory_mb`, `pids`, `cpu_millis` and `disk_mb` ("Native resource bounds"). The default provider is unchanged: a spec without `provider` runs on the legacy launcher.
 
 - A job names `profile`, `credentials`, `egress` and `after` like a service. `scale`, `drain_grace`, `rollback` and `ingress` on a job are refused at parse time. A native field on a job without `provider: fastenv` is refused, never ignored.
 - A secret is a version 1 file at `/run/secrets/<name>`, mode 0400. Its bytes are read from the host file when the spec maps. A file that cannot be read, or is not UTF-8, is refused by name. A secret is never an environment value.
