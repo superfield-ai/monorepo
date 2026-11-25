@@ -9,9 +9,10 @@ export PATH=~/.local/bin:~/.bun/bin:$PATH
 bash ccsd/scripts/m5-suite.sh [LOG_DIR]       # from the repository root, no root needed
 ONLY="fencing install" bash ccsd/scripts/m5-suite.sh    # a subset by step name
 RETRY=1 bash ccsd/scripts/m5-suite.sh         # rerun a failed step once, label a pass FLAKY
+M5_ADVISORY=1 bash ccsd/scripts/m5-suite.sh   # exit 0 on a host with no fastenv-ns launcher, skips still listed
 ```
 
-The script runs 29 steps in order with `cargo test`, each against the real `ccsd`, `ccsd-seal-service`, `ccsd-audit-*`, `ccsd-ctl` and broker binaries, prints one line per step (result, seconds, test count) and a final `RESULT` line, and exits non-zero if any step fails or runs no tests. It writes `LOG_DIR/record.txt` and one log per step. The advisory lane `bash scripts/ci-gates.sh ccsd-evidence` runs this script and the two-build check `ci/ccsd-repro-check.sh` and keeps both records (see [CI.md](CI.md), "M5 release evidence lane"). It is opt-in and in no merge gate. The ordinary CI lane also runs the same test files one by one through `ci/select-packages.sh` (none of them is in `ci/not-run-in-ci.tsv`).
+The script runs 29 steps in order with `cargo test`, each against the real `ccsd`, `ccsd-seal-service`, `ccsd-audit-*`, `ccsd-ctl` and broker binaries, prints one line per step (result, seconds, test count) and a final `RESULT` line, and exits non-zero if any step fails or runs no tests, or if a test was skipped and `M5_ADVISORY=1` is not set ([isolated-child cases](#isolated-child-cases)). It writes `LOG_DIR/record.txt` and one log per step. The advisory lane `bash scripts/ci-gates.sh ccsd-evidence` runs this script and the two-build check `ci/ccsd-repro-check.sh` and keeps both records (see [CI.md](CI.md), "M5 release evidence lane"). It is opt-in and in no merge gate. The ordinary CI lane also runs the same test files one by one through `ci/select-packages.sh` (none of them is in `ci/not-run-in-ci.tsv`).
 
 ## Result
 
@@ -53,7 +54,32 @@ PASS   p2-proxy             13s   34 tests  ccsd-core::proxy_transport
 
 Defeat run: `assert!(false)` added to `a_software_vault_migrates_to_a_service_process_and_survives_its_restart` (`seal_migration_process.rs`), then `ONLY=seal-migration bash ccsd/scripts/m5-suite.sh`: the step printed `FAIL`, named the failing test, the final line was `RESULT: FAIL` and the exit status was 1. The change was reverted.
 
-Five isolated-child cases in `proxy_transport.rs` are skipped by name in the `p2-proxy` step, so this suite run does not prove them. They need the installed `fastenv-ns` launcher (the fastenv host grant). This host has it: on 25 November 2026 all five passed by hand as UID 1003 (`cargo test -p ccsd-core --test proxy_transport -- isolated_child without_the_relay does_not_trust_the_per_run_ca`, 5 passed). The CI image has no launcher, so there they fail by name and `ci/not-run-in-ci.tsv` lists them.
+The 15 November run above skipped the five [isolated-child cases](#isolated-child-cases), so it does not prove them.
+
+## Isolated-child cases
+
+Five tests in `proxy_transport.rs` run a Python child under the installed `fastenv-ns` launcher (the fastenv host grant). The launcher gives the child a fresh network namespace with loopback only, and a file tree that holds only the system folders (and, for the relay cases, the CA file).
+
+**Which hosts run them.** The `p2-proxy` step runs them with `FASTENV_HOST_GRANT=1` when the launcher file is present (`/usr/local/libexec/fastenv/fastenv-ns`, or the path in `FASTENV_THROWAWAY_NS`). The step fails if one of the five has no `ok` line, and a present launcher that cannot do the work fails them by name. This host, which is the developer host and the CI host, has the launcher, so a direct run proves them here. The `monorepo-ci` image has none: there the suite prints `SKIPPED BY NAME` for each, exits 1 unless `M5_ADVISORY=1`, and counts them as not proven on the `RESULT` line. The ordinary CI lane does not run them and lists them in `ci/not-run-in-ci.tsv` ([CI.md](CI.md)).
+
+| Test | What it checks |
+| --- | --- |
+| `test_e04_the_isolated_child_has_no_direct_route_to_the_observer_or_any_address` | With no relay, the child cannot connect to a listener on host loopback or to a documentation address (`203.0.113.9:80`). The listener counts no connection |
+| `test_e05_the_isolated_child_cannot_reach_core_or_the_proxy_and_holds_only_a_handle` | The child cannot connect to core's socket or read the proxy process's `/proc` environment or arguments. Its output, which prints its environment and arguments, holds no credential. The proxy still answers a request from the host afterwards |
+| `test_e04_the_isolated_child_reaches_the_proxy_only_through_the_launchers_relay` | Through the launcher's relay the child completes CONNECT, verifies TLS against the per-run CA and gets a 200. The upstream sees the request once, with the injected credential. The child cannot reach the host listener, the documentation address, the proxy's host address or core's socket, and cannot list the folder that holds core's socket and the store. The credential is in none of the child's standard output or error, nor in the proxy process's arguments or environment |
+| `test_defeat_run_without_the_relay_the_child_cannot_reach_the_proxy` | The same child with the relay left out cannot reach the proxy. It gets no response and no connection, and the upstream and the host listener see nothing |
+| `test_defeat_run_a_child_that_does_not_trust_the_per_run_ca_gets_no_interception` | With the relay and a CA that is not the proxy's, CONNECT succeeds and TLS verification fails. No response arrives and the upstream sees no request |
+
+Not checked by these five: an attempt to open a store file by its path, memory or descriptor inspection, a child UID that differs from the proxy's, and a real agent sandbox, SDK or provider.
+
+On 25 November 2026 `bash ccsd/scripts/m5-suite.sh` ran on this host as UID 1003, from the tree of this change: `RESULT: PASS, 29 steps, 385s total`, nothing skipped. The `p2-proxy` step ran 39 tests, the five above among them.
+
+Defeat runs of the same day, each with `ONLY=p2-proxy`:
+
+- `FASTENV_THROWAWAY_NS` naming a missing file: five `SKIPPED BY NAME` lines, `RESULT: FAIL`, exit 1.
+- The same with `M5_ADVISORY=1`: the same five lines, `RESULT: PASS` with `5 tests SKIPPED BY NAME (advisory mode, not proven)`, exit 0.
+- `FASTENV_THROWAWAY_NS=/bin/false`, a present launcher that cannot do the work, with `M5_ADVISORY=1`: all five failed by name, nothing was skipped, exit 1.
+- A test name that no test has, added to the script's list: the step printed `isolated-child case did not run` and `FAIL`, exit 1. The change was reverted.
 
 ## Peer checks on one host uid
 
@@ -130,8 +156,8 @@ Completion evidence of plan row M5: all applicable P1 to P10 checks, two-host sh
 
 | Check | Applicable | Test (file:line) | Status |
 | --- | --- | --- | --- |
-| P1 separate core and guard | yes | `operator_seal_process.rs:322` (KEK in another process, core fails closed), `install_process.rs:81` (store mode and owner abort hardened start) | Partly proven. No ccsd test puts a guard in a user namespace and has it try to read the store files. The `proxy_transport.rs` isolated-child cases probe the core socket and the proxy's process files, not the store. The suite skips them by name. They passed by hand on this host on 25 November 2026 |
-| P2 wire injection | yes | `proxy_transport.rs:378` (credential injected by the proxy over TLS, not in child inputs), `:1800` (private and metadata addresses never reached) | Proven with a fixture upstream. The suite skips the isolated-child bypass cases. They passed by hand on this host on 25 November 2026 with the installed launcher, and they do not run in the CI image |
+| P1 separate core and guard | yes | `operator_seal_process.rs:322` (KEK in another process, core fails closed), `install_process.rs:81` (store mode and owner abort hardened start) | Partly proven. No ccsd test has a guard in a user namespace try to open a store file. The [isolated-child cases](#isolated-child-cases) probe the core socket and the proxy's process files, and one is refused when it lists the folder that holds the store. They run on a host with the installed launcher |
+| P2 wire injection | yes | `proxy_transport.rs:378` (credential injected by the proxy over TLS, not in child inputs), `:1800` (private and metadata addresses never reached) | Proven with a fixture upstream. The [isolated-child bypass cases](#isolated-child-cases) run on a host with the installed launcher. They do not run in the CI image |
 | P3 bounded leases | yes | `provider_broker_process.rs:696` broader scope rejected and token revoked, `:701` longer expiry rejected, `proxy_transport.rs:905` revoked session refused | Proven against a fixture provider. A real provider's TTL and revocation are not proven (`ccsd-m2-working-execution-path`) |
 | P4 attribution and audit | yes | `sink_failure_process.rs:359`, `verifier.rs:155`, `checkpoint.rs:78`, `freshness_restore_process.rs:447` | Proven with a local file sink. Real object-lock retention is not proven |
 | P5 approval | yes | `team_process.rs:319` full ceremony, `:450` self-approval refused, `approver_cli.rs:118`, `key_rotation_failure_process.rs:1350` stale roster epoch | Proven with software approvers. Hardware approvers are not proven (`ccsd-m3-hardware-approver-ceremony-optional`) |
@@ -156,13 +182,13 @@ Not run: the cold-build cost (the build directory was warm, so 49 s is a lower b
 
 ## Not proven
 
-- No ccsd test has a guard in a user namespace try to read the store files. The suite and the CI lane do not run the isolated-child egress cases: the suite skips them by name and the CI image has no `fastenv-ns` launcher. They pass by hand on this host. The kernel's DAC rule against another account is not tested by design ([peer checks on one host uid](#peer-checks-on-one-host-uid)).
+- No ccsd test has a guard in a user namespace try to open a store file. The CI image has no `fastenv-ns` launcher, so no run in it proves the [isolated-child cases](#isolated-child-cases): only a direct run on a host with the launcher does. The kernel's DAC rule against another account is not tested by design ([peer checks on one host uid](#peer-checks-on-one-host-uid)).
 - Software seal only. No hardware or host seal (TPM, HSM, cloud KMS).
 - No real two-host network and no separate machines: partitions are SIGSTOP or a killed process, not a cut link.
 - No real object-lock sink and no separate administrative domain for the sink.
 - No real SPIFFE workload API, no real CI issuer, no real provider, no hardware approvers.
 - No human security review. The agent review of 15 November 2026 ([record](code-reviews/2026-11-15-m5-independent-security-review.md)) names what it did not read. Open findings: `ccsd-m5-erase-confirms-seal-revoke`, `ccsd-m5-checkpoint-publisher-authentication`, `ccsd-m5-review-low-findings`.
-- The release evidence lane is opt-in and advisory. Nothing starts it on a schedule or on a merge, so a person must run it. The isolated-child cases the suite skips by name did not run in it either.
+- The release evidence lane is opt-in and advisory. Nothing starts it on a schedule or on a merge, so a person must run it. Run in the CI image, it does not run the isolated-child cases.
 - Open limits in key rotation (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`).
 
 Real two-host, hardware and object-lock evidence is the optional follow-up `ccsd-m5-two-host-evidence-optional`. It never gates M5 (owner decision of 15 November 2026, `docs/engineering-strategy.md` section 4, "Optional external items").
