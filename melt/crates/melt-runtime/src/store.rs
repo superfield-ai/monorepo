@@ -418,7 +418,7 @@ pub(crate) fn host_arch() -> &'static str {
     }
 }
 
-fn select_platform(index: &ImageIndex, digest: &Digest) -> Result<Descriptor> {
+pub(crate) fn select_platform(index: &ImageIndex, digest: &Digest) -> Result<Descriptor> {
     let mut seen = Vec::new();
     for d in index.manifests() {
         match d.platform() {

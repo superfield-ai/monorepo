@@ -420,6 +420,13 @@ pub(crate) fn egress_entry(entry: &str) -> Result<String, String> {
         .map_err(|r| r.reason)
 }
 
+/// Whether a deploy imports `w`'s image into the node registry `node`: it has a `layout`, or its image names some
+/// other registry, or none.
+pub(crate) fn imported_into(w: &Workload, node: &str) -> bool {
+    w.layout.is_some()
+        || melt_runtime::ImageRef::parse(&w.image).map_or(true, |i| i.registry() != Some(node))
+}
+
 /// The node registry host of a native spec, when it names one.
 fn node_of(spec: &Spec) -> Option<&str> {
     spec.fastenv
@@ -428,8 +435,8 @@ fn node_of(spec: &Spec) -> Option<&str> {
         .and_then(|r| registry_host(r).ok())
 }
 
-/// Map one service to a version 1 spec, or name every field that has no mapping. `node` is the node registry a
-/// `layout` is imported into (`fastenv.registry`).
+/// Map one service to a version 1 spec, or name every field that has no mapping. `node` is the node registry
+/// (`fastenv.registry`) every image is imported into and pulled from.
 pub fn map_workload(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec, Vec<String>> {
     map_as(w, tier, "services", node)
 }
@@ -677,14 +684,14 @@ fn map_as(
             env.insert(SCRAM_VERIFIER_ENV.to_owned(), verifier.to_string());
         }
     }
-    let repository = match (image.registry(), image.repository()) {
-        // An imported layout is pulled from the node registry, under the image's own repository path.
-        (_, Some(p)) if w.layout.is_some() => match node {
-            Some(n) => format!("{n}/{p}"),
-            None => return Err(no),
-        },
-        (Some(r), Some(p)) => format!("{r}/{p}"),
-        (None, Some(p)) => p.to_string(),
+    let repository = match (node, image.registry(), image.repository()) {
+        // With a node registry every image is pulled from it, under the image's own repository path: a layout and
+        // an upstream image are imported first, and any other already names it.
+        (Some(n), _, Some(p)) => format!("{n}/{p}"),
+        // A layout has nowhere to be imported.
+        (None, _, Some(_)) if w.layout.is_some() => return Err(no),
+        (None, Some(r), Some(p)) => format!("{r}/{p}"),
+        (None, None, Some(p)) => p.to_string(),
         _ => {
             return Err(vec![format!(
                 "{section}.{}.image: the native provider needs a named repository with the digest",
@@ -1362,6 +1369,8 @@ pub enum NativeDefeat {
     SkipScaledPreflight,
     /// Send a layout that lacks an image point, so the provider is the one that refuses it.
     SkipPointsCheck,
+    /// Leave an upstream image under its own name and import nothing for it, as a deploy once did.
+    SkipUpstreamImport,
 }
 
 /// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
@@ -1453,8 +1462,10 @@ fn skip_run_once(spec: &Spec, want: &mut Desired, state: Option<&State>) -> Vec<
     done
 }
 
-/// Import every `layout` of the spec into the node registry, so the provider pulls each image by its digest.
-fn import_layouts(spec: &Spec) -> Result<Vec<String>, String> {
+/// Import every image of the spec that does not already name the node registry into it, so the provider pulls
+/// each image by its digest from there: a `layout` is pushed as it is, and an upstream image is pulled from its own
+/// registry first (`import_upstream`).
+fn import_images(spec: &Spec, defeat: NativeDefeat) -> Result<Vec<String>, String> {
     let Some(node) = node_of(spec) else {
         return Ok(Vec::new());
     };
@@ -1462,8 +1473,16 @@ fn import_layouts(spec: &Spec) -> Result<Vec<String>, String> {
         .map_err(|e| format!("node registry {node}: {e}"))?;
     let mut lines = Vec::new();
     for w in spec.jobs.iter().chain(&spec.services) {
-        let Some(dir) = &w.layout else { continue };
+        if !imported_into(w, node) {
+            continue;
+        }
         let image = melt_runtime::ImageRef::parse(&w.image).map_err(|e| e.to_string())?;
+        let Some(dir) = &w.layout else {
+            if defeat != NativeDefeat::SkipUpstreamImport {
+                lines.push(import_upstream(spec, w, &image, &registry, node)?);
+            }
+            continue;
+        };
         let repository = image
             .repository()
             .ok_or_else(|| format!("{}: image names no repository", w.name))?;
@@ -1484,6 +1503,53 @@ fn import_layouts(spec: &Spec) -> Result<Vec<String>, String> {
         ));
     }
     Ok(lines)
+}
+
+/// Copy one digest-pinned upstream image into the node registry under its own repository path. An image the node
+/// registry already holds is left alone and its own registry is not asked. Otherwise it is pulled by digest into
+/// the image store under `runtime.root`, over TLS that trusts what the legacy pull trusts, and this host's platform
+/// of it is pushed by digest.
+fn import_upstream(
+    spec: &Spec,
+    w: &Workload,
+    image: &melt_runtime::ImageRef,
+    node_registry: &melt_runtime::Registry,
+    node: &str,
+) -> Result<String, String> {
+    let (Some(host), Some(repository)) = (image.registry(), image.repository()) else {
+        return Err(format!(
+            "{}: {} names no registry, and the spec gives no layout",
+            w.name, w.image
+        ));
+    };
+    let digest = image.digest();
+    let to = format!("{node}/{repository}@{digest}");
+    let held = node_registry
+        .has_manifest(repository, digest)
+        .map_err(|e| format!("{}: node registry {node}: {e}", w.name))?;
+    if held {
+        return Ok(format!("{}: the node registry already holds {to}", w.name));
+    }
+    let store = melt_runtime::ImageStore::open(spec.root.join("images"))
+        .map_err(|e| format!("{}: image store: {e}", w.name))?;
+    let roots = crate::deploy::system_roots()?;
+    let upstream = melt_runtime::Registry::new(host, melt_runtime::Trust::Authority(roots))
+        .map_err(|e| format!("{}: registry {host}: {e}", w.name))?;
+    store
+        .pull(&upstream, image)
+        .map_err(|e| format!("{}: pull {}: {e}", w.name, w.image))?;
+    node_registry
+        .push_host_image(store.root(), repository, digest)
+        .map_err(|e| {
+            format!(
+                "{}: import of {} into the node registry {node} failed: {e}",
+                w.name, w.image
+            )
+        })?;
+    Ok(format!(
+        "{}: imported {} into the node registry as {to}",
+        w.name, w.image
+    ))
 }
 
 /// The snapshot's tool jobs on the native provider. Each tool is a fresh one-shot provider job named after the
@@ -1808,6 +1874,26 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     deploy_with(spec, NativeDefeat::None)
 }
 
+/// The defeat run `SkipUpstreamImport`: put each upstream image's own name back in the desired state.
+fn keep_upstream_names(spec: &Spec, want: &mut Desired) {
+    let own_name = |name: &str| {
+        let w = spec
+            .jobs
+            .iter()
+            .chain(&spec.services)
+            .find(|w| w.name == name && w.layout.is_none())?;
+        let i = melt_runtime::ImageRef::parse(&w.image).ok()?;
+        Some(format!("{}/{}", i.registry()?, i.repository()?))
+    };
+    let services = want.services.iter_mut().map(|s| (&s.name, &mut s.spec));
+    let jobs = want.jobs.iter_mut().map(|j| (&j.name, &mut j.spec));
+    for (name, wire) in services.chain(jobs) {
+        if let Some(repository) = own_name(name) {
+            wire.image.repository = repository;
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> {
     let mut want = match desired(spec) {
@@ -1871,8 +1957,11 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             .collect()
     };
     lines.splice(0..0, pg_rotation_lines);
+    if defeat == NativeDefeat::SkipUpstreamImport {
+        keep_upstream_names(spec, &mut want);
+    }
     if !want.services.is_empty() {
-        // Refuse before the layouts are imported, so a refused spec sends nothing anywhere.
+        // Refuse before any image is imported, so a refused spec sends nothing anywhere.
         match Deployer::new(&backend, path, options(spec)).preflight(&want, state.as_ref()) {
             Ok(_) => {}
             Err(DeployError::Refused(rs)) => {
@@ -1887,7 +1976,7 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     if !scaled_refusals.is_empty() {
         return Ok(refused(scaled_refusals));
     }
-    match import_layouts(spec) {
+    match import_images(spec, defeat) {
         Ok(mut l) => lines.append(&mut l),
         Err(e) => {
             lines.push(format!("error: {e}"));
@@ -2228,8 +2317,14 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The upstream TLS registry of the import tests, shared with `tests/native_upstream_import_real.rs`.
+#[cfg(test)]
+#[path = "../tests/support_registry/mod.rs"]
+mod support_registry;
+
 #[cfg(test)]
 mod tests {
+    use super::support_registry::{two_platform_image, Upstream, UpstreamImage};
     use super::*;
     use std::sync::atomic::Ordering;
 
@@ -4229,6 +4324,7 @@ mod tests {
                     secret.display()
                 ),
             );
+            on_node(&mut spec, reg.port);
             let api = spec.services.iter_mut().find(|w| w.name == "api").unwrap();
             api.image = format!("registry.example/app:1@{}", built.digest);
             spec
@@ -4271,6 +4367,245 @@ mod tests {
         assert!(!reg.log.lock().unwrap().is_empty());
         let r = deploy(&build("whole", &["/run/secrets/token"])).unwrap();
         assert_eq!(r.code, 0, "{:?}", r.lines);
+    }
+
+    // upstream images: pulled and imported into the node registry (feature
+    // melt-deploy-imports-upstream-images-into-node-registry) -----------------------------------------------
+
+    /// Name the node registry on `port` in every image that has no layout, so nothing is imported for it.
+    fn on_node(spec: &mut Spec, port: u16) {
+        for w in spec.jobs.iter_mut().chain(&mut spec.services) {
+            if w.layout.is_none() {
+                w.image = w
+                    .image
+                    .replace("registry.example/", &format!("127.0.0.1:{port}/"));
+            }
+        }
+    }
+
+    /// Run `body` in a child of this test binary whose `SSL_CERT_FILE` names the file `body` is given, so a test
+    /// trusts its registry the way a deploy does, with no change to this process's environment.
+    fn with_ssl_cert_file(test: &str, body: fn(&std::path::Path)) {
+        const CHILD: &str = "MELT_TEST_UPSTREAM_CA";
+        if let Some(ca) = std::env::var_os(CHILD) {
+            body(std::path::Path::new(&ca));
+            return;
+        }
+        let ca = std::env::temp_dir().join(format!("mnr-ca-{}-{test}.pem", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                format!("native_deploy::tests::{test}").as_str(),
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, &ca)
+            .env("SSL_CERT_FILE", &ca)
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&ca);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// The fixture provider, a node registry, an upstream TLS registry holding a two-platform `library/postgres`,
+    /// and a spec whose `db` runs that image. Every other image already names the node registry.
+    struct UpstreamRun {
+        n: Native,
+        node: NodeRegistry,
+        upstream: Upstream,
+        image: UpstreamImage,
+        spec: Spec,
+    }
+
+    impl UpstreamRun {
+        fn new(tag: &str, ca: &std::path::Path) -> UpstreamRun {
+            let n = Native::new(tag);
+            let node = node_registry();
+            let image =
+                two_platform_image(&[b"the base layer".to_vec(), b"the top layer".to_vec()]);
+            let upstream = Upstream::start(&image, ca);
+            let mut spec = n.spec(
+                "",
+                &format!(", registry: 'http://127.0.0.1:{}'", node.port),
+                "    entrypoint: [/task, exit, '0']
+",
+                "",
+            );
+            let db = spec.services.iter_mut().find(|w| w.name == "db").unwrap();
+            db.image = format!("{}/library/postgres:16@{}", upstream.host(), image.index);
+            for w in spec.jobs.iter_mut().chain(&mut spec.services) {
+                w.image = w
+                    .image
+                    .replace("registry.example/", &format!("127.0.0.1:{}/", node.port));
+            }
+            UpstreamRun {
+                n,
+                node,
+                upstream,
+                image,
+                spec,
+            }
+        }
+
+        fn node_host(&self) -> String {
+            format!("127.0.0.1:{}", self.node.port)
+        }
+    }
+
+    #[test]
+    fn an_upstream_image_is_imported_into_the_node_registry_and_named_there() {
+        with_ssl_cert_file(
+            "an_upstream_image_is_imported_into_the_node_registry_and_named_there",
+            |ca| {
+                let run = UpstreamRun::new("upstream", ca);
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 0, "{:?}", r.lines);
+                let node = run.node_host();
+                let wire = run.n.provider.spec_json("db").unwrap();
+                assert_eq!(
+                    wire["image"]["repository"],
+                    format!("{node}/library/postgres")
+                );
+                assert_eq!(wire["image"]["digest"], run.image.index);
+                // The node registry received exactly the index and this host's platform.
+                let held: std::collections::BTreeSet<String> =
+                    run.node.blobs.lock().unwrap().keys().cloned().collect();
+                let want: std::collections::BTreeSet<String> =
+                    run.image.host.iter().cloned().collect();
+                assert_eq!(held, want);
+                assert_eq!(want.len(), 5, "index, manifest, config and two layers");
+                let log = run.node.log.lock().unwrap().clone();
+                assert!(
+                    log.contains(&format!(
+                        "PUT /v2/library/postgres/manifests/{} HTTP/1.1",
+                        run.image.index
+                    )),
+                    "{log:?}"
+                );
+                // Nothing of the other platform was asked of the upstream registry or sent to the node's.
+                let asked = run.upstream.log.lock().unwrap().clone();
+                assert!(!asked.is_empty());
+                for d in &run.image.other {
+                    assert!(
+                        asked.iter().chain(&log).all(|l| !l.contains(d.as_str())),
+                        "{d}: {asked:?} {log:?}"
+                    );
+                }
+                assert!(
+                    asked
+                        .iter()
+                        .chain(&log)
+                        .all(|l| !l.contains("/manifests/16")),
+                    "a tag was sent: {asked:?} {log:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn an_image_the_node_registry_holds_is_not_pulled_again() {
+        with_ssl_cert_file(
+            "an_image_the_node_registry_holds_is_not_pulled_again",
+            |ca| {
+                let run = UpstreamRun::new("held", ca);
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 0, "{:?}", r.lines);
+                assert!(!run.upstream.log.lock().unwrap().is_empty());
+                run.upstream.log.lock().unwrap().clear();
+                // Without its local copy, only the node registry's answer can keep the deploy off the upstream.
+                fs::remove_dir_all(run.spec.root.join("images")).unwrap();
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 0, "{:?}", r.lines);
+                let asked = run.upstream.log.lock().unwrap().clone();
+                assert!(asked.is_empty(), "{asked:?}");
+                assert!(
+                    r.lines
+                        .iter()
+                        .any(|l| l.starts_with("db: the node registry already holds ")),
+                    "{:?}",
+                    r.lines
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_failed_upstream_import_deploys_nothing() {
+        with_ssl_cert_file("a_failed_upstream_import_deploys_nothing", |ca| {
+            for (tag, why) in [
+                ("up500", "status 500"),
+                ("upbad", "blob refused: its content hashes to"),
+            ] {
+                let run = UpstreamRun::new(tag, ca);
+                if tag == "up500" {
+                    run.upstream.broken.store(true, Ordering::SeqCst);
+                } else {
+                    // Other bytes of the same length under the top layer's digest.
+                    let layer = sha(b"the top layer");
+                    run.upstream
+                        .blobs
+                        .lock()
+                        .unwrap()
+                        .insert(layer, b"the bad layer".to_vec());
+                }
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 1, "{:?}", r.lines);
+                assert_eq!(r.lines.last().unwrap(), "nothing was changed");
+                assert!(
+                    r.lines.iter().any(
+                        |l| l.starts_with("error: db: pull ") && l.to_lowercase().contains(why)
+                    ),
+                    "{why}: {:?}",
+                    r.lines
+                );
+                assert!(
+                    run.n.provider.effects().is_empty(),
+                    "{:?}",
+                    run.n.provider.effects()
+                );
+                assert!(!run
+                    .node
+                    .blobs
+                    .lock()
+                    .unwrap()
+                    .contains_key(&run.image.index));
+            }
+        });
+    }
+
+    #[test]
+    fn defeat_without_the_import_the_upstream_image_is_refused_not_found() {
+        with_ssl_cert_file(
+            "defeat_without_the_import_the_upstream_image_is_refused_not_found",
+            |ca| {
+                let run = UpstreamRun::new("noimport", ca);
+                // The provider pulls from the node registry alone, as the server's operator file makes it.
+                run.n.provider.set_image_registry(&run.node_host());
+                let r = deploy_with(&run.spec, NativeDefeat::SkipUpstreamImport).unwrap();
+                assert_ne!(r.code, 0, "{:?}", r.lines);
+                assert!(
+                    r.lines
+                        .iter()
+                        .any(|l| l.contains("db") && l.contains("not-found")),
+                    "{:?}",
+                    r.lines
+                );
+                assert_eq!(
+                    run.n.provider.spec_json("db").unwrap()["image"]["repository"],
+                    format!("{}/library/postgres", run.upstream.host())
+                );
+                assert!(run.upstream.log.lock().unwrap().is_empty());
+                // The control: the same spec with the import deploys under the same provider.
+                let run = UpstreamRun::new("withimport", ca);
+                run.n.provider.set_image_registry(&run.node_host());
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 0, "{:?}", r.lines);
+            },
+        );
     }
 
     fn sha(bytes: &[u8]) -> String {
@@ -4395,6 +4730,7 @@ mod tests {
             .clone();
         // The api's image is the layout's manifest digest.
         let mut spec = spec;
+        on_node(&mut spec, reg.port);
         let api_w = spec.services.iter_mut().find(|w| w.name == "api").unwrap();
         api_w.image = format!("registry.example/app:1@{manifest}");
         let r = deploy(&spec).unwrap();
@@ -4427,10 +4763,10 @@ mod tests {
         let wire = n.provider.spec_json("api").unwrap();
         assert_eq!(wire["image"]["repository"], format!("{node}/app"));
         assert_eq!(wire["image"]["digest"], manifest);
-        // Services without a layout keep their own registry.
+        // An image that already names the node registry is used as it is, and nothing is pushed for it.
         assert_eq!(
             n.provider.spec_json("db").unwrap()["image"]["repository"],
-            "registry.example/db"
+            format!("{node}/db")
         );
     }
 
@@ -4454,6 +4790,7 @@ mod tests {
             "    entrypoint: [/task, exit, '0']\n",
             &format!("    layout: {}\n", layout.display()),
         );
+        on_node(&mut spec, reg.port);
         spec.services
             .iter_mut()
             .find(|w| w.name == "api")

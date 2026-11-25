@@ -897,8 +897,8 @@ fn hostile_archives_are_refused_by_name_and_write_nothing() {
             "unsafe-path",
         ),
         (
-            "absolute symlink",
-            vec![It::Sym("x", "/etc")],
+            "absolute symlink that climbs after a name",
+            vec![It::Sym("x", "/etc/../..")],
             "unsafe-path",
         ),
         (
@@ -1516,8 +1516,8 @@ fn a_hostile_upper_layer_is_refused_by_name() {
             "unsupported-entry",
         ),
         (
-            "absolute link",
-            vec![It::Sym("abs", "/somewhere")],
+            "absolute link above the root",
+            vec![It::Sym("abs", "/../somewhere")],
             "unsafe-path",
         ),
     ];
@@ -1584,4 +1584,73 @@ fn the_expansion_bounds_cover_every_layer_together() {
     assert_eq!(r.unwrap_err(), CacheRefusal::ExpansionExceeded("bytes"));
     let (_t, r) = merge(&[one("a"), one("b")], 1, 1 << 20);
     assert_eq!(r.unwrap_err(), CacheRefusal::ExpansionExceeded("files"));
+}
+
+/// An absolute target is written relative to the tree root, so it names the same file in the job and cannot leave
+/// the tree on the host (feature `melt-deploy-imports-upstream-images-into-node-registry`).
+#[test]
+fn an_absolute_link_target_becomes_relative_to_the_tree_root() {
+    let layer = vec![
+        It::Dir("usr/"),
+        It::Dir("usr/bin/"),
+        It::Dir("etc/"),
+        It::Dir("etc/alternatives/"),
+        It::File("etc/alternatives/awk", b"the awk", 0o755),
+        It::Sym("usr/bin/awk", "/etc/alternatives/awk"),
+        It::Sym("top", "//etc/alternatives/awk"),
+        It::Sym("usr/bin/root", "/"),
+    ];
+    let (tmp, r) = merge(&[layer], 100, 1 << 20);
+    r.unwrap();
+    let tree = tmp.0.join("tree");
+    let link = |p: &str| fs::read_link(tree.join(p)).unwrap();
+    assert_eq!(link("usr/bin/awk"), Path::new("../../etc/alternatives/awk"));
+    assert_eq!(link("top"), Path::new("etc/alternatives/awk"));
+    assert_eq!(link("usr/bin/root"), Path::new("../../"));
+    assert_eq!(fs::read(tree.join("usr/bin/awk")).unwrap(), b"the awk");
+    assert_eq!(fs::read(tree.join("top")).unwrap(), b"the awk");
+}
+
+#[test]
+fn a_rewritten_link_keeps_every_other_archive_rule() {
+    let cases: Vec<(&str, It, &str)> = vec![
+        (
+            "dotdot after a name",
+            It::Sym("a/x", "/etc/../shadow"),
+            "unsafe-path",
+        ),
+        ("dotdot at the root", It::Sym("a/x", "/.."), "unsafe-path"),
+        (
+            "dotdot above the root",
+            It::Sym("a/x", "/./../etc"),
+            "unsafe-path",
+        ),
+        ("the root from the root", It::Sym("x", "/"), "unsafe-path"),
+        ("empty target", It::Sym("a/x", ""), "unsafe-path"),
+        (
+            "character device",
+            It::Raw(b"dev/null", b'3', b"", b""),
+            "unsupported-entry",
+        ),
+        (
+            "block device",
+            It::Raw(b"dev/sda", b'4', b"", b""),
+            "unsupported-entry",
+        ),
+        (
+            "fifo",
+            It::Raw(b"a/pipe", b'6', b"", b""),
+            "unsupported-entry",
+        ),
+        (
+            "hardlink to an absolute path",
+            It::Hard("h", "/etc/passwd"),
+            "unsafe-path",
+        ),
+    ];
+    for (name, entry, want) in cases {
+        let (_tmp, r) = merge(&[vec![It::Dir("a/"), entry]], 100, 1 << 20);
+        let e = r.unwrap_err();
+        assert_eq!(e.name(), want, "{name}: {e:?}");
+    }
 }

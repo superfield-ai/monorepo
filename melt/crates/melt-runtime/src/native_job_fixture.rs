@@ -80,6 +80,7 @@ struct Inner {
     health_endpoints: Vec<fastenv::relay::HealthEndpoint>,
     volume_root: Option<std::path::PathBuf>,
     receipts: Receipts,
+    image_registry: Option<String>,
 }
 
 impl Default for Inner {
@@ -100,6 +101,7 @@ impl Default for Inner {
             health_endpoints: Vec::new(),
             volume_root: None,
             receipts: Receipts::Withhold,
+            image_registry: None,
         }
     }
 }
@@ -195,6 +197,12 @@ impl FixtureProvider {
     /// Serve volumes from `<root>/<name>`. A spec naming a volume with no such directory is refused.
     pub fn set_volume_root(&self, root: &Path) {
         self.g().volume_root = Some(root.to_path_buf());
+    }
+
+    /// Pull images only from the registry `host` (`name[:port]`), as a server with `images.node_registry` does:
+    /// `prepare` of an image on any other host fails `not-found`.
+    pub fn set_image_registry(&self, host: &str) {
+        self.g().image_registry = Some(host.to_string());
     }
 
     pub fn set_receipts(&self, r: Receipts) {
@@ -411,6 +419,12 @@ impl Backend for FixtureProvider {
             Mutation::Prepare => {
                 if !g.svcs.contains_key(&name) {
                     return Ok(fail(env, "unknown-scope"));
+                }
+                if let Some(host) = &g.image_registry {
+                    let image = g.svcs[&name].spec.as_ref().map(|s| &s.image);
+                    if image.is_some_and(|i| !i.repository.starts_with(&format!("{host}/"))) {
+                        return Ok(fail(env, "not-found"));
+                    }
                 }
                 g.next += 1;
                 let id = IncarnationId::parse(&format!("11111111-0000-4000-8000-{:012x}", g.next))

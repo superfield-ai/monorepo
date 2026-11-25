@@ -2097,25 +2097,29 @@ impl Spec {
         }
     }
 
-    /// A native `layout` is imported into the node registry, so it needs `fastenv.registry`, and a registry
-    /// with no layout to import is refused rather than ignored.
+    /// A native `layout` is imported into the node registry, so it needs `fastenv.registry`. A registry with
+    /// nothing to import, no layout and no upstream image, is refused rather than ignored.
     fn check_registry(&self) -> Result<(), String> {
         let Some(c) = &self.fastenv else {
             return Ok(());
         };
-        let layout = self
-            .jobs
-            .iter()
-            .chain(&self.services)
-            .find(|w| w.layout.is_some());
-        match (layout, &c.registry) {
-            (Some(w), None) => Err(format!(
-                "{} {}: layout on the native provider is imported into the node registry, so it needs fastenv.registry (http://name[:port])",
-                if self.jobs.iter().any(|j| j.name == w.name) { "job" } else { "service" },
-                w.name
-            )),
-            (None, Some(_)) => Err("fastenv: registry is only used to import a layout, and no job or service names one".into()),
-            _ => Ok(()),
+        let mut all = self.jobs.iter().chain(&self.services);
+        let Some(registry) = &c.registry else {
+            return match all.find(|w| w.layout.is_some()) {
+                Some(w) => Err(format!(
+                    "{} {}: layout on the native provider is imported into the node registry, so it needs fastenv.registry (http://name[:port])",
+                    if self.jobs.iter().any(|j| j.name == w.name) { "job" } else { "service" },
+                    w.name
+                )),
+                None => Ok(()),
+            };
+        };
+        // A value that is no registry address was refused where the field was read.
+        let node = crate::native_deploy::registry_host(registry).unwrap_or_default();
+        if all.any(|w| crate::native_deploy::imported_into(w, node)) {
+            Ok(())
+        } else {
+            Err("fastenv: registry is only used to import a layout or an upstream image, and no job or service has a layout or an image on another registry".into())
         }
     }
 
@@ -2840,7 +2844,7 @@ fn open_runtime(spec: &Spec, emit: bool) -> Result<Hold, String> {
     Ok(Hold(Some(rt.with_telemetry(cfg)), Some(exporter)))
 }
 
-fn system_roots() -> Result<Vec<u8>, String> {
+pub(crate) fn system_roots() -> Result<Vec<u8>, String> {
     let mut tried: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os("SSL_CERT_FILE") {
         tried.push(PathBuf::from(p));
@@ -5554,5 +5558,31 @@ mod tests {
         }
         assert_eq!(refuse_database_credentials(&spec), Vec::<String>::new());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_node_registry_with_only_upstream_images_is_accepted() {
+        let spec = |db: &str, web: &str| {
+            let bounds =
+                "    profile: native-service\n    limits: {cpu_millis: 500, disk_mb: 256}\n";
+            format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop, registry: 'http://127.0.0.1:5005'}}\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n    image: {db}@{DIGEST}\n    entrypoint: [/init]\n{bounds}services:\n  - name: web\n    image: {web}@{OTHER}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n{bounds}"
+            )
+        };
+        let upstream = "registry-1.docker.io/library/postgres:16";
+        let node = "127.0.0.1:5005/acme/web";
+        for text in [spec(upstream, upstream), spec(upstream, node)] {
+            let s = Spec::parse(&text).unwrap();
+            assert_eq!(
+                s.fastenv.unwrap().registry.as_deref(),
+                Some("http://127.0.0.1:5005")
+            );
+        }
+        // Nothing to import: every image already names the node registry and none has a layout.
+        let e = Spec::parse(&spec("127.0.0.1:5005/library/postgres", node)).unwrap_err();
+        assert!(
+            e.starts_with("fastenv: registry is only used to import a layout or an upstream image"),
+            "{e}"
+        );
     }
 }

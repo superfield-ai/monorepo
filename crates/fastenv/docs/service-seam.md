@@ -1217,7 +1217,9 @@ names from that registry over the OCI distribution protocol, by digest only.
   `http://127.0.0.1:5005`. Redirects are not followed. Any other address refuses the operator file by name.
 - An image repository names that registry by the same `host[:port]` the operator wrote, as `melt deploy` writes it
   (`127.0.0.1:5005/acme/app`). `principals` and the controller's `images` list that full repository and the manifest
-  digest. A repository on any other host is refused `not-found`. Nothing is pulled from upstream.
+  digest. A repository on any other host is refused `not-found`. Nothing is pulled from upstream:
+  `melt deploy` imports an upstream image into the node registry first (`melt/docs/design/deploy.md`, "Native
+  replacements").
 - Every `prepare` checks the grant (expiry, repository, digest) and asks the registry for the manifest, a warm cache
   included. The manifest is hashed before it is read (`corrupt`). An index resolves to this host's `linux`
   platform. Layers are tar or gzip tar. A zstd or any other layer media type is `source-error`, and the server's log
@@ -1232,9 +1234,10 @@ names from that registry over the OCI distribution protocol, by digest only.
   in a pinned root and `melt image build` writes none. This is part of the expansion, before the tree is sealed, so
   the tree's manifest covers them. Every other mount point (a volume path, a delivered file) must be in the image.
   `melt image build` writes them as empty entries (`melt/docs/design/deploy.md`, "Building an image").
-- The cache's archive rules still apply. An image with an absolute symlink target, a device node or a fifo is
-  refused (`unsafe-path`, `unsupported-entry`). Many distribution base images hold absolute links, so they are
-  refused today.
+- The cache's archive rules still apply. A device node, a fifo or a hard link to anything but an earlier regular
+  file of the same layer is refused (`unsupported-entry`). An absolute symlink target, which many distribution base
+  images hold, is written relative to the tree root as the layer is expanded ("Archive entries" in the layer cache's
+  rules).
 - The registry must hold what was pushed to it. ctl's node registry on flowd is pull only (it answers a write with
   405, `ctl/docs/technical/ci-node-oci-registry.md`), so a `layout` push needs a registry on loopback that accepts
   writes.
@@ -1245,8 +1248,14 @@ Evidence is `tests/node_registry_pull.rs`, with a test registry on loopback that
 `melt deploy` makes. The admission `server_config` wires runs everywhere. At grant tier on the developer host
 (24 November 2026, advisory, the installed `fastenv-ns`) the shipped `fastenv serve` pulled a pushed two-layer image
 with no mount points, and the job printed a file of the upper layer and exited 0. The defeat run took the node
-registry wiring out, and the same `prepare` was refused `image: authority-unavailable`. Not run: flowd's registry, a
-registry product, a `melt deploy` against this server, and a protected runner.
+registry wiring out, and the same `prepare` was refused `image: authority-unavailable`. On 25 November 2026
+(feature `melt-deploy-imports-upstream-images-into-node-registry`, advisory) a `melt deploy` against the shipped
+`fastenv serve` ran a layout service and a job from an upstream-shaped image that `melt deploy` imported, whose
+program is reached through an absolute symlink (`melt/crates/melt-cli/tests/native_upstream_import_real.rs`). Its
+defeat run refuses the absolute link, and `prepare` is refused `image: unsafe-path`. The same day the carbonext
+postgres digest (`sha256:ca0bd484...b641d`) was pulled from Docker Hub, pushed into a test node registry and expanded
+by the wired admission with no refusal. No job ran from it. Not run: flowd's registry, a registry product, and a
+protected runner.
 
 **Recording the native-service run.** `fastenv record-profile --out DIR [--launcher PATH] [--work DIR]` is the
 shipped way to make the file `profile_evidence` names, with no checkout. It starts a throwaway server as the invoking
@@ -1505,8 +1514,14 @@ Rules as implemented:
   hashed while read and compared with the digest before anything is published.
 - Archive entries: normal relative paths only (no `..`, no absolute path, no
   NUL, at most 4096 bytes and 64 components). A parent that is a symlink or file
-  is refused, so nothing is written through a link. A symlink target may use
-  leading `..` only, never above the tree root. Hardlinks are accepted only to an
+  is refused, so nothing is written through a link. An absolute symlink target
+  `/a/b` at an entry `d` directories deep is written as `../` repeated `d` times
+  followed by `a/b`. Inside the job's pinned root, which is the tree, both name
+  the same file, and on the host the relative one cannot leave the tree. It is
+  rewritten while the tree is built, before it is sealed, so the tree's manifest
+  covers it and one digest gives one tree. The written target of every symlink,
+  rewritten or not, may use leading `..` only, never above the tree root. An empty
+  target is refused. Hardlinks are accepted only to an
   earlier regular file of the same layer. Devices, fifos, sparse files and paths
   a layer repeats are refused. Whiteout names (`.wh.*`) are refused in a single
   layer blob and applied between the layers of an image ("The node registry

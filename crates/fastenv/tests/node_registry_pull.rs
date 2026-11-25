@@ -411,6 +411,56 @@ fn the_wired_admission_pulls_a_pushed_image_by_digest_and_merges_its_layers() {
     }
 }
 
+/// [`image`] with a top layer that holds an absolute link, as a distribution base image does.
+fn linked_image() -> Image {
+    let mut image = image();
+    let mut top = tar::Builder::new(Vec::new());
+    add(&mut top, "etc/alternatives/awk", b"the awk\n");
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Symlink);
+    h.set_mode(0o777);
+    h.set_size(0);
+    top.append_link(&mut h, "usr/bin/awk", "/etc/alternatives/awk")
+        .unwrap();
+    let layer = gzip(top.into_inner().unwrap());
+    let mut manifest: Value = serde_json::from_slice(&image.manifests.pop().unwrap()).unwrap();
+    manifest["layers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"mediaType": GZIP_LAYER, "digest": sha(&layer), "size": layer.len()}));
+    image.blobs.push(layer);
+    image.manifests.push(serde_json::to_vec(&manifest).unwrap());
+    image
+}
+
+/// What `melt deploy` leaves in the node registry for an upstream image: an index of which only this host's child
+/// was pushed. The image holds an absolute link.
+#[test]
+fn the_wired_admission_pulls_an_index_with_an_absent_child_and_an_absolute_link() {
+    let img = indexed(linked_image());
+    let registry = NodeRegistry::start();
+    let repo = format!("{}/library/tool", registry.host());
+    registry.push("library/tool", &img);
+    let absent = sha(b"another platform");
+    assert!(!registry.blobs.lock().unwrap().contains_key(&absent));
+    let dir = home_dir("link");
+    let a = admission(dir.path(), ("node_registry", &registry.url()), &repo);
+    let digest = img.digest();
+    admit(a.as_ref(), &digest, &repo, &digest).expect("the index is pulled");
+    assert_eq!(registry.requests(&absent), 0);
+    let root = a.job_root("inc-1", true).unwrap().expect("a pinned tree");
+    assert_eq!(
+        std::fs::read_link(root.join("usr/bin/awk")).unwrap(),
+        Path::new("../../etc/alternatives/awk")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("usr/bin/awk")).unwrap(),
+        "the awk\n"
+    );
+    a.recheck("inc-1").unwrap();
+    unseal(dir.path());
+}
+
 #[test]
 fn the_wired_admission_refuses_by_name_and_publishes_nothing() {
     let img = image();
