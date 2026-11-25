@@ -10,7 +10,7 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fastenv::backend::ImageRef;
 use fastenv::socket_grant::AdmittedAuthority;
@@ -416,6 +416,24 @@ fn content_is_served_only_under_the_repository_that_pushed_it() {
     for path in held_back {
         assert_eq!(server.get(&path).status, 404, "{path}");
     }
+    // A document that is both an index and an image manifest would name blobs nothing checks.
+    let mut both: Value = serde_json::from_slice(&image.manifest).unwrap();
+    both["manifests"] = json!([]);
+    let both = serde_json::to_vec(&both).unwrap();
+    for repository in ["acme/other", "acme/app"] {
+        let refused = server.put_manifest(repository, MANIFEST_TYPE, &both);
+        assert_eq!(refused.status, 400, "{repository}: {}", refused.text());
+        let path = format!("/v2/{repository}/manifests/{}", sha(&both));
+        assert_eq!(server.head(&path).status, 404, "{path}");
+    }
+    // The record keeps the Content-Type, so its length is bounded.
+    let long = "a".repeat(256);
+    assert_eq!(
+        server
+            .put_manifest("acme/app", &long, &image.manifest)
+            .status,
+        400
+    );
     // melt's own push of the same layout uploads each blob under the new repository, and is then served.
     server
         .client()
@@ -516,6 +534,79 @@ fn an_upload_over_the_store_bound_is_refused_and_names_nothing() {
     // A restarted server counts what the store holds.
     drop(server);
     let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", "100000"], &[]);
+    assert_eq!(server.upload("acme/app", &sha(b"x"), b"x").status, 413);
+}
+
+/// The bytes of every file under `dir`.
+fn bytes_under(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => bytes_under(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Uploads of a blob the store holds claim nothing from the bound, so they must write nothing while in flight.
+#[test]
+fn re_uploads_held_open_stay_within_the_store_bound() {
+    const BOUND: u64 = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let server = Served::start(
+        &store,
+        "127.0.0.1:0",
+        &["--max-bytes", &BOUND.to_string()],
+        &[],
+    );
+    let blob = vec![5u8; 60_000];
+    let digest = sha(&blob);
+    assert_eq!(server.upload("acme/app", &digest, &blob).status, 201);
+    // Twenty uploads of it, each one byte short of done.
+    let mut open: Vec<TcpStream> = (0..20)
+        .map(|n| {
+            let mut conn = TcpStream::connect(&server.host).unwrap();
+            write!(
+                conn,
+                "PUT /v2/acme/r{n}/blobs/uploads/0?digest={digest} HTTP/1.1\r\nHost: {}\r\n\
+                 Connection: close\r\nContent-Length: {}\r\n\r\n",
+                server.host,
+                blob.len()
+            )
+            .unwrap();
+            conn.write_all(&blob[1..]).unwrap();
+            conn
+        })
+        .collect();
+    // Watch long enough for the server to have read what it was sent.
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        let held = bytes_under(&store);
+        assert!(
+            held <= BOUND,
+            "{held} bytes under a store bounded at {BOUND}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Each then finishes, is hashed, and gives its repository the blob.
+    for conn in &mut open {
+        conn.write_all(&blob[..1]).unwrap();
+        let mut line = String::new();
+        BufReader::new(conn).read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 201 "), "{line}");
+    }
+    assert_eq!(
+        server.head(&format!("/v2/acme/r19/blobs/{digest}")).status,
+        200
+    );
+    assert!(bytes_under(&store) <= BOUND);
+    // They claimed nothing: the rest of the bound is still free, and no more than that.
+    let rest = vec![6u8; 40_000];
+    assert_eq!(server.upload("acme/app", &sha(&rest), &rest).status, 201);
     assert_eq!(server.upload("acme/app", &sha(b"x"), b"x").status, 413);
 }
 

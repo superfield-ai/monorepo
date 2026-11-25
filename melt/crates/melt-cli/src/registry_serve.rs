@@ -24,6 +24,7 @@ use melt_http::{
     Router, Server, StatusCode,
 };
 use melt_runtime::{Digest, ImageStore};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::mpsc;
 
@@ -32,6 +33,8 @@ const USAGE: &str = "usage: melt registry serve --listen ADDR --store DIR [--max
 const DEFAULT_MAX_BYTES: u64 = 20 << 30;
 /// Registries cap manifests at 4 MiB.
 const MANIFEST_LIMIT: usize = 4 << 20;
+/// The longest `Content-Type` a manifest's record keeps. Records are not counted against the bound.
+const CONTENT_TYPE_LIMIT: usize = 255;
 
 /// Which deliberate fault a defeat run injects. Only debug builds can select one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,13 +56,21 @@ impl Defeat {
     }
 }
 
-/// The bytes the store holds and the bytes uploads in flight have claimed.
+/// The bytes the store holds and the bytes uploads in flight have claimed, with the digests whose bytes are counted.
+/// Only an upload that claimed a blob's bytes counts it, and nothing is ever removed, so a counted blob stays both
+/// on disk and counted.
 struct Budget {
     max: u64,
     used: Mutex<(u64, HashSet<Digest>)>,
 }
 
 impl Budget {
+    /// Whether the store holds `digest` and counts it. An upload of such a blob is hashed and never written.
+    fn holds(&self, digest: &Digest) -> bool {
+        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        used.1.contains(digest)
+    }
+
     fn take(&self, n: u64) -> bool {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         match used.0.checked_add(n) {
@@ -143,14 +154,14 @@ impl Node {
     }
 }
 
-/// The request body as the blocking writer reads it. Every new byte is claimed from the budget before it is
-/// written.
+/// The request body as the blocking thread reads it. Every byte that is to be written is claimed from the budget
+/// first.
 struct Upload {
     node: Arc<Node>,
     chunks: mpsc::Receiver<io::Result<Bytes>>,
     chunk: Bytes,
-    /// False when the store holds the blob already, so it adds nothing.
-    new: bool,
+    /// False when the store holds the blob already: nothing is written, so it adds nothing.
+    claims: bool,
     held: u64,
     over: bool,
 }
@@ -163,7 +174,7 @@ impl Read for Upload {
             };
             self.chunk = next?;
             let n = self.chunk.len() as u64;
-            if self.new {
+            if self.claims {
                 if !self.node.budget.take(n) {
                     self.over = true;
                     return Err(io::Error::other("over the store bound"));
@@ -214,6 +225,31 @@ impl http_body::Body for FileBody {
 
     fn size_hint(&self) -> http_body::SizeHint {
         http_body::SizeHint::with_exact(self.left)
+    }
+}
+
+/// Whether `reader` holds the blob `expected` names. Nothing is written.
+fn check(reader: &mut dyn Read, expected: &Digest) -> Result<(), melt_runtime::Error> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if hex == expected.hex() {
+        Ok(())
+    } else {
+        Err(melt_runtime::Error::Invalid(format!(
+            "the body does not hash to {expected}"
+        )))
     }
 }
 
@@ -273,32 +309,35 @@ async fn put_blob(
     digest: Digest,
     mut body: Incoming,
 ) -> Response {
-    let held = fs::metadata(node.store.blob_path(&digest))
-        .ok()
-        .map(|m| m.len());
+    let held = node.budget.holds(&digest);
     let (tx, chunks) = mpsc::channel(8);
     let mut upload = Upload {
         node: node.clone(),
         chunks,
         chunk: Bytes::new(),
-        new: held.is_none(),
+        claims: !held,
         held: 0,
         over: false,
     };
     let writer = tokio::task::spawn_blocking(move || {
         let node = upload.node.clone();
-        // A body longer than the blob the store holds under this digest cannot be that blob.
-        let limit = held.unwrap_or(u64::MAX);
-        let stored = match node.defeat {
-            Defeat::None => node.store.put_verified(&mut upload, &digest, None, limit),
-            #[cfg(debug_assertions)]
-            Defeat::SkipVerify => fs::File::create(node.store.blob_path(&digest))
-                .and_then(|mut f| io::copy(&mut upload, &mut f))
-                .map(drop)
-                .map_err(Into::into),
+        let stored = if held {
+            check(&mut upload, &digest)
+        } else {
+            let stored = match node.defeat {
+                Defeat::None => node
+                    .store
+                    .put_verified(&mut upload, &digest, None, u64::MAX),
+                #[cfg(debug_assertions)]
+                Defeat::SkipVerify => fs::File::create(node.store.blob_path(&digest))
+                    .and_then(|mut f| io::copy(&mut upload, &mut f))
+                    .map(drop)
+                    .map_err(Into::into),
+            };
+            node.budget
+                .settle(upload.held, stored.is_ok().then_some(&digest));
+            stored
         };
-        node.budget
-            .settle(upload.held, stored.is_ok().then_some(&digest));
         if upload.over {
             return over_bound();
         }
@@ -341,6 +380,10 @@ fn named_blobs(bytes: &[u8]) -> Option<Vec<Digest>> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let digest_of = |d: &serde_json::Value| Digest::parse(d.get("digest")?.as_str()?).ok();
     if let Some(children) = v.get("manifests") {
+        // A document that is also an image manifest would name its blobs unchecked.
+        if v.get("config").is_some() || v.get("layers").is_some() {
+            return None;
+        }
         for c in children.as_array()? {
             digest_of(c)?;
         }
@@ -365,8 +408,8 @@ async fn put_manifest(
         Ok(b) => b,
         Err(e) => return refusal(e.status(), &e.to_string()),
     };
-    let Some(content_type) = content_type else {
-        return bad("a manifest names its Content-Type");
+    let Some(content_type) = content_type.filter(|t| t.len() <= CONTENT_TYPE_LIMIT) else {
+        return bad("a manifest names its Content-Type, in at most 255 bytes");
     };
     if node.defeat == Defeat::None && Digest::of(&bytes) != digest {
         return bad("the body does not match its digest");
@@ -384,27 +427,26 @@ async fn put_manifest(
         ));
     }
     let store = move || {
-        let held = if node.store.has_blob(&digest) {
-            0
-        } else {
-            bytes.len() as u64
-        };
-        if held > 0 && !node.budget.take(held) {
-            return over_bound();
-        }
-        let stored = match node.defeat {
-            Defeat::None => {
-                node.store
-                    .put_verified(&mut &bytes[..], &digest, None, MANIFEST_LIMIT as u64)
+        // The body matched its digest above, so a held manifest has nothing left to write.
+        if !node.budget.holds(&digest) {
+            let len = bytes.len() as u64;
+            if !node.budget.take(len) {
+                return over_bound();
             }
-            #[cfg(debug_assertions)]
-            Defeat::SkipVerify => {
-                fs::write(node.store.blob_path(&digest), &bytes).map_err(Into::into)
+            let stored = match node.defeat {
+                Defeat::None => {
+                    node.store
+                        .put_verified(&mut &bytes[..], &digest, None, MANIFEST_LIMIT as u64)
+                }
+                #[cfg(debug_assertions)]
+                Defeat::SkipVerify => {
+                    fs::write(node.store.blob_path(&digest), &bytes).map_err(Into::into)
+                }
+            };
+            node.budget.settle(len, stored.is_ok().then_some(&digest));
+            if let Err(e) = stored {
+                return failed(&e);
             }
-        };
-        node.budget.settle(held, stored.is_ok().then_some(&digest));
-        if let Err(e) = stored {
-            return failed(&e);
         }
         match node.link(&repository, "_manifests", &digest, content_type.as_bytes()) {
             Ok(()) => answer(
