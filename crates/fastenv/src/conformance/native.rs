@@ -850,6 +850,9 @@ impl HoldLauncher for CountingLauncher {
     fn reuses_refused_probe_pairs(&self) -> bool {
         self.inner.reuses_refused_probe_pairs()
     }
+    fn serves_datagram_ingress(&self) -> bool {
+        self.inner.serves_datagram_ingress()
+    }
     fn delivers_files(&self) -> bool {
         self.inner.delivers_files()
     }

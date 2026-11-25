@@ -43,8 +43,8 @@
 //   - **The relay is charged.** The slots, their buffers and the agent process
 //     are reserved from the admission ledger before any pair exists, up the
 //     grant chain, and released when the relay closes.
-//   - **Unsupported is refused, never worked around.** TCP only, except the one
-//     named datagram class below. UDP or QUIC on any other class, and a unix
+//   - **Unsupported is refused, never worked around.** TCP only, except the two
+//     named datagram classes below. UDP or QUIC on any other class, and a unix
 //     destination, are refused by name at declaration load. A listen address
 //     that is not loopback is refused. There is no fallback path: a refusal is
 //     the answer.
@@ -56,6 +56,12 @@
 //     charged to the ledger like any pair, and ends on revocation or expiry
 //     with the next packet refused by name (`relay_datagram.rs`;
 //     service-seam.md, "The datagram class, as implemented").
+//   - **One named inbound datagram class.** `datagram_ingress` carries UDP
+//     (and so QUIC) from one host loopback UDP port into one declared UDP port
+//     of the job. Each client address is one flow on one of `max_flows`
+//     setup-time pairs, sent into the job from its own socket, and the pair
+//     takes the next new flow once its flow ends (`relay_datagram.rs`; same
+//     section).
 //   - **One named CONNECT class.** `vendor_connect` admits HTTPS CONNECT only to
 //     the exact `host:443` entries an operator declares, each one of the
 //     settled Docker agent sandbox allowlist (`VENDOR_CONNECT_HOSTS`). The
@@ -153,12 +159,18 @@ pub const CLASS_FLOW_MISMATCH: &str = "class-flow-mismatch";
 // The datagram class (`fastenv-relay-quic-datagram-path`).
 pub const DATAGRAM_LIMIT_OUT_OF_RANGE: &str = "datagram-limit-out-of-range";
 pub const DATAGRAM_ONE_FLOW: &str = "datagram-one-flow";
+pub const DATAGRAM_FLOW_SLOTS: &str = "datagram-flow-slots";
+/// A new client of a `datagram_ingress` endpoint found every pair busy.
+pub const FLOWS_BUSY: &str = "flows-busy";
 pub const FLOW_PACKET_TOO_LARGE: &str = "flow-packet-too-large";
 pub const FLOW_PACKETS_EXHAUSTED: &str = "flow-packets-exhausted";
 pub const FLOW_IDLE: &str = "flow-idle";
 pub const FLOW_REVOKED: &str = "flow-revoked";
 pub const FLOW_EXPIRED: &str = "flow-expired";
 pub const FLOW_JOB_CLOSED: &str = "flow-job-closed";
+/// A packet toward a `datagram_ingress` job was dropped because the pair
+/// already held the endpoint's whole buffer.
+pub const FLOW_PAIR_FULL: &str = "flow-pair-full";
 pub const FLOW_FRAME_MALFORMED: &str = "flow-frame-malformed";
 // The vendor CONNECT class (`fastenv-vendor-egress`).
 pub const CONNECT_HOST_NOT_SETTLED: &str = "connect-host-not-settled";
@@ -220,6 +232,9 @@ pub const MIN_DATAGRAM_BYTES: u32 = 1_200;
 pub const MAX_DATAGRAM_BYTES: u32 = 65_507;
 /// The most packets one flow carries, both ways together, before it ends.
 pub const MAX_FLOW_PACKETS: u64 = 1 << 24;
+/// The most flows one `datagram_ingress` endpoint carries at once. Each one
+/// is a setup-time pair.
+pub const MAX_DATAGRAM_FLOWS: u32 = MAX_SLOTS_PER_GRANT;
 /// The bounds of one flow's idle timeout.
 pub const MIN_FLOW_IDLE_MS: u64 = 100;
 pub const MAX_FLOW_IDLE_MS: u64 = 60 * 60 * 1_000;
@@ -269,6 +284,11 @@ pub enum Class {
     /// daemon's socket is connected to the declared peer and to nothing else
     /// (`fastenv-relay-quic-datagram-path`).
     Datagram,
+    /// UDP, which carries QUIC, from host loopback into the job. The daemon
+    /// binds the declared host loopback UDP port; each client address is one
+    /// flow, and the agent sends it to the job's UDP port from a socket of its
+    /// own (`fastenv-relay-carries-quic-into-a-job`).
+    DatagramIngress,
 }
 
 /// Which way the bytes go.
@@ -293,6 +313,7 @@ impl Class {
             Class::VendorConnect => "vendor_connect",
             Class::Outside => "outside",
             Class::Datagram => "datagram",
+            Class::DatagramIngress => "datagram_ingress",
         }
     }
 
@@ -304,13 +325,13 @@ impl Class {
             | Class::VendorConnect
             | Class::Outside
             | Class::Datagram => Direction::Egress,
-            Class::Ingress => Direction::Inbound,
+            Class::Ingress | Class::DatagramIngress => Direction::Inbound,
             Class::Health => Direction::Probe,
         }
     }
 
     /// Every class, for a report that must be complete.
-    pub const ALL: [Class; 8] = [
+    pub const ALL: [Class; 9] = [
         Class::Queue,
         Class::Database,
         Class::Collector,
@@ -319,6 +340,7 @@ impl Class {
         Class::VendorConnect,
         Class::Outside,
         Class::Datagram,
+        Class::DatagramIngress,
     ];
 }
 
@@ -373,6 +395,18 @@ pub enum Target {
         /// ends it as `flow-idle`.
         idle_timeout_ms: u64,
     },
+    /// `datagram_ingress` only: a UDP port on the job's own loopback, the
+    /// bounds of each flow, which mean what [`Target::Datagram`]'s mean, and
+    /// how many flows run at once.
+    JobDatagram {
+        port: u16,
+        max_packet_bytes: u32,
+        max_packets: u64,
+        idle_timeout_ms: u64,
+        /// Flows at once, 1 to [`MAX_DATAGRAM_FLOWS`]. A new client while
+        /// every one is busy gets no answer and is counted `flows-busy`.
+        max_flows: u32,
+    },
 }
 
 /// One endpoint, as the operator declared it. This is the whole source of a
@@ -384,18 +418,21 @@ pub struct Declared {
     /// or `network.ingress`.
     pub name: String,
     pub class: Class,
-    /// `tcp`, except a `datagram` endpoint, which is `udp` or `quic`. Any
-    /// other protocol, or a datagram protocol on another class, is refused by
-    /// name at load with no fallback.
+    /// `tcp`, except a `datagram` or `datagram_ingress` endpoint, which is
+    /// `udp` or `quic`. Any other protocol, or a datagram protocol on another
+    /// class, is refused by name at load with no fallback.
     #[serde(default = "tcp")]
     pub protocol: String,
     /// The loopback port this endpoint is reached on: inside the job for an
-    /// egress class, on the host for `ingress`. `health` has none, because
+    /// egress class, on the host for `ingress` (TCP) and `datagram_ingress`
+    /// (UDP). `health` has none, because
     /// nothing listens for a caller.
     #[serde(default)]
     pub listen_port: Option<u16>,
     pub to: Target,
-    /// How many TCP connections this endpoint ever carries.
+    /// How many TCP connections this endpoint ever carries. A
+    /// `datagram_ingress` endpoint reuses its pairs, so this is the pairs
+    /// themselves and equals its target's `max_flows`.
     pub slots: u32,
     /// The per-direction relay buffer. Charged twice: once each way.
     pub max_buffer_bytes: u64,
@@ -540,12 +577,13 @@ impl Declared {
             return Err(at(NAME_INVALID, "a name is 1 to 64 of [A-Za-z0-9_-]"));
         }
         let datagram_protocol = matches!(self.protocol.as_str(), "udp" | "quic");
-        if self.class == Class::Datagram {
+        if matches!(self.class, Class::Datagram | Class::DatagramIngress) {
             if !datagram_protocol {
                 return Err(at(
                     PROTOCOL_UNSUPPORTED,
                     &format!(
-                        "a datagram endpoint carries udp or quic, not {:?}",
+                        "a {} endpoint carries udp or quic, not {:?}",
+                        self.class.name(),
                         self.protocol
                     ),
                 ));
@@ -555,12 +593,32 @@ impl Declared {
                 PROTOCOL_UNSUPPORTED,
                 &format!(
                     "protocol {:?} has no relay on class {}; this relay carries tcp, and udp \
-                     or quic only on a declared datagram endpoint, and refuses the rest \
-                     without a fallback",
+                     or quic only on a declared datagram or datagram_ingress endpoint, and \
+                     refuses the rest without a fallback",
                     self.protocol,
                     self.class.name()
                 ),
             ));
+        }
+        if let (Class::DatagramIngress, Target::JobDatagram { max_flows, .. }) =
+            (self.class, &self.to)
+        {
+            if !(1..=MAX_DATAGRAM_FLOWS).contains(max_flows) {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!("max_flows is 1 to {MAX_DATAGRAM_FLOWS}, not {max_flows}"),
+                ));
+            }
+            if self.slots != *max_flows {
+                return Err(at(
+                    DATAGRAM_FLOW_SLOTS,
+                    &format!(
+                        "a datagram_ingress endpoint has one pair for each flow, so slots is \
+                         max_flows ({max_flows}), not {}",
+                        self.slots
+                    ),
+                ));
+            }
         }
         if self.slots == 0 || self.slots > MAX_SLOTS_PER_GRANT {
             return Err(at(
@@ -600,14 +658,17 @@ impl Declared {
             }
             _ => {}
         }
-        if let Target::Datagram {
-            addr,
-            max_packet_bytes,
-            max_packets,
-            idle_timeout_ms,
-            ..
-        } = &self.to
-        {
+        match (self.class, &self.to) {
+            (Class::DatagramIngress, Target::JobDatagram { .. }) => {}
+            (Class::DatagramIngress, _) | (_, Target::JobDatagram { .. }) => {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    "the datagram_ingress class takes the job_datagram target, and only it does",
+                ));
+            }
+            _ => {}
+        }
+        if let Target::Datagram { addr, .. } = &self.to {
             // One flow per granted endpoint and peer: the endpoint is one
             // peer, so it is one pair.
             if self.slots != 1 {
@@ -627,6 +688,20 @@ impl Declared {
                     return Err(at(HOST_UNSUPPORTED, &format!("{addr} is not one peer")));
                 }
             }
+        }
+        if let Target::Datagram {
+            max_packet_bytes,
+            max_packets,
+            idle_timeout_ms,
+            ..
+        }
+        | Target::JobDatagram {
+            max_packet_bytes,
+            max_packets,
+            idle_timeout_ms,
+            ..
+        } = &self.to
+        {
             if !(MIN_DATAGRAM_BYTES..=MAX_DATAGRAM_BYTES).contains(max_packet_bytes)
                 || u64::from(*max_packet_bytes) > self.max_buffer_bytes
             {
@@ -721,7 +796,10 @@ impl Declared {
                     return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
                 }
             }
-            (Direction::Inbound | Direction::Probe, Target::JobPort { port }) => {
+            (
+                Direction::Inbound | Direction::Probe,
+                Target::JobPort { port } | Target::JobDatagram { port, .. },
+            ) => {
                 if *port == 0 {
                     return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
                 }
@@ -739,6 +817,7 @@ impl Declared {
                             Target::Connect { .. } => "connect",
                             Target::Outside { .. } => "outside",
                             Target::Datagram { .. } => "datagram",
+                            Target::JobDatagram { .. } => "job_datagram",
                         }
                     ),
                 ))
@@ -866,7 +945,7 @@ impl Declarations {
             // health endpoints may not: a readiness probe is admitted by port
             // (`Capabilities::admit`), so one port names one endpoint or the
             // scoped path set is whichever name happens to sort first.
-            if let Target::JobPort { port } = d.to {
+            if let Target::JobPort { port } | Target::JobDatagram { port, .. } = d.to {
                 job_targets.insert(port);
                 if d.class == Class::Health && !health_ports.insert(port) {
                     return Err(refuse(
@@ -940,7 +1019,7 @@ impl Declarations {
 
     /// The names a spec may put in `network.ingress`.
     pub fn ingress_names(&self) -> Vec<String> {
-        self.names_where(|c| c == Class::Ingress)
+        self.names_where(|c| c.direction() == Direction::Inbound)
     }
 
     fn names_where(&self, f: impl Fn(Class) -> bool) -> Vec<String> {
@@ -1707,6 +1786,10 @@ pub enum Defeat {
     /// Stop bounding a datagram flow: no packet count, no packet size and no
     /// idle timeout is enforced, the way a relay that only forwards does.
     NoFlowBudget,
+    /// Send every flow of a `datagram_ingress` endpoint to the job from one
+    /// socket, the way a relay that does not keep flows apart does. The job's
+    /// server then sees one source port, and a reply cannot find its client.
+    OneJobSocket,
     /// Spend a probe pair even when nothing in the job accepted, the way the
     /// relay did before `fastenv-snapshot-reports-health`: each retry of a slow
     /// start uses up one setup-time pair, and once they are gone the wait ends
@@ -1762,11 +1845,15 @@ pub struct AgentEndpoint {
     pub first_fd: RawFd,
     pub slots: u32,
     pub max_buffer_bytes: u64,
-    /// `datagram` only: the largest packet the agent carries. Absent for
-    /// every stream class, so a stream table's `--relay` argument is the
-    /// bytes it always was.
+    /// `datagram` and `datagram_ingress` only: the largest packet the agent
+    /// carries. Absent for every stream class, so a stream table's `--relay`
+    /// argument is the bytes it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_packet_bytes: Option<u32>,
+    /// [`Defeat::OneJobSocket`], which acts in the agent. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_job_socket: bool,
 }
 
 /// The `--relay` argument of fastenv-ns.
@@ -1874,6 +1961,10 @@ struct Inner {
     stats: Mutex<Stats>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     listeners: Mutex<Vec<TcpListener>>,
+    /// The bound host address of each `datagram_ingress` endpoint, and the
+    /// thread that owns its socket. `close` joins the threads, so the ports
+    /// are free when it returns.
+    udp_ingress: Mutex<Vec<(String, SocketAddr, std::thread::JoinHandle<()>)>>,
     agent_gone: AtomicU64,
     /// The defeat switch, in a debug build only. A release build's `Defeat`
     /// has one variant, so there is nothing to keep and nothing to read.
@@ -2070,9 +2161,10 @@ impl Setup {
                     _ => None,
                 },
                 job_port: match (&d.to, d.class.direction()) {
-                    (Target::JobPort { port }, Direction::Inbound | Direction::Probe) => {
-                        Some(*port)
-                    }
+                    (
+                        Target::JobPort { port } | Target::JobDatagram { port, .. },
+                        Direction::Inbound | Direction::Probe,
+                    ) => Some(*port),
                     _ => None,
                 },
                 first_fd,
@@ -2081,9 +2173,14 @@ impl Setup {
                 max_packet_bytes: match &d.to {
                     Target::Datagram {
                         max_packet_bytes, ..
+                    }
+                    | Target::JobDatagram {
+                        max_packet_bytes, ..
                     } => Some(*max_packet_bytes),
                     _ => None,
                 },
+                #[cfg(debug_assertions)]
+                one_job_socket: defeat == Defeat::OneJobSocket && d.class == Class::DatagramIngress,
             });
             states.push(EndpointState {
                 id,
@@ -2118,6 +2215,7 @@ impl Setup {
                     stats: Mutex::new(Stats::default()),
                     threads: Mutex::new(Vec::new()),
                     listeners: Mutex::new(Vec::new()),
+                    udp_ingress: Mutex::new(Vec::new()),
                     agent_gone: AtomicU64::new(0),
                     #[cfg(debug_assertions)]
                     defeat,
@@ -2176,26 +2274,34 @@ impl Relay {
             .iter()
         {
             if let Ok(a) = l.local_addr() {
-                if let Some(e) = self
-                    .inner
-                    .endpoints
-                    .iter()
-                    .find(|e| e.declared.listen_port == Some(a.port()))
-                {
+                if let Some(e) = self.inner.endpoints.iter().find(|e| {
+                    e.declared.class == Class::Ingress && e.declared.listen_port == Some(a.port())
+                }) {
                     out.insert(e.declared.name.clone(), a);
                 }
             }
+        }
+        for (name, a, _) in self
+            .inner
+            .udp_ingress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
+            out.insert(name.clone(), *a);
         }
         out
     }
 
     /// Start serving. One thread per egress slot waits for the job's open; one
     /// acceptor per declared ingress listens on host loopback and spends a slot
-    /// per connection. Health slots are left for `probe`.
+    /// per connection; one thread per declared datagram ingress owns its host
+    /// loopback UDP socket and every flow on it. Health slots are left for
+    /// `probe`.
     ///
     /// Nothing here touches a route, a bridge, a firewall rule or any
-    /// interface: the only host object it makes is a loopback TCP listener for
-    /// each declared ingress, in this process, as this uid.
+    /// interface: the only host objects it makes are a loopback TCP listener or
+    /// UDP socket for each declared ingress, in this process, as this uid.
     pub fn start(&self) -> Result<(), Refusal> {
         for (i, e) in self.inner.endpoints.iter().enumerate() {
             match e.declared.class.direction() {
@@ -2214,6 +2320,9 @@ impl Relay {
                             .unwrap_or_else(|p| p.into_inner())
                             .push(h);
                     }
+                }
+                Direction::Inbound if e.declared.class == Class::DatagramIngress => {
+                    self.start_datagram_ingress(i)?;
                 }
                 Direction::Inbound => {
                     let port = e.declared.listen_port.unwrap_or_default();
@@ -2398,6 +2507,9 @@ impl Relay {
             )),
             Target::Outside { host, port } => self.outside_destination(host, *port),
             Target::Datagram { addr, port, .. } => Ok(SocketAddr::new(*addr, *port)),
+            Target::JobDatagram { port, .. } => {
+                Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port))
+            }
             Target::Dns {
                 name,
                 allowed,
@@ -3199,6 +3311,18 @@ impl Relay {
             }
             drop(l);
         }
+        // Each datagram ingress thread reads `closed` within one tick, ends
+        // its flows and drops its socket.
+        let flows = std::mem::take(
+            &mut *self
+                .inner
+                .udp_ingress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for (_, _, h) in flows {
+            let _ = h.join();
+        }
         if let Some((ledger, _)) = &self.inner.ledger {
             let _ = ledger.release_uncgrouped(&holder(&self.inner.incarnation));
         }
@@ -3210,11 +3334,11 @@ impl Relay {
     /// the reason they are refused.
     fn shutdown_pairs(&self, live_only: bool) {
         for e in &self.inner.endpoints {
-            // A live datagram flow is ended by its own loop within one tick
+            // A live datagram flow, either way, is ended by its own loop within one tick
             // of the revocation, which closes its peer socket and answers the
             // job by name (`relay_datagram.rs`), so its pair stays readable
             // for that answer. `close` still shuts every pair.
-            if live_only && e.declared.class == Class::Datagram {
+            if live_only && matches!(e.declared.class, Class::Datagram | Class::DatagramIngress) {
                 continue;
             }
             for s in &e.slots {
@@ -3388,6 +3512,20 @@ pub mod agent {
                     {
                         Ok(h) => handles.push(h),
                         Err(_) => return 1,
+                    }
+                }
+                Direction::Inbound if e.class == Class::DatagramIngress => {
+                    let shared = super::datagram::JobSocket::default();
+                    for s in 0..e.slots {
+                        let (e, shared) = (e.clone(), shared.clone());
+                        match std::thread::Builder::new()
+                            .name("relay-agent-datagram-ingress".to_owned())
+                            .spawn(move || {
+                                super::datagram::agent_ingress(&e, e.first_fd + s as RawFd, &shared)
+                            }) {
+                            Ok(h) => handles.push(h),
+                            Err(_) => return 1,
+                        }
                     }
                 }
                 Direction::Inbound | Direction::Probe => {
@@ -3775,6 +3913,128 @@ mod tests {
             Some(BUFFER_OUT_OF_RANGE)
         );
         assert!(declared("db", Class::Database, 5432).check().is_ok());
+    }
+
+    fn datagram_ingress(max_flows: u32) -> Declared {
+        Declared {
+            name: "queue-in".to_owned(),
+            class: Class::DatagramIngress,
+            protocol: "quic".to_owned(),
+            listen_port: Some(7443),
+            to: Target::JobDatagram {
+                port: 8443,
+                max_packet_bytes: 1_500,
+                max_packets: 10_000,
+                idle_timeout_ms: 20_000,
+                max_flows,
+            },
+            slots: max_flows,
+            max_buffer_bytes: 64 << 10,
+            health_paths: vec![],
+        }
+    }
+
+    #[test]
+    fn a_datagram_ingress_declaration_loads_and_its_bad_forms_are_refused() {
+        let why = |d: Declared| {
+            let r = Declarations::load(vec![d]).expect_err("refused at load");
+            reason_of(&r).unwrap_or_default().to_owned()
+        };
+        // The declared form, as an operator writes it.
+        let table = Declarations::from_json(
+            r#"[{"name":"queue-in","class":"datagram_ingress","protocol":"quic","listen_port":7443,
+                 "to":{"kind":"job_datagram","port":8443,"max_packet_bytes":1500,"max_packets":10000,
+                       "idle_timeout_ms":20000,"max_flows":8},
+                 "slots":8,"max_buffer_bytes":65536}]"#,
+        )
+        .expect("a datagram ingress with 8 flows loads");
+        assert_eq!(table.get("queue-in"), Some(&datagram_ingress(8)));
+        assert_eq!(table.ingress_names(), vec!["queue-in"]);
+        assert!(table.egress_names().is_empty());
+        let mut udp = datagram_ingress(8);
+        udp.protocol = "udp".to_owned();
+        assert!(Declarations::load(vec![udp]).is_ok());
+        for ok in [1, MAX_DATAGRAM_FLOWS] {
+            assert!(
+                Declarations::load(vec![datagram_ingress(ok)]).is_ok(),
+                "{ok}"
+            );
+        }
+
+        for bad in [0, 65] {
+            assert_eq!(
+                why(datagram_ingress(bad)),
+                DATAGRAM_LIMIT_OUT_OF_RANGE,
+                "{bad}"
+            );
+        }
+        let mut d = datagram_ingress(8);
+        d.slots = 1;
+        assert_eq!(why(d), DATAGRAM_FLOW_SLOTS);
+        let mut d = datagram_ingress(8);
+        d.protocol = "tcp".to_owned();
+        assert_eq!(why(d), PROTOCOL_UNSUPPORTED);
+        // A `datagram` target on it.
+        let mut d = datagram_ingress(1);
+        d.to = Target::Datagram {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 8443,
+            max_packet_bytes: 1_500,
+            max_packets: 10,
+            idle_timeout_ms: 1_000,
+        };
+        assert_eq!(why(d), CLASS_FLOW_MISMATCH);
+        let mut d = datagram_ingress(8);
+        d.to = Target::JobPort { port: 8443 };
+        assert_eq!(why(d), CLASS_FLOW_MISMATCH);
+        // A `job_datagram` target on another class, whatever protocol it takes.
+        for class in Class::ALL {
+            if class == Class::DatagramIngress {
+                continue;
+            }
+            let mut d = datagram_ingress(1);
+            d.class = class;
+            if class != Class::Datagram {
+                d.protocol = "tcp".to_owned();
+            }
+            if class == Class::Health {
+                d.listen_port = None;
+            }
+            // An outside endpoint's name is its destination, so that rule refuses it first.
+            let mut want = CLASS_FLOW_MISMATCH;
+            if class == Class::Outside {
+                d.name = "api.example.com:443".to_owned();
+                want = NAME_INVALID;
+            }
+            assert_eq!(why(d), want, "{class:?}");
+        }
+        // The flow bounds are the `datagram` class's, and the job port is a port.
+        let bounds = |f: fn(&mut u16, &mut u32, &mut u64, &mut u64)| {
+            let mut d = datagram_ingress(2);
+            if let Target::JobDatagram {
+                port,
+                max_packet_bytes,
+                max_packets,
+                idle_timeout_ms,
+                ..
+            } = &mut d.to
+            {
+                f(port, max_packet_bytes, max_packets, idle_timeout_ms);
+            }
+            why(d)
+        };
+        assert_eq!(bounds(|p, _, _, _| *p = 0), HOST_UNSUPPORTED);
+        assert_eq!(bounds(|_, b, _, _| *b = 1_199), DATAGRAM_LIMIT_OUT_OF_RANGE);
+        assert_eq!(bounds(|_, _, n, _| *n = 0), DATAGRAM_LIMIT_OUT_OF_RANGE);
+        assert_eq!(bounds(|_, _, _, i| *i = 10), DATAGRAM_LIMIT_OUT_OF_RANGE);
+        let mut d = datagram_ingress(2);
+        d.listen_port = None;
+        assert_eq!(why(d), HOST_UNSUPPORTED);
+        // A job port the agent itself listens on would send host packets back out.
+        let mut out = declared("out", Class::Database, 8443);
+        out.listen_port = Some(8443);
+        let r = Declarations::load(vec![datagram_ingress(2), out]).expect_err("one job port");
+        assert_eq!(reason_of(&r), Some(HOST_UNSUPPORTED));
     }
 
     #[test]

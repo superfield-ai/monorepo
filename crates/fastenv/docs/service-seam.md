@@ -3313,11 +3313,12 @@ discarded to keep up. Each frame is length-prefixed and bounded
 (`MAX_FRAME_BYTES`), so a length past the bound is refused rather than
 allocated.
 
-**Unsupported is refused, never worked around.** TCP only, except the one
-`datagram` class: a stream declaration naming `udp`, `quic`, `unix` or anything
-else is `protocol-unsupported` at load, with no fallback. `udp` and `quic` are
-carried only by a declared `datagram` endpoint ("The datagram class, as
-implemented"), and the protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
+**Unsupported is refused, never worked around.** TCP only, except the
+`datagram` and `datagram_ingress` classes: a stream declaration naming `udp`,
+`quic`, `unix` or anything else is `protocol-unsupported` at load, with no
+fallback. `udp` and `quic` are carried only by a declared endpoint of those two
+classes ("The datagram class, as implemented"), and the protocol inventory is
+`fastenv-network-protocol-compat`. A host form that is not
 a literal address or a plain DNS name — a URL, a wildcard, a path, a
 `host:port` string, an empty or a hyphen-edged label — is `host-unsupported`.
 A loopback port a declaration cannot bind is `listen-not-loopback`, and the
@@ -3359,7 +3360,8 @@ Not implemented by this feature, and not claimed:
 
 - Any protocol but TCP on a stream class. UDP, QUIC and a unix destination are
   refused by name at declaration load on every class but `datagram`, which
-  `fastenv-relay-quic-datagram-path` added ("The datagram class, as
+  `fastenv-relay-quic-datagram-path` added, and `datagram_ingress`, which
+  `fastenv-relay-carries-quic-into-a-job` added ("The datagram class, as
   implemented"). The per-workload protocol inventory is
   `fastenv-network-protocol-compat`, in "Protocol compatibility, as implemented"
   below. A TCP reachability result is never recorded as a datagram result.
@@ -3422,6 +3424,7 @@ protocol than the one needed is never a pass.
 | ------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `platform-edge-to-worker` | QUIC/UDP | The relay refuses `quic` as `protocol-unsupported`, so the relay does not carry it (`NeedsDatagramExtension`). The recorded supported topology is co-location, below. |
 | `platform-edge-ingress`   | HTTP     | `SupportedByRelay` as a declared `ingress` over TCP. The declaration loader accepts it.                                                                               |
+| `melt-queue-api-in-job`   | QUIC/UDP | A stream class refuses `quic`. It is carried from host loopback into the job only by a declared `datagram_ingress` endpoint ("The datagram class, as implemented").   |
 | `testpg`                  | TCP      | `SupportedByRelay` as a declared `database` endpoint. The declaration loader accepts it.                                                                              |
 | `testmail`                | TCP      | `SupportedByRelay` as declared TCP endpoints. The declaration loader accepts it.                                                                                      |
 | `ci-node-oci-registry`    | HTTP     | `SupportedByRelay` as a declared TCP endpoint. The declaration loader accepts it.                                                                                     |
@@ -3768,6 +3771,91 @@ own retries did on loopback. A `datagram` endpoint by DNS name is not
 implemented: the peer is a literal address. Melt's deploy plan does not yet
 declare a `datagram` endpoint for a scaled worker
 (`melt-deploy-scaled-worker-credentials`).
+
+#### Datagram ingress: QUIC into a job
+
+Feature `fastenv-relay-carries-quic-into-a-job`. A server in a job, such as a
+Melt app's QUIC queue API, is reached from host loopback. Code:
+`Class::DatagramIngress` and `Target::JobDatagram` in `relay.rs`,
+`Relay::start_datagram_ingress`, `agent_ingress` and `Defeat::OneJobSocket`.
+
+```json
+{
+  "name": "queue-in",
+  "class": "datagram_ingress",
+  "protocol": "quic",
+  "listen_port": 7443,
+  "to": {
+    "kind": "job_datagram",
+    "port": 8443,
+    "max_packet_bytes": 1500,
+    "max_packets": 1000000,
+    "idle_timeout_ms": 60000,
+    "max_flows": 8
+  },
+  "slots": 8,
+  "max_buffer_bytes": 65536
+}
+```
+
+- **Declaration.** The class takes `udp` or `quic` and the `job_datagram` target,
+  and nothing else takes that target (`class-flow-mismatch`). The three flow
+  bounds are the `datagram` class's. `max_flows` is 1 to 64
+  (`datagram-limit-out-of-range`). Each flow has one setup-time pair, so `slots`
+  equals `max_flows` (`datagram-flow-slots`). The pairs, one buffer each way for
+  each, and the agent's pid are charged at setup. A spec names the endpoint in
+  `network.ingress`. Melt's native mapping passes that name through with no new
+  spec field.
+- **Flows.** The daemon binds `127.0.0.1:<listen_port>` as a UDP socket. Each
+  client source address and port is one flow. A new flow takes a free pair. The
+  agent gives it a UDP socket of its own inside the job, connected to the job
+  port, so the server sees one source port for each client. A reply goes to that
+  flow's client only. Nothing a packet carries can change where it goes. A new
+  client while every pair is busy gets no answer, and each such packet is counted
+  `flows-busy`. A packet that finds its pair holding a whole buffer is dropped and
+  counted `flow-pair-full`.
+- **End and reuse.** A flow ends on `flow-idle`, `flow-packets-exhausted`,
+  revocation, expiry or the job's end. The daemon writes an end frame on the pair,
+  the agent closes the flow's socket and writes one back, and only then does the
+  pair take the next new flow, so no packet of one flow reaches the next client.
+  After revocation or expiry every later packet is dropped and counted
+  `flow-revoked` or `flow-expired`. `Relay::close` returns after the host port is
+  free.
+- **Launcher.** `fastenv-ns features` prints `relay-datagram-ingress` for a
+  launcher whose agent serves the class
+  (`HoldLauncher::serves_datagram_ingress`). Under any other launcher the
+  capability report omits the endpoint from `ingress_endpoints`, and a `create`,
+  `replace` or `prepare` that names it is refused on `network.ingress` as
+  unsupported, naming the capability `relay-datagram-ingress`.
+- **A second job** reaches the server through its own `datagram` egress endpoint
+  aimed at `127.0.0.1:<listen_port>`.
+
+| Case                                                                                  | What it asserts                                                                                                                                          |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `relay::tests::a_datagram_ingress_declaration_loads_and_its_bad_forms_are_refused`    | The declared form loads with 8 flows; each bad form is refused by name                                                                                   |
+| `three_clients_reach_a_job_udp_server_as_three_flows`                                 | Three clients exchange packets, each reply reaches its own client, the server sees three source ports                                                    |
+| `a_flow_past_max_flows_waits_for_an_ended_flow`                                       | A third client of two flows is counted `flows-busy` and is carried after one flow ends `flow-idle`                                                       |
+| `a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses`              | An exhausted flow's pair takes the next client on a new socket, and a late reply to the old flow reaches nobody                                          |
+| `revocation_ends_every_inbound_flow`                                                  | Every live flow ends, and the next packet of each client, old or new, is dropped as `flow-revoked`                                                       |
+| `a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported` | The capability report and the `create` answer, with and without the launcher feature                                                                     |
+| `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job` | Grant tier: `fastenv serve` runs a melt-quic server in a job; a host client and a second job complete mutual-TLS calls. Listed in `ci/not-run-in-ci.tsv` |
+
+The cases are in `tests/network_datagrams.rs` unless a module path names them.
+
+Defeat runs: `defeat_run_one_job_socket_for_every_flow_breaks_the_second_handshake`
+sends every flow from one job socket, and the second QUIC client's handshake
+times out where both complete undefeated.
+`defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result` has
+`judge` refuse a TCP connect to the job port as
+`tcp-reachability-is-not-a-datagram-exchange`.
+
+**Not run, and not claimed.** The grant-tier case has not run. The launcher
+installed on the developer host on 25 November 2026 does not list
+`relay-datagram-ingress`, so the case reports itself not run until an operator
+reinstalls `fastenv-ns` from this code. Every other case runs in the host's
+network namespace and claims no containment. The host side listens on loopback
+only: QUIC from outside the host is not implemented. The host UDP port and the
+TCP ingress ports of one table share one set of numbers.
 
 ### The native agent host frames, as implemented
 
@@ -4332,7 +4420,7 @@ destination substituted.
 
 | Reason                        | Refused when                                                                                                                                                                                                                                                                                                                     |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol-unsupported`        | A stream declaration names any protocol but `tcp`, or a `datagram` declaration names any but `udp` or `quic`. UDP and QUIC cross the relay only on a declared `datagram` endpoint ("The datagram class, as implemented"); a unix destination has no relay                                                                        |
+| `protocol-unsupported`        | A stream declaration names any protocol but `tcp`, or a `datagram` or `datagram_ingress` declaration names any but `udp` or `quic`. UDP and QUIC cross the relay only on a declared endpoint of those two classes ("The datagram class, as implemented"); a unix destination has no relay                                        |
 | `host-unsupported`            | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
 | `class-flow-mismatch`         | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
 | `name-invalid`                | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |

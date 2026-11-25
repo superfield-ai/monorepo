@@ -29,7 +29,9 @@
 //      over the setup-time socketpairs the daemon made. It never learns a host
 //      destination (`relay.rs`). For a `datagram` endpoint it binds the
 //      declared loopback UDP port and carries one flow's packets
-//      (`relay_datagram.rs`, the `relay-datagram` feature). The workload holds
+//      (`relay_datagram.rs`, the `relay-datagram` feature). For a
+//      `datagram_ingress` endpoint it sends each flow to the declared job UDP
+//      port from a socket of its own (`relay-datagram-ingress`). The workload holds
 //      no relay descriptor either: step 7's `close_range` closes every one of
 //      them before execve.
 //   7. PID 1 forks the job. The job sets no_new_privs, drops every
@@ -103,7 +105,7 @@ pub const PREPARED_LINE: &str = "prepared";
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
 pub const FEATURES: &str =
-    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse";
+    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse relay-datagram-ingress";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -2223,6 +2225,8 @@ mod tests {
                     slots: 2,
                     max_buffer_bytes: 64 << 10,
                     max_packet_bytes: None,
+                    #[cfg(debug_assertions)]
+                    one_job_socket: false,
                 }],
             }),
             pinned_root: false,
@@ -2252,6 +2256,8 @@ mod tests {
             slots,
             max_buffer_bytes: 4096,
             max_packet_bytes: None,
+            #[cfg(debug_assertions)]
+            one_job_socket: false,
         };
         let too_many = crate::relay::AgentSpec {
             endpoints: vec![row(crate::relay::MAX_SLOTS_PER_GRANT + 1)],
