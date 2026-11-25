@@ -1,0 +1,389 @@
+//! A host that serves only a verified signed web bundle and forwards `/api` (`melt/docs/design/web-host.md`).
+//!
+//! [`Host::start`] verifies the bundle before it binds the socket, and serves the verified bytes from memory. It
+//! holds no private key and reads no environment variable.
+
+mod forward;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use melt_http::header::{self, HeaderValue};
+use melt_http::{Bytes, Method, Request, Response, Router, Server, StatusCode};
+use melt_web_bundle::{content_type, is_hashed, verify, TrustedKey, Verified, MANIFEST_FILE};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+const INDEX: &str = "index.html";
+const CSP_FILE: &str = "csp.json";
+const NO_CACHE: &str = "no-cache";
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+/// Largest manifest read to name a hidden file, the limit `verify` reads up to.
+const MAX_MANIFEST_READ: u64 = 1 << 20;
+
+/// What the host is started with. No field is secret: a trusted key file holds a public key.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    /// The bundle to serve.
+    pub bundle: PathBuf,
+    /// PEM P-256 public key files. A bundle must be signed by one of them.
+    pub trusted_keys: Vec<PathBuf>,
+    /// The environment the bundle must be signed for.
+    pub environment: String,
+    /// The name the bundle must be signed for.
+    pub name: String,
+    /// Where `/api` goes: `http://host:port`.
+    pub api_upstream: String,
+    /// The previous release, whose hashed assets stay servable.
+    pub previous: Option<PathBuf>,
+}
+
+/// Why the host did not start. `Display` is the refusal's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// `melt_web_bundle` refused a bundle or a trusted key file.
+    Bundle(melt_web_bundle::Refusal),
+    /// This trusted key path is inside a bundle, so trust would come from the bundle.
+    TrustedKeyInBundle(PathBuf),
+    /// A bundle lists this path, which has a segment that starts with a dot.
+    HiddenFile(String),
+    /// The previous bundle's version is not below the current one.
+    PreviousVersion,
+    /// The current bundle lists no `index.html`.
+    Index,
+    /// `csp.json` is missing or is not a list of SHA-256 script hashes.
+    Csp,
+    /// The API upstream is not `http://host:port`.
+    ApiUpstream(String),
+    /// The listen address could not be bound.
+    Listen(SocketAddr, String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::Bundle(r) => r.fmt(f),
+            Refusal::TrustedKeyInBundle(p) => {
+                write!(f, "trusted key {} is inside a bundle", p.display())
+            }
+            // Escaped, so a path never adds a line to the log.
+            Refusal::HiddenFile(p) => write!(f, "hidden file {}", p.escape_default()),
+            Refusal::PreviousVersion => f.write_str("previous version"),
+            Refusal::Index => f.write_str(INDEX),
+            Refusal::Csp => f.write_str(CSP_FILE),
+            Refusal::ApiUpstream(u) => write!(f, "api upstream {u}"),
+            Refusal::Listen(a, e) => write!(f, "listen {a}: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<melt_web_bundle::Refusal> for Refusal {
+    fn from(r: melt_web_bundle::Refusal) -> Refusal {
+        Refusal::Bundle(r)
+    }
+}
+
+/// The release a host serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub environment: String,
+    pub name: String,
+    pub version: u64,
+    pub build_id: String,
+    /// The fingerprint of the trusted key that signed it.
+    pub fingerprint: String,
+}
+
+/// A host that is serving. Dropping it starts the shutdown.
+pub struct RunningHost {
+    address: SocketAddr,
+    release: Release,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl RunningHost {
+    /// The bound address.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn release(&self) -> &Release {
+        &self.release
+    }
+
+    /// Stop accepting, let the requests in flight finish, and return.
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+/// The web host.
+pub struct Host;
+
+impl Host {
+    /// Verifies everything, then binds `config.listen` and serves. A refusal comes before the bind, so nothing is
+    /// ever served from an unverified bundle.
+    pub async fn start(config: Config) -> Result<RunningHost, Refusal> {
+        let upstream = forward::Upstream::new(&config.api_upstream)
+            .ok_or_else(|| Refusal::ApiUpstream(config.api_upstream.clone()))?;
+        let (site, release) = Site::load(&config)?;
+
+        let refused = |e: std::io::Error| Refusal::Listen(config.listen, e.to_string());
+        let listener = TcpListener::bind(config.listen).await.map_err(refused)?;
+        let address = listener.local_addr().map_err(refused)?;
+
+        let (site, upstream) = (Arc::new(site), Arc::new(upstream));
+        // One layer answers every request, so every method gets an answer with the host's headers, and no router
+        // answer goes out without them.
+        let server = Server::new(Router::new()).layer(Arc::new(move |req: Request, _next| {
+            let (site, upstream) = (site.clone(), upstream.clone());
+            Box::pin(async move {
+                let path = req.path();
+                if path == "/api" || path.starts_with("/api/") {
+                    upstream.forward(req).await
+                } else {
+                    site.respond(req.method(), req.path())
+                }
+            })
+        }));
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            // `serve` returns only after the shutdown: a failed accept is retried.
+            let _ = server
+                .serve(listener, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        Ok(RunningHost {
+            address,
+            release,
+            stop,
+            task,
+        })
+    }
+}
+
+/// The verified bytes the host serves.
+struct Site {
+    current: BTreeMap<String, Bytes>,
+    previous: BTreeMap<String, Bytes>,
+    csp: HeaderValue,
+}
+
+impl Site {
+    fn load(config: &Config) -> Result<(Site, Release), Refusal> {
+        let bundles = || std::iter::once(&config.bundle).chain(&config.previous);
+        let mut keys = Vec::new();
+        for path in &config.trusted_keys {
+            if bundles().any(|dir| is_inside(path, dir)) {
+                return Err(Refusal::TrustedKeyInBundle(path.clone()));
+            }
+            keys.push(TrustedKey::read(path)?);
+        }
+
+        let current = verified(&config.bundle, &keys, config)?;
+        let version = current.manifest.version;
+        let previous = match &config.previous {
+            Some(dir) => {
+                let previous = verified(dir, &keys, config)?;
+                if previous.manifest.version >= version {
+                    return Err(Refusal::PreviousVersion);
+                }
+                into_bytes(previous.files)
+            }
+            None => BTreeMap::new(),
+        };
+
+        let release = Release {
+            environment: current.manifest.environment,
+            name: current.manifest.name,
+            version,
+            build_id: current.manifest.build_id,
+            fingerprint: current.fingerprint,
+        };
+        let current = into_bytes(current.files);
+        if !current.contains_key(INDEX) {
+            return Err(Refusal::Index);
+        }
+        let csp = current
+            .get(CSP_FILE)
+            .and_then(|bytes| policy(bytes))
+            .ok_or(Refusal::Csp)?;
+        let site = Site {
+            current,
+            previous,
+            csp,
+        };
+        Ok((site, release))
+    }
+
+    /// The answer to a request outside `/api`. A name is matched byte for byte, with no percent decoding: a bundle
+    /// name holds no byte that needs it.
+    fn respond(&self, method: &Method, path: &str) -> Response {
+        let mut res = if method != Method::GET && method != Method::HEAD {
+            let mut res = melt_http::refusal(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            res.headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            res
+        } else {
+            let name = match path {
+                "/" => INDEX,
+                _ => path.strip_prefix('/').unwrap_or(path),
+            };
+            match self.file(name) {
+                Some((bytes, immutable)) => file_response(name, bytes, immutable),
+                None => melt_http::refusal(StatusCode::NOT_FOUND, "not found"),
+            }
+        };
+        let headers = res.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, self.csp.clone());
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        res
+    }
+
+    /// The bytes of `name`, and whether the name carries a content hash. The previous release answers only for a
+    /// hashed name the current one lacks, and never for `index.html`.
+    fn file(&self, name: &str) -> Option<(&Bytes, bool)> {
+        let immutable = name != INDEX && is_hashed(name);
+        let bytes = self
+            .current
+            .get(name)
+            .or_else(|| self.previous.get(name).filter(|_| immutable))?;
+        Some((bytes, immutable))
+    }
+}
+
+fn file_response(name: &str, bytes: &Bytes, immutable: bool) -> Response {
+    let mut res = http::Response::new(melt_http::full(bytes.clone()));
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type(name).unwrap_or("application/octet-stream")),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if immutable { IMMUTABLE } else { NO_CACHE }),
+    );
+    res
+}
+
+fn into_bytes(files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Bytes> {
+    files
+        .into_iter()
+        .map(|(name, bytes)| (name, Bytes::from(bytes)))
+        .collect()
+}
+
+/// Verifies one bundle, with nothing served, and refuses one that lists a hidden file.
+fn verified(dir: &Path, keys: &[TrustedKey], config: &Config) -> Result<Verified, Refusal> {
+    match verify(dir, keys, &config.environment, &config.name, 0) {
+        Ok(bundle) => match bundle.files.keys().find(|path| is_hidden(path)) {
+            Some(path) => Err(Refusal::HiddenFile(path.clone())),
+            None => Ok(bundle),
+        },
+        // `manifest` comes after the signature check, so the manifest is signed by a trusted key. A path with a `/`
+        // is outside the manifest rules, and a hidden one is still refused by its own name.
+        Err(melt_web_bundle::Refusal::Manifest) => Err(match listed_hidden_file(dir) {
+            Some(path) => Refusal::HiddenFile(path),
+            None => melt_web_bundle::Refusal::Manifest.into(),
+        }),
+        Err(refusal) => Err(refusal.into()),
+    }
+}
+
+/// The first hidden path a manifest that did not parse lists.
+fn listed_hidden_file(dir: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(dir.join(MANIFEST_FILE))
+        .ok()?
+        .take(MAX_MANIFEST_READ)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    manifest["files"]
+        .as_array()?
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .find(|path| is_hidden(path))
+        .map(str::to_string)
+}
+
+/// Whether a segment of `path` starts with a dot. Paths under `.well-known/` are public by their purpose.
+fn is_hidden(path: &str) -> bool {
+    !path.starts_with(".well-known/") && path.split('/').any(|segment| segment.starts_with('.'))
+}
+
+/// Whether the key path `key` is inside `dir`: the file it resolves to, or the directory entry that names it.
+fn is_inside(key: &Path, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let parent = match key.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let entry = parent
+        .canonicalize()
+        .ok()
+        .zip(key.file_name())
+        .map(|(parent, name)| parent.join(name));
+    [key.canonicalize().ok(), entry]
+        .into_iter()
+        .flatten()
+        .any(|path| path.starts_with(&dir))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CspFile {
+    #[serde(rename = "script-src")]
+    script_src: Vec<String>,
+}
+
+/// The Content-Security-Policy for the hashes of `csp.json`, or `None` when the file is malformed.
+fn policy(csp_file: &[u8]) -> Option<HeaderValue> {
+    // serde would also read the struct from a JSON array.
+    if csp_file.trim_ascii_start().first() != Some(&b'{') {
+        return None;
+    }
+    let file: CspFile = serde_json::from_slice(csp_file).ok()?;
+    let mut scripts = String::from("'self'");
+    for source in &file.script_src {
+        if !is_sha256_source(source) {
+            return None;
+        }
+        scripts.push(' ');
+        scripts.push_str(source);
+    }
+    HeaderValue::from_str(&format!(
+        "default-src 'self'; script-src {scripts}; style-src 'self'; connect-src 'self'; img-src 'self'; \
+         object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+    ))
+    .ok()
+}
+
+/// `'sha256-<44 base64 characters>'`, the base64 of 32 bytes.
+fn is_sha256_source(source: &str) -> bool {
+    source
+        .strip_prefix("'sha256-")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .is_some_and(|hash| {
+            hash.len() == 44 && STANDARD.decode(hash).is_ok_and(|bytes| bytes.len() == 32)
+        })
+}

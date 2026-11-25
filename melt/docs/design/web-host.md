@@ -1,0 +1,73 @@
+# Web host
+
+`melt-web-host` (`crates/melt-web-host`) is the workload that serves one signed web bundle ([web-bundle.md](web-bundle.md)) and forwards `/api` to the API server. The library is `Host::start(config) -> Result<RunningHost, Refusal>`. The binary `melt-web-host` only parses flags and calls it. The consumer is carbonext-infra, whose web app's hosting contract these rules meet.
+
+## Command
+
+```text
+melt-web-host --listen <addr> --bundle <dir> --trusted-key <file>... --env <name> --name <name> --api-upstream <http://host:port> [--previous <dir>]
+```
+
+Every flag but `--previous` is required. `--trusted-key` may repeat. An unknown, repeated or missing flag exits 2. No flag takes key bytes and no environment variable is read. A trusted key file is a PEM SubjectPublicKeyInfo P-256 public key. It is public, and the deploy side supplies it as a mounted file. The signing key stays in CCSD.
+
+`SIGTERM` or `SIGINT` stops accepting, lets requests in flight finish for up to 10 seconds, and exits 0.
+
+## Start
+
+Everything is checked before the socket is bound. A refusal exits 1 with `refused: <name>` on standard error.
+
+| Refusal | Meaning |
+|---|---|
+| `api upstream <value>` | the value is not `http://host:port` with no user, path or query |
+| `trusted key <path> is inside a bundle` | the key file, or the entry that names it, is inside `--bundle` or `--previous`, so trust would come from the bundle |
+| `trusted key <path>` | the file is not a PEM P-256 public key |
+| the names of `verify` in [web-bundle.md](web-bundle.md) | the current or the previous bundle did not verify for `--env` and `--name`, with served version 0 |
+| `hidden file <path>` | the current or the previous bundle's signed manifest lists a path with a segment that starts with a dot, outside `.well-known/` |
+| `previous version` | the previous bundle's version is not below the current one |
+| `index.html` | the current bundle does not list `index.html` |
+| `csp.json` | the current bundle lists no `csp.json`, or it is not `{"script-src": [...]}` with entries of the form `'sha256-<44 base64 characters>'` |
+| `listen <addr>: <error>` | the address could not be bound |
+
+A manifest path holds no `/` today ([web-bundle.md](web-bundle.md)). A signed manifest that lists a hidden path with a `/`, such as `assets/.git/config`, is refused as `hidden file`. Any other path with a `/` is refused as `manifest`, a path under `.well-known/` included. So a bundle cannot carry `.well-known/` files yet.
+
+On success the host writes one line to standard output with the environment, name, version, build id, key fingerprint and bound address.
+
+## Static files
+
+The host serves the verified bytes from memory and never reads the directory again. `GET` and `HEAD` of `/` and `/index.html` answer the current `index.html`. A path that names a current file answers it, matched byte for byte with no percent decoding. A name of the form `<stem>-<hash>.<ext>` (`melt_web_bundle::is_hashed`) gets `Cache-Control: public, max-age=31536000, immutable`. Every other name gets `no-cache`. A hashed name that only the previous release has is served from it, as immutable. `index.html` never comes from the previous release. Content types come from `melt_web_bundle::content_type`, and an unknown extension is `application/octet-stream`. Anything else is 404. Any other method is 405.
+
+Every one of these answers, 404 and 405 included, carries `X-Content-Type-Options: nosniff` and this policy, with the hashes of `csp.json`:
+
+```text
+default-src 'self'; script-src 'self' <hashes>; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'
+```
+
+Two kinds of answer come from melt-http before the host sees the request, and carry neither header: `GET /healthz` and `GET /readyz`, and the JSON 404 for a path that is not canonical, such as `//a`, `/a/` or `/a/../b` ([http.md](http.md), "One path reading").
+
+## Forwarding
+
+`/api` and everything under `/api/`, for `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, goes to the upstream with the same method, path and query. Other methods get 405. A path that is not canonical, such as `/api/items/`, never reaches the upstream: melt-http answers it 404. Bodies stream in both directions. Request headers pass unchanged except `Host` and the hop-by-hop set (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and any header `Connection` names). The TCP peer is appended to `X-Forwarded-For`. melt-http's client sets `traceparent` and `x-request-id`.
+
+The answer's status, headers and body come back unchanged, hop-by-hop headers dropped. `Set-Cookie` stays. The host adds no policy and no cache header. melt-http's server sets its own `traceparent` and `x-request-id` on every answer, these included. When the upstream gives no answer head within 30 seconds, or cannot be reached, the host answers 502 with `{"error": "the web host could not reach the API"}`. The 30 seconds include sending the request body.
+
+## Packing
+
+Build the binary static, then pack it with the bundles as the assets ([deploy.md](deploy.md), "Building an image"). The assets directory holds `current/`, and `previous/` when there is one.
+
+```sh
+cargo build --release --locked -p melt-web-host --target x86_64-unknown-linux-gnu \
+  --config "target.x86_64-unknown-linux-gnu.rustflags=['-C', 'target-feature=+crt-static']"
+melt image build --binary target/x86_64-unknown-linux-gnu/release/melt-web-host --assets <assets-dir> --out <layout-dir>
+```
+
+In the image, run it with `--bundle /app/web/current`, and `--previous /app/web/previous` when present. The static glibc build resolves an upstream host name with the files and DNS lookups built into glibc 2.34 or later. A lookup in a built image has not been tested.
+
+A new release is a new image. The running host picks up no new bundle.
+
+## Not covered
+
+TLS ends at the deployment's relay or edge. The host does no compression and no rate limit.
+
+## Tests
+
+`cargo test --locked -p melt-web-host --test serve` covers serving, headers, the previous bundle, forwarding and every start refusal on real loopback sockets. `cargo test --locked -p melt-web-host --test image` builds the static binary, packs it with `melt image build`, and runs it from the unpacked layer. It does not deploy the image. Both sign with a key made in memory, so no CCSD signature is proven here.
