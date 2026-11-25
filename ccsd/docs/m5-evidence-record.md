@@ -17,7 +17,7 @@ The script runs 29 steps in order with `cargo test`, each against the real `ccsd
 
 Run on 15 November 2026 from commit `719fa23d1` (main). After the verifier persisted-heights feature merged (`c097285de`), the steps `verifier-alarm` (now 5 tests), `audit-sink-verifier` and `audit-ship` were rerun on the merged tree and passed; the other 26 steps were not rerun after that merge in a clean worktree with a new `CARGO_TARGET_DIR`, as UID 1003, one host, while other workers shared the machine.
 
-**RESULT: PASS, 29 steps, 388 s total, tier local two-process.** 0 failed, 0 flaky, 0 steps that ran no tests. Test counts below are the `cargo test` passed counts per step (the `lib` step runs 186 ccsd-core unit tests selected by M5 module name). Every step is tier local two-process, one UID.
+**RESULT: PASS, 29 steps, 388 s total, tier local two-process.** 0 failed, 0 flaky, 0 steps that ran no tests. Test counts below are the `cargo test` passed counts per step (the `lib` step runs 186 ccsd-core unit tests selected by M5 module name). Every step is tier local two-process, one UID. This run predates 25 November 2026: since then the `identity-gateway` step holds 11 tests, because the test that only recorded a probe for another account is removed.
 
 ```text
 PASS   operator-seal        28s    3 tests  ccsd-core::operator_seal_process
@@ -55,9 +55,49 @@ Defeat run: `assert!(false)` added to `a_software_vault_migrates_to_a_service_pr
 
 Isolated-child cases in `proxy_transport.rs` (five tests, the fastenv host grant is missing) are skipped by name in the `p2-proxy` step and are not proven.
 
-## Probes on this host
+## Peer checks on one host uid
 
-One UID (1003). `unshare -Ur` fails (no unprivileged user namespace). `newuidmap` is absent. `sudo -n -u nobody true` succeeds, so a second user exists through sudo, but running a daemon as another user needs root, so no test uses it: every run is one UID. The test `the_second_user_probe_is_recorded` (`identity_gateway_process.rs:406`) records the sudo probe in its output.
+Owner decision of 25 November 2026: this host, which is also the CI host, never gets a user ID map or a second login account ([engineering strategy](../../docs/engineering-strategy.md) section 4). So every run is one host uid by design. `m5-suite.sh` prints that line in its record header. No ccsd test or script calls sudo or waits for another account.
+
+Each peer check compares the kernel's `SO_PEERCRED` UID (`ccsd/crates/peercred`) with a configured UID. A test proves it by role swap: the role under test is the test's own UID, and the other side expects a UID that is not its own. Both branches then run on a real kernel credential. In core's library tests the same comparison also runs on UID numbers handed to the runtime, with no socket.
+
+**Not tested, by design:** the kernel's DAC rule against another account (a 0600 or 0660 socket and a 0700 directory refusing a different user). That is kernel behaviour, not ccsd code. ccsd's part is the mode and the group it sets, which the tests read back with `stat`.
+
+Paths are in `ccsd/crates`. All tests named here passed on this host as UID 1003 on 25 November 2026.
+
+| Peer-checked socket | Accept branch | Refuse branch |
+| --- | --- | --- |
+| Seal service: core checks the service's UID | `a_socket_held_by_another_uid_is_refused_before_any_byte_is_sent` (its second half), `core/src/operator_seal_peer_tests.rs` | the same test: core expects another UID and sends no byte |
+| Seal service: the service checks the client (`--allow-uid`) | `the_service_answers_only_its_allowed_uid`, same file | the same test: a service that allows another UID hangs up |
+| Checkpoint store: core UID | `the_core_uid_with_the_pinned_key_publishes_and_reads`, `audit/tests/checkpoint_auth.rs` | `a_foreign_uid_cannot_publish_or_read_and_the_chain_is_unchanged`; defeat `defeat_run_without_the_peer_check_a_foreign_publish_raises_the_counter` |
+| Checkpoint store: operator UID | `the_operator_uid_may_read_and_never_publish` (the read), same file | the same test (the publish) |
+| Verifier to core: the verifier checks core's UID | `a_restart_ships_the_earlier_epoch_and_the_verifier_learns_the_new_key_from_core`, `audit/tests/ship_process.rs` | the same test: `fetch_epochs` with another core UID |
+| Core socket: `--allow-uid` | `create_inspect_and_sign_prove_possession`, `core/tests/key_ops.rs` | `peer_not_on_the_allow_list_cannot_create_or_sign`; key ownership `key_is_usable_only_by_its_owner_uid` |
+| Core role: administrator | `an_administrator_creates_a_key_and_a_non_administrator_is_refused`, `core/tests/signing_key_process.rs` | the same test |
+| Core role: responder | `durable_denial_survives_clean_and_unclean_restart`, `core/src/runtime_tests.rs` | `only_a_responder_can_deny_or_reconcile`, same file |
+| Core role: audit shipper | `only_the_shipper_uid_reads_records_and_submits`, `core/src/receipt_ops_tests.rs` | the same test |
+| Core role: monitor | `a_monitor_over_cores_wire_resumes_from_cores_cursor_and_stores_the_leak_once`, `core/src/monitor_wire_tests.rs` | `the_monitor_calls_are_refused_to_every_uid_that_is_not_a_monitor`, same file |
+| Core role: MCP peer (a listed UID is held to three calls) | `core_refuses_everything_but_the_three_calls_to_an_mcp_uid_and_audits_each`, `core/src/mcp_tests.rs` (an unlisted UID is not gated) | the same test (a listed UID is refused every other call) |
+| Core role: provider broker | `an_installation_token_is_minted_honored_listed_and_revoked_at_the_fixture`, `core/tests/provider_broker_process.rs` | `a_broker_core_does_not_trust_mints_nothing`, same file |
+| Core role: database broker | `the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket`, `core/tests/pg_broker_process.rs` (the broker runs under this UID here) | `a_broker_under_the_wrong_uid_is_refused_and_gets_no_password`, same file |
+| Database broker's workload socket | `a_workload_process_queries_through_the_broker_and_never_holds_the_password`, `core/src/pg_broker_tests.rs` | `a_workload_of_another_uid_is_refused`, same file |
+| Monitor's proxy event socket | `a_proxy_that_dies_is_a_source_unavailable_and_one_that_ends_cleanly_is_not`, `core/tests/proxy_event_transport.rs` | `a_peer_with_another_uid_is_refused_and_a_foreign_file_at_the_path_is_not_removed`, same file |
+| fastenv socket: core checks who serves it | `a_complete_enrollment_pins_the_serving_uid_and_the_receipt_key`, `core/src/fastenv_watch_tests.rs` | `a_missing_or_foreign_socket_is_refused_by_name`, same file |
+| Seal service 0660 group path (`--socket-gid`, mode and group, not a peer check) | `the_socket_gid_path_binds_0660_to_a_supplementary_group`, `core/tests/seal_service_socket_group_process.rs`; library call `the_socket_mode_is_0600_or_0660_for_a_named_group`, `core/src/operator_seal_peer_tests.rs` | `a_socket_gid_the_service_cannot_set_leaves_no_socket`: exit status 2, the gid named, no file left |
+
+The group test picks a supplementary group of the test process. An account with no other group, such as the CI image's user, uses its effective group, so there the mode is the only thing the chown run changes.
+
+Commands:
+
+```sh
+cargo test -p ccsd-core --test key_ops
+cargo test -p ccsd-core --lib operator_seal::peer_tests
+cargo test -p ccsd-audit --test checkpoint_auth
+cargo test -p ccsd-audit --test ship_process
+cargo test -p ccsd-core --test seal_service_socket_group_process
+cargo test -p ccsd-core --test signing_key_process --test provider_broker_process --test pg_broker_process --test proxy_event_transport
+cargo test -p ccsd-core --lib -- runtime::tests runtime::receipt_ops_tests monitor_wire::tests mcp::tests fastenv_watch::fastenv_watch_tests pg_broker::pg_broker_tests
+```
 
 ## Criteria, tests and what each proves
 
@@ -80,14 +120,14 @@ Completion evidence of plan row M5: all applicable P1 to P10 checks, two-host sh
 | Key rotation failure (D-06) | `core/tests/key_rotation_failure_process.rs:763` receipt key, `:1079` KEK, `:1154` kill during KEK rotation, `:1350` roster; defeat `retired receipt key` | Each key rotates alone, the retired one is refused, a kill leaves one valid vault. Not built: seal service KEK rotation, audit key rotation without a restart, a workload key across a restart (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`) | `core/src/vault_reseal.rs` |
 | Shard access and enrollment (D-01, D-02, D-04, D-08) | `core/tests/shard_access_enrollment_process.rs:556`, `:853`, `:967`, `:1149`, `:1173`; defeats same-identity and no-expiry | Two live shards with separate keys: cross-shard reuse fails. A cloned volume cannot unseal under a new identity. An expired or reused enrollment token is refused. Wrong shard, socket or audit destination is rejected | `core/src/operator_ops.rs`, `core/src/runtime.rs` |
 | Shard recovery (D-05, D-09) | `core/tests/shard_recovery_process.rs:695`, `:813`, `:1012`, `:1260`; defeat fallback key | A provisioning crash reconciles with no second writer. A replaced host activates only after fencing evidence. A lost seal backend, corrupt store, lost quorum or silent sink fails closed on that shard while the other continues | `core/src/fencing.rs`, `core/src/seal_client.rs` |
-| Independent security review | `audit/tests/checkpoint.rs`, `audit/tests/sink_stall.rs`, `audit/tests/verifier.rs` (the review's reproduced findings) | An agent review, not a human audit, of commit `676103703`: [code-reviews/2026-11-15-m5-independent-security-review.md](code-reviews/2026-11-15-m5-independent-security-review.md). Three findings fixed, seven filed, the one that blocked M5 (M2, `ccsd-m5-seal-client-authenticates-service`) is fixed: core checks the seal service's UID and a pinned key ([ADR 0038](adr/0038-seal-client-authenticates-service.md), `core/src/operator_seal_peer_tests.rs`, `core/tests/operator_seal_process.rs`), one UID, no second user run | `core/src/operator_seal.rs`, `audit/src/checkpoint_service.rs` |
+| Independent security review | `audit/tests/checkpoint.rs`, `audit/tests/sink_stall.rs`, `audit/tests/verifier.rs` (the review's reproduced findings) | An agent review, not a human audit, of commit `676103703`: [code-reviews/2026-11-15-m5-independent-security-review.md](code-reviews/2026-11-15-m5-independent-security-review.md). Three findings fixed, seven filed, the one that blocked M5 (M2, `ccsd-m5-seal-client-authenticates-service`) is fixed: core checks the seal service's UID and a pinned key ([ADR 0038](adr/0038-seal-client-authenticates-service.md), `core/src/operator_seal_peer_tests.rs`, `core/tests/operator_seal_process.rs`), one UID by design | `core/src/operator_seal.rs`, `audit/src/checkpoint_service.rs` |
 | Complete release evidence in CI policy | `scripts/ci-gates.sh` mode `ccsd-evidence`; `ci/ccsd-repro-check.sh`; `ccsd/scripts/m5-suite.sh`; [CI.md](CI.md) | A named advisory lane runs the two-build check and the 29-step suite, keeps both records, and exits non-zero if either fails. It is opt-in, not scheduled and in no merge gate (the repository has no scheduler). The lane's run is in "The CI lane run" below | `scripts/ci-gates.sh`, `ccsd/scripts/repro-build.sh` |
 
 ## P1 to P10 mapping
 
 | Check | Applicable | Test (file:line) | Status |
 | --- | --- | --- | --- |
-| P1 separate core and guard | yes | `operator_seal_process.rs:322` (KEK in another process, core fails closed), `install_process.rs:81` (store mode and owner abort hardened start) | Partly proven. The guard under a user namespace reading the store is not proven here: no `newuidmap`, no user namespaces. The `proxy_transport.rs` isolated-child cases need the fastenv host grant and the suite skips them by name |
+| P1 separate core and guard | yes | `operator_seal_process.rs:322` (KEK in another process, core fails closed), `install_process.rs:81` (store mode and owner abort hardened start) | Partly proven. The guard under a user namespace reading the store is not proven here: the fastenv host grant is missing. The `proxy_transport.rs` isolated-child cases need the fastenv host grant and the suite skips them by name |
 | P2 wire injection | yes | `proxy_transport.rs:378` (credential injected by the proxy over TLS, not in child inputs), `:1800` (private and metadata addresses never reached) | Proven with a fixture upstream. Bypass under the Linux isolation profile is not proven (host grant) |
 | P3 bounded leases | yes | `provider_broker_process.rs:696` broader scope rejected and token revoked, `:701` longer expiry rejected, `proxy_transport.rs:905` revoked session refused | Proven against a fixture provider. A real provider's TTL and revocation are not proven (`ccsd-m2-working-execution-path`) |
 | P4 attribution and audit | yes | `sink_failure_process.rs:359`, `verifier.rs:155`, `checkpoint.rs:78`, `freshness_restore_process.rs:447` | Proven with a local file sink. Real object-lock retention is not proven |
@@ -113,7 +153,7 @@ Not run: the cold-build cost (the build directory was warm, so 49 s is a lower b
 
 ## Not proven
 
-- One UID on this host. No `newuidmap`, no unprivileged user namespaces, so a guard under a user namespace and the fastenv isolated-child egress tests did not run here. A second user exists only through sudo and no test uses it.
+- The fastenv host grant is missing, so a guard under a user namespace and the fastenv isolated-child egress tests did not run here. The kernel's DAC rule against another account is not tested by design ([peer checks on one host uid](#peer-checks-on-one-host-uid)).
 - Software seal only. No hardware or host seal (TPM, HSM, cloud KMS).
 - No real two-host network and no separate machines: partitions are SIGSTOP or a killed process, not a cut link.
 - No real object-lock sink and no separate administrative domain for the sink.

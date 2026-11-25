@@ -60,7 +60,6 @@ proxy_skips=(--skip test_e04_the_isolated_child --skip test_e05_the_isolated_chi
   --skip test_defeat_run_a_child_that_does_not_trust_the_per_run_ca_gets_no_interception)
 lib_filters=(receipt fencing install checkpoint operator_seal migration audit_gate fence_ops seal_migration custody refusal_codes)
 
-probe() { "$@" >/dev/null 2>&1 && echo yes || echo no; }
 uid=$(id -u)
 start=$(date +%s)
 {
@@ -68,10 +67,8 @@ start=$(date +%s)
   echo "tier: local two-process"
   echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "commit: $(git rev-parse HEAD)"
-  echo "host: $(uname -srm), uid $uid (one UID)"
-  echo "second user without root (sudo -n -u nobody): $(probe sudo -n -u nobody true)"
-  echo "unprivileged user namespace (unshare -Ur): $(probe unshare -Ur true)"
-  echo "newuidmap present: $(probe command -v newuidmap)"
+  echo "host: $(uname -srm), uid $uid"
+  echo "one host uid by design (owner decision 2026-11-25)"
   echo
 } | tee "$out/record.txt"
 
@@ -121,7 +118,8 @@ total=$(($(date +%s) - start))
   if [ $fail -eq 0 ]; then echo "RESULT: PASS, ${#rows[@]} steps, ${total}s total, tier local two-process"; else echo "RESULT: FAIL, ${#rows[@]} steps, ${total}s total, tier local two-process"; fi
   echo "Not proven: real two-host network, machine isolation (same host, one UID), hardware or host seal"
   echo "(software seal only), real object-lock sink, real SPIFFE or CI issuer, real provider, isolated-child"
-  echo "egress under a user namespace (no newuidmap), independent security review."
+  echo "egress under a user namespace (needs the fastenv host grant), independent security review."
+  echo "Not tested by design: the kernel's DAC rule against another account."
   echo "Logs: $out"
 } | tee -a "$out/record.txt"
 exit $fail
