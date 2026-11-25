@@ -537,7 +537,7 @@ impl Inner {
                 // job's own attempt cap wait for a human.
                 let retry_ok = matches!(
                     job.retire_status(),
-                    RetireStatus::Failed | RetireStatus::Pending
+                    RetireStatus::Failed | RetireStatus::Pending | RetireStatus::Residual
                 ) && job.retire_attempts <= s.max_retries;
                 if !retry_ok {
                     return Ok(ScheduleAction::NeedsHuman { job: id });

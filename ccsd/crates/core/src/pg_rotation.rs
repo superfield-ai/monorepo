@@ -13,6 +13,10 @@
 //! The vault entry of the role is `<login>:<password>` ([`split_login`]), so
 //! core's activation flips the login name and the password together.
 //!
+//! Retire of the old role denies new logins, ends its open sessions and
+//! answers `Confirmed` only when the server lists none, else `Residual`
+//! (ADR 0014 section 6).
+//!
 //! Not proven by anything in this file: a second host UID, any Postgres
 //! version but the test one, any real application.
 
@@ -33,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::pg_broker::{
     choose_mechanism, open_upstream, Authority, UpStream, UpstreamTls, WireCore,
 };
+use crate::pg_issue::{revoke_membership, terminate_role_sessions, Terminate, TerminateOutcome};
 use crate::provider::{
     handle_digest, CanaryOutcome, InspectOutcome, MintIntent, ProviderAdapter,
     ProviderCapabilities, ProviderError, ProviderGrant, RetireTarget, RevokeOutcome, RotationCall,
@@ -48,7 +53,7 @@ pub const ROTATION_COVERAGE: &[(&str, bool, bool, bool, &str)] = &[
         true,
         true,
         true,
-        "new logins as the old role are refused; open sessions are not terminated",
+        "new logins as the old role are refused and its open sessions are terminated, else the job says residual",
     ),
     (
         "github-app-private-key",
@@ -116,6 +121,9 @@ pub enum Defeat {
     /// `stage` sets the fixed password [`DEFEAT_FIXED_PASSWORD`], which the
     /// test also used as the old password.
     StageReusesOldPassword,
+    /// `retire` signals no session. It still recounts, so it must report
+    /// `Residual` while a session of the old role is open.
+    RetireSkipsTerminate,
 }
 
 /// The password the `StageReusesOldPassword` defeat run stages.
@@ -352,7 +360,9 @@ struct Slot {
     op: Option<String>,
 }
 
-/// `ccsd v<N> <what> [<op>]`.
+/// `ccsd v<N> <what> [<op>]`. A `retiring` tag names no finished operation: the
+/// old role is denied and its sessions are not yet counted as zero, so an
+/// `inspect` of that retire must not find it done.
 fn parse_tag(comment: &str) -> (Option<u64>, Option<String>) {
     let mut w = comment.split_whitespace();
     if w.next() != Some("ccsd") {
@@ -362,8 +372,9 @@ fn parse_tag(comment: &str) -> (Option<u64>, Option<String>) {
         .next()
         .and_then(|v| v.strip_prefix('v'))
         .and_then(|v| v.parse().ok());
-    let _what = w.next();
-    (v, w.next().map(str::to_string))
+    let what = w.next();
+    let op = w.next().filter(|_| what != Some("retiring"));
+    (v, op.map(str::to_string))
 }
 
 async fn slots(pg: &mut Pg, cfg: &RotationConfig) -> Result<Vec<Slot>, QueryErr> {
@@ -453,6 +464,10 @@ impl PgRotationAdapter {
             deadline,
         ));
         drop(grant);
+        let r = r.and_then(|mut pg| {
+            self.rt.block_on(self.sweep(&mut pg))?;
+            Ok(pg)
+        });
         match r {
             Ok(pg) => Ok(Admin { pg, hash }),
             Err(e) => {
@@ -460,6 +475,19 @@ impl PgRotationAdapter {
                 Err(e)
             }
         }
+    }
+
+    /// Revokes any membership of a pair role that a retire granted to the
+    /// admin and could not revoke: a lost connection, or a broker that died
+    /// between the two. Every admin connection starts with it. A refusal is
+    /// ignored, because then the admin could not have granted it either.
+    async fn sweep(&self, pg: &mut Pg) -> Result<(), ConnErr> {
+        for role in [&self.cfg.pair.0, &self.cfg.pair.1] {
+            if let Err(QueryErr::Lost) = revoke_membership(pg, role).await {
+                return Err(ConnErr::Lost);
+            }
+        }
+        Ok(())
     }
 
     fn finish(&self, a: Admin) {
@@ -590,8 +618,16 @@ impl ProviderAdapter for PgRotationAdapter {
         let mut a = a;
         let r = self.rt.block_on(self.retire_in(&mut a.pg, o));
         self.finish(a);
+        if matches!(r, Ok(RetireDone::Residual { sweep: true })) {
+            // The temporary membership may still be granted: a new admin
+            // connection revokes it. If none opens now, the next one does.
+            if let Ok(a) = self.admin() {
+                self.finish(a);
+            }
+        }
         let outcome = match r {
             Ok(RetireDone::Confirmed) => RevokeOutcome::Confirmed,
+            Ok(RetireDone::Residual { .. }) => RevokeOutcome::Residual,
             Ok(RetireDone::Stuck) | Err(QueryErr::Sql(_)) => RevokeOutcome::Failed,
             Err(QueryErr::Lost) => RevokeOutcome::Pending,
         };
@@ -608,6 +644,11 @@ enum RetireDone {
     Confirmed,
     /// The read-back still shows a role that can log in.
     Stuck,
+    /// The old role is denied and the server did not show zero sessions of it.
+    /// `sweep` says the temporary membership may still be granted.
+    Residual {
+        sweep: bool,
+    },
 }
 
 type Staged = ([u8; 32], Zeroizing<Vec<u8>>, ccsd_protocol::SecretBytes);
@@ -672,10 +713,16 @@ impl PgRotationAdapter {
         } else {
             hex(&o.operation_id)
         };
+        let tag = |what: &str| lit(format!("ccsd v{version} {what} {op}").trim_end());
+        // The old role is `retiring` until its sessions are counted as zero.
+        let first = match o.target {
+            RetireTarget::Old => "retiring",
+            RetireTarget::Candidate => what,
+        };
         pg.query(&format!(
             "ALTER ROLE {r} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {r} IS {t};",
             r = ident(&name),
-            t = lit(format!("ccsd v{version} {what} {op}").trim_end()),
+            t = tag(first),
         ))
         .await?;
         // Read the server's own state back: the role must no longer log in.
@@ -694,7 +741,48 @@ impl PgRotationAdapter {
                 }
             }
         }
+        if o.target == RetireTarget::Old {
+            if let Some(residual) = self.end_sessions(pg, &name).await {
+                return Ok(residual);
+            }
+            pg.query(&format!(
+                "COMMENT ON ROLE {r} IS {t};",
+                r = ident(&name),
+                t = tag(what),
+            ))
+            .await?;
+        }
         Ok(RetireDone::Confirmed)
+    }
+
+    /// Ends the open sessions of the denied old role. `None` only when the
+    /// server's own session list showed zero of them.
+    async fn end_sessions(&self, pg: &mut Pg, role: &str) -> Option<RetireDone> {
+        #[cfg(feature = "test-defeat-pg-rotation")]
+        let skip_signal = self.cfg.defeat == Defeat::RetireSkipsTerminate;
+        #[cfg(not(feature = "test-defeat-pg-rotation"))]
+        let skip_signal = false;
+        let how = Terminate {
+            // Half the call's bound, so the answer arrives inside it.
+            wait: self.cfg.timeout / 2,
+            skip_signal,
+            claim_without_recount: false,
+        };
+        match terminate_role_sessions(pg, role, how).await {
+            Ok(TerminateOutcome::Terminated { .. } | TerminateOutcome::NoSessions) => None,
+            Ok(other) => {
+                self.note(&format!(
+                    "retire: sessions of the old role remain: {other:?}"
+                ));
+                Some(RetireDone::Residual { sweep: false })
+            }
+            Err(e) => {
+                self.note(&format!(
+                    "retire: the sessions of the old role could not be ended: {e:?}"
+                ));
+                Some(RetireDone::Residual { sweep: true })
+            }
+        }
     }
 }
 
@@ -732,6 +820,7 @@ mod tests {
             (Some(3), Some("abcd".into()))
         );
         assert_eq!(parse_tag("ccsd v1 active"), (Some(1), None));
+        assert_eq!(parse_tag("ccsd v1 retiring abcd"), (Some(1), None));
         assert_eq!(parse_tag("something else"), (None, None));
         assert_eq!(parse_tag(""), (None, None));
     }

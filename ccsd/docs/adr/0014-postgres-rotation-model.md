@@ -21,7 +21,7 @@ The operator provisions, once, with the database owner's own tools (a documented
 
 Privileges are never granted to `B` or `N` directly, so a candidate has the same privileges as the old login by membership in `G`. Stage re-asserts the membership (`GRANT G TO candidate`, idempotent).
 
-Each login role carries a **tag** in its role comment: `ccsd v<N> <what> <operation id hex>`, where `N` is the vault version the role serves and `what` is `stage`, `active` or `retired`. The tag is not secret. It is how the adapter finds the old and the candidate role from the versions in core's order, with no state of its own and nothing to lose in a crash:
+Each login role carries a **tag** in its role comment: `ccsd v<N> <what> <operation id hex>`, where `N` is the vault version the role serves and `what` is `stage`, `active`, `retiring`, `retired` or `cleaned`. The tag is not secret. It is how the adapter finds the old and the candidate role from the versions in core's order, with no state of its own and nothing to lose in a crash:
 
 * the **old** role is the one tagged `v<old_version>`,
 * the **candidate** slot is the other one of the pair,
@@ -50,11 +50,11 @@ All three run in `ccsd-pg-broker`, on a separate thread with a blocking poll of 
 * **`stage_rotation`**: find the old role (tag `v<old>`). Choose the other one. Generate 32 random bytes as 64 hex characters. In one simple-query transaction: `ALTER ROLE cand LOGIN PASSWORD '<verifier>'`, `COMMENT ON ROLE cand IS 'ccsd v<new> stage <op>'`, `GRANT G TO cand`. Return `Staged { candidate = digest of the handle, secret = "<cand>:<password>" }`. The **handle** is `pg-role:<cand>:<op hex>`, which is not secret. The broker keeps `<cand>:<password>` in memory, as `Zeroizing`, under the digest, only for the canary. A refused statement is `Failed` (nothing staged, the transaction rolled back). A connection cut after the statement was sent, or a timeout, is `Ambiguous`.
 * **`canary`**: log in as the candidate with the password held in memory, run `SELECT 1`, and compare the answer. The statement is a constant in reviewed code. An authentication refusal (SQLSTATE class 28) is `Failed`. Any other failure is `Ambiguous`. A candidate not in memory (the broker restarted) is `Failed`, which is safe: the job fails and the candidate is retired.
 * **`retire`**:
-  * `target Old` (after activation): `ALTER ROLE old NOLOGIN PASSWORD NULL` and `COMMENT ... 'ccsd v<old> retired <op>'`, then read the role back from `pg_roles` and answer `Confirmed` only if `rolcanlogin` is false. The adapter does not know the old password (core does), so the read-back of the server's own attribute is its verification. The test, which does know it, also logs in directly with the old password and requires a refusal.
+  * `target Old` (after activation): `ALTER ROLE old NOLOGIN PASSWORD NULL` and `COMMENT ... 'ccsd v<old> retiring <op>'` (section 6 writes `retired`), then read the role back from `pg_roles`, end its open sessions (section 6) and answer `Confirmed` only if `rolcanlogin` is false and the server lists no session of the role. The adapter does not know the old password (core does), so the read-back of the server's own attribute is its verification. The test, which does know it, also logs in directly with the old password and requires a refusal.
   * `target Candidate` (after a failed canary or an abort): the same for the role tagged `v<new>`, and, if the candidate's password is still in memory, a login attempt that must be refused. A candidate role that does not exist is `Confirmed` (nothing to retire).
-  * A statement refused by Postgres is `Failed`. A cut connection is `Pending` (not confirmed, a human retries). Every retire is idempotent.
+  * A statement refused by Postgres is `Failed`. A cut connection is `Pending` (not confirmed, a human retries). Once the old role is denied, anything short of a zero session count is `Residual` (section 6). Every retire is idempotent.
 
-`inspect(operation_id)` reads both roles' tags and answers `Issued` when a tag names that operation (a stage or a retire), `NotIssued` when none does, `Unknown` when Postgres cannot be reached. `candidate_secret` returns none: the password of a lost stage cannot be recovered. Core then fails the job and the broker retires the candidate, as ADR 0007 already decides for a candidate with no bytes. A reconcile never repeats an effect.
+`inspect(operation_id)` reads both roles' tags and answers `Issued` when a tag names that finished operation (a stage or a retire, never a `retiring` tag), `NotIssued` when none does, `Unknown` when Postgres cannot be reached. `candidate_secret` returns none: the password of a lost stage cannot be recovered. Core then fails the job and the broker retires the candidate, as ADR 0007 already decides for a candidate with no bytes. A reconcile never repeats an effect.
 
 ### 4a. The broker's session bounds the admin credential
 
@@ -71,7 +71,24 @@ At every step either the old or the new password logs in:
 
 ### 6. What retire claims
 
-Retire claims that **new logins** as the old role are refused (`NOLOGIN`, password removed). It does **not** terminate a session already open on the old role. Such a session keeps working until it ends. `pg_terminate_backend` is not used and is not claimed. A later feature (`ccsd-m6-db-adapters`) may add and test session termination.
+Changed 25 November 2026 (`ccsd-pg-rotation-retire-ends-old-sessions`). Until then retire denied new logins only, and a session opened with the old password outlived a rotation reported `complete`.
+
+Retire of the old role claims two things, in this order: **new logins** as the old role are refused, and the **server showed zero sessions** of it. A retire of a candidate (a failed canary or an abort) denies only, because the candidate's password was never issued to a workload.
+
+**The termination step** runs on the same admin connection, with the code of [ADR 0015](0015-database-issuance-and-session-termination.md) section 3 (`terminate_role_sessions` in `pg_issue.rs`):
+
+1. `ALTER ROLE old NOLOGIN PASSWORD NULL`, the tag `ccsd v<old> retiring <op>`, and the read back of `rolcanlogin`. Denial comes first, so a terminated client cannot log in again.
+2. `pg_terminate_backend(pid)` for each backend of the role in `pg_stat_activity` (every `usesysid` match, no filter on `backend_type`).
+3. A recount of that list, repeated for at most half of `--rotation-timeout-ms`.
+4. Only a count of zero writes the tag `ccsd v<old> retired <op>` and answers `Confirmed`.
+
+**Privilege.** The server lets a role signal only backends of roles whose privileges it holds. For the call the admin runs `GRANT old TO CURRENT_USER WITH INHERIT TRUE, SET FALSE` and then `REVOKE old FROM CURRENT_USER`. This temporary inheriting membership is what ADR 0015 found sufficient on Postgres 16. `pg_signal_backend` and superuser are not needed, and the admin's `ADMIN OPTION` on the pair is enough to grant it. The revoke runs on success and on every refused statement. A lost connection or a dead broker can leave the membership granted, so **every admin connection first revokes** the admin's own grant of both pair roles: a lost connection opens such a connection at once, and after a restart the next stage, retire or inspect does it. Until that next connection the membership stays. The admin must therefore not rely on a membership of a pair role that it granted to itself.
+
+**Residual.** Any other end of the step (a session still listed, a refused grant or signal, a connection lost during the step) answers `Residual`. The job stays `retiring` with `provider_status residual`, `rotated false`, and never `complete`. A person may ask for the retire again, within the five attempts of [ADR 0007](0007-rotation-and-releases.md), and a schedule retries it within its own bound. A retire whose outcome core lost is reconciled by `inspect`: a `retiring` tag names no finished retire, so the job returns to `retiring`.
+
+**What an application sees.** A session on the old login is ended by the server: SQLSTATE `57P01`, "terminating connection due to administrator command", and the connection closes. An open transaction is rolled back. This happens to idle and busy sessions alike, at retire and not at activation. A session through the broker ends the same way. A new connection through the broker logs in as the new login. A new connection with the old password is refused (class 28). An application must reconnect and retry its transaction. A connection pool must drop the dead connection.
+
+**Limit.** A backend that passed the login check before `NOLOGIN` committed and is not yet listed with its role when the recount runs is not counted. A prepared transaction is not a session and is not ended.
 
 ### 7. Not logged, not stored
 
@@ -81,7 +98,7 @@ No password (old, candidate or admin) appears in argv, the environment, a file, 
 
 | Adapter | `stage_rotation` | `canary` | `retire` | Notes |
 |---|---|---|---|---|
-| Postgres role password (this ADR, `ccsd-pg-broker`) | yes | yes (`SELECT 1` as the candidate) | yes (`NOLOGIN` and password removed; no session termination) | needs a provisioned group role, blue/green pair and an admin vault entry |
+| Postgres role password (this ADR, `ccsd-pg-broker`) | yes | yes (`SELECT 1` as the candidate) | yes (`NOLOGIN`, password removed, open sessions terminated and recounted, else `Residual`) | needs a provisioned group role, blue/green pair and an admin vault entry |
 | GitHub App private key | no | no | no | GitHub exposes no API to rotate an App key. A person creates a new key in GitHub, and the old one is deleted there. `stage_rotation` stays `Unsupported`. |
 | Fixture provider (tests) | yes | yes | yes | proves the job, not any provider |
 
@@ -95,10 +112,10 @@ The same list is in code as `ccsd_core::pg_rotation::ROTATION_COVERAGE`, and a t
 
 ## Validation
 
-`ccsd/crates/core/tests/rotation_pg_process.rs` (M4, advisory, development-host): real `ccsd`, `ccsd-pg-broker`, `ccsd-ctl` and a real Postgres from melt testpg. Rotation end to end, a failed canary, an ambiguous answer and its reconcile, a SIGKILL of core at each step, a secret scan of argv, environment, files, logs, journal and audit with a positive control, and three defeat runs (a retire that skips `NOLOGIN`, a canary that always passes, a stage that reuses the old password).
+`ccsd/crates/core/tests/rotation_pg_process.rs` (M4, advisory, development-host): real `ccsd`, `ccsd-pg-broker`, `ccsd-ctl` and a real Postgres from melt testpg. Rotation end to end, a failed canary, an ambiguous answer and its reconcile, a SIGKILL of core at each step, a secret scan of argv, environment, files, logs, journal and audit with a positive control, and four defeat runs (a retire that skips `NOLOGIN`, a termination that does nothing, a canary that always passes, a stage that reuses the old password). Session termination (25 November 2026): a held session on the old login is ended with `57P01` and the job completes; a refused signal and a connection cut after the grant are `residual` and leave no temporary membership; a broker killed while terminating leaves the membership, and the reconcile after the restart removes it and does not complete the job.
 
-Not proven: one host UID (broker, core, workload and test are one account), one Postgres version, plaintext loopback upstream only in the test (the TLS path is the same code as the workload path but is not exercised by this test), no real application, no session termination, no second admin role separation beyond core's policy.
+Not proven: one host UID (broker, core, workload and test are one account), one Postgres version, plaintext loopback upstream only in the test (the TLS path is the same code as the workload path but is not exercised by this test), no real application, no session caught while still logging in, no second admin role separation beyond core's policy.
 
 ## References
 
-[ADR 0007](0007-rotation-and-releases.md), [ADR 0013](0013-postgres-static-key-broker.md), [ADR 0002](0002-derivative-credentials.md), `ccsd/crates/core/src/pg_rotation.rs`, `ccsd/crates/core/src/rotation_client.rs`.
+[ADR 0007](0007-rotation-and-releases.md), [ADR 0013](0013-postgres-static-key-broker.md), [ADR 0002](0002-derivative-credentials.md), [ADR 0015](0015-database-issuance-and-session-termination.md), `ccsd/crates/core/src/pg_rotation.rs`, `ccsd/crates/core/src/rotation_client.rs`.

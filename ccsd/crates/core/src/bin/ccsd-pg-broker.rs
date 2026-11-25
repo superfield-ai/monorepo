@@ -199,6 +199,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 defeat = ccsd_core::pg_rotation::Defeat::RetireSkipsNologin
             }
             #[cfg(feature = "test-defeat-pg-rotation")]
+            "--test-defeat-pg-terminate-skip" => {
+                defeat = ccsd_core::pg_rotation::Defeat::RetireSkipsTerminate
+            }
+            #[cfg(feature = "test-defeat-pg-rotation")]
             "--test-defeat-pg-canary-pass" => {
                 defeat = ccsd_core::pg_rotation::Defeat::CanaryAlwaysPasses
             }
