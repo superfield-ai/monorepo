@@ -107,8 +107,12 @@ pub const RELAY_FD_BASE: RawFd = 10;
 /// setup-time socketpair each, so this is also the descriptor and thread bound.
 pub const MAX_SLOTS_PER_GRANT: u32 = 64;
 
-/// How many endpoints one incarnation may be granted.
+/// How many endpoints one incarnation may be granted, its health endpoint
+/// included.
 pub const MAX_ENDPOINTS: usize = 16;
+
+/// How many endpoints the operator's whole table may declare.
+pub const MAX_TABLE_ENDPOINTS: usize = 256;
 
 /// The per-direction relay buffer bounds. Both are charged.
 pub const MIN_BUFFER_BYTES: u64 = 4 << 10;
@@ -902,57 +906,33 @@ pub struct Declarations {
 
 impl Declarations {
     /// Load a table. Every endpoint is checked, duplicate names and reused
-    /// loopback ports are refused, and nothing is used until all of it passes.
+    /// host loopback ports are refused, and nothing is used until all of it
+    /// passes. A port inside a job is not checked here: each job is its own
+    /// network namespace, so the job-side rules apply to one grant
+    /// ([`Declarations::admit_grant`]).
     pub fn load(list: Vec<Declared>) -> Result<Declarations, Refusal> {
-        if list.len() > MAX_ENDPOINTS {
+        if list.len() > MAX_TABLE_ENDPOINTS {
             return Err(refuse(
                 TOO_MANY_ENDPOINTS,
                 &format!(
-                    "{} endpoints declared, {MAX_ENDPOINTS} is the bound",
+                    "{} endpoints declared, {MAX_TABLE_ENDPOINTS} is the bound of the table",
                     list.len()
                 ),
             ));
         }
         let mut by_name = BTreeMap::new();
-        // The agent's listeners inside the job, the daemon's listeners on the
-        // host, and the ports the job's own servers are declared to be on.
-        // The first two are separate spaces: one is in the job's network
-        // namespace and one is on the host.
-        let mut job_listeners = BTreeSet::new();
+        // The daemon's listeners are all on one host.
         let mut host_listeners = BTreeSet::new();
-        let mut job_targets = BTreeSet::new();
-        let mut health_ports = BTreeSet::new();
         for d in list {
             d.check()?;
-            let (space, port) = match d.class.direction() {
-                Direction::Egress => (&mut job_listeners, d.listen_port.unwrap_or_default()),
-                Direction::Inbound => (&mut host_listeners, d.listen_port.unwrap_or_default()),
-                Direction::Probe => (&mut job_listeners, 0),
-            };
-            if port != 0 && !space.insert(port) {
-                return Err(refuse(
-                    HOST_UNSUPPORTED,
-                    &format!(
-                        "endpoint {:?}: loopback port {port} is already declared for another \
-                         endpoint of the same side",
-                        d.name
-                    ),
-                ));
-            }
-            // An inbound or probe endpoint names the port the job's own server
-            // is on. Two of them may name one port — an ingress and the
-            // readiness of the same server is the ordinary case — but two
-            // health endpoints may not: a readiness probe is admitted by port
-            // (`Capabilities::admit`), so one port names one endpoint or the
-            // scoped path set is whichever name happens to sort first.
-            if let Target::JobPort { port } | Target::JobDatagram { port, .. } = d.to {
-                job_targets.insert(port);
-                if d.class == Class::Health && !health_ports.insert(port) {
+            if d.class.direction() == Direction::Inbound {
+                let port = d.listen_port.unwrap_or_default();
+                if !host_listeners.insert(port) {
                     return Err(refuse(
                         HOST_UNSUPPORTED,
                         &format!(
-                            "endpoint {:?}: job port {port} already has a health endpoint, and a \
-                             readiness probe is admitted by port, so one port names one",
+                            "endpoint {:?}: host loopback port {port} is already declared for \
+                             another inbound endpoint",
                             d.name
                         ),
                     ));
@@ -965,23 +945,55 @@ impl Declarations {
                 ));
             }
         }
-        // One job-side port is one service. A port that is both an egress
-        // endpoint's listener inside the job and another endpoint's job port
-        // would cross the two: an inbound connection would land in the agent's
-        // own egress listener and be carried out to that endpoint's host
-        // destination, so a declared ingress would expose the egress path
-        // instead of the job. Declaration order does not decide it, so it is
-        // checked once the whole table is read.
-        if let Some(port) = job_listeners.intersection(&job_targets).next() {
-            return Err(refuse(
-                HOST_UNSUPPORTED,
-                &format!(
-                    "job loopback port {port} is both an egress endpoint's listener inside the \
-                     job and another endpoint's job port; one job-side port is one service"
-                ),
-            ));
-        }
         Ok(Declarations { by_name })
+    }
+
+    /// Whether one incarnation may be granted the endpoints `granted` names,
+    /// with the health endpoint on its readiness port `health`. This is the
+    /// check [`Setup::open`] makes, asked before anything is made.
+    pub fn admit_grant(&self, granted: &[String], health: Option<u16>) -> Result<(), Refusal> {
+        let wanted = self.select(granted, health)?;
+        check_endpoint_count(&wanted)?;
+        check_job_side_ports(&wanted)
+    }
+
+    /// The declarations one incarnation holds: each name in `granted` once, and
+    /// the health endpoint declared on the job port `health`.
+    fn select(&self, granted: &[String], health: Option<u16>) -> Result<Vec<Declared>, Refusal> {
+        let mut wanted: Vec<Declared> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in granted {
+            let Some(d) = self.get(name) else {
+                return Err(refuse(
+                    ENDPOINT_NOT_DECLARED,
+                    &format!(
+                        "endpoint {name:?} is not declared; a destination is the operator's and \
+                         never a caller's"
+                    ),
+                ));
+            };
+            if d.class == Class::Health {
+                return Err(refuse(
+                    HEALTH_NOT_DECLARED,
+                    &format!(
+                        "endpoint {name:?} is a health endpoint: only the daemon reaches it, so a \
+                         spec does not name it"
+                    ),
+                ));
+            }
+            if seen.insert(name.clone()) {
+                wanted.push(d.clone());
+            }
+        }
+        if let Some(port) = health {
+            let on_port = Target::JobPort { port };
+            wanted.extend(
+                self.all()
+                    .filter(|d| d.class == Class::Health && d.to == on_port)
+                    .cloned(),
+            );
+        }
+        Ok(wanted)
     }
 
     /// Load from the operator's JSON array. A malformed table is a refusal,
@@ -1046,6 +1058,78 @@ impl Declarations {
             })
             .collect()
     }
+}
+
+fn check_endpoint_count(wanted: &[Declared]) -> Result<(), Refusal> {
+    if wanted.len() > MAX_ENDPOINTS {
+        return Err(refuse(
+            TOO_MANY_ENDPOINTS,
+            &format!(
+                "{} endpoints granted, {MAX_ENDPOINTS} is the bound",
+                wanted.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// One job-side port is one service, inside one job. `wanted` is everything one
+/// incarnation holds, so these are the rules of its network namespace.
+fn check_job_side_ports(wanted: &[Declared]) -> Result<(), Refusal> {
+    // The agent's listeners inside the job.
+    let mut listeners = BTreeMap::new();
+    let mut health = BTreeMap::new();
+    for d in wanted {
+        if d.class.direction() == Direction::Egress {
+            let port = d.listen_port.unwrap_or_default();
+            if let Some(other) = listeners.insert(port, &d.name) {
+                return Err(refuse(
+                    HOST_UNSUPPORTED,
+                    &format!(
+                        "endpoints {other:?} and {:?} both listen on job loopback port {port}; \
+                         one job-side port is one service",
+                        d.name
+                    ),
+                ));
+            }
+        }
+        // A readiness probe is admitted by port (`Capabilities::admit`), so one
+        // port names one health endpoint, or the scoped path set is whichever
+        // name happens to sort first.
+        if let (Class::Health, Target::JobPort { port }) = (d.class, &d.to) {
+            if let Some(other) = health.insert(*port, &d.name) {
+                return Err(refuse(
+                    HOST_UNSUPPORTED,
+                    &format!(
+                        "endpoints {other:?} and {:?} are both health endpoints on job port \
+                         {port}, and a readiness probe is admitted by port, so one port names one",
+                        d.name
+                    ),
+                ));
+            }
+        }
+    }
+    // A port that is both an egress endpoint's listener inside the job and
+    // another endpoint's job port would cross the two: an inbound connection
+    // would land in the agent's own egress listener and be carried out to that
+    // endpoint's host destination, so a declared ingress would expose the
+    // egress path instead of the job.
+    for d in wanted {
+        if let Target::JobPort { port } | Target::JobDatagram { port, .. } = d.to {
+            if let Some(egress) = listeners.get(&port) {
+                return Err(refuse(
+                    HOST_UNSUPPORTED,
+                    &format!(
+                        "job loopback port {port} is both the listener of egress endpoint \
+                         {egress:?} inside the job and the job port of endpoint {:?}; one \
+                         job-side port is one service",
+                        d.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---- the immutable endpoint id ----------------------------------------------
@@ -1795,6 +1879,11 @@ pub enum Defeat {
     /// start uses up one setup-time pair, and once they are gone the wait ends
     /// `slots-exhausted`, so a service that starts slowly is never ready.
     RefusedProbeSpendsPair,
+    /// Skip the job-side port check of a grant, so one job holds an egress
+    /// listener and an inbound endpoint on the same port. An inbound
+    /// connection then lands in the job's own egress listener and is carried
+    /// out to that endpoint's host destination.
+    SkipJobPortCheck,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1816,9 +1905,10 @@ pub struct Setup {
     /// The endpoint names the spec asked for, from `network.egress` and
     /// `network.ingress`. A name the table does not hold is refused.
     pub granted: Vec<String>,
-    /// Every health endpoint of the table is granted to the daemon itself, so
-    /// readiness does not need a spec field. `false` leaves them out.
-    pub health: bool,
+    /// The job port of the incarnation's readiness probe. The health endpoint
+    /// declared on it is granted to the daemon itself, so readiness does not
+    /// need a spec field. `None` grants no health endpoint.
+    pub health: Option<u16>,
     pub expires_unix_ms: u64,
     pub clock: Arc<dyn Clock>,
     pub resolver: Arc<dyn Resolve>,
@@ -2023,38 +2113,7 @@ impl Setup {
         }
         // Resolve the granted names against the table first, so an undeclared
         // name costs nothing.
-        let mut wanted: Vec<Declared> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for name in &granted {
-            let Some(d) = declarations.get(name) else {
-                return Err(refuse(
-                    ENDPOINT_NOT_DECLARED,
-                    &format!(
-                        "endpoint {name:?} is not declared; a destination is the operator's and \
-                         never a caller's"
-                    ),
-                ));
-            };
-            if d.class == Class::Health {
-                return Err(refuse(
-                    HEALTH_NOT_DECLARED,
-                    &format!(
-                        "endpoint {name:?} is a health endpoint: only the daemon reaches it, so a \
-                         spec does not name it"
-                    ),
-                ));
-            }
-            if seen.insert(name.clone()) {
-                wanted.push(d.clone());
-            }
-        }
-        if health {
-            for d in declarations.all().filter(|d| d.class == Class::Health) {
-                if seen.insert(d.name.clone()) {
-                    wanted.push(d.clone());
-                }
-            }
-        }
+        let mut wanted = declarations.select(&granted, health)?;
         // The defeat: the daemon hands the job a control descriptor for every
         // endpoint it declares, not only the ones this grant names. Each extra
         // descriptor is the whole capability of that endpoint, so the job can
@@ -2067,19 +2126,18 @@ impl Setup {
                 .all()
                 .filter(|d| d.class.direction() == Direction::Egress)
             {
-                if seen.insert(d.name.clone()) {
+                if !wanted.iter().any(|w| w.name == d.name) {
                     wanted.push(d.clone());
                 }
             }
         }
-        if wanted.len() > MAX_ENDPOINTS {
-            return Err(refuse(
-                TOO_MANY_ENDPOINTS,
-                &format!(
-                    "{} endpoints granted, {MAX_ENDPOINTS} is the bound",
-                    wanted.len()
-                ),
-            ));
+        check_endpoint_count(&wanted)?;
+        #[cfg(debug_assertions)]
+        let check_ports = defeat != Defeat::SkipJobPortCheck;
+        #[cfg(not(debug_assertions))]
+        let check_ports = true;
+        if check_ports {
+            check_job_side_ports(&wanted)?;
         }
         let total: u64 = wanted.iter().map(|d| u64::from(d.slots)).sum();
         if total > u64::from(MAX_SLOTS_PER_GRANT) {
@@ -4033,7 +4091,9 @@ mod tests {
         // A job port the agent itself listens on would send host packets back out.
         let mut out = declared("out", Class::Database, 8443);
         out.listen_port = Some(8443);
-        let r = Declarations::load(vec![datagram_ingress(2), out]).expect_err("one job port");
+        let table = Declarations::load(vec![datagram_ingress(2), out]).expect("the table");
+        let granted = ["queue-in".to_owned(), "out".to_owned()];
+        let r = table.admit_grant(&granted, None).expect_err("one job port");
         assert_eq!(reason_of(&r), Some(HOST_UNSUPPORTED));
     }
 
@@ -4085,11 +4145,13 @@ mod tests {
         ])
         .expect_err("a duplicate name");
         assert_eq!(reason_of(&dup), Some(NAME_INVALID));
+        // The daemon's listeners are all on one host, so two inbound
+        // endpoints cannot share a host port.
         let port = Declarations::load(vec![
-            declared("db", Class::Database, 5432),
-            declared("queue", Class::Queue, 5432),
+            declared("web", Class::Ingress, 9001),
+            declared("api", Class::Ingress, 9001),
         ])
-        .expect_err("a reused job port");
+        .expect_err("a reused host port");
         assert_eq!(reason_of(&port), Some(HOST_UNSUPPORTED));
         // An egress and an ingress endpoint may share a number: one port is
         // inside the job's namespace and one is on the host.
@@ -4098,37 +4160,269 @@ mod tests {
             declared("web", Class::Ingress, 5432),
         ])
         .expect("two sides, two spaces");
+    }
+
+    /// One incarnation's setup over `table`, as `granted` and `health` name it.
+    fn grant_setup(
+        table: &Arc<Declarations>,
+        granted: &[&str],
+        health: Option<u16>,
+        defeat: Defeat,
+    ) -> Result<Pairs, Refusal> {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        Setup {
+            incarnation: "inc-grant".to_owned(),
+            declarations: Arc::clone(table),
+            granted: granted.iter().map(|s| s.to_string()).collect(),
+            health,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat,
+        }
+        .open()
+    }
+
+    /// The refusal of a grant, naming `reason` and every one of `named`.
+    fn refused_naming(r: Result<Pairs, Refusal>, reason: &str, named: &[&str]) {
+        let r = r.expect_err("the grant is refused");
+        assert_eq!(reason_of(&r), Some(reason), "{r}");
+        for word in named {
+            assert!(r.reason.contains(word), "{word} is not named: {r}");
+        }
+    }
+
+    /// An egress listener on job port `listen` toward host port `to`.
+    fn egress_to(name: &str, listen: u16, to: u16) -> Declared {
+        let mut d = declared(name, Class::Database, listen);
+        d.to = Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: to,
+        };
+        d
+    }
+
+    /// An ingress from host port `listen` to job port `job`.
+    fn ingress_to(name: &str, listen: u16, job: u16) -> Declared {
+        let mut d = declared(name, Class::Ingress, listen);
+        d.to = Target::JobPort { port: job };
+        d
+    }
+
+    #[test]
+    fn job_side_ports_are_not_checked_across_the_table() {
+        // The table of the consumer finding's refusal a.
+        let table = Declarations::load(vec![
+            egress_to("a", 8091, 8091),
+            ingress_to("b", 8091, 8091),
+        ])
+        .expect("two endpoints, which two jobs may hold");
+        assert_eq!(table.egress_names(), vec!["a"]);
+        assert_eq!(table.ingress_names(), vec!["b"]);
+
+        let many = |n: u16| {
+            (0..n)
+                .map(|i| declared(&format!("db-{i}"), Class::Database, 6_000 + i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            Declarations::load(many(20)).expect("20 endpoints").len(),
+            20
+        );
+        Declarations::load(many(256)).expect("the table bound");
+        let over = Declarations::load(many(257)).expect_err("past the table bound");
+        assert_eq!(reason_of(&over), Some(TOO_MANY_ENDPOINTS));
+    }
+
+    #[test]
+    fn a_grant_that_crosses_job_side_ports_is_refused_at_setup() {
+        let mut list = vec![egress_to("a", 8091, 8091), ingress_to("b", 8091, 8091)];
+        for i in 0..17 {
+            let mut d = declared(&format!("db-{i}"), Class::Database, 6_000 + i);
+            d.slots = 1;
+            list.push(d);
+        }
+        // The health endpoint of the service on job port 8091, and one on
+        // another port.
+        for (name, port) in [("s-health", 8091), ("w-health", 8092)] {
+            let mut d = declared(name, Class::Health, 0);
+            d.to = Target::JobPort { port };
+            list.push(d);
+        }
+        let table = Arc::new(Declarations::load(list).expect("the table"));
+
+        // Declaration and grant order do not decide it.
+        for granted in [["a", "b"], ["b", "a"]] {
+            refused_naming(
+                grant_setup(&table, &granted, None, Defeat::None),
+                HOST_UNSUPPORTED,
+                &["8091", "\"a\"", "\"b\""],
+            );
+        }
+        grant_setup(&table, &["a"], None, Defeat::None).expect("a alone");
+        grant_setup(&table, &["b"], None, Defeat::None).expect("b alone");
+
+        let seventeen: Vec<String> = (0..17).map(|i| format!("db-{i}")).collect();
+        let seventeen: Vec<&str> = seventeen.iter().map(String::as_str).collect();
+        refused_naming(
+            grant_setup(&table, &seventeen, None, Defeat::None),
+            TOO_MANY_ENDPOINTS,
+            &["17"],
+        );
+        grant_setup(&table, &seventeen[..16], None, Defeat::None).expect("16 endpoints");
+        // The health endpoint is one of the incarnation's endpoints.
+        refused_naming(
+            grant_setup(&table, &seventeen[..16], Some(8092), Defeat::None),
+            TOO_MANY_ENDPOINTS,
+            &["17"],
+        );
+
+        // An incarnation holds the health endpoint of its own readiness port
+        // and no other, so another service's health endpoint on job port 8091
+        // does not cross this job's listener there.
+        let other = grant_setup(&table, &["a"], Some(8092), Defeat::None).expect("its own health");
+        assert_eq!(
+            other.relay.endpoint_ids().keys().collect::<Vec<_>>(),
+            vec!["a", "w-health"]
+        );
+        refused_naming(
+            grant_setup(&table, &["a"], Some(8091), Defeat::None),
+            HOST_UNSUPPORTED,
+            &["8091", "\"a\"", "\"s-health\""],
+        );
         // An ingress and the readiness of the same job server name one job
         // port. That is the ordinary case and stays allowed.
-        Declarations::load(vec![
-            declared("web", Class::Ingress, 9001),
-            declared("probe", Class::Health, 0),
-        ])
-        .expect("one job server, an ingress and a readiness");
-        // Two health endpoints on one job port are refused: readiness is
-        // admitted by port, so one port would name two path sets.
+        grant_setup(&table, &["b"], Some(8091), Defeat::None).expect("one server");
+
+        // The same question, asked before anything is made.
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        table
+            .admit_grant(&names(&["a"]), None)
+            .expect("a alone is admitted");
+        let r = table
+            .admit_grant(&names(&["a", "b"]), None)
+            .expect_err("a crossed grant");
+        assert_eq!(reason_of(&r), Some(HOST_UNSUPPORTED));
+
+        // Two health endpoints on one job port: readiness is admitted by port,
+        // so one port would name two path sets.
+        let first = declared("probe", Class::Health, 0);
         let mut second = declared("probe2", Class::Health, 0);
         second.health_paths = vec!["/admin".to_owned()];
-        let two = Declarations::load(vec![declared("probe", Class::Health, 0), second])
-            .expect_err("two health endpoints on one job port");
-        assert_eq!(reason_of(&two), Some(HOST_UNSUPPORTED));
-        // A job-side port that is both an egress listener inside the job and
-        // another endpoint's job port is refused whichever order it is
-        // declared in: an inbound connection would otherwise land in the
-        // agent's own egress listener and be carried out to the host.
-        for order in [false, true] {
-            let crossed = vec![
-                declared("db", Class::Database, 8080),
-                declared("web", Class::Ingress, 9002),
-            ];
-            let crossed = if order {
-                crossed.into_iter().rev().collect()
-            } else {
-                crossed
-            };
-            let e = Declarations::load(crossed).expect_err("a crossed job-side port");
-            assert_eq!(reason_of(&e), Some(HOST_UNSUPPORTED));
+        let two = Arc::new(Declarations::load(vec![first, second]).expect("the table"));
+        refused_naming(
+            grant_setup(&two, &[], Some(8080), Defeat::None),
+            HOST_UNSUPPORTED,
+            &["8080", "\"probe\"", "\"probe2\""],
+        );
+        grant_setup(&two, &[], None, Defeat::None).expect("no readiness, no health endpoint");
+    }
+
+    #[test]
+    fn two_egress_listeners_on_one_port_are_one_jobs_conflict_only() {
+        let table = Arc::new(
+            Declarations::load(vec![
+                egress_to("db-blue", 5432, 15_432),
+                egress_to("db-green", 5432, 25_432),
+            ])
+            .expect("two endpoints on one job listen port load"),
+        );
+        refused_naming(
+            grant_setup(&table, &["db-blue", "db-green"], None, Defeat::None),
+            HOST_UNSUPPORTED,
+            &["5432", "\"db-blue\"", "\"db-green\""],
+        );
+        let blue = grant_setup(&table, &["db-blue"], None, Defeat::None).expect("one job");
+        let green = grant_setup(&table, &["db-green"], None, Defeat::None).expect("another job");
+        assert_eq!(blue.agent.endpoints[0].listen_port, Some(5432));
+        assert_eq!(green.agent.endpoints[0].listen_port, Some(5432));
+    }
+
+    /// Whether something listens on `127.0.0.1:port`, read without connecting,
+    /// so no pair of the listener's endpoint is spent.
+    fn listening(port: u16) -> bool {
+        let local = format!("0100007F:{port:04X}");
+        std::fs::read_to_string("/proc/net/tcp")
+            .expect("/proc/net/tcp")
+            .lines()
+            .any(|l| {
+                let mut f = l.split_whitespace().skip(1);
+                f.next() == Some(local.as_str()) && f.nth(1) == Some("0A")
+            })
+    }
+
+    /// Defeat run: skip the setup check and one job holds egress `a` and
+    /// ingress `b` on one job port. The agent's inbound connection for `b`
+    /// lands in the agent's own egress listener, and the daemon carries it out
+    /// to `a`'s host destination: the declared ingress exposes the egress path.
+    #[test]
+    fn defeat_run_without_the_setup_check_an_ingress_lands_in_the_jobs_own_egress_listener() {
+        let free = || {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("the address").port()
+        };
+        let destination = TcpListener::bind("127.0.0.1:0").expect("a's destination");
+        let to = destination.local_addr().expect("the address").port();
+        let (job_port, mut host_port) = (free(), free());
+        while host_port == job_port {
+            host_port = free();
         }
+        let table = Arc::new(
+            Declarations::load(vec![
+                egress_to("a", job_port, to),
+                ingress_to("b", host_port, job_port),
+            ])
+            .expect("the table"),
+        );
+
+        // The real check refuses the grant.
+        refused_naming(
+            grant_setup(&table, &["a", "b"], None, Defeat::None),
+            HOST_UNSUPPORTED,
+            &[&job_port.to_string()],
+        );
+
+        let Pairs {
+            job_ends,
+            agent: spec,
+            relay,
+        } = grant_setup(&table, &["a", "b"], None, Defeat::SkipJobPortCheck).expect("defeated");
+        relay.start().expect("start");
+        // One agent row per endpoint with one pair each, at the descriptor
+        // this process holds.
+        let mut ends = job_ends.into_iter();
+        let rows: Vec<AgentEndpoint> = spec
+            .endpoints
+            .iter()
+            .map(|e| {
+                let mut mine = ends.by_ref().take(e.slots as usize);
+                let mut row = e.clone();
+                row.first_fd = mine.next().expect("a pair").into_raw_fd();
+                row.slots = 1;
+                mine.for_each(drop);
+                row
+            })
+            .collect();
+        std::thread::spawn(move || agent::run(&AgentSpec { endpoints: rows }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !listening(job_port) {
+            assert!(Instant::now() < deadline, "the agent never listened");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // A host client of the ingress. No server of the job exists: what
+        // answers it is `a`'s destination on the host.
+        let mut client =
+            TcpStream::connect(("127.0.0.1", host_port)).expect("the declared ingress");
+        io::Write::write_all(&mut client, b"via-ingress\n").expect("send");
+        let got = accepted(&destination, Duration::from_secs(10));
+        assert_eq!(
+            got.as_deref(),
+            Some(b"via-ingress\n".as_slice()),
+            "the defeated relay must carry the inbound connection to a's destination"
+        );
+        relay.close();
     }
 
     #[test]
@@ -4145,7 +4439,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: Arc::clone(&table),
             granted: vec!["db".to_owned()],
-            health: true,
+            health: Some(8080),
             expires_unix_ms: clock.now_ms() + 60_000,
             clock: Arc::clone(&clock),
             resolver: Arc::new(SystemResolver),
@@ -4175,7 +4469,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: Arc::clone(&table),
             granted: vec!["whatever-the-caller-wants".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + 60_000,
             clock: Arc::clone(&clock),
             resolver: Arc::new(SystemResolver),
@@ -4191,7 +4485,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: Arc::clone(&table),
             granted: vec!["probe".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + 60_000,
             clock: Arc::clone(&clock),
             resolver: Arc::new(SystemResolver),
@@ -4207,7 +4501,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: table,
             granted: vec!["db".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: 1,
             clock,
             resolver: Arc::new(SystemResolver),
@@ -4250,7 +4544,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: table,
             granted: vec!["db".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + 60_000,
             clock,
             resolver: Arc::clone(&resolver) as Arc<dyn Resolve>,
@@ -4300,7 +4594,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: table,
             granted: vec!["db".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: 5_000,
             clock: Arc::clone(&clock) as Arc<dyn Clock>,
             resolver: Arc::new(SystemResolver),
@@ -4333,7 +4627,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: table,
             granted: vec!["db".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + 60_000,
             clock,
             resolver: Arc::new(SystemResolver),
@@ -4798,7 +5092,7 @@ mod tests {
             incarnation: "inc-out".to_owned(),
             declarations: table,
             granted: vec![granted.clone()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + 60_000,
             clock,
             resolver: resolver as Arc<dyn Resolve>,
@@ -4921,7 +5215,7 @@ mod tests {
             incarnation: "inc-1".to_owned(),
             declarations: table,
             granted: vec!["api.example.test:443".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + 60_000,
             clock,
             resolver: Arc::clone(&resolver) as Arc<dyn Resolve>,
@@ -4970,7 +5264,7 @@ mod tests {
             incarnation: "inc-health".to_owned(),
             declarations: Arc::new(Declarations::load(vec![d]).expect("a valid table")),
             granted: vec![],
-            health: true,
+            health: Some(port),
             expires_unix_ms: clock.now_ms() + 60_000,
             clock,
             resolver: Arc::new(FixedResolver::new()) as Arc<dyn Resolve>,

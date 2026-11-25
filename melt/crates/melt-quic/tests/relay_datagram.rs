@@ -165,7 +165,7 @@ fn open_relay(tag: &str, decl: Declared) -> Pairs {
         incarnation: format!("inc-rdq-{tag}"),
         declarations: Arc::new(Declarations::load(vec![decl]).expect("the table")),
         granted: vec![name],
-        health: false,
+        health: None,
         expires_unix_ms: clock.now_ms() + 120_000,
         clock,
         resolver: Arc::new(FixedResolver::new()),
