@@ -40,7 +40,7 @@ The base64 is the standard alphabet with padding. The fingerprint is the first 1
 
 `sign(dist, out, options, signer)` reads the regular files at the top of `dist` and sorts them by name. The options are the environment, the name, the version, the build id and the git sha.
 
-It refuses, before it calls the signer: a directory, a link or any other entry type in `dist`, a name a manifest cannot hold (which includes `manifest.json` and `manifest.sig`), an empty dist, any option or file count outside the manifest rules, and an `out` that exists and is not an empty directory.
+It refuses, before it calls the signer: a directory, a link or any other entry type in `dist`, a name a manifest cannot hold (which includes `manifest.json` and `manifest.sig`), a file with no known content type (`dist entry "<name>" has no known content type`), an empty dist, any option or file count outside the manifest rules, and an `out` that exists and is not an empty directory.
 
 The signer is the `ManifestSigner` trait. Its one method takes the version and the canonical manifest bytes and returns the signature and the SEC1 public key. It receives the manifest only. Adding the domain and the format byte is its contract, as in CCSD's `KeySignTyped`. `sign` verifies the answer under the returned public key before it writes anything. A signature that does not verify writes nothing. `manifest.sig` is written last, so a bundle cut short does not verify.
 
@@ -66,7 +66,23 @@ Until the signature verifies, a refusal names nothing read from the bundle excep
 
 A trusted key file is a PEM SubjectPublicKeyInfo P-256 public key, the form `ccsd-ctl signing-key public` writes (ccsd ADR 0040). It is public, not secret. The deploy side supplies it. `TrustedKey::read` refuses any other file, curve or encoding as `trusted key <path>`. More than one trusted key is allowed, so a key change can overlap.
 
-`content_type` and `is_hashed` give a bundle file's content type and say whether its name carries a content hash.
+## Content types
+
+`content_type` gives a bundle file's content type by its extension. These are all of them:
+
+| Extension | Content type |
+|---|---|
+| `js`, `mjs` | `text/javascript; charset=utf-8` |
+| `css` | `text/css; charset=utf-8` |
+| `html` | `text/html; charset=utf-8` |
+| `json` | `application/json; charset=utf-8` |
+| `svg` | `image/svg+xml` |
+| `png` | `image/png` |
+| `woff2` | `font/woff2` |
+
+A file with any other extension, or with none, has no content type. `sign` refuses it, and so does `melt-web-host` at start ([web-host.md](web-host.md)). `manifest.json` and `manifest.sig` are bundle metadata, not dist files, and are not checked. `verify` does not check types. A new extension is added when a consumer needs it.
+
+`is_hashed` says whether a name carries a content hash.
 
 ## Command
 

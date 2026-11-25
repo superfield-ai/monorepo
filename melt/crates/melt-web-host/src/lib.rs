@@ -57,6 +57,8 @@ pub enum Refusal {
     TrustedKeyInBundle(PathBuf),
     /// A bundle lists this path, which has a segment that starts with a dot.
     HiddenFile(String),
+    /// A bundle lists this file, which has no known content type.
+    ContentType(String),
     /// The previous bundle's version is not below the current one.
     PreviousVersion,
     /// The current bundle lists no `index.html`.
@@ -78,6 +80,8 @@ impl fmt::Display for Refusal {
             }
             // Escaped, so a path never adds a line to the log.
             Refusal::HiddenFile(p) => write!(f, "hidden file {}", p.escape_default()),
+            // A manifest path needs no escape.
+            Refusal::ContentType(p) => write!(f, "content type {p}"),
             Refusal::PreviousVersion => f.write_str("previous version"),
             Refusal::Index => f.write_str(INDEX),
             Refusal::Csp => f.write_str(CSP_FILE),
@@ -138,6 +142,8 @@ impl RunningHost {
 pub enum Defeat {
     /// The server is built without `forward_prefix`.
     NoForwardPrefix,
+    /// The start accepts a file with no known content type, and serves it as `application/octet-stream`.
+    SkipTypeCheck,
 }
 
 /// The web host.
@@ -147,20 +153,26 @@ impl Host {
     /// Verifies everything, then binds `config.listen` and serves. A refusal comes before the bind, so nothing is
     /// ever served from an unverified bundle.
     pub async fn start(config: Config) -> Result<RunningHost, Refusal> {
-        Host::start_with(config, true).await
+        Host::start_with(config, true, None).await
     }
 
     /// [`Host::start`] with a fault injected for a defeat run.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn start_defeated(config: Config, defeat: Defeat) -> Result<RunningHost, Refusal> {
-        Host::start_with(config, defeat != Defeat::NoForwardPrefix).await
+        let untyped = (defeat == Defeat::SkipTypeCheck).then_some("application/octet-stream");
+        Host::start_with(config, defeat != Defeat::NoForwardPrefix, untyped).await
     }
 
-    async fn start_with(config: Config, forward_prefix: bool) -> Result<RunningHost, Refusal> {
+    /// `untyped` is the type of a file that has none. Only a defeat run gives one. Without it such a file is refused.
+    async fn start_with(
+        config: Config,
+        forward_prefix: bool,
+        untyped: Option<&'static str>,
+    ) -> Result<RunningHost, Refusal> {
         let upstream = forward::Upstream::new(&config.api_upstream)
             .ok_or_else(|| Refusal::ApiUpstream(config.api_upstream.clone()))?;
-        let (site, release) = Site::load(&config)?;
+        let (site, release) = Site::load(&config, untyped)?;
 
         let refused = |e: std::io::Error| Refusal::Listen(config.listen, e.to_string());
         let listener = TcpListener::bind(config.listen).await.map_err(refused)?;
@@ -205,16 +217,22 @@ impl Host {
     }
 }
 
+/// One verified file and its content type.
+struct File {
+    bytes: Bytes,
+    content_type: &'static str,
+}
+
 /// The verified bytes the host serves.
 struct Site {
-    current: BTreeMap<String, Bytes>,
-    previous: BTreeMap<String, Bytes>,
+    current: BTreeMap<String, File>,
+    previous: BTreeMap<String, File>,
     /// `X-Content-Type-Options` and the policy: on every answer the host makes, never on the upstream's.
     guards: HeaderMap,
 }
 
 impl Site {
-    fn load(config: &Config) -> Result<(Site, Release), Refusal> {
+    fn load(config: &Config, untyped: Option<&'static str>) -> Result<(Site, Release), Refusal> {
         let bundles = || std::iter::once(&config.bundle).chain(&config.previous);
         let mut keys = Vec::new();
         for path in &config.trusted_keys {
@@ -224,33 +242,34 @@ impl Site {
             keys.push(TrustedKey::read(path)?);
         }
 
-        let current = verified(&config.bundle, &keys, config)?;
-        let version = current.manifest.version;
+        let bundle = verified(&config.bundle, &keys, config)?;
+        let current = typed(bundle.files, untyped)?;
+        let version = bundle.manifest.version;
         let previous = match &config.previous {
             Some(dir) => {
                 let previous = verified(dir, &keys, config)?;
+                let files = typed(previous.files, untyped)?;
                 if previous.manifest.version >= version {
                     return Err(Refusal::PreviousVersion);
                 }
-                into_bytes(previous.files)
+                files
             }
             None => BTreeMap::new(),
         };
 
         let release = Release {
-            environment: current.manifest.environment,
-            name: current.manifest.name,
+            environment: bundle.manifest.environment,
+            name: bundle.manifest.name,
             version,
-            build_id: current.manifest.build_id,
-            fingerprint: current.fingerprint,
+            build_id: bundle.manifest.build_id,
+            fingerprint: bundle.fingerprint,
         };
-        let current = into_bytes(current.files);
         if !current.contains_key(INDEX) {
             return Err(Refusal::Index);
         }
         let csp = current
             .get(CSP_FILE)
-            .and_then(|bytes| policy(bytes))
+            .and_then(|file| policy(&file.bytes))
             .ok_or(Refusal::Csp)?;
         let site = Site {
             current,
@@ -274,7 +293,7 @@ impl Site {
                 _ => path.strip_prefix('/').unwrap_or(path),
             };
             match self.file(name) {
-                Some((bytes, immutable)) => file_response(name, bytes, immutable),
+                Some((file, immutable)) => file_response(file, immutable),
                 None => melt_http::refusal(StatusCode::NOT_FOUND, "not found"),
             }
         };
@@ -282,15 +301,15 @@ impl Site {
         res
     }
 
-    /// The bytes of `name`, and whether the name carries a content hash. The previous release answers only for a
+    /// The file `name`, and whether the name carries a content hash. The previous release answers only for a
     /// hashed name the current one lacks, and never for `index.html`.
-    fn file(&self, name: &str) -> Option<(&Bytes, bool)> {
+    fn file(&self, name: &str) -> Option<(&File, bool)> {
         let immutable = name != INDEX && is_hashed(name);
-        let bytes = self
+        let file = self
             .current
             .get(name)
             .or_else(|| self.previous.get(name).filter(|_| immutable))?;
-        Some((bytes, immutable))
+        Some((file, immutable))
     }
 }
 
@@ -305,12 +324,12 @@ fn guards(csp: HeaderValue) -> HeaderMap {
     headers
 }
 
-fn file_response(name: &str, bytes: &Bytes, immutable: bool) -> Response {
-    let mut res = http::Response::new(melt_http::full(bytes.clone()));
+fn file_response(file: &File, immutable: bool) -> Response {
+    let mut res = http::Response::new(melt_http::full(file.bytes.clone()));
     let headers = res.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type(name).unwrap_or("application/octet-stream")),
+        HeaderValue::from_static(file.content_type),
     );
     headers.insert(
         header::CACHE_CONTROL,
@@ -319,10 +338,26 @@ fn file_response(name: &str, bytes: &Bytes, immutable: bool) -> Response {
     res
 }
 
-fn into_bytes(files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Bytes> {
+/// Gives each file of a verified bundle its content type, and refuses the first file that has none.
+fn typed(
+    files: BTreeMap<String, Vec<u8>>,
+    untyped: Option<&'static str>,
+) -> Result<BTreeMap<String, File>, Refusal> {
     files
         .into_iter()
-        .map(|(name, bytes)| (name, Bytes::from(bytes)))
+        .map(|(name, bytes)| match content_type(&name).or(untyped) {
+            Some(content_type) => {
+                let bytes = Bytes::from(bytes);
+                Ok((
+                    name,
+                    File {
+                        bytes,
+                        content_type,
+                    },
+                ))
+            }
+            None => Err(Refusal::ContentType(name)),
+        })
         .collect()
 }
 

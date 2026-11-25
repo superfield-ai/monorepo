@@ -25,7 +25,7 @@ pub use signature::{
 /// The content type of a bundle file, by its extension.
 pub fn content_type(name: &str) -> Option<&'static str> {
     match name.rsplit_once('.')?.1 {
-        "js" => Some("text/javascript; charset=utf-8"),
+        "js" | "mjs" => Some("text/javascript; charset=utf-8"),
         "css" => Some("text/css; charset=utf-8"),
         "html" => Some("text/html; charset=utf-8"),
         "json" => Some("application/json; charset=utf-8"),
@@ -61,5 +61,15 @@ mod tests {
         assert!(!is_hashed("index.html"));
         assert!(!is_hashed("main.js"));
         assert!(!is_hashed("a-b.js"));
+    }
+
+    #[test]
+    fn mjs_is_javascript_and_unknown_extensions_have_no_type() {
+        let mjs = content_type("index-pxtgym3d.mjs");
+        assert_eq!(mjs, Some("text/javascript; charset=utf-8"));
+        assert_eq!(mjs, content_type("index-pxtgym3d.js"));
+        assert_eq!(content_type("a.wasm"), None);
+        assert_eq!(content_type("LICENSE"), None);
+        assert!(is_hashed("index-pxtgym3d.mjs"));
     }
 }

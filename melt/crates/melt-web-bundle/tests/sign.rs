@@ -43,14 +43,19 @@ fn signature_of(bundle: &Path) -> [u8; 64] {
 
 #[test]
 fn the_golden_dist_gives_the_golden_manifest() {
-    let f = Fixture::new();
+    let f = Fixture::from_sign();
+    let want = signable_manifest(GOLDEN);
     let written = std::fs::read(f.bundle.join("manifest.json")).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&written),
-        String::from_utf8_lossy(GOLDEN)
+        String::from_utf8_lossy(&want)
     );
-    assert_eq!(f.signed.manifest_bytes, GOLDEN);
+    assert_eq!(f.signed.manifest_bytes, want);
+    assert_eq!(Manifest::parse(&want).unwrap(), f.signed.manifest);
 
+    // The golden manifest itself holds names `sign` refuses. The format holds it all the same.
+    let f = Fixture::new();
+    assert_eq!(f.signed.manifest_bytes, GOLDEN);
     let parsed = Manifest::parse(GOLDEN).unwrap();
     assert_eq!(parsed, f.signed.manifest);
     assert_eq!(parsed.encode().unwrap(), GOLDEN);
@@ -58,7 +63,7 @@ fn the_golden_dist_gives_the_golden_manifest() {
 
 #[test]
 fn the_signature_is_es256_over_the_ccsd_domain_the_format_byte_and_the_manifest() {
-    let f = Fixture::new();
+    let f = Fixture::from_sign();
     let trusted = [f.signer.trusted(f.tmp.path())];
     let check = || verify(&f.bundle, &trusted, "dev", "web", 0);
 
@@ -67,7 +72,7 @@ fn the_signature_is_es256_over_the_ccsd_domain_the_format_byte_and_the_manifest(
     assert_eq!(verified.fingerprint, f.signer.fingerprint());
     assert_eq!(f.signed.fingerprint, f.signer.fingerprint());
     assert_eq!(trusted[0].fingerprint(), f.signer.fingerprint());
-    let dist: BTreeMap<String, Vec<u8>> = GOLDEN_DIST
+    let dist: BTreeMap<String, Vec<u8>> = signable_dist()
         .iter()
         .map(|(n, b)| (n.to_string(), b.to_vec()))
         .collect();
@@ -113,11 +118,11 @@ fn the_signature_is_es256_over_the_ccsd_domain_the_format_byte_and_the_manifest(
 #[test]
 fn two_signs_of_one_dist_give_identical_manifest_and_file_bytes() {
     let tmp = TempDir::new().unwrap();
-    let mut backwards = GOLDEN_DIST.to_vec();
+    let mut backwards = signable_dist();
     backwards.reverse();
     let mut signer = TestSigner::new();
     let mut outs = Vec::new();
-    for (tag, files) in [("a", GOLDEN_DIST.to_vec()), ("b", backwards)] {
+    for (tag, files) in [("a", signable_dist()), ("b", backwards)] {
         let dist = tmp.path().join(format!("dist-{tag}"));
         let out = tmp.path().join(format!("out-{tag}"));
         write_dist(&dist, &files);
@@ -128,7 +133,7 @@ fn two_signs_of_one_dist_give_identical_manifest_and_file_bytes() {
         outs.push(got);
     }
     assert_eq!(outs[0], outs[1]);
-    assert_eq!(outs[0]["manifest.json"], GOLDEN);
+    assert_eq!(outs[0]["manifest.json"], signable_manifest(GOLDEN));
     assert_eq!(outs[0].len(), GOLDEN_DIST.len() + 1);
 }
 
@@ -214,13 +219,73 @@ fn a_dist_entry_a_bundle_cannot_hold_is_refused_before_the_signer() {
             other => panic!("{case}: {other}"),
         }
     }
-    let long = "a".repeat(101);
+    let long = format!("{}.js", "a".repeat(98));
     let error = refused_before_the_signer(
         |d| std::fs::write(d.join(&long), b"x").unwrap(),
         golden_options(),
         "101 bytes",
     );
     assert!(matches!(error, SignError::Dist { .. }), "{error}");
+}
+
+#[test]
+fn a_file_with_no_content_type_is_refused_before_signing() {
+    for name in ["notes.txt", "LICENSE", "a.wasm"] {
+        let error = refused_before_the_signer(
+            |d| {
+                std::fs::write(d.join("csp.json"), b"{}").unwrap();
+                std::fs::write(d.join(name), b"notes").unwrap();
+            },
+            golden_options(),
+            name,
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("dist entry {name:?} has no known content type")
+        );
+        assert!(matches!(error, SignError::Dist { .. }), "{error}");
+    }
+
+    // An empty `out` stays empty.
+    let tmp = TempDir::new().unwrap();
+    let dist = tmp.path().join("dist");
+    let out = tmp.path().join("out");
+    write_dist(
+        &dist,
+        &[
+            ("index.html", b"<p>"),
+            ("csp.json", b"{}"),
+            ("notes.txt", b"notes"),
+        ],
+    );
+    std::fs::create_dir(&out).unwrap();
+    let mut signer = TestSigner::new();
+    let error = sign(&dist, &out, &golden_options(), &mut signer).unwrap_err();
+    assert!(error.to_string().contains("notes.txt"), "{error}");
+    assert_eq!(signer.calls, 0);
+    assert!(snapshot(&out).is_empty());
+}
+
+#[test]
+fn a_dist_with_an_mjs_file_signs() {
+    let tmp = TempDir::new().unwrap();
+    let dist = tmp.path().join("dist");
+    let out = tmp.path().join("out");
+    let files: &[(&str, &[u8])] = &[
+        ("index-0a1b2c3d.css", b"body{}"),
+        ("index.html", b"<p>"),
+        ("index-0a1b2c3d.js", b"1"),
+        ("csp.json", b"{}"),
+        ("index-pxtgym3d.mjs", b"2"),
+        ("a-0a1b2c3d.woff2", b"3"),
+        ("b-0a1b2c3d.woff2", b"4"),
+    ];
+    write_dist(&dist, files);
+    let mut signer = TestSigner::new();
+    let signed = sign(&dist, &out, &golden_options(), &mut signer).unwrap();
+    assert_eq!(signer.calls, 1);
+    assert_eq!(signed.manifest.files.len(), files.len());
+    verify(&out, &[signer.trusted(tmp.path())], "dev", "web", 0).unwrap();
 }
 
 #[test]
@@ -342,7 +407,7 @@ fn high_s(signature: [u8; 64]) -> [u8; 64] {
 fn a_signature_that_does_not_verify_is_refused_and_nothing_is_written() {
     let tmp = TempDir::new().unwrap();
     let dist = tmp.path().join("dist");
-    write_dist(&dist, GOLDEN_DIST);
+    write_dist(&dist, &signable_dist());
     let key = TestSigner::new();
     let other = TestSigner::new();
     let good = |m: &[u8]| key.sign_raw(&ccsd_bytes(m));
@@ -407,10 +472,10 @@ fn the_signer_gets_the_version_and_the_manifest_and_its_error_is_handed_back() {
     let tmp = TempDir::new().unwrap();
     let dist = tmp.path().join("dist");
     let out = tmp.path().join("out");
-    write_dist(&dist, GOLDEN_DIST);
+    write_dist(&dist, &signable_dist());
     let mut signer = Answers(|version, manifest: &[u8]| {
         assert_eq!(version, 7);
-        assert_eq!(manifest, GOLDEN);
+        assert_eq!(manifest, signable_manifest(GOLDEN));
         Err(Box::new(Refused) as SignerError)
     });
     match sign(&dist, &out, &golden_options(), &mut signer) {
@@ -447,7 +512,7 @@ fn files_holding(dir: &Path, needles: &[Vec<u8>]) -> (usize, Vec<std::path::Path
 #[test]
 fn no_file_holds_the_private_key_after_sign_and_verify() {
     use base64::Engine as _;
-    let f = Fixture::new();
+    let f = Fixture::from_sign();
     let trusted = [f.signer.trusted(f.tmp.path())];
     verify(&f.bundle, &trusted, "dev", "web", 0).unwrap();
 
