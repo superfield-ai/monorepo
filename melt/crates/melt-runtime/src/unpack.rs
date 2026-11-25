@@ -1,6 +1,6 @@
 //! Unpack a layer into its own directory, ready to be an overlayfs lower directory. The compressed blob is hashed
 //! first, and nothing is extracted from a blob that does not match its digest. OCI whiteouts become overlayfs
-//! whiteouts: `.wh.<name>` a 0:0 character device, `.wh..wh..opq` the `trusted.overlay.opaque` attribute (`user.overlay.opaque` rootless).
+//! whiteouts: `.wh.<name>` a 0:0 character device, `.wh..wh..opq` the `trusted.overlay.opaque` attribute.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -12,7 +12,6 @@ use tar::EntryType;
 
 use crate::error::{Error, Result};
 use crate::reference::Digest;
-use crate::rootless::{run_in_userns, Access, Enter};
 use crate::store::{Compression, ImageStore, Layer};
 use crate::sys;
 
@@ -20,11 +19,7 @@ pub(crate) const WHITEOUT: &str = ".wh.";
 pub(crate) const OPAQUE: &str = ".wh..wh..opq";
 
 /// The unpacked directory for `layer`, unpacking it first if needed.
-///
-/// Rootless, the layer is unpacked by a helper process that holds a user namespace, so `chown` can give a file
-/// to a subordinate id, and overlayfs reads its opaque marker from `user.overlay.opaque` instead of
-/// `trusted.overlay.opaque`.
-pub(crate) fn ensure_layer(store: &ImageStore, layer: &Layer, access: &Access) -> Result<PathBuf> {
+pub(crate) fn ensure_layer(store: &ImageStore, layer: &Layer) -> Result<PathBuf> {
     let dir = store.layer_dir(&layer.digest);
     if dir.is_dir() {
         return Ok(dir);
@@ -38,43 +33,36 @@ pub(crate) fn ensure_layer(store: &ImageStore, layer: &Layer, access: &Access) -
     let tmp = store.tmp_path("layer");
     fs::create_dir(&tmp)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    let opaque = opaque_attribute(access);
-    let unpack = || match layer.compression {
-        Compression::None => extract(blob, &tmp, opaque),
-        Compression::Gzip => extract(flate2::read::GzDecoder::new(blob), &tmp, opaque),
-    };
-    let outcome = match access {
-        Access::Root => unpack(),
-        Access::Rootless(map) => run_in_userns(Enter::New(map), || {
-            unpack().map_err(|e| io::Error::other(e.to_string()))
-        })
-        .map_err(|e| Error::Invalid(format!("layer {}: {e}", layer.digest))),
+    let outcome = match layer.compression {
+        Compression::None => extract(blob, &tmp, OVERLAY_OPAQUE),
+        Compression::Gzip => extract(flate2::read::GzDecoder::new(blob), &tmp, OVERLAY_OPAQUE),
     };
     if let Err(e) = outcome {
-        let _ = access.remove_tree(&tmp);
+        let _ = remove_tree(&tmp);
         return Err(e);
     }
     match fs::rename(&tmp, &dir) {
         Ok(()) => Ok(dir),
         // Another launch unpacked the same layer first.
         Err(_) if dir.is_dir() => {
-            let _ = access.remove_tree(&tmp);
+            let _ = remove_tree(&tmp);
             Ok(dir)
         }
         Err(e) => {
-            let _ = access.remove_tree(&tmp);
+            let _ = remove_tree(&tmp);
             Err(e.into())
         }
     }
 }
 
-/// The extended attribute overlayfs reads as a directory's opaque marker. An overlay mounted in a user namespace
-/// (`userxattr`) reads the `user.` one, because it may not read the `trusted.` namespace.
-fn opaque_attribute(access: &Access) -> &'static str {
-    if access.is_rootless() {
-        "user.overlay.opaque"
-    } else {
-        "trusted.overlay.opaque"
+/// The extended attribute overlayfs reads as a directory's opaque marker.
+const OVERLAY_OPAQUE: &str = "trusted.overlay.opaque";
+
+/// Remove a tree. A tree that is already gone is not an error.
+pub(crate) fn remove_tree(p: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(p) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -345,21 +333,6 @@ fn remove_any(p: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_opaque_marker_follows_the_mode() {
-        assert_eq!(opaque_attribute(&Access::Root), "trusted.overlay.opaque");
-        let map = crate::rootless::IdMap {
-            host_uid: 1,
-            host_gid: 1,
-            sub_uid: 2,
-            sub_gid: 2,
-        };
-        assert_eq!(
-            opaque_attribute(&Access::Rootless(map)),
-            "user.overlay.opaque"
-        );
-    }
 
     #[test]
     fn a_pax_path_record_unpacks_to_the_full_path() {

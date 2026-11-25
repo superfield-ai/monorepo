@@ -74,7 +74,7 @@ pub use launch::{Container, Exit, Limits, Mount, Network, Published, MAX_MOUNTS}
 pub use provider::LocalProvider;
 pub use reference::{Digest, ImageRef, RefError};
 pub use registry::{Registry, Trust};
-pub use rootless::{delegated_cgroup_base, test_runtime_bin, Mode, TEST_RUNTIME_BIN_ENV};
+pub use rootless::Mode;
 pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
 pub use store::{ImageStore, ResolvedImage};
 pub use telemetry::{SpanSink, TelemetryConfig, DEFAULT_SAMPLE_INTERVAL};

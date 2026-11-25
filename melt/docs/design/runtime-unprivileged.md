@@ -11,8 +11,9 @@ A stock host (Ubuntu 24.04, uid 1003, no sudo) gives an ordinary binary no user 
 `Runtime::open` probes in this order and uses the first that works. It never requires one.
 
 1. Root. Today's launcher: namespaces, cgroup, overlayfs, seccomp.
-2. Rootless. Namespaces inside a user namespace (`melt-runtime-rootless`). Used only when the host already allows user namespaces and `newuidmap` exists.
-3. Unprivileged. This design: a plain process of the invoking user.
+2. Unprivileged. This design: a plain process of the invoking user.
+
+There is no rootless tier between them. The owner decision of 25 November 2026 removed it (`docs/decisions.md`). An ordinary user who needs namespaces uses the native provider (`provider: fastenv` with `tier: grant`, `deploy.md`).
 
 `Runtime::open` records the tier it chose. A service that asks for isolation the tier cannot give is refused by name, never run weaker without the caller saying so.
 
@@ -50,7 +51,6 @@ For each service the launcher:
 
 1. `melt-testpg-unprivileged` proves the unpack, loader and direct-start path for Postgres.
 2. This feature generalises it into the service launcher: tree merge, Landlock builder, tier probe, refusal messages.
-3. `melt-runtime-rootless` stays as the optional second tier.
 
 ## Owner decisions (13 October 2026)
 
@@ -195,7 +195,7 @@ Measured on the development host (Linux 6.8, x86_64, 16 cpus at a load average o
 
 ## What was built
 
-- `Runtime::open` calls the tier probe. Root (euid 0) wins. Otherwise rootless is tried, and then unprivileged. The rootless launcher (`melt-runtime-rootless`) is not part of this build, so its probe says so and the order falls through to the unprivileged tier. `Runtime::tier`, `Runtime::notes` (why a better tier was not used, and limits the host cannot give) and `Runtime::warning` report the choice. `MELT_RUNTIME_TIER` (`root`, `rootless`, or `unprivileged`) caps the tier. It only lowers the choice. The tests use it to run this tier as root in the privileged CI image.
+- `Runtime::open` calls the tier probe. Root (euid 0) wins. Otherwise the unprivileged tier is tried. `Runtime::tier`, `Runtime::notes` (why a better tier was not used, and limits the host cannot give) and `Runtime::warning` report the choice. `MELT_RUNTIME_TIER` (`root` or `unprivileged`) caps the tier. It only lowers the choice. The removed name `rootless` is refused, and the error names `unprivileged` and the native provider. The tests use it to run this tier as root in the privileged CI image.
 - The unprivileged probe needs Landlock ABI 4 (Linux 6.7, for TCP rules) and a seccomp filter for the CPU. An older kernel makes the tier unavailable, and `Runtime::open` names that.
 - Layers are unpacked once per digest into `<cache>/layers/<hex>` (`$XDG_CACHE_HOME/melt`, as `testpg` does), with whiteouts kept as marker files. The merged tree is `containers/<id>/root`. A file is a hard link into the cache, and a file under an image volume (`Volumes` in the image configuration) is copied. When the file system refuses a link the file is copied.
 - Landlock handles every file right and both TCP rights. The tree gets read and execute only. Write rights go to `containers/<id>/data` (also `HOME`), `containers/<id>/tmp` (`TMPDIR`), the image's volume paths, and read-write mounts. A read-only mount gets read. `/proc` is readable and four `/dev` files are usable. Ports are the health probe's port and `ServiceSpec::tcp_ports` (0 allows a random port), for bind and connect alike.
