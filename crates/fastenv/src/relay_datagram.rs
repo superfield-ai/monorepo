@@ -990,7 +990,10 @@ pub(super) fn agent_ingress(e: &AgentEndpoint, fd: RawFd, shared: &JobSocket) {
                 // A server that is not listening yet answers with ICMP, which a
                 // connected socket reports here. The flow goes on.
                 if let Ok(n) = s.recv(&mut buf) {
-                    if n <= cap && write_flow_frame(fd, KIND_PACKET, &buf[..n]).is_err() {
+                    // `buf` holds one byte past the bound, so an oversized reply reads as
+                    // `cap + 1` bytes. It goes on at that length for the daemon to count as
+                    // `flow-packet-too-large` and discard: only the daemon keeps counts.
+                    if write_flow_frame(fd, KIND_PACKET, &buf[..n]).is_err() {
                         break;
                     }
                 }

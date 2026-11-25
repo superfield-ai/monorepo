@@ -3799,8 +3799,9 @@ Melt app's QUIC queue API, is reached from host loopback. Code:
 ```
 
 - **Declaration.** The class takes `udp` or `quic` and the `job_datagram` target,
-  and nothing else takes that target (`class-flow-mismatch`). The three flow
-  bounds are the `datagram` class's. `max_flows` is 1 to 64
+  and nothing else takes that target (`class-flow-mismatch`, except on an
+  `outside` endpoint, whose name rule refuses it first as `name-invalid`). The
+  three flow bounds are the `datagram` class's. `max_flows` is 1 to 64
   (`datagram-limit-out-of-range`). Each flow has one setup-time pair, so `slots`
   equals `max_flows` (`datagram-flow-slots`). The pairs, one buffer each way for
   each, and the agent's pid are charged at setup. A spec names the endpoint in
@@ -3814,6 +3815,8 @@ Melt app's QUIC queue API, is reached from host loopback. Code:
   client while every pair is busy gets no answer, and each such packet is counted
   `flows-busy`. A packet that finds its pair holding a whole buffer is dropped and
   counted `flow-pair-full`.
+- **Bounds.** A packet over `max_packet_bytes`, from a client or from the job, is
+  dropped whole and counted `flow-packet-too-large`, and its flow goes on.
 - **End and reuse.** A flow ends on `flow-idle`, `flow-packets-exhausted`,
   revocation, expiry or the job's end. The daemon writes an end frame on the pair,
   the agent closes the flow's socket and writes one back, and only then does the
@@ -3837,6 +3840,9 @@ Melt app's QUIC queue API, is reached from host loopback. Code:
 | `a_flow_past_max_flows_waits_for_an_ended_flow`                                       | A third client of two flows is counted `flows-busy` and is carried after one flow ends `flow-idle`                                                       |
 | `a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses`              | An exhausted flow's pair takes the next client on a new socket, and a late reply to the old flow reaches nobody                                          |
 | `revocation_ends_every_inbound_flow`                                                  | Every live flow ends, and the next packet of each client, old or new, is dropped as `flow-revoked`                                                       |
+| `an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on`               | An oversized client packet and an oversized job reply are not delivered, both are counted, and the flow still carries both ways                          |
+| `a_full_pair_drops_whole_packets_and_counts_them`                                     | A pair nobody reads drops later packets as `flow-pair-full`, and every frame on it is whole                                                              |
+| `a_gone_agent_ends_its_inbound_flow_as_job_closed`                                    | A killed agent ends its live flow as `flow-job-closed`, and a later packet goes nowhere                                                                  |
 | `a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported` | The capability report and the `create` answer, with and without the launcher feature                                                                     |
 | `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job` | Grant tier: `fastenv serve` runs a melt-quic server in a job; a host client and a second job complete mutual-TLS calls. Listed in `ci/not-run-in-ci.tsv` |
 
@@ -3851,9 +3857,11 @@ times out where both complete undefeated.
 
 **Not run, and not claimed.** The grant-tier case has not run. The launcher
 installed on the developer host on 25 November 2026 does not list
-`relay-datagram-ingress`, so the case reports itself not run until an operator
-reinstalls `fastenv-ns` from this code. Every other case runs in the host's
-network namespace and claims no containment. The host side listens on loopback
+`relay-datagram-ingress`, so no run there can pass until an operator reinstalls
+`fastenv-ns` from this code. Without `FASTENV_HOST_GRANT=1` the case prints
+`not run:` and passes, which is no evidence. With it, a missing prerequisite
+fails the case. Every other case runs in the host's network namespace and claims
+no containment. The host side listens on loopback
 only: QUIC from outside the host is not implemented. The host UDP port and the
 TCP ingress ports of one table share one set of numbers.
 

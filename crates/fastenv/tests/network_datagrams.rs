@@ -35,8 +35,8 @@
 // `defeat_run_one_job_socket_for_every_flow_breaks_the_second_handshake` and
 // `defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result`. The one grant-tier test,
 // `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job`, needs a
-// grant host whose installed launcher lists `relay-datagram-ingress`, and says `not run:`
-// everywhere else.
+// grant host whose installed launcher lists `relay-datagram-ingress`. Without FASTENV_HOST_GRANT=1
+// it says `not run:` and passes. With it, a missing prerequisite fails the test.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -1365,6 +1365,123 @@ fn revocation_ends_every_inbound_flow() {
     assert_eq!(server.packets().len(), 3);
 }
 
+/// A packet over `max_packet_bytes` is dropped whole in both directions and counted
+/// `flow-packet-too-large`, and the flow goes on carrying packets within the bound.
+#[test]
+fn an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on() {
+    let server = UdpPeer::start(false);
+    let narrow = Bounds {
+        max_packet_bytes: 1_200,
+        ..WIDE
+    };
+    let r = Inbound::start(
+        "in-size",
+        ingress_decl("in", server.addr.port(), 1, &narrow),
+        Opts::default(),
+    );
+    let client = host_client();
+    let full = vec![b'f'; 1_200];
+    client.send_to(&full, r.to).unwrap();
+    assert!(server.wait_for(1, Duration::from_secs(5)));
+    let flow = server.senders()[0];
+
+    // Host to job: one byte over.
+    client.send_to(&[b'h'; 1_201], r.to).unwrap();
+    wait_until("the oversized host packet to be counted", || {
+        r.dropped(relay::FLOW_PACKET_TOO_LARGE) == 1
+    });
+    // Job to host: one byte over.
+    server.sock.send_to(&[b'j'; 1_201], flow).unwrap();
+    wait_until("the oversized job reply to be counted", || {
+        r.dropped(relay::FLOW_PACKET_TOO_LARGE) == 2
+    });
+    assert_eq!(client_recv(&client, Duration::from_millis(200)), None);
+
+    // The same flow still carries both ways.
+    client.send_to(b"normal", r.to).unwrap();
+    assert!(server.wait_for(2, Duration::from_secs(5)));
+    server.sock.send_to(&full, flow).unwrap();
+    assert_eq!(
+        client_recv(&client, Duration::from_secs(5)),
+        Some((full.clone(), r.to))
+    );
+    assert_eq!(server.packets(), vec![full, b"normal".to_vec()]);
+    assert_eq!(server.senders()[1], flow);
+    assert_eq!(r.dropped(relay::FLOW_PACKET_TOO_LARGE), 2);
+    let st = r.stats();
+    assert_eq!((st.opened, st.live), (1, 1), "{st:?}");
+}
+
+/// A pair the agent does not read holds no more than the endpoint's buffer past what the socket
+/// takes: later packets are dropped and counted `flow-pair-full`, and every frame on the pair is
+/// whole. The test holds the job's end itself and reads nothing until the pair is full.
+#[test]
+fn a_full_pair_drops_whole_packets_and_counts_them() {
+    let d = ingress_decl("in", 9, 1, &WIDE);
+    let p = setup("in-full", vec![d], &["in"], Opts::default()).unwrap();
+    let to = p.relay.ingress_addrs()["in"];
+    let client = host_client();
+    let packet = vec![b'p'; 1_200];
+    let full = || {
+        let dropped = p.relay.stats().packets_dropped;
+        dropped.get(relay::FLOW_PAIR_FULL).copied().unwrap_or(0)
+    };
+    wait_until("the pair to fill", || {
+        client.send_to(&packet, to).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        full() > 0
+    });
+
+    // Read what the daemon wrote: the open frame, then whole packets only.
+    let fd = p.job_ends[0].as_raw_fd();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 65_536];
+    while job::recv(fd, &mut chunk, Duration::from_millis(300))
+        .map(|n| bytes.extend_from_slice(&chunk[..n]))
+        .is_ok()
+    {}
+    let mut frames = Vec::new();
+    let mut rest = &bytes[..];
+    while !rest.is_empty() {
+        let len = u16::from_be_bytes([rest[1], rest[2]]) as usize;
+        frames.push((rest[0], &rest[3..3 + len]));
+        rest = &rest[3 + len..];
+    }
+    assert!(frames.len() > 1, "{} frames", frames.len());
+    assert_eq!(frames[0].0, 2, "the open frame comes first");
+    assert!(frames[1..]
+        .iter()
+        .all(|(kind, body)| *kind == 0 && *body == &packet[..]));
+    assert_eq!(p.relay.stats().live, 1, "the flow goes on");
+    p.relay.close();
+}
+
+/// A job whose agent is gone ends its live flow `flow-job-closed`, counted as a gone agent, and a
+/// later packet is carried nowhere.
+#[test]
+fn a_gone_agent_ends_its_inbound_flow_as_job_closed() {
+    let server = UdpPeer::start(true);
+    let r = Inbound::start(
+        "in-gone",
+        ingress_decl("in", server.addr.port(), 1, &WIDE),
+        Opts::default(),
+    );
+    let client = host_client();
+    exchange(&client, r.to, b"before");
+    // SAFETY: a kill of the exact pid this test started. `Inbound`'s drop reaps it.
+    unsafe { libc::kill(r.agent as i32, libc::SIGKILL) };
+    wait_until("the flow to end", || r.ended(relay::FLOW_JOB_CLOSED) == 1);
+    assert_eq!(r.stats().live, 0);
+    assert_eq!(r.pairs.relay.live_pairs(), 0);
+    assert_eq!(r.pairs.relay.agent_gone(), 1);
+    client.send_to(b"after", r.to).unwrap();
+    wait_until("the later packet to be counted", || {
+        r.dropped(relay::FLOWS_BUSY) == 1
+    });
+    assert_eq!(client_recv(&client, Duration::from_millis(200)), None);
+    assert_eq!(server.packets(), vec![b"before".to_vec()]);
+}
+
 // ---- datagram ingress: the launcher feature ------------------------------------
 
 /// A launcher that answers only the question the capability report and a create ask. Nothing here
@@ -1475,7 +1592,10 @@ fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsup
             .authority()
             .issue_root("caller", "job-ingress", grant, None, None)
             .expect("a token");
-        let sock = dir.join("s");
+        // Named through the open directory, so the path stays under the unix socket limit however
+        // long HOME is.
+        let held = std::fs::File::open(dir).expect("the directory");
+        let sock = PathBuf::from(format!("/proc/self/fd/{}/s", held.as_raw_fd()));
         let listener = fastenv::service::bind(&sock).expect("bind");
         let serving = Arc::clone(&server);
         std::thread::spawn(move || {
@@ -1696,7 +1816,8 @@ fn defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result() {
 
 // ---- datagram ingress: the grant-tier run ----------------------------------------
 
-/// What the grant-tier run needs, each named. `false` has printed `not run:` and why.
+/// What the grant-tier run needs, each named. `false` has printed `not run:` and why, which only
+/// a run without FASTENV_HOST_GRANT=1 does. With it, a missing prerequisite panics.
 fn grant_prerequisites(test: &str) -> bool {
     let grant_path = fastenv::grant::GRANT_PATH;
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
@@ -1717,12 +1838,11 @@ fn grant_prerequisites(test: &str) -> bool {
     let features = String::from_utf8_lossy(&out.stdout).into_owned();
     for needed in ["relay-datagram", "relay-datagram-ingress"] {
         if !features.split_whitespace().any(|f| f == needed) {
-            eprintln!(
+            panic!(
                 "not run: {test}: needs named prerequisites: the fastenv-ns installed at {grant_path} \
                  predates the `{needed}` launcher protocol; an operator must reinstall it from this commit \
                  (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"
             );
-            return false;
         }
     }
     true
@@ -1865,10 +1985,8 @@ fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_anoth
         fastenv::wire_serve::OperatorConfig::parse(&config.to_string()).expect("the operator file");
     let placement = match fastenv::wire_serve::placement_for(&parsed) {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("not run: {test}: needs named prerequisites: {}", e.0);
-            return;
-        }
+        // Only a run with FASTENV_HOST_GRANT=1 reaches here.
+        Err(e) => panic!("not run: {test}: needs named prerequisites: {}", e.0),
     };
     std::fs::copy(build_relay_peer(), peer_dir.join("relay_peer")).expect("copy relay_peer");
     write_pki(&workspace);
