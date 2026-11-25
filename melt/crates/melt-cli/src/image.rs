@@ -4,17 +4,24 @@
 //! `/etc/group`. It has no shell, no libc, and no package database. Its config names a numeric non-root user.
 //! The layout is the one `melt deploy` imports (`layout:`), addressed by the manifest digest this command prints.
 //!
+//! A native deploy binds secret files and volumes onto paths the image must already hold, because a pinned tree is
+//! never written. `--mount-dir`, `--mount-file` and `--points-from SPEC --repository REPO` write those points as empty
+//! entries, and [`missing_points`] reads a layout's layers to find the ones it lacks.
+//!
 //! The output is reproducible: entries are sorted, every owner is 0:0, every time is 0, the gzip header carries no
 //! time, and the config has no `created` field. The same inputs give the same digest. See `docs/design/deploy.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
-use melt_runtime::Digest;
+use melt_runtime::{Digest, ImageRef};
 use serde_json::json;
+
+use crate::deploy::Spec;
+use crate::native_deploy::{image_points, ImagePoint, PointKind};
 
 /// The numeric user of the `distroless/nonroot` images.
 pub const DEFAULT_USER: u32 = 65532;
@@ -27,6 +34,10 @@ pub struct BuildSpec {
     /// `uid` or `uid:gid`, numeric. Root (0) is refused.
     pub user: String,
     pub env: Vec<String>,
+    /// In-image directories a native deploy mounts a volume onto, absolute.
+    pub mount_dirs: Vec<String>,
+    /// In-image files a native deploy delivers a file onto, absolute.
+    pub mount_files: Vec<String>,
 }
 
 pub struct Built {
@@ -133,6 +144,246 @@ fn walk(dir: &Path, prefix: &str, tree: &mut BTreeMap<String, Node>) -> Result<(
         }
     }
     Ok(())
+}
+
+/// The top directories fastenv's layer cache makes itself: a launch puts its own file systems there.
+const RUNTIME_DIRS: [&str; 3] = ["proc", "dev", "tmp"];
+
+/// A point's path in the layer: absolute, only plain parts, and not under `/proc`, `/dev` or `/tmp`.
+pub(crate) fn point_path(path: &str) -> Result<&str, String> {
+    let refuse = |why: &str| Err(format!("the image point {path:?} is refused: {why}"));
+    let Some(rel) = path.strip_prefix('/') else {
+        return refuse("it is not an absolute path");
+    };
+    if rel.contains('\0')
+        || rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return refuse("it is not a clean path: it has an empty, \".\" or \"..\" part");
+    }
+    let top = rel.split('/').next().unwrap_or_default();
+    if RUNTIME_DIRS.contains(&top) {
+        return refuse("it lies under /proc, /dev or /tmp, which the launch mounts itself");
+    }
+    Ok(rel)
+}
+
+/// Add each point as an empty entry, with its missing parents as directories. An entry the image already has with
+/// the same kind stays as it is. One with the other kind is refused by name.
+fn add_points(
+    tree: &mut BTreeMap<String, Node>,
+    points: &[(PointKind, &String)],
+) -> Result<(), String> {
+    for (kind, path) in points {
+        let refuse = |why: String| Err(format!("the image point {path:?} is refused: {why}"));
+        let rel = point_path(path)?;
+        for (at, _) in rel.match_indices('/') {
+            let parent = &rel[..at];
+            if let Node::File(..) = tree.entry(parent.to_string()).or_insert(Node::Dir) {
+                return refuse(format!(
+                    "/{parent} is a file in the image, and a directory is needed"
+                ));
+            }
+        }
+        let node = tree.entry(rel.to_string()).or_insert_with(|| match kind {
+            PointKind::Dir => Node::Dir,
+            PointKind::File => Node::File(Vec::new(), 0o644),
+        });
+        match (kind, node) {
+            (PointKind::Dir, Node::File(..)) => {
+                return refuse("it is a file in the image, and a directory is needed".into())
+            }
+            (PointKind::File, Node::Dir) => {
+                return refuse("it is a directory in the image, and a file is needed".into())
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The points of every job and service of `spec` whose image names `repository` (registry and path; the tag and the
+/// digest are ignored), as the native mapping mounts and delivers them. It reads no secret file and needs no host
+/// path to exist.
+pub fn points_from(spec: &Spec, repository: &str) -> Result<Vec<ImagePoint>, String> {
+    let name_of = |r: &ImageRef| {
+        (
+            r.registry().map(str::to_owned),
+            r.repository().map(str::to_owned),
+        )
+    };
+    let bare = repository.split('@').next().unwrap_or_default();
+    let want = ImageRef::parse(&format!("{bare}@sha256:{}", "0".repeat(64)))
+        .map(|r| name_of(&r))
+        .map_err(|e| format!("--repository {repository:?}: {e}"))?;
+    let mut found = false;
+    let mut out = Vec::new();
+    for w in spec.jobs.iter().chain(&spec.services) {
+        let image = ImageRef::parse(&w.image).map_err(|e| format!("{}: {e}", w.name))?;
+        if name_of(&image) == want {
+            found = true;
+            out.extend(image_points(w));
+        }
+    }
+    if !found {
+        return Err(format!(
+            "--repository {repository:?}: no job or service of the spec names an image of that repository"
+        ));
+    }
+    Ok(out)
+}
+
+/// What one path of an unpacked image is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Dir,
+    File,
+    Other,
+}
+
+/// A blob of the layout, checked against its digest.
+fn layout_blob(layout: &Path, digest: &Digest) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(layout.join("blobs/sha256").join(digest.hex()))
+        .map_err(|e| format!("cannot read blob {digest}: {e}"))?;
+    if &Digest::of(&bytes) != digest {
+        return Err(format!("blob {digest} does not match its digest"));
+    }
+    Ok(bytes)
+}
+
+fn descriptor(v: &serde_json::Value) -> Result<Digest, String> {
+    let text = v["digest"].as_str().ok_or("a descriptor names no digest")?;
+    Digest::parse(text).map_err(|e| e.to_string())
+}
+
+/// Remove every path below `dir` that `keep` does not name. The empty `dir` is the root.
+fn remove_below(tree: &mut BTreeMap<String, Held>, dir: &str, keep: &BTreeSet<String>) {
+    tree.retain(|p, _| {
+        let below = dir.is_empty() || p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+        !below || keep.contains(p)
+    });
+}
+
+/// Apply one layer's entries over `tree`, whiteouts included. The paths are kept relative.
+fn apply_layer(tree: &mut BTreeMap<String, Held>, layer: impl Read) -> Result<(), String> {
+    let bad = |e: std::io::Error| format!("cannot read a layer: {e}");
+    let mut archive = tar::Archive::new(layer);
+    // What this layer wrote: its own entries survive its own opaque marker.
+    let mut own = BTreeSet::new();
+    for entry in archive.entries().map_err(bad)? {
+        let entry = entry.map_err(bad)?;
+        let path = entry.path().map_err(bad)?;
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let Some((name, parents)) = parts.split_last() else {
+            continue;
+        };
+        let parent = parents.join("/");
+        if name == ".wh..wh..opq" {
+            remove_below(tree, &parent, &own);
+            continue;
+        }
+        if let Some(gone) = name.strip_prefix(".wh.") {
+            let gone = if parent.is_empty() {
+                gone.to_string()
+            } else {
+                format!("{parent}/{gone}")
+            };
+            remove_below(tree, &gone, &BTreeSet::new());
+            tree.remove(&gone);
+            continue;
+        }
+        for i in 1..parts.len() {
+            let above = parts[..i].join("/");
+            own.insert(above.clone());
+            tree.entry(above).or_insert(Held::Dir);
+        }
+        let full = parts.join("/");
+        let held = match entry.header().entry_type() {
+            tar::EntryType::Directory => Held::Dir,
+            // A hard link is the file it links to.
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Link => {
+                Held::File
+            }
+            _ => Held::Other,
+        };
+        if held != Held::Dir {
+            remove_below(tree, &full, &BTreeSet::new());
+        }
+        own.insert(full.clone());
+        tree.insert(full, held);
+    }
+    Ok(())
+}
+
+/// The paths the image `digest` of the OCI layout at `layout` holds once its layers are applied.
+fn layout_tree(layout: &Path, digest: &Digest) -> Result<BTreeMap<String, Held>, String> {
+    let mut at = digest.clone();
+    for _ in 0..4 {
+        let v: serde_json::Value = serde_json::from_slice(&layout_blob(layout, &at)?)
+            .map_err(|e| format!("manifest {at} is not JSON: {e}"))?;
+        if let Some(children) = v["manifests"].as_array() {
+            let child = children
+                .iter()
+                .find(|c| {
+                    c["platform"].is_null()
+                        || (c["platform"]["os"] == "linux"
+                            && c["platform"]["architecture"] == host_arch())
+                })
+                .ok_or_else(|| format!("index {at} has no linux/{} image", host_arch()))?;
+            at = descriptor(child)?;
+            continue;
+        }
+        let layers = v["layers"]
+            .as_array()
+            .ok_or_else(|| format!("manifest {at} has no layers"))?;
+        let mut tree = BTreeMap::new();
+        for l in layers {
+            let bytes = layout_blob(layout, &descriptor(l)?)?;
+            let media = l["mediaType"].as_str().unwrap_or_default();
+            if media.ends_with("gzip") {
+                apply_layer(&mut tree, flate2::read::GzDecoder::new(bytes.as_slice()))?;
+            } else {
+                apply_layer(&mut tree, bytes.as_slice())?;
+            }
+        }
+        return Ok(tree);
+    }
+    Err(format!("image {digest} nests indexes too deeply"))
+}
+
+/// The `points` the image `digest` of the layout does not hold as a launch needs them: a mount point as a plain
+/// directory, a delivered file as a plain file, and every parent as a plain directory. `/proc`, `/dev` and `/tmp`
+/// are made by fastenv's layer cache.
+pub fn missing_points<'a>(
+    layout: &Path,
+    digest: &Digest,
+    points: &'a [ImagePoint],
+) -> Result<Vec<&'a ImagePoint>, String> {
+    let tree = layout_tree(layout, digest)?;
+    Ok(points
+        .iter()
+        .filter(|p| {
+            let parts: Vec<&str> = p.path.split('/').filter(|c| !c.is_empty()).collect();
+            if p.kind == PointKind::Dir && parts.len() == 1 && RUNTIME_DIRS.contains(&parts[0]) {
+                return false;
+            }
+            !(1..=parts.len()).all(|i| {
+                let want = if i == parts.len() && p.kind == PointKind::File {
+                    Held::File
+                } else {
+                    Held::Dir
+                };
+                tree.get(&parts[..i].join("/")) == Some(&want)
+            })
+        })
+        .collect())
 }
 
 /// One PAX `path` record: `<len> path=<value>\n`, where `<len>` counts the whole record, its own digits included.
@@ -257,6 +508,13 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
         "etc/group".to_string(),
         Node::File(format!("root:x:0:\nnonroot:x:{gid}:\n").into_bytes(), 0o644),
     );
+    let points: Vec<(PointKind, &String)> = spec
+        .mount_dirs
+        .iter()
+        .map(|p| (PointKind::Dir, p))
+        .chain(spec.mount_files.iter().map(|p| (PointKind::File, p)))
+        .collect();
+    add_points(&mut tree, &points)?;
     let paths: Vec<String> = tree.keys().cloned().collect();
     for p in &paths {
         add_parents(&mut tree, p);
@@ -315,7 +573,7 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
     Ok(Built { digest, entrypoint })
 }
 
-const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]...";
+const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>]";
 
 /// `melt image build ...`. Prints the layout path and the digest to pin in a deploy spec.
 pub fn cli(args: &[String]) -> Result<String, String> {
@@ -327,6 +585,10 @@ pub fn cli(args: &[String]) -> Result<String, String> {
     let mut assets = None;
     let mut user = DEFAULT_USER.to_string();
     let mut env = Vec::new();
+    let mut mount_dirs = Vec::new();
+    let mut mount_files = Vec::new();
+    let mut points_spec = None;
+    let mut repository = None;
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -340,17 +602,41 @@ pub fn cli(args: &[String]) -> Result<String, String> {
             "--assets" => assets = Some(PathBuf::from(value()?)),
             "--user" => user = value()?,
             "--env" => env.push(value()?),
+            "--mount-dir" => mount_dirs.push(value()?),
+            "--mount-file" => mount_files.push(value()?),
+            "--points-from" => points_spec = Some(PathBuf::from(value()?)),
+            "--repository" => repository = Some(value()?),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
     let (Some(binary), Some(out)) = (binary, out) else {
         return Err(USAGE.into());
     };
+    match (points_spec, repository) {
+        (None, None) => {}
+        (Some(path), Some(repository)) => {
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            for p in points_from(&Spec::parse(&text)?, &repository)? {
+                match p.kind {
+                    PointKind::Dir => mount_dirs.push(p.path),
+                    PointKind::File => mount_files.push(p.path),
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "--points-from and --repository go together\n{USAGE}"
+            ))
+        }
+    }
     let spec = BuildSpec {
         binary,
         assets,
         user,
         env,
+        mount_dirs,
+        mount_files,
     };
     let b = build(&spec, &out)?;
     Ok(format!(
@@ -501,6 +787,159 @@ mod tests {
         );
         assert_eq!(kinds.iter().filter(|(k, _)| *k != b'x').count(), tree.len());
     }
+
+    /// A build of `elf`, named `hello`, with the given points, into `<dir>/layout`.
+    fn build_with(dir: &Path, dirs: &[&str], files: &[&str]) -> Result<Built, String> {
+        let binary = dir.join("hello");
+        fs::write(&binary, elf(false)).unwrap();
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        let spec = BuildSpec {
+            binary,
+            assets: None,
+            user: DEFAULT_USER.to_string(),
+            env: Vec::new(),
+            mount_dirs: owned(dirs),
+            mount_files: owned(files),
+        };
+        build(&spec, &dir.join("layout"))
+    }
+
+    #[test]
+    fn points_become_empty_dirs_and_files_owned_by_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = build_with(
+            dir.path(),
+            &["/var/lib/data", "/run/melt-db/pg-app"],
+            &["/run/secrets/token"],
+        )
+        .unwrap();
+        let layout = dir.path().join("layout");
+        let blob =
+            |d: &str| fs::read(layout.join("blobs/sha256").join(&d["sha256:".len()..])).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&blob(&built.digest.to_string())).unwrap();
+        let gz = blob(manifest["layers"][0]["digest"].as_str().unwrap());
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(gz.as_slice()));
+        let mut got = BTreeMap::new();
+        for e in archive.entries().unwrap() {
+            let e = e.unwrap();
+            let h = e.header();
+            assert_eq!(
+                (h.uid().unwrap(), h.gid().unwrap(), h.mtime().unwrap()),
+                (0, 0, 0)
+            );
+            got.insert(
+                e.path().unwrap().to_str().unwrap().to_string(),
+                (h.entry_type(), h.mode().unwrap(), h.size().unwrap()),
+            );
+        }
+        let a_dir = (tar::EntryType::Directory, 0o755, 0);
+        for d in [
+            "var",
+            "var/lib",
+            "var/lib/data",
+            "run",
+            "run/melt-db",
+            "run/melt-db/pg-app",
+            "run/secrets",
+        ] {
+            assert_eq!(got.get(d), Some(&a_dir), "{d} in {got:?}");
+        }
+        assert_eq!(
+            got.get("run/secrets/token"),
+            Some(&(tar::EntryType::Regular, 0o644, 0))
+        );
+        // The deploy's check reads the same layout: it holds every point it was given, and no other.
+        let point = |path: &str, kind| ImagePoint {
+            field: String::new(),
+            path: path.into(),
+            kind,
+        };
+        let points = [
+            point("/var/lib/data", PointKind::Dir),
+            point("/run/melt-db/pg-app", PointKind::Dir),
+            point("/run/secrets/token", PointKind::File),
+            point("/tmp", PointKind::Dir),
+            point("/run/secrets/other", PointKind::File),
+            point("/var/lib/data", PointKind::File),
+        ];
+        let missing = missing_points(&layout, &built.digest, &points).unwrap();
+        assert_eq!(missing, vec![&points[4], &points[5]]);
+    }
+
+    #[test]
+    fn a_bad_or_colliding_point_is_refused_by_name() {
+        let cases: [(&[&str], &[&str], &str); 11] = [
+            (&["var/data"], &[], "var/data"),
+            (&[], &["run/secrets/t"], "run/secrets/t"),
+            (&["/var/../etc"], &[], "/var/../etc"),
+            (&["/proc/x"], &[], "/proc/x"),
+            (&["/dev"], &[], "/dev"),
+            (&[], &["/tmp/t"], "/tmp/t"),
+            (&["/app/hello"], &[], "/app/hello"),
+            (&["/etc/passwd/x"], &[], "/etc/passwd/x"),
+            (&[], &["/app"], "/app"),
+            (&["/data/a"], &["/data"], "/data"),
+            (&["/data/f/x"], &["/data/f"], "/data/f/x"),
+        ];
+        for (dirs, files, named) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let e = build_with(dir.path(), dirs, files)
+                .err()
+                .unwrap_or_else(|| panic!("{named} was accepted"));
+            // A dir point under a file point is met from either side, so its file is named too.
+            assert!(
+                e.contains(&format!("{named:?}")) || e.contains("\"/data/f\""),
+                "{named}: {e}"
+            );
+            assert!(
+                !dir.path().join("layout").exists(),
+                "{named}: wrote a layout"
+            );
+        }
+    }
+
+    /// The diff_id of the layer in the layout at `out`.
+    fn diff_id_of(out: &Path) -> String {
+        let blob = |d: &str| -> serde_json::Value {
+            let hex = d.strip_prefix("sha256:").unwrap();
+            serde_json::from_slice(&fs::read(out.join("blobs/sha256").join(hex)).unwrap()).unwrap()
+        };
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("index.json")).unwrap()).unwrap();
+        let manifest = blob(index["manifests"][0]["digest"].as_str().unwrap());
+        let config = blob(manifest["config"]["digest"].as_str().unwrap());
+        config["rootfs"]["diff_ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_build_without_points_keeps_its_layer_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("hello");
+        fs::write(&binary, elf(false)).unwrap();
+        let assets = dir.path().join("web");
+        fs::create_dir_all(assets.join("css")).unwrap();
+        fs::write(assets.join("index.html"), "<h1>hi</h1>").unwrap();
+        fs::write(assets.join("css/app.css"), "body{}").unwrap();
+        let spec = BuildSpec {
+            binary,
+            assets: Some(assets),
+            user: DEFAULT_USER.to_string(),
+            env: Vec::new(),
+            mount_dirs: Vec::new(),
+            mount_files: Vec::new(),
+        };
+        let out = dir.path().join("layout");
+        build(&spec, &out).unwrap();
+        // Captured from `build` at origin/main 7cf7584c5, before image points existed.
+        assert_eq!(diff_id_of(&out), PLAIN_BUILD_DIFF_ID);
+    }
+
+    const PLAIN_BUILD_DIFF_ID: &str =
+        "sha256:b18ffd51df082ac08c61ccf8cf4634cab680a7bb2d12b9a0f2c505b59920bc60";
 
     const GOLDEN_DIFF_ID: &str =
         "sha256:4eb731334c03d0ef1049fc1fc6ef0bf8b131f0d7b15625d6f21d44b1ab548c9e";
