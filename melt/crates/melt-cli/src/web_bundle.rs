@@ -1,20 +1,109 @@
-//! `melt web-bundle verify`: checks a signed static web bundle with pinned public keys
-//! (`melt/docs/design/web-bundle.md`).
+//! `melt web-bundle sign` and `melt web-bundle verify` (`melt/docs/design/web-bundle.md`). `sign` asks CCSD for the
+//! signature (`web_bundle_ccsd.rs`). `verify` checks a signed static web bundle with pinned public keys.
 //!
-//! It takes no private key in any form and reads no environment variable.
+//! Neither takes a private key in any form or reads an environment variable.
 
 use std::path::PathBuf;
 
-use melt_web_bundle::{verify, Refusal, TrustedKey};
+use melt_web_bundle::{sign, verify, Refusal, SignError, SignOptions, TrustedKey, MANIFEST_FILE};
+use sha2::{Digest as _, Sha256};
 
-pub const USAGE: &str = "usage: melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>]";
+use crate::web_bundle_ccsd::CcsdSigner;
 
-/// Why the command did not verify a bundle.
+pub const USAGE: &str = "usage: melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>]
+       melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name>";
+
+/// Why the command did not sign or verify a bundle.
 pub enum Failure {
     /// The arguments are wrong. Exit 2.
     Usage(String),
     /// The bundle or a trusted key was refused. Exit 1.
     Refused(Refusal),
+    /// `sign` wrote no bundle: the line to print. Exit 1.
+    NotSigned(String),
+}
+
+struct SignArgs {
+    dist: PathBuf,
+    out: PathBuf,
+    options: SignOptions,
+    ccsd_socket: PathBuf,
+    key: String,
+}
+
+fn parse_sign(args: &[String]) -> Result<SignArgs, String> {
+    const FLAGS: [&str; 9] = [
+        "--dist",
+        "--out",
+        "--env",
+        "--name",
+        "--version",
+        "--build-id",
+        "--git-sha",
+        "--ccsd-socket",
+        "--key",
+    ];
+    let mut values: [Option<String>; 9] = Default::default();
+    let mut it = args.iter().peekable();
+    while let Some(flag) = it.next() {
+        let at = FLAGS
+            .iter()
+            .position(|f| f == flag)
+            .ok_or_else(|| format!("unknown argument {flag:?}\n{USAGE}"))?;
+        let value = it
+            .next_if(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+        if values[at].replace(value.clone()).is_some() {
+            return Err(format!("{flag} is given twice\n{USAGE}"));
+        }
+    }
+    if let Some((flag, _)) = FLAGS.iter().zip(&values).find(|(_, v)| v.is_none()) {
+        return Err(format!("{flag} is missing\n{USAGE}"));
+    }
+    let [dist, out, environment, name, version, build_id, git_sha, ccsd_socket, key] =
+        values.map(Option::unwrap_or_default);
+    let version = version
+        .parse()
+        .map_err(|_| format!("--version is not a number: {version:?}"))?;
+    let ccsd_socket = PathBuf::from(ccsd_socket);
+    if !ccsd_socket.is_absolute() {
+        return Err("--ccsd-socket must be an absolute path".to_string());
+    }
+    Ok(SignArgs {
+        dist: PathBuf::from(dist),
+        out: PathBuf::from(out),
+        options: SignOptions {
+            environment,
+            name,
+            version,
+            build_id,
+            git_sha,
+        },
+        ccsd_socket,
+        key,
+    })
+}
+
+fn sign_cli(args: &[String]) -> Result<String, Failure> {
+    let args = parse_sign(args).map_err(Failure::Usage)?;
+    let mut signer = CcsdSigner::new(&args.ccsd_socket, &args.key);
+    let signed = sign(&args.dist, &args.out, &args.options, &mut signer).map_err(|e| {
+        Failure::NotSigned(match e {
+            // CCSD's refusal or socket error, already named.
+            SignError::Signer(why) => why.to_string(),
+            other => format!("refused: {other}"),
+        })
+    })?;
+    let sha256: String = Sha256::digest(&signed.manifest_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!(
+        "manifest: {}\nkey: {}\nversion: {}\nmanifest sha256: {sha256}\n",
+        args.out.join(MANIFEST_FILE).display(),
+        signed.fingerprint,
+        signed.manifest.version,
+    ))
 }
 
 struct Args {
@@ -79,6 +168,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// Runs the command. On success it returns the lines to print.
 pub fn cli(args: &[String]) -> Result<String, Failure> {
+    if let Some(("sign", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) {
+        return sign_cli(rest);
+    }
     let args = parse(args).map_err(Failure::Usage)?;
     let keys = args
         .trusted_keys
