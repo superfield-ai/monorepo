@@ -1,0 +1,29 @@
+[package]
+name = "melt-web-bundle"
+description = "A signed static web bundle: the canonical release manifest, a ManifestSigner seam, and verification with a pinned ES256 public key."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# `tests/sign.rs` reads melt-cli's `web-bundle` command to check that neither side reads the environment, so a change
+# there selects these tests (ci/affected-packages.py).
+[package.metadata.ci]
+scans = ["melt/crates/melt-cli/src/web_bundle.rs"]
+
+[dependencies]
+base64 = "0.23.1"
+# The wire crate only: `TYPED_SIGN_DOMAIN`, the prefix CCSD's typed signatures are made over.
+ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
+# `O_NOFOLLOW` and `O_NONBLOCK`, so a link or a pipe in a bundle is never followed or waited on.
+libc = "0.2"
+# ES256 verification and the PEM public key reader. Nothing here makes or holds a private key.
+p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
+serde = { workspace = true }
+serde_json = "1"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+# The tests' in-memory signing key comes from the OS.
+getrandom = "0.4.3"
+tempfile = { workspace = true }

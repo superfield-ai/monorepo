@@ -4947,13 +4947,16 @@ dependencies = [
  "melt-seed-includes",
  "melt-telemetry",
  "melt-test",
+ "melt-web-bundle",
  "melt-worker",
+ "p256 0.14.0",
  "rcgen",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.0",
  "tar",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
@@ -5291,6 +5294,21 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "melt-web-bundle"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ccsd-protocol",
+ "getrandom 0.4.3",
+ "libc",
+ "p256 0.14.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
 ]
 
 [[package]]
