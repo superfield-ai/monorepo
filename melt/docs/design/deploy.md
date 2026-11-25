@@ -483,6 +483,7 @@ services:
 
 - Preflight validates the whole spec against the provider's capabilities before any pull or process change. An unsupported field fails with its name, reason and missing capability.
 - Collector egress is never added by a telemetry setting. The spec names `collector` in `egress` to get it.
+- The endpoints one service names in `egress` and `ingress`, with its health endpoint, must fit its own network namespace. The fastenv server refuses, at create, two of them that need one job port, and more than 16 of them. Two services may use one job port. For a job to call another service on the port that service listens on, the spec gives the service an `ingress` endpoint and the job an `egress` endpoint that points at the ingress host port. The operator declares both under two names. The rule and an example are in `crates/fastenv/docs/service-seam.md`, "The bounded TCP relay, as implemented".
 - A rolling replacement reserves capacity for both generations. An exclusive-write volume needs the old writer stopped and detached first, so the record states the outage.
 - `local-app` runs on the Docker provider only. A host-network Docker deployment makes no native confinement claim.
 - The authoritative profile table is in `crates/fastenv/docs/service-seam.md`.

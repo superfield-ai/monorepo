@@ -298,7 +298,7 @@ impl Vendor {
             incarnation: format!("inc-{tag}"),
             declarations: Arc::new(Declarations::load(vec![decl]).expect("the table")),
             granted: vec!["vendor".to_owned()],
-            health: false,
+            health: None,
             expires_unix_ms: clock.now_ms() + ttl_ms,
             clock,
             resolver,
