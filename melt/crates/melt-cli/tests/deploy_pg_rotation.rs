@@ -11,9 +11,13 @@
 //! seconds, and the supervisor `melt deploy` starts renews it and rebinds it after a core restart. The tests wait past
 //! the bound, restart core, stop core for longer than the bound, and, as the defeat run, kill the supervisor.
 //!
+//! A host restart (feature `melt-pg-supervisor-survives-reboot`) is simulated by killing the supervisor, the broker,
+//! the deploy's service, the administrator's broker and core, and `melt deploy resume` is the startup path. Its
+//! defeat run turns that path off.
+//!
 //! NOT PROVEN (evidence tier: advisory): one host UID is CCSD administrator, broker, workload, deployer and test. One
-//! Postgres version, a plaintext loopback upstream. The scheduled rotation on the daemon's timer is not run here. A
-//! supervisor does not survive a reboot.
+//! Postgres version, a plaintext loopback upstream. The scheduled rotation on the daemon's timer is not run here. No
+//! real host is rebooted, and nothing in this tree runs `melt deploy resume` at boot.
 //!
 //! Defeat run: a deploy whose role pair is missing leaves the rotation failed at stage, with the old login still
 //! issued, and the broker's refusal is by name.
@@ -236,6 +240,11 @@ fn probe_image() -> Image {
 }
 
 // ---- the host ----------------------------------------------------------------
+
+/// A live process. A zombie's command line is empty, and a reaped process has none.
+fn running(pid: i32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
+}
 
 fn runs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy-pgrot")
@@ -544,11 +553,86 @@ impl Host {
     }
 
     fn supervisor_pid(&self) -> i32 {
-        fs::read_to_string(self.root().join("pg-rotation/app_rw.supervisor.pid"))
+        self.pid_in("pg-rotation/app_rw.supervisor.pid")
+    }
+
+    fn broker_pid(&self) -> i32 {
+        self.pid_in("pg-rotation/app_rw.pid")
+    }
+
+    fn pid_in(&self, file: &str) -> i32 {
+        fs::read_to_string(self.root().join(file))
             .unwrap()
             .trim()
             .parse()
             .unwrap()
+    }
+
+    /// A simulated host restart: every process of the deploy dies at once with SIGKILL, core among them. The files
+    /// stay, as they would on disk. Returns the `(supervisor, broker)` pids that ran before.
+    fn power_off(&mut self) -> (i32, i32) {
+        let (supervisor, broker) = (self.supervisor_pid(), self.broker_pid());
+        // The supervisor first, so it cannot start the broker again.
+        for pid in [supervisor, broker] {
+            assert!(running(pid), "pid {pid} of this deploy does not run");
+            // SAFETY: kill on a process this test's deploy started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while running(pid) {
+                assert!(Instant::now() < deadline, "pid {pid} did not die");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // The deploy's service, and anything else that names the run directory.
+        testreap::reap(&format!("{}/", self.dir.display())).expect("reap the deploy");
+        self._adm_broker = None;
+        self.crash_ccsd();
+        assert!(self.through_broker().is_err(), "a broker still serves");
+        (supervisor, broker)
+    }
+
+    /// `melt deploy resume`, the startup path. `disabled` is the defeat run's switch.
+    fn resume(&self, disabled: bool) -> Run {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+        cmd.args(["deploy", "resume"])
+            .arg(self.dir.join("src/deploy.yaml"))
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env(TIER_CAP, "unprivileged");
+        if disabled {
+            cmd.env("MELT_TEST_NO_PG_RESUME", "1");
+        }
+        // Files, not pipes: nothing the command starts can hold this call open.
+        let (out, err) = (self.dir.join("resume.out"), self.dir.join("resume.err"));
+        let status = cmd
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(fs::File::create(&err).unwrap())
+            .status()
+            .unwrap();
+        Run {
+            code: status.code().unwrap(),
+            text: format!(
+                "{}{}",
+                fs::read_to_string(out).unwrap(),
+                fs::read_to_string(err).unwrap()
+            ),
+        }
+    }
+
+    /// The workload logs in through the broker within `secs`.
+    fn login_until_ok(&self, secs: u64) -> String {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            match self.through_broker() {
+                Ok(u) => return u,
+                Err(e) => assert!(
+                    Instant::now() < deadline,
+                    "the workload never connected again: {e}\nstatus:\n{}\nsupervisor log: {}",
+                    self.status(),
+                    self.supervisor_log()
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     fn ctl(&self, args: &[&str]) -> Output {
@@ -1089,4 +1173,136 @@ fn defeat_run_without_the_supervisor_the_workload_login_fails_after_the_bound() 
         st.contains("FAILED: the session supervisor is not running"),
         "{st}"
     );
+}
+
+// ---- a host restart (feature `melt-pg-supervisor-survives-reboot`) -----------------------------------------------
+
+/// Criterion 1: after a simulated host restart, with core started again, `melt deploy resume` brings the supervisor
+/// and the broker back from the deploy state, and the workload connects. No redeploy runs: the administrator's broker,
+/// which a deploy needs, stays down. A second resume starts nothing, and a stopped deploy is not resumed.
+#[test]
+fn after_a_simulated_host_restart_resume_brings_the_broker_back_with_no_redeploy() {
+    let mut h = Host::new("reboot");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    let (old_supervisor, old_broker) = h.power_off();
+    // The endpoint directory goes too, as one on a memory file system would.
+    fs::remove_dir_all(&h.app_ep.0).unwrap();
+    let st = h.status();
+    assert!(
+        st.contains("pg_rotation app_rw: FAILED: the session supervisor is not running"),
+        "{st}"
+    );
+
+    h.start_ccsd_again();
+    let resumed = h.resume(false);
+    assert_eq!(resumed.code, 0, "{}", resumed.text);
+    assert!(
+        resumed.text.contains("started the session supervisor"),
+        "{}",
+        resumed.text
+    );
+    assert!(!resumed.text.contains("provisioned"), "{}", resumed.text);
+    assert_eq!(h.login_until_ok(60), h.n.blue);
+    h.status_until("a serving broker after the host restart", 20, |l| {
+        l.contains("broker serving")
+    });
+    let (supervisor, broker) = (h.supervisor_pid(), h.broker_pid());
+    assert_ne!(supervisor, old_supervisor);
+    assert_ne!(broker, old_broker);
+
+    let again = h.resume(false);
+    assert_eq!(again.code, 0, "{}", again.text);
+    assert!(
+        again.text.contains("session supervisor already runs"),
+        "{}",
+        again.text
+    );
+    assert_eq!((h.supervisor_pid(), h.broker_pid()), (supervisor, broker));
+    // The resumed supervisor renews: the broker still serves past the session bound.
+    std::thread::sleep(Duration::from_secs(70));
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    assert_eq!(h.broker_pid(), broker, "{}", h.supervisor_log());
+
+    // `melt deploy stop` removes the deploy state, so nothing comes back.
+    stop_run(&h.dir);
+    let stopped = h.resume(false);
+    assert_eq!(stopped.code, 0, "{}", stopped.text);
+    assert!(
+        stopped.text.contains("nothing to resume"),
+        "{}",
+        stopped.text
+    );
+    assert!(h.through_broker().is_err(), "a stopped broker came back");
+}
+
+/// Criterion 2: `melt deploy status` says `DEGRADED` while a restart is in progress and `FAILED` by name when the
+/// supervisor cannot start or cannot get a serving broker. Core coming back then serves with no further step.
+#[test]
+fn a_restart_in_progress_is_degraded_and_a_restart_that_fails_is_failed_by_name() {
+    let mut h = Host::new("restart_fail");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    h.power_off();
+
+    // A supervisor that cannot start: its session record is damaged.
+    let record = h.root().join("pg-rotation/app_rw.session");
+    let good = fs::read(&record).unwrap();
+    fs::write(&record, "damaged\n").unwrap();
+    let broken = h.resume(false);
+    assert_eq!(broken.code, 1, "{}", broken.text);
+    let st = h.status();
+    assert!(
+        st.contains("pg_rotation app_rw: FAILED: the session supervisor restart failed")
+            && st.contains("is malformed"),
+        "{st}"
+    );
+    fs::write(&record, good).unwrap();
+
+    // Core is still down, so the restart is in progress, and then it has failed.
+    let resumed = h.resume(false);
+    assert_eq!(resumed.code, 0, "{}", resumed.text);
+    let st = h.status();
+    assert!(
+        st.contains("pg_rotation app_rw: DEGRADED: restart in progress"),
+        "{st}"
+    );
+    h.status_until("a named restart failure", 120, |l| {
+        l.contains("FAILED: the restart failed") && l.contains("cannot reach the CCSD")
+    });
+    assert!(h.through_broker().is_err());
+
+    h.start_ccsd_again();
+    assert_eq!(h.login_until_ok(60), h.n.blue);
+    h.status_until("a serving broker", 20, |l| l.contains("broker serving"));
+}
+
+/// Defeat run: with the restart path off, the same host restart leaves status `FAILED` and the workload's login fails,
+/// with core back. So the test above passes because of the restart path and nothing else.
+#[test]
+fn defeat_run_without_the_restart_path_status_says_failed_and_the_login_fails() {
+    let mut h = Host::new("defeat_reboot");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    let (old_supervisor, _) = h.power_off();
+    h.start_ccsd_again();
+    let resumed = h.resume(true);
+    assert_eq!(resumed.code, 1, "{}", resumed.text);
+    assert!(
+        resumed.text.contains("the restart path is disabled"),
+        "{}",
+        resumed.text
+    );
+    // The time the working path takes to serve many times over.
+    std::thread::sleep(Duration::from_secs(10));
+    let login = h.through_broker();
+    assert!(login.is_err(), "the workload connected: {login:?}");
+    let st = h.status();
+    assert!(
+        st.contains("pg_rotation app_rw: FAILED: the session supervisor is not running"),
+        "{st}"
+    );
+    assert_eq!(h.supervisor_pid(), old_supervisor, "no supervisor started");
 }
