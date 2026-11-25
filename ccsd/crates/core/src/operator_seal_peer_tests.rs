@@ -3,11 +3,10 @@
 //! The fake service here binds the socket path first, speaks the real wire and
 //! records every frame it is sent. It answers through its own `SealService`
 //! with its own key, so it can serve a client that does not check who it is
-//! talking to. One UID runs the whole test: the UID check can only prove that
-//! the socket's owner is the configured UID, so the wrong-UID case is a client
-//! that expects another UID, and the same-UID impostor is stopped by the pinned
-//! key. A second UID would add that a process of another user cannot hold the
-//! socket path at all (see the ADR).
+//! talking to. One UID runs the whole test, by design: a wrong-UID case is a
+//! client that expects another UID, or a service that allows another UID, and
+//! the same-UID impostor is stopped by the pinned key. The kernel's DAC rule on
+//! the socket path against another account is not ccsd code and is not tested.
 
 use super::*;
 use crate::runtime::{Config, Refusal, Runtime};
@@ -143,6 +142,23 @@ fn a_socket_held_by_another_uid_is_refused_before_any_byte_is_sent() {
     // It did connect: the refusal came from the credential, not from no socket.
     assert_eq!(fake.connections.load(Ordering::SeqCst), 1);
     // The right UID is accepted, so the refusal above is the UID check.
+    assert!(OperatorSeal::connect_unix(&sock, [1; 16], me()).is_ok());
+}
+
+#[test]
+fn the_service_answers_only_its_allowed_uid() {
+    let root = private_dir("allow");
+    let sock = root.path().join("s.sock");
+    let svc = Arc::new(SealService::open_or_create(&root.path().join("svc")).unwrap());
+    // The service allows a UID that is not ours: it hangs up unanswered.
+    let handle = spawn(svc.clone(), &sock, me() + 1).unwrap();
+    assert_eq!(
+        OperatorSeal::connect_unix(&sock, [1; 16], me()).unwrap_err(),
+        SealError::Unavailable
+    );
+    handle.stop();
+    // The same service allowing our UID answers, so the refusal is the check.
+    let _handle = spawn(svc, &sock, me()).unwrap();
     assert!(OperatorSeal::connect_unix(&sock, [1; 16], me()).is_ok());
 }
 
