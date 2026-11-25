@@ -3960,20 +3960,29 @@ times out where both complete undefeated.
 `judge` refuse a TCP connect to the job port as
 `tcp-reachability-is-not-a-datagram-exchange`.
 
-**The grant-tier run** (`fastenv-relay-quic-grant-host-proof`). The case ran on
+**The grant-tier runs** (`fastenv-relay-quic-grant-host-proof`). The case ran on
 the developer host on 25 November 2026 with `FASTENV_HOST_GRANT=1`, as an
-ordinary user, kernel `6.8.0-147-generic`, debug profile. The installed launcher
-`/usr/local/libexec/fastenv/fastenv-ns` was root-owned, built from main
-`302d4f0a2`, sha256 prefix `5b39241776c9c841`. It lists `relay-datagram` and
-`relay-datagram-ingress`, and not `relay-pair-reuse`.
+ordinary user, kernel `6.8.0-147-generic`, debug profile, against the root-owned
+`/usr/local/libexec/fastenv/fastenv-ns`. The operator replaced that file during
+the day's runs, so each set names its launcher by sha256 prefix.
+
+Launcher `5b39241776c9c841`, built from main `302d4f0a2`. It listed
+`relay-datagram` and `relay-datagram-ingress`, and not `relay-pair-reuse`.
 
 - At head `13405b316`, 6 runs passed. The next run failed: `fastenv serve` had
-  not bound its sockets after the 10 seconds the case then allowed. I/O pressure
-  on the shared disk was high. The case now allows 60 seconds and prints the
-  time. 6 later runs bound after 70 ms to 3.5 s, the slowest under the most I/O
-  pressure. The failed start was not traced, so the disk as its cause is an
-  inference.
-- At head `30e8896c3`, which holds that change, 8 of 8 runs passed.
+  not bound its sockets after the 10 seconds the case then allowed. Right after
+  it, `/proc/pressure/io` read `full avg10=47`. The failed start was not traced,
+  so a busy disk as its cause is an inference. The case now allows 60 seconds and
+  prints the time.
+- With that change not yet committed, 6 of 6 runs passed. They bound after 70 ms
+  to 3.5 s, the slowest under the most I/O pressure.
+- At head `30e8896c3`, which holds the change, 8 of 8 runs passed.
+
+Launcher `b79584168b4972ff`, installed at 21:59 UTC while main stood at
+`13405b316`. It lists `relay-datagram`, `relay-datagram-ingress` and
+`relay-pair-reuse`.
+
+- At head `af5cb5be1`, 8 of 8 runs passed. They bound after 130 ms to 4.7 s.
 
 This is advisory developer-host evidence at grant tier. The host is not a
 protected runner, so the case stays in `ci/not-run-in-ci.tsv`. Without
