@@ -45,7 +45,8 @@ melt-runbook = { version = "0.1.0", path = "../melt-runbook" }
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
-# `melt web-bundle verify`. The library holds no private key and makes no CCSD call.
+# `melt web-bundle sign|verify`. The library holds no private key and makes no CCSD call: `sign`'s CCSD signer is
+# `src/web_bundle_ccsd.rs`, on melt-cred.
 melt-web-bundle = { version = "0.1.0", path = "../melt-web-bundle" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this dependency
 # and its uses (src/deploy/backup.rs, new.rs, runbook_run.rs, scheduler_wiring.rs, scheduler_real_recovery.rs,
@@ -94,7 +95,8 @@ melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
 # `tests/deploy_pg_rotation.rs` reads what core issues for the rotated entry over the wire, as the broker does. Tests only.
 ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
-# `tests/web_bundle.rs` signs bundles with an in-memory key and writes its public half as PEM. Tests only.
+# `tests/web_bundle.rs` signs bundles with an in-memory key and writes its public half as PEM, and
+# `tests/web_bundle_ccsd.rs` imports a key it makes into a real `ccsd`. Tests only.
 p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
 tempfile = { workspace = true }
 # `tests/support_registry` serves an upstream image registry over TLS on loopback, with `rcgen` certificates. Tests
