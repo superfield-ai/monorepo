@@ -23,6 +23,7 @@ Everything is checked before the socket is bound. A refusal exits 1 with `refuse
 | `trusted key <path>` | the file is not a PEM P-256 public key |
 | the names of `verify` in [web-bundle.md](web-bundle.md) | the current or the previous bundle did not verify for `--env` and `--name`, with served version 0 |
 | `hidden file <path>` | the current or the previous bundle's signed manifest lists a path with a segment that starts with a dot, outside `.well-known/` |
+| `content type <name>` | the current or the previous bundle lists a file with no known content type ([web-bundle.md](web-bundle.md), "Content types") |
 | `previous version` | the previous bundle's version is not below the current one |
 | `index.html` | the current bundle does not list `index.html` |
 | `csp.json` | the current bundle lists no `csp.json`, or it is not `{"script-src": [...]}` with entries of the form `'sha256-<44 base64 characters>'` |
@@ -34,7 +35,7 @@ On success the host writes one line to standard output with the environment, nam
 
 ## Static files
 
-The host serves the verified bytes from memory and never reads the directory again. `GET` and `HEAD` of `/` and `/index.html` answer the current `index.html`. A path that names a current file answers it, matched byte for byte with no percent decoding. A name of the form `<stem>-<hash>.<ext>` (`melt_web_bundle::is_hashed`) gets `Cache-Control: public, max-age=31536000, immutable`. Every other name gets `no-cache`. A hashed name that only the previous release has is served from it, as immutable. `index.html` never comes from the previous release. Content types come from `melt_web_bundle::content_type`, and an unknown extension is `application/octet-stream`. Anything else is 404. Any other method is 405.
+The host serves the verified bytes from memory and never reads the directory again. `GET` and `HEAD` of `/` and `/index.html` answer the current `index.html`. A path that names a current file answers it, matched byte for byte with no percent decoding. A name of the form `<stem>-<hash>.<ext>` (`melt_web_bundle::is_hashed`) gets `Cache-Control: public, max-age=31536000, immutable`. Every other name gets `no-cache`. A hashed name that only the previous release has is served from it, as immutable. `index.html` never comes from the previous release. Content types come from `melt_web_bundle::content_type` ([web-bundle.md](web-bundle.md), "Content types"). Every served file has one, because a bundle with a file that has none does not start. Anything else is 404. Any other method is 405.
 
 Every answer the host or melt-http makes carries `X-Content-Type-Options: nosniff` and this policy, with the hashes of `csp.json`. That covers the files, `GET /healthz`, `GET /readyz`, every 404, every 405 and the 502 of an unreachable upstream. Only the upstream's answers go without them.
 
@@ -70,4 +71,4 @@ TLS ends at the deployment's relay or edge. The host does no compression and no 
 
 ## Tests
 
-`cargo test --locked -p melt-web-host --test serve` covers serving, headers, the previous bundle, forwarding and every start refusal on real loopback sockets. Its defeat run `defeat_without_forward_prefix_a_trailing_slash_api_path_is_404` builds the host with the debug-only `Defeat::NoForwardPrefix`. `cargo test --locked -p melt-web-host --test image` builds the static binary, packs it with `melt image build`, and runs it from the unpacked layer. It does not deploy the image. Both sign with a key made in memory, so no CCSD signature is proven here.
+`cargo test --locked -p melt-web-host --test serve` covers serving, headers, the previous bundle, forwarding and every start refusal on real loopback sockets. Its defeat run `defeat_without_forward_prefix_a_trailing_slash_api_path_is_404` builds the host with the debug-only `Defeat::NoForwardPrefix`. Its defeat run `defeat_with_the_octet_stream_fallback_an_untyped_bundle_starts` sets the debug-only `Defeat::SkipTypeCheck`, and the host then starts and serves `notes.txt` as `application/octet-stream`. `cargo test --locked -p melt-web-host --test image` builds the static binary, packs it with `melt image build`, and runs it from the unpacked layer. It does not deploy the image. Both sign with a key made in memory, so no CCSD signature is proven here.

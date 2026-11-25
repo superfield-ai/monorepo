@@ -50,6 +50,17 @@ impl World {
         World { tmp, signer, key }
     }
 
+    /// Writes `files` as the signed bundle `<tmp>/<dir>` without `sign`, so it may hold a file `sign` refuses.
+    fn unchecked(&mut self, dir: &str, version: u64, files: &[(&str, &[u8])]) -> PathBuf {
+        let out = self.tmp.path().join(dir);
+        let options = SignOptions {
+            version,
+            ..golden_options()
+        };
+        write_bundle(&out, files, &options, &mut self.signer);
+        out
+    }
+
     /// Signs `files` as `<tmp>/<dir>`, version `version`.
     fn bundle(&mut self, dir: &str, version: u64, files: &[(&str, &[u8])]) -> PathBuf {
         let dist = self.tmp.path().join(format!("{dir}-dist"));
@@ -98,7 +109,7 @@ impl World {
                 ("csp.json", &csp),
                 ("index-9f8e7d6c.js", b"before();"),
                 ("index-0a1b2c3d.js", b"a stale copy"),
-                ("only-before.txt", b"old"),
+                ("only-before.svg", b"old"),
             ],
         )
     }
@@ -349,7 +360,7 @@ fn hashed_assets_are_immutable_and_the_previous_release_answers_only_for_them() 
     assert_eq!(host.get("/").body, INDEX_NOW);
     assert_eq!(host.get("/index.html").body, INDEX_NOW);
     for path in [
-        "/only-before.txt",
+        "/only-before.svg",
         "/nothing",
         "/index-ffffffff.js",
         "/assets/index-0a1b2c3d.js",
@@ -594,6 +605,95 @@ fn every_answer_the_host_makes_carries_nosniff_and_the_csp() {
         assert_eq!(answer.status, status, "{what}");
         assert_guarded(&answer, &what);
     }
+}
+
+#[test]
+fn an_mjs_file_is_served_as_javascript() {
+    let mut world = World::new();
+    let csp = csp_json();
+    let module: &[u8] = b"export const worker = 1;\n";
+    let bundle = world.bundle(
+        "current",
+        7,
+        &[
+            ("index.html", INDEX_NOW),
+            ("csp.json", &csp),
+            ("index-pxtgym3d.mjs", module),
+        ],
+    );
+    let host = Running::start(&args(&world, &bundle, "127.0.0.1:0", DEAD));
+    let answer = host.get("/index-pxtgym3d.mjs");
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        answer.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(answer.header("cache-control"), Some(IMMUTABLE));
+    assert_eq!(answer.body, module);
+    assert_guarded(&answer, "mjs");
+}
+
+/// A bundle signed before `sign` refused a file with no content type.
+fn untyped_bundle(world: &mut World, dir: &str, version: u64) -> PathBuf {
+    let csp = csp_json();
+    world.unchecked(
+        dir,
+        version,
+        &[
+            ("index.html", INDEX_NOW),
+            ("csp.json", &csp),
+            ("notes.txt", b"notes"),
+        ],
+    )
+}
+
+#[test]
+fn a_bundle_with_an_untyped_file_is_refused_before_bind() {
+    // The current bundle. `refusal` holds the port, so a host that bound first would name the port.
+    let mut world = World::new();
+    let bundle = untyped_bundle(&mut world, "current", 7);
+    let mut line = args(&world, &bundle, "", DEAD);
+    assert_refused(&mut line, "content type notes.txt");
+
+    // The previous bundle.
+    let mut world = World::new();
+    let bundle = world.current();
+    let previous = untyped_bundle(&mut world, "previous", 6);
+    let mut line = args(&world, &bundle, "", DEAD);
+    line.extend(["--previous".into(), previous.display().to_string()]);
+    assert_refused(&mut line, "content type notes.txt");
+}
+
+/// Defeat run: a host that skips the type check starts on the same bundle and serves the file as bytes of no type.
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_with_the_octet_stream_fallback_an_untyped_bundle_starts() {
+    let mut world = World::new();
+    let bundle = untyped_bundle(&mut world, "current", 7);
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        bundle,
+        trusted_keys: vec![world.key.clone()],
+        environment: "dev".into(),
+        name: "web".into(),
+        api_upstream: format!("http://{DEAD}"),
+        previous: None,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let host = runtime
+        .block_on(Host::start_defeated(config, Defeat::SkipTypeCheck))
+        .unwrap();
+    let answer = call(host.address(), "GET", "/notes.txt", &[], b"");
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        answer.header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(answer.body, b"notes");
+    runtime.block_on(host.shutdown());
 }
 
 /// Defeat run: a host built without `forward_prefix` answers a trailing-slash API path 404 and forwards nothing.
@@ -856,17 +956,21 @@ fn listing(world: &mut World, dir: &str, version: u64, path: &str) -> PathBuf {
     let bundle = world.bundle(
         dir,
         version,
-        &[("index.html", INDEX_NOW), ("csp.json", &csp), ("zzz", b"")],
+        &[
+            ("index.html", INDEX_NOW),
+            ("csp.json", &csp),
+            ("zzz.js", b""),
+        ],
     );
     let manifest = std::fs::read_to_string(bundle.join("manifest.json")).unwrap();
-    let manifest = manifest.replace("\"path\":\"zzz\"", &format!("\"path\":\"{path}\""));
+    let manifest = manifest.replace("\"path\":\"zzz.js\"", &format!("\"path\":\"{path}\""));
     world.resign(&bundle, manifest.as_bytes());
     bundle
 }
 
 #[test]
 fn a_bundle_that_lists_a_hidden_file_is_refused() {
-    // `.env` is a name `sign` writes.
+    // `.env` is a name a manifest holds. `sign` refuses both names for their type, and the host names them as hidden.
     for path in [".env", ".well-known"] {
         let mut world = World::new();
         let csp = csp_json();
@@ -875,7 +979,7 @@ fn a_bundle_that_lists_a_hidden_file_is_refused() {
             ("csp.json", &csp),
             (path, b"SECRET=1"),
         ];
-        let bundle = world.bundle("current", 7, files);
+        let bundle = world.unchecked("current", 7, files);
         let mut line = args(&world, &bundle, "", DEAD);
         assert_refused(&mut line, &format!("hidden file {path}"));
 

@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use melt_web_bundle::{
-    sign, ManifestSignature, ManifestSigner, SignOptions, Signed, SignerError, TrustedKey,
+    sign, FileEntry, Manifest, ManifestSignature, ManifestSigner, SignOptions, Signed, SignerError,
+    TrustedKey,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -35,6 +36,90 @@ pub const GOLDEN_DIST: &[(&str, &[u8])] = &[
     ("empty", b""),
     ("robots.txt", b"User-agent: *\n"),
 ];
+
+/// The golden files that have no content type, each with the name `sign` accepts. The new names keep the byte order.
+const TYPED_NAMES: &[(&str, &str)] = &[
+    ("Zeta.txt", "Zeta.json"),
+    ("_headers", "_headers.json"),
+    ("empty", "empty.js"),
+    ("favicon.ico", "favicon.png"),
+    ("robots.txt", "robots.json"),
+];
+
+/// The golden dist under names `sign` accepts, with the same bytes.
+pub fn signable_dist() -> Vec<(&'static str, &'static [u8])> {
+    GOLDEN_DIST
+        .iter()
+        .map(|&(name, bytes)| {
+            let typed = TYPED_NAMES.iter().find(|(old, _)| *old == name);
+            (typed.map_or(name, |&(_, new)| new), bytes)
+        })
+        .collect()
+}
+
+/// The manifest of [`signable_dist`]: the golden manifest with those names, so its hashes and order stay literal.
+pub fn signable_manifest(golden: &[u8]) -> Vec<u8> {
+    let mut text = String::from_utf8(golden.to_vec()).unwrap();
+    for (old, new) in TYPED_NAMES {
+        let old = format!("\"path\":\"{old}\"");
+        assert!(text.contains(&old), "{old}");
+        text = text.replace(&old, &format!("\"path\":\"{new}\""));
+    }
+    text.into_bytes()
+}
+
+/// Writes a signed bundle of `files` into `out` without `sign`, so it may hold a file `sign` refuses, as a bundle
+/// signed before that refusal does.
+pub fn write_bundle(
+    out: &Path,
+    files: &[(&str, &[u8])],
+    options: &SignOptions,
+    signer: &mut TestSigner,
+) -> Signed {
+    write_dist(out, files);
+    let mut entries: Vec<FileEntry> = files
+        .iter()
+        .map(|(path, bytes)| FileEntry {
+            path: path.to_string(),
+            sha256: Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            size: bytes.len() as u64,
+        })
+        .collect();
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let manifest = Manifest {
+        environment: options.environment.clone(),
+        name: options.name.clone(),
+        version: options.version,
+        build_id: options.build_id.clone(),
+        git_sha: options.git_sha.clone(),
+        files: entries,
+    };
+    let manifest_bytes = manifest.encode().unwrap();
+    let signed = Signed {
+        manifest,
+        manifest_bytes,
+        fingerprint: signer.fingerprint(),
+    };
+    std::fs::write(out.join("manifest.json"), &signed.manifest_bytes).unwrap();
+    write_signature(
+        out,
+        &signed.fingerprint,
+        &signer.sign_raw(&ccsd_bytes(&signed.manifest_bytes)),
+    );
+    signed
+}
+
+fn write_signature(bundle: &Path, fingerprint: &str, signature: &[u8; 64]) {
+    use base64::Engine as _;
+    let line = format!(
+        "es256 {fingerprint} {}\n",
+        base64::engine::general_purpose::STANDARD.encode(signature)
+    );
+    std::fs::write(bundle.join("manifest.sig"), line).unwrap();
+}
 
 /// The options the golden manifest was made with.
 pub fn golden_options() -> SignOptions {
@@ -135,7 +220,7 @@ pub fn write_dist(dir: &Path, files: &[(&str, &[u8])]) {
     }
 }
 
-/// A golden dist signed into `<tmp>/bundle`.
+/// A golden dist in `<tmp>/dist`, signed into `<tmp>/bundle`.
 pub struct Fixture {
     pub tmp: TempDir,
     pub bundle: PathBuf,
@@ -144,11 +229,27 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// The golden bundle. Some of its names have no content type, so [`write_bundle`] makes it.
     pub fn new() -> Fixture {
+        let tmp = TempDir::new().unwrap();
+        let bundle = tmp.path().join("bundle");
+        write_dist(&tmp.path().join("dist"), GOLDEN_DIST);
+        let mut signer = TestSigner::new();
+        let signed = write_bundle(&bundle, GOLDEN_DIST, &golden_options(), &mut signer);
+        Fixture {
+            tmp,
+            bundle,
+            signer,
+            signed,
+        }
+    }
+
+    /// [`signable_dist`] signed by `sign` itself.
+    pub fn from_sign() -> Fixture {
         let tmp = TempDir::new().unwrap();
         let dist = tmp.path().join("dist");
         let bundle = tmp.path().join("bundle");
-        write_dist(&dist, GOLDEN_DIST);
+        write_dist(&dist, &signable_dist());
         let mut signer = TestSigner::new();
         let signed = sign(&dist, &bundle, &golden_options(), &mut signer).unwrap();
         Fixture {
@@ -161,13 +262,7 @@ impl Fixture {
 
     /// Replaces `manifest.sig` with a line naming this fixture's key.
     pub fn write_signature(&self, signature: &[u8; 64]) {
-        use base64::Engine as _;
-        let line = format!(
-            "es256 {} {}\n",
-            self.signer.fingerprint(),
-            base64::engine::general_purpose::STANDARD.encode(signature)
-        );
-        std::fs::write(self.bundle.join("manifest.sig"), line).unwrap();
+        write_signature(&self.bundle, &self.signer.fingerprint(), signature);
     }
 
     /// Replaces the manifest and signs the new bytes with the trusted key.

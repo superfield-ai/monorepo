@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use p256::ecdsa::VerifyingKey;
 use sha2::{Digest as _, Sha256};
 
+use crate::content_type;
 use crate::manifest::{valid_path, FileEntry, Manifest, ManifestError};
 use crate::manifest::{MANIFEST_FILE, MAX_FILES, SIGNATURE_FILE};
 use crate::signature::{fingerprint, hex, parse_signature_line, signature_line, verifies};
@@ -238,6 +239,13 @@ pub fn sign(
             .collect(),
     };
     let manifest_bytes = manifest.encode().map_err(SignError::Manifest)?;
+    // A host serves with `nosniff`, so a file with no content type could not be served correctly.
+    if let Some((name, _)) = files.iter().find(|(name, _)| content_type(name).is_none()) {
+        return Err(SignError::Dist {
+            name: name.clone(),
+            why: "has no known content type",
+        });
+    }
     let answer = signer
         .sign_manifest(manifest.version, &manifest_bytes)
         .map_err(SignError::Signer)?;
