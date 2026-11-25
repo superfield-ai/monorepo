@@ -144,17 +144,15 @@ impl ImageStore {
 
     /// Stream `reader` into the store under `expected`. The bytes are written to a temporary file, then the length
     /// is checked against `size` (when known) and the hash against `expected`. Only then does the file get its name.
-    /// At most `limit` bytes are read, so a source that never ends cannot fill the disk.
-    pub(crate) fn put_verified(
+    /// At most `limit` bytes are read, so a source that never ends cannot fill the disk. The bytes are checked even
+    /// when the store already holds the blob, so `Ok` always means `reader` held the blob `expected` names.
+    pub fn put_verified(
         &self,
         reader: &mut dyn Read,
         expected: &Digest,
         size: Option<u64>,
         limit: u64,
     ) -> Result<()> {
-        if self.has_blob(expected) {
-            return Ok(());
-        }
         let tmp = self.tmp_path("blob");
         let outcome = (|| {
             let mut out = File::create(&tmp)?;
