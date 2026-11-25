@@ -293,6 +293,13 @@ pub trait HoldLauncher: Send + Sync {
         false
     }
 
+    /// True only for a launcher whose relay agent serves the `datagram_ingress` class
+    /// (`fastenv-relay-carries-quic-into-a-job`). The default is `false`: the server then advertises no
+    /// such endpoint and refuses a spec that names one as unsupported, by name.
+    fn serves_datagram_ingress(&self) -> bool {
+        false
+    }
+
     /// True only for a launcher that puts each `JobDelivery::files` entry at its path, with its mode,
     /// read-only inside the job. The default is `false`, and the server refuses a spec that sets
     /// `files` by name.

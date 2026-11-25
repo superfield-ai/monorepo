@@ -1099,7 +1099,11 @@ impl Server {
             ingress_endpoints: cfg
                 .relay
                 .as_ref()
-                .map(|t| t.ingress_names())
+                .map(|t| {
+                    let mut names = t.ingress_names();
+                    names.retain(|n| admit_ingress_class(Some(t), n, launcher.as_ref()).is_ok());
+                    names
+                })
                 .unwrap_or_default(),
             health_endpoints: cfg.relay.as_ref().map(|t| t.health()).unwrap_or_default(),
             disk: Some(match cfg.storage {
@@ -1967,6 +1971,13 @@ impl Server {
         admitted: Option<&AdmittedAuthority>,
         env: &Envelope,
     ) -> Value {
+        // An endpoint the table declares and this launcher cannot serve is not advertised. It is
+        // refused here as unsupported, by name, before the shared rule would call it undeclared.
+        if let Mutation::Create { spec } | Mutation::Replace { spec } = &env.body {
+            if let Err(r) = self.admit_ingress_classes(spec) {
+                return refusal_reply(&r);
+            }
+        }
         // The shared admission rule runs first, in the server as in the client,
         // so an unadvertised operation, tier, profile, mode or endpoint is
         // refused by field before any side effect.
@@ -2503,6 +2514,13 @@ impl Server {
 
     // ---- the bounded TCP relay ---------------------------------------------
 
+    /// Every `network.ingress` name of `spec` is one this launcher's relay agent can serve.
+    fn admit_ingress_classes(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        spec.network.ingress.iter().try_for_each(|name| {
+            admit_ingress_class(self.cfg.relay.as_deref(), name, self.launcher.as_ref())
+        })
+    }
+
     /// Make every pair this incarnation's spec is granted, charged to the
     /// ledger, before the launcher starts the job. `Ok(None)` is a daemon with
     /// no relay table, or a spec that named no endpoint: the job gets loopback
@@ -2527,6 +2545,9 @@ impl Server {
             }
             return Ok(None);
         };
+        // Asked again at prepare: a spec journaled under a newer launcher gets no pair from an
+        // older one.
+        self.admit_ingress_classes(spec)?;
         let mut granted: Vec<String> = spec.network.egress.clone();
         granted.extend(spec.network.ingress.iter().cloned());
         // Readiness is the daemon's own, so the health endpoints are granted
@@ -4544,6 +4565,28 @@ pub const DEFAULT_FILE_MODE: u32 = 0o400;
 /// The top-level directories a delivered file may not name. The launcher mounts `/proc`, `/dev` and
 /// `/tmp` after the files, which would hide a file there, and `/sys` is never the job's.
 const FILE_PATH_RESERVED: [&str; 4] = ["proc", "sys", "dev", "tmp"];
+
+/// A `datagram_ingress` endpoint needs a relay agent that serves the class, which a launcher says by
+/// listing `relay-datagram-ingress`. Any other name passes: the shared admission rule judges it.
+fn admit_ingress_class(
+    table: Option<&relay::Declarations>,
+    name: &str,
+    launcher: &dyn HoldLauncher,
+) -> Result<(), Refusal> {
+    let class = table.and_then(|t| t.get(name)).map(|d| d.class);
+    if class == Some(relay::Class::DatagramIngress) && !launcher.serves_datagram_ingress() {
+        return Err(Refusal::new(
+            "network.ingress",
+            &format!(
+                "endpoint {name:?} is unsupported: it is a datagram_ingress endpoint and launcher {} \
+                 does not list relay-datagram-ingress",
+                launcher.name()
+            ),
+            Some("relay-datagram-ingress"),
+        ));
+    }
+    Ok(())
+}
 
 /// Refuse, by field and before any side effect, an `env` or `files` this daemon's launcher cannot
 /// deliver, and an entry no launcher could deliver as asked. `incarnation_env` is refused by
