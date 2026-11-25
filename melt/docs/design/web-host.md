@@ -46,7 +46,7 @@ Two kinds of answer come from melt-http before the host sees the request, and ca
 
 ## Forwarding
 
-`/api` and everything under `/api/`, for `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, goes to the upstream with the same method, path and query. Other methods get 405. Bodies stream in both directions. Request headers pass unchanged except `Host` and the hop-by-hop set (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and any header `Connection` names). The TCP peer is appended to `X-Forwarded-For`. melt-http's client sets `traceparent` and `x-request-id`.
+`/api` and everything under `/api/`, for `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, goes to the upstream with the same method, path and query. Other methods get 405. A path that is not canonical, such as `/api/items/`, never reaches the upstream: melt-http answers it 404. Bodies stream in both directions. Request headers pass unchanged except `Host` and the hop-by-hop set (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and any header `Connection` names). The TCP peer is appended to `X-Forwarded-For`. melt-http's client sets `traceparent` and `x-request-id`.
 
 The answer's status, headers and body come back unchanged, hop-by-hop headers dropped. `Set-Cookie` stays. The host adds no policy and no cache header. melt-http's server sets its own `traceparent` and `x-request-id` on every answer, these included. When the upstream gives no answer head within 30 seconds, or cannot be reached, the host answers 502 with `{"error": "the web host could not reach the API"}`. The 30 seconds include sending the request body.
 

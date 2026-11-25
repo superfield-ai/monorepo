@@ -841,6 +841,7 @@ fn a_wrong_command_line_exits_2() {
         "http://u@api:1",
         "http://api:1/v1",
         "api:1",
+        "http://api",
     ] {
         let mut line = good.clone();
         let at = line.iter().position(|a| a == "--api-upstream").unwrap();

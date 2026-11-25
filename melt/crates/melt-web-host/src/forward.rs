@@ -35,6 +35,7 @@ impl Upstream {
         let plain = uri.scheme_str() == Some("http")
             && !authority.contains('@')
             && uri.host().is_some_and(|h| !h.is_empty())
+            && uri.port_u16().is_some()
             && matches!(uri.path(), "" | "/")
             && uri.query().is_none()
             && !url.contains('#');
