@@ -84,6 +84,16 @@ pub struct Repo {
     inner: gix::Repository,
 }
 
+impl Repo {
+    /// Every `Repo` is built here. Sharp reads each object under its own id, so
+    /// replace refs (`refs/replace/`) are never applied: a copy or a push must
+    /// carry the bytes that hash to the id it names (`docs/git-interop.md`).
+    fn new(mut inner: gix::Repository) -> Self {
+        inner.objects.ignore_replacements = true;
+        Repo { inner }
+    }
+}
+
 /// One entry of a tree listing.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TreeEntry {
@@ -220,16 +230,14 @@ pub fn open(path: Option<&Path>) -> Result<Repo, SharpError> {
         Some(p) => gix::open(p).map_err(g)?,
         None => gix::discover(".").map_err(g)?,
     };
-    Ok(Repo { inner })
+    Ok(Repo::new(inner))
 }
 
 /// Discover the repository that contains `path`, walking up from it the way
 /// `open(None)` walks up from the current directory. A directory inside a
 /// work tree opens its repository; a path outside any repository is an error.
 pub fn discover(path: &Path) -> Result<Repo, SharpError> {
-    Ok(Repo {
-        inner: gix::discover(path).map_err(g)?,
-    })
+    Ok(Repo::new(gix::discover(path).map_err(g)?))
 }
 
 impl Repo {
@@ -1556,8 +1564,7 @@ mod tests {
 /// Create an empty bare repository at `path` and open it. Used by tests and
 /// by callers that need a scratch object store.
 pub fn init_bare(path: &Path) -> Result<Repo, SharpError> {
-    let inner = gix::init_bare(path).map_err(g)?;
-    Ok(Repo { inner })
+    Ok(Repo::new(gix::init_bare(path).map_err(g)?))
 }
 
 // ── Appended by the mono verb (§11) ─────────────────────────────────────────
@@ -1661,7 +1668,7 @@ pub fn local_repo_path(url: &str) -> Option<PathBuf> {
 
 fn open_local_remote(path: &Path) -> Result<Repo, SharpError> {
     gix::open(path)
-        .map(|inner| Repo { inner })
+        .map(Repo::new)
         .map_err(|e| SharpError::RepoNotFound(format!("{}: {e}", path.display())))
 }
 
@@ -1984,8 +1991,7 @@ pub fn clone_bare(url: &str, dest: &Path) -> Result<(Repo, Transfer), SharpError
     }
     if let Some(path) = local_repo_path(url) {
         let src = open_local_remote(&path)?;
-        let inner = gix::init_bare(dest).map_err(g)?;
-        let dst = Repo { inner };
+        let dst = Repo::new(gix::init_bare(dest).map_err(g)?);
         write_remote_config(&dst, "origin", url)?;
         let heads = list_refs(&src, "refs/heads/")?;
         let tags = list_refs_direct(&src, "refs/tags/")?;
@@ -2048,7 +2054,7 @@ pub fn clone_bare(url: &str, dest: &Path) -> Result<(Repo, Transfer), SharpError
     let (inner, outcome) = prepare
         .fetch_only(gix::progress::Discard, &interrupt)
         .map_err(g)?;
-    let repo = Repo { inner };
+    let repo = Repo::new(inner);
     let (objects, updates) = fetch_updates(&HashMap::new(), &outcome);
     Ok((
         repo,

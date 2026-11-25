@@ -1,0 +1,27 @@
+# The lowest version of a crate the dependency audit gate accepts (scripts/check-cargo-audit.py).
+#
+# cargo audit sees only what the RustSec database at ci/advisory-db.rev holds. A floor covers an advisory it cannot
+# see: one published only on GitHub, or one RustSec added after the pinned revision. The gate fails when a lockfile it
+# audits holds `crate` below `patched`, and names the advisories. A floor never accepts or hides a finding. A floor
+# for a crate no audited lockfile holds fails the gate too, so a misspelled name cannot pass.
+#
+# From the open GitHub alerts of 25 November 2026 (workspace-dependency-advisories-cleared).
+
+# GHSA-m665-v7pm-7grj (critical) is patched in 9.0.5, the others in 9.0.0. RustSec added them on 17 November 2026
+# as RUSTSEC-2026-0545 to 0548.
+[[floor]]
+crate = "zip"
+patched = "9.0.5"
+advisories = ["GHSA-m665-v7pm-7grj", "GHSA-hjqx-j4rw-g7xv", "GHSA-9hj8-73fh-9963", "GHSA-q7v9-x93c-xqv3", "GHSA-8hxf-qr8p-62x4"]
+
+# Not in RustSec.
+[[floor]]
+crate = "gix"
+patched = "0.90.0"
+advisories = ["GHSA-q54r-jf2p-rfr2"]
+
+# Not in RustSec.
+[[floor]]
+crate = "gix-packetline"
+patched = "0.21.5"
+advisories = ["GHSA-2vh6-hw4j-32ww"]

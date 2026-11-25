@@ -262,9 +262,10 @@ check bash ci/check-wham-excluded.sh --selftest
 check bash ci/check-wham-excluded.sh
 
 step "dependency audit"
-# cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
-# pins. It reads the lockfile only, so it runs in every mode. A missing or stale database, an expired
-# or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
+# cargo audit on both audited lockfiles, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
+# pins. It reads lockfiles only, so it runs in every mode. A missing or stale database, an expired
+# or unused entry in ci/cargo-audit-ignore.toml, any unreviewed advisory, and a crate below its floor in
+# ci/advisory-floors.toml fail.
 check python3 scripts/check-cargo-audit.py --selftest
 check python3 scripts/check-cargo-audit.py
 # melt-auth's bought passkey verifier keeps the filters it was chosen by: no OpenSSL, native-tls,
