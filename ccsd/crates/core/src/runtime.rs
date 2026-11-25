@@ -61,6 +61,7 @@ use crate::audit::{
     OUTCOME_ALLOWED, OUTCOME_DENIED_BASE,
 };
 use crate::journal::{self, CloseReason, Durability, Event, Journal, JournalError, SessionRecord};
+use crate::keys::KeyStore;
 use crate::latch::{Latch, LatchRecord, Scope};
 use crate::policy::{self, Denial, Mode, Policy, PolicyError};
 use crate::seal::DynSeal;
@@ -951,6 +952,8 @@ struct AuditState {
 struct Inner {
     cfg: Config,
     journal: Journal,
+    /// The key stores that hold this store's code-signing keys (ADR 0040).
+    key_stores: Vec<KeyStore>,
     /// Set while a broker call holds the lock ([`Runtime::deferred`]): its
     /// records are written, and made durable after the lock is let go.
     defer_sync: bool,
@@ -1348,6 +1351,7 @@ impl Runtime {
         let mut inner = Inner {
             cfg,
             journal,
+            key_stores: Vec::new(),
             defer_sync: false,
             latch: Some(latch),
             state: State::Normal,
@@ -1478,6 +1482,7 @@ impl Runtime {
         let mut inner = Inner {
             cfg,
             journal,
+            key_stores: Vec::new(),
             defer_sync: false,
             latch,
             state: if reconcile {

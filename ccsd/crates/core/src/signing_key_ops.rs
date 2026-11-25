@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::journal::{VAULT_IMPORT, VAULT_RETIRE};
-use crate::keys::{random_signing_key, KeyStore};
+use crate::keys::random_signing_key;
 use crate::signing_keys::{self, SigningKeyFault, TIER};
 use crate::typed_sign::{AuditRefused, ReleaseAudit};
 use ccsd_protocol::{KeyId, PUBLIC_KEY_LEN};
@@ -49,6 +49,34 @@ impl Inner {
         Ok(())
     }
 
+    /// Remembers `keys` as a holder of this store's code-signing keys.
+    fn hold_key_store(&mut self, keys: &KeyStore) {
+        if !self.key_stores.iter().any(|k| k.same_keys(keys)) {
+            self.key_stores.push(keys.share());
+        }
+    }
+
+    /// Drops every code-signing key from memory. A migration erase calls it:
+    /// the vault that held them is gone.
+    pub(super) fn unload_signing_keys(&self) {
+        self.key_stores
+            .iter()
+            .for_each(KeyStore::unload_all_code_signing);
+    }
+
+    /// Refuses the key `id` when any active vault entry already holds it,
+    /// loaded or not: two names for one key would stop the next start.
+    fn require_new_key(&self, id: &KeyId) -> Result<(), Refusal> {
+        let vault = self.vault.as_ref().expect("checked");
+        for entry in vault.signing_keys() {
+            let held = open_key(self, &entry.path)?;
+            if signing_keys::key_id(&crate::keys::public_key(&held)) == *id {
+                return Err(sf(SigningKeyFault::KeyAlreadyHeld));
+            }
+        }
+        Ok(())
+    }
+
     /// Commits the new key `key` under `name`, then loads it.
     fn add_signing_key(
         &mut self,
@@ -71,9 +99,13 @@ impl Inner {
             return Err(sf(SigningKeyFault::NameTaken));
         }
         let id = signing_keys::key_id(&crate::keys::public_key(&key));
+        self.require_new_key(&id)?;
+        // A workload key under the same ID: never overwritten.
         if keys.holds(&id) {
             return Err(sf(SigningKeyFault::KeyAlreadyHeld));
         }
+        self.hold_key_store(keys);
+        let vault = self.vault.as_ref().expect("checked");
         let now = self.now()?;
         let scalar = Zeroizing::new(key.to_bytes());
         let (next, _) = vault
@@ -146,6 +178,7 @@ impl Runtime {
     /// error: nothing is served with a pinned key missing. Returns the count.
     pub fn load_signing_keys(&self, keys: &KeyStore) -> Result<usize, Refusal> {
         let mut g = self.guard()?;
+        g.hold_key_store(keys);
         // No vault, or an erased shard: there is no key to load.
         if g.vault.is_none() {
             return Ok(0);
@@ -246,7 +279,14 @@ impl Runtime {
         let out = g.signing_key_admin(uid).and_then(|()| {
             let path = signing_keys::vault_path(name).map_err(sf)?;
             g.vault_ready()?;
-            let detail = change_detail(&open_key(&g, &path)?);
+            let key = open_key(&g, &path)?;
+            let detail = change_detail(&key);
+            let owner_uid = g
+                .vault
+                .as_ref()
+                .and_then(|v| v.signing_key(&path))
+                .map(|e| e.owner_uid)
+                .ok_or(sf(SigningKeyFault::NoSuchKey))?;
             let now = g.now()?;
             let next = g
                 .vault
@@ -256,7 +296,7 @@ impl Runtime {
                 .map_err(vf)?;
             // Unloaded first: a commit that stops half way signs nothing.
             keys.unload_code_signing(name);
-            g.commit_vault_detail(
+            let committed = g.commit_vault_detail(
                 next,
                 VAULT_RETIRE,
                 AuditAction::SigningKeyChange,
@@ -264,7 +304,15 @@ impl Runtime {
                 OUTCOME_ALLOWED,
                 now,
                 detail,
-            )
+            );
+            // Nothing was journaled, so the vault still holds the key: load it
+            // again. A poisoned vault means the journal took the delete.
+            if committed.is_err() && !g.vault_poisoned {
+                let id = signing_keys::key_id(&crate::keys::public_key(&key));
+                keys.load_code_signing(id, owner_uid, name, key)
+                    .map_err(|_| Refusal::Unavailable)?;
+            }
+            committed
         });
         g.audited_change(uid, out)
     }
@@ -285,13 +333,24 @@ impl ReleaseAudit for Runtime {
             .map_err(|r| AuditRefused::Runtime(r.code()))
     }
 
-    fn accepted(&self, uid: u32, manifest: [u8; 32]) -> Result<(), AuditRefused> {
+    fn accepted(
+        &self,
+        uid: u32,
+        manifest: [u8; 32],
+        sign: &mut dyn FnMut(),
+    ) -> Result<(), AuditRefused> {
         let mut g = self.guard().map_err(|r| AuditRefused::Runtime(r.code()))?;
         // Checked again under the lock that writes the record.
         g.release_admit(uid)
             .map_err(|r| AuditRefused::Runtime(r.code()))?;
         g.release_record(uid, OUTCOME_ALLOWED, manifest)
-            .map_err(|_| AuditRefused::Unwritten)
+            .map_err(|_| AuditRefused::Unwritten)?;
+        // Signed under the same lock, so no denial or stop returns between the
+        // record and the signature. Lock order is the runtime, then the key
+        // store, as in every key change. `sign` never calls the runtime.
+        sign();
+        drop(g);
+        Ok(())
     }
 
     fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]) {

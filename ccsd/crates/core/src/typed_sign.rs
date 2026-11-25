@@ -176,8 +176,16 @@ impl From<AuditRefused> for TypedSignFault {
 pub trait ReleaseAudit {
     /// Whether core may sign for `uid` now. Writes nothing.
     fn admit(&self, uid: u32) -> Result<(), AuditRefused>;
-    /// Durably records an accepted signature before it is made.
-    fn accepted(&self, uid: u32, manifest: [u8; 32]) -> Result<(), AuditRefused>;
+    /// Durably records an accepted signature, then runs `sign`, which makes
+    /// it. No denial or emergency stop returns between the two. `sign` does
+    /// not run when the record is refused, and must not call back into this
+    /// trait.
+    fn accepted(
+        &self,
+        uid: u32,
+        manifest: [u8; 32],
+        sign: &mut dyn FnMut(),
+    ) -> Result<(), AuditRefused>;
     /// Records a refusal with its `RuntimeRefused` code, where possible.
     fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]);
 }
@@ -412,8 +420,12 @@ impl TypedSigner {
             .lock()
             .unwrap()
             .reserve(&req.key_id, req.nonce, policy.budget_per_key)?;
-        audit.accepted(uid, Sha256::digest(req.payload).into())?;
-        keys.sign_release_manifest(uid, &req.key_id, req.format, req.payload)
+        let mut signature = None;
+        audit.accepted(uid, Sha256::digest(req.payload).into(), &mut || {
+            signature = Some(keys.sign_release_manifest(uid, &req.key_id, req.format, req.payload));
+        })?;
+        signature
+            .ok_or(TypedSignFault::Unavailable)?
             .map_err(TypedSignFault::Key)
     }
 

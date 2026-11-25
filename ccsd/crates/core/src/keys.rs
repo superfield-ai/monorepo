@@ -25,7 +25,7 @@
 //! release manifest. It does not count against the per-UID quota.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ccsd_protocol::{
     KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, RECOVERABLE_SIGNATURE_LEN, SIGNATURE_LEN, SIGN_DOMAIN,
@@ -79,7 +79,8 @@ struct Entry {
 /// In-memory key store.
 #[derive(Default)]
 pub struct KeyStore {
-    keys: Mutex<HashMap<KeyId, Entry>>,
+    /// Shared with the handles [`KeyStore::share`] gives out.
+    keys: Arc<Mutex<HashMap<KeyId, Entry>>>,
     /// Test-only: a delete keeps the key, the defeat run of ADR 0036.
     #[cfg(feature = "test-defeat-keep-workload-key")]
     keep_deleted: std::sync::atomic::AtomicBool,
@@ -163,6 +164,30 @@ impl KeyStore {
             },
         );
         Ok(public)
+    }
+
+    /// A second handle on the same keys. The runtime keeps one for each store
+    /// it loaded code-signing keys into, so a crypto-erase can unload them.
+    pub(crate) fn share(&self) -> KeyStore {
+        KeyStore {
+            keys: Arc::clone(&self.keys),
+            #[cfg(feature = "test-defeat-keep-workload-key")]
+            keep_deleted: Default::default(),
+        }
+    }
+
+    /// Whether `other` is a handle on the same keys.
+    pub(crate) fn same_keys(&self, other: &KeyStore) -> bool {
+        Arc::ptr_eq(&self.keys, &other.keys)
+    }
+
+    /// Drops every code-signing key. Each private key is zeroized on drop.
+    /// Workload keys stay.
+    pub(crate) fn unload_all_code_signing(&self) {
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|_, e| e.code_signing.is_none());
     }
 
     /// Whether any key is held under `id`.

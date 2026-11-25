@@ -1018,6 +1018,145 @@ mod release {
         st.verify_audit();
     }
 
+    /// The runtime's audit side, with a responder's denial sent while the
+    /// signature is being made.
+    struct DenyWhileSigning {
+        rt: Arc<Runtime>,
+        returned_first: std::sync::atomic::AtomicBool,
+        denial: std::sync::Mutex<Option<std::thread::JoinHandle<bool>>>,
+    }
+
+    impl ReleaseAudit for DenyWhileSigning {
+        fn admit(&self, uid: u32) -> Result<(), AuditRefused> {
+            self.rt.admit(uid)
+        }
+
+        fn accepted(
+            &self,
+            uid: u32,
+            manifest: [u8; 32],
+            sign: &mut dyn FnMut(),
+        ) -> Result<(), AuditRefused> {
+            self.rt.accepted(uid, manifest, &mut || {
+                let rt = Arc::clone(&self.rt);
+                let deny = std::thread::spawn(move || {
+                    rt.deny(ADMIN, crate::latch::Scope::Principal(UID)).is_ok()
+                });
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                self.returned_first
+                    .store(deny.is_finished(), std::sync::atomic::Ordering::SeqCst);
+                *self.denial.lock().unwrap() = Some(deny);
+                sign();
+            })
+        }
+
+        fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]) {
+            self.rt.refused(uid, code, manifest);
+        }
+    }
+
+    #[test]
+    fn no_denial_returns_between_the_accepted_record_and_the_signature() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let probe = DenyWhileSigning {
+            rt: Arc::clone(&st.rt),
+            returned_first: Default::default(),
+            denial: Default::default(),
+        };
+        let request = TypedRequest {
+            key_id: st.key,
+            format: FORMAT_MELT_RELEASE_MANIFEST,
+            nonce: v,
+            approved_digest: digest(GOLDEN),
+            payload: GOLDEN,
+        };
+        assert!(s
+            .sign_audited(&st.keys, UID, &request, Some(&probe))
+            .is_ok());
+        let deny = probe.denial.lock().unwrap().take().unwrap();
+        assert!(deny.join().unwrap(), "the denial itself works");
+        assert!(
+            !probe
+                .returned_first
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "a denial returned before the signature was made"
+        );
+        let after = st.sign(&s, v + 1, &at_version(v + 1)).unwrap_err();
+        assert_eq!(after.code(), Refusal::Denied.code());
+    }
+
+    fn pkcs8() -> p256::pkcs8::SecretDocument {
+        use p256::pkcs8::EncodePrivateKey;
+        crate::keys::random_signing_key()
+            .unwrap()
+            .to_pkcs8_der()
+            .unwrap()
+    }
+
+    /// The store opens and every signing key loads, as at a `ccsd` start.
+    fn reloads(st: Store) -> usize {
+        let Store { dir, rt, .. } = st;
+        drop(rt);
+        let (rt, _) = Runtime::open(config(dir.path())).unwrap();
+        rt.load_signing_keys(&KeyStore::default()).unwrap()
+    }
+
+    fn already_held() -> Refusal {
+        Refusal::SigningKey(crate::signing_keys::SigningKeyFault::KeyAlreadyHeld)
+    }
+
+    /// A key the vault holds and this process has not loaded, as one a shard
+    /// migration brought to a running daemon.
+    #[test]
+    fn a_key_in_the_vault_that_is_not_loaded_is_still_held_once() {
+        let st = Store::new();
+        let der = pkcs8();
+        st.rt
+            .signing_key_import(ADMIN, UID, "first", 1, der.as_bytes(), &st.keys)
+            .unwrap();
+        let unloaded = KeyStore::default();
+        assert_eq!(
+            st.rt
+                .signing_key_import(ADMIN, UID, "second", 1, der.as_bytes(), &unloaded),
+            Err(already_held())
+        );
+        assert_eq!(reloads(st), 2);
+    }
+
+    #[test]
+    fn a_delete_whose_commit_fails_keeps_the_key_loaded_and_held_once() {
+        let st = Store::new();
+        let der = pkcs8();
+        let (id, public) = st
+            .rt
+            .signing_key_import(ADMIN, UID, "first", 1, der.as_bytes(), &st.keys)
+            .unwrap();
+        // The new vault file cannot be written: nothing is journaled.
+        let blocked = st.dir.path().join(crate::vault::VAULT_NEW_FILE);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(st.rt.signing_key_delete(ADMIN, "first", &st.keys).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+
+        // The vault still holds it, so it is still loaded and still signs.
+        assert_eq!(
+            st.rt.signing_key_public(UID, "first", &st.keys),
+            Ok((id, public))
+        );
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let sig = st.request(&s, id, v, GOLDEN, digest(GOLDEN)).unwrap();
+        assert!(verifies(&public, GOLDEN, &sig));
+        assert_eq!(
+            st.rt
+                .signing_key_import(ADMIN, UID, "second", 1, der.as_bytes(), &st.keys),
+            Err(already_held())
+        );
+        st.verify_audit();
+        assert_eq!(reloads(st), 2);
+    }
+
     #[test]
     fn another_uid_cannot_sign_or_spend_a_version() {
         let st = Store::new();
