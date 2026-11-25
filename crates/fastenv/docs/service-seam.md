@@ -4742,4 +4742,5 @@ A planning probe of the same day also listed `/proc/<payload>/root`. The tests, 
 
 The boundary: a job is isolated from other jobs and from other host uids, and it is not isolated from processes of
 the uid that started it. The other-uid half follows from rules 2 to 4 and is not tested here, because this host has
-no second account to test it with. `fastenv doctor` prints the advisory `same_uid_job_boundary` on every host.
+no second account to test it with. The `fastenv doctor` verb and its advisory `same_uid_job_boundary` exist only in a build
+with the cargo feature `redesign-pending` ([architecture.md](architecture.md) section 13).
