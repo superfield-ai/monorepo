@@ -17,6 +17,7 @@ revision ci/advisory-db.rev pins. This script refuses, by name:
   - any advisory, or any unmaintained or unsound warning, that no entry ignores
   - a crate below its floor in ci/advisory-floors.toml, which covers the advisories the pinned database cannot see
   - a floor entry with no crate, no patched version, or no advisory, and a missing floor file
+  - a floor for a crate that no audited lockfile holds, so a misspelled name cannot pass
 
 It audits the lockfiles in LOCKS with one ignore list, and reports every lockfile's failures in one run.
 It reads only those lockfiles and needs no compile. cargo audit runs with --no-fetch and --no-yanked:
@@ -32,7 +33,9 @@ $XDG_CACHE_HOME/superfield/rustsec-advisory-db (default ~/.cache). On a develope
 
 Usage: check-cargo-audit.py [--selftest]
 """
+import contextlib
 import datetime
+import io
 import json
 import os
 import subprocess
@@ -245,9 +248,19 @@ def below_floor(lock_text, floors):
     return lines
 
 
-def check_cargo_audit(want):
+def check_floors_match(floors, lock_texts):
+    names = {p["name"] for text in lock_texts for p in tomllib.loads(text).get("package", [])}
+    for crate, _, _ in floors:
+        if crate not in names:
+            raise GateError(
+                f"{FLOORS_FILE} names crate {crate}, which no audited lockfile holds. Correct the name, or delete the "
+                f"floor of a removed crate."
+            )
+
+
+def check_cargo_audit(want, audit):
     try:
-        out = subprocess.run(["cargo", "audit", "--version"], capture_output=True, text=True)
+        out = audit(["cargo", "audit", "--version"], capture_output=True, text=True)
     except FileNotFoundError:
         raise GateError("cargo is not on PATH")
     if out.returncode != 0:
@@ -261,17 +274,23 @@ def audit_args(db, lock):
     return ["cargo", "audit", "--db", db, "--no-fetch", "--no-yanked", "--deny", "warnings", "--file", lock]
 
 
-def run(env, today):
-    check_cargo_audit(read_pin(VERSION_FILE))
+def run(env, today, audit=subprocess.run):
+    """Run the gate in the current directory. `audit` runs the cargo commands, so the selftest can stand in for them."""
+    check_cargo_audit(read_pin(VERSION_FILE), audit)
     db = database_path(env)
     committed = check_database(db, read_pin(REV_FILE), today)
     with open(IGNORE_FILE, encoding="utf-8") as fh:
         ignores = load_ignores(fh.read(), today)
     with open(FLOORS_FILE, encoding="utf-8") as fh:
         floors = load_floors(fh.read())
+    lock_texts = {}
+    for lock in LOCKS:
+        with open(lock, encoding="utf-8") as fh:
+            lock_texts[lock] = fh.read()
+    check_floors_match(floors, lock_texts.values())
     reports = []
     for lock in LOCKS:
-        out = subprocess.run(audit_args(db, lock) + ["--json"], capture_output=True, text=True)
+        out = audit(audit_args(db, lock) + ["--json"], capture_output=True, text=True)
         try:
             reports.append(findings(json.loads(out.stdout)))
         except json.JSONDecodeError:
@@ -281,18 +300,62 @@ def run(env, today):
           f"{len(floors)} version floors", flush=True)
     failures = []
     for lock in LOCKS:
-        with open(lock, encoding="utf-8") as fh:
-            failures += [f"{lock}: {line}" for line in below_floor(fh.read(), floors)]
+        failures += [f"{lock}: {line}" for line in below_floor(lock_texts[lock], floors)]
         args = audit_args(db, lock)
         for ident in sorted(ignores):
             args += ["--ignore", ident]
-        if subprocess.run(args).returncode != 0:
+        if audit(args).returncode != 0:
             failures.append(
                 f"{lock}: cargo audit found an advisory that no reviewed entry ignores. Upgrade the crate, or add an "
                 f"entry to {IGNORE_FILE} with a reason and a review date."
             )
     if failures:
         raise GateError("\n  ".join(failures))
+
+
+def selftest_run(today, floor, lock, refused):
+    """Run the whole gate on a scratch tree with a stand-in for cargo audit, so the floors stay wired into it."""
+
+    def audit(args, **_):
+        report = '{"vulnerabilities": {"list": []}, "warnings": {}}'
+        return subprocess.CompletedProcess(args, 0, "cargo-audit 1.0.0" if "--version" in args else report, "")
+
+    here = os.getcwd()
+    with tempfile.TemporaryDirectory() as tree:
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t", GIT_COMMITTER_DATE=f"{today}T00:00:00+00:00",
+                   GIT_AUTHOR_DATE=f"{today}T00:00:00+00:00", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        db = os.path.join(tree, "db")
+        os.makedirs(os.path.join(db, "crates"))
+        for cmd in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "db"]):
+            subprocess.run(["git", "-C", db, *cmd], check=True, env=env)
+        rev = git(db, "rev-parse", "HEAD")
+
+        def write(path, text):
+            full = os.path.join(tree, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        write(VERSION_FILE, "1.0.0\n")
+        write(REV_FILE, rev + "\n")
+        write(IGNORE_FILE, "")
+        write(FLOORS_FILE, floor)
+        os.chdir(tree)
+        try:
+            for old in LOCKS:
+                for path in LOCKS:
+                    write(path, lock("7.2.0" if path == old else "9.8.2"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    refused(lambda: run({"CARGO_AUDIT_DB": db}, today, audit), f"{old}: zip 7.2.0 is below 9.0.5")
+            for path in LOCKS:
+                write(path, lock("9.8.2"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                run({"CARGO_AUDIT_DB": db}, today, audit)
+            write(FLOORS_FILE, floor.replace('"zip"', '"zpi"'))
+            refused(lambda: run({"CARGO_AUDIT_DB": db}, today, audit), "names crate zpi, which no")
+        finally:
+            os.chdir(here)
 
 
 def selftest():
@@ -381,12 +444,16 @@ def selftest():
         refused(lambda: check_database(db, rev, datetime.date(2026, 11, 1)), "is stale")
         refused(lambda: check_database(db, "f" * 40, today), "but ci/advisory-db.rev pins")
 
+    refused(lambda: check_floors_match([("zpi", "9.0.5", ("GHSA-a",))], [lock("9.8.2")]), "names crate zpi, which no")
+    check_floors_match(floors, [lock("1.0.0", name="other"), lock("9.8.2")])
+    selftest_run(today, floor, lock, refused)
+
     assert database_path({"CARGO_AUDIT_DB": "/x"}) == "/x"
     assert "--no-fetch" in audit_args("/x", "l") and "warnings" in audit_args("/x", "l")
     assert audit_args("/x", "some.lock")[-2:] == ["--file", "some.lock"]
     print("SELFTEST PASS  the audit gate refuses an expired, incomplete, unused, or far ignore entry, a finding "
-          "at a version its entry does not list, a crate below its floor, and a missing, unpinned, or stale "
-          "advisory database.")
+          "at a version its entry does not list, a crate below its floor in any audited lockfile, a floor for a "
+          "crate no lockfile holds, and a missing, unpinned, or stale advisory database.")
 
 
 if __name__ == "__main__":

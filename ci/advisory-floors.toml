@@ -2,7 +2,8 @@
 #
 # cargo audit sees only what the RustSec database at ci/advisory-db.rev holds. A floor covers an advisory it cannot
 # see: one published only on GitHub, or one RustSec added after the pinned revision. The gate fails when a lockfile it
-# audits holds `crate` below `patched`, and names the advisories. A floor never accepts or hides a finding.
+# audits holds `crate` below `patched`, and names the advisories. A floor never accepts or hides a finding. A floor
+# for a crate no audited lockfile holds fails the gate too, so a misspelled name cannot pass.
 #
 # From the open GitHub alerts of 25 November 2026 (workspace-dependency-advisories-cleared).
 
