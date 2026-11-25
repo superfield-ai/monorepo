@@ -10,8 +10,7 @@
 //! FIXTURE: the SVID source is a file (it stands in for the SPIFFE Workload
 //! API). A gateway socket stands in for one gateway identity.
 //!
-//! ONE UID: every process here runs as this test's UID. The probe below records
-//! whether `sudo -n` could run a command as another user. It was not used.
+//! ONE UID, by design: every process here runs as this test's UID.
 //!
 //! NOT PROVEN: a real gateway, mTLS, the SPIFFE Workload API, X.509-SVID
 //! validation, core's own accept loop admitting an envelope, a real two-host
@@ -400,16 +399,4 @@ fn removing_a_gateway_identity_from_the_trust_list_stops_its_next_request() {
     fx.set_config(&std_cfg());
     assert_eq!(fx.send(&mut a, CI, "t.example", 4000, ia), "ADMIT");
     fx.finish();
-}
-
-#[test]
-fn the_second_user_probe_is_recorded() {
-    let ok = Command::new("sudo")
-        .args(["-n", "-u", "nobody", "true"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    eprintln!("sudo -n could run a command as another user: {ok}; not used, the run is one UID");
 }

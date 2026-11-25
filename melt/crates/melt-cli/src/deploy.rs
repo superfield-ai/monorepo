@@ -3433,7 +3433,7 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy resume <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
     if let [sub, file, role] = args {
         if sub == "pg-supervise" {
             // The detached process `melt deploy` starts for a rotation broker (feature
@@ -3450,7 +3450,7 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         [sub, file]
             if matches!(
                 sub.as_str(),
-                "plan" | "status" | "stop" | "backup" | "backup-worker" | "scheduler"
+                "plan" | "status" | "stop" | "resume" | "backup" | "backup-worker" | "scheduler"
             ) =>
         {
             (sub.as_str(), file, None)
@@ -3471,6 +3471,11 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
             Ok((0, join(lines)))
         }
         "stop" => Ok((0, join(stop(&spec)?))),
+        "resume" => {
+            let disabled = std::env::var_os(pg_rotation::NO_RESUME).is_some_and(|v| v == "1");
+            let (code, lines) = pg_rotation::resume(&spec, disabled);
+            Ok((code, join(lines)))
+        }
         "restore" => {
             let r = snapshot::restore(&spec, label.unwrap_or_default())?;
             Ok((r.code, join(r.lines)))

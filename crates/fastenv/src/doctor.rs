@@ -12,6 +12,9 @@
 // Required (rootless core):
 //   - host grant
 //   - kernel version >= 5.10
+// Advisory, always printed (a property of the design, not of this host;
+// service-seam.md "The same-uid join of a job user namespace, pinned"):
+//   - same-uid job boundary
 // Advisory, never fail (a fork without overlayfs pays a full copy, H-9):
 //   - overlayfs in /proc/filesystems
 // Advisory, never fail (fastenv-ext-vm tier, redesign-pending; prd.md 0.2):
@@ -142,6 +145,23 @@ fn check_host_grant(env: &DoctorEnv) -> CheckResult {
             status: CheckStatus::Fail,
             message: r.to_string(),
         },
+    }
+}
+
+/// Key of the same-uid job boundary advisory.
+pub const SAME_UID_BOUNDARY_KEY: &str = "same_uid_job_boundary";
+
+/// Names the boundary fastenv does not keep (docs/engineering-strategy.md
+/// section 5, "FastEnv same-uid job namespace boundary"). It holds on every
+/// host, so it is always a warning and never changes the exit code.
+fn check_same_uid_job_boundary() -> CheckResult {
+    CheckResult {
+        key: SAME_UID_BOUNDARY_KEY.to_owned(),
+        status: CheckStatus::Warn,
+        message: "job isolation from same-uid host processes: none, because the invoking uid \
+                  owns the job user namespace; a process of that uid can join a job payload, \
+                  trace it and read its memory"
+            .to_owned(),
     }
 }
 
@@ -597,6 +617,7 @@ pub fn run_json(env: &DoctorEnv) -> Result<i32> {
 pub fn build_report(env: &DoctorEnv) -> DoctorReport {
     let checks = vec![
         check_host_grant(env),
+        check_same_uid_job_boundary(),
         advisory_for_vm_tier(check_kvm_device(env)),
         advisory_for_vm_tier(check_cpu_virt_flag(env)),
         advisory_for_vm_tier(check_unrestricted_guest(env)),
@@ -623,8 +644,10 @@ pub fn exit_code_for(checks: &[CheckResult]) -> i32 {
 }
 
 fn print_human(report: &DoctorReport) {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    write_human(report, &mut io::stdout().lock());
+}
+
+fn write_human(report: &DoctorReport, out: &mut impl Write) {
     for check in &report.checks {
         let icon = match check.status {
             CheckStatus::Pass => "✓",
@@ -748,6 +771,47 @@ pub mod tests {
             .message
             .starts_with("fastenv: refused: the fastenv host grant is missing on this host\n(uid_map write: EPERM)."));
         assert_eq!(exit_code_for(&report.checks), 1);
+    }
+
+    /// The advisory is in both outputs whether doctor passes or fails, and it
+    /// changes neither exit code.
+    #[test]
+    fn the_report_names_the_same_uid_job_boundary() {
+        let tmp = TempDir::new().unwrap();
+        let passing = mock_env_all_pass(tmp.path());
+        let failing = DoctorEnv {
+            grant_probe: || {
+                Err(crate::grant::Refusal::from_failure((
+                    crate::ns::Step::UidMapWrite,
+                    libc::EPERM,
+                )))
+            },
+            ..mock_env_all_pass(tmp.path())
+        };
+        for (env, exit) in [(passing, 0), (failing, 1)] {
+            let report = build_report(&env);
+            let mut human = Vec::new();
+            write_human(&report, &mut human);
+            let human = String::from_utf8(human).unwrap();
+            let json = serde_json::to_string_pretty(&report).unwrap();
+            for out in [&human, &json] {
+                assert!(
+                    out.contains("job isolation from same-uid host processes: none"),
+                    "{out}"
+                );
+                assert!(
+                    out.contains("the invoking uid owns the job user namespace"),
+                    "{out}"
+                );
+            }
+            let check = report
+                .checks
+                .iter()
+                .find(|c| c.key == SAME_UID_BOUNDARY_KEY)
+                .unwrap();
+            assert_eq!(check.status, CheckStatus::Warn);
+            assert_eq!(exit_code_for(&report.checks), exit);
+        }
     }
 
     /// The live probe and doctor agree on this host.

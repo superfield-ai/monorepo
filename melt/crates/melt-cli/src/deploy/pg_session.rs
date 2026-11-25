@@ -16,12 +16,20 @@
 //! The supervisor holds no secret. It sends the session id and the binding the deploy derived, and the broker
 //! still gets every password from core.
 //!
-//! Not built: a supervisor that survives a reboot (nothing restarts it, and `melt deploy status` says so by name),
-//! and a separate broker UID.
+//! A host restart ends it with every other deploy process. `melt deploy resume <spec>` is melt's startup path
+//! (feature `melt-pg-supervisor-survives-reboot`): for each declaration whose session record the deploy state still
+//! holds, it starts the supervisor again, and the supervisor starts the broker on a new session when the old one
+//! is gone. It provisions and deploys nothing. The status is `DEGRADED` while that restart is in progress, and
+//! `FAILED` by name when the supervisor cannot start or has no serving broker within the session bound.
+//! `melt deploy stop` removes the record, so a stopped broker stays stopped.
+//!
+//! Not built: something on the host that runs `melt deploy resume` at boot (melt installs no boot unit), and a
+//! separate broker UID.
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -31,8 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use melt_cred::ccsd::{CcsdClient, CcsdError};
 
 use super::pg_rotation::{
-    binding_of, launch, live_pid, pid_file, session_file, state_dir, PgRotationSpec,
-    BROKER_PROGRAM, SESSION_SECS,
+    binding_of, broker_pid, launch, session_file, state_dir, PgRotationSpec, SESSION_SECS,
 };
 use super::Spec;
 
@@ -76,16 +83,30 @@ fn status_file(spec: &Spec, d: &PgRotationSpec) -> PathBuf {
     state_dir(spec).join(format!("{}.status", d.role))
 }
 
-/// The pid of a running supervisor for `d`, read from its pid file and checked against its command line.
+/// The pid of a running supervisor for `d`, read from its pid file. After a reboot that pid may be any process, the
+/// supervisor of another declaration or deployment included, so it counts only when its command line is
+/// `pg-supervise <spec> <role>` and its standard error is this declaration's supervisor log.
 fn supervisor_pid(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
-    let file = supervisor_pid_file(spec, d);
-    let pid = live_pid(&file, "")?;
+    let pid = fs::read_to_string(supervisor_pid_file(spec, d))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .filter(|p| *p > 1)?;
     let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    // The command line ends with a NUL, so the last piece is empty.
     let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
-    args.iter().any(|a| *a == b"pg-supervise").then_some(pid)
+    let [.., sub, _spec, role, _] = args.as_slice() else {
+        return None;
+    };
+    if *sub != b"pg-supervise" || *role != d.role.as_bytes() {
+        return None;
+    }
+    let log = fs::metadata(supervisor_log(spec, d)).ok()?;
+    let stderr = fs::metadata(format!("/proc/{pid}/fd/2")).ok()?;
+    ((log.dev(), log.ino()) == (stderr.dev(), stderr.ino())).then_some(pid)
 }
 
-/// The state the supervisor last recorded: `ok`, `degraded` or `failed`, when, the last renewal, and why.
+/// The state last recorded: `ok`, `degraded` or `failed` by the supervisor, `restarting` or `restart_failed` by
+/// `melt deploy resume`. Also when, the last renewal, and why.
 #[derive(Debug, PartialEq, Eq)]
 struct Recorded {
     state: String,
@@ -106,6 +127,12 @@ fn parse_recorded(t: &str) -> Option<Recorded> {
         renewed: get("renewed")?.parse().ok()?,
         detail: get("detail").unwrap_or_default(),
     })
+}
+
+fn read_recorded(spec: &Spec, d: &PgRotationSpec) -> Option<Recorded> {
+    fs::read_to_string(status_file(spec, d))
+        .ok()
+        .and_then(|t| parse_recorded(&t))
 }
 
 fn write_status(spec: &Spec, d: &PgRotationSpec, state: &str, renewed: u64, detail: &str) {
@@ -185,23 +212,37 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
         .find(|d| d.role == role)
         .ok_or_else(|| format!("the spec declares no pg_rotation role {role}"))?;
     let (mut session, mut incarnation) = read_session(spec, d)?;
+    // `melt deploy resume` records `restarting` before it starts this process.
+    let before = read_recorded(spec, d).filter(|r| r.state == "restarting");
+    let mut restarting = before.is_some();
     let me = std::process::id();
     let _ = fs::write(supervisor_pid_file(spec, d), format!("{me}\n"));
-    // The deploy bound this session moments ago, so it has its whole bound left.
+    // The deploy bound this session moments ago, so it has its whole bound left. A restart has the same bound to
+    // get a serving broker before it counts as failed.
     let mut expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
-    let mut last_renewed = now_unix();
+    let mut last_renewed = before.map_or_else(now_unix, |r| r.renewed);
     let mut last_renew: Option<Instant> = None;
     let mut need_rebind = false;
     let mut child: Option<std::process::Child> = None;
     let mut reason = String::new();
-    write_status(spec, d, "ok", last_renewed, "session bound by this deploy");
+    if restarting {
+        write_status(
+            spec,
+            d,
+            "degraded",
+            last_renewed,
+            "restart in progress: the supervisor was started again from the deploy state and no session is confirmed yet",
+        );
+    } else {
+        write_status(spec, d, "ok", last_renewed, "session bound by this deploy");
+    }
     loop {
         if let Some(c) = child.as_mut() {
             if c.try_wait().is_ok_and(|s| s.is_some()) {
                 child = None;
             }
         }
-        if live_pid(&pid_file(spec, d), BROKER_PROGRAM).is_none() && !need_rebind {
+        if broker_pid(spec, d).is_none() && !need_rebind {
             need_rebind = true;
             reason = "the broker is not running".into();
         }
@@ -214,6 +255,7 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                         last_renew = Some(Instant::now());
                         expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
                         last_renewed = now_unix();
+                        restarting = false;
                         write_status(spec, d, "ok", last_renewed, "session renewed");
                     }
                     Renewal::Unreachable(e) => failure = Some(e),
@@ -232,6 +274,7 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                         expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
                         last_renewed = now_unix();
                         need_rebind = false;
+                        restarting = false;
                         write_status(
                             spec,
                             d,
@@ -244,6 +287,11 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                 }
             }
             if let Some(f) = failure {
+                let (failed, retrying) = if restarting {
+                    ("the restart failed: ", "restart in progress: ")
+                } else {
+                    ("", "")
+                };
                 if Instant::now() >= expiry {
                     // The session is past its bound, so the broker cannot serve. End it, so it is not a listener
                     // that only refuses, and say so.
@@ -254,7 +302,7 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                         "failed",
                         last_renewed,
                         &format!(
-                            "the session could not be renewed or rebound and the broker is stopped: {f}"
+                            "{failed}the session could not be renewed or rebound and the broker is stopped: {f}"
                         ),
                     );
                 } else {
@@ -263,7 +311,7 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                         d,
                         "degraded",
                         last_renewed,
-                        &format!("the session is not renewed, retrying: {f}"),
+                        &format!("{retrying}the session is not renewed, retrying: {f}"),
                     );
                 }
             }
@@ -298,15 +346,55 @@ pub(super) fn forget(spec: &Spec, d: &PgRotationSpec) {
     }
 }
 
+/// Holds `<role>.supervisor.lock` until dropped, so two commands never each start a supervisor.
+fn lock_start(spec: &Spec, d: &PgRotationSpec) -> Result<fs::File, String> {
+    let path = state_dir(spec).join(format!("{}.supervisor.lock", d.role));
+    let fail = |e: std::io::Error| format!("pg_rotation {}: {}: {e}", d.role, path.display());
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(fail)?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(fail(std::io::Error::last_os_error()));
+    }
+    Ok(f)
+}
+
+/// `melt deploy resume` for `d`: start the supervisor again from the deploy state. A declaration with no session
+/// record was never started by a deploy, or was stopped, and stays as it is. A restart that cannot happen is
+/// recorded, so `melt deploy status` names it.
+pub(super) fn resume(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<String>, String> {
+    if !session_file(spec, d).exists() {
+        return Ok(vec![format!(
+            "pg_rotation {}: nothing to resume, the deploy state holds no session (never deployed, or stopped)",
+            d.role
+        )]);
+    }
+    ensure_supervisor(spec, d, true).inspect_err(|e| {
+        let renewed = read_recorded(spec, d).map_or(0, |r| r.renewed);
+        write_status(spec, d, "restart_failed", renewed, e);
+    })
+}
+
 /// Start the supervisor for a broker this deploy started, unless one runs. A broker with no recorded session was
-/// started by hand, and is not this deploy's to renew: the line says so.
-pub(super) fn ensure_supervisor(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<String>, String> {
+/// started by hand, and is not this deploy's to renew: the line says so. `restart` is [`resume`]: the status says a
+/// restart is in progress until the supervisor reports.
+pub(super) fn ensure_supervisor(
+    spec: &Spec,
+    d: &PgRotationSpec,
+    restart: bool,
+) -> Result<Vec<String>, String> {
     if !session_file(spec, d).exists() {
         return Ok(vec![format!(
             "pg_rotation {}: the broker was not started by this deploy, so its session is not renewed",
             d.role
         )]);
     }
+    let _lock = lock_start(spec, d)?;
     if let Some(pid) = supervisor_pid(spec, d) {
         return Ok(vec![format!(
             "pg_rotation {}: session supervisor already runs (pid {pid})",
@@ -321,6 +409,19 @@ pub(super) fn ensure_supervisor(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<S
     })?;
     let exe = std::env::current_exe()
         .map_err(|e| format!("pg_rotation {}: cannot find melt: {e}", d.role))?;
+    if restart {
+        let renewed = read_recorded(spec, d).map_or(0, |r| r.renewed);
+        write_status(
+            spec,
+            d,
+            "restarting",
+            renewed,
+            "restart in progress: starting the session supervisor from the deploy state",
+        );
+    } else {
+        // An old report must not pass for the new supervisor's.
+        let _ = fs::remove_file(status_file(spec, d));
+    }
     let log = supervisor_log(spec, d);
     let stderr = fs::OpenOptions::new()
         .create(true)
@@ -355,7 +456,9 @@ pub(super) fn ensure_supervisor(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<S
                 fs::read_to_string(&log).unwrap_or_default().trim()
             ));
         }
-        if supervisor_pid(spec, d) == Some(pid as i32) && status_file(spec, d).exists() {
+        if supervisor_pid(spec, d) == Some(pid as i32)
+            && read_recorded(spec, d).is_some_and(|r| r.state != "restarting")
+        {
             break;
         }
         if Instant::now() > deadline {
@@ -380,25 +483,33 @@ pub(super) fn ensure_supervisor(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<S
 /// The `melt deploy status` line for `d`. A failure is named, never silent.
 pub(super) fn status_line(spec: &Spec, d: &PgRotationSpec) -> String {
     let role = &d.role;
-    let recorded = fs::read_to_string(status_file(spec, d))
-        .ok()
-        .and_then(|t| parse_recorded(&t));
-    let Some(r) = recorded else {
+    let Some(r) = read_recorded(spec, d) else {
         return if session_file(spec, d).exists() {
             format!("pg_rotation {role}: FAILED: no session status is recorded, so the broker's session is not known to be renewed")
         } else {
             format!("pg_rotation {role}: no session supervisor (the broker was not started by this deploy, or none runs)")
         };
     };
-    let Some(pid) = supervisor_pid(spec, d) else {
-        return format!(
-            "pg_rotation {role}: FAILED: the session supervisor is not running (it last recorded {} at unix {}: {}). The broker's session is no longer renewed, so it stops serving within {SESSION_SECS}s of the last renewal (unix {}). Run melt deploy again",
-            r.state, r.at, r.detail, r.renewed
-        );
-    };
     let stale = now_unix().saturating_sub(r.at);
+    let Some(pid) = supervisor_pid(spec, d) else {
+        return match r.state.as_str() {
+            // `melt deploy resume` is starting it now.
+            "restarting" if stale <= READY_TIMEOUT.as_secs() => format!(
+                "pg_rotation {role}: DEGRADED: {} (since unix {})",
+                r.detail, r.at
+            ),
+            "restart_failed" => format!(
+                "pg_rotation {role}: FAILED: the session supervisor restart failed at unix {}: {}",
+                r.at, r.detail
+            ),
+            _ => format!(
+                "pg_rotation {role}: FAILED: the session supervisor is not running (it last recorded {} at unix {}: {}). The broker's session is no longer renewed, so it stops serving within {SESSION_SECS}s of the last renewal (unix {}). Run melt deploy resume <spec.yaml>",
+                r.state, r.at, r.detail, r.renewed
+            ),
+        };
+    };
     match r.state.as_str() {
-        "ok" if stale > SESSION_SECS => format!(
+        "ok" | "degraded" if stale > SESSION_SECS => format!(
             "pg_rotation {role}: FAILED: the session supervisor (pid {pid}) has not reported for {stale}s, last at unix {}",
             r.at
         ),
@@ -411,7 +522,7 @@ pub(super) fn status_line(spec: &Spec, d: &PgRotationSpec) -> String {
             "pg_rotation {role}: broker serving, session renewed at unix {} by supervisor pid {pid} ({})",
             r.renewed, r.detail
         ),
-        "degraded" => format!(
+        "degraded" | "restarting" => format!(
             "pg_rotation {role}: DEGRADED: {} (supervisor pid {pid}, last renewed at unix {})",
             r.detail, r.renewed
         ),
@@ -440,6 +551,52 @@ mod tests {
         );
         assert_eq!(parse_recorded("state=ok\n"), None);
         assert_eq!(parse_recorded("state=ok\nat=x\nrenewed=1\n"), None);
+    }
+
+    #[test]
+    fn without_a_supervisor_a_fresh_restart_is_degraded_and_an_old_or_failed_one_is_failed() {
+        let root = std::env::temp_dir().join(format!("pgrot-status-{}", std::process::id()));
+        let text = format!(
+            "release: r1\nruntime: {{root: {root}, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    database: {{role: app_rw, name: appdb, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: /nonexistent/pgrot-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:5432'\n",
+            root = root.display(),
+            d = "0".repeat(64)
+        );
+        let spec = Spec::parse(&text).unwrap();
+        let d = &spec.pg_rotation[0];
+        fs::create_dir_all(state_dir(&spec)).unwrap();
+        // This test process is alive and is no supervisor, as a reused pid after a reboot is not.
+        fs::write(
+            supervisor_pid_file(&spec, d),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        assert_eq!(supervisor_pid(&spec, d), None);
+        let line = |state: &str, at: u64| {
+            fs::write(
+                status_file(&spec, d),
+                format!("state={state}\nat={at}\nrenewed=1\ndetail=why\n"),
+            )
+            .unwrap();
+            status_line(&spec, d)
+        };
+        let l = line("restarting", now_unix());
+        assert!(l.contains("DEGRADED: why"), "{l}");
+        let l = line("restarting", now_unix() - READY_TIMEOUT.as_secs() - 5);
+        assert!(
+            l.contains("FAILED: the session supervisor is not running"),
+            "{l}"
+        );
+        let l = line("restart_failed", now_unix());
+        assert!(
+            l.contains("FAILED: the session supervisor restart failed"),
+            "{l}"
+        );
+        let l = line("ok", now_unix());
+        assert!(
+            l.contains("FAILED: the session supervisor is not running"),
+            "{l}"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

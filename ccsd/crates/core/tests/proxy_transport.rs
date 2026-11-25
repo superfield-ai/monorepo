@@ -2408,7 +2408,7 @@ fn relay_to(proxy: SocketAddr, slots: u32) -> fastenv::relay::Pairs {
         incarnation: "inc-ccsd-proxy-relay".to_owned(),
         declarations: Arc::new(Declarations::load(decls).expect("the relay table")),
         granted: vec!["ccsd-proxy".to_owned()],
-        health: false,
+        health: None,
         expires_unix_ms: clock.now_ms() + 300_000,
         clock,
         resolver: Arc::new(SystemResolver),

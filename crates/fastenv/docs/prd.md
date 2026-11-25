@@ -98,15 +98,16 @@ overclaim; the narrowing is N-7 working as intended. N-1..N-6, N-8, N-9 stand.
 
 Does it breach a fastenv isolation (I) claim? Not for the job itself. I-5
 seccomp denies the JOB `mount`, `unshare`, and `setns`, so a job payload cannot
-run this route from inside; the finding is a separate same-uid host process. One
-open question for the launcher design, not a current claim: whether a RUNNING
-job's user namespace can be joined from outside by a same-uid process. The
-owner's 23 October 2026 non-escalation requirement already demands that nesting
-and delegation not widen authority; the launcher should own a job's user
-namespace with an id the invoking user cannot match so H-2a cannot be turned on
-a live job. The defeat run is
-`crates/fastenv/tests/grant_host.rs::grant_host_a_same_uid_process_joining_a_job_namespace`,
-outstanding on the protected grant runner
+run this route from inside; the finding is a separate same-uid host process.
+Whether a RUNNING job's user namespace can be joined from outside by a same-uid
+process was open here. It can: the invoking uid owns the job user namespace, so a
+job is isolated from other jobs and from other host uids, and it is not isolated
+from processes of the uid that started it. Owner decision, 2026-11-25, verbatim:
+"I'm not going to set a uidmap", then "you need to refactor whatever is asking
+for a second userid". No second user id is planned. The kernel rules and the
+measurement are in [service-seam.md](service-seam.md), "The same-uid join of a
+job user namespace, pinned". The pin is
+`crates/fastenv/tests/grant_host.rs::grant_host_a_same_uid_process_joining_a_job_namespace`
 ([redesign-architecture.md](redesign-architecture.md) section 7 item 11a).
 
 **Decided: no trusted local-only tier without the host grant, 25 October 2026.**
