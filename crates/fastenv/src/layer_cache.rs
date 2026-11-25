@@ -1220,9 +1220,34 @@ fn clean_rel(raw: &[u8]) -> Res<Vec<String>> {
     Ok(out)
 }
 
-/// A link target may climb with leading `..` only, never past the tree root,
-/// and never use `..` after a name. With that rule every link resolves inside
-/// the tree even when links chain, because no `..` is evaluated after a link.
+/// A deliberate fault for the defeat runs. `None` in every real use.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Refuse an absolute link target, as the cache did before it rewrote one.
+    RefuseAbsoluteLinks,
+}
+
+impl Defeat {
+    /// The grant-host defeat run drives the shipped `fastenv serve`, so it selects the fault by variable. Debug
+    /// builds only.
+    fn selected() -> Defeat {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("FASTENV_DEFEAT_REFUSE_ABSOLUTE_LINKS").is_some() {
+            return Defeat::RefuseAbsoluteLinks;
+        }
+        Defeat::None
+    }
+}
+
+/// The target to write for a link at an entry `parent_depth` directories deep. An absolute `/a/b` becomes `../`
+/// repeated `parent_depth` times then `a/b`: inside the job's pinned root, which is the tree, both name the same
+/// file, and on the host the relative one cannot leave the tree. A relative target is kept. The result then passes
+/// the one rule for every link: it may climb with leading `..` only, never past the tree root, and never use `..`
+/// after a name. With that rule every link resolves inside the tree even when links chain, because no `..` is
+/// evaluated after a link.
 fn check_link_target(raw: &[u8], parent_depth: usize) -> Res<String> {
     if raw.len() > MAX_PATH_BYTES || raw.is_empty() {
         return Err(CacheRefusal::UnsafePath("link target length".into()));
@@ -1232,8 +1257,15 @@ fn check_link_target(raw: &[u8], parent_depth: usize) -> Res<String> {
     }
     let s = std::str::from_utf8(raw)
         .map_err(|_| CacheRefusal::UnsafePath("non-UTF-8 link target".into()))?;
-    if s.starts_with('/') {
-        return Err(CacheRefusal::UnsafePath("absolute link target".into()));
+    let s = match s.strip_prefix('/') {
+        None => s.to_string(),
+        Some(_) if Defeat::selected() == Defeat::RefuseAbsoluteLinks => {
+            return Err(CacheRefusal::UnsafePath("absolute link target".into()));
+        }
+        Some(rest) => "../".repeat(parent_depth) + rest.trim_start_matches('/'),
+    };
+    if s.len() > MAX_PATH_BYTES {
+        return Err(CacheRefusal::UnsafePath("link target length".into()));
     }
     let (mut up, mut seen_name, mut parts) = (0usize, false, 0usize);
     for c in s.split('/') {
@@ -1255,7 +1287,7 @@ fn check_link_target(raw: &[u8], parent_depth: usize) -> Res<String> {
     if up + parts == 0 {
         return Err(CacheRefusal::UnsafePath("empty link target".into()));
     }
-    Ok(s.to_string())
+    Ok(s)
 }
 
 /// Remove what the layers below left at `rel`, keeping every path this layer

@@ -4951,6 +4951,7 @@ dependencies = [
  "melt-worker",
  "p256 0.14.0",
  "rcgen",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
