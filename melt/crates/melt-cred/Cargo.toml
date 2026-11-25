@@ -15,6 +15,11 @@ hkdf = "0.13.0"
 libc = "0.2"
 melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-lease = { version = "0.1.0", path = "../melt-lease" }
+# The signed bytes of a release manifest (`signed_bytes`), so the CCSD client's verifier and the web bundle's
+# verifier rebuild them from one definition. It holds no private key.
+melt-web-bundle = { version = "0.1.0", path = "../melt-web-bundle" }
+# `verify_release_manifest`: ES256 verification with a public key. Nothing here makes or holds a private key.
+p256 = { version = "0.14.0", features = ["ecdsa"] }
 sha2 = "0.11.0"
 subtle = "2.6.1"
 zeroize = "1.9.0"
@@ -25,5 +30,4 @@ blahaj = "0.6.0"
 builds = ["ccsd-core"]
 
 [dev-dependencies]
-p256 = { version = "0.14.0", features = ["ecdsa"] }
 tempfile = { workspace = true }

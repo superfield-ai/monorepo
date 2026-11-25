@@ -9,6 +9,9 @@
 //! `melt deploy` sends between a fastenv prepare and activate for the lower-security environment opt-in,
 //! and the watcher bind with a SCRAM verifier (`WatcherSessionBindScramVerifier`, wire type 75) that sets a Postgres
 //! admin role's verifier in a prepared job's environment at activation without the verifier reaching this process.
+//! It also signs a Melt release manifest with a durable code-signing key that never leaves CCSD
+//! (`SigningKeyPublic`, wire type 216, and `KeySignTyped` format 2, ccsd ADR 0040), and
+//! [`verify_release_manifest`] checks such a signature.
 //!
 //! Melt links `ccsd-protocol` for the wire format. That crate owns the framing, the message types, the
 //! error codes, and the deterministic CBOR codec. This module owns only the connection: the timeouts,
@@ -23,6 +26,10 @@
 //! The daemon closes the connection after any refusal, so this client does too.
 
 use ccsd_protocol::{read_frame, write_frame, Frame, Message, ReadError, RequestId};
+use melt_web_bundle::{signed_bytes, FORMAT_MELT_RELEASE_MANIFEST};
+use p256::ecdsa::signature::Verifier as _;
+use p256::ecdsa::{Signature, VerifyingKey};
+use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -30,7 +37,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-pub use ccsd_protocol::{KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN, SIGN_DOMAIN, VERSION};
+pub use ccsd_protocol::{
+    KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN, SIGN_DOMAIN, TYPED_SIGN_DOMAIN, VERSION,
+};
 
 /// Why the daemon refused a request. It is CCSD's own error code. A code outside CCSD's registry fails
 /// to decode, so it arrives as [`CcsdError::Protocol`].
@@ -180,6 +189,41 @@ impl CcsdClient {
         match self.call(request)? {
             Message::Signature(sig) => Ok(sig),
             _ => Err(protocol("KeySign did not get a Signature")),
+        }
+    }
+
+    /// The ID and public key of the durable code-signing key `name` (wire type 216, ccsd ADR 0040). CCSD answers
+    /// the key's owner UID and its administrators, and refuses anyone else as `Unauthorized`.
+    pub fn signing_key_public(&mut self, name: &str) -> Result<KeyInfo, CcsdError> {
+        let reply = self.call(Message::SigningKeyPublic {
+            name: name.to_string(),
+        })?;
+        key_info(reply)
+    }
+
+    /// Sign the release manifest `manifest`, release `version`, with the code-signing key `key_id` that this
+    /// process's UID owns (`KeySignTyped` format 2, ccsd ADR 0040). `manifest` is the exact bytes of the bundle's
+    /// `manifest.json`, and the approved digest is its SHA-256. CCSD signs [`TYPED_SIGN_DOMAIN`], the byte 2 and
+    /// the manifest, under its typed policy, and never signs a version equal to or below one the key has signed. A
+    /// refusal is `RuntimeRefused` with CCSD's code. Check the answer with [`verify_release_manifest`].
+    pub fn sign_release_manifest(
+        &mut self,
+        key_id: &KeyId,
+        version: u64,
+        manifest: &[u8],
+    ) -> Result<[u8; SIGNATURE_LEN], CcsdError> {
+        if manifest.len() > MAX_MESSAGE_LEN {
+            return Err(CcsdError::MessageTooLong);
+        }
+        match self.call(Message::KeySignTyped {
+            key_id: *key_id,
+            format: FORMAT_MELT_RELEASE_MANIFEST,
+            nonce: version,
+            approved_digest: Sha256::digest(manifest).into(),
+            payload: manifest.to_vec(),
+        })? {
+            Message::Signature(sig) => Ok(sig),
+            _ => Err(protocol("KeySignTyped did not get a Signature")),
         }
     }
 
@@ -471,6 +515,24 @@ impl CcsdClient {
         let reply = read_reply(stream)?;
         answer(&request.request_id, reply)
     }
+}
+
+/// Whether `signature` is a low-S ES256 signature of the release manifest `manifest` by `public_key`, the 65-byte
+/// SEC1 point CCSD answers. The signed bytes are [`melt_web_bundle::signed_bytes`], the same the web bundle's own
+/// verifier rebuilds. It checks the signature only: parse the manifest before trusting a field of it.
+pub fn verify_release_manifest(
+    public_key: &[u8; PUBLIC_KEY_LEN],
+    manifest: &[u8],
+    signature: &[u8; SIGNATURE_LEN],
+) -> bool {
+    let (Ok(key), Ok(signature)) = (
+        VerifyingKey::from_sec1_bytes(public_key),
+        Signature::from_slice(signature),
+    ) else {
+        return false;
+    };
+    // A high S is the second encoding of one signature. CCSD never makes one.
+    signature.normalize_s() == signature && key.verify(&signed_bytes(manifest), &signature).is_ok()
 }
 
 fn bind_scram_verifier(

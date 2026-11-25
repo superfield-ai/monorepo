@@ -7,10 +7,16 @@
 //! ([`KeyStore::sign_with_domain`]), so the private key never leaves
 //! [`crate::keys`].
 //!
-//! One format is accepted: [`FORMAT_EVM_TRANSFER_1559`], an EIP-1559 (type 2)
-//! native-value transfer with empty calldata, an empty access list and a
-//! 20-byte destination. Contract creation, calldata and every other format
-//! are refused ([`TypedSignFault::UnknownFormat`], [`TypedSignFault::NotATransfer`]).
+//! Two formats are accepted. [`FORMAT_EVM_TRANSFER_1559`] is an EIP-1559
+//! (type 2) native-value transfer with empty calldata, an empty access list and
+//! a 20-byte destination, signed by a workload key. Contract creation,
+//! calldata and every other transaction are refused
+//! ([`TypedSignFault::NotATransfer`]). [`FORMAT_MELT_RELEASE_MANIFEST`] (ADR
+//! 0040) is a canonical release manifest ([`crate::release_manifest`]), signed
+//! by a durable code-signing key only, under the policy's `release_manifest`
+//! object. Its nonce is the manifest `version`, and every signature and every
+//! refusal is an audit record ([`ReleaseAudit`]). Every other format is refused
+//! ([`TypedSignFault::UnknownFormat`]).
 //! The request carries the SHA-256 of the bytes the approver saw
 //! (`approved_digest`). Bytes that differ by one bit are refused
 //! ([`TypedSignFault::BytesAltered`]) before anything is signed.
@@ -40,16 +46,21 @@ use sha2::{Digest, Sha256};
 use sha3::Keccak256;
 
 use crate::keys::{KeyError, KeyStore};
+use crate::release_manifest;
 
-/// The one accepted format: an EIP-1559 native-value transfer.
+/// An EIP-1559 native-value transfer.
 pub const FORMAT_EVM_TRANSFER_1559: u8 = 1;
+/// A canonical Melt release manifest (ADR 0040). `melt-web-bundle` has the
+/// same constant.
+pub const FORMAT_MELT_RELEASE_MANIFEST: u8 = 2;
 
 /// First refusal code of this family, in the `RuntimeRefused` number space.
-/// The range runs to `TYPED_SIGN_CODE_BASE + 12`, above the watcher codes
+/// The range runs to `TYPED_SIGN_CODE_BASE + 15`, above the watcher codes
 /// (100 to 107).
 pub const TYPED_SIGN_CODE_BASE: u16 = 110;
 
-/// Most bytes of one payload.
+/// Most bytes of one transaction payload. A release manifest's limit is
+/// [`release_manifest::MAX_MANIFEST_LEN`].
 pub const MAX_PAYLOAD: usize = 4096;
 
 const RECORD_LEN: usize = KEY_ID_LEN + 8 + 8;
@@ -75,9 +86,20 @@ pub enum TypedSignFault {
     NonceReused,
     /// The key has signed its whole budget.
     BudgetExhausted,
-    /// The ledger could not record the nonce. No signature was made.
+    /// The ledger could not record the nonce, or the audit record of a release
+    /// manifest could not be written. No signature was made.
     Unavailable,
     Key(KeyError),
+    /// The manifest's environment is not in the policy.
+    EnvironmentNotAllowed,
+    /// The manifest's name is not in the policy.
+    NameNotAllowed,
+    /// A code-signing key asked to sign a transaction, or a workload key asked
+    /// to sign a release manifest.
+    WrongClass,
+    /// The runtime refused to sign now (its state, a denial or the audit
+    /// deadline). Holds the runtime's own refusal code.
+    Runtime(u16),
 }
 
 impl TypedSignFault {
@@ -85,6 +107,7 @@ impl TypedSignFault {
     pub fn code(&self) -> u16 {
         TYPED_SIGN_CODE_BASE
             + match self {
+                Self::Runtime(code) => return *code,
                 Self::UnknownFormat => 0,
                 Self::BytesAltered => 1,
                 Self::Malformed => 2,
@@ -98,6 +121,9 @@ impl TypedSignFault {
                 Self::BudgetExhausted => 10,
                 Self::Unavailable => 11,
                 Self::Key(_) => 12,
+                Self::EnvironmentNotAllowed => 13,
+                Self::NameNotAllowed => 14,
+                Self::WrongClass => 15,
             }
     }
 }
@@ -111,6 +137,57 @@ pub struct TypedPolicy {
     pub max_value: u64,
     /// Most signatures one key makes in its life. Zero allows none.
     pub budget_per_key: u64,
+    /// What release manifests may be signed. `None` refuses format 2 as an
+    /// unknown format.
+    pub release_manifest: Option<ReleaseManifestPolicy>,
+}
+
+/// The `release_manifest` object of the typed policy. An empty set allows
+/// nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseManifestPolicy {
+    pub environments: BTreeSet<String>,
+    pub names: BTreeSet<String>,
+    /// Most manifests one key signs in its life. Zero allows none.
+    pub budget_per_key: u64,
+}
+
+/// Why [`ReleaseAudit::accepted`] did not record a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditRefused {
+    /// The runtime refuses to sign now, with this refusal code.
+    Runtime(u16),
+    /// The record could not be written.
+    Unwritten,
+}
+
+impl From<AuditRefused> for TypedSignFault {
+    fn from(r: AuditRefused) -> Self {
+        match r {
+            AuditRefused::Runtime(code) => Self::Runtime(code),
+            AuditRefused::Unwritten => Self::Unavailable,
+        }
+    }
+}
+
+/// The audit side of release manifest signing, implemented by
+/// [`crate::runtime::Runtime`]. `manifest` is the SHA-256 of the request's
+/// payload.
+pub trait ReleaseAudit {
+    /// Whether core may sign for `uid` now. Writes nothing.
+    fn admit(&self, uid: u32) -> Result<(), AuditRefused>;
+    /// Durably records an accepted signature, then runs `sign`, which makes
+    /// it. No denial or emergency stop returns between the two. `sign` does
+    /// not run when the record is refused, and must not call back into this
+    /// trait.
+    fn accepted(
+        &self,
+        uid: u32,
+        manifest: [u8; 32],
+        sign: &mut dyn FnMut(),
+    ) -> Result<(), AuditRefused>;
+    /// Records a refusal with its `RuntimeRefused` code, where possible.
+    fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]);
 }
 
 /// The signature of one typed transaction. A P-256 key signs the domain-tagged
@@ -256,16 +333,40 @@ impl TypedSigner {
 
     /// Checks `req` against the format and the policy, records its nonce, then
     /// signs `TYPED_SIGN_DOMAIN || format || payload` with the key `uid` owns.
+    /// With no audit side, a release manifest is never signed.
     pub fn sign(
         &self,
         keys: &KeyStore,
         uid: u32,
         req: &TypedRequest<'_>,
     ) -> Result<TypedSignature, TypedSignFault> {
-        if req.format != FORMAT_EVM_TRANSFER_1559 {
-            return Err(TypedSignFault::UnknownFormat);
+        self.sign_audited(keys, uid, req, None)
+    }
+
+    /// As [`TypedSigner::sign`]. A release manifest (format 2) is signed only
+    /// after `audit` recorded it, and each of its refusals is recorded too.
+    pub fn sign_audited(
+        &self,
+        keys: &KeyStore,
+        uid: u32,
+        req: &TypedRequest<'_>,
+        audit: Option<&dyn ReleaseAudit>,
+    ) -> Result<TypedSignature, TypedSignFault> {
+        match req.format {
+            FORMAT_EVM_TRANSFER_1559 => self.sign_transfer(keys, uid, req),
+            FORMAT_MELT_RELEASE_MANIFEST => {
+                let signed = self.sign_manifest(keys, uid, req, audit);
+                if let (Err(fault), Some(audit)) = (&signed, audit) {
+                    audit.refused(uid, fault.code(), Sha256::digest(req.payload).into());
+                }
+                signed.map(TypedSignature::P256)
+            }
+            _ => Err(TypedSignFault::UnknownFormat),
         }
-        if req.payload.len() > MAX_PAYLOAD {
+    }
+
+    fn check_bytes(&self, req: &TypedRequest<'_>, limit: usize) -> Result<(), TypedSignFault> {
+        if req.payload.len() > limit {
             return Err(TypedSignFault::Malformed);
         }
         #[cfg(test)]
@@ -275,12 +376,78 @@ impl TypedSigner {
         if check_digest && Sha256::digest(req.payload).as_slice() != req.approved_digest {
             return Err(TypedSignFault::BytesAltered);
         }
+        Ok(())
+    }
+
+    /// Format 2, in the order of ADR 0040: format, size, digest, parse,
+    /// policy, nonce, key class and ownership, ledger, audit record, signature.
+    fn sign_manifest(
+        &self,
+        keys: &KeyStore,
+        uid: u32,
+        req: &TypedRequest<'_>,
+        audit: Option<&dyn ReleaseAudit>,
+    ) -> Result<[u8; SIGNATURE_LEN], TypedSignFault> {
+        let policy = self
+            .policy
+            .release_manifest
+            .as_ref()
+            .ok_or(TypedSignFault::UnknownFormat)?;
+        self.check_bytes(req, release_manifest::MAX_MANIFEST_LEN)?;
+        let manifest =
+            release_manifest::parse(req.payload).map_err(|_| TypedSignFault::Malformed)?;
+        if !policy.environments.contains(&manifest.environment) {
+            return Err(TypedSignFault::EnvironmentNotAllowed);
+        }
+        if !policy.names.contains(&manifest.name) {
+            return Err(TypedSignFault::NameNotAllowed);
+        }
+        if manifest.version != req.nonce {
+            return Err(TypedSignFault::NonceMismatch);
+        }
+        // Ownership first: a peer cannot burn another peer's versions.
+        if !keys
+            .is_code_signing(uid, &req.key_id)
+            .map_err(TypedSignFault::Key)?
+        {
+            return Err(TypedSignFault::WrongClass);
+        }
+        // No audit side, no record, so no signature.
+        let audit = audit.ok_or(TypedSignFault::Unavailable)?;
+        // A store that may not sign now must not spend the version.
+        audit.admit(uid)?;
+        self.ledger
+            .lock()
+            .unwrap()
+            .reserve(&req.key_id, req.nonce, policy.budget_per_key)?;
+        let mut signature = None;
+        audit.accepted(uid, Sha256::digest(req.payload).into(), &mut || {
+            signature = Some(keys.sign_release_manifest(uid, &req.key_id, req.format, req.payload));
+        })?;
+        signature
+            .ok_or(TypedSignFault::Unavailable)?
+            .map_err(TypedSignFault::Key)
+    }
+
+    fn sign_transfer(
+        &self,
+        keys: &KeyStore,
+        uid: u32,
+        req: &TypedRequest<'_>,
+    ) -> Result<TypedSignature, TypedSignFault> {
+        self.check_bytes(req, MAX_PAYLOAD)?;
         let tx = parse_transfer(req.payload)?;
         self.check_policy(&tx)?;
         if tx.nonce != req.nonce {
             return Err(TypedSignFault::NonceMismatch);
         }
         // Ownership first: a peer cannot burn another peer's nonces.
+        if keys
+            .is_code_signing(uid, &req.key_id)
+            .map_err(TypedSignFault::Key)?
+        {
+            return Err(TypedSignFault::WrongClass);
+        }
         let secp256k1 = keys
             .is_secp256k1(uid, &req.key_id)
             .map_err(TypedSignFault::Key)?;
@@ -333,6 +500,36 @@ struct PolicyFile {
     max_fee_per_gas: u64,
     max_value: u64,
     budget_per_key: u64,
+    release_manifest: Option<ReleaseManifestFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseManifestFile {
+    environments: Vec<String>,
+    names: Vec<String>,
+    budget_per_key: u64,
+}
+
+impl ReleaseManifestFile {
+    fn policy(self) -> Result<ReleaseManifestPolicy, String> {
+        // A value no manifest can hold is a typing error, refused by name.
+        if let Some(bad) = self
+            .environments
+            .iter()
+            .chain(&self.names)
+            .find(|v| !release_manifest::is_label(v))
+        {
+            return Err(format!(
+                "release_manifest: {bad:?} is not [a-z0-9-]{{1,63}}"
+            ));
+        }
+        Ok(ReleaseManifestPolicy {
+            environments: self.environments.into_iter().collect(),
+            names: self.names.into_iter().collect(),
+            budget_per_key: self.budget_per_key,
+        })
+    }
 }
 
 impl TypedSigner {
@@ -348,6 +545,10 @@ impl TypedSigner {
                 .map_err(|_| format!("destination {d:?} is not 20 bytes"))?;
             destinations.insert(b);
         }
+        let release_manifest = f
+            .release_manifest
+            .map(ReleaseManifestFile::policy)
+            .transpose()?;
         let ledger = Ledger::open(&f.ledger).map_err(|e| format!("ledger: {e}"))?;
         Ok(Self::new(
             TypedPolicy {
@@ -356,6 +557,7 @@ impl TypedSigner {
                 max_fee_per_gas: f.max_fee_per_gas,
                 max_value: f.max_value,
                 budget_per_key: f.budget_per_key,
+                release_manifest,
             },
             ledger,
         ))

@@ -64,7 +64,7 @@ Until the signature verifies, a refusal names nothing read from the bundle excep
 
 ## Trusted keys
 
-A trusted key file is a PEM SubjectPublicKeyInfo P-256 public key, the form the planned `ccsd-ctl signing-key public` writes. It is public, not secret. The deploy side supplies it. `TrustedKey::read` refuses any other file, curve or encoding as `trusted key <path>`. More than one trusted key is allowed, so a key change can overlap.
+A trusted key file is a PEM SubjectPublicKeyInfo P-256 public key, the form `ccsd-ctl signing-key public` writes (ccsd ADR 0040). It is public, not secret. The deploy side supplies it. `TrustedKey::read` refuses any other file, curve or encoding as `trusted key <path>`. More than one trusted key is allowed, so a key change can overlap.
 
 `content_type` and `is_hashed` give a bundle file's content type and say whether its name carries a content hash.
 
@@ -78,4 +78,4 @@ It exits 0 and prints the version, build id and fingerprint. It exits 1 with `re
 
 ## Tests
 
-`cargo test --locked -p melt-web-bundle` and `cargo test --locked -p melt-cli --test web_bundle`. The tests sign with `TestSigner` (`crates/melt-web-bundle/tests/support/mod.rs`), a P-256 key made in memory that is never written to a file. No test signs through CCSD, so agreement with CCSD's own signature is not proven here.
+`cargo test --locked -p melt-web-bundle` and `cargo test --locked -p melt-cli --test web_bundle`. The tests sign with `TestSigner` (`crates/melt-web-bundle/tests/support/mod.rs`), a P-256 key made in memory that is never written to a file. No test of this crate signs through CCSD. `crates/melt-cred/tests/ccsd.rs` has a real `ccsd` sign the golden manifest and checks the signature over `signed_bytes` (feature `ccsd-typed-sign-release-manifest`). A whole bundle signed through CCSD is not proven.

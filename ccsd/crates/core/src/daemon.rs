@@ -17,6 +17,11 @@
 //! `Unauthorized`. A request for a missing key gets `UnknownKey`. `KeyCreate` is refused with `Unavailable` once the peer's
 //! UID holds [`crate::keys::MAX_KEYS_PER_UID`] keys.
 //!
+//! `SigningKeyCreate`, `SigningKeyImport`, `SigningKeyPublic` and
+//! `SigningKeyDelete` act on durable code-signing keys (ADR 0040) and need a
+//! runtime. A code-signing key answers `KeySignTyped` with format 2 only:
+//! `KeySign` and `KeyDelete` refuse it with `RuntimeRefused` code 125.
+//!
 //! The control messages (`PolicyApply`, `VaultInit`, `VaultImport`, `VaultImportNew`,
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
@@ -97,11 +102,18 @@ use crate::audit::Action as AuditAction;
 use crate::binding::{ActivationReceipt, BindFault, BindingIntent};
 use crate::keys::{KeyError, KeyStore};
 use crate::runtime::{Refusal, Runtime};
-use crate::typed_sign::{TypedRequest, TypedSignature, TypedSigner};
+use crate::typed_sign::{
+    ReleaseAudit, TypedRequest, TypedSignFault, TypedSignature, TypedSigner,
+    FORMAT_MELT_RELEASE_MANIFEST,
+};
 use ccsd_peercred::{peer_credentials, PeerCredentials};
 use ccsd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+
+#[path = "daemon_signing_keys.rs"]
+mod signing_keys;
+use signing_keys::{signing_key_call, wrong_class};
 
 /// Default time allowed to receive one whole frame, from its first byte.
 pub const DEFAULT_FRAME_DEADLINE: Duration = Duration::from_secs(5);
@@ -213,6 +225,16 @@ impl Daemon {
     pub fn with_typed_signer(mut self, signer: Arc<TypedSigner>) -> Self {
         self.typed = Some(signer);
         self
+    }
+
+    /// Loads the runtime's durable code-signing keys (ADR 0040) into the key
+    /// store. Call it after [`Daemon::with_runtime`] and before
+    /// [`Daemon::run`]. Without a runtime there is none.
+    pub fn load_signing_keys(&self) -> Result<usize, Refusal> {
+        match &self.runtime {
+            Some(rt) => rt.load_signing_keys(&self.keys),
+            None => Ok(0),
+        }
     }
 
     /// Calls `hook` with every session core binds over the socket.
@@ -427,7 +449,7 @@ async fn serve_connection(
                     Ok(()) => keys
                         .sign(peer.uid, &key_id, &message)
                         .map(Message::Signature)
-                        .map_err(DaemonOutcomeError::Key),
+                        .or_else(wrong_class),
                 }
             }
             Message::KeySignTyped {
@@ -437,8 +459,14 @@ async fn serve_connection(
                 approved_digest,
                 payload,
             } => {
-                // No signature while retention is lost (ADR 0032).
-                let gate = gate_signing(runtime.as_ref(), peer.uid, AuditAction::TypedSign).await;
+                // No signature while retention is lost (ADR 0032). A release
+                // manifest is gated inside the signer, so its refusal is
+                // recorded as a release manifest refusal (ADR 0040).
+                let gate = if format == FORMAT_MELT_RELEASE_MANIFEST {
+                    Ok(())
+                } else {
+                    gate_signing(runtime.as_ref(), peer.uid, AuditAction::TypedSign).await
+                };
                 if let Err(r) = gate {
                     Err(DaemonOutcomeError::Refusal(r))
                 } else {
@@ -453,9 +481,10 @@ async fn serve_connection(
                         return;
                     };
                     let (keys, uid) = (Arc::clone(&keys), peer.uid);
+                    let audit = runtime.clone();
                     // The ledger fsyncs, so it runs off the async workers.
                     let done = tokio::task::spawn_blocking(move || {
-                        signer.sign(
+                        signer.sign_audited(
                             &keys,
                             uid,
                             &TypedRequest {
@@ -465,6 +494,7 @@ async fn serve_connection(
                                 approved_digest,
                                 payload: &payload,
                             },
+                            audit.as_deref().map(|rt| rt as &dyn ReleaseAudit),
                         )
                     })
                     .await;
@@ -490,7 +520,25 @@ async fn serve_connection(
             Message::KeyDelete(key_id) => keys
                 .delete(peer.uid, &key_id)
                 .map(|()| Message::ControlOk)
-                .map_err(DaemonOutcomeError::Key),
+                .or_else(wrong_class),
+            message @ (Message::SigningKeyCreate { .. }
+            | Message::SigningKeyImport { .. }
+            | Message::SigningKeyPublic { .. }
+            | Message::SigningKeyDelete { .. }) => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                signing_key_call(rt, &keys, peer.uid, message)
+                    .await
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::PolicyApply { policy } => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
@@ -1784,6 +1832,8 @@ async fn serve_connection(
                     KeyError::Unavailable => ErrorCode::Unavailable,
                     KeyError::QuotaExceeded => ErrorCode::Unavailable,
                     KeyError::WrongKind => ErrorCode::Unauthorized,
+                    // Answered by `wrong_class` before this.
+                    KeyError::WrongClass => ErrorCode::Unauthorized,
                 };
                 log(format_args!(
                     "refused key request from {}: {e:?}",

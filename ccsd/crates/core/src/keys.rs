@@ -13,12 +13,23 @@
 //! (ADR 0036): a restart loses every key, a workload makes a new one, and
 //! identity is not CCSD-backed across a restart. Each UID may hold [`MAX_KEYS_PER_UID`] keys, so one UID
 //! cannot exhaust the store. The owner may delete a key.
+//!
+//! One exception, the durable code-signing key (ADR 0040,
+//! `ccsd/docs/adr/0040-durable-code-signing-keys-and-release-manifest.md`,
+//! which amends ADR 0036 section 2 for this class only). An administrator
+//! makes or imports it ([`crate::signing_keys`]), its private key is a Tier 1
+//! vault entry, and core loads it here at start under a key ID that is the same
+//! after every restart. It signs release manifests only
+//! ([`KeyStore::sign_release_manifest`]): never proof of possession, never a
+//! transaction, and its owner cannot delete it. A workload key never signs a
+//! release manifest. It does not count against the per-UID quota.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ccsd_protocol::{
     KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, RECOVERABLE_SIGNATURE_LEN, SIGNATURE_LEN, SIGN_DOMAIN,
+    TYPED_SIGN_DOMAIN,
 };
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -44,6 +55,9 @@ pub enum KeyError {
     QuotaExceeded,
     /// The key is of the other curve than the operation needs (ADR 0020).
     WrongKind,
+    /// A code-signing key asked to do a workload key's operation, or the
+    /// reverse (ADR 0040).
+    WrongClass,
 }
 
 /// The private key of one entry. P-256 serves proof of possession and the
@@ -57,12 +71,16 @@ enum Secret {
 struct Entry {
     owner_uid: u32,
     key: Secret,
+    /// The name of a durable code-signing key (ADR 0040), `None` for a
+    /// workload key.
+    code_signing: Option<String>,
 }
 
 /// In-memory key store.
 #[derive(Default)]
 pub struct KeyStore {
-    keys: Mutex<HashMap<KeyId, Entry>>,
+    /// Shared with the handles [`KeyStore::share`] gives out.
+    keys: Arc<Mutex<HashMap<KeyId, Entry>>>,
     /// Test-only: a delete keeps the key, the defeat run of ADR 0036.
     #[cfg(feature = "test-defeat-keep-workload-key")]
     keep_deleted: std::sync::atomic::AtomicBool,
@@ -97,14 +115,106 @@ impl KeyStore {
         getrandom::fill(&mut id).map_err(|_| KeyError::Unavailable)?;
         let public = secret_public(&key);
         let mut keys = self.keys.lock().unwrap();
-        if keys.values().filter(|e| e.owner_uid == owner_uid).count() >= MAX_KEYS_PER_UID {
+        let held = keys
+            .values()
+            .filter(|e| e.owner_uid == owner_uid && e.code_signing.is_none())
+            .count();
+        if held >= MAX_KEYS_PER_UID {
             return Err(KeyError::QuotaExceeded);
         }
         if keys.len() >= MAX_KEYS || keys.contains_key(&id) {
             return Err(KeyError::Unavailable);
         }
-        keys.insert(id, Entry { owner_uid, key });
+        keys.insert(
+            id,
+            Entry {
+                owner_uid,
+                key,
+                code_signing: None,
+            },
+        );
         Ok((id, public))
+    }
+
+    /// Loads a durable code-signing key under its stable `id` (ADR 0040). Only
+    /// [`crate::signing_keys`] calls it, after core made, imported or unsealed
+    /// the key. Loading the same name again replaces it. An `id` held by any
+    /// other key is refused.
+    pub(crate) fn load_code_signing(
+        &self,
+        id: KeyId,
+        owner_uid: u32,
+        name: &str,
+        key: SigningKey,
+    ) -> Result<[u8; PUBLIC_KEY_LEN], KeyError> {
+        let public = public_key(&key);
+        let mut keys = self.keys.lock().unwrap();
+        if keys
+            .get(&id)
+            .is_some_and(|e| e.code_signing.as_deref() != Some(name))
+        {
+            return Err(KeyError::Unavailable);
+        }
+        keys.insert(
+            id,
+            Entry {
+                owner_uid,
+                key: Secret::P256(key),
+                code_signing: Some(name.to_string()),
+            },
+        );
+        Ok(public)
+    }
+
+    /// A second handle on the same keys. The runtime keeps one for each store
+    /// it loaded code-signing keys into, so a crypto-erase can unload them.
+    pub(crate) fn share(&self) -> KeyStore {
+        KeyStore {
+            keys: Arc::clone(&self.keys),
+            #[cfg(feature = "test-defeat-keep-workload-key")]
+            keep_deleted: Default::default(),
+        }
+    }
+
+    /// Whether `other` is a handle on the same keys.
+    pub(crate) fn same_keys(&self, other: &KeyStore) -> bool {
+        Arc::ptr_eq(&self.keys, &other.keys)
+    }
+
+    /// Drops every code-signing key. Each private key is zeroized on drop.
+    /// Workload keys stay.
+    pub(crate) fn unload_all_code_signing(&self) {
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|_, e| e.code_signing.is_none());
+    }
+
+    /// Whether any key is held under `id`.
+    pub(crate) fn holds(&self, id: &KeyId) -> bool {
+        self.keys.lock().unwrap().contains_key(id)
+    }
+
+    /// The ID and public key of the loaded code-signing key `name`.
+    pub(crate) fn code_signing_key(&self, name: &str) -> Option<(KeyId, [u8; PUBLIC_KEY_LEN])> {
+        let keys = self.keys.lock().unwrap();
+        keys.iter()
+            .find(|(_, e)| e.code_signing.as_deref() == Some(name))
+            .map(|(id, e)| (*id, secret_public(&e.key)))
+    }
+
+    /// Drops the code-signing key `name`. The private key is zeroized on drop.
+    pub(crate) fn unload_code_signing(&self, name: &str) {
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|_, e| e.code_signing.as_deref() != Some(name));
+    }
+
+    /// Whether `id`, a key owned by `uid`, is a code-signing key.
+    pub fn is_code_signing(&self, uid: u32, id: &KeyId) -> Result<bool, KeyError> {
+        let keys = self.keys.lock().unwrap();
+        Ok(owned(&keys, uid, id)?.code_signing.is_some())
     }
 
     /// Returns the public key of a key owned by `uid`.
@@ -124,10 +234,11 @@ impl KeyStore {
         self.sign_with_domain(uid, id, SIGN_DOMAIN, message)
     }
 
-    /// Signs `domain` followed by `message` with a key owned by `uid`. It is
-    /// the one private-key operation. `KeySign` uses [`SIGN_DOMAIN`] and typed
-    /// transaction signing ([`crate::typed_sign`]) uses a different domain, so
-    /// neither signature verifies as the other.
+    /// Signs `domain` followed by `message` with a workload key owned by
+    /// `uid`. `KeySign` uses [`SIGN_DOMAIN`] and typed transaction signing
+    /// ([`crate::typed_sign`]) uses a different domain, so neither signature
+    /// verifies as the other. A code-signing key is refused: its one operation
+    /// is [`KeyStore::sign_release_manifest`].
     pub fn sign_with_domain(
         &self,
         uid: u32,
@@ -137,16 +248,39 @@ impl KeyStore {
     ) -> Result<[u8; SIGNATURE_LEN], KeyError> {
         let keys = self.keys.lock().unwrap();
         let entry = owned(&keys, uid, id)?;
+        if entry.code_signing.is_some() {
+            return Err(KeyError::WrongClass);
+        }
         let mut signed = Vec::with_capacity(domain.len() + message.len());
         signed.extend_from_slice(domain);
         signed.extend_from_slice(message);
         let Secret::P256(key) = &entry.key else {
             return Err(KeyError::WrongKind);
         };
-        let signature: Signature = key.sign(&signed);
-        let mut out = [0u8; SIGNATURE_LEN];
-        out.copy_from_slice(&signature.normalize_s().to_bytes());
-        Ok(out)
+        Ok(sign_p256(key, &signed))
+    }
+
+    /// Signs `TYPED_SIGN_DOMAIN || format || manifest` with a code-signing key
+    /// owned by `uid` (ADR 0040). The caller ([`crate::typed_sign`]) already
+    /// parsed the manifest, ran policy, reserved the version and journaled the
+    /// audit record.
+    pub(crate) fn sign_release_manifest(
+        &self,
+        uid: u32,
+        id: &KeyId,
+        format: u8,
+        manifest: &[u8],
+    ) -> Result<[u8; SIGNATURE_LEN], KeyError> {
+        let keys = self.keys.lock().unwrap();
+        let entry = owned(&keys, uid, id)?;
+        if entry.code_signing.is_none() {
+            return Err(KeyError::WrongClass);
+        }
+        let Secret::P256(key) = &entry.key else {
+            return Err(KeyError::WrongKind);
+        };
+        let signed = [TYPED_SIGN_DOMAIN, &[format], manifest].concat();
+        Ok(sign_p256(key, &signed))
     }
 
     /// Signs the 32-byte `hash` with a secp256k1 key owned by `uid` and
@@ -177,10 +311,13 @@ impl KeyStore {
         Ok(matches!(owned(&keys, uid, id)?.key, Secret::Secp256k1(_)))
     }
 
-    /// Deletes a key owned by `uid`. The private key is zeroized on drop.
+    /// Deletes a workload key owned by `uid`. The private key is zeroized on
+    /// drop. A code-signing key is refused: only an administrator deletes it.
     pub fn delete(&self, uid: u32, id: &KeyId) -> Result<(), KeyError> {
         let mut keys = self.keys.lock().unwrap();
-        owned(&keys, uid, id)?;
+        if owned(&keys, uid, id)?.code_signing.is_some() {
+            return Err(KeyError::WrongClass);
+        }
         #[cfg(feature = "test-defeat-keep-workload-key")]
         if self.keep_deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
@@ -196,6 +333,14 @@ impl KeyStore {
         self.keep_deleted
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// ES256 over `signed`, as `r || s` with low S.
+fn sign_p256(key: &SigningKey, signed: &[u8]) -> [u8; SIGNATURE_LEN] {
+    let signature: Signature = key.sign(signed);
+    let mut out = [0u8; SIGNATURE_LEN];
+    out.copy_from_slice(&signature.normalize_s().to_bytes());
+    out
 }
 
 /// A random private key from the OS. A random 32-byte string is a valid P-256

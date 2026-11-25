@@ -61,6 +61,7 @@ use crate::audit::{
     OUTCOME_ALLOWED, OUTCOME_DENIED_BASE,
 };
 use crate::journal::{self, CloseReason, Durability, Event, Journal, JournalError, SessionRecord};
+use crate::keys::KeyStore;
 use crate::latch::{Latch, LatchRecord, Scope};
 use crate::policy::{self, Denial, Mode, Policy, PolicyError};
 use crate::seal::DynSeal;
@@ -98,6 +99,8 @@ mod receipt_ops;
 mod rotation_ops;
 #[path = "scram_verifier.rs"]
 mod scram_verifier;
+#[path = "signing_key_ops.rs"]
+mod signing_key_ops;
 #[path = "static_secret.rs"]
 mod static_secret;
 #[path = "team_ops.rs"]
@@ -671,6 +674,9 @@ pub enum Refusal {
     /// A retention receipt or acknowledgement was ignored. See
     /// [`crate::receipt::Rejection`].
     Receipt(crate::receipt::Rejection),
+    /// A code-signing key call was refused. See
+    /// [`crate::signing_keys::SigningKeyFault`].
+    SigningKey(crate::signing_keys::SigningKeyFault),
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
 }
@@ -711,8 +717,11 @@ pub(crate) mod code_map {
     /// free.
     pub const APPROVAL_BASE: u16 = 35;
     pub const APPROVAL_COUNT: u16 = crate::approval::ApprovalFault::COUNT;
+    /// Every `SigningKeyFault` shares it, the reason names the fault (ADR
+    /// 0040). The range 126 to 129 was free.
+    pub const SIGNING_KEY: u16 = 126;
     /// `FenceFault` as `FENCE_BASE + index` (ADR 0027). The range 130 to 139
-    /// was free (typed signing owns 110 to 122).
+    /// was free (typed signing owns 110 to 125, code-signing keys 126).
     pub const FENCE_BASE: u16 = 130;
     pub const FENCE_COUNT: u16 = crate::runtime::FenceFault::COUNT;
     /// The seal service behind the socket is not the configured one (ADR 0038).
@@ -735,7 +744,8 @@ pub(crate) mod code_map {
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
         assert!(WATCHER_BASE + 8 <= crate::typed_sign::TYPED_SIGN_CODE_BASE);
-        assert!(crate::typed_sign::TYPED_SIGN_CODE_BASE + 13 <= FENCE_BASE);
+        assert!(crate::typed_sign::TYPED_SIGN_CODE_BASE + 16 <= SIGNING_KEY);
+        assert!(SIGNING_KEY < FENCE_BASE);
         assert!(FENCE_BASE + FENCE_COUNT <= SCHEDULE_BASE);
         assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= 200);
         // The fixed codes 1 to 21 stay below the proxy range.
@@ -787,6 +797,7 @@ impl Refusal {
             Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
             Self::Approval(f) => code_map::APPROVAL_BASE + (*f as u16),
             Self::Fence(f) => code_map::FENCE_BASE + f.index(),
+            Self::SigningKey(_) => code_map::SIGNING_KEY,
             Self::Unavailable => code_map::UNAVAILABLE,
         }
     }
@@ -941,6 +952,8 @@ struct AuditState {
 struct Inner {
     cfg: Config,
     journal: Journal,
+    /// The key stores that hold this store's code-signing keys (ADR 0040).
+    key_stores: Vec<KeyStore>,
     /// Set while a broker call holds the lock ([`Runtime::deferred`]): its
     /// records are written, and made durable after the lock is let go.
     defer_sync: bool,
@@ -1338,6 +1351,7 @@ impl Runtime {
         let mut inner = Inner {
             cfg,
             journal,
+            key_stores: Vec::new(),
             defer_sync: false,
             latch: Some(latch),
             state: State::Normal,
@@ -1468,6 +1482,7 @@ impl Runtime {
         let mut inner = Inner {
             cfg,
             journal,
+            key_stores: Vec::new(),
             defer_sync: false,
             latch,
             state: if reconcile {
@@ -2238,6 +2253,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Fence(f) => 160 + f.index(),
             Refusal::Proxy(f) => 70 + *f as u16,
             Refusal::AuditDeadline => 22,
+            Refusal::SigningKey(_) => 150,
             _ => 0,
         }
 }

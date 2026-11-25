@@ -2,9 +2,11 @@
 //! and multisig verification.
 //!
 //! This is the privileged process. It owns the unsealed key material and has
-//! no network listener and no JSON parser for untrusted input. The one JSON
-//! reader is the `ccsd-ctl` binary's policy authoring file, the operator's
-//! own input, read in the operator's process and never in the daemon.
+//! no network listener and no generic JSON parser. The one JSON a peer's
+//! request carries is the release manifest of typed signing format 2
+//! ([`release_manifest`], ADR 0040): bounded, one fixed shape, unknown fields
+//! refused. The policy authoring file is the operator's own input, read by the
+//! `ccsd-ctl` binary in the operator's process and never in the daemon.
 //!
 //! Implemented so far: the local Unix socket daemon in [`daemon`], the
 //! in-memory key operations in [`keys`], and the runtime policy, journal,
@@ -85,6 +87,7 @@ pub mod proxy_receiver;
 pub mod proxy_source;
 pub mod proxy_workload;
 pub mod receipt;
+pub mod release_manifest;
 pub mod restore_cli;
 pub mod rotation_client;
 #[cfg(feature = "test-fixture-rotation-adapter")]
@@ -96,6 +99,8 @@ pub mod seal;
 pub mod seal_client;
 pub mod seal_wire;
 pub mod shipper;
+pub mod signing_key_client;
+pub mod signing_keys;
 pub mod ssh_cert;
 pub mod ssh_issue;
 pub mod ssh_session;

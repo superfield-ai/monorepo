@@ -14,6 +14,10 @@
 //!      [--typed-sign FILE]
 //! ```
 //!
+//! `--typed-sign FILE` is the typed signing policy and its ledger path (ADR
+//! 0018). Its optional `release_manifest` object allows format 2, the signing
+//! of a release manifest by a durable code-signing key (ADR 0040).
+//!
 //! `--profile` defaults to `development`. `hardened` is refused by name on
 //! macOS (no isolation parity). On Linux it runs the isolation controls of
 //! `ccsd_core::install` first, needs `--store` and `--service-uid`, and aborts
