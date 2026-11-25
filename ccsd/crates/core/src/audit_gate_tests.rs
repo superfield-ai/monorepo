@@ -49,13 +49,24 @@ const GATED: &[(&str, &str, &str)] = &[
         "audit_gate",
     ),
     ("app_jwt.rs", "sign_app_jwt", "audit_gate"),
+    // Release manifest signing (ADR 0040): the signer asks before it spends a
+    // version and again as it records the signature.
+    ("signing_key_ops.rs", "admit", "release_admit"),
+    ("signing_key_ops.rs", "accepted", "release_admit"),
+    ("signing_key_ops.rs", "release_admit", "audit_gate"),
     // The one place the proxy and database gate reaches the tracker.
     ("proxy_ops.rs", "proxy_gate", "audit_gate"),
     ("proxy_ops.rs", "reauthorize_stream", "proxy_gate"),
 ];
 
 /// Gated functions that are not `pub fn` of `impl Runtime`.
-const INNER: &[&str] = &["proxy_gate", "reauthorize_stream"];
+const INNER: &[&str] = &[
+    "proxy_gate",
+    "reauthorize_stream",
+    "admit",
+    "accepted",
+    "release_admit",
+];
 
 /// Functions that grant no authority and release no secret, with why.
 /// Reasons: `view` reads state, `defense` only narrows authority or ends a
@@ -64,6 +75,11 @@ const INNER: &[&str] = &["proxy_gate", "reauthorize_stream"];
 /// recover, `delegate` ends in a gated call, `store` takes a secret in.
 const EXEMPT: &[(&str, &str)] = &[
     ("init_vault", "admin"),
+    ("load_signing_keys", "admin"),
+    ("signing_key_create", "store"),
+    ("signing_key_import", "store"),
+    ("signing_key_public", "view"),
+    ("signing_key_delete", "defense"),
     ("import_secret", "store"),
     ("import_new_secret", "store"),
     ("retire_secret", "defense"),
@@ -290,7 +306,9 @@ fn both_daemon_signing_paths_are_gated() {
     let daemon = std::fs::read_to_string(src_dir().join("daemon.rs")).unwrap();
     // Every call that signs for a peer must follow a `gate_signing` call.
     let mut signs = 0;
-    for pat in [".sign(peer.uid", "signer.sign("] {
+    // A release manifest (format 2) is gated inside the signer instead, listed
+    // in [`GATED`].
+    for pat in [".sign(peer.uid", "signer.sign_audited("] {
         for (at, _) in daemon.match_indices(pat) {
             signs += 1;
             let before = &daemon[at.saturating_sub(900)..at];

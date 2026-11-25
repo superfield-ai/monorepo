@@ -85,6 +85,7 @@ pub mod proxy_receiver;
 pub mod proxy_source;
 pub mod proxy_workload;
 pub mod receipt;
+pub mod release_manifest;
 pub mod restore_cli;
 pub mod rotation_client;
 #[cfg(feature = "test-fixture-rotation-adapter")]
@@ -96,6 +97,8 @@ pub mod seal;
 pub mod seal_client;
 pub mod seal_wire;
 pub mod shipper;
+pub mod signing_key_client;
+pub mod signing_keys;
 pub mod ssh_cert;
 pub mod ssh_issue;
 pub mod ssh_session;

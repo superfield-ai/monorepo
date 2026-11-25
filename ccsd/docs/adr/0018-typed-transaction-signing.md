@@ -4,7 +4,7 @@
 **Date:** 2026-11-15
 **Scope:** [testing-design.md](../testing-design.md) A3 and E-10, [plan.md](../plan.md) M6, [ADR 0001](0001-approval-protocol.md) (the signing profile), [ADR 0004](0004-policy.md) (budgets), plan feature `ccsd-m6-typed-transaction-signing`.
 **Reviewers / acceptance evidence:** Pending
-**Supersedes / superseded by:** None.
+**Supersedes / superseded by:** Section 1 is extended with format 2, the Melt release manifest, by [ADR 0040](0040-durable-code-signing-keys-and-release-manifest.md). Format 1 and its rules are unchanged.
 
 ## Context
 
@@ -14,7 +14,7 @@
 
 ### 1. One accepted format
 
-Format byte 1 is an EIP-1559 (type 2) native-value transfer: `0x02 || rlp([chain_id, nonce, max_priority_fee, max_fee, gas_limit, to, value, data, access_list])`. The parser is strict. The RLP must be canonical and span the payload exactly. `to` is 20 bytes, `data` is empty and `access_list` is empty. Contract creation, calldata, every other transaction type and every other format byte are refused. There is no tool to sign a hash or arbitrary bytes. A broader format needs its own reviewed ADR.
+Format byte 1 is an EIP-1559 (type 2) native-value transfer: `0x02 || rlp([chain_id, nonce, max_priority_fee, max_fee, gas_limit, to, value, data, access_list])`. The parser is strict. The RLP must be canonical and span the payload exactly. `to` is 20 bytes, `data` is empty and `access_list` is empty. Contract creation, calldata, every other transaction type and every other format byte are refused. There is no tool to sign a hash or arbitrary bytes. A broader format needs its own reviewed ADR. Format 2 has one: [ADR 0040](0040-durable-code-signing-keys-and-release-manifest.md).
 
 ### 2. The request and the typed policy
 

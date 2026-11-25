@@ -9,6 +9,10 @@
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
+//! ccsd-ctl --socket PATH signing-key create --name NAME --owner-uid UID [--tier 1]
+//! ccsd-ctl --socket PATH signing-key import --name NAME --owner-uid UID [--tier 1] < KEY.der
+//! ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
+//! ccsd-ctl --socket PATH signing-key delete --name NAME
 //! ccsd-ctl --socket PATH provider leases
 //! ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
 //! ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
@@ -81,6 +85,15 @@
 //!   refused by name and nothing changes (wire type 70). It prints the path,
 //!   the version, the owner, the tier and the provider. Code:
 //!   `ccsd_core::operator_import`.
+//! * `signing-key create|import|public|delete` manages durable code-signing
+//!   keys (ADR 0040, wire types 214 to 217, `ccsd_core::signing_key_client`).
+//!   `create` makes a P-256 key inside core. `import` reads one PKCS#8 DER
+//!   P-256 private key from a pipe on standard input, once. No flag and no
+//!   environment variable takes key bytes. `public` writes the public key as a
+//!   PEM file that must not exist. `delete` crypto-erases the key. `create` and
+//!   `import` make the vault first when there is none. Core takes `create`,
+//!   `import` and `delete` only from an `--admin` UID, and `public` from the
+//!   owner UID too.
 //! * `provider leases` prints the caller's provider leases, the provider's own
 //!   expiry beside the local one, and `non_revocable_copy=true` where a copy
 //!   outlives revocation (wire types 84 and 85). `provider revoke ID` orders an
@@ -223,6 +236,10 @@ const USAGE: &str = "usage:
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
+  ccsd-ctl --socket PATH signing-key create|import --name NAME --owner-uid UID [--tier 1]
+      (import reads one PKCS#8 DER P-256 private key from standard input, never an argument)
+  ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
+  ccsd-ctl --socket PATH signing-key delete --name NAME
   ccsd-ctl --socket PATH provider leases
   ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
   ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
@@ -1262,6 +1279,21 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let socket = need_socket(socket)?;
             let a = parse_import_args(it).map_err(Failure::Usage)?;
             vault_import(&socket, a)
+        }
+        (Some("signing-key"), Some(verb)) => {
+            use ccsd_core::signing_key_client::{command, CommandError};
+            let socket = need_socket(socket)?;
+            // SAFETY: isatty has no preconditions.
+            let terminal = unsafe { libc::isatty(0) } == 1;
+            let mut stdin = std::io::stdin().lock();
+            match command(&socket, verb, it, &mut stdin, terminal, CORE_TIMEOUT) {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(())
+                }
+                Err(CommandError::Usage(e)) => Err(Failure::Usage(e)),
+                Err(CommandError::Core(e)) => Err(Failure::Core(e)),
+            }
         }
         (Some("provider"), Some("leases")) => {
             let socket = need_socket(socket)?;

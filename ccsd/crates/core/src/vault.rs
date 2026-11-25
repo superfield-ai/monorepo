@@ -39,6 +39,16 @@ use zeroize::Zeroizing;
 use crate::codec::{self, CodecError, Fields};
 use crate::seal::{self, Binding, SealBackend, SealError, UnsealAuth, AEAD_NONCE_LEN, KEY_LEN};
 
+/// The paths of durable code-signing keys (ADR 0040). Only
+/// [`crate::signing_keys`] writes, erases or opens them.
+pub(crate) const SIGNING_KEY_PREFIX: &str = "/ccsd/signing-keys/";
+/// The provider identity of those entries. No broker serves it.
+pub(crate) const SIGNING_KEY_PROVIDER: &str = "ccsd-signing-key";
+
+fn reserved(path: &str) -> bool {
+    path.starts_with(SIGNING_KEY_PREFIX)
+}
+
 pub const VAULT_FILE: &str = "vault.db";
 pub const VAULT_NEW_FILE: &str = "vault.db.new";
 const MAGIC: &[u8; 8] = b"CCSDVLT1";
@@ -436,6 +446,64 @@ impl Vault {
         now: u64,
         quorum: Option<&QuorumKey>,
     ) -> Result<(Vault, u64), VaultFault> {
+        if reserved(path) {
+            return Err(VaultFault::BadName);
+        }
+        self.add_version(seal, owner_uid, path, tier, provider, value, now, quorum)
+    }
+
+    /// The vault with a new code-signing key at `path`, a Tier 1 entry.
+    pub(crate) fn with_signing_key(
+        &self,
+        seal: &dyn SealBackend,
+        owner_uid: u32,
+        path: &str,
+        value: &[u8],
+        now: u64,
+    ) -> Result<(Vault, u64), VaultFault> {
+        if !reserved(path) {
+            return Err(VaultFault::BadName);
+        }
+        self.add_version(
+            seal,
+            owner_uid,
+            path,
+            1,
+            SIGNING_KEY_PROVIDER,
+            value,
+            now,
+            None,
+        )
+    }
+
+    /// The active code-signing key entry of `path`.
+    pub(crate) fn signing_key(&self, path: &str) -> Option<&Entry> {
+        self.latest_active(path)
+            .filter(|e| reserved(&e.path) && e.tier == 1 && e.provider == SIGNING_KEY_PROVIDER)
+    }
+
+    /// Every active code-signing key entry.
+    pub(crate) fn signing_keys(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| {
+            reserved(&e.path)
+                && e.state == EntryState::Active
+                && e.tier == 1
+                && e.provider == SIGNING_KEY_PROVIDER
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_version(
+        &self,
+        seal: &dyn SealBackend,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        value: &[u8],
+        now: u64,
+        quorum: Option<&QuorumKey>,
+    ) -> Result<(Vault, u64), VaultFault> {
         if !crate::policy::is_valid_path(path) || !valid_provider(provider) {
             return Err(VaultFault::BadName);
         }
@@ -498,6 +566,22 @@ impl Vault {
     /// erased too (the operator's way out of a rotation that never confirmed
     /// the provider's retirement). A candidate is erased by the rotation job.
     pub fn with_retire(&self, path: &str, version: u64) -> Result<Vault, VaultFault> {
+        if reserved(path) {
+            return Err(VaultFault::BadName);
+        }
+        self.erase_version(path, version)
+    }
+
+    /// The vault after crypto-erasing the code-signing key at `path`.
+    pub(crate) fn without_signing_key(&self, path: &str) -> Result<Vault, VaultFault> {
+        let version = self
+            .signing_key(path)
+            .ok_or(VaultFault::NoSuchSecret)?
+            .version;
+        self.erase_version(path, version)
+    }
+
+    fn erase_version(&self, path: &str, version: u64) -> Result<Vault, VaultFault> {
         let mut next = self.clone();
         let e = next
             .entries
@@ -517,6 +601,30 @@ impl Vault {
 
     /// Decrypts one entry. Authentication failure is [`VaultFault::Tampered`].
     pub(crate) fn open_entry(
+        &self,
+        seal: &dyn SealBackend,
+        entry: &Entry,
+    ) -> Result<Zeroizing<Vec<u8>>, VaultFault> {
+        // A code-signing key never leaves core: no release path opens it.
+        if reserved(&entry.path) {
+            return Err(VaultFault::BadName);
+        }
+        self.decrypt(seal, entry)
+    }
+
+    /// Opens a code-signing key entry, for [`crate::signing_keys`] only.
+    pub(crate) fn open_signing_key(
+        &self,
+        seal: &dyn SealBackend,
+        entry: &Entry,
+    ) -> Result<Zeroizing<Vec<u8>>, VaultFault> {
+        if !reserved(&entry.path) || entry.provider != SIGNING_KEY_PROVIDER {
+            return Err(VaultFault::BadName);
+        }
+        self.decrypt(seal, entry)
+    }
+
+    fn decrypt(
         &self,
         seal: &dyn SealBackend,
         entry: &Entry,

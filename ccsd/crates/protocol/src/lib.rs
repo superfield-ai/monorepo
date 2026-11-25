@@ -106,6 +106,10 @@
 //! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
 //! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 219 are taken) | shipper or verifier → daemon, daemon → reader |
 //! | 213 | `AuditKeyRotate` (an administrator starts a new audit epoch under a new key while core runs, answered by `AuditEpochs`; ADR 0036) | administrator → daemon |
+//! | 214 | `SigningKeyCreate` (a durable code-signing key made inside core; array `[name, owner_uid, tier]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
+//! | 215 | `SigningKeyImport` (array `[name, owner_uid, tier, pkcs8_der]`, the key in a [`SecretBytes`] field; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
+//! | 216 | `SigningKeyPublic` (array `[name]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | owner or administrator → daemon |
+//! | 217 | `SigningKeyDelete` (array `[name]`; crypto-erases the key; answered by `ControlOk` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -478,6 +482,11 @@ pub mod message_type {
     pub const AUDIT_HISTORY_PULL: u64 = 212;
     // 213: the administrator rotates the audit signing key while core runs (ADR 0036).
     pub const AUDIT_KEY_ROTATE: u64 = 213;
+    // 214 to 217: durable code-signing keys (ADR 0040).
+    pub const SIGNING_KEY_CREATE: u64 = 214;
+    pub const SIGNING_KEY_IMPORT: u64 = 215;
+    pub const SIGNING_KEY_PUBLIC: u64 = 216;
+    pub const SIGNING_KEY_DELETE: u64 = 217;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
@@ -1062,6 +1071,32 @@ pub enum Message {
     /// An administrator starts a new audit stream epoch under a new key while
     /// core runs; answered by `AuditEpochs` (ADR 0036).
     AuditKeyRotate,
+    /// An administrator makes a durable P-256 code-signing key inside core
+    /// (ADR 0040); answered by `KeyInfo`.
+    SigningKeyCreate {
+        name: String,
+        owner_uid: u32,
+        tier: u8,
+    },
+    /// An administrator imports one PKCS#8 DER P-256 private key as a durable
+    /// code-signing key (ADR 0040); answered by `KeyInfo`. The key never shows
+    /// in `Debug` output.
+    SigningKeyImport {
+        name: String,
+        owner_uid: u32,
+        tier: u8,
+        key: SecretBytes,
+    },
+    /// The owner or an administrator asks for a code-signing key by name;
+    /// answered by `KeyInfo`.
+    SigningKeyPublic {
+        name: String,
+    },
+    /// An administrator crypto-erases a code-signing key; answered by
+    /// `ControlOk`.
+    SigningKeyDelete {
+        name: String,
+    },
     AuditEpochs {
         epochs: Vec<audit_wire::AuditEpochWire>,
     },
@@ -1344,6 +1379,10 @@ impl Message {
             Self::AuditStatus { .. } => message_type::AUDIT_STATUS,
             Self::AuditEpochsRequest => message_type::AUDIT_EPOCHS_REQUEST,
             Self::AuditKeyRotate => message_type::AUDIT_KEY_ROTATE,
+            Self::SigningKeyCreate { .. } => message_type::SIGNING_KEY_CREATE,
+            Self::SigningKeyImport { .. } => message_type::SIGNING_KEY_IMPORT,
+            Self::SigningKeyPublic { .. } => message_type::SIGNING_KEY_PUBLIC,
+            Self::SigningKeyDelete { .. } => message_type::SIGNING_KEY_DELETE,
             Self::AuditEpochs { .. } => message_type::AUDIT_EPOCHS,
             Self::AuditHistoryPull { .. } => message_type::AUDIT_HISTORY_PULL,
             Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
@@ -2102,6 +2141,29 @@ impl Frame {
             Message::TeamRoster { roster } => team_wire::blob_value(roster),
             Message::TeamPending { items } => team_wire::pending_value(items),
             Message::TeamRosterRequest | Message::TeamPendingRequest => Value::Bytes(Vec::new()),
+            Message::SigningKeyCreate {
+                name,
+                owner_uid,
+                tier,
+            } => Value::Array(vec![
+                Value::Text(name.clone()),
+                Value::Integer((*owner_uid as u64).into()),
+                Value::Integer((*tier as u64).into()),
+            ]),
+            Message::SigningKeyImport {
+                name,
+                owner_uid,
+                tier,
+                key,
+            } => Value::Array(vec![
+                Value::Text(name.clone()),
+                Value::Integer((*owner_uid as u64).into()),
+                Value::Integer((*tier as u64).into()),
+                Value::Bytes(key.expose().to_vec()),
+            ]),
+            Message::SigningKeyPublic { name } | Message::SigningKeyDelete { name } => {
+                Value::Array(vec![Value::Text(name.clone())])
+            }
             Message::RotationOrdersRequest
             | Message::RotationSchedulesRequest
             | Message::AuditStatusRequest
@@ -3007,6 +3069,35 @@ impl Frame {
                 Value::Bytes(b) if b.is_empty() => Message::AuditKeyRotate,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
             },
+            message_type::SIGNING_KEY_CREATE => {
+                let [name, owner, tier] = array_n(body)?;
+                Message::SigningKeyCreate {
+                    name: text_val(name)?,
+                    owner_uid: u32_val(&owner)?,
+                    tier: u8_val(&tier)?,
+                }
+            }
+            message_type::SIGNING_KEY_IMPORT => {
+                let [name, owner, tier, key] = array_n(body)?;
+                Message::SigningKeyImport {
+                    name: text_val(name)?,
+                    owner_uid: u32_val(&owner)?,
+                    tier: u8_val(&tier)?,
+                    key: SecretBytes::new(bytes_val(key)?),
+                }
+            }
+            message_type::SIGNING_KEY_PUBLIC => {
+                let [name] = array_n(body)?;
+                Message::SigningKeyPublic {
+                    name: text_val(name)?,
+                }
+            }
+            message_type::SIGNING_KEY_DELETE => {
+                let [name] = array_n(body)?;
+                Message::SigningKeyDelete {
+                    name: text_val(name)?,
+                }
+            }
             message_type::AUDIT_EPOCHS => Message::AuditEpochs {
                 epochs: audit_wire::epochs_of(body)?,
             },
@@ -3580,6 +3671,42 @@ mod tests {
         let full_create = frame_value(1, message_type::KEY_CREATE, Value::Bytes(vec![0]));
         assert!(matches!(
             Frame::decode_payload(&payload(&full_create)),
+            Err(DecodeError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn signing_key_messages_round_trip_and_hide_the_key() {
+        let name = String::from("web-dev");
+        let import = Message::SigningKeyImport {
+            name: name.clone(),
+            owner_uid: 1000,
+            tier: 1,
+            key: SecretBytes::new(vec![0xaa; 8]),
+        };
+        assert!(!format!("{import:?}").contains("170"));
+        assert!(format!("{import:?}").contains("<redacted>"));
+        let messages = [
+            Message::SigningKeyCreate {
+                name: name.clone(),
+                owner_uid: 1000,
+                tier: 2,
+            },
+            import,
+            Message::SigningKeyPublic { name: name.clone() },
+            Message::SigningKeyDelete { name },
+        ];
+        for (number, message) in (214u64..).zip(messages) {
+            assert_eq!(message.message_type(), number);
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        let short = frame_value(1, message_type::SIGNING_KEY_CREATE, Value::Array(vec![]));
+        assert!(matches!(
+            Frame::decode_payload(&payload(&short)),
             Err(DecodeError::Shape(_))
         ));
     }

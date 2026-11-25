@@ -167,6 +167,13 @@ pub enum Action {
     /// UID or a key that is not the pinned one (ADR 0038). Outcome 100 + the
     /// refusal's audit code (42). `detail` is zeros. Nothing was sent to it.
     SealServiceRefused = 113,
+    /// A release manifest signature (outcome 0), written before the signature
+    /// is made, or its refusal (outcome 100 + the `RuntimeRefused` code).
+    /// `detail` is the SHA-256 of the manifest bytes (ADR 0040).
+    ReleaseManifestSign = 114,
+    /// A durable code-signing key was created, imported or deleted (ADR 0040).
+    /// `detail` is the SHA-256 of its 65-byte public key. A refusal has zeros.
+    SigningKeyChange = 115,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

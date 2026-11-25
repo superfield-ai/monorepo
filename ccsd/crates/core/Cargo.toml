@@ -71,7 +71,9 @@ ccsd-protocol = { path = "../protocol" }
 # The bounded leak detector the log monitor scans a raw batch with. Inside the
 # same product, so no cross-product link (scripts/product-deps.toml).
 ccsd-scanner = { path = "../scanner" }
-p256 = { version = "0.14.0", features = ["ecdsa"] }
+# `pkcs8` reads an imported code-signing key and `pem` writes its public key
+# (ADR 0040).
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
 # Typed transaction signing for a real EVM chain (ADR 0020). A chain checks a
 # secp256k1 signature over the Keccak-256 of the transaction, so core signs with
 # the RustCrypto `k256` crate (0.14, MIT OR Apache-2.0, the same maintainers as

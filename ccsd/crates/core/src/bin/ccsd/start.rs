@@ -388,6 +388,16 @@ pub(crate) fn run(args: Args) -> ExitCode {
         Some(rt) => daemon.with_runtime(Arc::clone(rt)),
         None => daemon,
     };
+    // Every durable code-signing key is loaded before anything is served
+    // (ADR 0040). One that cannot be opened stops the start.
+    if let Err(r) = daemon.load_signing_keys() {
+        eprintln!(
+            "ccsd: cannot load the code-signing keys: {}",
+            refusal_name(&r)
+        );
+        let _ = std::fs::remove_file(&socket_path);
+        return ExitCode::FAILURE;
+    }
     // The renewal thread starts with the runtime, before the first bind.
     let watch = match (enrolled, &runtime) {
         (Some(e), Some(rt)) => match e.start(Arc::clone(rt), fastenv_watch::RENEW_PERIOD) {
