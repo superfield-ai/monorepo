@@ -282,3 +282,129 @@ fn a_built_image_deploys_by_digest_as_a_non_root_numeric_user_and_serves() {
     let line = out.lines().find(|l| l.starts_with("web ")).unwrap();
     assert!(line.contains("healthy"), "{out}");
 }
+
+/// A native spec where `api`, the `seed` job and a scaled worker share the repository `registry.example/app`, and
+/// `db` uses another. `root` is the directory every host path lies under.
+fn points_spec(root: &str) -> String {
+    let digest = format!("sha256:{}", "0".repeat(64));
+    let limits = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+    format!(
+        "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {root}/fastenv.sock, token_file: {root}/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:7443', server_name: api.internal, tenant: shop, ca_file: {root}/ca.pem, cert_file: {root}/ctl.pem, key_file: {root}/ctl.key, worker_ca_file: {root}/ca.pem, worker_ca_key_file: {root}/ca.key}}\nruntime:\n  root: {root}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:2@{digest}\n    entrypoint: [/app/hello, seed]\n    profile: native-service\n    volumes: {{seeded: /var/lib/seeded}}\n    database: {{role: postgres, name: app, endpoint: {root}/pg/seed, socket: 6543, volume: pg-seed}}\n{limits}services:\n  - name: api\n    image: registry.example/app:1@{digest}\n    entrypoint: [/app/hello]\n    profile: native-service\n    secrets: {{token: {root}/secrets/token}}\n    volumes: {{data: /var/lib/data}}\n    database: {{role: app_rw, name: app, endpoint: {root}/pg/api, socket: 6543, volume: pg-app, path: /var/run/app-db}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n{limits}  - name: worker\n    image: registry.example/app@{digest}\n    entrypoint: [/app/hello, work]\n    profile: native-worker\n    secrets: {{model-key: {root}/secrets/model-key}}\n    scale: {{max: 2}}\n    lease_volume: {{volume: lease, volume_dir: {root}/lease, path: /run/melt-lease}}\n{limits}  - name: db\n    image: registry.example/db:1@{digest}\n    entrypoint: [/db]\n    profile: native-service\n    secrets: {{db-password: {root}/secrets/db-password}}\n    volumes: {{pgdata: /var/lib/postgresql/data}}\n    health: {{kind: tcp, port: 6543}}\n{limits}"
+    )
+}
+
+/// The layer's entry names, as `tar -tzf` lists them, with no trailing slash.
+fn listed(layout: &Path) -> std::collections::BTreeSet<String> {
+    let out = Command::new("tar")
+        .arg("-tzf")
+        .arg(layer_blob(layout))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim_end_matches('/').to_string())
+        .collect()
+}
+
+/// Build the hello binary into `<dir>/<out>`, with the points of `spec` for `registry.example/app` when given.
+fn build_points(d: &Dirs, out: &str, spec: Option<&str>) -> (PathBuf, String) {
+    let out = d.dir.join(out);
+    let mut args = vec!["--binary", path(hello_binary()), "--out", path(&out)];
+    let file = out.with_extension("yaml");
+    if let Some(text) = spec {
+        fs::write(&file, text).unwrap();
+        args.extend([
+            "--points-from",
+            path(&file),
+            "--repository",
+            "registry.example/app",
+        ]);
+    }
+    let (code, so, se) = build(&args);
+    assert_eq!(code, 0, "{so}{se}");
+    let digest = digest_of(&so);
+    (out, digest)
+}
+
+#[test]
+fn points_from_a_spec_cover_every_workload_of_the_repository() {
+    let d = Dirs::new("points");
+    // No host path of the spec exists, and no secret file is read.
+    let spec = points_spec("/nonexistent/points-run");
+    let (plain, plain_digest) = build_points(&d, "plain", None);
+    let (a, a_digest) = build_points(&d, "a", Some(&spec));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (_, b_digest) = build_points(&d, "b", Some(&spec));
+    assert_eq!(a_digest, b_digest);
+    assert_ne!(a_digest, plain_digest);
+    let before = listed(&plain);
+    let after = listed(&a);
+    assert!(before.is_subset(&after), "{before:?} {after:?}");
+    let added: Vec<&str> = after.difference(&before).map(String::as_str).collect();
+    // The union of the secret files, volume paths, broker in-job paths and lease volume path of `seed`, `api` and
+    // `worker`, with their missing parents. Nothing of `db`.
+    assert_eq!(
+        added,
+        vec![
+            "run",
+            "run/melt-db",
+            "run/melt-db/pg-seed",
+            "run/melt-lease",
+            "run/secrets",
+            "run/secrets/model-key",
+            "run/secrets/token",
+            "var",
+            "var/lib",
+            "var/lib/data",
+            "var/lib/seeded",
+            "var/run",
+            "var/run/app-db",
+        ]
+    );
+    // A repository no workload names, and one flag without the other, are refused by name.
+    let file = d.dir.join("a.yaml");
+    let out = d.dir.join("none");
+    for (extra, want) in [
+        (
+            vec![
+                "--points-from",
+                path(&file),
+                "--repository",
+                "registry.example/gone",
+            ],
+            "no job or service of the spec names an image of that repository",
+        ),
+        (
+            vec!["--points-from", path(&file)],
+            "--points-from and --repository go together",
+        ),
+    ] {
+        let mut args = vec!["--binary", path(hello_binary()), "--out", path(&out)];
+        args.extend(extra);
+        let (code, _, err) = build(&args);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains(want), "{err}");
+    }
+    assert!(!out.exists());
+}
+
+#[test]
+fn points_do_not_depend_on_host_directories() {
+    let d = Dirs::new("hostdirs");
+    // Every broker endpoint, volume_dir and secret host path differs, as under two runtime roots.
+    let (a, a_digest) = build_points(&d, "a", Some(&points_spec("/nonexistent/runtime-one")));
+    let (_, b_digest) = build_points(&d, "b", Some(&points_spec("/nonexistent/runtime-two")));
+    assert_eq!(a_digest, b_digest);
+    let names = listed(&a);
+    assert!(names.contains("run/secrets/token"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.contains("nonexistent")),
+        "a host path in the layer: {names:?}"
+    );
+}

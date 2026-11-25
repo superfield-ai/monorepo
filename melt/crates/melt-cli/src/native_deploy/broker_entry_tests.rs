@@ -2,8 +2,8 @@
 //! `melt-deploy-native-provider-broker-database-entry`, `docs/design/deploy.md`, "Database passwords").
 //!
 //! Each broker entry names `volume`, the provider volume the operator registered over its `endpoint` directory. The
-//! workload mounts it read-only at `endpoint`, gets the same `MELT_DB_*` settings the legacy launcher sets, and holds
-//! no password.
+//! workload mounts it read-only at the entry's in-job `path` (default `/run/melt-db/<volume>`), gets the `MELT_DB_*`
+//! settings with that path as `MELT_DB_HOST`, and holds no password.
 //!
 //! Evidence class: ADVISORY. The mapping tests read the spec only. The plan and the brokered run use
 //! `native_job_fixture::FixtureProvider`, the native provider double, served on a Unix socket, so the real wire client
@@ -35,18 +35,18 @@ fn spec_text(top: &str, root: &str, db: &str, extra: &str) -> String {
 
 const TWO: &str = "    databases:\n      - {role: app_rw, name: superfield_app, endpoint: /srv/ccsd/pg/api, socket: 6543, volume: pg-api}\n      - {role: audit_w, name: superfield_audit, endpoint: /srv/ccsd/pg/api-audit, socket: 6544, volume: pg-api-audit, env_prefix: AUDIT_}\n";
 
-/// What the mapping must hold for the api of [`TWO`]: each endpoint read-only from its own provider volume at the
-/// endpoint path, the broker settings, and no password anywhere in the spec the provider and the record keep.
+/// What the mapping must hold for the api of [`TWO`]: each broker volume read-only at its in-job path, never the
+/// host endpoint, the broker settings, and no password anywhere in the spec the provider and the record keep.
 fn two_entries_mapped(spec: &WireSpec) -> Result<(), String> {
     let want = vec![
         VolumeMount {
             name: "pg-api".into(),
-            path: "/srv/ccsd/pg/api".into(),
+            path: "/run/melt-db/pg-api".into(),
             read_only: true,
         },
         VolumeMount {
             name: "pg-api-audit".into(),
-            path: "/srv/ccsd/pg/api-audit".into(),
+            path: "/run/melt-db/pg-api-audit".into(),
             read_only: true,
         },
     ];
@@ -54,10 +54,16 @@ fn two_entries_mapped(spec: &WireSpec) -> Result<(), String> {
         return Err(format!("mounts {:?}, want {want:?}", spec.volumes));
     }
     for (prefix, host, port, user, db) in [
-        ("", "/srv/ccsd/pg/api", "6543", "app_rw", "superfield_app"),
+        (
+            "",
+            "/run/melt-db/pg-api",
+            "6543",
+            "app_rw",
+            "superfield_app",
+        ),
         (
             "AUDIT_",
-            "/srv/ccsd/pg/api-audit",
+            "/run/melt-db/pg-api-audit",
             "6544",
             "audit_w",
             "superfield_audit",
@@ -90,7 +96,7 @@ fn two_entries_mapped(spec: &WireSpec) -> Result<(), String> {
 }
 
 #[test]
-fn a_native_api_with_two_broker_entries_mounts_each_endpoint_read_only_with_the_broker_settings_and_no_password(
+fn a_native_api_with_two_broker_entries_mounts_each_volume_read_only_with_the_broker_settings_and_no_password(
 ) {
     let spec = Spec::parse(&spec_text(NATIVE_TOP, "/srv/melt", TWO, "")).unwrap();
     let d = desired(&spec).unwrap();
@@ -110,7 +116,7 @@ fn a_native_api_with_two_broker_entries_mounts_each_endpoint_read_only_with_the_
         d.services[0].spec.volumes,
         vec![VolumeMount {
             name: "pg-api".into(),
-            path: "/srv/ccsd/pg/api".into(),
+            path: "/run/melt-db/pg-api".into(),
             read_only: true
         }]
     );
@@ -118,7 +124,7 @@ fn a_native_api_with_two_broker_entries_mounts_each_endpoint_read_only_with_the_
         d.jobs[0].spec.volumes,
         vec![VolumeMount {
             name: "pg-seed".into(),
-            path: "/srv/ccsd/pg/seed".into(),
+            path: "/run/melt-db/pg-seed".into(),
             read_only: true
         }]
     );
@@ -162,20 +168,20 @@ fn a_broker_entry_the_native_provider_cannot_mount_is_refused_by_name() {
                 && r.contains("registered over its endpoint directory /srv/ccsd/pg/api")),
         "{e:?}"
     );
-    // An endpoint inside one of the workload's own writable volume paths.
+    // An in-job path inside one of the workload's own writable volume paths.
     let e = desired(
         &Spec::parse(&spec_text(
             NATIVE_TOP,
             "/srv/melt",
             TWO,
-            "    volumes: {data: /srv/ccsd}\n",
+            "    volumes: {data: /run/melt-db}\n",
         ))
         .unwrap(),
     )
     .unwrap_err();
     assert!(
         e.iter()
-            .any(|r| r.starts_with("services.api.database.endpoint:")),
+            .any(|r| r.starts_with("services.api.databases.0.path:")),
         "{e:?}"
     );
     // The parse-time refusals: a scaled service, a volume over two directories, a writable or snapshot volume.
@@ -312,10 +318,7 @@ fn a_native_plan_shows_the_broker_mapping_and_changes_nothing() {
     assert_eq!(r.code, 0, "{:?}", r.lines);
     assert!(
         r.lines.iter().any(|l| l
-            == &format!(
-                "api: database superfield_app as role app_rw through its CCSD broker: volume pg-api mounted read-only at {}, socket 6543, no password",
-                ep.display()
-            )),
+            == "api: database superfield_app as role app_rw through its CCSD broker: volume pg-api mounted read-only at /run/melt-db/pg-api, socket 6543, no password"),
         "{:?}",
         r.lines
     );
@@ -367,6 +370,7 @@ fn a_native_workload_connects_through_its_broker_volume_and_runs_one_query() {
     let sent = provider.spec_json("api").expect("the provider got the api");
     let env: BTreeMap<String, String> = serde_json::from_value(sent["env"].clone()).unwrap();
     let host = env["MELT_DB_HOST"].clone();
+    assert_eq!(host, "/run/melt-db/pg-api");
     // The workload's view: the read-only volume mounted at MELT_DB_HOST, resolved to the directory behind it.
     let mount = sent["volumes"]
         .as_array()

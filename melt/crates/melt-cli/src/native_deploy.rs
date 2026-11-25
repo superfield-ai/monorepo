@@ -286,6 +286,95 @@ const MIB: u64 = 1 << 20;
 /// Where a secret file appears in a native job, as on the legacy launcher.
 pub const SECRETS_DIR: &str = "/run/secrets";
 
+/// The in-job path of the secret `name`.
+fn secret_path(name: &str) -> String {
+    format!("{SECRETS_DIR}/{name}")
+}
+
+/// Whether a point is a directory a volume is mounted onto, or a file a secret is delivered onto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointKind {
+    Dir,
+    File,
+}
+
+/// One path an image must already hold for a workload's native launch, and the spec field that needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePoint {
+    /// The field under `jobs.<name>` or `services.<name>`, such as `secrets.token`.
+    pub field: String,
+    /// The absolute in-job path.
+    pub path: String,
+    pub kind: PointKind,
+}
+
+/// Every path the native mapping binds something onto in `w`'s image: each secret file, each volume path, each broker
+/// entry's in-job path, and a scaled service's lease volume path. A pinned tree is never written, so the image holds
+/// them (`melt image build --points-from`). Paths only: no secret file is read and no host path is looked at.
+pub fn image_points(w: &Workload) -> Vec<ImagePoint> {
+    let point = |field: String, path: String, kind| ImagePoint { field, path, kind };
+    let secrets = w
+        .secrets
+        .keys()
+        .map(|n| point(format!("secrets.{n}"), secret_path(n), PointKind::File));
+    let volumes = w
+        .volumes
+        .iter()
+        .map(|(n, p)| point(format!("volumes.{n}"), p.clone(), PointKind::Dir));
+    let brokers = w.databases.iter().enumerate().filter_map(|(i, d)| {
+        let path = d.credentials.job_path()?;
+        Some(point(format!("databases.{i}"), path, PointKind::Dir))
+    });
+    let lease = w
+        .native
+        .lease_volume
+        .iter()
+        .map(|l| point("lease_volume.path".into(), l.path.clone(), PointKind::Dir));
+    secrets.chain(volumes).chain(brokers).chain(lease).collect()
+}
+
+/// Every `layout` of the spec that lacks a point one of its workloads needs, by field, with the command that builds
+/// it. Reads the layouts only.
+fn layout_point_refusals(spec: &Spec) -> Vec<String> {
+    let mut out = Vec::new();
+    for (section, w) in spec
+        .jobs
+        .iter()
+        .map(|w| ("jobs", w))
+        .chain(spec.services.iter().map(|w| ("services", w)))
+    {
+        let points = image_points(w);
+        let (Some(dir), false) = (&w.layout, points.is_empty()) else {
+            continue;
+        };
+        let Ok(image) = melt_runtime::ImageRef::parse(&w.image) else {
+            continue;
+        };
+        let at = format!("{section}.{}", w.name);
+        let repository = match (image.registry(), image.repository()) {
+            (Some(r), Some(p)) => format!("{r}/{p}"),
+            (_, p) => p.unwrap_or_default().to_string(),
+        };
+        match crate::image::missing_points(dir, image.digest(), &points) {
+            Err(e) => out.push(format!("{at}.layout: {}: {e}", dir.display())),
+            Ok(missing) => out.extend(missing.into_iter().map(|p| {
+                let kind = match p.kind {
+                    PointKind::Dir => "directory",
+                    PointKind::File => "file",
+                };
+                format!(
+                    "{at}.{}: the layout {} holds no {kind} {}, which the native launch binds onto. Build it with `melt image build --binary <static-binary> --out {} --points-from <spec.yaml> --repository {repository}` and pin the digest it prints",
+                    p.field,
+                    dir.display(),
+                    p.path,
+                    dir.display()
+                )
+            })),
+        }
+    }
+    out
+}
+
 /// The `name[:port]` of a node registry given as `http://name[:port]`. Anything else is refused by name: another
 /// scheme, a path, a user, an empty host or a bad port. The same rule as the test helpers' `FORGE_OCI_REGISTRY`.
 pub(crate) fn registry_host(value: &str) -> Result<&str, String> {
@@ -380,7 +469,7 @@ fn secret_files(w: &Workload, section: &str, no: &mut Vec<String>) -> Vec<FileMo
         match fs::read(host) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(content) => out.push(FileMount {
-                    path: format!("{SECRETS_DIR}/{name}"),
+                    path: secret_path(name),
                     content,
                     mode: Some(0o400),
                 }),
@@ -647,59 +736,103 @@ fn map_as(
 /// A workload's broker database entries as read-only provider volume mounts (feature
 /// `melt-deploy-native-provider-broker-database-entry`, `docs/design/deploy.md`, "Database passwords"). Each entry
 /// names `volume`, the provider volume the operator registered over its `endpoint` directory, and the workload mounts
-/// it read-only at `endpoint`. So the workload dials `<endpoint>/.s.PGSQL.<socket>` with the same `MELT_DB_*`
-/// settings the legacy launcher sets, and holds no password. Two entries whose sockets share a directory get one
-/// mount. The mount carries a volume name and a path only, so the provider's journal and the deployment record hold
-/// no credential.
+/// it read-only at the entry's in-job path ([`DbCredentials::job_path`]). `MELT_DB_HOST` names that path, so the
+/// workload dials `<path>/.s.PGSQL.<socket>` and holds no password. Two entries on one volume share one mount. The
+/// mount carries a volume name and a path only, so the provider's journal and the deployment record hold no
+/// credential.
 fn broker_mounts(w: &Workload, refuse: &mut impl FnMut(&str, &str)) -> Vec<VolumeMount> {
-    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
-    for d in &w.databases {
+    let overlaps = |a: &str, b: &str| Path::new(a).starts_with(b) || Path::new(b).starts_with(a);
+    // Volume name to its in-job path, and the endpoint directory each volume is registered over.
+    let mut mounts: BTreeMap<&str, String> = BTreeMap::new();
+    let mut endpoints: BTreeMap<&Path, &str> = BTreeMap::new();
+    for (i, d) in w.databases.iter().enumerate() {
         let DbCredentials::Broker {
-            endpoint, volume, ..
+            endpoint,
+            socket,
+            volume,
+            ..
         } = &d.credentials
         else {
             continue;
         };
-        let path = endpoint.display().to_string();
-        let Some(v) = volume else {
+        let (Some(v), Some(path)) = (volume, d.credentials.job_path()) else {
             refuse(
                 "database.volume",
                 &format!(
-                    "a native broker entry names the provider volume the operator registered over its endpoint directory {path}, which the workload mounts read-only at that path"
+                    "a native broker entry names the provider volume the operator registered over its endpoint directory {}, which the workload mounts read-only at its path",
+                    endpoint.display()
                 ),
             );
             continue;
         };
-        let clash = w.volumes.values().find(|p| {
-            let p = std::path::Path::new(p.as_str());
-            p.starts_with(endpoint) || endpoint.starts_with(p)
-        });
-        if let Some(p) = clash {
+        let other = endpoints.entry(endpoint).or_insert(v);
+        if other != v {
             refuse(
-                "database.endpoint",
+                "database.volume",
                 &format!(
-                    "{path} overlaps the volume path {p}. A broker endpoint is mounted read-only at a path of its own"
+                    "the endpoint directory {} is named with two volumes, {other} and {v}. One directory is one provider volume",
+                    endpoint.display()
                 ),
             );
             continue;
         }
-        match by_path.get(&path) {
-            Some(other) if other != v => refuse(
-                "database.volume",
+        let field = format!("databases.{i}.path");
+        if let Err(e) = crate::image::point_path(&path) {
+            refuse(&field, &e);
+            continue;
+        }
+        let in_socket = format!("{path}/.s.PGSQL.{socket}");
+        if in_socket.len() > crate::deploy::MAX_SOCKET_PATH {
+            refuse(
+                &field,
                 &format!(
-                    "the endpoint directory {path} is named with two volumes, {other} and {v}. One directory is one provider volume"
+                    "the in-job socket {in_socket} is longer than {} bytes, the limit of a Unix socket path",
+                    crate::deploy::MAX_SOCKET_PATH
+                ),
+            );
+            continue;
+        }
+        let writable = w
+            .volumes
+            .values()
+            .map(String::as_str)
+            .chain(w.native.lease_volume.iter().map(|l| l.path.as_str()))
+            .chain([SECRETS_DIR])
+            .find(|p| overlaps(&path, p));
+        if let Some(p) = writable {
+            refuse(
+                &field,
+                &format!(
+                    "{path} overlaps the mounted path {p}. A broker volume is mounted read-only at a path of its own"
+                ),
+            );
+            continue;
+        }
+        match mounts.get(v.as_str()) {
+            Some(first) if first != &path => refuse(
+                &field,
+                &format!(
+                    "volume {v} is mounted at {first} and at {path}. Entries on one volume share one mount, so give them one path"
                 ),
             ),
             Some(_) => {}
-            None => {
-                by_path.insert(path, v.clone());
-            }
+            None => match mounts.iter().find(|(_, p)| overlaps(&path, p)) {
+                Some((first, p)) => refuse(
+                    &field,
+                    &format!(
+                        "{path} of volume {v} overlaps {p} of volume {first}. Each broker volume has a path of its own"
+                    ),
+                ),
+                None => {
+                    mounts.insert(v, path);
+                }
+            },
         }
     }
-    by_path
+    mounts
         .into_iter()
-        .map(|(path, name)| VolumeMount {
-            name,
+        .map(|(name, path)| VolumeMount {
+            name: name.to_string(),
             path,
             read_only: true,
         })
@@ -1107,15 +1240,12 @@ fn lease_volume_of(w: &Workload) -> Result<crate::deploy::LeaseVolume, Vec<Strin
                 lv.path
             ));
         }
-        for d in &w.databases {
-            if let DbCredentials::Broker { endpoint, .. } = &d.credentials {
-                if overlaps(endpoint) {
-                    out.push(format!(
-                        "{at}.path: {} overlaps the broker endpoint {}. The lease volume is mounted read-only at a path of its own",
-                        lv.path,
-                        endpoint.display()
-                    ));
-                }
+        for broker in w.databases.iter().filter_map(|d| d.credentials.job_path()) {
+            if overlaps(Path::new(&broker)) {
+                out.push(format!(
+                    "{at}.path: {} overlaps the broker path {broker}. The lease volume is mounted read-only at a path of its own",
+                    lv.path
+                ));
             }
         }
     }
@@ -1228,6 +1358,8 @@ pub enum NativeDefeat {
     SchedulerInForeground,
     /// Leave the scaled services out of the provider preflight, as the plan and the deploy once did.
     SkipScaledPreflight,
+    /// Send a layout that lacks an image point, so the provider is the one that refuses it.
+    SkipPointsCheck,
 }
 
 /// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
@@ -1665,6 +1797,12 @@ pub fn backup_worker(spec: &Spec) -> Result<Report, String> {
 }
 
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
+    // DEFEAT HOOK (debug builds only): the grant-host defeat run drives the shipped binary, so it selects
+    // `SkipPointsCheck` by variable.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MELT_DEFEAT_SKIP_POINTS_CHECK").is_some() {
+        return deploy_with(spec, NativeDefeat::SkipPointsCheck);
+    }
     deploy_with(spec, NativeDefeat::None)
 }
 
@@ -1678,6 +1816,13 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             return Ok(Report { code: 2, lines });
         }
     };
+    // A layout that lacks a point is refused before any push and any provider mutation.
+    if defeat != NativeDefeat::SkipPointsCheck {
+        let points = layout_point_refusals(spec);
+        if !points.is_empty() {
+            return Ok(refused(points));
+        }
+    }
     // A snapshot's brokers and each workload's are checked before any change, so a deploy whose snapshot cannot be
     // taken or whose workload has no broker changes nothing.
     // A declared rotation broker is started here, ahead of the check that looks for it.
@@ -1799,6 +1944,11 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
         Ok(c) => c,
         Err(rs) => return Ok(refused(rs)),
     };
+    // The deploy refuses a layout that lacks a point, so the plan does too.
+    let points = layout_point_refusals(spec);
+    if !points.is_empty() {
+        return Ok(refused(points));
+    }
     // The deploy refuses a snapshot or a workload whose brokers are not ready, so the plan does too.
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
@@ -1900,18 +2050,20 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     // The broker mapping of each workload, as `map_as` mounts it: the workload holds no password.
     for w in spec.jobs.iter().chain(&spec.services) {
         for d in &w.databases {
-            if let DbCredentials::Broker {
-                endpoint,
-                socket,
-                volume: Some(v),
-            } = &d.credentials
+            if let (
+                DbCredentials::Broker {
+                    socket,
+                    volume: Some(v),
+                    ..
+                },
+                Some(path),
+            ) = (&d.credentials, d.credentials.job_path())
             {
                 lines.push(format!(
-                    "{}: database {} as role {} through its CCSD broker: volume {v} mounted read-only at {}, socket {socket}, no password",
+                    "{}: database {} as role {} through its CCSD broker: volume {v} mounted read-only at {path}, socket {socket}, no password",
                     w.name,
                     d.name,
-                    d.role,
-                    endpoint.display()
+                    d.role
                 ));
             }
         }
@@ -2809,16 +2961,17 @@ mod tests {
             role: "app".into(),
             name: "app".into(),
             credentials: DbCredentials::Broker {
-                endpoint: PathBuf::from("/run/melt-lease/pg"),
+                endpoint: PathBuf::from("/srv/ccsd/pg"),
                 socket: 5432,
                 volume: Some("pg".into()),
+                path: Some("/run/melt-lease/pg".into()),
             },
             env_prefix: String::new(),
         });
         let e = wire_configs(&s).err().unwrap().join("\n");
         assert!(
             e.contains(&format!(
-                "{at}.path: /run/melt-lease overlaps the broker endpoint /run/melt-lease/pg"
+                "{at}.path: /run/melt-lease overlaps the broker path /run/melt-lease/pg"
             )),
             "{e}"
         );
@@ -3792,6 +3945,297 @@ mod tests {
         port: u16,
         blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         log: Arc<Mutex<Vec<String>>>,
+    }
+
+    // ---- image points (feature melt-image-build-writes-native-mount-points) -------------------------------------
+
+    /// A native api and a `seed` job with secrets, volumes and broker entries. `db` is the api's broker block.
+    fn points_text(top: &str, db: &str, extra: &str) -> String {
+        format!(
+            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-service\n{BOUNDS}    volumes: {{seeded: /var/lib/seeded}}\n    database: {{role: postgres, name: app, endpoint: /srv/host-a/seed, socket: 6543, volume: pg-seed}}\nservices:\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n{extra}{db}"
+        )
+    }
+
+    const POINTS_TOP: &str = "provider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}\n";
+    const POINTS_DB: &str = "    databases:\n      - {role: app_rw, name: app, endpoint: /srv/host-a/api, socket: 6543, volume: pg-app}\n      - {role: audit_w, name: audit, endpoint: /srv/host-a/audit, socket: 6544, volume: pg-audit, path: /var/run/audit-db, env_prefix: AUDIT_}\n";
+
+    #[test]
+    fn a_native_broker_entry_mounts_at_its_in_job_path_not_the_host_endpoint() {
+        let spec = Spec::parse(&points_text(POINTS_TOP, POINTS_DB, "")).unwrap();
+        let d = desired(&spec).unwrap();
+        let api = &d.services[0].spec;
+        let mount = |name: &str, path: &str| VolumeMount {
+            name: name.into(),
+            path: path.into(),
+            read_only: true,
+        };
+        assert_eq!(
+            api.volumes,
+            vec![
+                mount("pg-app", "/run/melt-db/pg-app"),
+                mount("pg-audit", "/var/run/audit-db"),
+            ]
+        );
+        assert_eq!(api.env["MELT_DB_HOST"], "/run/melt-db/pg-app");
+        assert_eq!(api.env["AUDIT_MELT_DB_HOST"], "/var/run/audit-db");
+        assert!(d.jobs[0]
+            .spec
+            .volumes
+            .contains(&mount("pg-seed", "/run/melt-db/pg-seed")));
+        let sent = serde_json::to_string(&(api, &d.jobs[0].spec)).unwrap();
+        assert!(!sent.contains("/srv/host-a"), "a host directory: {sent}");
+
+        // Two entries on one volume share one mount.
+        let shared = POINTS_DB
+            .replace("/srv/host-a/audit", "/srv/host-a/api")
+            .replace(
+                "volume: pg-audit, path: /var/run/audit-db",
+                "volume: pg-app",
+            );
+        let d = desired(&Spec::parse(&points_text(POINTS_TOP, &shared, "")).unwrap()).unwrap();
+        assert_eq!(
+            d.services[0].spec.volumes,
+            vec![mount("pg-app", "/run/melt-db/pg-app")]
+        );
+
+        // The legacy launcher still mounts and names the endpoint, and refuses path by name.
+        let legacy = format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    health: {{kind: http, port: 9100, path: /healthz}}\n    database: {{role: app_rw, name: app, endpoint: /srv/host-a/api, socket: 6543}}\n"
+        );
+        let l = Spec::parse(&legacy).unwrap();
+        assert_eq!(l.services[0].env["MELT_DB_HOST"], "/srv/host-a/api");
+        let mounts = l.services[0].mounts(Path::new("/srv/melt"));
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source, PathBuf::from("/srv/host-a/api"));
+        assert_eq!(mounts[0].target, "/srv/host-a/api");
+        let e = Spec::parse(&legacy.replace("socket: 6543", "socket: 6543, path: /run/db"))
+            .unwrap_err();
+        assert!(
+            e.contains("api: database path ") && e.contains("provider: fastenv"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_bad_broker_path_is_refused_by_field() {
+        let one = |path: &str| {
+            format!("    database: {{role: app_rw, name: app, endpoint: /srv/host-a/api, socket: 6543, volume: pg-app, path: {path}}}\n")
+        };
+        let long = format!("/{}", "d".repeat(100));
+        let two = |a: &str, b: &str| {
+            POINTS_DB
+                .replace("volume: pg-app", &format!("volume: pg-app, path: {a}"))
+                .replace("/var/run/audit-db", b)
+        };
+        let volumes = "    volumes: {data: /var/lib/data}\n";
+        for (db, field, why) in [
+            (one("run/db"), 0, "not an absolute path"),
+            (one("/run/../db"), 0, "not a clean path"),
+            (one("/run/db/"), 0, "not a clean path"),
+            (one("/tmp/db"), 0, "lies under"),
+            (one(&long), 0, "longer than 107 bytes"),
+            (
+                one("/var/lib/data/db"),
+                0,
+                "overlaps the mounted path /var/lib/data",
+            ),
+            (
+                one("/var/lib"),
+                0,
+                "overlaps the mounted path /var/lib/data",
+            ),
+            (
+                one("/run/secrets/db"),
+                0,
+                "overlaps the mounted path /run/secrets",
+            ),
+            (
+                two("/run/db", "/run/db"),
+                1,
+                "overlaps /run/db of volume pg-app",
+            ),
+            (
+                two("/run/db", "/run/db/audit"),
+                1,
+                "overlaps /run/db of volume pg-app",
+            ),
+            (
+                two("/run/db", "/run/other")
+                    .replace("volume: pg-audit", "volume: pg-app")
+                    .replace("/srv/host-a/audit", "/srv/host-a/api"),
+                1,
+                "Entries on one volume share one mount",
+            ),
+        ] {
+            let spec = Spec::parse(&points_text(POINTS_TOP, &db, volumes)).unwrap();
+            // `deploy` maps first, so the refusal comes before it connects or changes anything.
+            let r = deploy(&spec).unwrap();
+            assert_eq!(r.code, 2, "{db}: {:?}", r.lines);
+            let at = format!("refused: services.api.databases.{field}.path: ");
+            assert!(
+                r.lines
+                    .iter()
+                    .any(|l| l.starts_with(&at) && l.contains(why)),
+                "{at}{why}: {:?}",
+                r.lines
+            );
+            assert_eq!(r.lines.last().unwrap(), "nothing was changed");
+        }
+        // A lease volume path. A scaled service names no database entry in a spec, so the lease volume is added to
+        // the parsed workload: the refusal still holds should either rule change.
+        let mut spec = Spec::parse(&points_text(POINTS_TOP, &one("/run/db"), "")).unwrap();
+        spec.services[0].native.lease_volume = Some(crate::deploy::LeaseVolume {
+            volume: "lease".into(),
+            volume_dir: "/srv/lease".into(),
+            path: "/run/db/lease".into(),
+        });
+        let r = desired(&spec).unwrap_err();
+        assert!(
+            r.iter()
+                .any(|l| l.starts_with("services.api.databases.0.path: ")
+                    && l.contains("overlaps the mounted path /run/db/lease")),
+            "{r:?}"
+        );
+    }
+
+    /// `(path, is a file)` of every mount and delivered file of a wire spec, and of the points of a workload.
+    fn assert_points_are_the_wire_paths(w: &Workload, wire: &WireSpec, lease: Option<&str>) {
+        let mut sent: std::collections::BTreeSet<(String, bool)> = wire
+            .volumes
+            .iter()
+            .map(|v| (v.path.clone(), false))
+            .chain(wire.files.iter().map(|f| (f.path.clone(), true)))
+            .collect();
+        // The scheduler adds the lease mount to each replica's create.
+        sent.extend(lease.map(|p| (p.to_string(), false)));
+        let points: std::collections::BTreeSet<(String, bool)> = image_points(w)
+            .into_iter()
+            .map(|p| (p.path, p.kind == PointKind::File))
+            .collect();
+        assert_eq!(points, sent, "{}", w.name);
+    }
+
+    #[test]
+    fn image_points_match_the_paths_the_native_mapping_mounts() {
+        let (typical, dir) = typical_with(|t| t);
+        let secret = dir.join("secrets").join("db_password");
+        let brokered = Spec::parse(&points_text(
+            POINTS_TOP,
+            POINTS_DB,
+            &format!(
+                "    secrets: {{token: {}}}\n    volumes: {{data: /var/lib/data}}\n",
+                secret.display()
+            ),
+        ))
+        .unwrap();
+        let mut seen = 0;
+        for spec in [&typical, &brokered] {
+            let d = desired(spec).unwrap();
+            for j in &d.jobs {
+                let w = spec.jobs.iter().find(|w| w.name == j.name).unwrap();
+                assert_points_are_the_wire_paths(w, &j.spec, None);
+                seen += 1;
+            }
+            for svc in &d.services {
+                let w = spec.services.iter().find(|w| w.name == svc.name).unwrap();
+                assert_points_are_the_wire_paths(w, &svc.spec, None);
+                seen += 1;
+            }
+        }
+        for c in wire_configs(&typical).unwrap() {
+            let w = typical
+                .services
+                .iter()
+                .find(|w| w.name == c.service)
+                .unwrap();
+            let lease = c.lease_volume.as_ref().map(|l| l.path.as_str());
+            assert!(lease.is_some());
+            assert_points_are_the_wire_paths(w, &c.template, lease);
+            seen += 1;
+        }
+        assert_eq!(seen, 6, "every workload of both specs was compared");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_layout_missing_a_point_is_refused_before_any_push() {
+        let n = Native::new("points");
+        let reg = node_registry();
+        let secret = n.dir.join("token");
+        fs::write(&secret, "s3cret").unwrap();
+        // The provider double's registered volume.
+        fs::create_dir_all(n.dir.join("vols").join("data")).unwrap();
+        // A static ELF header with no interpreter is all the build checks.
+        let binary = n.dir.join("app");
+        let mut elf = vec![0u8; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        fs::write(&binary, elf).unwrap();
+        let build = |name: &str, files: &[&str]| {
+            let layout = n.dir.join(name);
+            let built = crate::image::build(
+                &crate::image::BuildSpec {
+                    binary: binary.clone(),
+                    assets: None,
+                    user: "65532".into(),
+                    env: Vec::new(),
+                    mount_dirs: vec!["/var/lib/data".into()],
+                    mount_files: files.iter().map(|f| f.to_string()).collect(),
+                },
+                &layout,
+            )
+            .unwrap();
+            let mut spec = n.spec(
+                "",
+                &format!(", registry: 'http://127.0.0.1:{}'", reg.port),
+                "    entrypoint: [/task, exit, '0']\n",
+                &format!(
+                    "    layout: {}\n    volumes: {{data: /var/lib/data}}\n    secrets: {{token: {}}}\n",
+                    layout.display(),
+                    secret.display()
+                ),
+            );
+            let api = spec.services.iter_mut().find(|w| w.name == "api").unwrap();
+            api.image = format!("registry.example/app:1@{}", built.digest);
+            spec
+        };
+        let lacking = build("lacking", &[]);
+        for r in [
+            deploy(&lacking).unwrap(),
+            plan(&lacking, Reach::ReadOnly).unwrap(),
+        ] {
+            assert_eq!(r.code, 2, "{:?}", r.lines);
+            let want = format!(
+                "holds no file /run/secrets/token, which the native launch binds onto. Build it with `melt image build --binary <static-binary> --out {} --points-from <spec.yaml> --repository registry.example/app`",
+                n.dir.join("lacking").display()
+            );
+            let named: Vec<&String> = r
+                .lines
+                .iter()
+                .filter(|l| l.starts_with("refused: services.api."))
+                .collect();
+            assert_eq!(named.len(), 1, "{:?}", r.lines);
+            assert!(
+                named[0].starts_with("refused: services.api.secrets.token: ")
+                    && named[0].contains(&want),
+                "{named:?}"
+            );
+        }
+        assert!(
+            reg.log.lock().unwrap().is_empty(),
+            "{:?}",
+            reg.log.lock().unwrap()
+        );
+        assert!(
+            n.provider.effects().is_empty(),
+            "{:?}",
+            n.provider.effects()
+        );
+        // The controls: the defeat sends the same layout, and a layout with every point deploys.
+        let r = deploy_with(&lacking, NativeDefeat::SkipPointsCheck).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert!(!reg.log.lock().unwrap().is_empty());
+        let r = deploy(&build("whole", &["/run/secrets/token"])).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
     }
 
     fn sha(bytes: &[u8]) -> String {
