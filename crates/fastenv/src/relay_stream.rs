@@ -103,6 +103,9 @@ pub(super) struct Incoming {
     left: usize,
     half: bool,
     end: bool,
+    /// A malformed frame was read. Nothing after it can be trusted, so this
+    /// connection never ends cleanly and its pair is spent.
+    broken: bool,
 }
 
 impl Incoming {
@@ -138,7 +141,10 @@ impl Incoming {
                 self.end = true;
                 Ok(Got::End)
             }
-            _ => Err(malformed("a stream frame is malformed")),
+            _ => {
+                self.broken = true;
+                Err(malformed("a stream frame is malformed"))
+            }
         }
     }
 
@@ -213,7 +219,7 @@ pub(super) fn carry(slot: RawFd, peer: Option<RawFd>, cap: usize, how: Carry<'_>
         mut incoming,
         first,
         mut bound,
-        mut drain,
+        drain,
         return_before_end,
     } = how;
     let mut done = Done {
@@ -240,6 +246,17 @@ pub(super) fn carry(slot: RawFd, peer: Option<RawFd>, cap: usize, how: Carry<'_>
     let mut last_moved = Instant::now();
     let mut deadline: Option<Instant> = None;
     // End this side's connection now: the peer is closed and `END` follows.
+    // A reader that already met a malformed frame carries nothing more. What
+    // the caller had to say, such as a refusal by name, is still written.
+    if incoming.broken {
+        if !out.is_empty() {
+            let _ = write_all(slot, &out);
+        }
+        if let Some(p) = peer {
+            shut(p, libc::SHUT_RDWR);
+        }
+        return done;
+    }
     let abort = |ending: &mut bool, sink: &mut bool| {
         *ending = true;
         *sink = true;
@@ -269,7 +286,9 @@ pub(super) fn carry(slot: RawFd, peer: Option<RawFd>, cap: usize, how: Carry<'_>
             if why.is_some() && !ending {
                 done.ended = why;
                 bound = None;
-                drain = Some(FRAME_TIMEOUT);
+                // From here, not from `END`: a job that stops reading the pair
+                // must not hold it past its bound.
+                deadline = Some(Instant::now() + FRAME_TIMEOUT);
                 abort(&mut ending, &mut sink);
             }
         }
@@ -295,7 +314,7 @@ pub(super) fn carry(slot: RawFd, peer: Option<RawFd>, cap: usize, how: Carry<'_>
             if ending && !end_queued {
                 end_queued = true;
                 out.extend_from_slice(&header(END, 0));
-                deadline = drain.map(|d| Instant::now() + d);
+                deadline = deadline.or_else(|| drain.map(|d| Instant::now() + d));
             } else if peer_eof && !half_queued && !ending {
                 half_queued = true;
                 out.extend_from_slice(&header(HALF_CLOSE, 0));

@@ -5275,6 +5275,85 @@ mod tests {
         }
     }
 
+    /// A reused relay over `d` with no agent: the test holds the job's ends.
+    fn reused_pairs(d: Declared, health: Option<u16>) -> Pairs {
+        let granted = match health {
+            Some(_) => vec![],
+            None => vec![d.name.clone()],
+        };
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mut pairs = Setup {
+            incarnation: "inc-bad-frame".to_owned(),
+            declarations: Arc::new(Declarations::load(vec![d]).expect("a valid table")),
+            granted,
+            health,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::new(FixedResolver::new()) as Arc<dyn Resolve>,
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect("setup");
+        pairs.reuse_pairs();
+        pairs.relay.start().expect("start");
+        pairs
+    }
+
+    /// A frame of no known kind, with an `END` right behind it.
+    const BAD_FRAME_THEN_END: [u8; 10] = [9, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+
+    /// Everything the relay still writes on `fd` before it ends the pair.
+    fn drained(fd: RawFd) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match job::recv(fd, &mut buf, Duration::from_secs(5)).expect("the pair ends") {
+                0 => return got,
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// A malformed frame in place of a CONNECT head spends the pair, even with
+    /// a good `END` behind it. The client is still told why.
+    #[test]
+    fn a_bad_frame_in_a_connect_head_spends_the_reused_pair() {
+        let mut d = vendor(&["api.anthropic.com"]);
+        d.slots = 1;
+        let pairs = reused_pairs(d, None);
+        let id = pairs.relay.endpoint_ids()["vendor"];
+        let fd = pairs.job_ends[0].as_raw_fd();
+        assert!(job::open(fd, &Open::of(&id, 0)).expect("open").ok);
+        job::send(fd, &BAD_FRAME_THEN_END).expect("send");
+        let told = String::from_utf8_lossy(&drained(fd)).into_owned();
+        assert!(told.contains(CONNECT_REQUEST_MALFORMED), "{told}");
+        assert!(!pairs.relay.has_slot("vendor"), "the pair was not spent");
+        assert!(job::open(fd, &Open::of(&id, 0)).is_err());
+        pairs.relay.close();
+    }
+
+    /// A malformed frame in place of a probe's answer spends the pair too.
+    #[test]
+    fn a_bad_frame_in_a_probe_answer_spends_the_reused_pair() {
+        let mut d = declared("db-health", Class::Health, 0);
+        d.slots = 1;
+        let pairs = reused_pairs(d, Some(8080));
+        let fd = pairs.job_ends[0].as_raw_fd();
+        let agent = std::thread::spawn(move || {
+            let _: Option<Open> = read_frame(fd, Duration::from_secs(5)).expect("the open");
+            write_frame(fd, &Reply::ok()).expect("the reply");
+            write_all(fd, &BAD_FRAME_THEN_END).expect("the frames");
+        });
+        assert!(pairs
+            .relay
+            .probe("db-health", "/healthz", Duration::from_secs(5))
+            .is_err());
+        agent.join().expect("the agent");
+        assert!(!pairs.relay.has_slot("db-health"), "the pair was not spent");
+        pairs.relay.close();
+    }
+
     /// The settled allowlist is the Docker agent sandbox's, exactly: the
     /// claude login's three hosts and the six `--egress-host` entries.
     #[test]
