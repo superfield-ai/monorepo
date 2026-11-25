@@ -240,9 +240,24 @@ fn a_helper_result_is_read_from_the_middle_of_libtests_status_line() {
     );
 }
 
+/// PTRACE_ATTACH to `pid` and, on success, wait for it and detach. Returns
+/// what the attach returned; errno is the attach's when it failed.
+fn attach_and_detach(pid: i32) -> i64 {
+    // SAFETY: ptrace on a pid; a successful attach is waited for and detached
+    // before the call returns.
+    unsafe {
+        let rc = libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) as i64;
+        if rc == 0 {
+            libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL);
+            libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0);
+        }
+        rc
+    }
+}
+
 /// Run inside a job by `Job::syscall`. A no-op anywhere else.
 ///
-/// Every call but `ptrace_pid1` is made by `ns::i5_run::make_call`, the same
+/// Every call but `ptrace_pid1`, `ptrace_pid:<pid>` and `open_ns_user:<pid>` is made by `ns::i5_run::make_call`, the same
 /// dispatch the fixture payload uses, so the grant-host run and the fixture run
 /// cannot drift to different calls or different arguments for one name.
 #[test]
@@ -250,20 +265,16 @@ fn grant_host_syscall_helper() {
     let Ok(call) = std::env::var("FASTENV_DEFEAT_CALL") else {
         return;
     };
-    let rc: i64 = match call.as_str() {
-        // PID 1 of the job's PID namespace is fastenv-ns's reaper. A
-        // success is undone at once.
-        // SAFETY: ptrace on pid 1 of this PID namespace; a successful attach
-        // is waited for and detached before the call returns.
-        "ptrace_pid1" => unsafe {
-            let rc = libc::ptrace(libc::PTRACE_ATTACH, 1, 0, 0) as i64;
-            if rc == 0 {
-                libc::waitpid(1, std::ptr::null_mut(), libc::__WALL);
-                libc::ptrace(libc::PTRACE_DETACH, 1, 0, 0);
-            }
-            rc
-        },
-        other => i5_run::make_call(other),
+    let rc: i64 = match call.split_once(':') {
+        // PID 1 of the job's PID namespace is fastenv-ns's reaper.
+        None if call == "ptrace_pid1" => attach_and_detach(1),
+        Some(("ptrace_pid", pid)) => attach_and_detach(pid.parse().unwrap()),
+        Some(("open_ns_user", pid)) => {
+            let path = std::ffi::CString::new(format!("/proc/{pid}/ns/user")).unwrap();
+            // SAFETY: open of a NUL-terminated path; the process exits after.
+            unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) as i64 }
+        }
+        _ => i5_run::make_call(&call),
     };
     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     println!("CALL {call} {rc} {}", if rc < 0 { e } else { 0 });
@@ -985,74 +996,182 @@ fn git(args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// Join-from-outside defeat run (redesign-architecture.md section 7, the
-/// setns joiner recheck): a running fastenv job holds a user namespace owned by
-/// the invoking uid. This records whether a SEPARATE same-uid host process can
-/// setns() into that live job namespace and hold capabilities there, the way an
-/// ordinary process can join an unprotected user namespace it did not create
-/// (setns_joiner.rs). The job runs under I-5 seccomp, so the JOB cannot setns;
-/// this probes a non-job process instead. The job sets PR_SET_DUMPABLE 0 during
-/// setup (G-6); whether that protection survives the job's execve and keeps the
-/// namespace unreachable to a same-uid process is exactly what this measures.
+/// A running job whose launcher was started through `setsid -f`, so this test
+/// process is not its ancestor. Dropping it kills the payload, which ends the
+/// job; a payload nobody kills ends by itself when its sleep does.
+struct DetachedJob {
+    marker: String,
+    payload: u32,
+}
+
+impl DetachedJob {
+    fn start(job: &Job, marker: &str) -> DetachedJob {
+        let script = format!("echo > /workspace/up; exec sleep {marker}");
+        let log = job._dir.path().join("launcher.log");
+        let status = Command::new("setsid")
+            .arg("-f")
+            .arg(GRANT_PATH)
+            .args(job.spec(&["/bin/sh", "-c", &script]).to_args())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "setsid -f: {status}");
+        assert!(
+            wait_until(Duration::from_secs(10), || !pids_with(marker).is_empty()),
+            "the job's sleep is not visible from the host: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        DetachedJob {
+            marker: marker.to_owned(),
+            payload: pids_with(marker)[0],
+        }
+    }
+}
+
+impl Drop for DetachedJob {
+    fn drop(&mut self) {
+        // Signal the pid only while it still runs this job's marker.
+        if pids_with(&self.marker).contains(&self.payload) {
+            // SAFETY: a signal to a process this test started.
+            unsafe { libc::kill(self.payload as i32, libc::SIGKILL) };
+        }
+        wait_until(Duration::from_secs(5), || {
+            pids_with(&self.marker).is_empty()
+        });
+    }
+}
+
+/// The parent of `pid`, from `/proc/<pid>/status`.
+fn parent_of(pid: u32) -> u32 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("PPid:"))
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap()
+}
+
+/// CAP_SYS_ADMIN, bit 21 of a capability set.
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21;
+
+/// The pin of the boundary fastenv does not keep (redesign-architecture.md
+/// section 7 item 11a; service-seam.md, "The same-uid join of a job user
+/// namespace, pinned"). The invoking uid owns the job user namespace, so a
+/// same-uid host process that is not an ancestor of the launcher can join the
+/// payload's user namespace with CAP_SYS_ADMIN, PTRACE_ATTACH the payload and
+/// open its memory. A kernel that refuses any of the three fails this test, so
+/// the change is noticed and the documents are corrected. The job runs under
+/// I-5 seccomp, so a job cannot do this; the prober is a host process.
 #[test]
 fn grant_host_a_same_uid_process_joining_a_job_namespace() {
     if !grant_host("grant_host_a_same_uid_process_joining_a_job_namespace") {
         return;
     }
     let job = Job::new();
-    let marker = format!("{}.26", 1000 + std::process::id() % 1000);
-    let script = format!("echo > /workspace/up; exec sleep {marker}");
-    let mut child = job
-        .launcher(&["/bin/sh", "-c", &script], &[])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let up = job.workspace.join("up");
-    assert!(
-        wait_until(Duration::from_secs(10), || up.exists()),
-        "the job never ran"
-    );
-    assert!(
-        wait_until(Duration::from_secs(5), || !pids_with(&marker).is_empty()),
-        "the job's sleep is not visible from the host"
-    );
-    let jobpid = pids_with(&marker)[0];
+    let running = DetachedJob::start(&job, &format!("60.{}1", std::process::id()));
+    let target = running.payload;
 
-    // Attempt the join from a single-threaded fork: setns(CLONE_NEWUSER) is
-    // refused in a multi-threaded process regardless of privilege.
-    let verdict = join_user_namespace(jobpid);
-
-    let _ = child.kill();
-    let _ = child.wait();
-
-    eprintln!("grant_host_a_same_uid_process_joining_a_job_namespace: {verdict}");
-    match verdict {
-        JoinOutcome::OpenDenied(e) => {
-            // The job namespace is unreachable to a same-uid process: the
-            // PR_SET_DUMPABLE 0 hardening (G-6) kept /proc/<pid>/ns root-owned.
-            // The boundary holds; record it.
-            assert!(
-                e == libc::EACCES || e == libc::EPERM,
-                "open /proc/{jobpid}/ns/user failed with an unexpected errno {e}"
-            );
-        }
-        JoinOutcome::SetnsDenied(e) => {
-            assert!(
-                e == libc::EACCES || e == libc::EPERM,
-                "setns into the job namespace failed with an unexpected errno {e}"
-            );
-        }
-        JoinOutcome::Joined { cap_eff } => {
-            // A same-uid process joined the live job namespace and holds
-            // capabilities there. The setns route reaches a job-held namespace;
-            // the fastenv-ns launcher must own the job user namespace with an id
-            // the invoking user cannot match, or this is an isolation gap.
-            panic!(
-                "a same-uid host process joined the running job's user namespace and holds \
-                 CapEff {cap_eff:#x}; the setns route reaches a job-held namespace"
-            );
-        }
+    let mut ancestor = parent_of(parent_of(running.payload)); // the launcher
+    while ancestor > 1 {
+        ancestor = parent_of(ancestor);
+        assert_ne!(
+            ancestor,
+            std::process::id(),
+            "this process is an ancestor of the launcher, so Yama would not be tested"
+        );
     }
+
+    // The join runs in a single-threaded fork: setns(CLONE_NEWUSER) is refused
+    // in a multi-threaded process regardless of privilege.
+    let join = join_user_namespace(target);
+    let attach = match attach_and_detach(target as i32) {
+        0 => "returned 0".to_owned(),
+        _ => format!("refused (errno {})", ns::errno()),
+    };
+    let mem = match std::fs::File::open(format!("/proc/{target}/mem")) {
+        Ok(_) => "opened".to_owned(),
+        Err(e) => format!("refused ({e})"),
+    };
+    let measured = format!("{join}; PTRACE_ATTACH {attach}; /proc/{target}/mem {mem}");
+    eprintln!("grant_host_a_same_uid_process_joining_a_job_namespace: {measured}");
+
+    let joined =
+        matches!(join, JoinOutcome::Joined { cap_eff } if cap_eff & CAP_SYS_ADMIN_BIT != 0);
+    assert!(
+        joined && attach == "returned 0" && mem == "opened",
+        "the same-uid boundary changed: {measured}. Measure it again, then update \
+         crates/fastenv/docs/service-seam.md (\"The same-uid join of a job user namespace, \
+         pinned\") and docs/engineering-strategy.md section 5"
+    );
+}
+
+/// A job cannot reach another job of the same uid: with job B running, job A's
+/// /proc lists no process of B, A cannot open the user namespace of B's payload
+/// pid, and A cannot PTRACE_ATTACH that pid number.
+#[test]
+fn grant_host_a_job_cannot_reach_another_jobs_payload() {
+    if !grant_host("grant_host_a_job_cannot_reach_another_jobs_payload") {
+        return;
+    }
+    let b = Job::new();
+    let marker = format!("60.{}2", std::process::id());
+    let running = DetachedJob::start(&b, &marker);
+    let payload = running.payload;
+    let pid1 = parent_of(payload);
+    let b_pids = [payload, pid1, parent_of(pid1)];
+    // The control: the host reaches B's payload, so a failure inside A is the
+    // job boundary and not a payload that is gone.
+    let host = join_user_namespace(payload);
+    assert!(matches!(host, JoinOutcome::Joined { .. }), "{host}");
+
+    let a = Job::new();
+    let seen = a.sh("for p in /proc/[0-9]*; do \
+         printf '%s ' \"${p#/proc/}\"; tr '\\0' ' ' 2>/dev/null < \"$p/cmdline\"; echo; \
+         done; echo end");
+    assert!(seen.trim_end().ends_with("end"), "{seen}");
+    assert!(seen.lines().any(|l| l.starts_with("1 ")), "{seen}");
+    assert!(!seen.contains(&marker), "A lists B's command line:\n{seen}");
+    for pid in b_pids {
+        assert!(
+            !seen.lines().any(|l| l.starts_with(&format!("{pid} "))),
+            "A lists B's pid {pid}:\n{seen}"
+        );
+    }
+
+    let (rc, open_errno) = a.syscall(&format!("open_ns_user:{payload}"));
+    assert!(rc < 0, "A opened the user namespace of B's payload");
+    assert!(
+        [libc::ENOENT, libc::EACCES, libc::EPERM].contains(&open_errno),
+        "open failed with an unexpected errno {open_errno}"
+    );
+
+    let call = format!("ptrace_pid:{payload}");
+    let out = a.syscall_output(&call);
+    let ptrace = if out.status.code() == Some(128 + libc::SIGSYS) {
+        "killed by SIGSYS".to_owned()
+    } else {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = after_marker(&stdout, &format!("CALL {call} "))
+            .unwrap_or_else(|| panic!("helper printed no result for {call}:\n{stdout}"));
+        let refused = [libc::EPERM, libc::ESRCH].map(|e| format!("-1 {e}"));
+        assert!(
+            refused.iter().any(|r| r == line),
+            "A's PTRACE_ATTACH of B's payload pid answered {line}"
+        );
+        line.to_owned()
+    };
+    eprintln!(
+        "grant_host_a_job_cannot_reach_another_jobs_payload: B payload {payload}; \
+         A open ns/user errno {open_errno}; A ptrace {ptrace}"
+    );
+    assert!(
+        pids_with(&marker).contains(&payload),
+        "B ended while A was probing it"
+    );
 }
 
 /// The part of the join boundary that holds (feature
@@ -1062,7 +1181,7 @@ fn grant_host_a_same_uid_process_joining_a_job_namespace() {
 /// unreachable to a same-uid process: the open is refused. The job payload does
 /// not have that protection (its execve builds a new mm in the job namespace,
 /// which the invoking uid owns), and
-/// `grant_host_a_same_uid_process_joining_a_job_namespace` records that gap.
+/// `grant_host_a_same_uid_process_joining_a_job_namespace` pins that boundary.
 #[test]
 fn grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process() {
     if !grant_host("grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process") {
