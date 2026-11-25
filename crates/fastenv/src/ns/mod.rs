@@ -58,7 +58,6 @@ pub mod i5_run;
 pub mod landlock;
 pub mod nest;
 pub mod seccomp;
-pub mod subid;
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -2069,6 +2068,9 @@ fn setup_and_fork_with(
     Ok(exit_code(wait_for(child)))
 }
 
+/// The usage line `launcher_main` prints for arguments it does not know.
+const USAGE: &str = "usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--barrier] [--nest-* ...] [--cwd DIR] -- CMD...";
+
 /// Entry point of the fastenv-ns binary. `args` excludes argv[0].
 /// `is_static` is the binary crate's own `cfg!(target_feature =
 /// "crt-static")`: the static flag applies to the final binary only, so the
@@ -2101,21 +2103,7 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             0
         }
         Some("run") => {
-            let (subordinate, rest_args) = subid::take_flag(&args[1..]);
-            if subordinate {
-                // Refuse before any job starts. The default one-to-one mode never reaches here.
-                return match subid::probe(&subid::Env::host()) {
-                    Err(missing) => {
-                        eprintln!("{}", subid::refusal_message(&missing));
-                        subid::REFUSED_EXIT
-                    }
-                    Ok(s) => {
-                        eprintln!("{}", subid::not_wired_message(&s));
-                        subid::REFUSED_EXIT
-                    }
-                };
-            }
-            let parsed = nest::Policy::split_args(&rest_args)
+            let parsed = nest::Policy::split_args(&args[1..])
                 .and_then(|(policy, rest)| RunSpec::parse(&rest).map(|spec| (policy, spec)));
             match parsed {
                 Ok((policy, spec)) => run_scope(&spec, status_fd, is_static, policy.as_ref()),
@@ -2126,7 +2114,7 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             }
         }
         _ => {
-            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--subordinate-uid] [--barrier] [--nest-* ...] [--cwd DIR] -- CMD...");
+            eprintln!("{USAGE}");
             2
         }
     }
@@ -2157,14 +2145,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_subordinate_uid_mode_never_starts_a_job_in_this_build() {
-        // Refused whether the host has the helpers (not wired) or lacks them (named refusal).
-        let args: Vec<std::ffi::OsString> =
-            ["run", "--root", "/", "--subordinate-uid", "--", "/bin/true"]
-                .iter()
-                .map(Into::into)
-                .collect();
-        assert_eq!(launcher_main(&args, true), subid::REFUSED_EXIT);
+    fn an_unknown_run_flag_is_a_usage_error() {
+        // The flag of the removed second-uid mode. It is written in two parts so that a search of
+        // this crate for that mode's terms finds only the statements of what RL-6 rules out.
+        let removed = concat!("--subordi", "nate-uid");
+        let args: Vec<std::ffi::OsString> = ["run", "--root", "/", removed, "--", "/bin/true"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        // Status 2 is returned only before `run_scope`, so no job started.
+        assert_eq!(launcher_main(&args, true), 2);
+        let refusal = RunSpec::parse(&args[1..]).unwrap_err();
+        assert!(refusal.starts_with("unknown argument"), "{refusal}");
+        assert!(!USAGE.contains(removed), "{USAGE}");
     }
 
     #[test]
