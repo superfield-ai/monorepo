@@ -4,10 +4,17 @@
 //! It runs the binary as a separate process on a socket in a temporary directory. A test process has
 //! one UID, so the refused-peer case starts a daemon that allows a different UID.
 
-use melt_cred::ccsd::{CcsdClient, CcsdError, Refusal, KEY_ID_LEN, SIGN_DOMAIN};
+use ccsd_protocol::{read_frame, write_frame, Frame, Message};
+use melt_cred::ccsd::{
+    verify_release_manifest, CcsdClient, CcsdError, Refusal, KEY_ID_LEN, SIGN_DOMAIN,
+    TYPED_SIGN_DOMAIN,
+};
+use melt_web_bundle::Manifest;
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
-use std::os::unix::fs::MetadataExt;
+use std::io::Read as _;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -54,13 +61,17 @@ struct Daemon {
 
 impl Daemon {
     fn start(allowed_uid: u32) -> Daemon {
-        let dir = tempfile::tempdir().unwrap();
+        Daemon::start_in(tempfile::tempdir().unwrap(), allowed_uid, &[])
+    }
+
+    fn start_in(dir: tempfile::TempDir, allowed_uid: u32, more: &[&std::ffi::OsStr]) -> Daemon {
         let socket = dir.path().join("ccsd.sock");
         let mut child = Command::new(ccsd_bin())
             .arg("--socket")
             .arg(&socket)
             .arg("--allow-uid")
             .arg(allowed_uid.to_string())
+            .args(more)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -174,4 +185,161 @@ fn oversized_message_is_refused_before_sending() {
         client.sign(&key.key_id, &vec![0u8; 65_537]),
         Err(CcsdError::MessageTooLong)
     ));
+}
+
+/// The golden release manifest of `melt-web-bundle`, which CCSD must accept byte for byte.
+const MANIFEST: &[u8] = include_bytes!("../../melt-web-bundle/tests/data/release_manifest_v1.json");
+
+#[test]
+fn a_release_manifest_signed_by_a_real_ccsd_verifies() {
+    let golden = Manifest::parse(MANIFEST).unwrap();
+    let version = golden.version;
+    let uid = own_uid();
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = dir.path().join("policy.json");
+    // A temporary path, an environment and a name hold no byte JSON escapes.
+    std::fs::write(
+        &policy,
+        format!(
+            r#"{{"ledger":"{}","chain_ids":[],"destinations":[],"max_fee_per_gas":0,"max_value":0,
+"budget_per_key":0,"release_manifest":{{"environments":["{}"],"names":["{}"],"budget_per_key":10}}}}"#,
+            dir.path().join("nonces").display(),
+            golden.environment,
+            golden.name
+        ),
+    )
+    .unwrap();
+    let admin = uid.to_string();
+    let daemon = Daemon::start_in(
+        dir,
+        uid,
+        &[
+            "--store".as_ref(),
+            store.as_os_str(),
+            "--create-store".as_ref(),
+            "--admin".as_ref(),
+            admin.as_ref(),
+            "--typed-sign".as_ref(),
+            policy.as_os_str(),
+        ],
+    );
+    daemon.client().vault_init().unwrap();
+    // Melt has no call that makes a key: an operator does, with `ccsd-ctl`.
+    let mut operator = UnixStream::connect(&daemon.socket).unwrap();
+    operator.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write_frame(
+        &mut operator,
+        &Frame {
+            request_id: [1; 16],
+            message: Message::SigningKeyCreate {
+                name: "web".into(),
+                owner_uid: uid,
+                tier: 1,
+            },
+        },
+    )
+    .unwrap();
+    let Message::KeyInfo { key_id, public_key } = read_frame(&mut operator).unwrap().message else {
+        panic!("no code-signing key");
+    };
+
+    let mut client = daemon.client();
+    let key = client.signing_key_public("web").unwrap();
+    assert_eq!((key.key_id, key.public_key), (key_id, public_key));
+    let signature = client
+        .sign_release_manifest(&key.key_id, version, MANIFEST)
+        .unwrap();
+    assert!(verify_release_manifest(
+        &key.public_key,
+        MANIFEST,
+        &signature
+    ));
+    // The same check by hand, so the helper is not checked only against itself.
+    let signed = [TYPED_SIGN_DOMAIN, &[2], MANIFEST].concat();
+    VerifyingKey::from_sec1_bytes(&key.public_key)
+        .unwrap()
+        .verify(&signed, &Signature::from_slice(&signature).unwrap())
+        .unwrap();
+    let mut other = MANIFEST.to_vec();
+    other[20] ^= 1;
+    assert!(!verify_release_manifest(
+        &key.public_key,
+        &other,
+        &signature
+    ));
+    let mut flipped = signature;
+    flipped[0] ^= 1;
+    assert!(!verify_release_manifest(
+        &key.public_key,
+        MANIFEST,
+        &flipped
+    ));
+
+    match client.sign_release_manifest(&key.key_id, version, MANIFEST) {
+        Err(CcsdError::RuntimeRefused { code: 119, reason }) => assert_eq!(reason, "NonceReused"),
+        got => panic!("expected the replay refusal, got {got:?}"),
+    }
+    match daemon.client().signing_key_public("absent") {
+        Err(CcsdError::RuntimeRefused { code: 126, reason }) => {
+            assert_eq!(reason, "SigningKey(NoSuchKey)")
+        }
+        got => panic!("expected no such key, got {got:?}"),
+    }
+}
+
+/// The frame `call` sends, read raw from a socket that answers nothing. The request ID is random, so it is
+/// returned as zeros.
+fn sent_by(call: impl FnOnce(&mut CcsdClient) + Send + 'static) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let client = std::thread::spawn({
+        let socket = socket.clone();
+        move || call(&mut CcsdClient::connect(&socket, TIMEOUT).unwrap())
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut prefix = [0u8; 4];
+    stream.read_exact(&mut prefix).unwrap();
+    let mut payload = vec![0u8; u32::from_be_bytes(prefix) as usize];
+    stream.read_exact(&mut payload).unwrap();
+    drop(stream);
+    client.join().unwrap();
+    // array(4), version, message type (two bytes), bytes(16): the request ID follows.
+    assert_eq!(payload[4], 0x50);
+    payload[5..21].fill(0);
+    [prefix.to_vec(), payload].concat()
+}
+
+#[test]
+fn golden_release_manifest_requests_pin_their_bytes() {
+    let sent = sent_by(|c| {
+        assert!(c.sign_release_manifest(&[9; KEY_ID_LEN], 7, b"{}").is_err());
+    });
+    // length, array(4), 1, uint 121, bytes(16) request ID, array(5) [bytes(16) key ID, 2, 7,
+    // bytes(32) SHA-256 of "{}", bytes(2) "{}"]
+    let mut payload = vec![0x84, 0x01, 0x18, 0x79, 0x50];
+    payload.extend([0u8; 16]);
+    payload.extend([0x85, 0x50]);
+    payload.extend([9u8; 16]);
+    payload.extend([0x02, 0x07, 0x58, 0x20]);
+    payload.extend([
+        0x44, 0x13, 0x6f, 0xa3, 0x55, 0xb3, 0x67, 0x8a, 0x11, 0x46, 0xad, 0x16, 0xf7, 0xe8, 0x64,
+        0x9e, 0x94, 0xfb, 0x4f, 0xc2, 0x1f, 0xe7, 0x7e, 0x83, 0x10, 0xc0, 0x60, 0xf6, 0x1c, 0xaa,
+        0xff, 0x8a,
+    ]);
+    payload.extend([0x42, b'{', b'}']);
+    let prefix = (payload.len() as u32).to_be_bytes().to_vec();
+    assert_eq!(sent, [prefix, payload].concat());
+
+    let sent = sent_by(|c| assert!(c.signing_key_public("web").is_err()));
+    // array(4), 1, uint 216, bytes(16) request ID, array(1) [text(3) "web"]
+    let mut payload = vec![0x84, 0x01, 0x18, 0xd8, 0x50];
+    payload.extend([0u8; 16]);
+    payload.extend([0x81, 0x63, b'w', b'e', b'b']);
+    let prefix = (payload.len() as u32).to_be_bytes().to_vec();
+    assert_eq!(sent, [prefix, payload].concat());
 }

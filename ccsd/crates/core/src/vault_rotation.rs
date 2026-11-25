@@ -52,6 +52,10 @@ impl Vault {
         now: u64,
         quorum: Option<&QuorumKey>,
     ) -> Result<Vault, VaultFault> {
+        // A code-signing key is never rotated by a provider job (ADR 0040).
+        if path.starts_with(SIGNING_KEY_PREFIX) {
+            return Err(VaultFault::BadName);
+        }
         if value.is_empty() || value.len() > MAX_SECRET_LEN {
             return Err(VaultFault::TooLarge);
         }

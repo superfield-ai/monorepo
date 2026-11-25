@@ -620,6 +620,8 @@ impl Runtime {
         g.migration = MigState::Erased(id, digest);
         g.vault = None;
         g.seal = None;
+        // The keys the vault held leave memory too (ADR 0040).
+        g.unload_signing_keys();
         g.crash_at("erase_after_journal")?;
         let erased = finish_erase(&g.cfg);
         g.crash_at("erase_after_vault")?;

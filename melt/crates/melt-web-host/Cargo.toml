@@ -1,0 +1,38 @@
+[package]
+name = "melt-web-host"
+description = "A workload that serves only a verified signed web bundle and forwards /api."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "melt-web-host"
+path = "src/main.rs"
+
+# `tests/image.rs` builds the `melt` command itself and packs the static host with `melt image build`.
+# Both test files include melt-web-bundle's test signer, which the Cargo edge already selects.
+[package.metadata.ci]
+builds = ["melt-cli"]
+
+[package.metadata.melt]
+# Named only by ../melt-web-bundle/tests/support/mod.rs, the test signer both test files include.
+unused-ok = ["getrandom", "p256", "sha2", "tempfile"]
+
+[dependencies]
+# The strict base64 reader for the csp.json hashes.
+base64 = "0.23.1"
+http = "1"
+# No `auth`: the host checks no credential, so it links no melt-auth and no Postgres.
+melt-http = { version = "0.1.0", path = "../melt-http", default-features = false }
+melt-web-bundle = { version = "0.1.0", path = "../melt-web-bundle" }
+serde = { workspace = true }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"] }
+
+[dev-dependencies]
+# The tests' signing key lives only in memory.
+getrandom = "0.4.3"
+p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
+sha2 = "0.11.0"
+tempfile = { workspace = true }

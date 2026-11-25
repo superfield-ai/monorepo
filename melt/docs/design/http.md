@@ -25,7 +25,20 @@ Every reader of a request sees one path string: the health endpoints, every midd
 - A path is canonical when it is `/`, or `/` followed by segments joined by single `/`. No segment is empty, so there is no trailing slash and no `//`. No segment is `.` or `..`, raw or percent-encoded (`%2e`). `melt_http::is_canonical_path` is the one test.
 - The server answers 404 to any other path, with the JSON refusal body, before the health endpoints, any middleware, or the router read it. It never redirects, so no client follows a rewritten path with its credentials.
 - The router matches only a canonical path. It never trims a slash or drops a segment to find a route. A route pattern written as `items/:id/` is still stored as `/items/:id`.
-- `Request::path` is that canonical path, so an app's middleware can compare it exactly.
+- `Request::path` is that canonical path, so an app's middleware can compare it exactly. `Server::forward_prefix` is the one exception.
+
+`Server::forward_prefix(prefix)` is that exemption, off by default. It is for a server that forwards a prefix such as `/api/` and must pass each path on unchanged.
+
+- A path that starts with the prefix goes to the layers byte for byte, with its empty segments and trailing slash. A prefix with no trailing `/` gets one, so `/api` never admits `/apix/`. The bare `/api` is canonical already.
+- A path under the prefix with a `.` or `..` segment, raw or `%2e`-encoded, is still answered 404. So a forwarded path never climbs out of the prefix.
+- The router still matches only canonical paths. A path that is not canonical reaches only a layer, never a route.
+- A layer that compares `Request::path` exactly, such as `rate_limit_paths`, does not match these other spellings. A layer that serves them must allow for that.
+
+## Headers on the server's own answers
+
+`Server::own_answer_headers(headers)` adds the headers to every answer the server makes itself. Without it, no answer changes. Those answers are the health endpoints, the 404 for a refused path, the router's 404 and 405, and the refusals of `bearer_auth`, `session_auth`, `origin_check` and the rate limits. Each given name replaces any value such an answer already has. A handler's answer, an app layer's answer and an answer of `session_logout` get none of them. The answer hyper writes to a request it cannot parse gets none either.
+
+Tests in `tests/http.rs`: `forward_prefix_lets_only_dot_free_paths_under_the_prefix_through`, `forward_prefix_never_lets_a_non_canonical_path_match_a_route`, and `own_answer_headers_reach_every_answer_the_server_makes`. The defeat run `defeat_prefix_skips_dot_check_lets_a_dot_path_through` builds the server with the debug-only `Defeat::PrefixSkipsDotCheck` and sees `/api/../x` reach the layer.
 
 ## Stalled clients
 

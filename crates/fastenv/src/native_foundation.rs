@@ -45,10 +45,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::backend::ImageRef;
-use crate::layer_cache::{ExpansionLimits, LayerCache, PinnedLayer};
-use crate::registry_source::{
-    DescriptorTransport, LiveRegistrySource, Preparation, RegistryAuthority, RegistryEnrollment,
-};
+use crate::layer_cache::{DescriptorSource, ExpansionLimits, LayerCache, PinnedLayer};
+use crate::registry_source::{Preparation, RegistryAuthority, RegistryEnrollment, RegistryGrant};
 use crate::socket_grant::AdmittedAuthority;
 use crate::wire_server::{ImageAdmission, Server, SERVED_CONTROLLER_OPERATIONS, SERVED_MUTATIONS};
 
@@ -294,9 +292,9 @@ pub fn accept(
 
 /// Image admission over the authorized layer cache and the live registry source: the one
 /// `ImageAdmission` the server uses. A pin is held for the incarnation from `prepare` until it ends.
-pub struct LiveImageAdmission<T: DescriptorTransport> {
+pub struct LiveImageAdmission<S: DescriptorSource<Grant = RegistryGrant>> {
     pub cache: LayerCache,
-    pub source: LiveRegistrySource<T>,
+    pub source: S,
     pub authority: RegistryAuthority,
     /// The policy revision callers are authorized under. An input, as in `registry_source`.
     pub policy_revision: u64,
@@ -304,10 +302,10 @@ pub struct LiveImageAdmission<T: DescriptorTransport> {
     pins: Mutex<BTreeMap<String, PinnedLayer>>,
 }
 
-impl<T: DescriptorTransport> LiveImageAdmission<T> {
+impl<S: DescriptorSource<Grant = RegistryGrant>> LiveImageAdmission<S> {
     pub fn new(
         cache: LayerCache,
-        source: LiveRegistrySource<T>,
+        source: S,
         authority: RegistryAuthority,
         policy_revision: u64,
         limits: ExpansionLimits,
@@ -333,7 +331,9 @@ impl<T: DescriptorTransport> LiveImageAdmission<T> {
     }
 }
 
-impl<T: DescriptorTransport + Send + Sync> ImageAdmission for LiveImageAdmission<T> {
+impl<S: DescriptorSource<Grant = RegistryGrant> + Send + Sync> ImageAdmission
+    for LiveImageAdmission<S>
+{
     fn admit(
         &self,
         who: &AdmittedAuthority,

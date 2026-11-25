@@ -251,6 +251,7 @@ fn every_refusal() -> Vec<Refusal> {
         Refusal::SourcePaused,
         Refusal::SourceFrozen,
         Refusal::Provider(ProviderFault::BadRequest),
+        Refusal::SigningKey(crate::signing_keys::SigningKeyFault::BadName),
         Refusal::Unavailable,
     ];
     v.extend(proxy_faults().into_iter().map(Refusal::Proxy));
@@ -304,6 +305,7 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::DevelopmentOnly
             | Refusal::AuditDeadline
             | Refusal::Receipt(_)
+            | Refusal::SigningKey(_)
             | Refusal::Unavailable => {}
         }
     }
@@ -445,7 +447,11 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 31] = [
+    let pins: [(Refusal, u16); 32] = [
+        (
+            Refusal::SigningKey(crate::signing_keys::SigningKeyFault::NoSuchKey),
+            126,
+        ),
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::AuditDeadline, 22),

@@ -15,7 +15,7 @@ use melt_auth::ratelimit::{Decision, RateLimiter};
 #[cfg(feature = "auth")]
 use melt_auth::session::{RestrictedAction, SessionCheck, Sessions};
 
-use crate::{header, BoxFuture, Ctx, Handler, Request, Response, TraceContext};
+use crate::{header, own, BoxFuture, Ctx, Handler, Request, Response, TraceContext};
 #[cfg(feature = "auth")]
 use crate::{refusal, text, Middleware, Next, StatusCode};
 
@@ -172,7 +172,7 @@ fn unauthorized(refusal_kind: BearerRefusal) -> Response {
         header::HeaderValue::from_static("Bearer"),
     );
     res.extensions_mut().insert(refusal_kind);
-    res
+    own(res)
 }
 
 /// Why [`bearer_auth`] refused a request. It rides on the refusal as a response extension, so an outer layer can
@@ -223,7 +223,7 @@ pub fn bearer_auth(auth: Arc<Authenticator>, scope: Option<&str>) -> Middleware 
                         "authentication unavailable",
                     );
                     res.extensions_mut().insert(BearerRefusal::Unavailable);
-                    return res;
+                    return own(res);
                 }
                 Ok(Err(_)) => return unauthorized(BearerRefusal::Invalid),
             };
@@ -231,7 +231,7 @@ pub fn bearer_auth(auth: Arc<Authenticator>, scope: Option<&str>) -> Middleware 
                 if !claims.scopes.iter().any(|s| s == need || s == "*") {
                     let mut res = refusal(StatusCode::FORBIDDEN, "forbidden");
                     res.extensions_mut().insert(BearerRefusal::MissingScope);
-                    return res;
+                    return own(res);
                 }
             }
             let sub = claims.sub.clone();
@@ -298,7 +298,7 @@ pub fn origin_check(web_origin_config: &str) -> Result<crate::Middleware, Invali
         move |req: Request, next: crate::Next| -> BoxFuture<Response> {
             if cross_origin_write(&req.head, &allowed) {
                 return Box::pin(async {
-                    crate::refusal(crate::StatusCode::FORBIDDEN, "forbidden")
+                    own(crate::refusal(crate::StatusCode::FORBIDDEN, "forbidden"))
                 });
             }
             next.run(req)
@@ -340,7 +340,7 @@ pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
         match limiter.check(&key, Instant::now()) {
             Decision::Allowed => next.run(req),
             Decision::Denied { retry_after } => {
-                Box::pin(async move { too_many_requests(retry_after) })
+                Box::pin(async move { own(too_many_requests(retry_after)) })
             }
         }
     })
@@ -369,7 +369,7 @@ pub fn rate_limit_paths(limiter: Arc<RateLimiter>, paths: &[&str]) -> Middleware
         match limiter.check(&key, Instant::now()) {
             Decision::Allowed => next.run(req),
             Decision::Denied { retry_after } => {
-                Box::pin(async move { too_many_requests(retry_after) })
+                Box::pin(async move { own(too_many_requests(retry_after)) })
             }
         }
     })
@@ -455,7 +455,7 @@ pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -
             return next.run(req);
         }
         let Some(token) = req.cookie(sessions.cookie_name()) else {
-            return Box::pin(async { session_unauthorized() });
+            return Box::pin(async { own(session_unauthorized()) });
         };
         let sessions = sessions.clone();
         let options = options.clone();
@@ -468,18 +468,18 @@ pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -
                     if named {
                         claims
                     } else if options.forbid_restricted {
-                        return restricted_forbidden();
+                        return own(restricted_forbidden());
                     } else {
-                        return session_unauthorized();
+                        return own(session_unauthorized());
                     }
                 }
                 Ok(Err(AuthError::StoreUnavailable(_))) | Err(_) => {
-                    return text(
+                    return own(text(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "authentication unavailable",
-                    )
+                    ))
                 }
-                Ok(Err(_)) => return session_unauthorized(),
+                Ok(Err(_)) => return own(session_unauthorized()),
             };
             let sub = claims.sub.clone();
             req.ctx.claims = Some(claims);

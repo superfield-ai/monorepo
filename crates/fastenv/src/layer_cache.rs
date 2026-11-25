@@ -23,15 +23,20 @@
 // Fail closed: an unavailable authorizer, a stale policy, a tampered tree, a
 // missing manifest or an unparsable GC journal is a refusal, never a pass.
 //
+// A source may also name an image's manifest (`DescriptorSource::layers`). The
+// cache then expands every layer, bottom first, into the one tree the image's
+// digest names, applying whiteouts, with the same checks and one set of bounds.
+//
 // Not here: this crate does not link ctl. `DescriptorSource` is a local trait.
-// The transport that implements it for the real registry does not exist yet,
-// so every test uses an in-process fixture source. See the service-seam
-// "Layer cache, as implemented" section for the full list.
+// Its implementations are `registry_source` (the descriptor transport) and
+// `node_registry` (the node registry over loopback HTTP). These unit tests use
+// an in-process fixture source. See the service-seam "Layer cache, as
+// implemented" section for the full list.
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -51,6 +56,10 @@ pub struct SourceRequest<'a> {
     pub repository: &'a str,
     pub digest: &'a str,
     pub policy_revision: u64,
+    /// When this preparation ends (`ExpansionLimits::max_time` from its
+    /// start). A source that waits on a network stops waiting then. `None`: the
+    /// question belongs to no preparation.
+    pub deadline: Option<Instant>,
 }
 
 /// What an allowed request returns: an open file whose content matched
@@ -92,6 +101,15 @@ impl SourceRefusal {
     }
 }
 
+/// One filesystem layer of an image, as its verified manifest lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLayer {
+    /// `sha256:<hex>` of the compressed layer blob.
+    pub digest: String,
+    /// The compressed size the manifest names.
+    pub size: u64,
+}
+
 /// The checked registry API as the cache needs it. `now` is unix seconds.
 /// Any `Err` is a refusal. There is no "allow when unsure".
 pub trait DescriptorSource {
@@ -102,6 +120,31 @@ pub trait DescriptorSource {
         req: &SourceRequest<'_>,
         now: u64,
     ) -> Result<Described, SourceRefusal>;
+
+    /// When `req.digest` names an image manifest, its layers, bottom first,
+    /// read from bytes the source verified against that digest. `None`, the
+    /// default, means the described file is itself the one layer. Asked only
+    /// when the tree has to be expanded, after `describe` allowed the request.
+    fn layers(
+        &self,
+        _grant: &Self::Grant,
+        _req: &SourceRequest<'_>,
+        _now: u64,
+    ) -> Result<Option<Vec<ImageLayer>>, SourceRefusal> {
+        Ok(None)
+    }
+
+    /// The compressed bytes of one layer `layers` named. The cache hashes
+    /// them against `layer.digest`, so the stream is not trusted.
+    fn open_layer(
+        &self,
+        _grant: &Self::Grant,
+        _req: &SourceRequest<'_>,
+        _layer: &ImageLayer,
+        _now: u64,
+    ) -> Result<Box<dyn Read + '_>, SourceRefusal> {
+        Err(SourceRefusal::NotFound)
+    }
 }
 
 // ---- refusals ------------------------------------------------------------------
@@ -177,7 +220,8 @@ pub struct ExpansionLimits {
     pub max_bytes: u64,
     /// Files, directories and links, implicit parents included.
     pub max_files: u64,
-    /// Wall-clock budget for the whole extraction.
+    /// Wall-clock budget for one preparation: the source's answers and the
+    /// whole extraction.
     pub max_time: Duration,
 }
 
@@ -404,20 +448,26 @@ impl LayerCache {
             return Err(CacheRefusal::HolderInvalid);
         }
 
+        // The one deadline of this preparation.
+        let deadline = Instant::now() + req.limits.max_time;
+        let ask = SourceRequest {
+            repository: req.repository,
+            digest: req.digest,
+            policy_revision: req.policy_revision,
+            deadline: Some(deadline),
+        };
+        // A source cut off by the deadline is the time bound, not its own refusal.
+        let refused = |r: SourceRefusal| {
+            if Instant::now() >= deadline {
+                CacheRefusal::ExpansionExceeded("time")
+            } else {
+                CacheRefusal::Source(r)
+            }
+        };
         let described = if self.skip_auth_for(&hex) {
             None
         } else {
-            let d = source
-                .describe(
-                    grant,
-                    &SourceRequest {
-                        repository: req.repository,
-                        digest: req.digest,
-                        policy_revision: req.policy_revision,
-                    },
-                    now,
-                )
-                .map_err(CacheRefusal::Source)?;
+            let d = source.describe(grant, &ask, now).map_err(refused)?;
             if d.digest != req.digest {
                 return Err(CacheRefusal::SourceDigestMismatch);
             }
@@ -425,7 +475,14 @@ impl LayerCache {
         };
 
         let pin_id = self.take_pin(&hex, req.holder, req.principal, PinKind::Launching)?;
-        let outcome = self.ensure_tree(&hex, described, &req.limits);
+        let outcome = self.ensure_tree(&hex, described, |d, stage| {
+            match source.layers(grant, &ask, now).map_err(refused)? {
+                None => extract(d.file, &hex, &req.limits, deadline, stage),
+                Some(layers) => extract_image(&layers, &req.limits, deadline, stage, |layer| {
+                    source.open_layer(grant, &ask, layer, now).map_err(refused)
+                }),
+            }
+        });
         if let Err(e) = outcome {
             self.drop_pin(&hex, &pin_id);
             return Err(e);
@@ -624,11 +681,12 @@ impl LayerCache {
 
     // ---- the tree ---------------------------------------------------------------------------
 
+    /// Verify the published tree, or build it with `expand` and publish it.
     fn ensure_tree(
         &self,
         hex: &str,
         described: Option<Described>,
-        limits: &ExpansionLimits,
+        expand: impl FnOnce(Described, &Path) -> Res<()>,
     ) -> Res<()> {
         let tree = self.tree_dir(hex);
         match fs::symlink_metadata(&tree) {
@@ -650,28 +708,14 @@ impl LayerCache {
         // need write permission on it.
         let stage = self.root.join("trees").join(format!(".stage-{}", unique()));
         fs::DirBuilder::new().mode(0o700).create(&stage)?;
-        let outcome = self.extract_and_publish(hex, d.file, limits, &stage);
+        let outcome = expand(d, &stage).and_then(|()| self.publish(hex, &stage));
         let _ = force_remove_tree(&stage);
         outcome
     }
 
-    fn extract_and_publish(
-        &self,
-        hex: &str,
-        file: File,
-        limits: &ExpansionLimits,
-        stage: &Path,
-    ) -> Res<()> {
+    fn publish(&self, hex: &str, stage: &Path) -> Res<()> {
         let tree = stage.to_path_buf();
-        extract(file, hex, limits, &tree)?;
         let body = finalize_and_scan(&tree, hex)?;
-        // Re-check the bounds on what is really on disk.
-        if body.bytes > limits.max_bytes {
-            return Err(CacheRefusal::ExpansionExceeded("bytes"));
-        }
-        if body.files > limits.max_files {
-            return Err(CacheRefusal::ExpansionExceeded("files"));
-        }
         let body_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&body).map_err(io_other)?));
         let mf = serde_json::to_vec(&ManifestFile { body, body_sha256 }).map_err(io_other)?;
 
@@ -904,9 +948,37 @@ struct Guard {
 }
 
 impl Guard {
+    fn new(deadline: Instant) -> Rc<Guard> {
+        Rc::new(Guard {
+            deadline,
+            tripped: Cell::new(None),
+        })
+    }
+
     fn trip(&self, what: &'static str) -> io::Error {
         self.tripped.set(Some(what));
         io::Error::other(format!("expansion bound: {what}"))
+    }
+}
+
+/// The time bound directly around the layer's own bytes, under the gzip
+/// decoder: a stream that decodes to nothing, or trickles, never returns to a
+/// reader above the decoder.
+struct DeadlineRead<R> {
+    inner: R,
+    guard: Rc<Guard>,
+}
+
+impl<R: Read> Read for DeadlineRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.guard.deadline {
+            return Err(self.guard.trip("time"));
+        }
+        match self.inner.read(buf) {
+            // A transport timeout set to the same deadline.
+            Err(_) if Instant::now() >= self.guard.deadline => Err(self.guard.trip("time")),
+            r => r,
+        }
     }
 }
 
@@ -951,7 +1023,16 @@ struct Counters<'a> {
     bytes: u64,
 }
 
-impl Counters<'_> {
+impl<'a> Counters<'a> {
+    fn new(limits: &'a ExpansionLimits, guard: &'a Guard) -> Counters<'a> {
+        Counters {
+            limits,
+            guard,
+            files: 0,
+            bytes: 0,
+        }
+    }
+
     fn add_file(&mut self) -> Res<()> {
         self.files += 1;
         if self.files > self.limits.max_files {
@@ -973,39 +1054,119 @@ impl Counters<'_> {
 
 /// Expand `file` into the empty `tree`. Hashes the compressed bytes and
 /// compares them with `hex` before returning Ok.
-fn extract(mut file: File, hex: &str, limits: &ExpansionLimits, tree: &Path) -> Res<()> {
-    let mut magic = [0u8; 2];
-    let got = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    let gzip = got == 2 && magic == [0x1f, 0x8b];
+fn extract(
+    file: File,
+    hex: &str,
+    limits: &ExpansionLimits,
+    deadline: Instant,
+    tree: &Path,
+) -> Res<()> {
+    let guard = Guard::new(deadline);
+    let mut c = Counters::new(limits, &guard);
+    extract_layer(file, hex, tree, &guard, &mut c, false)?;
+    check_on_disk(tree, limits)
+}
 
-    let guard = Rc::new(Guard {
-        deadline: Instant::now() + limits.max_time,
-        tripped: Cell::new(None),
-    });
+/// The directories fastenv-ns mounts on. It creates none in a pinned root.
+const LAUNCHER_MOUNT_POINTS: [&str; 3] = ["proc", "dev", "tmp"];
+
+/// Expand an image's layers, bottom first, into the one empty `tree`, applying
+/// each layer's whiteouts to the layers below it. Every layer's compressed
+/// bytes are hashed against its digest. The byte, file and time bounds cover
+/// the whole image. A launcher mount point the image lacks is added, so the
+/// published manifest covers it.
+fn extract_image<'s>(
+    layers: &[ImageLayer],
+    limits: &ExpansionLimits,
+    deadline: Instant,
+    tree: &Path,
+    mut open: impl FnMut(&ImageLayer) -> Res<Box<dyn Read + 's>>,
+) -> Res<()> {
+    let guard = Guard::new(deadline);
+    let mut c = Counters::new(limits, &guard);
+    for layer in layers {
+        let hex = parse_digest(&layer.digest).ok_or(CacheRefusal::MalformedDigest)?;
+        // One byte past the manifest's size is enough to make the hash differ.
+        let body = open(layer)?.take(layer.size.saturating_add(1));
+        extract_layer(body, hex, tree, &guard, &mut c, true)?;
+    }
+    for name in LAUNCHER_MOUNT_POINTS {
+        let dir = tree.join(name);
+        if fs::symlink_metadata(&dir).is_err() {
+            c.add_file()?;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+    }
+    check_on_disk(tree, limits)
+}
+
+/// Re-check the bounds on what is really on disk.
+fn check_on_disk(tree: &Path, limits: &ExpansionLimits) -> Res<()> {
+    let entries = scan(tree)?;
+    if entries.iter().map(|e| e.size).sum::<u64>() > limits.max_bytes {
+        return Err(CacheRefusal::ExpansionExceeded("bytes"));
+    }
+    if entries.len() as u64 > limits.max_files {
+        return Err(CacheRefusal::ExpansionExceeded("files"));
+    }
+    Ok(())
+}
+
+/// A failed read of a layer: the time bound when it tripped.
+fn read_err(guard: &Guard, e: io::Error) -> CacheRefusal {
+    match guard.tripped.get() {
+        Some(w) => CacheRefusal::ExpansionExceeded(w),
+        None => e.into(),
+    }
+}
+
+/// One layer stream, gzip or plain tar, hashed against `hex`. With `merge`
+/// the layer is applied over what `tree` already holds.
+fn extract_layer(
+    input: impl Read,
+    hex: &str,
+    tree: &Path,
+    guard: &Rc<Guard>,
+    c: &mut Counters<'_>,
+    merge: bool,
+) -> Res<()> {
+    let mut input = DeadlineRead {
+        inner: input,
+        guard: Rc::clone(guard),
+    };
+    let mut magic = Vec::with_capacity(2);
+    (&mut input)
+        .take(2)
+        .read_to_end(&mut magic)
+        .map_err(|e| read_err(guard, e))?;
+    let gzip = magic == [0x1f, 0x8b];
+
     let mut hashed = HashRead {
-        inner: file,
+        inner: io::Cursor::new(magic).chain(input),
         hasher: Sha256::new(),
     };
     // Headers and extension records ride in the stream beside the content.
-    let stream_cap = limits
+    let stream_cap = c
+        .limits
         .max_bytes
-        .saturating_add(limits.max_files.saturating_mul(2048))
+        .saturating_add(c.limits.max_files.saturating_mul(2048))
         .saturating_add(4096);
 
     let result = {
-        let src: Box<dyn Read + '_> = if gzip {
-            Box::new(flate2::read::GzDecoder::new(&mut hashed))
-        } else {
-            Box::new(&mut hashed)
+        let src: Box<dyn Read + '_> = match (gzip, merge) {
+            // An image layer may be several gzip members (estargz). Stopping
+            // at the first would expand part of the layer.
+            (true, true) => Box::new(flate2::read::MultiGzDecoder::new(&mut hashed)),
+            (true, false) => Box::new(flate2::read::GzDecoder::new(&mut hashed)),
+            (false, _) => Box::new(&mut hashed),
         };
         let bound = BoundRead {
             inner: src,
-            guard: Rc::clone(&guard),
+            guard: Rc::clone(guard),
             left: stream_cap,
         };
         let mut archive = tar::Archive::new(bound);
-        let r = unpack_entries(&mut archive, tree, limits, &guard);
+        let r = unpack_entries(&mut archive, tree, c, guard, merge);
         // Read the stream to its end: this verifies the gzip trailer too.
         let mut rest = archive.into_inner();
         let drained = io::copy(&mut rest, &mut io::sink());
@@ -1018,7 +1179,7 @@ fn extract(mut file: File, hex: &str, limits: &ExpansionLimits, tree: &Path) -> 
     r?;
     drained.map_err(|e| CacheRefusal::BadArchive(e.to_string()))?;
     // Whatever the decoder left unread still counts toward the digest.
-    io::copy(&mut hashed, &mut io::sink())?;
+    io::copy(&mut hashed, &mut io::sink()).map_err(|e| read_err(guard, e))?;
     if hex::encode(hashed.hasher.finalize()) != hex {
         return Err(CacheRefusal::BlobDigestMismatch);
     }
@@ -1059,9 +1220,34 @@ fn clean_rel(raw: &[u8]) -> Res<Vec<String>> {
     Ok(out)
 }
 
-/// A link target may climb with leading `..` only, never past the tree root,
-/// and never use `..` after a name. With that rule every link resolves inside
-/// the tree even when links chain, because no `..` is evaluated after a link.
+/// A deliberate fault for the defeat runs. `None` in every real use.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Refuse an absolute link target, as the cache did before it rewrote one.
+    RefuseAbsoluteLinks,
+}
+
+impl Defeat {
+    /// The grant-host defeat run drives the shipped `fastenv serve`, so it selects the fault by variable. Debug
+    /// builds only.
+    fn selected() -> Defeat {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("FASTENV_DEFEAT_REFUSE_ABSOLUTE_LINKS").is_some() {
+            return Defeat::RefuseAbsoluteLinks;
+        }
+        Defeat::None
+    }
+}
+
+/// The target to write for a link at an entry `parent_depth` directories deep. An absolute `/a/b` becomes `../`
+/// repeated `parent_depth` times then `a/b`: inside the job's pinned root, which is the tree, both name the same
+/// file, and on the host the relative one cannot leave the tree. A relative target is kept. The result then passes
+/// the one rule for every link: it may climb with leading `..` only, never past the tree root, and never use `..`
+/// after a name. With that rule every link resolves inside the tree even when links chain, because no `..` is
+/// evaluated after a link.
 fn check_link_target(raw: &[u8], parent_depth: usize) -> Res<String> {
     if raw.len() > MAX_PATH_BYTES || raw.is_empty() {
         return Err(CacheRefusal::UnsafePath("link target length".into()));
@@ -1071,8 +1257,15 @@ fn check_link_target(raw: &[u8], parent_depth: usize) -> Res<String> {
     }
     let s = std::str::from_utf8(raw)
         .map_err(|_| CacheRefusal::UnsafePath("non-UTF-8 link target".into()))?;
-    if s.starts_with('/') {
-        return Err(CacheRefusal::UnsafePath("absolute link target".into()));
+    let s = match s.strip_prefix('/') {
+        None => s.to_string(),
+        Some(_) if Defeat::selected() == Defeat::RefuseAbsoluteLinks => {
+            return Err(CacheRefusal::UnsafePath("absolute link target".into()));
+        }
+        Some(rest) => "../".repeat(parent_depth) + rest.trim_start_matches('/'),
+    };
+    if s.len() > MAX_PATH_BYTES {
+        return Err(CacheRefusal::UnsafePath("link target length".into()));
     }
     let (mut up, mut seen_name, mut parts) = (0usize, false, 0usize);
     for c in s.split('/') {
@@ -1094,21 +1287,83 @@ fn check_link_target(raw: &[u8], parent_depth: usize) -> Res<String> {
     if up + parts == 0 {
         return Err(CacheRefusal::UnsafePath("empty link target".into()));
     }
-    Ok(s.to_string())
+    Ok(s)
+}
+
+/// Remove what the layers below left at `rel`, keeping every path this layer
+/// (`current`) wrote. Never follows a link.
+fn remove_lower(tree: &Path, rel: &Path, current: &HashSet<PathBuf>) -> Res<()> {
+    let path = tree.join(rel);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !current.contains(rel) {
+        force_remove_tree(&path)?;
+    } else if meta.is_dir() {
+        for e in fs::read_dir(&path)? {
+            remove_lower(tree, &rel.join(e?.file_name()), current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether every ancestor in `parents` is a real directory. A missing one or a
+/// file means there is nothing below to delete. A link is refused.
+fn parents_present(tree: &Path, parents: &[String]) -> Res<bool> {
+    let mut cur = tree.to_path_buf();
+    for p in parents {
+        cur.push(p);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(CacheRefusal::UnsafePath(
+                    "a parent is not a directory".into(),
+                ))
+            }
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+
+/// Apply the whiteout `<parents>/<name>`: `.wh..wh..opq` empties the directory
+/// of lower entries, `.wh.<x>` removes the lower `<x>`.
+fn apply_whiteout(
+    tree: &Path,
+    parents: &[String],
+    name: &str,
+    current: &HashSet<PathBuf>,
+) -> Res<()> {
+    let dir: PathBuf = parents.iter().collect();
+    if !parents_present(tree, parents)? {
+        return Ok(());
+    }
+    if name == ".wh..wh..opq" {
+        for e in fs::read_dir(tree.join(&dir))? {
+            remove_lower(tree, &dir.join(e?.file_name()), current)?;
+        }
+        return Ok(());
+    }
+    let target = &name[".wh.".len()..];
+    if matches!(target, "" | "." | "..") || target.starts_with(".wh.") {
+        return Err(CacheRefusal::UnsupportedEntry(format!("whiteout {name}")));
+    }
+    remove_lower(tree, &dir.join(target), current)
 }
 
 fn unpack_entries<R: Read>(
     archive: &mut tar::Archive<R>,
     tree: &Path,
-    limits: &ExpansionLimits,
+    c: &mut Counters<'_>,
     guard: &Guard,
+    merge: bool,
 ) -> Res<()> {
-    let mut c = Counters {
-        limits,
-        guard,
-        files: 0,
-        bytes: 0,
-    };
+    // What this layer wrote, ancestors included: its whiteouts spare these.
+    let mut current: HashSet<PathBuf> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut regular: HashSet<PathBuf> = HashSet::new();
     let entries = archive.entries().map_err(|e| tar_err(guard, e))?;
@@ -1123,9 +1378,13 @@ fn unpack_entries<R: Read>(
             continue; // the root entry `./`
         };
         if name.starts_with(".wh.") {
-            return Err(CacheRefusal::UnsupportedEntry(
-                "whiteout (layers are expanded one at a time, never merged here)".into(),
-            ));
+            if !merge {
+                return Err(CacheRefusal::UnsupportedEntry(
+                    "whiteout (a single layer blob has nothing below to delete)".into(),
+                ));
+            }
+            apply_whiteout(tree, &parts[..parts.len() - 1], name, &current)?;
+            continue;
         }
         let rel: PathBuf = parts.iter().collect();
         let dest = tree.join(&rel);
@@ -1134,9 +1393,24 @@ fn unpack_entries<R: Read>(
         let size = entry.header().size().unwrap_or(0);
 
         use tar::EntryType as T;
+        if merge {
+            // This layer's entry replaces a lower one, except that two
+            // directories merge. A link or a file on the way is still refused
+            // below, so nothing is written or removed through it.
+            if parents_present(tree, &parts[..parts.len() - 1]).unwrap_or(false)
+                && !current.contains(&rel)
+            {
+                if let Ok(m) = fs::symlink_metadata(&dest) {
+                    if !(m.is_dir() && kind == T::Directory) {
+                        force_remove_tree(&dest)?;
+                    }
+                }
+            }
+            current.extend(rel.ancestors().map(Path::to_path_buf));
+        }
         match kind {
             T::Directory => {
-                ensure_parents(tree, &parts[..parts.len() - 1], &mut c)?;
+                ensure_parents(tree, &parts[..parts.len() - 1], c)?;
                 match fs::symlink_metadata(&dest) {
                     Ok(m) if m.is_dir() => {} // implicit parent, or repeated directory
                     Ok(_) => return Err(CacheRefusal::DuplicateEntry(rel.display().to_string())),
@@ -1147,7 +1421,7 @@ fn unpack_entries<R: Read>(
                 }
             }
             T::Regular | T::Continuous => {
-                ensure_parents(tree, &parts[..parts.len() - 1], &mut c)?;
+                ensure_parents(tree, &parts[..parts.len() - 1], c)?;
                 if !seen.insert(rel.clone()) {
                     return Err(CacheRefusal::DuplicateEntry(rel.display().to_string()));
                 }
@@ -1168,7 +1442,7 @@ fn unpack_entries<R: Read>(
                 regular.insert(rel);
             }
             T::Symlink => {
-                ensure_parents(tree, &parts[..parts.len() - 1], &mut c)?;
+                ensure_parents(tree, &parts[..parts.len() - 1], c)?;
                 let target = entry
                     .link_name_bytes()
                     .ok_or_else(|| CacheRefusal::UnsafePath("symlink without target".into()))?
@@ -1181,7 +1455,7 @@ fn unpack_entries<R: Read>(
                 symlink(&target, &dest).map_err(|e| dup_or_io(e, &rel))?;
             }
             T::Link => {
-                ensure_parents(tree, &parts[..parts.len() - 1], &mut c)?;
+                ensure_parents(tree, &parts[..parts.len() - 1], c)?;
                 let target = entry
                     .link_name_bytes()
                     .ok_or_else(|| CacheRefusal::UnsafePath("hardlink without target".into()))?

@@ -4,7 +4,7 @@
 **Date:** 2026-11-15
 **Scope:** [ADR 0011](0011-audit-receipts.md), [ADR 0022](0022-operator-seal-service.md), [ADR 0026](0026-seal-migration-and-kek-rotation.md), [ADR 0029](0029-seal-migration-wire-and-operator-restore.md), [ADR 0032](0032-complete-audit-deadline-gates-and-restart-shipping.md), `docs/testing-design.md` case D-06, feature `ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`.
 **Reviewers / acceptance evidence:** `crates/core/src/receipt_ops_tests.rs` (live rotation), `crates/audit/tests/ship_process.rs`, `crates/core/tests/key_rotation_failure_process.rs`, `crates/core/tests/key_ops.rs`. Advisory, local multi-process, one UID.
-**Supersedes / superseded by:** Replaces the limit "the audit key cannot rotate without a start" of ADR 0032 and of the D-06 evidence, and the limit "workload keys do not survive a restart (not built)". Keeps the limit "rotating the service's own KEK is not built" of ADR 0026 and ADR 0029, with a design.
+**Supersedes / superseded by:** Replaces the limit "the audit key cannot rotate without a start" of ADR 0032 and of the D-06 evidence, and the limit "workload keys do not survive a restart (not built)". Keeps the limit "rotating the service's own KEK is not built" of ADR 0026 and ADR 0029, with a design. Section 2 is amended by [ADR 0040](0040-durable-code-signing-keys-and-release-manifest.md) (`0040-durable-code-signing-keys-and-release-manifest.md`) for code-signing keys only: an administrator's code-signing key is kept in the vault and survives a restart. Section 2 stays the decision for workload keys.
 
 ## Context
 
@@ -31,7 +31,7 @@ The new epoch's tracker starts as a restart's does: the acknowledgement of the o
 
 ### 2. A workload key does not survive a core restart
 
-Keys stay in memory. The choice is made on four named facts.
+Keys stay in memory. The choice is made on four named facts. It covers workload keys: ADR 0040 amends it for the code-signing key class.
 
 - **A key is a proof of possession for one process and one UID, not an identity.** A workload that needs a stable identity has the vault, the host identity (ADR 0022) or a provider credential. A new key costs one `KeyCreate`.
 - **Persisting a private key puts a new class of secret in every vault backup.** The vault holds secrets the operator imported. A workload key made by a peer would join them, so a backup, which ADR 0005 already treats as a copy of the exposure, would hold a signing key nobody imported. Backups restore into a new incarnation, where a key bound to the old store and to a UID that may now mean another account would be wrong by construction.

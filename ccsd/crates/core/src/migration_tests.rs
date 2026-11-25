@@ -185,6 +185,24 @@ fn migrate(src: &Runtime, t: &Env) -> (Runtime, ReceiveReport, Vec<u8>) {
     (tgt, report, bundle)
 }
 
+/// The erase leaves no code-signing key in the source's memory (ADR 0040).
+#[test]
+fn the_erase_unloads_every_code_signing_key_of_the_source() {
+    let (_s, src) = source();
+    let keys = crate::keys::KeyStore::default();
+    let (id, _) = src.signing_key_create(ADMIN, APP, "web", 1, &keys).unwrap();
+    let (workload, _) = keys.create(APP).unwrap();
+    assert_eq!(keys.is_code_signing(APP, &id), Ok(true));
+    let t = target();
+    migrate(&src, &t);
+    assert_eq!(
+        keys.is_code_signing(APP, &id),
+        Err(crate::keys::KeyError::Unknown)
+    );
+    // A workload key is not the vault's and stays.
+    assert_eq!(keys.is_code_signing(APP, &workload), Ok(false));
+}
+
 // ---- the whole move --------------------------------------------------------
 
 #[test]

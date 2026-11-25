@@ -11,7 +11,7 @@ use rustls::pki_types::CertificateDer;
 
 use crate::error::{Error, Result};
 use crate::reference::{Digest, ImageRef};
-use crate::store::{BlobSource, ImageStore};
+use crate::store::{parse_top, select_platform, BlobSource, ImageStore, Top};
 
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 application/vnd.oci.image.manifest.v1+json, \
@@ -228,6 +228,8 @@ impl ImageStore {
 
 /// The default media type of a pushed manifest that does not name its own.
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+/// The same for an index.
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
 impl Registry {
     /// Push one image of a local OCI image layout to this registry under `repository`, by digest: every blob the
@@ -242,13 +244,51 @@ impl Registry {
         repository: &str,
         digest: &Digest,
     ) -> Result<()> {
+        self.push(dir, repository, digest, false)
+    }
+
+    /// [`Registry::push_layout`] for an image of which `dir` holds only this host's platform, as a pull leaves it
+    /// in a store: of an index, only the child manifest for this host's linux platform and that child's blobs are
+    /// pushed, then the index itself, under its own digest. Used by a native `melt deploy` to import an upstream
+    /// image into the node registry.
+    pub fn push_host_image(
+        &self,
+        dir: &std::path::Path,
+        repository: &str,
+        digest: &Digest,
+    ) -> Result<()> {
+        self.push(dir, repository, digest, true)
+    }
+
+    /// Whether this registry holds the manifest or index `digest` under `repository`: `HEAD` answers 200 or 404,
+    /// and anything else is an error.
+    pub fn has_manifest(&self, repository: &str, digest: &Digest) -> Result<bool> {
+        let url = format!("{}/v2/{repository}/manifests/{digest}", self.base);
+        match self.agent.head(&url).set("Accept", MANIFEST_ACCEPT).call() {
+            Ok(r) if r.status() == 200 => Ok(true),
+            Ok(r) => Err(Error::Registry(format!(
+                "HEAD {url}: status {}",
+                r.status()
+            ))),
+            Err(ureq::Error::Status(404, _)) => Ok(false),
+            Err(e) => Err(Error::Registry(format!("HEAD {url}: {e}"))),
+        }
+    }
+
+    fn push(
+        &self,
+        dir: &std::path::Path,
+        repository: &str,
+        digest: &Digest,
+        host_only: bool,
+    ) -> Result<()> {
         if !dir.join("oci-layout").is_file() {
             return Err(Error::Invalid(format!(
                 "{} is not an OCI image layout (no oci-layout file)",
                 dir.display()
             )));
         }
-        self.push_manifest(dir, repository, digest, 0)
+        self.push_manifest(dir, repository, digest, host_only, 0)
     }
 
     fn layout_blob(dir: &std::path::Path, digest: &Digest) -> Result<Vec<u8>> {
@@ -273,6 +313,7 @@ impl Registry {
         dir: &std::path::Path,
         repository: &str,
         digest: &Digest,
+        host_only: bool,
         depth: u8,
     ) -> Result<()> {
         if depth > 2 {
@@ -287,9 +328,19 @@ impl Registry {
             })?;
             Digest::parse(text).map_err(|e| Error::Invalid(format!("manifest {digest}: {e}")))
         };
-        if let Some(children) = v.get("manifests").and_then(|m| m.as_array()) {
-            for c in children {
-                self.push_manifest(dir, repository, &digest_of(c)?, depth + 1)?;
+        let index = v.get("manifests").and_then(|m| m.as_array());
+        if let Some(children) = index {
+            let wanted = if host_only {
+                let Top::Index(i) = parse_top(&bytes, digest)? else {
+                    return Err(Error::Invalid(format!("{digest} is not an image index")));
+                };
+                let child = select_platform(&i, digest)?;
+                vec![Digest::parse(child.digest().as_ref())?]
+            } else {
+                children.iter().map(digest_of).collect::<Result<Vec<_>>>()?
+            };
+            for c in &wanted {
+                self.push_manifest(dir, repository, c, host_only, depth + 1)?;
             }
         } else {
             let config = v
@@ -311,7 +362,11 @@ impl Registry {
         let media = v
             .get("mediaType")
             .and_then(|m| m.as_str())
-            .unwrap_or(OCI_MANIFEST)
+            .unwrap_or(if index.is_some() {
+                OCI_INDEX
+            } else {
+                OCI_MANIFEST
+            })
             .to_string();
         let url = format!("{}/v2/{repository}/manifests/{digest}", self.base);
         self.agent

@@ -1,6 +1,7 @@
-//! Typed transaction signing over the `ccsd` socket (ADR 0018, testing-design
-//! A3): the real binary, a policy file and a ledger file. The fixture chain
+//! Typed signing over the `ccsd` socket (ADR 0018, testing-design A3, and ADR
+//! 0040): the real binary, a policy file and a ledger file. The fixture chain
 //! verifies the signature with the public key and its own transaction bytes.
+//! Format 2 is checked the same way against a durable code-signing key.
 
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -22,6 +23,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(dir: &Path, uid: u32, policy: &Path) -> Self {
+        Self::start_with(dir, uid, policy, &[])
+    }
+
+    fn start_with(dir: &Path, uid: u32, policy: &Path, more: &[&std::ffi::OsStr]) -> Self {
         let socket = dir.join("ccsd.sock");
         let _ = std::fs::remove_file(&socket);
         let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
@@ -30,6 +35,7 @@ impl Daemon {
             .args(["--allow-uid", &uid.to_string()])
             .arg("--typed-sign")
             .arg(policy)
+            .args(more)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -224,4 +230,92 @@ fn a_secp256k1_key_signs_over_the_socket_and_recovers_to_its_address() {
     );
     assert_eq!(refused_code(&d.call(typed(key_id, 1, 0, &p0, &p0))), 119);
     assert_eq!(std::fs::read(&ledger).unwrap().len(), 32);
+}
+
+#[test]
+fn a_release_manifest_signs_over_the_socket_and_format_1_is_unchanged_beside_it() {
+    const GOLDEN: &[u8] = include_bytes!("data/release_manifest_v1.json");
+    let dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let policy = dir.path().join("policy.json");
+    let ledger = dir.path().join("nonces");
+    let golden: serde_json::Value = serde_json::from_slice(GOLDEN).unwrap();
+    let version = golden["version"].as_u64().unwrap();
+    std::fs::write(
+        &policy,
+        serde_json::json!({
+            "ledger": ledger,
+            "chain_ids": [31337],
+            "destinations": ["ab".repeat(20)],
+            "max_fee_per_gas": 1000,
+            "max_value": 100,
+            "budget_per_key": 2,
+            "release_manifest": {
+                "environments": [golden["environment"]],
+                "names": [golden["name"]],
+                "budget_per_key": 2
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let admin = uid.to_string();
+    let d = Daemon::start_with(
+        dir.path(),
+        uid,
+        &policy,
+        &[
+            "--store".as_ref(),
+            store.as_os_str(),
+            "--create-store".as_ref(),
+            "--admin".as_ref(),
+            admin.as_ref(),
+        ],
+    );
+    assert_eq!(d.call(Message::VaultInit), Message::ControlOk);
+    let Message::KeyInfo { key_id, public_key } = d.call(Message::SigningKeyCreate {
+        name: "web".into(),
+        owner_uid: uid,
+        tier: 1,
+    }) else {
+        panic!("no code-signing key");
+    };
+    let Message::Signature(sig) = d.call(typed(key_id, 2, version, GOLDEN, GOLDEN)) else {
+        panic!("expected a signature");
+    };
+    let signed = [TYPED_SIGN_DOMAIN, &[2], GOLDEN].concat();
+    assert!(VerifyingKey::from_sec1_bytes(&public_key)
+        .unwrap()
+        .verify(&signed, &Signature::from_slice(&sig).unwrap())
+        .is_ok());
+    // Altered bytes and a replayed version are refused.
+    assert_eq!(
+        refused_code(&d.call(typed(key_id, 2, version, GOLDEN, b"other"))),
+        111
+    );
+    assert_eq!(
+        refused_code(&d.call(typed(key_id, 2, version, GOLDEN, GOLDEN))),
+        119
+    );
+
+    // Format 1 beside it: a workload key signs a transfer as before, and the
+    // two classes never cross.
+    let Message::KeyInfo { key_id: w, .. } = d.call(Message::KeyCreate) else {
+        panic!("no key");
+    };
+    let p0 = tx(0, 5);
+    assert!(matches!(
+        d.call(typed(w, 1, 0, &p0, &p0)),
+        Message::Signature(_)
+    ));
+    assert_eq!(refused_code(&d.call(typed(key_id, 1, 0, &p0, &p0))), 125);
+    assert_eq!(
+        refused_code(&d.call(typed(w, 2, version, GOLDEN, GOLDEN))),
+        125
+    );
+    // One record each: two accepted formats share one ledger.
+    assert_eq!(std::fs::read(&ledger).unwrap().len(), 64);
 }

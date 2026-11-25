@@ -1,4 +1,4 @@
-//! `melt` command line. Today: `melt --version`, `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check|record`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), and `melt deploy` (a release as OCI images on `melt-runtime`).
+//! `melt` command line. Today: `melt --version`, `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check|record`, `melt web-bundle sign|verify`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), `melt deploy` (a release as OCI images on `melt-runtime`), and `melt registry serve` (the node registry on loopback).
 
 mod arch;
 mod compose;
@@ -11,11 +11,14 @@ mod migrate_cmd;
 mod native_deploy;
 mod new;
 mod prune_cmd;
+mod registry_serve;
 mod replica_credentials;
 mod runbook;
 mod runbook_run;
 mod scheduler_wiring;
 mod telemetry_cmd;
+mod web_bundle;
+mod web_bundle_ccsd;
 
 use ledger::{counts, parse, problems, Status};
 use std::path::Path;
@@ -137,6 +140,24 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        Some("web-bundle") => match web_bundle::cli(&args[1..]) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(web_bundle::Failure::Refused(why)) => {
+                eprintln!("refused: {why}");
+                ExitCode::from(1)
+            }
+            Err(web_bundle::Failure::NotSigned(line)) => {
+                eprintln!("{line}");
+                ExitCode::from(1)
+            }
+            Err(web_bundle::Failure::Usage(m)) => {
+                eprintln!("error: {m}");
+                ExitCode::from(2)
+            }
+        },
         Some("init-host") => {
             use std::io::Read;
             let mut input = String::new();
@@ -156,6 +177,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("registry") => done(registry_serve::cli(&args[1..]), |()| {}),
         Some("deploy") => match deploy::cli(&args[1..]) {
             Ok((code, text)) => {
                 print!("{text}");
@@ -291,7 +313,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }

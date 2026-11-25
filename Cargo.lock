@@ -2050,6 +2050,7 @@ dependencies = [
  "libc",
  "libcontainer",
  "linux-raw-sys 0.12.1",
+ "oci-spec",
  "p256 0.14.0",
  "rcgen",
  "rustix 1.1.4",
@@ -2064,6 +2065,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]
@@ -4932,11 +4934,14 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "hkdf 0.13.0",
+ "http-body",
+ "http-body-util",
  "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",
  "melt-data",
+ "melt-http",
  "melt-pg",
  "melt-queue",
  "melt-quic",
@@ -4945,13 +4950,17 @@ dependencies = [
  "melt-seed-includes",
  "melt-telemetry",
  "melt-test",
+ "melt-web-bundle",
  "melt-worker",
+ "p256 0.14.0",
  "rcgen",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.0",
  "tar",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
@@ -4973,6 +4982,7 @@ dependencies = [
  "libc",
  "melt-core",
  "melt-lease",
+ "melt-web-bundle",
  "p256 0.14.0",
  "sha2 0.11.0",
  "subtle",
@@ -5029,6 +5039,7 @@ dependencies = [
  "melt-pg",
  "melt-runtime",
  "melt-telemetry",
+ "melt-web-bundle",
  "serde_json",
  "sha2 0.11.0",
  "tokio",
@@ -5288,6 +5299,38 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "melt-web-bundle"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ccsd-protocol",
+ "getrandom 0.4.3",
+ "libc",
+ "p256 0.14.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+]
+
+[[package]]
+name = "melt-web-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "http",
+ "melt-http",
+ "melt-web-bundle",
+ "p256 0.14.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
  "tokio",
 ]
 

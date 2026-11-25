@@ -26,6 +26,10 @@ name = "deploy_snapshot_root"
 path = "tests/deploy_snapshot_root.rs"
 required-features = ["root-tier"]
 
+[package.metadata.melt]
+# Named only by ../melt-web-bundle/tests/support/mod.rs, the test signer tests/web_bundle.rs includes.
+unused-ok = ["p256", "tempfile"]
+
 [dependencies]
 base64 = "0.23.1"
 hkdf = "0.13.0"
@@ -41,6 +45,9 @@ melt-runbook = { version = "0.1.0", path = "../melt-runbook" }
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
+# `melt web-bundle sign|verify`. The library holds no private key and makes no CCSD call: `sign`'s CCSD signer is
+# `src/web_bundle_ccsd.rs`, on melt-cred.
+melt-web-bundle = { version = "0.1.0", path = "../melt-web-bundle" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this dependency
 # and its uses (src/deploy/backup.rs, new.rs, runbook_run.rs, scheduler_wiring.rs, scheduler_real_recovery.rs,
 # replica_credentials.rs, native_deploy.rs and others) to change.
@@ -48,6 +55,12 @@ melt-worker = { version = "0.1.0", path = "../melt-worker" }
 # The in-process API server the initial-task source pre-claims through (`scheduler_wiring::InProcessInitialTasks`).
 melt-queue = { version = "0.1.0", path = "../melt-queue" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+# `melt registry serve` (`src/registry_serve.rs`): melt-http's server, and the body traits to stream a blob in and
+# out of it. No auth layer: the registry binds loopback only and asks for no credential.
+melt-http = { version = "0.1.0", path = "../melt-http", default-features = false }
+http-body = "1"
+http-body-util = "0.1"
+tokio = { workspace = true }
 melt-quic = { version = "0.1.0", path = "../melt-quic" }
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
@@ -80,7 +93,12 @@ melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker
 # `tests/deploy_admin_verifier.rs` imports the admin password with the code of the shipped `ccsd-ctl vault import`
 # (`ccsd_core::operator_import`) itself. Tests only.
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
-# `native_deploy/env_opt_in_tests.rs` serves the real CCSD daemon in the test process, which runs on tokio. Tests only.
-tokio = { workspace = true }
 # `tests/deploy_pg_rotation.rs` reads what core issues for the rotated entry over the wire, as the broker does. Tests only.
 ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
+# `tests/web_bundle.rs` signs bundles with an in-memory key and writes its public half as PEM, and
+# `tests/web_bundle_ccsd.rs` imports a key it makes into a real `ccsd`. Tests only.
+p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
+tempfile = { workspace = true }
+# `tests/support_registry` serves an upstream image registry over TLS on loopback, with `rcgen` certificates. Tests
+# only: the binary reaches TLS through melt-runtime.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -69,7 +69,7 @@ use crate::quota::admission::DiskGuarantee;
 use crate::quota::volume::{Access, JournalLiveness, NewVolume, Retain, Volumes};
 use crate::socket_grant::{grant_covering, Grant};
 use crate::throwaway::{self, Hooks, ThrowawayServer};
-use crate::wire_serve::ImagesConfig;
+use crate::wire_serve::{HostBind, ImagesConfig, VolumesConfig};
 use crate::wire_server::Server;
 
 /// The provider name a native subject carries.
@@ -1049,7 +1049,8 @@ impl NativeHarness {
                 .map_err(|e| refuse(format!("registry stand-in: {e}")))?;
             opts.server.integrations.images = Some(ImagesConfig {
                 cache_dir: dir.join("cache"),
-                registry_socket: reg.socket().to_path_buf(),
+                registry_socket: Some(reg.socket().to_path_buf()),
+                node_registry: None,
                 policy_revision: STAND_IN_POLICY_REVISION,
                 // The harness's own principal pulls the workload image. Each other principal is
                 // enrolled when the harness enrolls it at the gate.
@@ -1743,6 +1744,112 @@ impl FaultControl for NativeHarness {
 /// reports its incarnation `Exited` with a note (`recovery::reconcile`); it never adopts or relaunches
 /// it. The cases check that guarantee in place of the adoption steps.
 pub const NO_ADOPTION: &str = "no adoption, by owner decision of 6 November 2026: a native job ends with the server that launched it (fastenv-ns sets PR_SET_PDEATHSIG and the launch thread ends with the server), and the restarted server reports its incarnation ended, never adopted and never relaunched";
+
+// ---- recording the native-service run ------------------------------------------------------------
+
+/// What the `native-service` run is recorded with: every integration the profile's cases need is
+/// added by [`Integrated::native_service`], over a throwaway server under `parent` that sees the
+/// host's `/usr` and merged-usr directories read-only (a job with no admitted image needs them) and
+/// operator volumes in the empty directory `volumes`.
+pub fn native_service_options(
+    launcher: throwaway::Launcher,
+    parent: PathBuf,
+    volumes: PathBuf,
+    client: PathBuf,
+) -> NativeOptions {
+    let host_binds = ["/usr", "/bin", "/lib", "/lib64"]
+        .iter()
+        .filter(|p| Path::new(p).exists())
+        .map(|p| HostBind {
+            source: PathBuf::from(p),
+            target: PathBuf::from(p),
+        })
+        .collect();
+    NativeOptions {
+        server: throwaway::Options {
+            launcher,
+            parent,
+            integrations: throwaway::Integrations {
+                host_binds,
+                volumes: Some(VolumesConfig { dir: volumes }),
+                ..throwaway::Integrations::default()
+            },
+        },
+        workload: Workload::default(),
+        client: Some(client),
+        authorized_image: None,
+    }
+}
+
+/// Run the `native-service` catalog once against a throwaway server under `opts` and write the run
+/// to `out`. The run is written whatever its verdict. Only `native_foundation::proven_profile` says
+/// whether it proves the profile.
+pub fn record_native_service(
+    opts: &NativeOptions,
+    out: &Path,
+) -> Result<(PathBuf, NativeRun), NativeRefusal> {
+    // A launcher that cannot be used is refused before anything is built or served.
+    if matches!(opts.server.launcher, throwaway::Launcher::Named(_)) {
+        throwaway::resolve_launcher(&opts.server.launcher).map_err(NativeRefusal::Server)?;
+    }
+    let harness = NativeHarness::start_integrated(opts, Integrated::native_service())?;
+    let run = harness.run("native-service");
+    drop(harness);
+    let path = run.write_to(out).map_err(|e| {
+        NativeRefusal::Server(throwaway::Refusal::Config(format!(
+            "cannot write the run under {}: {e}",
+            out.display()
+        )))
+    })?;
+    Ok((path, run))
+}
+
+/// The program name a second principal's process runs under (`fastenv-line-client SOCKET REQUESTS`).
+pub const LINE_CLIENT: &str = "fastenv-line-client";
+
+/// What a second principal's process does ([`NativeOptions::client`]). The version 1 gate pins every
+/// request line to the process that sent it, so another principal sends from a process of its own.
+/// Each line read from the FIFO `requests` is sent exactly as read on a fresh connection to
+/// `socket`, which is closed after its first reply line, and that reply line is written to stdout.
+/// The harness puts the token in the line, so nothing is decided here. Returns when the FIFO closes.
+pub fn line_client(socket: &str, requests: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let requests = BufReader::new(std::fs::File::open(requests)?);
+    let stdout = std::io::stdout();
+    for line in requests.lines() {
+        let Ok(line) = line else { break };
+        let reply = line_exchange(socket, &line).unwrap_or_else(|e| {
+            serde_json::json!({"ok": false, "error": {"kind": "transport", "message": e}})
+                .to_string()
+        });
+        let mut out = stdout.lock();
+        if writeln!(out, "{}", reply.trim_end())
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn line_exchange(socket: &str, line: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    let mut s = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| format!("connect {socket}: {e}"))?;
+    s.write_all(line.as_bytes())
+        .and_then(|()| s.write_all(b"\n"))
+        .and_then(|()| s.flush())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut reply = String::new();
+    BufReader::new(&s)
+        .read_line(&mut reply)
+        .map_err(|e| format!("read: {e}"))?;
+    if reply.is_empty() {
+        return Err("the server closed before replying".into());
+    }
+    Ok(reply)
+}
 
 /// A native run: the report and the receipt its grant evidence rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -117,6 +117,7 @@ fn policy(budget: u64) -> TypedPolicy {
         max_fee_per_gas: 1000,
         max_value: 1_000_000,
         budget_per_key: budget,
+        release_manifest: None,
     }
 }
 
@@ -623,4 +624,759 @@ fn a_secp256k1_key_never_signs_proof_of_possession_and_a_p256_key_never_signs_re
         k.f.keys.sign_recoverable(UID, &p256_key, &[0; 32]),
         Err(KeyError::WrongKind)
     );
+}
+
+// ---- format 2: the Melt release manifest (ADR 0040) ----
+
+mod release {
+    use super::*;
+    use crate::audit::{Action, AuditRecord};
+    use crate::daemon::{Config as DaemonConfig, Daemon};
+    use crate::release_manifest::MAX_MANIFEST_LEN;
+    use crate::runtime::{verify_audit_trail, Config, Refusal, Runtime};
+    use crate::vault::VaultFault;
+    use ccsd_protocol::{read_frame, write_frame, Frame, Message};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    const ADMIN: u32 = 1;
+    const GOLDEN: &[u8] = include_bytes!("../tests/data/release_manifest_v1.json");
+
+    /// A real store with a vault, and one code-signing key owned by [`UID`].
+    struct Store {
+        dir: tempfile::TempDir,
+        rt: Arc<Runtime>,
+        keys: KeyStore,
+        key: KeyId,
+        public: [u8; PUBLIC_KEY_LEN],
+    }
+
+    fn config(dir: &std::path::Path) -> Config {
+        let mut cfg = Config::new(dir, [9; 16]);
+        cfg.admins = [ADMIN].into();
+        cfg.responders = [ADMIN].into();
+        cfg
+    }
+
+    /// The golden manifest's environment and name, plus `qa` and `other` so a
+    /// refusal below is for the reason it names.
+    fn release_policy(budget: u64) -> TypedPolicy {
+        let m = release_manifest::parse(GOLDEN).unwrap();
+        TypedPolicy {
+            release_manifest: Some(ReleaseManifestPolicy {
+                environments: [m.environment, "qa".into()].into(),
+                names: [m.name, "other".into()].into(),
+                budget_per_key: budget,
+            }),
+            ..policy(10)
+        }
+    }
+
+    fn golden_version() -> u64 {
+        release_manifest::parse(GOLDEN).unwrap().version
+    }
+
+    /// The golden manifest at another version.
+    fn at_version(v: u64) -> Vec<u8> {
+        let text = std::str::from_utf8(GOLDEN).unwrap();
+        let old = format!("\"version\":{},", golden_version());
+        assert!(text.contains(&old));
+        text.replace(&old, &format!("\"version\":{v},"))
+            .into_bytes()
+    }
+
+    impl Store {
+        fn new() -> Self {
+            Self::with(|_| {})
+        }
+
+        fn with(change: impl FnOnce(&mut Config)) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = config(dir.path());
+            change(&mut cfg);
+            let rt = Runtime::bootstrap(cfg).unwrap();
+            rt.init_vault(ADMIN).unwrap();
+            let keys = KeyStore::default();
+            let (key, public) = rt
+                .signing_key_create(ADMIN, UID, "web-dev", 1, &keys)
+                .unwrap();
+            Store {
+                rt: Arc::new(rt),
+                dir,
+                keys,
+                key,
+                public,
+            }
+        }
+
+        fn signer(&self, policy: TypedPolicy) -> TypedSigner {
+            let ledger = Ledger::open(&self.dir.path().join("nonces")).unwrap();
+            TypedSigner::new(policy, ledger)
+        }
+
+        fn request(
+            &self,
+            s: &TypedSigner,
+            key_id: KeyId,
+            nonce: u64,
+            payload: &[u8],
+            approved: [u8; 32],
+        ) -> Result<[u8; 64], TypedSignFault> {
+            s.sign_audited(
+                &self.keys,
+                UID,
+                &TypedRequest {
+                    key_id,
+                    format: FORMAT_MELT_RELEASE_MANIFEST,
+                    nonce,
+                    approved_digest: approved,
+                    payload,
+                },
+                Some(self.rt.as_ref()),
+            )
+            .map(p256_bytes)
+        }
+
+        fn sign(
+            &self,
+            s: &TypedSigner,
+            nonce: u64,
+            payload: &[u8],
+        ) -> Result<[u8; 64], TypedSignFault> {
+            self.request(s, self.key, nonce, payload, digest(payload))
+        }
+
+        /// `(outcome, detail)` of every audit record of `action`.
+        fn records(&self, action: Action) -> Vec<(u16, [u8; 32])> {
+            let mut out = Vec::new();
+            crate::journal::replay_readonly(&self.dir.path().join("journal.log"), |_, a| {
+                if let Some(a) = a {
+                    let r = AuditRecord::decode(&a.bytes).unwrap();
+                    if r.action == action as u8 {
+                        out.push((r.outcome, r.detail));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            out
+        }
+
+        fn releases(&self) -> Vec<(u16, [u8; 32])> {
+            self.records(Action::ReleaseManifestSign)
+        }
+
+        fn verify_audit(&self) {
+            verify_audit_trail(&self.dir.path().join("journal.log")).unwrap();
+        }
+    }
+
+    /// The independent verifier: its own domain concatenation and `p256`.
+    fn verifies(public: &[u8; PUBLIC_KEY_LEN], manifest: &[u8], sig: &[u8; 64]) -> bool {
+        let mut signed = b"ccsd-typed-sign-v1\0".to_vec();
+        assert_eq!(signed, TYPED_SIGN_DOMAIN);
+        signed.push(0x02);
+        signed.extend_from_slice(manifest);
+        let sig = Signature::from_slice(sig).unwrap();
+        assert_eq!(sig.normalize_s(), sig, "high S");
+        VerifyingKey::from_sec1_bytes(public)
+            .unwrap()
+            .verify(&signed, &sig)
+            .is_ok()
+    }
+
+    #[test]
+    fn the_golden_manifest_signs_and_every_single_byte_change_is_refused_before_the_key() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let approved = digest(GOLDEN);
+        for i in 0..GOLDEN.len() {
+            let mut q = GOLDEN.to_vec();
+            q[i] ^= 1;
+            let got = st.request(&s, st.key, v, &q, approved);
+            assert_eq!(got, Err(TypedSignFault::BytesAltered), "byte {i}");
+            assert_eq!(got.unwrap_err().code(), 111);
+        }
+        // No version was spent and no signature was recorded.
+        assert_eq!(s.ledger_mut().state(&st.key), None);
+        assert!(st.releases().iter().all(|r| r.0 == 211));
+
+        let sig = st.sign(&s, v, GOLDEN).unwrap();
+        assert!(verifies(&st.public, GOLDEN, &sig));
+        assert!(!verifies(&st.public, &at_version(v + 1), &sig));
+        assert_eq!(s.ledger_mut().state(&st.key), Some((v, 1)));
+    }
+
+    #[test]
+    fn each_format_2_refusal_has_its_code_and_its_audit_record() {
+        let st = Store::new();
+        let s = st.signer(release_policy(2));
+        let v = golden_version();
+        let text = std::str::from_utf8(GOLDEN).unwrap().to_string();
+        let m: serde_json::Value = serde_json::from_slice(GOLDEN).unwrap();
+        let sha = m["files"][0]["sha256"].as_str().unwrap().to_string();
+        let environment = m["environment"].as_str().unwrap().to_string();
+        let name = m["name"].as_str().unwrap().to_string();
+        let hex = "0".repeat(64);
+        let file = |p: &str| format!(r#"{{"path":"{p}","sha256":"{hex}","size":1}}"#);
+        let with_files = |files: Vec<String>| {
+            let at = text.find("\"files\":[").unwrap();
+            format!("{}\"files\":[{}]}}", &text[..at], files.join(",")).into_bytes()
+        };
+        let swap = |from: &str, to: &str| {
+            assert!(text.contains(from), "{from}");
+            text.replacen(from, to, 1).into_bytes()
+        };
+        // The rebuilt forms are canonical, so only the named change refuses.
+        assert!(release_manifest::parse(&with_files(vec![file("a"), file("b")])).is_ok());
+        // Valid in every field, and longer than the format's limit.
+        let long = with_files(
+            (0..320)
+                .map(|i| file(&format!("{i:04}{}", "a".repeat(96))))
+                .collect(),
+        );
+        assert!(long.len() > MAX_MANIFEST_LEN && long.len() <= 65_536);
+        let env_field = format!("\"environment\":\"{environment}\"");
+        let name_field = format!("\"name\":\"{name}\"");
+        let escaped = format!("\\u{:04x}{}", name.as_bytes()[0], &name[1..]);
+        let malformed: Vec<(&str, Vec<u8>)> = vec![
+            ("added whitespace", swap("{", "{ ")),
+            (
+                "a key out of order",
+                swap(
+                    &format!("{env_field},{name_field}"),
+                    &format!("{name_field},{env_field}"),
+                ),
+            ),
+            ("unsorted files", with_files(vec![file("b"), file("a")])),
+            ("a repeated path", with_files(vec![file("a"), file("a")])),
+            ("upper-case hex", swap(&sha, &sha.to_uppercase())),
+            (
+                "an escaped string",
+                swap(&name_field, &format!("\"name\":\"{escaped}\"")),
+            ),
+            ("version 0", at_version(0)),
+            (
+                "a path named manifest.json",
+                with_files(vec![file("manifest.json")]),
+            ),
+            ("over 61440 bytes", long),
+        ];
+        let mut want = Vec::new();
+        let mut refuse = |s: &TypedSigner, why: &str, nonce: u64, p: &[u8], code: u16| {
+            let got = st.sign(s, nonce, p).map_err(|f| f.code());
+            assert_eq!(got, Err(code), "{why}");
+            want.push((100 + code, digest(p)));
+        };
+        for (why, p) in &malformed {
+            let nonce = if *why == "version 0" { 0 } else { v };
+            refuse(&s, why, nonce, p, 112);
+        }
+        refuse(
+            &s,
+            "environment not in policy",
+            v,
+            &swap(&env_field, "\"environment\":\"prod\""),
+            123,
+        );
+        refuse(
+            &s,
+            "name not in policy",
+            v,
+            &swap(&name_field, "\"name\":\"stranger\""),
+            124,
+        );
+        refuse(&s, "nonce is not the version", v + 1, GOLDEN, 118);
+        assert_eq!(s.ledger_mut().state(&st.key), None);
+
+        st.sign(&s, v, GOLDEN).unwrap();
+        want.push((0, digest(GOLDEN)));
+        let mut refuse = |s: &TypedSigner, why: &str, nonce: u64, p: &[u8], code: u16| {
+            let got = st.sign(s, nonce, p).map_err(|f| f.code());
+            assert_eq!(got, Err(code), "{why}");
+            want.push((100 + code, digest(p)));
+        };
+        refuse(&s, "a replayed version", v, GOLDEN, 119);
+        refuse(&s, "a rollback", v - 1, &at_version(v - 1), 119);
+        st.sign(&s, v + 1, &at_version(v + 1)).unwrap();
+        want.push((0, digest(&at_version(v + 1))));
+        let mut refuse = |s: &TypedSigner, why: &str, nonce: u64, p: &[u8], code: u16| {
+            let got = st.sign(s, nonce, p).map_err(|f| f.code());
+            assert_eq!(got, Err(code), "{why}");
+            want.push((100 + code, digest(p)));
+        };
+        refuse(&s, "the budget spent", v + 2, &at_version(v + 2), 120);
+        drop(s);
+        let none = st.signer(policy(10));
+        refuse(
+            &none,
+            "no release_manifest policy",
+            v + 3,
+            &at_version(v + 3),
+            110,
+        );
+
+        // One record for each request, in order, and the trail verifies.
+        assert_eq!(st.releases(), want);
+        st.verify_audit();
+    }
+
+    #[test]
+    fn an_empty_policy_list_allows_nothing() {
+        let st = Store::new();
+        let mut p = release_policy(10);
+        p.release_manifest.as_mut().unwrap().environments.clear();
+        let s = st.signer(p);
+        let got = st.sign(&s, golden_version(), GOLDEN);
+        assert_eq!(got, Err(TypedSignFault::EnvironmentNotAllowed));
+    }
+
+    #[test]
+    fn the_audit_write_failing_refuses_with_121_and_returns_no_signature() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        st.sign(&s, v, GOLDEN).unwrap();
+        st.rt
+            .journal_fail_syncs()
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let got = st.sign(&s, v + 1, &at_version(v + 1));
+        assert_eq!(got, Err(TypedSignFault::Unavailable));
+        assert_eq!(got.unwrap_err().code(), 121);
+        // The version is spent: the record is written after the ledger.
+        assert_eq!(s.ledger_mut().state(&st.key), Some((v + 1, 2)));
+    }
+
+    #[test]
+    fn without_an_audit_side_nothing_is_signed() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let r = s.sign(
+            &st.keys,
+            UID,
+            &TypedRequest {
+                key_id: st.key,
+                format: FORMAT_MELT_RELEASE_MANIFEST,
+                nonce: v,
+                approved_digest: digest(GOLDEN),
+                payload: GOLDEN,
+            },
+        );
+        assert_eq!(r, Err(TypedSignFault::Unavailable));
+        assert_eq!(s.ledger_mut().state(&st.key), None);
+    }
+
+    #[test]
+    fn a_denial_refuses_before_the_version_is_spent_and_is_recorded() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        st.rt
+            .deny(ADMIN, crate::latch::Scope::Principal(UID))
+            .unwrap();
+        let got = st.sign(&s, v, GOLDEN).unwrap_err();
+        assert_eq!(got.code(), Refusal::Denied.code());
+        assert_eq!(s.ledger_mut().state(&st.key), None);
+        assert_eq!(st.releases(), vec![(100 + got.code(), digest(GOLDEN))]);
+        st.verify_audit();
+    }
+
+    /// ADR 0032: sixty seconds without a retention receipt, and nothing is
+    /// signed. The refusal is a release manifest record.
+    #[test]
+    fn the_audit_deadline_refuses_before_the_version_is_spent_and_is_recorded() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let time = Arc::new(AtomicU64::new(1_000));
+        let clock = Arc::clone(&time);
+        let st = Store::with(|c| {
+            c.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+            c.receipts = Some(crate::runtime::ReceiptSetup {
+                pinned: Vec::new(),
+                trust: crate::receipt::Trust::Receipts,
+                profile: crate::platform::Profile::Development,
+                shippers: Default::default(),
+                verifiers: Default::default(),
+                defeat_trust_unsigned_ack: false,
+                defeat_skip_hash_match: false,
+                defeat_keep_pins: Vec::new(),
+            });
+        });
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        st.sign(&s, v, GOLDEN).unwrap();
+        time.fetch_add(61, Ordering::SeqCst);
+        let next = at_version(v + 1);
+        assert_eq!(st.sign(&s, v + 1, &next), Err(TypedSignFault::Runtime(22)));
+        assert_eq!(s.ledger_mut().state(&st.key), Some((v, 1)));
+        assert_eq!(
+            st.releases(),
+            vec![(0, digest(GOLDEN)), (122, digest(&next))]
+        );
+        assert!(st.records(Action::TypedSign).is_empty());
+        st.verify_audit();
+    }
+
+    /// The runtime's audit side, with a responder's denial sent while the
+    /// signature is being made.
+    struct DenyWhileSigning {
+        rt: Arc<Runtime>,
+        returned_first: std::sync::atomic::AtomicBool,
+        denial: std::sync::Mutex<Option<std::thread::JoinHandle<bool>>>,
+    }
+
+    impl ReleaseAudit for DenyWhileSigning {
+        fn admit(&self, uid: u32) -> Result<(), AuditRefused> {
+            self.rt.admit(uid)
+        }
+
+        fn accepted(
+            &self,
+            uid: u32,
+            manifest: [u8; 32],
+            sign: &mut dyn FnMut(),
+        ) -> Result<(), AuditRefused> {
+            self.rt.accepted(uid, manifest, &mut || {
+                let rt = Arc::clone(&self.rt);
+                let deny = std::thread::spawn(move || {
+                    rt.deny(ADMIN, crate::latch::Scope::Principal(UID)).is_ok()
+                });
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                self.returned_first
+                    .store(deny.is_finished(), std::sync::atomic::Ordering::SeqCst);
+                *self.denial.lock().unwrap() = Some(deny);
+                sign();
+            })
+        }
+
+        fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]) {
+            self.rt.refused(uid, code, manifest);
+        }
+    }
+
+    #[test]
+    fn no_denial_returns_between_the_accepted_record_and_the_signature() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let probe = DenyWhileSigning {
+            rt: Arc::clone(&st.rt),
+            returned_first: Default::default(),
+            denial: Default::default(),
+        };
+        let request = TypedRequest {
+            key_id: st.key,
+            format: FORMAT_MELT_RELEASE_MANIFEST,
+            nonce: v,
+            approved_digest: digest(GOLDEN),
+            payload: GOLDEN,
+        };
+        assert!(s
+            .sign_audited(&st.keys, UID, &request, Some(&probe))
+            .is_ok());
+        let deny = probe.denial.lock().unwrap().take().unwrap();
+        assert!(deny.join().unwrap(), "the denial itself works");
+        assert!(
+            !probe
+                .returned_first
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "a denial returned before the signature was made"
+        );
+        let after = st.sign(&s, v + 1, &at_version(v + 1)).unwrap_err();
+        assert_eq!(after.code(), Refusal::Denied.code());
+    }
+
+    fn pkcs8() -> p256::pkcs8::SecretDocument {
+        use p256::pkcs8::EncodePrivateKey;
+        crate::keys::random_signing_key()
+            .unwrap()
+            .to_pkcs8_der()
+            .unwrap()
+    }
+
+    /// The store opens and every signing key loads, as at a `ccsd` start.
+    fn reloads(st: Store) -> usize {
+        let Store { dir, rt, .. } = st;
+        drop(rt);
+        let (rt, _) = Runtime::open(config(dir.path())).unwrap();
+        rt.load_signing_keys(&KeyStore::default()).unwrap()
+    }
+
+    fn already_held() -> Refusal {
+        Refusal::SigningKey(crate::signing_keys::SigningKeyFault::KeyAlreadyHeld)
+    }
+
+    /// A key the vault holds and this process has not loaded, as one a shard
+    /// migration brought to a running daemon.
+    #[test]
+    fn a_key_in_the_vault_that_is_not_loaded_is_still_held_once() {
+        let st = Store::new();
+        let der = pkcs8();
+        st.rt
+            .signing_key_import(ADMIN, UID, "first", 1, der.as_bytes(), &st.keys)
+            .unwrap();
+        let unloaded = KeyStore::default();
+        assert_eq!(
+            st.rt
+                .signing_key_import(ADMIN, UID, "second", 1, der.as_bytes(), &unloaded),
+            Err(already_held())
+        );
+        assert_eq!(reloads(st), 2);
+    }
+
+    #[test]
+    fn a_delete_whose_commit_fails_keeps_the_key_loaded_and_held_once() {
+        let st = Store::new();
+        let der = pkcs8();
+        let (id, public) = st
+            .rt
+            .signing_key_import(ADMIN, UID, "first", 1, der.as_bytes(), &st.keys)
+            .unwrap();
+        // The new vault file cannot be written: nothing is journaled.
+        let blocked = st.dir.path().join(crate::vault::VAULT_NEW_FILE);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(st.rt.signing_key_delete(ADMIN, "first", &st.keys).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+
+        // The vault still holds it, so it is still loaded and still signs.
+        assert_eq!(
+            st.rt.signing_key_public(UID, "first", &st.keys),
+            Ok((id, public))
+        );
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let sig = st.request(&s, id, v, GOLDEN, digest(GOLDEN)).unwrap();
+        assert!(verifies(&public, GOLDEN, &sig));
+        assert_eq!(
+            st.rt
+                .signing_key_import(ADMIN, UID, "second", 1, der.as_bytes(), &st.keys),
+            Err(already_held())
+        );
+        st.verify_audit();
+        assert_eq!(reloads(st), 2);
+    }
+
+    #[test]
+    fn another_uid_cannot_sign_or_spend_a_version() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        let r = s.sign_audited(
+            &st.keys,
+            UID + 1,
+            &TypedRequest {
+                key_id: st.key,
+                format: FORMAT_MELT_RELEASE_MANIFEST,
+                nonce: golden_version(),
+                approved_digest: digest(GOLDEN),
+                payload: GOLDEN,
+            },
+            Some(st.rt.as_ref()),
+        );
+        assert_eq!(r, Err(TypedSignFault::Key(KeyError::NotOwner)));
+        assert_eq!(s.ledger_mut().state(&st.key), None);
+    }
+
+    #[test]
+    fn a_delete_erases_the_key_and_the_same_key_imported_again_keeps_its_versions() {
+        use p256::pkcs8::EncodePrivateKey;
+        let st = Store::new();
+        let der = crate::keys::random_signing_key()
+            .unwrap()
+            .to_pkcs8_der()
+            .unwrap();
+        let import = |name: &str| {
+            st.rt
+                .signing_key_import(ADMIN, UID, name, 1, der.as_bytes(), &st.keys)
+        };
+        let (id, public) = import("imported").unwrap();
+        assert_eq!(
+            import("twice").unwrap_err(),
+            Refusal::SigningKey(crate::signing_keys::SigningKeyFault::KeyAlreadyHeld)
+        );
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let sig = st.request(&s, id, v, GOLDEN, digest(GOLDEN)).unwrap();
+        assert!(verifies(&public, GOLDEN, &sig));
+
+        assert_eq!(
+            st.rt.signing_key_delete(UID, "imported", &st.keys),
+            Err(Refusal::Unauthorized)
+        );
+        st.rt
+            .signing_key_delete(ADMIN, "imported", &st.keys)
+            .unwrap();
+        assert_eq!(
+            st.request(
+                &s,
+                id,
+                v + 1,
+                &at_version(v + 1),
+                digest(&at_version(v + 1))
+            ),
+            Err(TypedSignFault::Key(KeyError::Unknown))
+        );
+        assert_eq!(import("imported").unwrap().0, id);
+        assert_eq!(
+            st.request(&s, id, v, GOLDEN, digest(GOLDEN)),
+            Err(TypedSignFault::NonceReused)
+        );
+        // Create, import, delete and import are recorded with the public
+        // key's digest, and each refusal without it.
+        let changes = st.records(Action::SigningKeyChange);
+        let hash: [u8; 32] = Sha256::digest(public).into();
+        assert_eq!(changes[0], (0, Sha256::digest(st.public).into()));
+        assert_eq!(changes[1], (0, hash));
+        assert_eq!(changes[2], (250, [0; 32]));
+        assert_eq!(changes[3], (141, [0; 32]));
+        assert_eq!(&changes[4..], [(0, hash), (0, hash)]);
+        st.verify_audit();
+    }
+
+    #[test]
+    fn no_other_vault_call_reaches_a_code_signing_key() {
+        let st = Store::new();
+        let path = "/ccsd/signing-keys/web-dev";
+        let refused = Refusal::Vault(VaultFault::BadName);
+        assert_eq!(
+            st.rt.import_secret(
+                ADMIN,
+                UID,
+                path,
+                1,
+                "ccsd-signing-key",
+                zeroize::Zeroizing::new(vec![1; 32]),
+            ),
+            Err(refused.clone())
+        );
+        assert_eq!(st.rt.retire_secret(ADMIN, path, 1), Err(refused));
+        // The entry is untouched and still signs.
+        let s = st.signer(release_policy(10));
+        assert!(st.sign(&s, golden_version(), GOLDEN).is_ok());
+    }
+
+    #[test]
+    fn a_loaded_key_has_the_same_id_after_a_reopen() {
+        let st = Store::new();
+        let Store {
+            dir,
+            rt,
+            key,
+            public,
+            ..
+        } = st;
+        drop(rt);
+        let (rt, _) = Runtime::open(config(dir.path())).unwrap();
+        let keys = KeyStore::default();
+        assert_eq!(rt.load_signing_keys(&keys).unwrap(), 1);
+        assert_eq!(
+            rt.signing_key_public(UID, "web-dev", &keys).unwrap(),
+            (key, public)
+        );
+        assert_eq!(
+            rt.signing_key_public(UID + 1, "web-dev", &keys),
+            Err(Refusal::Unauthorized)
+        );
+        assert_eq!(
+            rt.signing_key_public(UID + 1, "absent", &keys),
+            Err(Refusal::Unauthorized)
+        );
+    }
+
+    fn call(socket: &std::path::Path, message: Message) -> Message {
+        let mut s = UnixStream::connect(socket).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        write_frame(
+            &mut s,
+            &Frame {
+                request_id: [3; 16],
+                message,
+            },
+        )
+        .unwrap();
+        read_frame(&mut s).unwrap().message
+    }
+
+    /// The refusals as the daemon answers them.
+    #[test]
+    fn a_code_signing_key_and_a_workload_key_never_cross_operations() {
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.admins = [me].into();
+        let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+        rt.init_vault(me).unwrap();
+        rt.signing_key_create(me, me, "web-dev", 1, &KeyStore::default())
+            .unwrap();
+        let ledger = Ledger::open(&dir.path().join("nonces")).unwrap();
+        let signer = Arc::new(TypedSigner::new(release_policy(10), ledger));
+        let socket = dir.path().join("s");
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let daemon = {
+            let _g = tokio_rt.enter();
+            Daemon::bind(DaemonConfig {
+                socket_path: socket.clone(),
+                allowed_uids: [me].into(),
+                frame_deadline: std::time::Duration::from_secs(5),
+            })
+            .unwrap()
+        }
+        .with_typed_signer(signer)
+        .with_runtime(Arc::clone(&rt));
+        assert_eq!(daemon.load_signing_keys().unwrap(), 1);
+        tokio_rt.spawn(daemon.run());
+
+        let Message::KeyInfo { key_id: code, .. } = call(
+            &socket,
+            Message::SigningKeyPublic {
+                name: "web-dev".into(),
+            },
+        ) else {
+            panic!("no code-signing key");
+        };
+        let Message::KeyInfo {
+            key_id: workload, ..
+        } = call(&socket, Message::KeyCreate)
+        else {
+            panic!("no workload key");
+        };
+        let typed = |key_id, format, nonce, payload: &[u8]| Message::KeySignTyped {
+            key_id,
+            format,
+            nonce,
+            approved_digest: digest(payload),
+            payload: payload.to_vec(),
+        };
+        let wrong_class = Message::RuntimeRefused {
+            code: 125,
+            reason: "WrongClass".into(),
+        };
+        let tx = Tx::new(0).bytes();
+        let v = golden_version();
+        for request in [
+            Message::KeySign {
+                key_id: code,
+                message: b"challenge".to_vec(),
+            },
+            typed(code, 1, 0, &tx),
+            typed(workload, 2, v, GOLDEN),
+            Message::KeyDelete(code),
+        ] {
+            assert_eq!(call(&socket, request), wrong_class);
+        }
+        // Each operation still works for its own class.
+        assert!(matches!(
+            call(&socket, typed(workload, 1, 0, &tx)),
+            Message::Signature(_)
+        ));
+        assert!(matches!(
+            call(&socket, typed(code, 2, v, GOLDEN)),
+            Message::Signature(_)
+        ));
+        verify_audit_trail(&dir.path().join("journal.log")).unwrap();
+    }
 }
