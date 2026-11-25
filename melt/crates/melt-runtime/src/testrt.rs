@@ -27,8 +27,7 @@ use crate::Error;
 
 /// How long a process waits for another test process to release the runtime root.
 const ROOT_WAIT: Duration = Duration::from_secs(30 * 60);
-/// As root, the runtime's cgroups live here. Rootless, the same last part is made below the cgroup delegated to
-/// the user (`Runtime::cgroup_root` says where).
+/// The root tier's cgroups live here.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup/melt-test-runtime";
 const BUNDLES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
@@ -77,7 +76,7 @@ fn open() -> std::result::Result<Shared, String> {
             }
             Err(e) => {
                 return Err(format!(
-                    "the melt launcher cannot open {} ({e}). Container tests need either root or the rootless prerequisites (docs/design/runtime.md, Host requirements), cgroup v2 with the memory, pids, and cpu controllers, and a runtime root off overlayfs (set MELT_TEST_RUNTIME_ROOT)",
+                    "the melt launcher cannot open {} ({e}). Container tests need root (docs/design/runtime.md, Host requirements), cgroup v2 with the memory, pids, and cpu controllers, and a runtime root off overlayfs (set MELT_TEST_RUNTIME_ROOT)",
                     root.display()
                 ))
             }
@@ -107,7 +106,7 @@ fn sweep(rt: &Runtime) -> usize {
     }
     if let Ok(entries) = fs::read_dir(rt.root().join("containers")) {
         for e in entries.flatten() {
-            let _ = rt.remove_tree(&e.path());
+            let _ = crate::unpack::remove_tree(&e.path());
         }
     }
     n
@@ -125,11 +124,6 @@ pub(crate) fn running() -> usize {
     fs::read_dir(shared.rt.cgroup_root())
         .map(|d| d.flatten().filter(|e| e.path().is_dir()).count())
         .unwrap_or(0)
-}
-
-/// Whether the shared runtime is rootless, which runs services on the host network only.
-pub(crate) fn rootless() -> bool {
-    shared().is_ok_and(|s| s.rt.mode() == crate::Mode::Rootless)
 }
 
 fn system_roots() -> std::result::Result<Vec<u8>, String> {
@@ -417,7 +411,7 @@ pub const BACKEND_VAR: &str = "MELT_TEST_BACKEND";
 /// Which backend a helper starts its server on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperBackend {
-    /// melt-runtime's own launcher (root, rootless or plain process). The default.
+    /// melt-runtime's own launcher (root or plain process). The default.
     Legacy,
     /// The native fastenv provider, grant tier. Explicit selection only.
     Native,

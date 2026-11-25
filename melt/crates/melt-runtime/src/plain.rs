@@ -37,25 +37,9 @@ const LIMITS: Limits = Limits {
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// Plain mode is for an ordinary user whose host does not allow rootless containers. Root takes the container
-/// path, and Postgres refuses to run as root anyway. A host that meets the rootless prerequisites runs the
-/// containers rootless instead. The probe starts a user namespace, so it runs once.
+/// Plain mode is for an ordinary user. Root takes the container path, and Postgres refuses to run as root anyway.
 pub(crate) fn applies() -> bool {
-    static APPLIES: OnceLock<bool> = OnceLock::new();
-    *APPLIES.get_or_init(|| {
-        if sys::geteuid() == 0 {
-            return false;
-        }
-        let cap = crate::unpriv::cap_from_env().ok().flatten();
-        crate::unpriv::choose(
-            sys::geteuid(),
-            cap,
-            crate::unpriv::probe_rootless,
-            || Ok(()),
-        )
-        .map(|c| c.tier == crate::Tier::Unprivileged)
-        .unwrap_or(true)
-    })
+    sys::geteuid() != 0
 }
 
 /// Services of this process that run now.

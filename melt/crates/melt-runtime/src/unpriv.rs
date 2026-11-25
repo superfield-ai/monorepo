@@ -1,8 +1,8 @@
 //! The launcher tiers, and the unprivileged tier: a service as a plain process of the invoking user, with no root,
 //! no namespaces, and no admin setup. Design: `docs/design/runtime-unprivileged.md`.
 //!
-//! `Runtime::open` calls [`choose`] and uses the first tier that works: root, then rootless (only if the host already
-//! allows it), then unprivileged. It never requires the first two.
+//! `Runtime::open` calls [`choose`] and uses the first tier that works: root, then unprivileged. It never requires
+//! root.
 //!
 //! The unprivileged launch does this for each service:
 //!
@@ -48,8 +48,6 @@ pub enum Tier {
     /// Root: namespaces, cgroup, overlayfs, seccomp.
     #[default]
     Root,
-    /// Namespaces inside a user namespace. Used only when the host already allows them.
-    Rootless,
     /// A plain process of the invoking user, confined by `no_new_privs`, seccomp, Landlock, and a cgroup.
     Unprivileged,
 }
@@ -64,7 +62,6 @@ impl Tier {
     pub fn as_str(&self) -> &'static str {
         match self {
             Tier::Root => "root",
-            Tier::Rootless => "rootless",
             Tier::Unprivileged => "unprivileged",
         }
     }
@@ -89,7 +86,7 @@ pub(crate) struct Chosen {
     pub skipped: Vec<String>,
 }
 
-/// The environment variable that caps the tier: `root`, `rootless`, or `unprivileged`. It only lowers the choice.
+/// The environment variable that caps the tier: `root` or `unprivileged`. It only lowers the choice.
 /// A test uses it to run the unprivileged tier as root, and an operator uses it to force the weakest tier.
 pub const TIER_CAP: &str = "MELT_RUNTIME_TIER";
 
@@ -100,32 +97,27 @@ pub(crate) fn cap_from_env() -> std::result::Result<Option<Tier>, String> {
         Ok(v) => match v.as_str() {
             "" => Ok(None),
             "root" => Ok(Some(Tier::Root)),
-            "rootless" => Ok(Some(Tier::Rootless)),
             "unprivileged" => Ok(Some(Tier::Unprivileged)),
+            "rootless" => Err(format!(
+                "{TIER_CAP}=rootless is refused: the rootless tier was removed. Use unprivileged, or for \
+                 namespaces as an ordinary user use `provider: fastenv` with `tier: grant`"
+            )),
             other => Err(format!(
-                "{TIER_CAP} must be root, rootless, or unprivileged, not {other:?}"
+                "{TIER_CAP} must be root or unprivileged, not {other:?}"
             )),
         },
     }
 }
 
-/// Pick the first tier that works: root when the process is root, then rootless, then unprivileged. The probes of
-/// the lower tiers run only when the tier above did not work. `cap` skips the tiers above it. Fails only when no
-/// tier works, naming each reason.
+/// Pick the first tier that works: root when the process is root, then unprivileged. The unprivileged probe runs
+/// only when root did not work. `cap` skips the tier above it. Fails only when no tier works, naming each reason.
 pub(crate) fn choose(
     euid: u32,
     cap: Option<Tier>,
-    rootless: impl FnOnce() -> std::result::Result<(), String>,
     unprivileged: impl FnOnce() -> std::result::Result<(), String>,
 ) -> std::result::Result<Chosen, String> {
-    let rank = |t: Tier| match t {
-        Tier::Root => 0,
-        Tier::Rootless => 1,
-        Tier::Unprivileged => 2,
-    };
-    let allowed = |t: Tier| cap.is_none_or(|c| rank(t) >= rank(c));
     let mut skipped = Vec::new();
-    if allowed(Tier::Root) {
+    if cap != Some(Tier::Unprivileged) {
         if euid == 0 {
             return Ok(Chosen {
                 tier: Tier::Root,
@@ -136,19 +128,6 @@ pub(crate) fn choose(
     } else {
         skipped.push(format!("root tier: capped by {TIER_CAP}"));
     }
-    if allowed(Tier::Rootless) {
-        match rootless() {
-            Ok(()) => {
-                return Ok(Chosen {
-                    tier: Tier::Rootless,
-                    skipped,
-                })
-            }
-            Err(why) => skipped.push(format!("rootless tier: {why}")),
-        }
-    } else {
-        skipped.push(format!("rootless tier: capped by {TIER_CAP}"));
-    }
     match unprivileged() {
         Ok(()) => Ok(Chosen {
             tier: Tier::Unprivileged,
@@ -158,27 +137,6 @@ pub(crate) fn choose(
             skipped.push(format!("unprivileged tier: {why}"));
             Err(skipped.join("; "))
         }
-    }
-}
-
-/// The rootless tier's message when a prerequisite is missing: every missing one, by name.
-pub(crate) fn rootless_problems(facts: &crate::rootless::HostFacts) -> String {
-    let problems = facts.problems();
-    format!(
-        "{} rootless prerequisite(s) missing: {}",
-        problems.len().max(1),
-        problems.join("; ")
-    )
-}
-
-/// Whether the host can run the rootless tier: `newuidmap` and `newgidmap`, a subordinate id range, a user
-/// namespace the process may use, overlayfs inside one, and a delegated cgroup subtree. Each missing one is named.
-pub(crate) fn probe_rootless() -> std::result::Result<(), String> {
-    let facts = crate::rootless::HostFacts::probe();
-    if facts.problems().is_empty() && facts.id_map().is_some() && facts.cgroup.is_ok() {
-        Ok(())
-    } else {
-        Err(rootless_problems(&facts))
     }
 }
 
@@ -863,70 +821,66 @@ mod tests {
 
     #[test]
     fn root_is_chosen_first_and_nothing_below_is_probed() {
-        let c = choose(
-            0,
-            None,
-            || panic!("rootless probed"),
-            || panic!("unprivileged probed"),
-        )
-        .unwrap();
+        let c = choose(0, None, || panic!("unprivileged probed")).unwrap();
         assert_eq!(c.tier, Tier::Root);
         assert!(c.skipped.is_empty());
     }
 
     #[test]
-    fn rootless_is_used_only_when_the_host_allows_it() {
-        let c = choose(1003, None, ok, || panic!("unprivileged probed")).unwrap();
-        assert_eq!(c.tier, Tier::Rootless);
-        assert_eq!(c.skipped, vec!["root tier: this process is not root"]);
-    }
-
-    #[test]
     fn a_stock_host_falls_back_to_unprivileged() {
-        let c = choose(1003, None, no("user namespaces are restricted"), ok).unwrap();
+        let c = choose(1003, None, ok).unwrap();
         assert_eq!(c.tier, Tier::Unprivileged);
-        assert_eq!(c.skipped.len(), 2);
-        assert!(c.skipped[1].contains("user namespaces are restricted"));
+        assert_eq!(c.skipped, vec!["root tier: this process is not root"]);
+        assert!(!c.skipped.iter().any(|n| n.contains("rootless")));
     }
 
     #[test]
     fn when_no_tier_works_every_reason_is_named() {
-        let e = choose(
-            1003,
-            None,
-            no("no newuidmap"),
-            no("Landlock is not available"),
-        )
-        .unwrap_err();
-        for needle in ["root tier", "no newuidmap", "unprivileged tier", "Landlock"] {
+        let e = choose(1003, None, no("Landlock is not available")).unwrap_err();
+        for needle in ["root tier", "unprivileged tier", "Landlock"] {
             assert!(e.contains(needle), "{needle} missing from {e}");
         }
     }
 
     #[test]
     fn a_cap_lowers_the_tier_and_never_raises_it() {
-        // Root, but capped to the weakest tier: the better probes do not run.
-        let c = choose(
-            0,
-            Some(Tier::Unprivileged),
-            || panic!("rootless probed"),
-            ok,
-        )
-        .unwrap();
+        // Root, but capped to the weakest tier.
+        let c = choose(0, Some(Tier::Unprivileged), ok).unwrap();
         assert_eq!(c.tier, Tier::Unprivileged);
         assert!(c.skipped[0].contains("capped"));
         // A cap of root changes nothing for a user who is not root.
-        let c = choose(1003, Some(Tier::Root), no("x"), ok).unwrap();
+        let c = choose(1003, Some(Tier::Root), ok).unwrap();
         assert_eq!(c.tier, Tier::Unprivileged);
         // A cap does not make a missing capability appear.
-        assert!(choose(1003, Some(Tier::Unprivileged), ok, no("no landlock")).is_err());
+        assert!(choose(1003, Some(Tier::Unprivileged), no("no landlock")).is_err());
+    }
+
+    #[test]
+    fn the_rootless_tier_name_is_refused_by_name() {
+        if !crate::testchild::in_child(|c| {
+            c.env(TIER_CAP, "rootless");
+        }) {
+            return;
+        }
+        let t = scratch("tier-name");
+        let e = crate::Runtime::open(crate::RuntimeConfig {
+            root: t.join("runtime"),
+            cgroup_root: "/sys/fs/cgroup/melt".into(),
+        })
+        .map(|rt| rt.tier())
+        .expect_err("the removed tier name must be refused")
+        .to_string();
+        assert!(
+            e.contains("rootless tier was removed") && e.contains("unprivileged"),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(&t);
     }
 
     #[test]
     fn the_tier_names_are_stable() {
         assert_eq!(Tier::Root.as_str(), "root");
-        assert_eq!(Tier::Rootless.to_string(), "rootless");
-        assert_eq!(Tier::Unprivileged.as_str(), "unprivileged");
+        assert_eq!(Tier::Unprivileged.to_string(), "unprivileged");
         assert!(Tier::Root.warning().is_none());
         let w = Tier::Unprivileged.warning().unwrap();
         assert!(w.contains("isolation is weak") && w.contains("not a security boundary"));

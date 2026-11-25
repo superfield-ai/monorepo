@@ -1,6 +1,6 @@
 # Runtime: the OCI launcher
 
-Status: built in four features, `melt-oci-launcher`, `melt-runtime-hardening`, `melt-runtime-restart-recovery`, and `melt-runtime-rootless`. Pattern source: fastenv (`crates/fastenv`, read when the launcher was written, not linked then). Crate: `melt-runtime`.
+Status: built in four features, `melt-oci-launcher`, `melt-runtime-hardening`, `melt-runtime-restart-recovery`, and `melt-runtime-rootless`. `melt-runtime-rootless-tier-removed` removed the tier that the last one built (`docs/decisions.md`, 2026-11-25). Pattern source: fastenv (`crates/fastenv`, read when the launcher was written, not linked then). Crate: `melt-runtime`.
 
 Direction change, 23 October 2026 (`docs/decisions.md`): `melt-runtime` links fastenv's library and starts containers through a provider. The owner decision of 1 November 2026 (`docs/decisions.md`, 2026-11-01) amends it: Melt keeps both launchers. The launcher described below is the legacy launcher and stays the default. The native fastenv provider is opt-in and experimental, chosen only by `provider: fastenv` in a spec. "Provider contract" at the end is the interface between them. `LocalProvider`, the native deployment client and the scheduler's `NativeLauncher` implement it, with advisory evidence against a test double.
 
@@ -14,7 +14,7 @@ An image is named by its digest. A tag alone is refused everywhere, so what runs
 
 ## What a launch does
 
-The host process that links `melt-runtime` runs as an ordinary user (rootless mode) or as root (root mode, the explicit opt-in). "Rootless mode" below says what differs. One call, `Runtime::deploy`, does all of this:
+The host process that links `melt-runtime` runs as root (the root tier, the explicit opt-in) or as an ordinary user (the unprivileged tier, "Unprivileged tier" below). One call, `Runtime::deploy`, does all of this on the root tier:
 
 1. Resolve the digest in the local image store. An image index is narrowed to the `linux` manifest for the host architecture. Every manifest and config blob is hashed again when it is read.
 2. Unpack each layer once, into `layers/<hex>/`, hashing the compressed bytes while reading them. A digest mismatch stops the launch before any file lands.
@@ -39,19 +39,9 @@ The child's first step closes every inherited descriptor from 3 up, except its s
 
 The default capability set is Docker's default set, kept so that ordinary images run: `CHOWN`, `DAC_OVERRIDE`, `FSETID`, `FOWNER`, `MKNOD`, `NET_RAW`, `SETGID`, `SETUID`, `SETFCAP`, `SETPCAP`, `NET_BIND_SERVICE`, `SYS_CHROOT`, `KILL`, `AUDIT_WRITE`.
 
-## Rootless mode
+## Tier choice
 
-`Runtime::open` picks the tier (see "Privileges"): root mode when the process is root, then rootless mode when the host meets its prerequisites, then the unprivileged tier. `MELT_RUNTIME_TIER` caps the choice lower. Everything above runs in both container modes. Rootless mode changes these steps:
-
-- **User namespace.** The `clone` adds `CLONE_NEWUSER`. The child waits on the sync pipe with no ids mapped. The parent writes the maps with `newuidmap` and `newgidmap` (the `uidmap` package, setuid helpers), then releases the child. Container id 0 maps to the host user. Container ids 1 to 65535 map to the first 65535 ids of the user's subordinate range in `/etc/subuid` and `/etc/subgid`, so an image's `postgres` (uid 999) is host id `start + 998`. PID 1 of a container belongs to the host user.
-- **cgroup.** The cgroup root is below the nearest cgroup, at or above the process's own, that the user may write and that holds the `memory`, `pids`, and `cpu` controllers (or holds no process, so they can be enabled). On a systemd host that is `user@<uid>.service`. A relative `cgroup_root` goes under it. An absolute path outside it keeps only its last part there. Nothing outside the user's subtree is written.
-- **Overlay.** The child mounts overlayfs inside the user namespace with `userxattr` (Linux 5.11), so the opaque marker is `user.overlay.opaque`. The runtime root must be on a file system that holds `user.*` extended attributes (ext4, xfs, tmpfs on Linux 6.6 or later).
-- **Device nodes.** `mknod` is refused in a user namespace, so each node in `/dev` is the host's, bind-mounted onto an empty file.
-- **sysfs.** A new sysfs needs a network namespace the user namespace owns. On the host network the child bind-mounts the host's `/sys` and remounts it read-only (best effort).
-- **Helper process.** Files the host user does not own (subordinate ids) cannot be written, chowned, read, or deleted by the host process. A short-lived helper, a plain `fork`, enters a user namespace (a new one with the same maps for unpacking a layer and deleting a tree, the container's for `put_file` and `read_file`), does the one job, and exits. Unpacking in a new user namespace is what lets `lchown` give a file to a subordinate id.
-- **Network.** The host network only. A private network needs `setns` into a network namespace, which needs `CAP_SYS_ADMIN` in the caller's own user namespace, so `Runtime::deploy` refuses `Network::Private` in rootless mode with `Error::Unsupported`. `publish_loopback` and the in-namespace probes are for root mode. A private network for rootless mode needs `passt` or `slirp4netns`. Neither is built, and neither is required.
-
-`testpg` and `testmail` on a rootless runtime use the host network. Postgres is started with `-c port=<free port> -c listen_addresses=127.0.0.1`, so nothing listens beyond loopback, and no port is published. The image's entrypoint still starts as root inside the user namespace and drops to `postgres`, now a subordinate id. Greenmail keeps its fixed ports (3143 and 3025) and binds `127.0.0.1`, so one `TestMail` runs per host at a time.
+`Runtime::open` picks the tier (see "Privileges"): root when the process is root, otherwise the unprivileged tier. `MELT_RUNTIME_TIER` (`root` or `unprivileged`) caps the choice lower. The steps above are the root tier. There is no rootless tier: the owner decision of 25 November 2026 removed it (`docs/decisions.md`), and `MELT_RUNTIME_TIER=rootless` is refused by name. An ordinary user who needs namespaces uses the native provider (`provider: fastenv` with `tier: grant`, `deploy.md`), which maps only the invoking user's own id.
 
 ## Seccomp
 
@@ -129,7 +119,7 @@ A service on the host network starts its new container while the old one still h
 
 ## Test helpers
 
-`melt_runtime::testpg` and `melt_runtime::testmail` start Postgres 16 and Greenmail. `melt_runtime::testreap` ties what a test starts to the test process's life. Neither runs a Docker CLI. Each image is named by tag and digest in the helper (`IMAGE`), and only the digest is used. The helper picks its path from the tier `Runtime::open` would choose. Root takes the container path. An ordinary user on a host that meets the rootless prerequisites ("Host requirements") takes the container path too, rootless, on the host network with Postgres told a free 127.0.0.1 port. Any other user takes the plain path. Melt must work on a stock host with no admin setup, and on such a host an ordinary binary cannot make a user namespace, so the plain path never needs one.
+`melt_runtime::testpg` and `melt_runtime::testmail` start Postgres 16 and Greenmail. `melt_runtime::testreap` ties what a test starts to the test process's life. Neither runs a Docker CLI. Each image is named by tag and digest in the helper (`IMAGE`), and only the digest is used. The helper picks its path from the tier `Runtime::open` would choose. Root takes the container path. Any other user takes the plain path. Melt must work on a stock host with no admin setup, and on such a host an ordinary binary cannot make a user namespace, so the plain path never needs one.
 
 **Container path (root, the CI image).** A test process opens one `Runtime` on a persistent root, `target/melt-test-runtime` of its own build (or `MELT_TEST_RUNTIME_ROOT`), with cgroups under `/sys/fs/cgroup/melt-test-runtime`. The root holds the lock for the life of the process, so a second test process waits for the first. When a process opens the root it removes every container and cgroup a dead process left behind. The first run pulls each image by digest from Docker Hub over TLS. The helper reads the host's CA bundle and gives it to the registry client as the explicit authority, so the client itself still has no system roots. Later runs find the image in the store. **In the CI lane (`ci-local-oci-registry`):** when `FORGE_OCI_REGISTRY` is set, both paths pull from that host instead, over plain HTTP (`Trust::PlainHttp`), with the same repository and digest. That is the node registry a docker_api CI job reaches, since the job has no egress. Plain HTTP cannot change what runs, because every blob is checked against its digest. When the variable is unset, the pull goes to the image's own registry as above. Postgres starts as the image's root entrypoint and drops to `postgres` itself, as under Docker (starting as `postgres` fails, because `/run` is an empty tmpfs and the entrypoint's own `psql` ignores `PGHOST`). The host reaches it on a published loopback port. `TestPg::enable_tls` puts the server's key in the container with `put_file`. The container path needs root and cgroup v2, like the other launcher tests.
 
@@ -226,36 +216,11 @@ The probe kinds, `HealthCheck`, `Health` and the dispatch of one attempt moved i
 
 ## Host requirements
 
-Both container modes need Linux 5.9 or later (`close_range`), cgroup v2 mounted at `/sys/fs/cgroup`, overlayfs, and a runtime root off overlayfs. `Runtime::open` checks each and fails with `Error::Host` naming every missing one. Tests never skip for a missing prerequisite.
+The root tier needs Linux 5.9 or later (`close_range`), cgroup v2 mounted at `/sys/fs/cgroup`, overlayfs, and a runtime root off overlayfs. `Runtime::open` checks each and fails with `Error::Host` naming every missing one. Tests never skip for a missing prerequisite.
 
-### Root mode
+### Root tier
 
 The process is root with `CAP_SYS_ADMIN`. The `memory`, `pids`, and `cpu` controllers are delegated to the cgroup root it is given. Root mode is the explicit opt-in: a process that wants it runs as root. The CI image never runs as root, so the root-mode tests run as root on a host that opts in (`sudo -E cargo test -p melt-runtime --test launcher --test restart`).
-
-### Rootless mode
-
-The process is an ordinary user. The host needs all of these. When one is missing, the rootless tier is skipped, and the notes name each one with its fix. When no tier works, `Runtime::open` fails with all of them together:
-
-1. **`uidmap`.** `newuidmap` and `newgidmap` installed (`apt install uidmap`).
-2. **Subordinate ids.** A range of at least 65536 ids for the user in both `/etc/subuid` and `/etc/subgid` (`usermod --add-subuids 100000-165535 --add-subgids 100000-165535 <user>`).
-3. **User namespaces.** The kernel makes one with capabilities in it. On Ubuntu 24.04, `kernel.apparmor_restrict_unprivileged_userns=1` gives an unconfined process a user namespace with no capabilities. The runtime probes this with a forked process that makes a user namespace and reads its capabilities. The fix is an AppArmor profile that grants `userns,` to the binary (below).
-4. **Kernel.** Linux 5.11 or later, which mounts overlayfs inside a user namespace, with `overlay` listed in `/proc/filesystems`.
-5. **cgroup delegation.** A cgroup the user can write with the three controllers for its children. systemd gives `user@<uid>.service` this. Otherwise start the process under `systemd-run --user --scope -p Delegate=yes`.
-
-### The AppArmor profile and the one stable test-runner path
-
-An AppArmor profile names a binary by path. Cargo puts a test binary at `target/<profile>/deps/<name>-<hash>`, and the hash changes with every build, so no profile could name it. The rootless tests therefore run from one fixed directory, `MELT_TEST_RUNTIME_BIN`, which defaults to `$HOME/tmp/melt-test-runtime-bin`. `melt/scripts/test-rootless.sh` builds the tests, copies each test binary into that directory, and runs it from there. The profile names the directory once. For the user `lucas` on the demo host the directory is `/drive2/home/lucas/tmp/melt-test-runtime-bin`, and the profile is:
-
-```
-abi <abi/4.0>,
-include <tunables/global>
-
-profile melt-test-runner /drive2/home/lucas/tmp/melt-test-runtime-bin/** flags=(unconfined) {
-  userns,
-}
-```
-
-Load it with `apparmor_parser -r` as root, once. A production `melt` binary needs the same profile naming its installed path. The error from `Runtime::open` names the running binary and this directory.
 
 ## Telemetry
 
@@ -270,11 +235,11 @@ The runtime emits one span per lifecycle step of a workload: `pull`, `unpack`, `
 
 ## Privileges
 
-There are three launcher tiers (`docs/design/runtime-unprivileged.md`). `Runtime::open` uses the first that works: root, then rootless (only if the host already allows it, see "Host requirements"), then unprivileged. It never requires the first two, and the unprivileged tier needs no root, no namespace, and no admin setup.
+There are two launcher tiers (`docs/design/runtime-unprivileged.md`). `Runtime::open` uses the first that works: root, then unprivileged. It never requires root, and the unprivileged tier needs no root, no namespace, and no admin setup.
 
 The root tier needs root with `CAP_SYS_ADMIN`, cgroup v2, and the `memory`, `pids`, and `cpu` controllers delegated to the cgroup root it is given. `Runtime::open` checks each and fails with a message that names the missing one. The CI image never runs as root, so the root-tier tests run as root on a host that opts in. They never skip.
 
-Root mode needs root. Rootless mode needs none, and it never writes outside the user's own files, the user's delegated cgroup subtree, and the id maps that `newuidmap` and `newgidmap` agree to. Inside the container, PID 1 is root of its user namespace. Its capabilities cover only ids the namespace maps, so it cannot change host files, devices, or the host network. The default capability set, `no_new_privs`, and the seccomp filter apply in both modes.
+The default capability set, `no_new_privs`, and the seccomp filter apply on the root tier.
 
 ## Bounded jobs on the native provider, as implemented
 
@@ -329,8 +294,8 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- A bridge on the rootless or unprivileged tier. `melt deploy` names `network: bridge` and its peers on the root tier (`docs/design/deploy.md`), and refuses them on any other tier, so services there still talk over the host network. Published loopback ports are built (above), without a veth.
-- Rootless private networks (`passt`, `slirp4netns`). Rootless services use the host network. The rootless tier and the unprivileged tier are built (`rootless.rs`, `unpriv.rs`, `landlock.rs`).
+- A bridge on the unprivileged tier. `melt deploy` names `network: bridge` and its peers on the root tier (`docs/design/deploy.md`), and refuses them on any other tier, so services there still talk over the host network. Published loopback ports are built (above), without a veth.
+- A private network on the unprivileged tier. That tier is built (`unpriv.rs`, `landlock.rs`) and has no network namespace.
 
 ## Unprivileged tier
 
@@ -346,7 +311,7 @@ The state file records each mount's source and target and its read-only flag. It
 
 ## Tests
 
-The rootless tests live in `crates/melt-runtime/tests/rootless.rs` and run as an ordinary user: a service runs as the mapped root on the host network and stops cleanly, drops to a subordinate user (the root-to-`postgres` drop in small), refuses a private network, writes and reads a file as a container user, and `gc` removes layers owned by subordinate ids. `testpg.rs` runs rootless the same way. As root they only check which mode the process gets. The tests that need root live in `crates/melt-runtime/tests/launcher.rs`. Each builds a tiny image in the test from a static binary, `tests/fixtures/hello_service.rs`, computes its digest, imports it, and launches it:
+The tests that need root live in `crates/melt-runtime/tests/launcher.rs`. Each builds a tiny image in the test from a static binary, `tests/fixtures/hello_service.rs`, computes its digest, imports it, and launches it:
 
 - the container's PID, mount, UTS, IPC, network, and cgroup namespaces differ from the host's, and the service sees itself as PID 1 with its own hostname;
 - the cgroup has the requested `memory.max`, `pids.max`, and `cpu.max`, and the service's PID is in it;
@@ -398,7 +363,7 @@ Designed 25 October 2026 by feature `fastenv-general-runtime-design`. The interf
 - A release record fixes the provider, tier, profile, backend version, generation and capability set. Restart and rollback use the same provider. Changing provider is a new deployment with a migration plan. Losing a capability stops dependent work with a degraded state. It never selects a weaker provider.
 - Melt composes a start as admit, reserve, prepare credentials, prepare process, bind, activate, check readiness and record. Each step has a compensation rule. The composition cannot make independent stores atomic, so recovery reconciles desired state with the provider snapshot.
 - The native core has no root tier and no root fallback. The root tier above is not moved into fastenv core as an active mode.
-- Feature `fastenv-launcher-from-melt` moved the launcher pieces that apply to a rootless native core into `crates/fastenv/src/launcher/`: the seccomp allow list, the Landlock policy builder, the health contract and the cgroup sampler, with their tests. This launcher calls them there and behaves as before. The root tier, the rootless tier's `newuidmap` mapping, the bridge network, the unprivileged tier, the image store and cgroup creation stay here as the legacy path, unreachable from native core. The same feature added the native image-to-host mapping and the prepare barrier. "Launcher moved from Melt, as implemented" in `crates/fastenv/docs/service-seam.md` is the record. A host without the fastenv host grant gets a named refusal. The Docker provider is an explicit choice and never a fallback.
+- Feature `fastenv-launcher-from-melt` moved the launcher pieces that apply to a rootless native core into `crates/fastenv/src/launcher/`: the seccomp allow list, the Landlock policy builder, the health contract and the cgroup sampler, with their tests. This launcher calls them there and behaves as before. The root tier, the bridge network, the unprivileged tier, the image store and cgroup creation stay here as the legacy path, unreachable from native core. The same feature added the native image-to-host mapping and the prepare barrier. "Launcher moved from Melt, as implemented" in `crates/fastenv/docs/service-seam.md` is the record. A host without the fastenv host grant gets a named refusal. The Docker provider is an explicit choice and never a fallback.
 - `credentials.mode: ccsd-proxy` is refused until a real process host serves the activation wire and a real session authority exists. The orchestration below is implemented against fixtures. CCSD's wire client in `melt-cred` still implements `Ping`, `KeyCreate`, `KeyInspect` and `KeySign` only.
 - Native recursive containment is confirmed (`docs/decisions.md` 2026-10-23; `crates/fastenv/docs/prd.md`); sibling services are explicitly distinct and do not count as native nesting acceptance.
 
