@@ -170,13 +170,15 @@ pub struct DatabaseSpec {
 pub enum DbCredentials {
     /// The default, `ccsd-broker`: the CCSD Postgres broker's endpoint `<endpoint>/.s.PGSQL.<socket>`, which serves
     /// this workload alone. The workload never holds the password (ccsd ADR 0013). `volume` is the native provider's
-    /// form of the endpoint mount: the provider volume the operator registered over the `endpoint` directory, which
-    /// the workload mounts read-only at `endpoint` (feature `melt-deploy-native-provider-broker-database-entry`). The
-    /// native provider needs it, and the legacy launcher, which mounts the directory itself, refuses it.
+    /// form of the endpoint mount: the provider volume the operator registered over the `endpoint` directory (feature
+    /// `melt-deploy-native-provider-broker-database-entry`). The workload mounts it read-only at the in-job `path`
+    /// ([`DbCredentials::job_path`]), so no image holds a host directory. The native provider needs `volume`, and the
+    /// legacy launcher, which mounts the directory itself at `endpoint`, refuses `volume` and `path`.
     Broker {
         endpoint: PathBuf,
         socket: u16,
         volume: Option<String>,
+        path: Option<String>,
     },
     /// The opt-in, `ccsd-env-lower-security`: CCSD sets `MELT_DB_PASSWORD` in the workload's environment at
     /// activation, and the workload connects to Postgres at `host:port` with it (ccsd ADR 0012). Lower security, and
@@ -199,8 +201,11 @@ pub(crate) const DB_ENV_KEYS: [&str; 5] = [
     "MELT_DB_NAME",
 ];
 
+/// Where a native job mounts a broker volume whose entry names no `path`: `<BROKER_MOUNT_DIR>/<volume>`.
+pub const BROKER_MOUNT_DIR: &str = "/run/melt-db";
+
 /// A Unix socket path holds at most 107 bytes and a NUL.
-const MAX_SOCKET_PATH: usize = 107;
+pub(crate) const MAX_SOCKET_PATH: usize = 107;
 
 impl DbCredentials {
     /// The broker's socket, `<endpoint>/.s.PGSQL.<socket>`, as libpq derives it from `host=<dir> port=<n>`.
@@ -210,6 +215,22 @@ impl DbCredentials {
                 endpoint, socket, ..
             } => Some(endpoint.join(format!(".s.PGSQL.{socket}"))),
             DbCredentials::EnvLowerSecurity { .. } => None,
+        }
+    }
+
+    /// Where a native job mounts the broker volume, which its `MELT_DB_HOST` names: the entry's `path`, else
+    /// `/run/melt-db/<volume>`. `None` without `volume`, as in every legacy entry, which mounts `endpoint`.
+    pub fn job_path(&self) -> Option<String> {
+        match self {
+            DbCredentials::Broker {
+                volume: Some(v),
+                path,
+                ..
+            } => Some(
+                path.clone()
+                    .unwrap_or_else(|| format!("{BROKER_MOUNT_DIR}/{v}")),
+            ),
+            _ => None,
         }
     }
 
@@ -229,7 +250,13 @@ impl DatabaseSpec {
         let (host, port) = match &self.credentials {
             DbCredentials::Broker {
                 endpoint, socket, ..
-            } => (endpoint.display().to_string(), *socket),
+            } => {
+                let host = self
+                    .credentials
+                    .job_path()
+                    .unwrap_or_else(|| endpoint.display().to_string());
+                (host, *socket)
+            }
             DbCredentials::EnvLowerSecurity { host, port, .. } => (host.clone(), *port),
         };
         // In the order of DB_ENV_KEYS: credentials, host, port, user, name.
@@ -378,6 +405,7 @@ fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
                 endpoint,
                 socket,
                 volume,
+                path: f.string("path")?,
             };
             let path = c.socket_path().expect("a broker has a socket");
             if path.as_os_str().len() > MAX_SOCKET_PATH {
@@ -1804,8 +1832,16 @@ impl Spec {
                     w.name
                 ));
             }
-            // The broker endpoint's provider volume (`native_deploy::map_as` mounts it read-only at the endpoint).
+            // The broker endpoint's provider volume (`native_deploy::map_as` mounts it read-only at the in-job path).
             for d in &w.databases {
+                if provider.is_none()
+                    && matches!(&d.credentials, DbCredentials::Broker { path: Some(_), .. })
+                {
+                    return Err(format!(
+                        "{}: database path is where a native job mounts its broker volume, which needs provider: fastenv. The legacy launcher mounts the endpoint directory at its own path",
+                        w.name
+                    ));
+                }
                 let DbCredentials::Broker {
                     endpoint,
                     volume: Some(v),
@@ -2308,7 +2344,7 @@ impl Workload {
     }
 
     /// The mounts a workload gets: its volumes read-write, and its secrets read-only.
-    fn mounts(&self, root: &Path) -> Vec<Mount> {
+    pub(crate) fn mounts(&self, root: &Path) -> Vec<Mount> {
         let mut m: Vec<Mount> = self
             .volumes
             .iter()
@@ -4782,6 +4818,7 @@ mod tests {
                 endpoint: format!("{EP}/web").into(),
                 socket: 6543,
                 volume: None,
+                path: None,
             }
         );
         assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
@@ -4876,8 +4913,8 @@ mod tests {
             e.contains("seed and web name the same database endpoint"),
             "{e}"
         );
-        // Each workload's own endpoint is mapped: its provider volume read-only at the endpoint, the legacy settings,
-        // no password.
+        // Each workload's own endpoint is mapped: its provider volume read-only at the in-job path, which MELT_DB_HOST
+        // names, and no password.
         let native = ok_native_text(&with_volumes(&text.replacen(
             &format!("{EP}/x"),
             &format!("{EP}/seed"),
@@ -4889,20 +4926,21 @@ mod tests {
         );
         let spec = Spec::parse(&native).unwrap();
         let d = crate::native_deploy::desired(&spec).unwrap();
-        for (spec, volume, endpoint, role) in [
-            (&d.jobs[0].spec, "pg-seed", format!("{EP}/seed"), "postgres"),
-            (&d.services[0].spec, "pg-web", format!("{EP}/x"), "app_rw"),
+        for (spec, volume, role) in [
+            (&d.jobs[0].spec, "pg-seed", "postgres"),
+            (&d.services[0].spec, "pg-web", "app_rw"),
         ] {
+            let path = format!("{BROKER_MOUNT_DIR}/{volume}");
             assert_eq!(
                 spec.volumes,
                 vec![fastenv::backend::VolumeMount {
                     name: volume.into(),
-                    path: endpoint.clone(),
+                    path: path.clone(),
                     read_only: true,
                 }]
             );
             assert_eq!(spec.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
-            assert_eq!(spec.env["MELT_DB_HOST"], endpoint);
+            assert_eq!(spec.env["MELT_DB_HOST"], path);
             assert_eq!(spec.env["MELT_DB_USER"], role);
             assert!(!spec.env.keys().any(|k| k.contains("PASSWORD")));
             assert_eq!(spec.credentials.mode, "none");

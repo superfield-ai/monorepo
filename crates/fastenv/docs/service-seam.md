@@ -1231,6 +1231,7 @@ names from that registry over the OCI distribution protocol, by digest only.
 - `proc`, `dev` and `tmp` are added as empty directories when the image lacks them, because fastenv-ns creates none
   in a pinned root and `melt image build` writes none. This is part of the expansion, before the tree is sealed, so
   the tree's manifest covers them. Every other mount point (a volume path, a delivered file) must be in the image.
+  `melt image build` writes them as empty entries (`melt/docs/design/deploy.md`, "Building an image").
 - The cache's archive rules still apply. An image with an absolute symlink target, a device node or a fifo is
   refused (`unsafe-path`, `unsupported-entry`). Many distribution base images hold absolute links, so they are
   refused today.
