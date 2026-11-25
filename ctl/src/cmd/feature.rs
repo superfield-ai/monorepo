@@ -251,9 +251,10 @@ pub(super) fn execute(
                     }
                     super::build_output::release_feature(db, &id);
                     // Only a new record is an admission: a repeat is
-                    // `Unchanged` below and touches no audit. The adoption and
-                    // the audits are saved together or not at all, so a save
-                    // refused as contested leaves a rerun to record both.
+                    // `Unchanged` below and touches no audit. A contested
+                    // feature or audit refuses the whole save, and the merge
+                    // commit is cached only after the plan commit lands, so a
+                    // rerun records both.
                     super::completion::flake_audits_after_merge(db, &id, &admission, now);
                     db.save_feature_with_flake_audits(&id);
                     if let Some(code) = ci_exit.filter(|c| *c != 0) {

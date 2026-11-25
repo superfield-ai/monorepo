@@ -1427,10 +1427,10 @@ fn a_run_step_reply_concludes_the_same_way_in_the_ledger_and_in_reduce() {
     assert_ledger_and_reduce_agree(vec![run], &[r#"{"success": false}"#]);
 }
 
-/// A bound set stays held, save after save, while one member is contested, and
-/// what is outside it is still written: a long-running process is not wedged.
+/// A contested bound member refuses the whole save, again on a retry. With
+/// only an unbound entity contested the rest is saved and the set is spent.
 #[test]
-fn a_contested_member_holds_back_its_bound_set_and_nothing_else() {
+fn a_contested_bound_member_refuses_the_whole_save() {
     let store = std::env::temp_dir().join(scratch_name("forgectl-bound-save"));
     let _ = std::fs::remove_dir_all(&store);
     let mut first = Database::new();
@@ -1453,11 +1453,20 @@ fn a_contested_member_holds_back_its_bound_set_and_nothing_else() {
     }
     for _ in 0..2 {
         let why = held.save(&store).unwrap_err();
-        assert!(why.contains("y.yaml was held back"), "{why}");
+        assert!(why.contains("Nothing was written"), "{why}");
         let disk = Database::load(&store).unwrap();
         assert_eq!(disk.features["x"].agent_handoff, "theirs");
         assert_eq!(disk.features["y"].agent_handoff, "do stuff");
-        assert_eq!(disk.features["z"].agent_handoff, "ours");
+        assert_eq!(disk.features["z"].agent_handoff, "do stuff");
     }
+
+    // Bind only `y`: the contested `x` is now outside every bound set.
+    held.store.borrow_mut().bound = vec![[("features".to_string(), "y".to_string())].into()];
+    let why = held.save(&store).unwrap_err();
+    assert!(why.contains("x.yaml changed on disk"), "{why}");
+    let disk = Database::load(&store).unwrap();
+    assert_eq!(disk.features["y"].agent_handoff, "ours");
+    assert_eq!(disk.features["z"].agent_handoff, "ours");
+    assert!(held.store.borrow().bound.is_empty());
     let _ = std::fs::remove_dir_all(&store);
 }

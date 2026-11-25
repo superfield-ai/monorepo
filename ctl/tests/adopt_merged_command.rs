@@ -753,3 +753,101 @@ fn adopt_merged_reads_a_recorded_selection_only_for_the_tested_tree() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The merge commit `derived.json` caches for `id`.
+fn derived_merge_commit(store: &Path, id: &str) -> Option<String> {
+    let path = forge_core::plan::sidecar::derived_path(store);
+    let text = std::fs::read_to_string(path).unwrap();
+    let cache: serde_json::Value = serde_json::from_str(&text).unwrap();
+    Some(cache["features"][id]["merge_commit"].as_str()?.to_string())
+}
+
+/// Make `id` the only feature of group `solo`, so adopting it archives both.
+fn solo_group(repo: &Path, store: &Path, id: &str) {
+    for args in [
+        &["add-group", "solo", "--name", "Solo", "--goal", "g"][..],
+        &["group-add-feature", "solo", id],
+    ] {
+        let o = forgectl(repo, store, None, args);
+        assert!(o.status.success(), "{args:?}: {}", out(&o));
+    }
+}
+
+/// The only open feature of a group, contested: no merge commit is cached, the
+/// group stays where it is, and the rerun records the log entry, or for the
+/// repair the lift.
+#[test]
+fn a_contested_adoption_of_a_groups_last_feature_writes_nothing() {
+    for (name, id, wanted) in [
+        ("solo-other", "dependent", "by dependent"),
+        ("solo-repair", "ext", "skip lifted at"),
+    ] {
+        let (root, repo, store, on_trunk, _) = setup(name);
+        let o = forgectl(&repo, &store, None, &["add-feature", "third", "w", "third"]);
+        assert!(o.status.success(), "add-feature: {}", out(&o));
+        let third = trunk_commit(&repo, "third");
+        open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+        solo_group(&repo, &store, id);
+        let group = store.join("groups/solo.yaml");
+        let before = (feature_yaml(&store, id), std::fs::read(&group).unwrap());
+
+        let refused = adopt_raced(&root, &repo, &store, (id, &on_trunk), ("third", &third));
+        assert_eq!(refused.status.code(), Some(4), "{}", out(&refused));
+        assert_eq!(derived_merge_commit(&store, id), None, "{}", out(&refused));
+        assert_eq!(
+            before,
+            (
+                feature_yaml(&store, id),
+                std::fs::read(&group).unwrap_or_default()
+            ),
+            "{}",
+            out(&refused)
+        );
+
+        let said = adopt(&repo, &store, id, &on_trunk);
+        assert!(said.contains("Adopted"), "{said}");
+        assert!(!group.exists(), "the group is complete and archived");
+        let shown = audit_shown(&repo, &store, "skipped");
+        assert!(shown.contains(wanted), "{shown}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The plan commit fails after the files are written: they are put back and no
+/// merge commit is cached, so the rerun records the adoption and the audit.
+#[test]
+fn an_adoption_whose_plan_commit_fails_writes_nothing() {
+    let (root, repo, store, on_trunk, _) = setup("commit-fails");
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+    let lock = root.join("proj.plan.git/refs/heads/plan.lock");
+    std::fs::write(&lock, "").unwrap();
+    let before = (feature_yaml(&store, "ext"), audit_yaml(&store, "skipped"));
+
+    let failed = forgectl(
+        &repo,
+        &store,
+        None,
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    );
+    assert!(!failed.status.success(), "{}", out(&failed));
+    assert_eq!(
+        derived_merge_commit(&store, "ext"),
+        None,
+        "{}",
+        out(&failed)
+    );
+    assert_eq!(
+        before,
+        (feature_yaml(&store, "ext"), audit_yaml(&store, "skipped"))
+    );
+
+    std::fs::remove_file(&lock).unwrap();
+    let said = adopt(&repo, &store, "ext", &on_trunk);
+    assert!(said.contains("Adopted ext"), "{said}");
+    assert_eq!(derived_merge_commit(&store, "ext"), Some(on_trunk));
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("skip lifted at"), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}

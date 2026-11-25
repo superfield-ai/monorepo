@@ -1075,8 +1075,8 @@ pub struct StoreState {
     /// included, so it can never be read as stale news from an earlier one.
     pub last_save: SaveOutcome,
     /// Sets of `(kind, id)` entities a [`save`] writes together or not at all:
-    /// one contested member holds back the others. A set is kept until a save
-    /// finds none of it contested.
+    /// one contested member refuses the whole save. A set is kept until a save
+    /// lands.
     pub bound: Vec<BTreeSet<(String, String)>>,
 }
 
