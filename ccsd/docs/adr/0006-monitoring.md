@@ -33,6 +33,15 @@ Not covered, and not claimed: the signed source registration of this ADR (regist
 
 **Implementation default, 29 October 2026, most conservative option.** ADR 0010's implementation status records the owner decision that only listed responders may deny. This ADR says a known-lease match "requests an immediate `emergency_stop` and then a `durable_revocation`", so a monitor-triggered denial is canon. The code reads the two together as narrowly as it can: a configured monitor UID may deny exactly the lease that its own attributable incident names, through `Runtime::record_incidents` and no other path. `Runtime::deny` stays responder-only and refuses a monitor, including for the same lease. **Still open:** whether the owner wants the monitor to hold even that bounded denial authority, or wants an incident to raise a responder obligation instead. The code works either way and the decision is not taken here.
 
+## Audit receipt lag under load (25 November 2026)
+
+Feature `ccsd-lag-threshold-load-tests`. These numbers are for the **audit receipt deadline** (10 s alert, 60 s denial, [ADR 0011](0011-audit-receipts.md) and [ADR 0024](0024-audit-shipper-wire-and-daemon.md)). They do **not** measure the 30 second monitor source threshold of this ADR, which still has no load test. One host measures local I/O only. ADR 0024, "Load and backlog measurements", has the method and every run.
+
+- 100,000 records at 119 a second made (103 shipped): longest receipt gap 6.7 s, nothing refused, while the oldest record waited 171 s. This is the largest rate measured under the threshold, in one run.
+- Of five 100,000-record runs, two were denied: at 50 a second (gap 92.6 s, 172 refusals) and at full speed on a heavily loaded host (gap 146 s, 352 refusals). The threshold does not hold on a busy host.
+- A backlog of 100,002 records across a restart: denial 59.9 s after the restart, lifted 1,227 s after the sink returned.
+- A verifier stopped for 70 s: denied, and lifted within 0.1 s of resuming.
+
 ## Validation
 
 Known/plain and encoded fixtures, boundary-spanning matches, oversized/hostile expansion, false positives, cursor restart, rename/copytruncate, inaccessible sources, queue saturation, mandatory-source freeze, deduplication, unknown attribution, provider revocation failure, and absence of secrets in incidents. Publish supported adapters and measured lag with each release.
