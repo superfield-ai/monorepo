@@ -1480,3 +1480,18 @@ Status: owner decision of 20 November 2026 (carbonext PRD Q13), implemented by f
 - **Alternatives.** Extract text from the office file in Melt (refused by the owner: carbonext keeps original bytes, and Claude reads them). Base64 the office file into a `document` block (refused: the Messages API takes only PDF and text documents). A multipart crate (refused: the body is small and fixed, and the crate would widen the pinned set).
 
 Tests: `cargo test -p melt-inference --features bought-adapter --test image_and_files` and `cargo test -p melt-test --test model_double_files`. Every existing `request_shape` and `batch` test passes unchanged, which shows a request with no image or container upload is byte-identical.
+
+## 2026-11-24: a signed web bundle is verified in Melt and signed by CCSD
+
+Status: owner decisions of 23 November 2026, implemented by feature `melt-web-bundle-sign-and-verify`. The consumer is carbonext-infra. The format and the split below are engineering choices inside those decisions.
+
+- **Owner directive, 23 November 2026.** "integrate carbonext-web into carbonext-infra, it is a dependency. We will launch the whole carbonext project from the -infra repo. As such the web bundle must be imported. The -infra repo will not contain any webapp code, it only signs a bundle (versioned) at deployment, into the web container."
+- **Second owner directive, 23 November 2026.** "we need to use ccsd for the devops keys for signing code". The signing key lives in CCSD and never leaves it. No key file, no environment variable, and no melt-cred lease holds it.
+- **The split.** `melt-web-bundle` owns the bundle layout, the canonical manifest bytes, the `ManifestSigner` seam, and verification with a pinned public key (`docs/design/web-bundle.md`). CCSD owns the key and its release manifest format (feature `ccsd-typed-sign-release-manifest`). The CCSD signer and `melt web-bundle sign` are feature `melt-web-bundle-sign-through-ccsd`. Verification needs only a public key, so the web host waits on neither.
+- **The signature is ES256.** CCSD's keys are P-256 and it holds no Ed25519 key. The signature covers CCSD's typed-sign domain, format byte 2, then the manifest. The domain comes from `ccsd-protocol`, the wire crate. The format byte is a constant in `melt-web-bundle`, because `ccsd-core` is not a normal dependency of Melt.
+- **Buy versus build.** Step 2 builds the manifest, the layout and the checks, because they carry the trust model. Steps 4 and 5 import `p256`, already locked.
+- **Alternatives.** carbonext-web's minisign Ed25519 format and ustar archive (refused: carbonext-infra signs and verifies with Melt on both sides, and CCSD does not sign Ed25519). A tar archive in the bundle (refused: the manifest binds every file by hash, and `melt image build --assets` packs the directory). age encryption (refused: the bundle is served in plain text to every browser). A creation time in the manifest (refused: two signs of one input would differ, and CCSD's audit record holds the signing time).
+
+Not proven: no CCSD signature has been verified by this code. The tests sign with a key made in memory.
+
+Tests: `cargo test --locked -p melt-web-bundle` and `cargo test --locked -p melt-cli --test web_bundle`. Defeat runs, 24 November 2026: skipping the signature check in `verify` lets the changed-manifest-byte case verify and `one_changed_manifest_byte_does_not_verify` fails. Signing without sorting the file names fails the golden and reproducibility tests. Dropping `TYPED_SIGN_DOMAIN` from the signed bytes in `sign` and `verify` makes `sign` refuse the test signer, and dropping it in the test signer too fails the independent `VerifyingKey` check.
