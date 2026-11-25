@@ -1396,3 +1396,192 @@ fn defeat_run_without_pinning_gc_deletes_the_active_layer() {
     );
     assert_eq!(w.cache.recheck(&active).unwrap_err(), CacheRefusal::PinLost);
 }
+
+// ---- an image's layers merged into one tree ------------------------------------------------------
+
+/// `extract_image` over the layers built from `items`, bottom first, into a fresh directory.
+fn merge(layers: &[Vec<It>], max_files: u64, max_bytes: u64) -> (Tmp, Result<(), CacheRefusal>) {
+    let tmp = Tmp::new("merge");
+    let tree = tmp.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let mut blobs = BTreeMap::new();
+    let mut order = Vec::new();
+    for l in layers {
+        let b = gz(&tar_of(l));
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&b)));
+        order.push(ImageLayer {
+            digest: digest.clone(),
+            size: b.len() as u64,
+        });
+        blobs.insert(digest, b);
+    }
+    let limits = ExpansionLimits {
+        max_bytes,
+        max_files,
+        max_time: Duration::from_secs(30),
+    };
+    let deadline = Instant::now() + limits.max_time;
+    let r = extract_image(&order, &limits, deadline, &tree, |l| {
+        Ok(Box::new(io::Cursor::new(blobs[&l.digest].clone())))
+    });
+    (tmp, r)
+}
+
+#[test]
+fn later_layers_replace_and_white_out_the_layers_below() {
+    let lower = vec![
+        It::Dir("a/"),
+        It::File("a/keep", b"k", 0o644),
+        It::File("a/gone", b"g", 0o644),
+        It::Dir("opq/"),
+        It::File("opq/old", b"o", 0o644),
+        It::Dir("opq/sub/"),
+        It::File("opq/sub/old", b"o", 0o644),
+        It::Dir("d/"),
+        It::File("d/inner", b"i", 0o644),
+        It::File("f", b"1", 0o644),
+        It::Sym("s", "f"),
+    ];
+    let upper = vec![
+        It::File("a/.wh.gone", b"", 0o644),
+        It::File("a/.wh.never-there", b"", 0o644),
+        It::File("nowhere/.wh.x", b"", 0o644),
+        // An opaque marker after a same-layer entry spares that entry.
+        It::File("opq/sub/new", b"n", 0o644),
+        It::File("opq/.wh..wh..opq", b"", 0o644),
+        It::File("d", b"now a file", 0o644),
+        It::Dir("f/"),
+        It::File("s", b"now a file", 0o644),
+    ];
+    let (tmp, r) = merge(&[lower, upper], 1_000, 1 << 20);
+    r.unwrap();
+    let t = tmp.0.join("tree");
+    assert!(t.join("a/keep").is_file());
+    assert!(!t.join("a/gone").exists());
+    assert!(!t.join("nowhere").exists());
+    assert!(t.join("opq/sub/new").is_file());
+    assert!(!t.join("opq/old").exists() && !t.join("opq/sub/old").exists());
+    assert_eq!(fs::read(t.join("d")).unwrap(), b"now a file");
+    assert!(t.join("f").is_dir());
+    assert!(fs::symlink_metadata(t.join("s")).unwrap().is_file());
+    for m in ["proc", "dev", "tmp"] {
+        assert!(t.join(m).is_dir(), "{m}");
+    }
+}
+
+#[test]
+fn a_mount_point_the_image_holds_is_left_as_it_is() {
+    let (tmp, r) = merge(&[vec![It::File("tmp", b"a file", 0o644)]], 100, 1 << 20);
+    r.unwrap();
+    assert!(tmp.0.join("tree/tmp").is_file());
+}
+
+#[test]
+fn a_hostile_upper_layer_is_refused_by_name() {
+    let lower = || {
+        vec![
+            It::Dir("sub/"),
+            It::File("sub/f", b"f", 0o644),
+            It::Sym("l", "sub"),
+        ]
+    };
+    let marker = |p| vec![It::File(p, b"", 0o644)];
+    let cases: Vec<(&str, Vec<It>, &str)> = vec![
+        ("empty whiteout", marker("sub/.wh."), "unsupported-entry"),
+        ("whiteout of dot", marker("sub/.wh.."), "unsupported-entry"),
+        (
+            "whiteout of dotdot",
+            marker("sub/.wh..."),
+            "unsupported-entry",
+        ),
+        ("aufs metadata", marker(".wh..wh.plnk"), "unsupported-entry"),
+        ("whiteout through a link", marker("l/.wh.f"), "unsafe-path"),
+        (
+            "opaque through a link",
+            marker("l/.wh..wh..opq"),
+            "unsafe-path",
+        ),
+        ("write through a link", marker("l/g"), "unsafe-path"),
+        (
+            "duplicate in one layer",
+            vec![
+                It::File("sub/f", b"1", 0o644),
+                It::File("sub/f", b"2", 0o644),
+            ],
+            "duplicate-entry",
+        ),
+        (
+            "hardlink into a lower layer",
+            vec![It::Hard("h", "sub/f")],
+            "unsupported-entry",
+        ),
+        (
+            "absolute link",
+            vec![It::Sym("abs", "/somewhere")],
+            "unsafe-path",
+        ),
+    ];
+    for (name, upper, want) in cases {
+        let (_tmp, r) = merge(&[lower(), upper], 100, 1 << 20);
+        let e = r.unwrap_err();
+        assert_eq!(e.name(), want, "{name}: {e:?}");
+    }
+}
+
+/// A reader that counts what was taken from it.
+struct Counted(io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.fetch_add(n, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+/// Empty gzip members decode to nothing, so no read above the decoder returns between them. The
+/// time bound is checked under the decoder: the expansion stops with most of the layer unread.
+#[test]
+fn many_empty_gzip_members_are_stopped_by_the_time_bound() {
+    let blob = gz(b"").repeat(200_000);
+    let layer = ImageLayer {
+        digest: format!("sha256:{}", hex::encode(Sha256::digest(&blob))),
+        size: blob.len() as u64,
+    };
+    let tmp = Tmp::new("members");
+    let limits = ExpansionLimits {
+        max_bytes: 1 << 20,
+        max_files: 100,
+        max_time: Duration::from_millis(5),
+    };
+    let taken = Arc::new(AtomicUsize::new(0));
+    let r = extract_image(
+        &[layer],
+        &limits,
+        Instant::now() + limits.max_time,
+        &tmp.0,
+        |_| {
+            Ok(Box::new(Counted(
+                io::Cursor::new(blob.clone()),
+                Arc::clone(&taken),
+            )))
+        },
+    );
+    assert_eq!(r.unwrap_err(), CacheRefusal::ExpansionExceeded("time"));
+    let taken = taken.load(Ordering::SeqCst);
+    assert!(
+        taken < blob.len() / 2,
+        "{taken} of {} bytes were read past the deadline",
+        blob.len()
+    );
+}
+
+#[test]
+fn the_expansion_bounds_cover_every_layer_together() {
+    const BIG: &[u8] = &[7u8; 600];
+    let one = |n| vec![It::File(n, BIG, 0o644)];
+    let (_t, r) = merge(&[one("a"), one("b")], 100, 1_000);
+    assert_eq!(r.unwrap_err(), CacheRefusal::ExpansionExceeded("bytes"));
+    let (_t, r) = merge(&[one("a"), one("b")], 1, 1 << 20);
+    assert_eq!(r.unwrap_err(), CacheRefusal::ExpansionExceeded("files"));
+}

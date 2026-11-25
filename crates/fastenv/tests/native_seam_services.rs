@@ -412,7 +412,7 @@ struct Rig {
     job: PathBuf,
     registry: Registry,
     digest: String,
-    images: Arc<fastenv::native_foundation::LiveImageAdmission<Registry>>,
+    images: Arc<fastenv::native_foundation::LiveImageAdmission<LiveRegistrySource<Registry>>>,
     cache_root: PathBuf,
     volumes: Arc<Volumes>,
     sink: Capture,
@@ -430,7 +430,7 @@ fn rig(tag: &str, want: Want) -> Rig {
     rig_with(tag, want, |_, _| {})
 }
 
-type Images = Arc<fastenv::native_foundation::LiveImageAdmission<Registry>>;
+type Images = Arc<fastenv::native_foundation::LiveImageAdmission<LiveRegistrySource<Registry>>>;
 
 fn rig_with(tag: &str, want: Want, tweak: impl FnOnce(&mut wire_server::Config, &Images)) -> Rig {
     let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");

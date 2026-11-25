@@ -25,7 +25,9 @@ durable journal and restart recovery are implemented as libraries by
 tokens) is implemented as a library and as a gated connection by
 `fastenv-socket-grant`. The authorized layer cache (authorize, pin, bounded safe
 expansion, verified immutable trees, crash-safe GC) is implemented as a library
-by `fastenv-registry-authorized-cache`, against a local trait. Its live source
+by `fastenv-registry-authorized-cache`, against a local trait. The version 1
+server runs it at `prepare`, over the node registry ("The node registry pull,
+as implemented") or the descriptor transport. Its live source
 over the authorized registry descriptor transport, and the mapping from a
 verified job or controller enrollment to a registry grant, are implemented as a
 library by `fastenv-registry-live-source`
@@ -37,8 +39,8 @@ suite and its self-validation are implemented by
 ownership with fenced writer attachment, and the cgroup limit semantics are
 implemented as libraries by `fastenv-runtime-admission-storage`. The version 1 server calls the journal,
 recovery, the socket grant, the admission ledger, the cgroup limits and the
-launcher barrier; it does not call the layer cache or the live registry source,
-because it serves no `pull` and resolves no image digest to a tree. Only the
+launcher barrier. It serves no `pull` operation: an image is pulled when
+`prepare` admits it. Only the
 "Implementation state of the interface" table in that section is a statement
 about code.
 
@@ -177,10 +179,6 @@ from upstream, does not resolve a tag, and does not ask docker.
 
 ## Not in this seam
 
-- Pulling an image from the node registry at `127.0.0.1:5005`. Nothing on the
-  version 0 `fork` path pulls, so only a stored digest runs. This is the gap
-  named in section 5. The authorized pull that `layer_cache` and
-  `registry_source` implement is a library and is not wired to `fork`.
 - Streaming the task's stdout and stderr on the version 0 `fork` path. A version 0 task's artifacts are its
   workspace. Read them with `diff` and the workspace directory: `exec` has no stream. A job on the version 1
   server is different. Its stdout and stderr are captured and read through the version 1 `logs` stream when the
@@ -331,7 +329,7 @@ no container ran for them.
 | `Native` provider                                                  | The fastenv-side `Native` backend is not implemented. The Melt-side client of the socket (`melt_runtime::native`, feature `melt-runtime-fastenv-provider`) is implemented and run against a test double and `LocalProvider` only. See `melt/docs/design/deploy.md`, "Native deployment client, as implemented"                                                                                                                                                                                                                                                                                                                                         |
 | `Docker` provider (`docker.rs`, feature `docker`)                  | Implemented as an optional backend, off by default. A `local-app` subset that it refuses to widen. See "Docker backend, as implemented". It is not grant-tier and not a fallback                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Layer cache (`layer_cache.rs`)                                     | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. See "Layer cache, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Live registry source (`registry_source.rs`)                        | Implemented as a library: the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and the verified enrollment-to-registry grant mapping. No `pull`/`prepare` server operation calls it. The installed transport host is a declared run-time skip. See "Live registry source, as implemented"                                                                                                                                                                                                                                                                                                                       |
+| Live registry source (`registry_source.rs`)                        | Implemented as a library: the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and the verified enrollment-to-registry grant mapping. The version 1 server calls it at `prepare` when the operator file names `registry_socket`. No `pull` operation calls it. The installed transport host is a declared run-time skip. See "Live registry source, as implemented"                                                                                                                                                                                                                                             |
 | Admission ledger (`quota/admission.rs`)                            | Implemented as a library: ancestor-charged atomic reservations, control-plane reserve, cleanup headroom, durable state, crash reconcile, audit. No server calls it. See "Admission and volumes, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Controller and replica reservations (`reservations.rs`)            | Implemented as a library and served by the version 1 server: durable controller leases, monotonically fenced epochs, atomic worker-type and ancestry-budget replica reservations, restart expiry with preserved reservations, and release only after reconciled cleanup. See "The controller and replica reservations, as implemented"                                                                                                                                                                                                                                                                                                                 |
 | Volumes (`quota/volume.rs`)                                        | Implemented as a library: owner, byte and inode budget, retain policy, compare-and-swap fenced exclusive writer. Fenced against conflicting writers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -1175,7 +1173,7 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 Without both flags it binds nothing. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
 `state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, optional `cgroup_root`, optional
 `profile_evidence`, and three integrations. `profile_evidence` is the absolute path of a recorded `Native` run
-(`NativeRun::write_to`, as `tests/native_service_profile.rs` writes it under `FASTENV_PROFILE_EVIDENCE_DIR`; feature
+(`NativeRun::write_to`, as `fastenv record-profile` writes it, "Recording the native-service run"; feature
 `fastenv-serve-advertises-proven-profiles`). At every open `server_config` checks it with
 `wire_serve::proven_profile_evidence` against the launcher the file names (`launcher`, else `grant::GRANT_PATH`), and the
 server advertises the run's profile after `native-worker` only when it passes. A run that does not pass refuses the open
@@ -1188,10 +1186,12 @@ recorded on, so a consumer that builds each environment per run records or names
 two servers running at once on one host (parallel tests) each need their own name
 (`platform-real-server-tests-pass-in-parallel`):
 
-- `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
+- `images`: `cache_dir`, exactly one of `node_registry` (`http://<loopback>[:port]`, "The node registry pull, as
+  implemented") and `registry_socket` (the authorized descriptor socket), neither ever guessed, `policy_revision`,
   `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
-  `LiveImageAdmission` over `LayerCache` and `LiveRegistrySource`. A tampered tree, a lost pin or a withdrawn
-  repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
+  `LiveImageAdmission` over `LayerCache` and `NodeRegistry` or `LiveRegistrySource`. A tampered tree, a lost pin or
+  a withdrawn repository is refused before any code runs (the unchanged server paths in "The job's root and volume
+  mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
 - `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes`) and
@@ -1209,8 +1209,57 @@ write flag. The daemon refuses to run as host root and refuses to open without a
 `serve` prints a line when the installed launcher lacks a required feature. It still serves, and refuses the
 affected jobs by name.
 
-Implementer defaults, not owner decisions: a pinned tree must hold `/proc`, `/dev` and `/tmp` (an OCI base layer
-does) because creating them would change the verified tree. The held job is found as the child of the job's PID 1
+**The node registry pull, as implemented** (feature `fastenv-serve-pulls-layout-from-node-registry`, 24 November
+2026; `src/node_registry.rs`). With `images.node_registry` in the operator file, `prepare` pulls the image the spec
+names from that registry over the OCI distribution protocol, by digest only.
+
+- The address is plain HTTP on loopback (`127.0.0.0/8`, `[::1]` or `localhost`), normally
+  `http://127.0.0.1:5005`. Redirects are not followed. Any other address refuses the operator file by name.
+- An image repository names that registry by the same `host[:port]` the operator wrote, as `melt deploy` writes it
+  (`127.0.0.1:5005/acme/app`). `principals` and the controller's `images` list that full repository and the manifest
+  digest. A repository on any other host is refused `not-found`. Nothing is pulled from upstream.
+- Every `prepare` checks the grant (expiry, repository, digest) and asks the registry for the manifest, a warm cache
+  included. The manifest is hashed before it is read (`corrupt`). An index resolves to this host's `linux`
+  platform. Layers are tar or gzip tar. A zstd or any other layer media type is `source-error`, and the server's log
+  names it. Each layer is hashed while it is expanded (`blob-digest-mismatch`). An unreachable registry is
+  `authority-unavailable`.
+- `max_secs` is one deadline for the whole `prepare`. Every registry request ends by it, and each layer is read under
+  it below the decompressor, so a trickling registry or a stream of empty gzip members is `expansion-exceeded`.
+- The layers are expanded bottom first into the one tree the image digest names, with the layer cache's rules and
+  one set of bounds for the whole image. A `.wh.<name>` entry removes that name from the layers below, and
+  `.wh..wh..opq` empties its directory of them. A later entry replaces a lower one. Two directories merge.
+- `proc`, `dev` and `tmp` are added as empty directories when the image lacks them, because fastenv-ns creates none
+  in a pinned root and `melt image build` writes none. This is part of the expansion, before the tree is sealed, so
+  the tree's manifest covers them. Every other mount point (a volume path, a delivered file) must be in the image.
+- The cache's archive rules still apply. An image with an absolute symlink target, a device node or a fifo is
+  refused (`unsafe-path`, `unsupported-entry`). Many distribution base images hold absolute links, so they are
+  refused today.
+- The registry must hold what was pushed to it. ctl's node registry on flowd is pull only (it answers a write with
+  405, `ctl/docs/technical/ci-node-oci-registry.md`), so a `layout` push needs a registry on loopback that accepts
+  writes.
+- The registry asks for no credential. Authority is the operator's enrollment and the token's image digests.
+  `policy_revision` is not sent to it.
+
+Evidence is `tests/node_registry_pull.rs`, with a test registry on loopback that takes the requests
+`melt deploy` makes. The admission `server_config` wires runs everywhere. At grant tier on the developer host
+(24 November 2026, advisory, the installed `fastenv-ns`) the shipped `fastenv serve` pulled a pushed two-layer image
+with no mount points, and the job printed a file of the upper layer and exited 0. The defeat run took the node
+registry wiring out, and the same `prepare` was refused `image: authority-unavailable`. Not run: flowd's registry, a
+registry product, a `melt deploy` against this server, and a protected runner.
+
+**Recording the native-service run.** `fastenv record-profile --out DIR [--launcher PATH] [--work DIR]` is the
+shipped way to make the file `profile_evidence` names, with no checkout. It starts a throwaway server as the invoking
+user, runs every case the profile requires against it once, writes
+`DIR/fastenv-native-throwaway-native-service.native.json`, and applies the gate `serve` applies. It prints that path, alone,
+on stdout (its log lines go to stderr) and exits 0 only when the run proves the profile. Otherwise it exits 1 with `profile-evidence:` and each cause.
+`--launcher` is the launcher the operator file names (default `grant::GRANT_PATH`). `--work` is a short directory for
+sockets (default `$HOME/tmp/ft`). The host needs the installed `fastenv-ns` under its grant, a delegated cgroup v2
+subtree, `/bin/sh`, `/bin/bash` and `/usr/bin/python3`. A second principal's process is the same binary run as
+`fastenv-line-client`. It was run from a copy of the binary outside the repository on the developer host
+(24 November 2026, 23 of 23 cases, `supported`, advisory), and `serve_profile_evidence` passed on that file.
+
+Implementer defaults, not owner decisions: a pinned tree must hold `/proc`, `/dev` and `/tmp`, because creating them
+at launch would change the verified tree (the node registry expansion adds missing ones before it seals). The held job is found as the child of the job's PID 1
 that still holds the barrier descriptor, because PID 1 also parents the relay agent. The daemon-side launcher
 (`NsHold`) gives each held job one pipe for its stdout and stderr and returns the read end in `Held::output`
 ("The job output capture").
@@ -1448,17 +1497,20 @@ Rules as implemented:
   or retained pin from a pin the caller holds. GC keeps a layer while any pin
   file exists, and an unreadable pin file counts as a pin.
 - Expansion is bounded by regular-file bytes, entry count (implicit parents
-  included) and wall-clock time. All three limits are required. The decompressed
+  included) and wall-clock time. All three limits are required. The time limit is
+  one deadline per preparation: the source's requests end by it, and the layer's
+  own bytes are read under it, below the decompressor. The decompressed
   stream is also capped, so a header-only bomb stops. The compressed bytes are
   hashed while read and compared with the digest before anything is published.
 - Archive entries: normal relative paths only (no `..`, no absolute path, no
   NUL, at most 4096 bytes and 64 components). A parent that is a symlink or file
   is refused, so nothing is written through a link. A symlink target may use
   leading `..` only, never above the tree root. Hardlinks are accepted only to an
-  earlier regular file of the same layer. Devices, fifos, sparse files, whiteout
-  names (`.wh.*`) and duplicate paths are refused. Modes are normalized to 0444
-  and 0555 for files and 0555 for directories. Ownership and extended attributes
-  are not applied.
+  earlier regular file of the same layer. Devices, fifos, sparse files and paths
+  a layer repeats are refused. Whiteout names (`.wh.*`) are refused in a single
+  layer blob and applied between the layers of an image ("The node registry
+  pull, as implemented"). Modes are normalized to 0444 and 0555 for files and
+  0555 for directories. Ownership and extended attributes are not applied.
 - Publication: the tree is built in a staging directory beside its final name,
   sealed read-only, and described by a manifest (path, kind, mode, size, SHA-256,
   link target) kept outside the tree. The manifest is written, then the tree is
@@ -1495,9 +1547,8 @@ path refuses the first and keeps the second.
 
 Not implemented by this feature, and not claimed:
 
-- The `pull` operation, the version 1 server, and any wiring from
-  `fastenv serve`, `build-base`, `fork` or the existing `gc` command to the cache.
-  `build_base.rs` and `gc.rs` are unchanged and still unpack without these
+- The `pull` operation, and any wiring from `build-base`, `fork` or the existing
+  `gc` command to the cache. `build_base.rs` and `gc.rs` are unchanged and still unpack without these
   checks. `melt-runtime` `unpack.rs` and `store.rs` are unchanged. Their layer
   unpack has no byte, file or time bound and no manifest.
 - A shared policy revision with HTTP. The source over the registry transport and
@@ -1508,7 +1559,7 @@ Not implemented by this feature, and not claimed:
 - Linking pins to journal incarnations. Holders are caller strings. Nothing
   releases a pin when the journal marks an incarnation exited, and `Launching`
   pins are not swept at recovery. A caller must release.
-- Whiteout and opaque merging, overlay mounts, and a hard disk quota. Free-space
+- Overlay mounts and a hard disk quota. Free-space
   checks, and a bound on the hash cost of re-verifying large trees, are absent.
 - A same-uid process can edit the cache, the manifest and the pins together. That
   uid is inside the trust boundary (chapter 9).
@@ -1661,7 +1712,9 @@ Not implemented by this feature, and not claimed:
 - No aggregate byte budget, no pull concurrency limit, and no charge of
   expanded bytes to a grant or its ancestry. The cache's per-extraction bounds
   are all that apply.
-- A manifest descriptor is never asked for: the cache pulls layer blobs only.
+- A manifest descriptor is never asked for: over this transport the cache pulls
+  one layer blob. Manifests and indexes are read only by the node registry pull
+  ("The node registry pull, as implemented").
 - A same-uid process can edit the cache, the manifest and the pins together.
   That uid is inside the trust boundary (chapter 9).
 

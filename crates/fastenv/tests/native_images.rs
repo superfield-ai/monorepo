@@ -138,6 +138,7 @@ fn the_stand_in_serves_its_pinned_layer_over_the_descriptor_transport_and_refuse
         source.describe(
             &g,
             &SourceRequest {
+                deadline: None,
                 repository,
                 digest,
                 policy_revision: POLICY_REVISION,
