@@ -1495,3 +1495,13 @@ Status: owner decisions of 23 November 2026, implemented by feature `melt-web-bu
 Not proven: no CCSD signature has been verified by this code. The tests sign with a key made in memory.
 
 Tests: `cargo test --locked -p melt-web-bundle` and `cargo test --locked -p melt-cli --test web_bundle`. Defeat runs, 24 November 2026: skipping the signature check in `verify` lets the changed-manifest-byte case verify and `one_changed_manifest_byte_does_not_verify` fails. Signing without sorting the file names fails the golden and reproducibility tests. Dropping `TYPED_SIGN_DOMAIN` from the signed bytes in `sign` and `verify` makes `sign` refuse the test signer, and dropping it in the test signer too fails the independent `VerifyingKey` check.
+
+## 2026-11-25: `melt web-bundle sign` names CCSD's refusals and connects only to sign
+
+Status: engineering choice inside the owner directive of 23 November 2026, for feature `melt-web-bundle-sign-through-ccsd`. It changes no direction.
+Choice: `CcsdSigner` in melt-cli is the CCSD signer behind `ManifestSigner` (`docs/design/web-bundle.md`, "Sign through CCSD"). The operator passes the key's name only, and the signer reads the key ID and public key on each run. It connects when `sign` hands it the manifest. melt-cli turns CCSD's refusal codes into operator words and keeps every other failure in melt-cred's words.
+- Reason: a release `sign` refuses never reaches CCSD and spends no version. The words live in the command, so melt-cred's client stays a plain wire client.
+- The command does not print the audit record ID. The manifest SHA-256 it prints equals the record's `detail`.
+Alternatives: a key ID flag (refused: the name is what an operator knows); connecting before the dist is read (refused: it contacts CCSD for a release that is never signed).
+Not proven: two UIDs on the real binaries and a deployed host. Evidence tier: advisory.
+Tests: `cargo test --locked -p melt-cli --test web_bundle_ccsd` and `--test web_bundle`. Defeat runs, 25 November 2026, each by changing the request that melt-cred's `sign_release_manifest` sends for `CcsdSigner`. Format 1 makes CCSD refuse with `code 112: Malformed`, because it parses a format 1 payload as a transaction before it looks at the key class, so `wrong key class` is not reached. Nonce 0 makes CCSD refuse with `code 118: NonceMismatch`. Each fails the end-to-end test.

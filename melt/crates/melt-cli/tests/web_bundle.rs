@@ -1,11 +1,14 @@
-//! `melt web-bundle verify`: exit codes and refusal lines, over bundles the test signs in memory.
+//! `melt web-bundle verify`: exit codes and refusal lines, over bundles the test signs in memory. And the one `sign`
+//! refusal that needs no CCSD. `tests/web_bundle_ccsd.rs` signs through a real CCSD.
 
 #[path = "../../melt-web-bundle/tests/support/mod.rs"]
 mod support;
 
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use support::*;
 
@@ -262,4 +265,66 @@ fn no_flag_takes_a_private_key_and_a_wrong_command_line_exits_2() {
         assert!(text(&out.stderr).starts_with("error: "), "{args:?}");
     }
     assert!(text(&melt(&[]).stderr).contains(usage));
+}
+
+/// `sign` refuses a file with no content type before it contacts CCSD. A listener stands where CCSD's socket would
+/// be: it must see no connection. The control run shows that it sees one when the dist is accepted.
+#[test]
+fn sign_names_a_file_with_no_content_type() {
+    let tmp = TempDir::new().unwrap();
+    let dist = tmp.path().join("dist");
+    write_dist(
+        &dist,
+        &[("index.html", b"<!doctype html>\n"), ("notes.txt", b"n\n")],
+    );
+    let out = tmp.path().join("bundle");
+    let socket = tmp.path().join("ccsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let sign = || {
+        Command::new(env!("CARGO_BIN_EXE_melt"))
+            .args(["web-bundle", "sign", "--dist"])
+            .arg(&dist)
+            .arg("--out")
+            .arg(&out)
+            .args(["--env", "dev", "--name", "web", "--version", "7"])
+            .args(["--build-id", "2026.11.25-1"])
+            .args(["--git-sha", "99b001a30f22c30cd43b1746b58088cadc7f73cb"])
+            .arg("--ccsd-socket")
+            .arg(&socket)
+            .args(["--key", "web"])
+            .env_clear()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let refused = sign().wait_with_output().unwrap();
+    assert_eq!(
+        text(&refused.stderr),
+        "refused: dist entry \"notes.txt\" has no known content type\n"
+    );
+    assert_eq!(text(&refused.stdout), "");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(!out.exists());
+    assert_eq!(
+        listener.accept().map(|_| ()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::WouldBlock),
+        "melt contacted CCSD"
+    );
+
+    // Control: without the file, the same command connects. The listener hangs up, so nothing is signed.
+    std::fs::remove_file(dist.join("notes.txt")).unwrap();
+    let mut child = sign();
+    let started = Instant::now();
+    while listener.accept().is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "melt exited early");
+        assert!(started.elapsed() < Duration::from_secs(30), "no connection");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hung_up = child.wait_with_output().unwrap();
+    assert!(text(&hung_up.stderr).starts_with("ccsd "));
+    assert_eq!(hung_up.status.code(), Some(1));
+    assert!(!out.exists());
 }
