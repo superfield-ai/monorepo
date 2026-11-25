@@ -39,7 +39,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub use bytes::Bytes;
-pub use http::{header, Method, StatusCode};
+pub use http::{header, HeaderMap, Method, StatusCode};
 pub use hyper::body::Incoming;
 
 pub use blocking::{Dispatch, DispatchError};
@@ -62,6 +62,9 @@ pub use multipart::{
 };
 pub use proxy::{ForwardHeader, InvalidProxy, TrustedProxies};
 pub use router::{RouteListing, Router};
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use server::Defeat;
 pub use server::{
     Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
     DEFAULT_LINGER_BYTES, DEFAULT_LINGER_TIMEOUT, DEFAULT_MAX_PENDING_HANDSHAKES,
@@ -155,7 +158,8 @@ impl Request {
 
     /// The request path. The server refuses every path that is not canonical ([`is_canonical_path`]) before any
     /// middleware runs, so every middleware and the router read this same string (`docs/design/http.md`, "One path
-    /// reading").
+    /// reading"). [`Server::forward_prefix`] is the one exception: it lets layers read dot-free paths under its
+    /// prefix, and the router never matches those that are not canonical.
     pub fn path(&self) -> &str {
         self.head.uri.path()
     }
@@ -179,6 +183,16 @@ impl Request {
         let ct = self.header("content-type").map(str::to_owned);
         Multipart::from_content_type(self.body, ct.as_deref(), limits)
     }
+}
+
+/// Response extension on a refusal melt-http writes before a handler runs, so
+/// [`Server::own_answer_headers`] reaches it and no handler's answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OwnAnswer;
+
+pub(crate) fn own(mut res: Response) -> Response {
+    res.extensions_mut().insert(OwnAnswer);
+    res
 }
 
 /// The rest of the chain, as seen from one middleware.
@@ -223,8 +237,8 @@ pub fn refusal(status: StatusCode, reason: &str) -> Response {
 
 /// Whether `path` is in melt-http's one canonical form: `/`, or `/` followed by segments joined by single `/`, with
 /// no empty segment (so no trailing slash and no `//`) and no dot segment (`.`, `..`, or either percent-encoded).
-/// The server answers 404 to any other path before the health endpoints, any middleware, or the router read it, and
-/// the router matches only a canonical path. So no middleware decides on one spelling of a path while the router
+/// The server answers 404 to any other path before the health endpoints, any middleware, or the router read it, unless
+/// [`Server::forward_prefix`] admits it to the layers, and the router matches only a canonical path. So no middleware decides on one spelling of a path while the router
 /// serves another (`docs/design/http.md`, "One path reading").
 pub fn is_canonical_path(path: &str) -> bool {
     if path == "/" {
@@ -235,6 +249,11 @@ pub fn is_canonical_path(path: &str) -> bool {
     };
     rest.split('/')
         .all(|seg| !seg.is_empty() && !is_dot_segment(seg))
+}
+
+/// Whether `path` is under a [`Server::forward_prefix`] and holds no dot segment. Empty segments are allowed.
+pub(crate) fn is_forwardable_path(path: &str, prefix: &str) -> bool {
+    path.starts_with(prefix) && !path.split('/').any(is_dot_segment)
 }
 
 fn is_dot_segment(seg: &str) -> bool {

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use melt_http::{Request, Router, Server};
 use melt_web_bundle::{sign, SignOptions};
+#[cfg(debug_assertions)]
+use melt_web_host::{Config, Defeat, Host};
 use support::*;
 
 const HASH_A: &str = "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='";
@@ -407,7 +409,9 @@ fn upstream() -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             ready.send(listener.local_addr().unwrap()).unwrap();
-            let server = Server::new(Router::new()).layer(Arc::new(move |req: Request, _| {
+            // The stand-in takes the same path shapes the host forwards.
+            let server = Server::new(Router::new()).forward_prefix("/api/");
+            let server = server.layer(Arc::new(move |req: Request, _| {
                 let record = record.clone();
                 Box::pin(async move {
                     let method = req.head.method.to_string();
@@ -524,6 +528,104 @@ fn api_requests_and_answers_pass_through_unchanged() {
 }
 
 #[test]
+fn every_api_path_shape_is_forwarded_unchanged() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let (api, seen) = upstream();
+    let host = Running::start(&args(&world, &bundle, "127.0.0.1:0", &api.to_string()));
+    let shapes = [
+        ("GET", "/api/items/", ""),
+        ("POST", "/api//items?x=1", "a body"),
+        ("GET", "/api", ""),
+    ];
+    for (method, target, body) in shapes {
+        let answer = call(host.address, method, target, &[], body.as_bytes());
+        assert_eq!(answer.status, 418, "{target}");
+        assert_eq!(answer.body, body.as_bytes(), "{target}");
+        assert_eq!(answer.header("x-api"), Some("yes"), "{target}");
+        assert_eq!(
+            answer.headers["set-cookie"],
+            ["a=1; HttpOnly", "b=2; Secure"],
+            "{target}"
+        );
+        for absent in ["content-security-policy", "x-content-type-options"] {
+            assert_eq!(answer.header(absent), None, "{target} {absent}");
+        }
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (last.method.as_str(), last.target.as_str()),
+            (method, target)
+        );
+        assert_eq!(last.body, body.as_bytes(), "{target}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), shapes.len());
+}
+
+#[test]
+fn a_dot_segment_under_api_is_refused_and_never_forwarded() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let (api, seen) = upstream();
+    let host = Running::start(&args(&world, &bundle, "127.0.0.1:0", &api.to_string()));
+    for path in ["/api/../index.html", "/api/%2E%2e/index.html", "/api/./x"] {
+        let answer = host.get(path);
+        assert_eq!(answer.status, 404, "{path}");
+        assert_guarded(&answer, path);
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn every_answer_the_host_makes_carries_nosniff_and_the_csp() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let host = Running::start(&args(&world, &bundle, "127.0.0.1:0", DEAD));
+    for (method, path, status) in [
+        ("GET", "/healthz", 200),
+        ("GET", "/readyz", 200),
+        ("GET", "/a/", 404),
+        ("GET", "//a", 404),
+        ("TRACE", "/api/x", 405),
+        ("GET", "/api/x", 502),
+        ("GET", "/api//x/", 502),
+    ] {
+        let what = format!("{method} {path}");
+        let answer = call(host.address, method, path, &[], b"");
+        assert_eq!(answer.status, status, "{what}");
+        assert_guarded(&answer, &what);
+    }
+}
+
+/// Defeat run: a host built without `forward_prefix` answers a trailing-slash API path 404 and forwards nothing.
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_without_forward_prefix_a_trailing_slash_api_path_is_404() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let (api, seen) = upstream();
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        bundle,
+        trusted_keys: vec![world.key.clone()],
+        environment: "dev".into(),
+        name: "web".into(),
+        api_upstream: format!("http://{api}"),
+        previous: None,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let host = runtime
+        .block_on(Host::start_defeated(config, Defeat::NoForwardPrefix))
+        .unwrap();
+    let answer = call(host.address(), "GET", "/api/items/", &[], b"");
+    assert_eq!(answer.status, 404);
+    assert!(seen.lock().unwrap().is_empty());
+    runtime.block_on(host.shutdown());
+}
+
+#[test]
 fn a_dead_upstream_gives_502_with_the_fixed_body() {
     let mut world = World::new();
     let bundle = world.current();
@@ -535,7 +637,7 @@ fn a_dead_upstream_gives_502_with_the_fixed_body() {
         r#"{"error": "the web host could not reach the API"}"#
     );
     assert_eq!(answer.header("content-type"), Some("application/json"));
-    assert_eq!(answer.header("content-security-policy"), None);
+    assert_guarded(&answer, "502");
 }
 
 #[test]

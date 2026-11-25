@@ -45,8 +45,9 @@ impl Upstream {
         })
     }
 
-    /// Sends `req` to the upstream with the same method, path, query and body, and answers with what it said.
-    pub(crate) async fn forward(&self, req: Request) -> Response {
+    /// Sends `req` to the upstream with the same method, path, query and body, and answers with what it said. An
+    /// answer the host makes itself carries `guards`. The upstream's answer gets none.
+    pub(crate) async fn forward(&self, req: Request, guards: &HeaderMap) -> Response {
         let method = req.head.method.clone();
         let allowed = [
             Method::GET,
@@ -58,7 +59,10 @@ impl Upstream {
             Method::OPTIONS,
         ];
         if !allowed.contains(&method) {
-            return melt_http::refusal(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            return guarded(
+                melt_http::refusal(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+                guards,
+            );
         }
         let target = req.head.uri.path_and_query().map_or("/", |p| p.as_str());
         let url = format!("{}{target}", self.base);
@@ -69,7 +73,7 @@ impl Upstream {
             append_forwarded_for(&mut headers, peer.ip());
         }
         let Ok(mut out) = melt_http::request(method, &url, melt_http::stream(req.body)) else {
-            return unreachable_upstream();
+            return guarded(unreachable_upstream(), guards);
         };
         *out.headers_mut() = headers;
         match self.client.send(out, Some(&req.ctx)).await {
@@ -81,9 +85,14 @@ impl Upstream {
                 *res.headers_mut() = head.headers;
                 res
             }
-            Err(_) => unreachable_upstream(),
+            Err(_) => guarded(unreachable_upstream(), guards),
         }
     }
+}
+
+fn guarded(mut res: Response, guards: &HeaderMap) -> Response {
+    res.headers_mut().extend(guards.clone());
+    res
 }
 
 /// Removes the hop-by-hop headers, and the ones `Connection` names as such.

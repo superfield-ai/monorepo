@@ -15,12 +15,14 @@ use std::sync::Arc;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use melt_http::header::{self, HeaderValue};
-use melt_http::{Bytes, Method, Request, Response, Router, Server, StatusCode};
+use melt_http::{Bytes, HeaderMap, Method, Request, Response, Router, Server, StatusCode};
 use melt_web_bundle::{content_type, is_hashed, verify, TrustedKey, Verified, MANIFEST_FILE};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+/// Everything under here, and `/api` itself, goes to the upstream.
+const API_PREFIX: &str = "/api/";
 const INDEX: &str = "index.html";
 const CSP_FILE: &str = "csp.json";
 const NO_CACHE: &str = "no-cache";
@@ -129,6 +131,15 @@ impl RunningHost {
     }
 }
 
+/// Which deliberate fault a defeat run injects. Only debug builds have it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defeat {
+    /// The server is built without `forward_prefix`.
+    NoForwardPrefix,
+}
+
 /// The web host.
 pub struct Host;
 
@@ -136,6 +147,17 @@ impl Host {
     /// Verifies everything, then binds `config.listen` and serves. A refusal comes before the bind, so nothing is
     /// ever served from an unverified bundle.
     pub async fn start(config: Config) -> Result<RunningHost, Refusal> {
+        Host::start_with(config, true).await
+    }
+
+    /// [`Host::start`] with a fault injected for a defeat run.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn start_defeated(config: Config, defeat: Defeat) -> Result<RunningHost, Refusal> {
+        Host::start_with(config, defeat != Defeat::NoForwardPrefix).await
+    }
+
+    async fn start_with(config: Config, forward_prefix: bool) -> Result<RunningHost, Refusal> {
         let upstream = forward::Upstream::new(&config.api_upstream)
             .ok_or_else(|| Refusal::ApiUpstream(config.api_upstream.clone()))?;
         let (site, release) = Site::load(&config)?;
@@ -144,20 +166,27 @@ impl Host {
         let listener = TcpListener::bind(config.listen).await.map_err(refused)?;
         let address = listener.local_addr().map_err(refused)?;
 
+        let guards = site.guards.clone();
         let (site, upstream) = (Arc::new(site), Arc::new(upstream));
         // One layer answers every request, so every method gets an answer with the host's headers, and no router
         // answer goes out without them.
-        let server = Server::new(Router::new()).layer(Arc::new(move |req: Request, _next| {
-            let (site, upstream) = (site.clone(), upstream.clone());
-            Box::pin(async move {
-                let path = req.path();
-                if path == "/api" || path.starts_with("/api/") {
-                    upstream.forward(req).await
-                } else {
-                    site.respond(req.method(), req.path())
-                }
-            })
-        }));
+        // melt-http answers the probes and the 404 for a refused path before the layer, and gets the same headers.
+        let mut server = Server::new(Router::new())
+            .own_answer_headers(guards)
+            .layer(Arc::new(move |req: Request, _next| {
+                let (site, upstream) = (site.clone(), upstream.clone());
+                Box::pin(async move {
+                    let path = req.path();
+                    if path == "/api" || path.starts_with(API_PREFIX) {
+                        upstream.forward(req, &site.guards).await
+                    } else {
+                        site.respond(req.method(), req.path())
+                    }
+                })
+            }));
+        if forward_prefix {
+            server = server.forward_prefix(API_PREFIX);
+        }
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             // `serve` returns only after the shutdown: a failed accept is retried.
@@ -180,7 +209,8 @@ impl Host {
 struct Site {
     current: BTreeMap<String, Bytes>,
     previous: BTreeMap<String, Bytes>,
-    csp: HeaderValue,
+    /// `X-Content-Type-Options` and the policy: on every answer the host makes, never on the upstream's.
+    guards: HeaderMap,
 }
 
 impl Site {
@@ -225,7 +255,7 @@ impl Site {
         let site = Site {
             current,
             previous,
-            csp,
+            guards: guards(csp),
         };
         Ok((site, release))
     }
@@ -248,12 +278,7 @@ impl Site {
                 None => melt_http::refusal(StatusCode::NOT_FOUND, "not found"),
             }
         };
-        let headers = res.headers_mut();
-        headers.insert(header::CONTENT_SECURITY_POLICY, self.csp.clone());
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
+        res.headers_mut().extend(self.guards.clone());
         res
     }
 
@@ -267,6 +292,17 @@ impl Site {
             .or_else(|| self.previous.get(name).filter(|_| immutable))?;
         Some((bytes, immutable))
     }
+}
+
+/// The headers every answer the host makes carries.
+fn guards(csp: HeaderValue) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers
 }
 
 fn file_response(name: &str, bytes: &Bytes, immutable: bool) -> Response {
