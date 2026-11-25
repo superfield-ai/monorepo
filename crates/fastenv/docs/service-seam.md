@@ -3938,18 +3938,18 @@ Melt app's QUIC queue API, is reached from host loopback. Code:
 - **A second job** reaches the server through its own `datagram` egress endpoint
   aimed at `127.0.0.1:<listen_port>`.
 
-| Case                                                                                  | What it asserts                                                                                                                                                                                                         |
-| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `relay::tests::a_datagram_ingress_declaration_loads_and_its_bad_forms_are_refused`    | The declared form loads with 8 flows; each bad form is refused by name                                                                                                                                                  |
-| `three_clients_reach_a_job_udp_server_as_three_flows`                                 | Three clients exchange packets, each reply reaches its own client, the server sees three source ports                                                                                                                   |
-| `a_flow_past_max_flows_waits_for_an_ended_flow`                                       | A third client of two flows is counted `flows-busy` and is carried after one flow ends `flow-idle`                                                                                                                      |
-| `a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses`              | An exhausted flow's pair takes the next client on a new socket, and a late reply to the old flow reaches nobody                                                                                                         |
-| `revocation_ends_every_inbound_flow`                                                  | Every live flow ends, and the next packet of each client, old or new, is dropped as `flow-revoked`                                                                                                                      |
-| `an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on`               | An oversized client packet and an oversized job reply are not delivered, both are counted, and the flow still carries both ways                                                                                         |
-| `a_full_pair_drops_whole_packets_and_counts_them`                                     | A pair nobody reads drops later packets as `flow-pair-full`, and every frame on it is whole                                                                                                                             |
-| `a_gone_agent_ends_its_inbound_flow_as_job_closed`                                    | A killed agent ends its live flow as `flow-job-closed`, and a later packet goes nowhere                                                                                                                                 |
-| `a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported` | The capability report and the `create` answer, with and without the launcher feature                                                                                                                                    |
-| `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job` | Grant tier, not run (`fastenv-relay-quic-grant-host-proof`): written to have `fastenv serve` run a melt-quic server in a job that a host client and a second job call with mutual TLS. Listed in `ci/not-run-in-ci.tsv` |
+| Case                                                                                  | What it asserts                                                                                                                                         |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `relay::tests::a_datagram_ingress_declaration_loads_and_its_bad_forms_are_refused`    | The declared form loads with 8 flows; each bad form is refused by name                                                                                  |
+| `three_clients_reach_a_job_udp_server_as_three_flows`                                 | Three clients exchange packets, each reply reaches its own client, the server sees three source ports                                                   |
+| `a_flow_past_max_flows_waits_for_an_ended_flow`                                       | A third client of two flows is counted `flows-busy` and is carried after one flow ends `flow-idle`                                                      |
+| `a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses`              | An exhausted flow's pair takes the next client on a new socket, and a late reply to the old flow reaches nobody                                         |
+| `revocation_ends_every_inbound_flow`                                                  | Every live flow ends, and the next packet of each client, old or new, is dropped as `flow-revoked`                                                      |
+| `an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on`               | An oversized client packet and an oversized job reply are not delivered, both are counted, and the flow still carries both ways                         |
+| `a_full_pair_drops_whole_packets_and_counts_them`                                     | A pair nobody reads drops later packets as `flow-pair-full`, and every frame on it is whole                                                             |
+| `a_gone_agent_ends_its_inbound_flow_as_job_closed`                                    | A killed agent ends its live flow as `flow-job-closed`, and a later packet goes nowhere                                                                 |
+| `a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported` | The capability report and the `create` answer, with and without the launcher feature                                                                    |
+| `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job` | Grant tier: `fastenv serve` runs a melt-quic server in a job that a host client and a second job call with mutual TLS. Listed in `ci/not-run-in-ci.tsv` |
 
 The cases are in `tests/network_datagrams.rs` unless a module path names them.
 
@@ -3960,17 +3960,38 @@ times out where both complete undefeated.
 `judge` refuse a TCP connect to the job port as
 `tcp-reachability-is-not-a-datagram-exchange`.
 
-**Not run, and not claimed.** The grant-tier case has not run, so QUIC into a job
-on a grant host is not proven. Feature `fastenv-relay-quic-grant-host-proof` owns
-that run. The launcher
-installed on the developer host on 25 November 2026 does not list
-`relay-datagram-ingress`, so no run there can pass until an operator reinstalls
-`fastenv-ns` from this code. Without `FASTENV_HOST_GRANT=1` the case prints
-`not run:` and passes, which is no evidence. With it, a missing prerequisite
-fails the case. Every other case runs in the host's network namespace and claims
-no containment. The host side listens on loopback
-only: QUIC from outside the host is not implemented. The host UDP port and the
-TCP ingress ports of one table share one set of numbers.
+**The grant-tier runs** (`fastenv-relay-quic-grant-host-proof`). The case ran on
+the developer host on 25 November 2026 with `FASTENV_HOST_GRANT=1`, as an
+ordinary user, kernel `6.8.0-147-generic`, debug profile, against the root-owned
+`/usr/local/libexec/fastenv/fastenv-ns`. The operator replaced that file during
+the day's runs, so each set names its launcher by sha256 prefix.
+
+Launcher `5b39241776c9c841`, built from main `302d4f0a2`. It listed
+`relay-datagram` and `relay-datagram-ingress`, and not `relay-pair-reuse`.
+
+- At head `13405b316`, 6 runs passed. The next run failed: `fastenv serve` had
+  not bound its sockets after the 10 seconds the case then allowed. Right after
+  it, `/proc/pressure/io` read `full avg10=47`. The failed start was not traced,
+  so a busy disk as its cause is an inference. The case now allows 60 seconds and
+  prints the time.
+- With that change not yet committed, 6 of 6 runs passed. They bound after 70 ms
+  to 3.5 s, the slowest under the most I/O pressure.
+- At head `30e8896c3`, which holds the change, 8 of 8 runs passed.
+
+Launcher `b79584168b4972ff`, installed at 21:59 UTC from main `13405b316`. It
+lists `relay-datagram`, `relay-datagram-ingress` and `relay-pair-reuse`.
+
+- At head `af5cb5be1`, 8 of 8 runs passed. They bound after 130 ms to 4.7 s.
+
+This is advisory developer-host evidence at grant tier. The host is not a
+protected runner, so the case stays in `ci/not-run-in-ci.tsv`. Without
+`FASTENV_HOST_GRANT=1` the case prints `not run:` and passes, which is no
+evidence. With it, a missing prerequisite fails the case.
+
+**Not claimed.** Every other case runs in the host's network namespace and claims
+no containment. The host side listens on loopback only: QUIC from outside the
+host is not implemented. The host UDP port and the TCP ingress ports of one
+table share one set of numbers.
 
 ### The native agent host frames, as implemented
 

@@ -36,8 +36,9 @@
 // `defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result`. The one grant-tier test,
 // `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job`, needs a
 // grant host whose installed launcher lists `relay-datagram-ingress`. Without FASTENV_HOST_GRANT=1
-// it says `not run:` and passes. With it, a missing prerequisite fails the test. It has not run
-// on a grant host: feature `fastenv-relay-quic-grant-host-proof` owns that run.
+// it says `not run:` and passes. With it, a missing prerequisite fails the test. The runs on a
+// grant host are recorded in crates/fastenv/docs/service-seam.md, "Datagram ingress: QUIC into a
+// job" (feature `fastenv-relay-quic-grant-host-proof`).
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -1193,8 +1194,12 @@ fn exchange(c: &UdpSocket, to: SocketAddr, packet: &[u8]) {
     );
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    wait_within(Duration::from_secs(10), what, done);
+}
+
+fn wait_within(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -1925,8 +1930,6 @@ impl Drop for Serve {
 /// each job in its own loopback-only network namespace. A host client completes a handshake and a
 /// request through the ingress, and a second job completes the same through a `datagram` egress
 /// endpoint aimed at the ingress host port.
-///
-/// Not yet run: feature `fastenv-relay-quic-grant-host-proof` owns the run.
 #[test]
 fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job() {
     use fastenv::backend::{
@@ -2011,11 +2014,15 @@ fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_anoth
         cgroup_root: placement.root,
     };
     let operator = fastenv::wire_serve::operator_socket(&parsed);
-    wait_until("fastenv serve's sockets", || {
+    // `serve` replays and syncs its journal before it binds. On a grant host with a busy disk
+    // one start took more than the ten seconds `wait_until` allows.
+    let started = Instant::now();
+    wait_within(Duration::from_secs(60), "fastenv serve's sockets", || {
         let exited = serve.child.try_wait().unwrap();
         assert!(exited.is_none(), "fastenv serve exited {exited:?}");
         operator.exists() && v1.exists()
     });
+    eprintln!("fastenv serve's sockets after {:?}", started.elapsed());
     // Recovery marks the authority ready a moment after the sockets open.
     std::thread::sleep(Duration::from_millis(500));
     let token =
