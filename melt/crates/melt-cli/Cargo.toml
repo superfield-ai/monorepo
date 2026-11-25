@@ -93,3 +93,6 @@ ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
 # `tests/web_bundle.rs` signs bundles with an in-memory key and writes its public half as PEM. Tests only.
 p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
 tempfile = { workspace = true }
+# `tests/support_registry` serves an upstream image registry over TLS on loopback, with `rcgen` certificates. Tests
+# only: the binary reaches TLS through melt-runtime.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
