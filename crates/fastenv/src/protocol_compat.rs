@@ -115,6 +115,14 @@ pub fn inventory() -> Vec<Need> {
             topology: None,
         },
         Need {
+            workload: "melt-queue-api-in-job",
+            protocol: Protocol::Quic,
+            endpoint: "the queue API's QUIC server on a UDP port inside a job",
+            user: "scaled workers and `melt deploy scheduler`",
+            source: "melt/docs/design/scheduler.md, crates/fastenv/docs/service-seam.md (the datagram_ingress class)",
+            topology: None,
+        },
+        Need {
             workload: "testpg",
             protocol: Protocol::Tcp,
             endpoint: "Postgres wire protocol on a loopback TCP port",

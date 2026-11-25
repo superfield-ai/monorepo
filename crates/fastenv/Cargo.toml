@@ -6,6 +6,12 @@ license.workspace = true
 description = "OCI-native copy-on-write workspace forking for AI agent orchestration"
 repository = "https://github.com/superfield-ai/superfield-monorepo"
 
+# The grant-host datagram ingress test (tests/network_datagrams.rs) runs
+# `cargo build -p melt-quic --example relay_peer` for the server and client its jobs run. It is
+# a build edge and no link: fastenv links no melt crate.
+[package.metadata.ci]
+builds = ["melt-quic"]
+
 [[bin]]
 name = "fastenv"
 path = "src/main.rs"
@@ -140,3 +146,8 @@ criterion = { version = "0.5", features = ["html_reports"] }
 # versus build", step 5); the versions and features ccsd-core and platform already pin.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# The datagram ingress defeat run (tests/network_datagrams.rs) needs real QUIC clients and a
+# server on both sides of the relay. fastenv links no melt crate (redesign-architecture.md M-1),
+# so it imports quinn itself, with the version and features melt-quic already pins.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time"] }

@@ -543,6 +543,13 @@ impl HoldLauncher for NsHold {
             .is_ok_and(|f| f.iter().any(|x| x == "relay-probe-reuse"))
     }
 
+    /// True only when the installed fastenv-ns printed `relay-datagram-ingress`.
+    fn serves_datagram_ingress(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_ok_and(|f| f.iter().any(|x| x == "relay-datagram-ingress"))
+    }
+
     fn delivers_files(&self) -> bool {
         true
     }
