@@ -352,3 +352,158 @@ fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A receipt `ci/flake-grade.py` wrote, graded flaky.
+const FLAKY_RECEIPT: &str = include_str!("fixtures/flake_grade_receipt.json");
+const FLAKY_TEST: &str = "binary::store_lock::two_writers_take_turns";
+
+/// Open audit `audit` on `test`, owned by the repair feature `repair`. With
+/// `grade` it is graded flaky, which puts the skip in force.
+fn open_audit(repo: &Path, store: &Path, audit: &str, test: &str, repair: &str, grade: bool) {
+    let o = forgectl(
+        repo,
+        store,
+        None,
+        &[
+            "flake-audit",
+            "open",
+            audit,
+            "--test",
+            test,
+            "--package",
+            "forgectl",
+            "--feature",
+            repair,
+            "--outcome",
+            "pass",
+            "--outcome",
+            "fail",
+            "--trunk-outcome",
+            "pass",
+        ],
+    );
+    assert!(o.status.success(), "open {audit}: {}", out(&o));
+    if grade {
+        let receipt = store.with_file_name("grade.json");
+        std::fs::write(&receipt, FLAKY_RECEIPT).unwrap();
+        let receipt = receipt.display().to_string();
+        let o = forgectl(
+            repo,
+            store,
+            None,
+            &["flake-audit", "grade", audit, "--receipt", &receipt],
+        );
+        assert!(o.status.success(), "grade {audit}: {}", out(&o));
+        assert!(out(&o).contains("graded flaky"), "{}", out(&o));
+    }
+}
+
+fn audit_yaml(store: &Path, audit: &str) -> String {
+    std::fs::read_to_string(store.join(format!("flake-audits/{audit}.yaml"))).unwrap()
+}
+
+fn audit_shown(repo: &Path, store: &Path, audit: &str) -> String {
+    out(&forgectl(
+        repo,
+        store,
+        None,
+        &["flake-audit", "show", audit],
+    ))
+}
+
+fn adopt(repo: &Path, store: &Path, id: &str, commit: &str) -> String {
+    let o = forgectl(repo, store, None, &["adopt-merged", id, "--commit", commit]);
+    assert!(o.status.success(), "adopt {id}: {}", out(&o));
+    out(&o)
+}
+
+/// `adopt-merged-skips-flake-audit-merge-hook`: another feature's adoption is
+/// logged on the skip in force, and the repair's adoption closes the audit
+/// still being graded and lifts the skipped one, in one plan write.
+#[test]
+fn adopt_merged_logs_admissions_under_a_skip_and_moves_the_audits_it_repairs() {
+    let (root, repo, store, on_trunk, _) = setup("flake-hook");
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+    open_audit(&repo, &store, "grading", "binary::other::t", "ext", false);
+    let ungraded = audit_yaml(&store, "grading");
+
+    let said = adopt(&repo, &store, "dependent", &on_trunk);
+    assert!(
+        said.contains(&format!("flake audit skipped: logged {on_trunk}")),
+        "{said}"
+    );
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("[skipped]"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "logged: {on_trunk} by dependent (no selection recorded (every package assumed))"
+        )),
+        "{shown}"
+    );
+    assert_eq!(ungraded, audit_yaml(&store, "grading"), "no skip, no log");
+
+    let said = adopt(&repo, &store, "ext", &on_trunk);
+    assert!(
+        said.contains("flake audit grading: the repair merged before a grade"),
+        "{said}"
+    );
+    assert!(
+        said.contains("flake audit skipped: the skip lifted; 1 logged commit(s) need a recheck"),
+        "{said}"
+    );
+    let shown = audit_shown(&repo, &store, "grading");
+    assert!(shown.contains("closed: clean"), "{shown}");
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("[rechecking]"), "{shown}");
+    assert!(shown.contains("skip lifted at"), "{shown}");
+    assert!(shown.contains("recheck log 1"), "{shown}");
+
+    let written = git(&store, &["show", "--name-only", "--format=", "HEAD"]);
+    for file in [
+        "features/ext.yaml",
+        "flake-audits/grading.yaml",
+        "flake-audits/skipped.yaml",
+    ] {
+        assert!(written.contains(file), "one plan write: {written}");
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A repeat of an adopted commit changes no audit, even one whose skip came
+/// into force after the first adoption and so has not logged that commit.
+#[test]
+fn a_repeated_adopt_merged_of_the_same_commit_changes_no_audit() {
+    let (root, repo, store, on_trunk, _) = setup("flake-repeat");
+    open_audit(&repo, &store, "earlier", FLAKY_TEST, "ext", true);
+    adopt(&repo, &store, "dependent", &on_trunk);
+    assert!(audit_shown(&repo, &store, "earlier").contains("recheck log 1"));
+    // Graded after the adoption: a hook run on the repeat would log here.
+    open_audit(&repo, &store, "later", "binary::other::t", "ext", false);
+    let receipt = store.with_file_name("later.json");
+    std::fs::write(
+        &receipt,
+        FLAKY_RECEIPT.replace(FLAKY_TEST, "binary::other::t"),
+    )
+    .unwrap();
+    let receipt = receipt.display().to_string();
+    let o = forgectl(
+        &repo,
+        &store,
+        None,
+        &["flake-audit", "grade", "later", "--receipt", &receipt],
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(audit_shown(&repo, &store, "later").contains("[skipped]"));
+    let before = (audit_yaml(&store, "earlier"), audit_yaml(&store, "later"));
+
+    let again = adopt(&repo, &store, "dependent", &on_trunk);
+    assert!(again.contains("Nothing changed"), "{again}");
+    assert!(!again.contains("flake audit"), "{again}");
+    assert_eq!(
+        before,
+        (audit_yaml(&store, "earlier"), audit_yaml(&store, "later"))
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -229,6 +229,8 @@ pub enum Commands {
     /// feature's local branch tip, when that branch exists. `--ci-exit` is
     /// advisory evidence, never a block. `--replace <old>` swaps the merge
     /// commit already recorded for `--commit`; `<old>` is kept as superseded.
+    /// A new record moves open flake audits as a `merge-feature` does; a
+    /// repeat of the same commit changes none.
     AdoptMerged {
         id: String,
         #[arg(long)]

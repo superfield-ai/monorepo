@@ -416,6 +416,22 @@ impl Admission {
             ci_run: db.features.get(id).and_then(|f| f.ci_run_id.clone()),
         }
     }
+
+    /// The admission `adopt-merged` records. Nothing re-verified the branch
+    /// the way `merge-feature` does, so the recorded result counts only when
+    /// it is for `tip`, the branch tip being adopted. Otherwise no selection
+    /// is recorded, which reads as every package.
+    pub(crate) fn adopted(db: &Database, id: &str, tip: Option<&str>) -> Admission {
+        let recorded = db.features.get(id).and_then(|f| f.branch_sha.as_deref());
+        if tip.is_some() && tip == recorded {
+            Admission::of(db, id)
+        } else {
+            Admission {
+                selection: None,
+                ci_run: None,
+            }
+        }
+    }
 }
 
 /// After `id` merged at `commit`: append the admission to the recheck log of
@@ -537,6 +553,68 @@ mod tests {
             }),
             ci_run: Some("run-7".to_string()),
         }
+    }
+
+    #[test]
+    fn an_adoption_reads_the_recorded_selection_only_for_the_adopted_tip() {
+        use forge_core::plan::results::{
+            write_step_result, StepResultFile, RESULT_FORMAT_VERSION, WORKFLOW_NAME,
+        };
+        let root =
+            std::env::temp_dir().join(format!("forgectl-adopted-admission-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("proj.plan");
+        Database::new().save(&store).unwrap();
+        let mut db = db_with_skipped_audit();
+        let mut config = db.config().clone();
+        config.store_path = Some(store.clone());
+        db.set_config(config);
+        let f = db.features.get_mut("a").unwrap();
+        f.branch_sha = Some("tip".to_string());
+        f.ci_run_id = Some("run-7".to_string());
+        write_step_result(
+            &store,
+            &StepResultFile {
+                format_version: RESULT_FORMAT_VERSION,
+                sha: "tip".to_string(),
+                workflow: WORKFLOW_NAME.to_string(),
+                workflow_hash: db.config().ci_cost_workflow_hash(),
+                image: db.effective_ci_image().to_string(),
+                step: "ci".to_string(),
+                conclusion: forge_core::StepConclusion::Success,
+                tests_collected: 1,
+                tests_executed: 1,
+                tests_skipped: 0,
+                recorded_at: NOW,
+                receipt: None,
+                selection: Vec::new(),
+                profile: None,
+                job_evidence: None,
+                sandbox: None,
+                prefetch: None,
+                package_selection: admission(Some(&["melt"])).selection,
+                trace_id: None,
+                speculative_tree: None,
+                speculative_entries: Vec::new(),
+                per_check: Vec::new(),
+                infrastructure_class: None,
+                attempts: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // The recorded run tested the adopted tip and never reached forgectl.
+        let same = Admission::adopted(&db, "a", Some("tip"));
+        assert_eq!(same.ci_run.as_deref(), Some("run-7"));
+        assert!(after_merge(&mut db, "a", "aaa", &same, NOW).is_empty());
+        // A moved or deleted branch: that record says nothing about it.
+        for (commit, tip) in [("bbb", Some("newer")), ("ccc", None)] {
+            let other = Admission::adopted(&db, "a", tip);
+            assert_eq!(other.ci_run, None);
+            assert_eq!(after_merge(&mut db, "a", commit, &other, NOW).len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

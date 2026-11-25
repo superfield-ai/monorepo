@@ -225,6 +225,12 @@ pub(super) fn execute(
                 .features
                 .get(&id)
                 .and_then(|f| local_branch_tip(&f.branch_name, &sha));
+            // Read before the adoption, as merge-feature reads it before the merge.
+            let admission = super::flake_audit::Admission::adopted(
+                db,
+                &id,
+                branch.as_ref().map(|b| b.tip.as_str()),
+            );
             let adoption = forge_core::adopt::Adoption {
                 sha: &sha,
                 on_trunk,
@@ -242,6 +248,10 @@ pub(super) fn execute(
                         None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
                     }
                     super::build_output::release_feature(db, &id);
+                    // Only a new record is an admission: a repeat is
+                    // `Unchanged` below and touches no audit. The audits are
+                    // saved with the adoption, in the one plan write.
+                    super::completion::flake_audits_after_merge(db, &id, &admission, now);
                     if let Some(code) = ci_exit.filter(|c| *c != 0) {
                         println!(
                             "  advisory: external CI exited {}; recorded as evidence, not a block.",
