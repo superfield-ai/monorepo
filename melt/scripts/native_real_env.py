@@ -17,7 +17,7 @@ profile on the native provider". The wrapper is melt/scripts/native-real-env.sh;
 - volumes/: the operator volume registry (version 1) with the `pgdata` volume, owned by the first deploy's
   principal and scoped to `typical/postgres`, and the shared read-only `worker-lease` volume the scaled worker's
   lease sockets are bound in (`lease_volume.volume_dir` is its data directory). `reset-volumes OUT` makes them
-  empty again before a run. Nothing here fills `pgdata`: the fixture's `initdb` job writes it before Postgres
+  empty again before a run, and removes the deployment record under melt/native. Nothing here fills `pgdata`: the fixture's `initdb` job writes it before Postgres
   starts (deploy.md, "A setup job writes its service's volume").
 - pki/: a throwaway CA, the queue API's server identity (api.pem, api.key, for api.internal) and the deploy
   controller's identity (ctl.pem, ctl.key), made with openssl. The test starts the queue API with them.
@@ -291,6 +291,8 @@ def write_secrets(out):
 
 
 def reset_volumes(out):
+    # The deployment record of an earlier run says its initdb job ran. An emptied volume needs it again.
+    subprocess.run(["rm", "-rf", os.path.join(out, "melt", "native")], check=True)
     d = os.path.join(out, "volumes")
     if os.path.exists(d):
         subprocess.run(["chmod", "-R", "u+w", d], check=True)

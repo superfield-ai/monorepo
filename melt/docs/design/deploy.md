@@ -550,7 +550,7 @@ services:
 - The service must run after the job: its `after` names the job, directly or through other workloads. `after` is the only ordering that counts. The order of the spec's lists is not one.
 - fastenv grants the job the one writer only while the service has no live incarnation. The write ends with the job, before the deploy prepares the service. The volume is then the service's alone.
 - The deploy token's grant names the service as well as the job and the volume.
-- A job runs whenever a service changes. A job that writes a running service's volume is refused `service-live`, so give a setup job `run_once: true`.
+- A job runs whenever a service changes. A job that writes a running service's volume is refused `service-live`, so give a setup job `run_once: true`. `run_once` reads the deployment record, not the volume. An operator who empties the volume removes the job from the record too, or the next deploy skips it.
 
 Refused by `melt deploy` and `melt deploy plan` before any provider call, by the spec field: a service that mounts the job's volume and does not run after the job, `volumes_of` naming a service that does not mount the volume, a scaled service, and two or more services that mount the volume and run after the job with no `volumes_of`. Refused by fastenv at `prepare`, with no code of the job run: `service-live`, `writer-attached` (another writer holds the volume), `foreign` (no hand-over, or one naming a service that does not own the volume, `not-ordered`).
 
