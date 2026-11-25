@@ -732,7 +732,7 @@ pub fn start_image(image: &str) -> TestPg {
     match TestPg::start_image(image) {
         Ok(pg) => pg,
         Err(e) => panic!(
-            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time.   These tests cannot be skipped.\n"
+            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }
