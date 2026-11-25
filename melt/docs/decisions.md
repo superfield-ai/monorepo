@@ -4,6 +4,13 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-25: melt-runtime has no rootless tier
+
+Choice: owner decision of 25 November 2026. It changes direction. The owner's words: "I'm not going to set a uidmap", then "you need to refactor whatever is asking for a second userid". `melt-runtime` drops its rootless tier, the one launcher tier that needs `newuidmap`, `newgidmap` and subordinate id ranges in `/etc/subuid` and `/etc/subgid`. `Runtime::open` chooses root when the process is root, then the unprivileged tier. `MELT_RUNTIME_TIER=rootless` is refused by name: the error says the rootless tier was removed and names `unprivileged`, or `provider: fastenv` with `tier: grant` for namespaces as an ordinary user. `testpg` and `testmail` run as a plain process for every user but root. This supersedes the 13 October 2026 entry below ("melt-runtime starts containers as an ordinary user, and root is an explicit opt-in") where it names the rootless tier. Running the process as an ordinary user still works, and root is still the explicit opt-in.
+Alternatives: install `uidmap` and add a subordinate range (the owner refused it); a one-id-map rootless tier in melt (it would duplicate the fastenv native provider, and on Ubuntu 24.04 an unconfined process gets a user namespace with no capabilities).
+Reason: the development host, which is also the CI host, will never have the `uidmap` package, subordinate id ranges or a second login account, so the tier could never run there. The fastenv native provider already gives an ordinary user namespaces with one mapped id and no setuid helper (RL-6 in `crates/fastenv/docs/prd.md`).
+Consequence: a service state file that records the `rootless` tier no longer parses, so the runtime reports that service as unreadable and does not adopt it. `Mode` keeps its variants and names. The delegated cgroup lookup (`delegated_cgroup_base`) and the stable test binary directory (`MELT_TEST_RUNTIME_BIN`) lost their only user. They are excluded from the build in `crates/melt-runtime/excluded/rootless_cgroup_delegation.rs`, not deleted.
+
 ## 2026-11-20: melt-etl follows one redirect for a file download, with no bearer on the hop
 
 Status: engineering choice inside the strategy, for feature `melt-etl-graph-content-follows-redirect-without-bearer`. It changes no direction. `melt_http::Client` still follows no redirect (`docs/plan.md`).

@@ -175,7 +175,7 @@ fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
         rt.notes()
     );
     assert!(
-        rt.notes().iter().any(|n| n.starts_with("rootless tier")),
+        !rt.notes().iter().any(|n| n.contains("rootless")),
         "{:?}",
         rt.notes()
     );
