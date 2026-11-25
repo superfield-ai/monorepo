@@ -212,7 +212,11 @@ impl Registry {
 
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T, PgError>) -> Result<T, PgError> {
         let mut slot = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.as_ref().is_none_or(|c| c.is_broken()) {
+        // A password rotation ends the sessions of the old login (CCSD ADR 0014), so a held connection may be gone.
+        if slot
+            .as_ref()
+            .is_none_or(|c| c.is_broken() || c.idle_peer_closed())
+        {
             *slot = Some(Connection::connect(&self.opts)?);
         }
         f(slot.as_mut().expect("connection was just set"))
