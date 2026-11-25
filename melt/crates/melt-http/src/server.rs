@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use http::HeaderMap;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
@@ -23,8 +24,9 @@ use tokio::task::JoinSet;
 
 use crate::middleware::{new_ctx, observe};
 use crate::{
-    empty, is_canonical_path, refusal, text, BoxFuture, Handler, Middleware, Next, Request,
-    Response, Router, SpanObserver, StatusCode, TlsConfig, TrustedProxies,
+    empty, is_canonical_path, is_forwardable_path, refusal, text, BoxFuture, Handler, Middleware,
+    Next, OwnAnswer, Request, Response, Router, SpanObserver, StatusCode, TlsConfig,
+    TrustedProxies,
 };
 
 #[derive(Debug)]
@@ -56,6 +58,39 @@ pub const DEFAULT_LINGER_BYTES: u64 = 16 * 1024 * 1024;
 /// The default longest the server lingers on a connection after its last response.
 pub const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Which deliberate fault a defeat run injects. Only debug builds have it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defeat {
+    /// [`Server::forward_prefix`] lets a path with a dot segment through.
+    PrefixSkipsDotCheck,
+}
+
+/// Which paths reach the layers and the health endpoints.
+#[derive(Clone, Default)]
+struct PathRule {
+    forward_prefix: Option<String>,
+    #[cfg(debug_assertions)]
+    defeat: Option<Defeat>,
+}
+
+impl PathRule {
+    fn admits(&self, path: &str) -> bool {
+        if is_canonical_path(path) {
+            return true;
+        }
+        let Some(prefix) = &self.forward_prefix else {
+            return false;
+        };
+        #[cfg(debug_assertions)]
+        if self.defeat == Some(Defeat::PrefixSkipsDotCheck) {
+            return path.starts_with(prefix.as_str());
+        }
+        is_forwardable_path(path, prefix)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Limits {
     handshake: Duration,
@@ -75,6 +110,8 @@ pub struct Server {
     limits: Limits,
     max_pending: usize,
     trusted: Arc<TrustedProxies>,
+    paths: PathRule,
+    own_headers: Arc<HeaderMap>,
 }
 
 impl Server {
@@ -95,7 +132,41 @@ impl Server {
             },
             max_pending: DEFAULT_MAX_PENDING_HANDSHAKES,
             trusted: Arc::new(TrustedProxies::none()),
+            paths: PathRule::default(),
+            own_headers: Arc::new(HeaderMap::new()),
         }
+    }
+
+    /// Let the layers read every dot-free path under `prefix`, such as `/api/`, byte for byte, so a layer can
+    /// forward it unchanged. Such a path may hold empty segments, as in `/api/items/` or `/api//items`. A path with
+    /// a `.` or `..` segment, raw or `%2e`-encoded, is still answered 404. The router matches only canonical paths,
+    /// so a path this option lets through reaches a layer and never a route. A prefix with no trailing `/` gets one.
+    /// A second call replaces the first. A layer that compares [`Request::path`] exactly must expect these spellings
+    /// (`docs/design/http.md`, "One path reading").
+    pub fn forward_prefix(mut self, prefix: &str) -> Server {
+        let mut prefix = prefix.to_string();
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        self.paths.forward_prefix = Some(prefix);
+        self
+    }
+
+    /// Add `headers` to every answer the server makes itself: the health endpoints, the 404 for a refused path, the
+    /// router's 404 and 405, and the refusals of melt-http's own middleware. A handler's or an app layer's answer
+    /// gets none of them. Each name given replaces any value such an answer already has. The answers hyper writes
+    /// for a request it cannot parse do not pass here. A second call replaces the first.
+    pub fn own_answer_headers(mut self, headers: HeaderMap) -> Server {
+        self.own_headers = Arc::new(headers);
+        self
+    }
+
+    /// Inject a fault for a defeat run.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn defeat(mut self, defeat: Defeat) -> Server {
+        self.paths.defeat = Some(defeat);
+        self
     }
 
     /// Add a middleware. The first one added is the outermost.
@@ -182,7 +253,21 @@ impl Server {
             let (m, inner) = (m.clone(), handler);
             handler = Arc::new(move |req| m(req, Next(inner.clone())));
         }
-        observe(handler, self.observer.clone())
+        let handler = observe(handler, self.observer.clone());
+        if self.own_headers.is_empty() {
+            return handler;
+        }
+        let own = self.own_headers.clone();
+        Arc::new(move |req| {
+            let (answer, own) = (handler(req), own.clone());
+            Box::pin(async move {
+                let mut res = answer.await;
+                if res.extensions().get::<OwnAnswer>().is_some() {
+                    res.headers_mut().extend((*own).clone());
+                }
+                res
+            })
+        })
     }
 
     /// Serve until `shutdown` completes, then stop accepting and drain.
@@ -200,6 +285,8 @@ impl Server {
             .map(|t| tokio_rustls::TlsAcceptor::from(t.config.clone()));
         let limits = self.limits;
         let trusted = self.trusted.clone();
+        let paths = Arc::new(self.paths.clone());
+        let own_headers = self.own_headers.clone();
         let pending = Arc::new(Pending::new(self.max_pending));
         let mut conns = JoinSet::new();
         tokio::pin!(shutdown);
@@ -216,8 +303,9 @@ impl Server {
                     let (slot, mut evicted) = pending.admit();
                     let (handler, ready, deep, acceptor, trusted) =
                         (handler.clone(), ready.clone(), deep.clone(), acceptor.clone(), trusted.clone());
+                    let (paths, own_headers) = (paths.clone(), own_headers.clone());
                     conns.spawn(async move {
-                        let conn = Conn { peer, handler, ready, deep, limits, slot, trusted };
+                        let conn = Conn { peer, handler, ready, deep, limits, slot, trusted, paths, own_headers };
                         match acceptor {
                             Some(a) => {
                                 // The slot is still held, so the receiver resolves only on eviction.
@@ -324,6 +412,8 @@ struct Conn {
     limits: Limits,
     slot: Arc<Slot>,
     trusted: Arc<TrustedProxies>,
+    paths: Arc<PathRule>,
+    own_headers: Arc<HeaderMap>,
 }
 
 async fn serve_conn<I>(io: I, conn: Conn, mut evicted: oneshot::Receiver<()>)
@@ -338,6 +428,8 @@ where
         limits,
         slot,
         trusted,
+        paths,
+        own_headers,
     } = conn;
     let started = Arc::new(AtomicBool::new(false));
     let first = started.clone();
@@ -348,6 +440,7 @@ where
             deep.clone(),
             trusted.clone(),
         );
+        let (paths, own_headers) = (paths.clone(), own_headers.clone());
         // The first request head has arrived: the connection is no longer pending.
         if !first.swap(true, Ordering::SeqCst) {
             slot.release();
@@ -355,23 +448,27 @@ where
         async move {
             let (head, body) = req.into_parts();
             // The one path rule: a path that is not canonical gets 404 here, before the health match, every
-            // middleware and the router read it. So all of them read the same string (docs/design/http.md).
-            if !is_canonical_path(head.uri.path()) {
-                return Ok::<_, std::convert::Infallible>(refusal(
-                    StatusCode::NOT_FOUND,
-                    "not found",
-                ));
+            // middleware and the router read it, unless `forward_prefix` admits it to the layers. So all of them
+            // read the same string (docs/design/http.md).
+            if !paths.admits(head.uri.path()) {
+                let mut res = refusal(StatusCode::NOT_FOUND, "not found");
+                res.headers_mut().extend((*own_headers).clone());
+                return Ok::<_, std::convert::Infallible>(res);
             }
             if head.method == http::Method::GET {
-                match head.uri.path() {
-                    "/healthz" => return Ok::<_, std::convert::Infallible>(health(true)),
-                    "/readyz" => return Ok(health(ready())),
-                    "/healthz/deep" => {
-                        if let Some(check) = &deep {
-                            return Ok(health(check().await));
-                        }
-                    }
-                    _ => {}
+                let probe = match head.uri.path() {
+                    "/healthz" => Some(true),
+                    "/readyz" => Some(ready()),
+                    "/healthz/deep" => match &deep {
+                        Some(check) => Some(check().await),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                if let Some(ok) = probe {
+                    let mut res = health(ok);
+                    res.headers_mut().extend((*own_headers).clone());
+                    return Ok(res);
                 }
             }
             let mut ctx = new_ctx(&head.headers, Some(peer));

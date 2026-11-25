@@ -36,17 +36,17 @@ On success the host writes one line to standard output with the environment, nam
 
 The host serves the verified bytes from memory and never reads the directory again. `GET` and `HEAD` of `/` and `/index.html` answer the current `index.html`. A path that names a current file answers it, matched byte for byte with no percent decoding. A name of the form `<stem>-<hash>.<ext>` (`melt_web_bundle::is_hashed`) gets `Cache-Control: public, max-age=31536000, immutable`. Every other name gets `no-cache`. A hashed name that only the previous release has is served from it, as immutable. `index.html` never comes from the previous release. Content types come from `melt_web_bundle::content_type`, and an unknown extension is `application/octet-stream`. Anything else is 404. Any other method is 405.
 
-Every one of these answers, 404 and 405 included, carries `X-Content-Type-Options: nosniff` and this policy, with the hashes of `csp.json`:
+Every answer the host or melt-http makes carries `X-Content-Type-Options: nosniff` and this policy, with the hashes of `csp.json`. That covers the files, `GET /healthz`, `GET /readyz`, every 404, every 405 and the 502 of an unreachable upstream. Only the upstream's answers go without them.
 
 ```text
 default-src 'self'; script-src 'self' <hashes>; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'
 ```
 
-Two kinds of answer come from melt-http before the host sees the request, and carry neither header: `GET /healthz` and `GET /readyz`, and the JSON 404 for a path that is not canonical, such as `//a`, `/a/` or `/a/../b` ([http.md](http.md), "One path reading").
+melt-http answers `GET /healthz`, `GET /readyz` and the JSON 404 for a refused path before the host sees the request. The host gives melt-http both headers for those answers (`Server::own_answer_headers`, [http.md](http.md)). A path outside `/api` that is not canonical, such as `//a`, `/a/` or `/a/../b`, is refused this way. hyper's own answer to a request it cannot parse carries neither header.
 
 ## Forwarding
 
-`/api` and everything under `/api/`, for `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, goes to the upstream with the same method, path and query. Other methods get 405. A path that is not canonical, such as `/api/items/`, never reaches the upstream: melt-http answers it 404. Bodies stream in both directions. Request headers pass unchanged except `Host` and the hop-by-hop set (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and any header `Connection` names). The TCP peer is appended to `X-Forwarded-For`. melt-http's client sets `traceparent` and `x-request-id`.
+`/api` and everything under `/api/`, for `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, goes to the upstream with the same method, path and query, byte for byte. A trailing slash and `//` are kept, as in `/api/items/` and `/api//items` (`Server::forward_prefix`). Other methods get 405. A path with a `.` or `..` segment, raw or `%2e`-encoded, never reaches the upstream: melt-http answers it 404, so no forwarded path climbs out of `/api`. Bodies stream in both directions. Request headers pass unchanged except `Host` and the hop-by-hop set (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and any header `Connection` names). The TCP peer is appended to `X-Forwarded-For`. melt-http's client sets `traceparent` and `x-request-id`.
 
 The answer's status, headers and body come back unchanged, hop-by-hop headers dropped. `Set-Cookie` stays. The host adds no policy and no cache header. melt-http's server sets its own `traceparent` and `x-request-id` on every answer, these included. When the upstream gives no answer head within 30 seconds, or cannot be reached, the host answers 502 with `{"error": "the web host could not reach the API"}`. The 30 seconds include sending the request body.
 
@@ -70,4 +70,4 @@ TLS ends at the deployment's relay or edge. The host does no compression and no 
 
 ## Tests
 
-`cargo test --locked -p melt-web-host --test serve` covers serving, headers, the previous bundle, forwarding and every start refusal on real loopback sockets. `cargo test --locked -p melt-web-host --test image` builds the static binary, packs it with `melt image build`, and runs it from the unpacked layer. It does not deploy the image. Both sign with a key made in memory, so no CCSD signature is proven here.
+`cargo test --locked -p melt-web-host --test serve` covers serving, headers, the previous bundle, forwarding and every start refusal on real loopback sockets. Its defeat run `defeat_without_forward_prefix_a_trailing_slash_api_path_is_404` builds the host with the debug-only `Defeat::NoForwardPrefix`. `cargo test --locked -p melt-web-host --test image` builds the static binary, packs it with `melt image build`, and runs it from the unpacked layer. It does not deploy the image. Both sign with a key made in memory, so no CCSD signature is proven here.

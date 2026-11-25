@@ -669,3 +669,204 @@ async fn set_cookie_is_hardened_and_round_trips_over_the_wire() {
         .ends_with("Max-Age=0"));
     srv.stop().await;
 }
+
+/// A layer that records the path and query it reads, and answers 200 itself.
+fn recording_layer(seen: Arc<Mutex<Vec<String>>>) -> melt_http::Middleware {
+    Arc::new(move |req: melt_http::Request, _next: melt_http::Next| {
+        seen.lock().unwrap().push(req.head.uri.to_string());
+        Box::pin(async { text(StatusCode::OK, "layer") })
+    })
+}
+
+/// A layer that records the path and query it reads, and passes the request on.
+fn passing_layer(seen: Arc<Mutex<Vec<String>>>) -> melt_http::Middleware {
+    Arc::new(move |req: melt_http::Request, next: melt_http::Next| {
+        seen.lock().unwrap().push(req.head.uri.to_string());
+        next.run(req)
+    })
+}
+
+/// Sends `GET path` and returns the status and what the layer read for it.
+async fn layer_reads(
+    addr: std::net::SocketAddr,
+    seen: &Mutex<Vec<String>>,
+    path: &str,
+) -> (u16, Vec<String>) {
+    let status = get(addr, path, "").await.status;
+    (status, seen.lock().unwrap().drain(..).collect())
+}
+
+const FORWARDED: [&str; 3] = ["/api/items/", "/api//items", "/api/items?x=1"];
+const DOTTED: [&str; 3] = ["/api/../x", "/api/%2e%2e/x", "/api/./x"];
+
+#[tokio::test]
+async fn forward_prefix_lets_only_dot_free_paths_under_the_prefix_through() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let srv = start(
+        Server::new(Router::new())
+            .layer(recording_layer(seen.clone()))
+            .forward_prefix("/api/"),
+    )
+    .await;
+    for path in FORWARDED {
+        assert_eq!(
+            layer_reads(srv.addr, &seen, path).await,
+            (200, vec![path.to_string()]),
+            "{path}"
+        );
+    }
+    // Then the dot segments, and paths outside the prefix, which keep the one path rule.
+    let outside = ["//a", "/a/", "//api/items", "/apix/"];
+    for path in DOTTED.into_iter().chain(["/api//%2E/x"]).chain(outside) {
+        assert_eq!(
+            layer_reads(srv.addr, &seen, path).await,
+            (404, vec![]),
+            "{path}"
+        );
+    }
+    srv.stop().await;
+
+    // A prefix given with no trailing slash does not widen to names that only start like it.
+    let srv = start(
+        Server::new(Router::new())
+            .layer(recording_layer(seen.clone()))
+            .forward_prefix("/api"),
+    )
+    .await;
+    assert_eq!(layer_reads(srv.addr, &seen, "/apix/").await, (404, vec![]));
+    assert_eq!(layer_reads(srv.addr, &seen, "/api/").await.0, 200);
+    srv.stop().await;
+
+    // Without the option all six are 404, and only the canonical one reaches a layer at all.
+    let srv = start(Server::new(Router::new()).layer(passing_layer(seen.clone()))).await;
+    for path in FORWARDED.into_iter().chain(DOTTED) {
+        let read = match path {
+            "/api/items?x=1" => vec![path.to_string()],
+            _ => vec![],
+        };
+        assert_eq!(
+            layer_reads(srv.addr, &seen, path).await,
+            (404, read),
+            "{path}"
+        );
+    }
+    srv.stop().await;
+}
+
+/// Defeat run: with the dot check skipped, a path that climbs out of the prefix reaches the layer, so the 404s of
+/// `forward_prefix_lets_only_dot_free_paths_under_the_prefix_through` are what the check does.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn defeat_prefix_skips_dot_check_lets_a_dot_path_through() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let srv = start(
+        Server::new(Router::new())
+            .layer(recording_layer(seen.clone()))
+            .forward_prefix("/api/")
+            .defeat(melt_http::Defeat::PrefixSkipsDotCheck),
+    )
+    .await;
+    for path in DOTTED {
+        assert_eq!(
+            layer_reads(srv.addr, &seen, path).await,
+            (200, vec![path.to_string()]),
+            "{path}"
+        );
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn forward_prefix_never_lets_a_non_canonical_path_match_a_route() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = ran.clone();
+    let router = Router::new().get("/api/items", move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { text(StatusCode::OK, "route") }
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let srv = start(
+        Server::new(router)
+            .layer(passing_layer(seen.clone()))
+            .forward_prefix("/api/"),
+    )
+    .await;
+    for path in ["/api/items/", "/api//items"] {
+        // The layer reads the path and passes it on, and no route takes it.
+        assert_eq!(
+            layer_reads(srv.addr, &seen, path).await,
+            (404, vec![path.to_string()]),
+            "{path}"
+        );
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(get(srv.addr, "/api/items", "").await.status, 200);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn own_answer_headers_reach_every_answer_the_server_makes() {
+    const SET: [(&str, &str); 2] = [
+        ("x-content-type-options", "nosniff"),
+        ("content-security-policy", "default-src 'self'"),
+    ];
+    let headers = || {
+        let mut headers = melt_http::HeaderMap::new();
+        for (name, value) in SET {
+            headers.insert(name, value.parse().unwrap());
+        }
+        headers
+    };
+    let server = || {
+        let key = generate_signing_key().unwrap();
+        let auth = bearer_auth(authenticator(&Issuer::new(key, "k1")), None);
+        // The bearer check guards one path, so the router answers every other one.
+        let guard: melt_http::Middleware =
+            Arc::new(move |req: melt_http::Request, next: melt_http::Next| {
+                if req.path() == "/private" {
+                    auth(req, next)
+                } else {
+                    next.run(req)
+                }
+            });
+        Server::new(app())
+            .layer(guard)
+            .ready_when(|| false)
+            .deep_check(|| async { true })
+    };
+    // The probes, the path refusal, the router's 404 and 405, and a melt-http middleware's refusal.
+    let own = [
+        ("/healthz", 200),
+        ("/readyz", 503),
+        ("/healthz/deep", 200),
+        ("//a", 404),
+        ("/nope", 404),
+        ("/limited", 405),
+        ("/private", 401),
+    ];
+    for on in [true, false] {
+        let srv = start(match on {
+            true => server().own_answer_headers(headers()),
+            false => server(),
+        })
+        .await;
+        for (path, status) in own {
+            let reply = get(srv.addr, path, "").await;
+            assert_eq!(reply.status, status, "{path}");
+            for (name, value) in SET {
+                assert_eq!(
+                    reply.header(name),
+                    on.then_some(value),
+                    "{path} {name} on={on}"
+                );
+            }
+        }
+        let handled = get(srv.addr, "/hello", "").await;
+        assert_eq!(handled.status, 200);
+        for (name, _) in SET {
+            assert_eq!(handled.header(name), None, "{name}");
+        }
+        srv.stop().await;
+    }
+}

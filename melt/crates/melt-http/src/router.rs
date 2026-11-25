@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::middleware::RouteTemplate;
-use crate::{refusal, text, BoxFuture, Handler, Method, Request, Response, StatusCode};
+use crate::{own, refusal, text, BoxFuture, Handler, Method, Request, Response, StatusCode};
 
 enum Seg {
     Lit(String),
@@ -178,9 +178,9 @@ impl Router {
                 }
             }
             if path_known {
-                Box::pin(async { text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") })
+                Box::pin(async { own(text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")) })
             } else {
-                Box::pin(async { refusal(StatusCode::NOT_FOUND, "not found") })
+                Box::pin(async { own(refusal(StatusCode::NOT_FOUND, "not found")) })
             }
         })
     }
