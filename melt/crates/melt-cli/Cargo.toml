@@ -54,6 +54,12 @@ melt-worker = { version = "0.1.0", path = "../melt-worker" }
 # The in-process API server the initial-task source pre-claims through (`scheduler_wiring::InProcessInitialTasks`).
 melt-queue = { version = "0.1.0", path = "../melt-queue" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+# `melt registry serve` (`src/registry_serve.rs`): melt-http's server, and the body traits to stream a blob in and
+# out of it. No auth layer: the registry binds loopback only and asks for no credential.
+melt-http = { version = "0.1.0", path = "../melt-http", default-features = false }
+http-body = "1"
+http-body-util = "0.1"
+tokio = { workspace = true }
 melt-quic = { version = "0.1.0", path = "../melt-quic" }
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
@@ -86,8 +92,6 @@ melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker
 # `tests/deploy_admin_verifier.rs` imports the admin password with the code of the shipped `ccsd-ctl vault import`
 # (`ccsd_core::operator_import`) itself. Tests only.
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
-# `native_deploy/env_opt_in_tests.rs` serves the real CCSD daemon in the test process, which runs on tokio. Tests only.
-tokio = { workspace = true }
 # `tests/deploy_pg_rotation.rs` reads what core issues for the rotated entry over the wire, as the broker does. Tests only.
 ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
 # `tests/web_bundle.rs` signs bundles with an in-memory key and writes its public half as PEM. Tests only.

@@ -1240,7 +1240,7 @@ names from that registry over the OCI distribution protocol, by digest only.
   rules).
 - The registry must hold what was pushed to it. ctl's node registry on flowd is pull only (it answers a write with
   405, `ctl/docs/technical/ci-node-oci-registry.md`), so a `layout` push needs a registry on loopback that accepts
-  writes.
+  writes. `melt registry serve` is that registry (`melt/docs/design/deploy.md`, "Node registry").
 - The registry asks for no credential. Authority is the operator's enrollment and the token's image digests.
   `policy_revision` is not sent to it.
 
