@@ -25,9 +25,9 @@ serde      = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 # Inlined embedder (formerly the `sf-embed` crate) — pure-Rust candle BERT.
 # Weights load from a local directory. Nexum makes no network call.
-candle-core = "0.10"
-candle-nn = "0.10"
-candle-transformers = "0.10"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 
 # Test databases only (src/testdb.rs, the `testpg` feature). Production builds leave it out.

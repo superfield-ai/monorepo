@@ -488,7 +488,11 @@ pub(super) const STORE_FLAG: &str = "--db";
 ///    stops one contested feature from wedging a long-running process — the
 ///    rejected mutation stays in the database and would otherwise be in every
 ///    projection it ever makes again, so an all-or-nothing refusal turns into
-///    a permanent one, for entities the user never touched.
+///    a permanent one, for entities the user never touched. The one exception
+///    is an entity bound by [`StoreState::bound`]: if any of those is
+///    contested the whole save is refused, no file and no sidecar written.
+///    While a bound set is pending, step 7 also writes the sidecars *after*
+///    the commit, so no cache records what the branch does not hold.
 /// 7. **write, stage, commit once**, adopting each path into the baseline as
 ///    it lands so our own write is not a conflict for our next save — and if
 ///    anything from the write onwards fails, put back exactly what this save
@@ -589,13 +593,20 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // below is on the other side of the return.
     if change.is_empty() {
         state.completed = completed;
-        return sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed);
+        sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
+        state.bound.clear();
+        return Ok(());
     }
 
     // One read of every touched path, answering both of the questions the
     // rest of this function has about it: has somebody else moved it since we
     // loaded, and what is in it right now.
     let before = Inspection::of(&change, store, &state.baseline);
+    if before.contests_any(&state.bound) {
+        // Before any file and any sidecar: what depends on a bound entity, an
+        // archive move or a cached merge commit, must not land without it.
+        return Err(Failure::refused(before.refusal(false)));
+    }
     let change = change.minus_contested(&before);
 
     if change.is_empty() {
@@ -628,6 +639,13 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // plan repository's own HEAD date, which is one of those rungs.
     state.completed = completed;
 
+    // The sidecars [`write_and_commit`] held back for a bound set. No undo
+    // from here: the commit has landed.
+    if !state.bound.is_empty() {
+        sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
+        state.bound.clear();
+    }
+
     if before.contested.is_empty() {
         return Ok(());
     }
@@ -652,6 +670,9 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
 /// — it exits 128. That one is gone: a save stages into an index of its own
 /// (see [`TemporaryIndex`]) and rebuilds its commit when the branch moves, so
 /// concurrency now delays a save rather than failing it.
+///
+/// With a bound set pending the sidecars are left to the caller, which writes
+/// them once the commit has landed.
 ///
 /// The order — disk, then sidecars, then the branch — is not an accident of
 /// how it was written, and it is worth stating because the obvious
@@ -680,7 +701,9 @@ pub(super) fn write_and_commit(
     // asked, and somebody else having answered it differently in the meantime
     // is not a broken store. Everything after it — the sidecars, git — fails.
     change.apply(store, desired, before, state, published)?;
-    sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
+    if state.bound.is_empty() {
+        sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
+    }
     // A test-only stop between the write and the commit, so that a test can
     // put another process's *commit* of the same entity exactly here.
     git::pause_for_tests(git::PAUSE_BEFORE_COMMITTING);
@@ -1156,6 +1179,14 @@ impl Inspection {
             branch,
             tip,
         }
+    }
+
+    /// Whether any contested path belongs to an entity in a bound set.
+    fn contests_any(&self, bound: &[BTreeSet<(String, String)>]) -> bool {
+        self.contested.keys().any(|path| {
+            let entity = entity_of(path);
+            bound.iter().any(|set| set.contains(&entity))
+        })
     }
 
     /// The message for the entities that were left alone.
