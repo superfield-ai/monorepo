@@ -3978,9 +3978,8 @@ Launcher `5b39241776c9c841`, built from main `302d4f0a2`. It listed
   to 3.5 s, the slowest under the most I/O pressure.
 - At head `30e8896c3`, which holds the change, 8 of 8 runs passed.
 
-Launcher `b79584168b4972ff`, installed at 21:59 UTC while main stood at
-`13405b316`. It lists `relay-datagram`, `relay-datagram-ingress` and
-`relay-pair-reuse`.
+Launcher `b79584168b4972ff`, installed at 21:59 UTC from main `13405b316`. It
+lists `relay-datagram`, `relay-datagram-ingress` and `relay-pair-reuse`.
 
 - At head `af5cb5be1`, 8 of 8 runs passed. They bound after 130 ms to 4.7 s.
 
