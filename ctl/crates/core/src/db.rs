@@ -361,6 +361,21 @@ impl Database {
         crate::plan::adopt_baseline(path, &mut state)
     }
 
+    /// Refuse the whole of the next save if `feature` or any flake audit is
+    /// contested. A save normally leaves only a contested entity out; for an
+    /// adoption that would keep the merge record, in the plan or in a sidecar,
+    /// and lose the audit change, which no rerun repairs
+    /// (`adopt-merged-skips-flake-audit-merge-hook`).
+    pub fn save_feature_with_flake_audits(&self, feature: &str) {
+        let mut set: std::collections::BTreeSet<(String, String)> = self
+            .flake_audits
+            .keys()
+            .map(|id| ("flake-audits".to_string(), id.clone()))
+            .collect();
+        set.insert(("features".to_string(), feature.to_string()));
+        self.store.borrow_mut().bound.push(set);
+    }
+
     // --- The archive ---
 
     /// Read an archived feature's file and put the real record in place of the

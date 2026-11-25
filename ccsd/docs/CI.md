@@ -61,7 +61,18 @@ Both always run, so one failure never hides the other. The lane exits non-zero i
 
 **Cost.** About 13 minutes on a warm build directory on the reference host: the two-build check about 1.5 to 5 minutes (two release builds, which do not share the build directory), the M5 suite 388 to 457 seconds on two runs, and the `fast` file checks about 5 minutes. A cold build is longer. The suite needs no root and one UID.
 
-**What a pass means.** Both records say PASS: every M5 process test ran and passed, and two builds of the same tracked tree gave identical binary digests that the verifier accepted. It does not mean hardened release. The tier is local two-process: one host, one UID, software seal, fixtures. Real two-host, hardware, object-lock, SPIFFE and human review evidence are not covered.
+**Isolated-child cases: which hosts run them.** Five tests in `proxy_transport.rs` need the fastenv host grant, which is the installed `/usr/local/libexec/fastenv/fastenv-ns`. The suite looks for that file (`FASTENV_THROWAWAY_NS` names another path, as it does for the tests).
+
+| Host | Launcher | What happens to the five tests |
+| --- | --- | --- |
+| This host (developer host, also the CI host), suite or lane run directly | installed | The suite runs them with `FASTENV_HOST_GRANT=1`. A launcher that cannot do the work fails them by name |
+| The `monorepo-ci` image, including this lane run in it | not present | The suite prints `SKIPPED BY NAME` for each one |
+| The ordinary CI lane in that image | not present | Not run, listed in `ci/not-run-in-ci.tsv` |
+| Any other host with no launcher | not present | The suite prints `SKIPPED BY NAME` for each one |
+
+A skip is not a pass. The suite exits 1 when it skipped a test, unless `M5_ADVISORY=1` is set. This lane is advisory evidence, so it sets `M5_ADVISORY=1`: it can pass in the CI image, and the `RESULT` line then counts the skipped tests and says they are not proven.
+
+**What a pass means.** Both records say PASS: every M5 process test the suite did not list as `SKIPPED BY NAME` ran and passed, and two builds of the same tracked tree gave identical binary digests that the verifier accepted. It does not mean hardened release. The tier is local two-process: one host, one UID, software seal, fixtures. Real two-host, hardware, object-lock, SPIFFE and human review evidence are not covered.
 
 **What a fail means.** A red `repro-record.txt` means a ccsd binary is not reproducible, or the verifier refused the set: do not cut a release. A red suite step names the failing test in `m5/record.txt`. Neither blocks a merge, because the lane is advisory. File a plan feature for the cause. `RETRY=1` labels a pass on rerun FLAKY and still fails the suite.
 

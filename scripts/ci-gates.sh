@@ -773,8 +773,10 @@ if [ "$mode" = "ccsd-evidence" ]; then
   [ "$repro_result" = PASS ] || tail -n 40 "$ev/repro.log"
 
   step "ccsd m5 suite"
+  # The lane is advisory, so a host with no fastenv-ns launcher (the CI image) stays able to pass it: the suite
+  # lists the isolated-child cases as SKIPPED BY NAME in its record and says so on the RESULT line.
   m5_status=0
-  bash ccsd/scripts/m5-suite.sh "$ev/m5" || m5_status=$?
+  M5_ADVISORY=1 bash ccsd/scripts/m5-suite.sh "$ev/m5" || m5_status=$?
   [ "$m5_status" -eq 0 ] || ev_fail=1
 
   printf '\nccsd evidence records are in %s (repro-record.txt, repro.log, m5/record.txt, m5/*.log)\n' "$ev"
