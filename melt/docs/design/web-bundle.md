@@ -1,8 +1,8 @@
 # Signed web bundles
 
-A Melt app that ships a static web bundle signs it once and verifies it wherever it is served. The library is `melt-web-bundle` (`crates/melt-web-bundle`). The command is `melt web-bundle verify`. The decision is in [../decisions.md](../decisions.md), 2026-11-24.
+A Melt app that ships a static web bundle signs it once and verifies it wherever it is served. The library is `melt-web-bundle` (`crates/melt-web-bundle`). The commands are `melt web-bundle sign` and `melt web-bundle verify`. The decisions are in [../decisions.md](../decisions.md), 2026-11-24 and 2026-11-25.
 
-The library holds no private key and makes no CCSD call. The signing key lives in CCSD. The `melt web-bundle sign` command and its CCSD signer are the plan feature `melt-web-bundle-sign-through-ccsd`, which is not built. `melt-web-host` serves a verified bundle ([web-host.md](web-host.md)).
+The library holds no private key and makes no CCSD call. The signing key lives in CCSD. `melt web-bundle sign` asks CCSD for the signature ([Sign through CCSD](#sign-through-ccsd)). `melt-web-host` serves a verified bundle ([web-host.md](web-host.md)).
 
 ## Layout
 
@@ -43,6 +43,44 @@ The base64 is the standard alphabet with padding. The fingerprint is the first 1
 It refuses, before it calls the signer: a directory, a link or any other entry type in `dist`, a name a manifest cannot hold (which includes `manifest.json` and `manifest.sig`), a file with no known content type (`dist entry "<name>" has no known content type`), an empty dist, any option or file count outside the manifest rules, and an `out` that exists and is not an empty directory.
 
 The signer is the `ManifestSigner` trait. Its one method takes the version and the canonical manifest bytes and returns the signature and the SEC1 public key. It receives the manifest only. Adding the domain and the format byte is its contract, as in CCSD's `KeySignTyped`. `sign` verifies the answer under the returned public key before it writes anything. A signature that does not verify writes nothing. `manifest.sig` is written last, so a bundle cut short does not verify.
+
+## Sign through CCSD
+
+```text
+melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name>
+```
+
+Every flag is required. `--ccsd-socket` is an absolute path. `--key` is the name of a durable code-signing key (ccsd ADR 0040). An administrator makes that key with `ccsd-ctl signing-key create` or `import`, with the UID that runs `melt` as its owner. `ccsd-ctl signing-key public` writes the public key file that `verify` pins. The `ccsd` needs a `--typed-sign` file whose `release_manifest` object allows the environment and the name. No flag takes a key file or key bytes, and `melt` reads no environment variable for this command. There is no `keygen`.
+
+The signer is `CcsdSigner` (`crates/melt-cli/src/web_bundle_ccsd.rs`), on melt-cred's `CcsdClient`. It connects only when `sign` hands it the manifest, so a release that `sign` refuses first never reaches CCSD. It reads the key ID and public key by name (`SigningKeyPublic`). Then it sends `KeySignTyped` with format 2, the version as the nonce, and the SHA-256 of the manifest as the approved digest. Each read and write of the socket has 30 seconds. `sign` verifies the answer under that public key before it writes anything.
+
+On success the command exits 0 and prints these four lines:
+
+```text
+manifest: <out>/manifest.json
+key: <key fingerprint>
+version: <n>
+manifest sha256: <hex>
+```
+
+The printed SHA-256 is the `detail` of CCSD's audit record for the signature (action 114).
+
+A failure exits 1 with one line on stderr and writes no bundle. A wrong command line exits 2 and names the flag.
+
+| Line | Meaning |
+|---|---|
+| `ccsd refused: unauthorized` | the caller's UID does not own the key |
+| `ccsd refused: environment not allowed` | the environment is outside the policy |
+| `ccsd refused: name not allowed` | the name is outside the policy |
+| `ccsd refused: version already signed` | the key has signed this version or a later one |
+| `ccsd refused: unknown key` | no signing key has that name |
+| `ccsd socket: <error>` | the socket failed, as when no daemon listens |
+| `ccsd refused: <code>`, `ccsd refused (code <n>): <reason>` or `ccsd protocol: <what>` | any other CCSD failure, in melt-cred's words |
+| `refused: <reason>` | `sign` refused the dist, an option or `--out`, or could not read or write a file |
+
+CCSD says `unknown key` only to its administrators. Any other caller that names a key it does not own, present or absent, gets `unauthorized`.
+
+CCSD spends the version when it accepts the request. A run that fails after that, such as a full disk at `--out`, needs a higher version.
 
 ## Verify
 
@@ -90,8 +128,12 @@ A file with any other extension, or with none, has no content type. `sign` refus
 melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>]
 ```
 
-It exits 0 and prints the version, build id and fingerprint. It exits 1 with `refused: <name>` on stderr. A wrong command line exits 2. No flag takes a private key, a key file or key bytes, and no environment variable is read. There is no `keygen`.
+`verify` exits 0 and prints the version, build id and fingerprint. It exits 1 with `refused: <name>` on stderr. A wrong command line exits 2. No flag takes a private key, a key file or key bytes, and no environment variable is read. There is no `keygen`.
 
 ## Tests
 
-`cargo test --locked -p melt-web-bundle` and `cargo test --locked -p melt-cli --test web_bundle`. The tests sign with `TestSigner` (`crates/melt-web-bundle/tests/support/mod.rs`), a P-256 key made in memory that is never written to a file. No test of this crate signs through CCSD. `crates/melt-cred/tests/ccsd.rs` has a real `ccsd` sign the golden manifest and checks the signature over `signed_bytes` (feature `ccsd-typed-sign-release-manifest`). A whole bundle signed through CCSD is not proven.
+`cargo test --locked -p melt-web-bundle` and `cargo test --locked -p melt-cli --test web_bundle`. These sign with `TestSigner` (`crates/melt-web-bundle/tests/support/mod.rs`), a P-256 key made in memory that is never written to a file. `--test web_bundle` also holds the `sign` refusal of a file with no content type, and shows that `melt` does not contact CCSD for it.
+
+`cargo test --locked -p melt-cli --test web_bundle_ccsd` builds and starts the shipped `ccsd` and `ccsd-ctl`. It signs a bundle, verifies it with the public key file and reads the audit record. It checks that Melt and CCSD agree on the golden manifest, the format byte and the domain. It checks each named failure, and it scans for the bytes of an imported private key.
+
+Not proven: two UIDs on the real binaries (a key owned by another UID stands in), and a deployed host. Evidence tier: advisory.
