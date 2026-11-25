@@ -2401,6 +2401,7 @@ fn relay_to(proxy: SocketAddr, slots: u32) -> fastenv::relay::Pairs {
             port: proxy.port(),
         },
         slots,
+        max_connections: None,
         max_buffer_bytes: 65536,
         health_paths: vec![],
     }];

@@ -281,6 +281,21 @@ impl Vendor {
         ledger: Option<(Arc<Ledger>, String)>,
         defeat: relay::Defeat,
     ) -> Vendor {
+        Vendor::build(tag, to, slots, resolver, ttl_ms, ledger, defeat, false)
+    }
+
+    /// [`Vendor::with`], with `reuse` saying the agent reuses its pairs.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        tag: &str,
+        to: Target,
+        slots: u32,
+        resolver: Arc<FixedResolver>,
+        ttl_ms: u64,
+        ledger: Option<(Arc<Ledger>, String)>,
+        defeat: relay::Defeat,
+        reuse: bool,
+    ) -> Vendor {
         let tmp = tmpdir(tag);
         let port = free_port();
         let decl = Declared {
@@ -290,6 +305,7 @@ impl Vendor {
             listen_port: Some(port),
             to,
             slots,
+            max_connections: None,
             max_buffer_bytes: 64 << 10,
             health_paths: vec![],
         };
@@ -307,6 +323,9 @@ impl Vendor {
         }
         .open()
         .expect("setup");
+        if reuse {
+            pairs.reuse_pairs();
+        }
         pairs.relay.start().expect("start");
         let ends = std::mem::take(&mut pairs.job_ends);
         let agent = start_relay_agent(&ends, &pairs.agent).expect("start the agent");
@@ -494,6 +513,51 @@ fn ledger(dir: &std::path::Path) -> Arc<Ledger> {
 
 // ---- the cases ---------------------------------------------------------------
 
+/// Under an agent that reuses its pairs one CONNECT pair carries tunnel after
+/// tunnel: a carried one, a refused one and one that ran into its idle bound
+/// each leave it free for the next.
+#[test]
+fn a_reused_pair_carries_tunnel_after_tunnel() {
+    let fixture = TlsFixture::start(ALLOWED);
+    let resolver = Arc::new(FixedResolver::new());
+    resolver.route(ALLOWED, vec![fixture.addr]);
+    let v = Vendor::build(
+        "reused",
+        connect_target(&[ALLOWED], 1 << 20, 500),
+        1,
+        resolver,
+        60_000,
+        None,
+        relay::Defeat::None,
+        true,
+    );
+    let authority = format!("{ALLOWED}:443");
+    for n in 0..3 {
+        let (tunnel, head) = connect(v.proxy, &authority);
+        assert!(head.starts_with("HTTP/1.1 200"), "tunnel {n}: {head}");
+        let mut tls = tls_over(tunnel, ALLOWED, &fixture.cert);
+        assert!(ping(&mut tls, "hello").contains("hello"), "tunnel {n}");
+        drop(tls);
+        let (mut refused, head) = connect(v.proxy, "other.example.test:443");
+        assert_eq!(
+            refusal_of(&head).as_deref(),
+            Some(relay::CONNECT_HOST_NOT_DECLARED),
+            "{head}"
+        );
+        assert!(read_to_eof(&mut refused, Duration::from_secs(5)));
+        let (mut idle, head) = connect(v.proxy, &authority);
+        assert!(head.starts_with("HTTP/1.1 200"), "idle {n}: {head}");
+        assert!(read_to_eof(&mut idle, Duration::from_secs(5)));
+    }
+    let ends = v.wait_ends(6);
+    assert_eq!(ends.get(relay::TUNNEL_IDLE), Some(&3), "{ends:?}");
+    assert_eq!(ends.get(relay::TUNNEL_PEER_CLOSED), Some(&3), "{ends:?}");
+    assert_eq!(
+        v.pairs.relay.stats().reasons.get(relay::SLOTS_EXHAUSTED),
+        None
+    );
+}
+
 /// An allowlisted `host:443` is tunnelled to a loopback TLS fixture holding a
 /// certificate for that name, through the agent's in-job proxy port, and the
 /// tunnel is charged to the grant's ledger while the relay lives.
@@ -640,6 +704,7 @@ fn an_unlisted_host_a_non_443_port_an_ip_literal_and_a_bare_http_request_are_ref
         listen_port: Some(free_port()),
         to: connect_target(&[UNLISTED], 1 << 20, 10_000),
         slots: 1,
+        max_connections: None,
         max_buffer_bytes: 64 << 10,
         health_paths: vec![],
     }])

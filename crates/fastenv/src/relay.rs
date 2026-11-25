@@ -21,8 +21,11 @@
 //     setup no descriptor is created for the job and none is sent to it: this
 //     module never calls `sendmsg` with `SCM_RIGHTS`, so there is no payload
 //     relay descriptor and no control descriptor to leak. A slot is spent when
-//     it closes, so the number of connections is bounded by construction and
-//     not by a counter the job could race.
+//     it closes, unless the job's agent speaks wire version 2: then each side
+//     ends a connection in band and the pair carries the next one
+//     (`relay_stream.rs`). Either way the number of connections at once is
+//     bounded by construction and not by a counter the job could race, and an
+//     endpoint's `max_connections` bounds how many it carries in all.
 //   - **Immutable endpoint IDs.** A slot is bound at setup to exactly one
 //     operator-declared endpoint, and the endpoint's id is the digest of the
 //     incarnation and that declaration. The open frame the job writes names
@@ -86,7 +89,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -103,9 +106,19 @@ use crate::quota::admission::{Class as ResClass, Kind, Ledger, ReserveRequest, R
 /// the workload itself never holds a relay descriptor, only the agent does.
 pub const RELAY_FD_BASE: RawFd = 10;
 
-/// How many TCP connections one incarnation's whole relay may ever carry. One
-/// setup-time socketpair each, so this is also the descriptor and thread bound.
+/// How many TCP connections one incarnation's whole relay may carry at once.
+/// One setup-time socketpair each, so this is also the descriptor and thread
+/// bound.
 pub const MAX_SLOTS_PER_GRANT: u32 = 64;
+
+/// The version of the relay wire protocol that frames a stream connection and
+/// reuses its pair. An agent table that names no version is version 1: raw
+/// bytes, and a pair is spent when its connection closes.
+pub const PAIR_REUSE_WIRE: u8 = 2;
+
+/// How long a new connection waits for a pair of a reused endpoint to come
+/// free before it is refused `slots-exhausted`.
+pub const SLOT_WAIT: Duration = Duration::from_secs(5);
 
 /// How many endpoints one incarnation may be granted, its health endpoint
 /// included.
@@ -140,6 +153,8 @@ pub const ENDPOINT_NOT_GRANTED: &str = "endpoint-not-granted";
 pub const ENDPOINT_MISMATCH: &str = "endpoint-mismatch";
 pub const CALLER_DESTINATION_REFUSED: &str = "caller-destination-refused";
 pub const SLOTS_EXHAUSTED: &str = "slots-exhausted";
+pub const CONNECTIONS_EXHAUSTED: &str = "connections-exhausted";
+pub const CONNECTION_LIMIT_OUT_OF_RANGE: &str = "connection-limit-out-of-range";
 pub const RELAY_EXPIRED: &str = "relay-expired";
 pub const RELAY_REVOKED: &str = "relay-revoked";
 pub const RELAY_CLOSED: &str = "relay-closed";
@@ -434,10 +449,16 @@ pub struct Declared {
     #[serde(default)]
     pub listen_port: Option<u16>,
     pub to: Target,
-    /// How many TCP connections this endpoint ever carries. A
-    /// `datagram_ingress` endpoint reuses its pairs, so this is the pairs
-    /// themselves and equals its target's `max_flows`.
+    /// The endpoint's setup-time pairs: how many TCP connections it carries at
+    /// once, or in all under an agent that cannot reuse a pair. A
+    /// `datagram_ingress` endpoint has one for each flow, so this equals its
+    /// target's `max_flows`.
     pub slots: u32,
+    /// Stream classes other than `health`: how many connections the endpoint
+    /// carries in all. The next one is refused `connections-exhausted`. Absent
+    /// is no such bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u64>,
     /// The per-direction relay buffer. Charged twice: once each way.
     pub max_buffer_bytes: u64,
     /// `health` only: the exact paths an `http` readiness probe may ask for.
@@ -629,6 +650,27 @@ impl Declared {
                 TOO_MANY_SLOTS,
                 &format!("slots is 1 to {MAX_SLOTS_PER_GRANT}, not {}", self.slots),
             ));
+        }
+        if let Some(max) = self.max_connections {
+            if matches!(
+                self.class,
+                Class::Health | Class::Datagram | Class::DatagramIngress
+            ) {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    &format!(
+                        "max_connections bounds a stream endpoint's connections, and class {} \
+                         takes none",
+                        self.class.name()
+                    ),
+                ));
+            }
+            if max == 0 {
+                return Err(at(
+                    CONNECTION_LIMIT_OUT_OF_RANGE,
+                    "max_connections is at least 1; leave it out for no bound",
+                ));
+            }
         }
         if !(MIN_BUFFER_BYTES..=MAX_BUFFER_BYTES).contains(&self.max_buffer_bytes) {
             return Err(at(
@@ -1587,6 +1629,19 @@ fn read_some(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n as usize)
 }
 
+/// Read what is there into `buf` once something is, by `deadline`.
+fn read_some_by(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        if poll_in(fd, left)? {
+            return read_some(fd, buf);
+        }
+    }
+}
+
 fn write_some(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
     // SAFETY: a write from a valid slice.
     let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
@@ -1601,7 +1656,12 @@ fn write_some(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
 /// Read one HTTP request head off a slot: everything up to and including the
 /// blank line, within `timeout` and [`MAX_FRAME_BYTES`]. Returns the head and
 /// any bytes the client sent after it, which are the tunnel's first bytes.
-fn read_connect_head(fd: RawFd, timeout: Duration) -> Result<(Vec<u8>, Vec<u8>), Refusal> {
+/// `read` fills a buffer from the slot by the deadline; `Ok(0)` is the client
+/// sending no more.
+fn read_connect_head(
+    mut read: impl FnMut(&mut [u8], Instant) -> io::Result<usize>,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), Refusal> {
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
@@ -1616,25 +1676,8 @@ fn read_connect_head(fd: RawFd, timeout: Duration) -> Result<(Vec<u8>, Vec<u8>),
                 &format!("the request head is longer than {MAX_FRAME_BYTES} bytes"),
             ));
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(refuse(
-                CONNECT_REQUEST_MALFORMED,
-                "no complete request head arrived in time",
-            ));
-        }
-        match poll_in(fd, left) {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(e) => {
-                return Err(refuse(
-                    CONNECT_REQUEST_MALFORMED,
-                    &format!("the slot failed: {e}"),
-                ))
-            }
-        }
         let room = (MAX_FRAME_BYTES - buf.len()).min(chunk.len());
-        match read_some(fd, &mut chunk[..room]) {
+        match read(&mut chunk[..room], deadline) {
             Ok(0) => {
                 return Err(refuse(
                     CONNECT_REQUEST_MALFORMED,
@@ -1642,6 +1685,12 @@ fn read_connect_head(fd: RawFd, timeout: Duration) -> Result<(Vec<u8>, Vec<u8>),
                 ))
             }
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                return Err(refuse(
+                    CONNECT_REQUEST_MALFORMED,
+                    "no complete request head arrived in time",
+                ))
+            }
             Err(e) => {
                 return Err(refuse(
                     CONNECT_REQUEST_MALFORMED,
@@ -1884,6 +1933,10 @@ pub enum Defeat {
     /// connection then lands in the job's own egress listener and is carried
     /// out to that endpoint's host destination.
     SkipJobPortCheck,
+    /// Hand a reused pair back as soon as this side's connection stops
+    /// sending, before the agent's `END`. The next connection on that pair
+    /// then reads what the job still sends for the earlier one.
+    ReturnBeforeEnd,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1951,6 +2004,11 @@ pub struct AgentEndpoint {
 #[serde(deny_unknown_fields)]
 pub struct AgentSpec {
     pub endpoints: Vec<AgentEndpoint>,
+    /// [`PAIR_REUSE_WIRE`] when the agent frames stream connections and reuses
+    /// their pairs. Absent for an agent that does not, so its `--relay`
+    /// argument is the bytes it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<u8>,
 }
 
 impl AgentSpec {
@@ -1969,7 +2027,14 @@ impl AgentSpec {
     }
 
     pub fn parse(s: &str) -> Result<AgentSpec, String> {
-        serde_json::from_str(s).map_err(|e| format!("--relay is not a relay table: {e}"))
+        let spec: AgentSpec =
+            serde_json::from_str(s).map_err(|e| format!("--relay is not a relay table: {e}"))?;
+        match spec.wire {
+            None | Some(PAIR_REUSE_WIRE) => Ok(spec),
+            Some(v) => Err(format!(
+                "--relay names wire version {v}, and this agent speaks {PAIR_REUSE_WIRE}"
+            )),
+        }
     }
 }
 
@@ -1985,16 +2050,32 @@ pub struct Pairs {
     pub relay: Relay,
 }
 
+impl Pairs {
+    /// Frame this relay's stream connections and reuse their pairs, on both
+    /// halves. Only for a launcher that lists `relay-pair-reuse`, and only
+    /// before [`Relay::start`]: an older agent carries raw bytes and stops
+    /// after one connection.
+    pub fn reuse_pairs(&mut self) {
+        self.agent.wire = Some(PAIR_REUSE_WIRE);
+        self.relay.inner.reuse_pairs.store(true, Ordering::SeqCst);
+    }
+}
+
 struct SlotState {
     /// The daemon's end, held for the whole life of the relay. It is never
     /// handed to anything that could close it, because a descriptor number
     /// that has been freed can come to mean another socket, and a later
     /// `shutdown` of the number would then reach a stranger.
     fd: OwnedFd,
-    /// Taken by the one server thread that serves this slot. A slot is single
-    /// use, so this is set once and never cleared, except for a probe slot
+    /// Held by the one thread that serves this slot's connection. Cleared only
+    /// when a reused pair comes free (`Relay::release`), and for a probe slot
     /// whose open found nothing accepting in the job (`Relay::give_back`).
     used: AtomicBool,
+    /// A reused pair that broke: it never carries another connection.
+    spent: AtomicBool,
+    /// [`Defeat::ReturnBeforeEnd`]: handed back in the middle of a connection.
+    #[cfg(debug_assertions)]
+    dirty: AtomicBool,
     /// True only while this pair is actually carrying bytes. `revoke` shuts
     /// down exactly these, so a pair in flight ends and a slot still waiting
     /// for its open is left able to answer that open with its reason.
@@ -2005,6 +2086,8 @@ struct EndpointState {
     id: EndpointId,
     declared: Declared,
     slots: Vec<SlotState>,
+    /// Connections counted against `max_connections`.
+    claimed: AtomicU64,
 }
 
 /// What a relay has done, for an operator and for a test.
@@ -2019,6 +2102,8 @@ pub struct Stats {
     pub reasons: BTreeMap<String, u64>,
     /// Every destination a pair actually connected to.
     pub connected: BTreeSet<String>,
+    /// Connections carried by each stream endpoint, by name.
+    pub connections: BTreeMap<String, u64>,
     /// How each vendor CONNECT tunnel ended, with how often.
     pub tunnel_ends: BTreeMap<String, u64>,
     /// How each datagram flow ended, with how often.
@@ -2047,6 +2132,10 @@ struct Inner {
     /// The job's agent keeps a probe pair whose connect found nothing accepting open for the next
     /// probe, so the daemon may give that slot back (`Relay::reuse_refused_probes`).
     reuse_refused_probes: AtomicBool,
+    /// The agent speaks [`PAIR_REUSE_WIRE`] (`Pairs::reuse_pairs`).
+    reuse_pairs: AtomicBool,
+    /// Signalled when a reused pair comes free or is spent.
+    freed: (Mutex<()>, Condvar),
     closed: AtomicBool,
     stats: Mutex<Stats>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -2077,6 +2166,38 @@ impl std::fmt::Debug for Relay {
             .field("revoked", &self.inner.revoked.load(Ordering::SeqCst))
             .field("closed", &self.inner.closed.load(Ordering::SeqCst))
             .finish()
+    }
+}
+
+/// One connection counted against its endpoint's `max_connections`.
+struct Claim {
+    relay: Relay,
+    e: usize,
+    kept: bool,
+}
+
+impl Claim {
+    /// The connection opened: it stays counted, and the stats say so.
+    fn keep(mut self) {
+        self.kept = true;
+        let name = self.relay.inner.endpoints[self.e].declared.name.clone();
+        let mut g = self
+            .relay
+            .inner
+            .stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *g.connections.entry(name).or_default() += 1;
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.relay.inner.endpoints[self.e]
+                .claimed
+                .fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -2199,6 +2320,9 @@ impl Setup {
                         slots.push(SlotState {
                             fd: daemon,
                             used: AtomicBool::new(false),
+                            spent: AtomicBool::new(false),
+                            #[cfg(debug_assertions)]
+                            dirty: AtomicBool::new(false),
                             live: AtomicBool::new(false),
                         });
                     }
@@ -2244,6 +2368,7 @@ impl Setup {
                 id,
                 declared: d.clone(),
                 slots,
+                claimed: AtomicU64::new(0),
             });
         }
         let mut h = Sha256::new();
@@ -2269,6 +2394,8 @@ impl Setup {
                     revoked: AtomicBool::new(false),
                     fenced: AtomicBool::new(false),
                     reuse_refused_probes: AtomicBool::new(false),
+                    reuse_pairs: AtomicBool::new(false),
+                    freed: (Mutex::new(()), Condvar::new()),
                     closed: AtomicBool::new(false),
                     stats: Mutex::new(Stats::default()),
                     threads: Mutex::new(Vec::new()),
@@ -2505,6 +2632,107 @@ impl Relay {
         }
     }
 
+    /// True when endpoint `e`'s pairs are framed and reused.
+    fn reuses(&self, e: usize) -> bool {
+        self.inner.reuse_pairs.load(Ordering::SeqCst)
+            && !matches!(
+                self.inner.endpoints[e].declared.class,
+                Class::Datagram | Class::DatagramIngress
+            )
+    }
+
+    /// A reused pair's connection ended in band: the pair is free.
+    fn release(&self, e: usize, s: usize) {
+        self.mark_live(e, s, false);
+        self.inner.endpoints[e].slots[s]
+            .used
+            .store(false, Ordering::SeqCst);
+        self.wake_waiters();
+    }
+
+    /// A reused pair broke, or its agent side sent what cannot be answered:
+    /// shut it down for good. No other pair is touched.
+    fn spend(&self, e: usize, s: usize) {
+        let slot = &self.inner.endpoints[e].slots[s];
+        slot.spent.store(true, Ordering::SeqCst);
+        slot.used.store(true, Ordering::SeqCst);
+        slot.live.store(false, Ordering::SeqCst);
+        // SAFETY: a shutdown of a descriptor this relay owns for its whole
+        // life, so the number cannot mean another socket.
+        unsafe { libc::shutdown(slot.fd.as_raw_fd(), libc::SHUT_RDWR) };
+        self.wake_waiters();
+    }
+
+    /// Free the pair if its connection ended in band, and spend it otherwise.
+    fn settle(&self, e: usize, s: usize, clean: bool) {
+        if clean {
+            self.release(e, s);
+        } else {
+            self.spend(e, s);
+        }
+    }
+
+    fn wake_waiters(&self) {
+        let _held = self.inner.freed.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.inner.freed.1.notify_all();
+    }
+
+    /// Claim a free pair of a reused endpoint, waiting up to [`SLOT_WAIT`]
+    /// while every one is busy. `None` when none came free, when every pair is
+    /// spent, or when the relay is closed or revoked.
+    fn wait_for_pair(&self, e: usize) -> Option<(usize, RawFd)> {
+        let deadline = Instant::now() + SLOT_WAIT;
+        let slots = &self.inner.endpoints[e].slots;
+        loop {
+            let held = self.inner.freed.0.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(got) = (0..slots.len()).find_map(|s| self.take(e, s).map(|fd| (s, fd))) {
+                return Some(got);
+            }
+            if slots.iter().all(|s| s.spent.load(Ordering::SeqCst))
+                || self.inner.closed.load(Ordering::SeqCst)
+                || self.inner.revoked.load(Ordering::SeqCst)
+                || Instant::now() >= deadline
+            {
+                return None;
+            }
+            // The tick bounds how long a close or a revocation goes unseen.
+            drop(
+                self.inner
+                    .freed
+                    .1
+                    .wait_timeout(held, Duration::from_millis(20))
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        }
+    }
+
+    /// Count one connection against endpoint `e`'s `max_connections`. The claim
+    /// is given back unless the connection opens ([`Claim::keep`]).
+    fn claim_connection(&self, e: usize) -> Result<Claim, Refusal> {
+        let ep = &self.inner.endpoints[e];
+        let max = ep.declared.max_connections.unwrap_or(u64::MAX);
+        if ep
+            .claimed
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then(|| n + 1)
+            })
+            .is_err()
+        {
+            return Err(refuse(
+                CONNECTIONS_EXHAUSTED,
+                &format!(
+                    "endpoint {:?} carries at most {max} connections and has carried them",
+                    ep.declared.name
+                ),
+            ));
+        }
+        Ok(Claim {
+            relay: self.clone(),
+            e,
+            kept: false,
+        })
+    }
+
     /// True when a revocation landed while a pair was past admission and not
     /// yet live, so `revoke` did not shut it. Read only after the slot is
     /// marked live.
@@ -2660,6 +2888,13 @@ impl Relay {
         let Some(raw) = self.take(e, s) else {
             return;
         };
+        // A reused pair serves one connection after another until it breaks.
+        while self.serve_egress_open(e, s, raw) {}
+    }
+
+    /// Wait for one open on an egress slot and serve it. True when the pair is
+    /// free again and waits for another open, which only a reused one is.
+    fn serve_egress_open(&self, e: usize, s: usize, raw: RawFd) -> bool {
         // The job may call out at any time in its life, so the wait for its
         // open has no deadline of its own: it ticks until the open's first
         // byte is readable, or the relay is closed. Revocation and expiry are
@@ -2670,46 +2905,65 @@ impl Relay {
                 Ok(true) => break,
                 Ok(false) => {
                     if self.inner.closed.load(Ordering::SeqCst) {
-                        return;
+                        return false;
                     }
                 }
                 Err(_) => {
                     self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
-                    return;
+                    return false;
                 }
             }
         }
         let open: Open = match read_frame(raw, FRAME_TIMEOUT) {
             Ok(Some(o)) => o,
-            // The agent closed without opening, or died: the job has no
-            // network through this slot and nothing is invented for it.
-            Ok(None) => {
+            // The agent closed without opening, died, or sent what is not an
+            // open: the job has no network through this slot and nothing is
+            // invented for it.
+            Ok(None) | Err(_) => {
                 self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
-                return;
-            }
-            Err(_) => {
-                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
-                return;
+                if self.reuses(e) {
+                    self.spend(e, s);
+                }
+                return false;
             }
         };
         if self.inner.endpoints[e].declared.class == Class::VendorConnect {
-            self.serve_connect_slot(e, s, raw, &open);
-            return;
+            return self.serve_connect_slot(e, s, raw, &open);
         }
         if self.inner.endpoints[e].declared.class == Class::Datagram {
             self.serve_datagram_slot(e, s, raw, &open);
-            return;
+            return false;
         }
-        match self.authorize_egress(e, &open) {
-            Ok(to) => {
+        let admitted = self
+            .authorize_egress(e, &open)
+            .and_then(|to| Ok((to, self.claim_connection(e)?)));
+        match admitted {
+            Ok((to, claim)) => {
                 let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
-                self.connect_and_pump(e, s, raw, to, cap);
+                self.connect_and_pump(e, s, raw, to, cap, claim)
             }
-            Err(r) => {
-                self.note_refusal(&r);
-                let _ = write_frame(raw, &Reply::refused(r));
-            }
+            Err(r) => self.refuse_open(e, s, raw, &open, r),
         }
+    }
+
+    /// Answer a refused open. A reused pair carried nothing and takes the next
+    /// open, unless the frame itself was at fault: then it is spent.
+    fn refuse_open(&self, e: usize, s: usize, raw: RawFd, open: &Open, r: Refusal) -> bool {
+        self.note_refusal(&r);
+        let at_fault = open.names_a_destination()
+            || matches!(
+                reason_of(&r),
+                Some(ENDPOINT_MISMATCH) | Some(CLASS_FLOW_MISMATCH)
+            );
+        let answered = write_frame(raw, &Reply::refused(r)).is_ok();
+        if !self.reuses(e) {
+            return false;
+        }
+        if at_fault || !answered {
+            self.spend(e, s);
+            return false;
+        }
+        true
     }
 
     /// Everything that must hold before a byte leaves the host, in the order
@@ -2775,14 +3029,10 @@ impl Relay {
     /// carries the tunnel inside its bounds. A refusal is an HTTP 403 whose
     /// `X-Fastenv-Refusal` header and body name the reason. Nothing falls
     /// back: no other host, port or path is tried.
-    fn serve_connect_slot(&self, e: usize, s: usize, raw: RawFd, open: &Open) {
+    fn serve_connect_slot(&self, e: usize, s: usize, raw: RawFd, open: &Open) -> bool {
         let at = match self.authorize_frame(e, open) {
             Ok(at) => at,
-            Err(r) => {
-                self.note_refusal(&r);
-                let _ = write_frame(raw, &Reply::refused(r));
-                return;
-            }
+            Err(r) => return self.refuse_open(e, s, raw, open, r),
         };
         let d = self.inner.endpoints[at].declared.clone();
         let Target::Connect {
@@ -2795,46 +3045,55 @@ impl Relay {
                 CLASS_FLOW_MISMATCH,
                 &format!("endpoint {:?} is not a CONNECT endpoint", d.name),
             );
-            self.note_refusal(&r);
-            let _ = write_frame(raw, &Reply::refused(r));
-            return;
+            return self.refuse_open(e, s, raw, open, r);
+        };
+        let reused = self.reuses(e);
+        // Leave the pair as a failed write or read found it: spent.
+        let broken = || {
+            if reused {
+                self.spend(e, s);
+            }
+            false
         };
         // The frame is admitted. What follows on the slot is the client's
         // HTTP, and every answer from here is HTTP too.
         if write_frame(raw, &Reply::ok()).is_err() {
-            return;
+            return broken();
         }
-        let (head, early) = match read_connect_head(raw, FRAME_TIMEOUT) {
+        let mut incoming = stream::Incoming::default();
+        let head = read_connect_head(
+            |buf, deadline| {
+                if reused {
+                    incoming.read_by(raw, buf, deadline)
+                } else {
+                    read_some_by(raw, buf, deadline)
+                }
+            },
+            FRAME_TIMEOUT,
+        );
+        let (head, early) = match head {
             Ok(v) => v,
-            Err(r) => {
-                self.refuse_connect(raw, &r);
-                return;
-            }
+            Err(r) => return self.refuse_connect(e, s, raw, incoming, &r),
         };
         let host = match self.admit_connect(&head, hosts) {
             Ok(h) => h,
-            Err(r) => {
-                self.refuse_connect(raw, &r);
-                return;
-            }
+            Err(r) => return self.refuse_connect(e, s, raw, incoming, &r),
         };
         // The request may have waited: the grant is checked again before any
         // byte leaves the host.
-        if let Err(r) = self.admit() {
-            self.refuse_connect(raw, &r);
-            return;
-        }
+        let claim = match self.admit().and_then(|()| self.claim_connection(at)) {
+            Ok(c) => c,
+            Err(r) => return self.refuse_connect(e, s, raw, incoming, &r),
+        };
         let to = match self.inner.resolver.resolve(&host, CONNECT_PORT) {
             Ok(got) if !got.is_empty() => got[0],
             Ok(_) => {
                 let r = refuse(DNS_UNRESOLVED, &format!("{host:?} resolves to nothing"));
-                self.refuse_connect(raw, &r);
-                return;
+                return self.refuse_connect(e, s, raw, incoming, &r);
             }
             Err(err) => {
                 let r = refuse(DNS_UNRESOLVED, &format!("{host:?} does not resolve: {err}"));
-                self.refuse_connect(raw, &r);
-                return;
+                return self.refuse_connect(e, s, raw, incoming, &r);
             }
         };
         let mut stream = match TcpStream::connect_timeout(&to, CONNECT_TIMEOUT) {
@@ -2844,16 +3103,17 @@ impl Relay {
                     DESTINATION_UNREACHABLE,
                     &format!("{host}:{CONNECT_PORT} at {to} did not accept: {err}"),
                 );
-                self.refuse_connect(raw, &r);
-                return;
+                return self.refuse_connect(e, s, raw, incoming, &r);
             }
         };
-        if write_all(raw, b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
-            return;
+        const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+        if !reused && write_all(raw, ESTABLISHED).is_err() {
+            return false;
         }
         if !early.is_empty() && io::Write::write_all(&mut stream, &early).is_err() {
-            return;
+            return broken();
         }
+        claim.keep();
         self.note_open(&format!("{host}:{CONNECT_PORT}"));
         self.mark_live(e, s, true);
         let me = self.clone();
@@ -2876,12 +3136,28 @@ impl Relay {
             stop: &stop,
         };
         let peer = stream.into_raw_fd();
-        let (mut carried, ended) =
-            pump_with(raw, peer, d.max_buffer_bytes as usize, Some(&bound)).unwrap_or_default();
+        let cap = d.max_buffer_bytes as usize;
+        let (mut carried, ended, clean) = if reused {
+            let done = stream::carry(
+                raw,
+                Some(peer),
+                cap,
+                stream::Carry {
+                    incoming,
+                    first: ESTABLISHED.to_vec(),
+                    bound: Some(&bound),
+                    ..stream::Carry::default()
+                },
+            );
+            (done.carried, done.ended, done.clean)
+        } else {
+            let (carried, ended) = pump_with(raw, peer, cap, Some(&bound)).unwrap_or_default();
+            (carried, ended, false)
+        };
         carried.to_destination += early.len() as u64;
         // SAFETY: a descriptor this function took ownership of.
         unsafe { libc::close(peer) };
-        if ended.is_some() {
+        if !reused && ended.is_some() {
             // The relay ended the tunnel, so the job's end must see it end:
             // a shutdown of a descriptor this relay owns for its whole life.
             // SAFETY: as above.
@@ -2889,10 +3165,16 @@ impl Relay {
         }
         self.mark_live(e, s, false);
         self.note_closed(carried);
-        let mut g = self.inner.stats.lock().unwrap_or_else(|p| p.into_inner());
-        *g.tunnel_ends
-            .entry(ended.unwrap_or(TUNNEL_PEER_CLOSED).to_owned())
-            .or_default() += 1;
+        {
+            let mut g = self.inner.stats.lock().unwrap_or_else(|p| p.into_inner());
+            *g.tunnel_ends
+                .entry(ended.unwrap_or(TUNNEL_PEER_CLOSED).to_owned())
+                .or_default() += 1;
+        }
+        if reused {
+            self.settle(e, s, clean);
+        }
+        clean
     }
 
     /// Admit one CONNECT request head against the endpoint's declared hosts.
@@ -2916,27 +3198,67 @@ impl Relay {
         Ok(target)
     }
 
-    /// Answer a refused CONNECT on the slot, by name, and end the slot. Not a
-    /// fallback: the client learns why and nothing else is tried.
-    fn refuse_connect(&self, raw: RawFd, r: &Refusal) {
+    /// Answer a refused CONNECT on the slot, by name, and end the connection.
+    /// Not a fallback: the client learns why and nothing else is tried. True
+    /// when the pair is reused and free again.
+    fn refuse_connect(
+        &self,
+        e: usize,
+        s: usize,
+        raw: RawFd,
+        incoming: stream::Incoming,
+        r: &Refusal,
+    ) -> bool {
         self.note_refusal(r);
+        if self.reuses(e) {
+            let done = stream::carry(
+                raw,
+                None,
+                MAX_FRAME_BYTES,
+                stream::Carry {
+                    incoming,
+                    first: connect_refusal_response(r),
+                    drain: Some(FRAME_TIMEOUT),
+                    ..stream::Carry::default()
+                },
+            );
+            self.settle(e, s, done.clean);
+            return done.clean;
+        }
         let _ = write_all(raw, &connect_refusal_response(r));
         // SAFETY: a shutdown of a descriptor this relay owns for its whole
         // life, so the number cannot mean another socket.
         unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+        false
     }
 
-    fn connect_and_pump(&self, e: usize, s: usize, slot: RawFd, to: SocketAddr, cap: usize) {
+    /// Connect to the declared destination and carry one connection. True when
+    /// the pair is reused and free again.
+    fn connect_and_pump(
+        &self,
+        e: usize,
+        s: usize,
+        slot: RawFd,
+        to: SocketAddr,
+        cap: usize,
+        claim: Claim,
+    ) -> bool {
+        let reused = self.reuses(e);
         let stream = match TcpStream::connect_timeout(&to, CONNECT_TIMEOUT) {
             Ok(s) => s,
-            Err(e) => {
+            Err(e_) => {
                 let r = refuse(
                     DESTINATION_UNREACHABLE,
-                    &format!("the declared destination {to} did not accept: {e}"),
+                    &format!("the declared destination {to} did not accept: {e_}"),
                 );
                 self.note_refusal(&r);
-                let _ = write_frame(slot, &Reply::refused(r));
-                return;
+                if write_frame(slot, &Reply::refused(r)).is_ok() {
+                    return reused;
+                }
+                if reused {
+                    self.spend(e, s);
+                }
+                return false;
             }
         };
         // Live before the revocation is read again: a revoke that lands from
@@ -2951,27 +3273,46 @@ impl Relay {
             );
             self.note_refusal(&r);
             let _ = write_frame(slot, &Reply::refused(r));
-            // SAFETY: a shutdown of a descriptor this relay owns for its whole
-            // life, so the number cannot mean another socket.
-            unsafe { libc::shutdown(slot, libc::SHUT_RDWR) };
-            return;
+            if reused {
+                self.spend(e, s);
+            } else {
+                // SAFETY: a shutdown of a descriptor this relay owns for its
+                // whole life, so the number cannot mean another socket.
+                unsafe { libc::shutdown(slot, libc::SHUT_RDWR) };
+            }
+            return false;
         }
         if write_frame(slot, &Reply::ok()).is_err() {
             self.mark_live(e, s, false);
-            return;
+            if reused {
+                self.spend(e, s);
+            }
+            return false;
         }
+        claim.keep();
         self.note_open(&to.to_string());
         let peer = stream.into_raw_fd();
-        let carried = pump(slot, peer, cap).unwrap_or_default();
+        let (carried, clean) = if reused {
+            let done = stream::carry(slot, Some(peer), cap, stream::Carry::default());
+            (done.carried, done.clean)
+        } else {
+            (pump(slot, peer, cap).unwrap_or_default(), false)
+        };
         // SAFETY: a descriptor this function took ownership of.
         unsafe { libc::close(peer) };
         self.mark_live(e, s, false);
         self.note_closed(carried);
+        if reused && !clean {
+            self.spend(e, s);
+        }
+        clean
     }
 
-    /// Accept on the declared ingress listener and spend one slot per
-    /// connection. When the slots are gone the connection is closed at once:
-    /// the bound is the pairs made at setup, and nothing grows it.
+    /// Accept on the declared ingress listener and give each connection one
+    /// pair. A reused endpoint whose pairs are all busy holds the connection
+    /// until one comes free, up to [`SLOT_WAIT`]. With none to give the
+    /// connection is closed: the bound is the pairs made at setup, and nothing
+    /// grows it.
     fn serve_ingress(&self, e: usize, listener: TcpListener) {
         let mut next = 0usize;
         loop {
@@ -2982,23 +3323,40 @@ impl Relay {
             if self.inner.closed.load(Ordering::SeqCst) {
                 return;
             }
-            let slot = loop {
-                if next >= self.inner.endpoints[e].slots.len() {
-                    break None;
+            let claim = match self.claim_connection(e) {
+                Ok(c) => c,
+                Err(r) => {
+                    self.note_refusal(&r);
+                    drop(stream);
+                    continue;
                 }
-                let at = next;
-                next += 1;
-                if let Some(fd) = self.take(e, at) {
-                    break Some((at, fd));
+            };
+            let slot = if self.reuses(e) {
+                self.wait_for_pair(e)
+            } else {
+                loop {
+                    if next >= self.inner.endpoints[e].slots.len() {
+                        break None;
+                    }
+                    let at = next;
+                    next += 1;
+                    if let Some(fd) = self.take(e, at) {
+                        break Some((at, fd));
+                    }
                 }
             };
             let Some((at, fd)) = slot else {
                 let r = refuse(
                     SLOTS_EXHAUSTED,
                     &format!(
-                        "endpoint {:?} was granted {} pairs at setup and every one is spent",
+                        "endpoint {:?} was granted {} pairs at setup and every one is {}",
                         self.inner.endpoints[e].declared.name,
-                        self.inner.endpoints[e].slots.len()
+                        self.inner.endpoints[e].slots.len(),
+                        if self.reuses(e) {
+                            "carrying a connection or spent"
+                        } else {
+                            "spent"
+                        }
                     ),
                 );
                 self.note_refusal(&r);
@@ -3008,14 +3366,15 @@ impl Relay {
             let me = self.clone();
             let h = std::thread::Builder::new()
                 .name("fastenv-relay-inbound".to_owned())
-                .spawn(move || me.serve_inbound_pair(e, at, fd, stream));
+                .spawn(move || me.serve_inbound_pair(e, at, fd, stream, claim));
             match h {
-                Ok(h) => self
-                    .inner
-                    .threads
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(h),
+                Ok(h) => {
+                    let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
+                    // A long-lived ingress accepts without end: keep only the
+                    // handles of threads still running.
+                    threads.retain(|t| !t.is_finished());
+                    threads.push(h);
+                }
                 Err(_) => return,
             }
         }
@@ -3023,27 +3382,61 @@ impl Relay {
 
     /// One accepted ingress connection: open the slot toward the agent, which
     /// connects to the job's own loopback port, then carry bytes.
-    fn serve_inbound_pair(&self, e: usize, at: usize, raw: RawFd, stream: TcpStream) {
+    fn serve_inbound_pair(&self, e: usize, at: usize, raw: RawFd, stream: TcpStream, claim: Claim) {
+        let reused = self.reuses(e);
+        #[cfg(debug_assertions)]
+        let dirty = self.inner.endpoints[e].slots[at]
+            .dirty
+            .swap(false, Ordering::SeqCst);
+        #[cfg(not(debug_assertions))]
+        let dirty = false;
         if let Err(r) = self.admit() {
             self.note_refusal(&r);
+            if reused {
+                self.release(e, at);
+            }
             return;
         }
+        // A reused pair the agent cannot be asked on, or answers out of step
+        // on, never carries another connection.
+        let spend = || {
+            if reused {
+                self.spend(e, at);
+            }
+        };
         let id = self.inner.endpoints[e].id;
-        if write_frame(raw, &Open::of(&id, 0)).is_err() {
-            self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
-            return;
-        }
-        match read_frame::<Reply>(raw, FRAME_TIMEOUT) {
-            Ok(Some(r)) if r.ok => {}
-            Ok(Some(r)) => {
-                if let Some(refusal) = r.refusal {
-                    self.note_refusal(&refusal);
-                }
+        // A pair handed back early (the defeat) is still in the earlier
+        // connection, so it is carried on with no open.
+        if !dirty {
+            if write_frame(raw, &Open::of(&id, 0)).is_err() {
+                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                spend();
                 return;
             }
-            _ => {
-                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
-                return;
+            match read_frame::<Reply>(raw, FRAME_TIMEOUT) {
+                Ok(Some(r)) if r.ok => {}
+                Ok(Some(r)) => {
+                    let unreachable = r
+                        .refusal
+                        .as_ref()
+                        .is_some_and(|x| reason_of(x) == Some(DESTINATION_UNREACHABLE));
+                    if let Some(refusal) = r.refusal {
+                        self.note_refusal(&refusal);
+                    }
+                    // The agent connected to nothing and waits on a reused
+                    // pair for the next open.
+                    if reused && unreachable {
+                        self.release(e, at);
+                    } else {
+                        spend();
+                    }
+                    return;
+                }
+                _ => {
+                    self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                    spend();
+                    return;
+                }
             }
         }
         // As in `connect_and_pump`: live first, then the revocation read
@@ -3058,17 +3451,45 @@ impl Relay {
             // SAFETY: a shutdown of a descriptor this relay owns for its whole
             // life. The accepted connection is dropped unserved.
             unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+            spend();
             return;
         }
+        claim.keep();
         let name = self.inner.endpoints[e].declared.name.clone();
         self.note_open(&format!("job:{name}"));
         let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
         let peer = stream.into_raw_fd();
-        let carried = pump(raw, peer, cap).unwrap_or_default();
+        let (carried, clean) = if reused {
+            #[cfg(debug_assertions)]
+            let early = !dirty && self.inner.defeat == Defeat::ReturnBeforeEnd;
+            #[cfg(not(debug_assertions))]
+            let early = false;
+            let done = stream::carry(
+                raw,
+                Some(peer),
+                cap,
+                stream::Carry {
+                    return_before_end: early,
+                    ..stream::Carry::default()
+                },
+            );
+            #[cfg(debug_assertions)]
+            if early && done.clean {
+                self.inner.endpoints[e].slots[at]
+                    .dirty
+                    .store(true, Ordering::SeqCst);
+            }
+            (done.carried, done.clean)
+        } else {
+            (pump(raw, peer, cap).unwrap_or_default(), false)
+        };
         // SAFETY: a descriptor this function took ownership of.
         unsafe { libc::close(peer) };
         self.mark_live(e, at, false);
         self.note_closed(carried);
+        if reused {
+            self.settle(e, at, clean);
+        }
     }
 
     /// Probe the job's readiness through a declared health endpoint with an
@@ -3079,9 +3500,9 @@ impl Relay {
         let (e, at, raw) = self.open_probe(name, Some(path), timeout)?;
         self.note_open(&format!("health:{name}{path}"));
         self.mark_live(e, at, true);
-        let status = http_status_line(raw, path, timeout);
-        self.mark_live(e, at, false);
-        self.note_closed(Carried::default());
+        let mut incoming = stream::Incoming::default();
+        let status = http_status_line(raw, self.reuses(e), &mut incoming, path, timeout);
+        self.end_probe(e, at, raw, incoming, timeout, false);
         self.http_readiness(name, path, status)
     }
 
@@ -3098,18 +3519,12 @@ impl Relay {
         // The defeat: the old daemon asked a tcp probe for an HTTP answer.
         #[cfg(debug_assertions)]
         if self.inner.defeat == Defeat::TcpProbeAsHttp {
-            let status = http_status_line(raw, "/", timeout);
-            // SAFETY: a shutdown of a descriptor this relay owns for its life.
-            unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
-            self.mark_live(e, at, false);
-            self.note_closed(Carried::default());
+            let mut incoming = stream::Incoming::default();
+            let status = http_status_line(raw, self.reuses(e), &mut incoming, "/", timeout);
+            self.end_probe(e, at, raw, incoming, timeout, true);
             return self.http_readiness(name, "/", status);
         }
-        // SAFETY: a shutdown of a descriptor this relay owns for its whole
-        // life; the slot is spent, so nothing else reads or writes it.
-        unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
-        self.mark_live(e, at, false);
-        self.note_closed(Carried::default());
+        self.end_probe(e, at, raw, stream::Incoming::default(), timeout, true);
         let port = match self.inner.endpoints[e].declared.to {
             Target::JobPort { port } => port,
             _ => 0,
@@ -3121,6 +3536,41 @@ impl Relay {
             ready: true,
             status_line: format!("tcp: the job accepted a connection on port {port}"),
         })
+    }
+
+    /// End a probe's connection. A reused pair ends it in band and comes free;
+    /// any other pair is spent, and `shutdown` closes it so the job sees its
+    /// client close.
+    fn end_probe(
+        &self,
+        e: usize,
+        at: usize,
+        raw: RawFd,
+        incoming: stream::Incoming,
+        timeout: Duration,
+        shutdown: bool,
+    ) {
+        if self.reuses(e) {
+            let done = stream::carry(
+                raw,
+                None,
+                MAX_FRAME_BYTES,
+                stream::Carry {
+                    incoming,
+                    drain: Some(timeout),
+                    ..stream::Carry::default()
+                },
+            );
+            self.settle(e, at, done.clean);
+        } else {
+            if shutdown {
+                // SAFETY: a shutdown of a descriptor this relay owns for its
+                // whole life; the slot is spent, so nothing else uses it.
+                unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+            }
+            self.mark_live(e, at, false);
+        }
+        self.note_closed(Carried::default());
     }
 
     /// The part every readiness probe shares: the grant, the declared health
@@ -3162,8 +3612,11 @@ impl Relay {
                 return Err(r);
             }
         }
-        let slot = (0..self.inner.endpoints[e].slots.len())
-            .find_map(|s| self.take(e, s).map(|fd| (s, fd)));
+        let slot = if self.reuses(e) {
+            self.wait_for_pair(e)
+        } else {
+            (0..self.inner.endpoints[e].slots.len()).find_map(|s| self.take(e, s).map(|fd| (s, fd)))
+        };
         let Some((at, raw)) = slot else {
             let r = refuse(
                 SLOTS_EXHAUSTED,
@@ -3177,7 +3630,13 @@ impl Relay {
         };
         let mut open = Open::of(&self.inner.endpoints[e].id, 0);
         open.path = path.map(str::to_owned);
+        let spend = || {
+            if self.reuses(e) {
+                self.spend(e, at);
+            }
+        };
         if write_frame(raw, &open).is_err() {
+            spend();
             self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
             let r = refuse(AGENT_GONE, "the relay agent in the job is gone");
             self.note_refusal(&r);
@@ -3194,13 +3653,20 @@ impl Relay {
                 // carried no byte and waits on this pair for the next open, so
                 // the slot is given back rather than spent. A probe of a slow
                 // start then spends no pair until it connects.
-                if named && reason_of(&refusal) == Some(DESTINATION_UNREACHABLE) {
+                let unreachable = named && reason_of(&refusal) == Some(DESTINATION_UNREACHABLE);
+                if self.reuses(e) {
+                    #[cfg(debug_assertions)]
+                    let unreachable =
+                        unreachable && self.inner.defeat != Defeat::RefusedProbeSpendsPair;
+                    self.settle(e, at, unreachable);
+                } else if unreachable {
                     self.give_back(e, at);
                 }
                 self.note_refusal(&refusal);
                 Err(refusal)
             }
             _ => {
+                spend();
                 self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
                 let r = refuse(AGENT_GONE, "the relay agent in the job answered nothing");
                 self.note_refusal(&r);
@@ -3415,9 +3881,16 @@ impl Relay {
         self.inner
             .endpoints
             .iter()
-            .filter(|e| e.declared.name == name)
-            .flat_map(|e| e.slots.iter())
-            .any(|s| !s.used.load(Ordering::SeqCst))
+            .enumerate()
+            .filter(|(_, e)| e.declared.name == name)
+            .any(|(at, e)| {
+                let reused = self.reuses(at);
+                e.slots.iter().any(|s| {
+                    // A reused pair that a server thread holds is not spent.
+                    let gone = if reused { &s.spent } else { &s.used };
+                    !gone.load(Ordering::SeqCst)
+                })
+            })
     }
 
     /// The whole operator table this daemon holds, for a report.
@@ -3427,18 +3900,33 @@ impl Relay {
 }
 
 /// Ask `path` for one HTTP/1.0 answer over a probe pair and read its status
-/// line, within `timeout`.
-fn http_status_line(raw: RawFd, path: &str, timeout: Duration) -> io::Result<String> {
+/// line, within `timeout`. A `framed` pair carries both inside `DATA` frames.
+fn http_status_line(
+    raw: RawFd,
+    framed: bool,
+    incoming: &mut stream::Incoming,
+    path: &str,
+    timeout: Duration,
+) -> io::Result<String> {
     let request = format!(
         "GET {path} HTTP/1.0\r\nHost: localhost\r\nUser-Agent: fastenv-relay\r\n\
          Connection: close\r\n\r\n"
     );
-    write_all(raw, request.as_bytes())?;
+    if framed {
+        stream::send_data(raw, request.as_bytes())?;
+    } else {
+        write_all(raw, request.as_bytes())?;
+    }
     let deadline = Instant::now() + timeout;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while head.len() < 512 {
-        if !read_exact_by(raw, &mut byte, deadline)? {
+        let more = if framed {
+            incoming.read_by(raw, &mut byte, deadline)? > 0
+        } else {
+            read_exact_by(raw, &mut byte, deadline)?
+        };
+        if !more {
             break;
         }
         if byte[0] == b'\n' {
@@ -3549,6 +4037,7 @@ pub mod agent {
 
     /// Serve the table until every endpoint is done. Returns the exit code.
     pub fn run(spec: &AgentSpec) -> i32 {
+        let reuse = spec.wire == Some(PAIR_REUSE_WIRE);
         let mut handles = Vec::new();
         for e in &spec.endpoints {
             match e.class.direction() {
@@ -3566,7 +4055,7 @@ pub mod agent {
                     let e = e.clone();
                     match std::thread::Builder::new()
                         .name("relay-agent-listen".to_owned())
-                        .spawn(move || listen(&e))
+                        .spawn(move || listen(&e, reuse))
                     {
                         Ok(h) => handles.push(h),
                         Err(_) => return 1,
@@ -3591,7 +4080,7 @@ pub mod agent {
                         let e = e.clone();
                         match std::thread::Builder::new()
                             .name("relay-agent-inbound".to_owned())
-                            .spawn(move || inbound(&e, e.first_fd + s as RawFd))
+                            .spawn(move || inbound(&e, e.first_fd + s as RawFd, reuse))
                         {
                             Ok(h) => handles.push(h),
                             Err(_) => return 1,
@@ -3606,11 +4095,44 @@ pub mod agent {
         0
     }
 
-    /// Listen on the endpoint's declared loopback port inside the job, and
-    /// spend one setup-time slot per accepted connection. When the slots are
-    /// gone the connection is closed at once: there is no new descriptor to
-    /// make and nothing to grow.
-    fn listen(e: &AgentEndpoint) {
+    /// One pair of an egress endpoint, as the agent holds it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PairState {
+        Free,
+        Busy,
+        Spent,
+    }
+
+    /// The pairs of one egress endpoint, and the signal that one changed.
+    type Pool = Arc<(Mutex<Vec<PairState>>, Condvar)>;
+
+    /// The next pair for a new connection. Without reuse a pair is taken once.
+    /// With it a connection waits up to [`SLOT_WAIT`] for a busy pair.
+    fn take_pair(pool: &Pool, reuse: bool) -> Option<usize> {
+        let deadline = Instant::now() + SLOT_WAIT;
+        let mut pairs = pool.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(i) = pairs.iter().position(|p| *p == PairState::Free) {
+                pairs[i] = PairState::Busy;
+                return Some(i);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !reuse || left.is_zero() || pairs.iter().all(|p| *p == PairState::Spent) {
+                return None;
+            }
+            pairs = pool
+                .1
+                .wait_timeout(pairs, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// Listen on the endpoint's declared loopback port inside the job, and give
+    /// each accepted connection one setup-time pair. With none to give the
+    /// connection is closed: there is no new descriptor to make and nothing to
+    /// grow.
+    fn listen(e: &AgentEndpoint, reuse: bool) {
         let Some(port) = e.listen_port else {
             return;
         };
@@ -3623,26 +4145,42 @@ pub mod agent {
             eprintln!("fastenv-relay: cannot listen on 127.0.0.1:{port}");
             return;
         };
-        let mut next = 0u32;
+        let pool: Pool = Arc::new((
+            Mutex::new(vec![PairState::Free; e.slots as usize]),
+            Condvar::new(),
+        ));
         loop {
             let Ok((stream, _)) = listener.accept() else {
                 return;
             };
-            if next >= e.slots {
+            let Some(at) = take_pair(&pool, reuse) else {
                 eprintln!(
-                    "fastenv-relay: endpoint {} has spent all {} setup-time pairs",
+                    "fastenv-relay: endpoint {} has no pair free of its {} setup-time pairs",
                     e.endpoint.hex(),
                     e.slots
                 );
                 drop(stream);
                 continue;
-            }
-            let fd = e.first_fd + next as RawFd;
-            next += 1;
-            let e = e.clone();
+            };
+            let fd = e.first_fd + at as RawFd;
+            let (e, pool) = (e.clone(), pool.clone());
             if std::thread::Builder::new()
-                .name("relay-agent-egress".to_owned())
-                .spawn(move || egress(&e, fd, stream))
+                .name("fastenv-relay-egress".to_owned())
+                .spawn(move || {
+                    let free = egress(&e, fd, stream, reuse);
+                    if !free {
+                        // SAFETY: the pair is spent; nothing else in the agent
+                        // holds it, and its number is never used again.
+                        unsafe { libc::close(fd) };
+                    }
+                    let state = if free {
+                        PairState::Free
+                    } else {
+                        PairState::Spent
+                    };
+                    pool.0.lock().unwrap_or_else(|p| p.into_inner())[at] = state;
+                    pool.1.notify_all();
+                })
                 .is_err()
             {
                 return;
@@ -3650,12 +4188,13 @@ pub mod agent {
         }
     }
 
-    /// One accepted connection inside the job: open the slot by naming the id
+    /// One accepted connection inside the job: open the pair by naming the id
     /// the daemon bound to it, and carry bytes if the daemon admits it. The
-    /// frame names no destination, because the agent has none to name.
-    fn egress(e: &AgentEndpoint, fd: RawFd, stream: TcpStream) {
+    /// frame names no destination, because the agent has none to name. True
+    /// when the pair is reused and free again.
+    fn egress(e: &AgentEndpoint, fd: RawFd, stream: TcpStream, reuse: bool) -> bool {
         if write_frame(fd, &Open::of(&e.endpoint, 0)).is_err() {
-            return;
+            return false;
         }
         match read_frame::<Reply>(fd, FRAME_TIMEOUT) {
             Ok(Some(r)) if r.ok => {}
@@ -3669,16 +4208,21 @@ pub mod agent {
                     }
                     eprintln!("fastenv-relay: refused: {x}");
                 }
-                return;
+                return reuse;
             }
-            _ => return,
+            _ => return false,
         }
         let peer = stream.into_raw_fd();
-        let _ = pump(fd, peer, e.max_buffer_bytes as usize);
+        let cap = e.max_buffer_bytes as usize;
+        let free = if reuse {
+            stream::carry(fd, Some(peer), cap, stream::Carry::default()).clean
+        } else {
+            let _ = pump(fd, peer, cap);
+            false
+        };
         // SAFETY: a descriptor this function took ownership of.
         unsafe { libc::close(peer) };
-        // SAFETY: the slot is spent; nothing else in the agent holds it.
-        unsafe { libc::close(fd) };
+        free
     }
 
     /// One inbound or probe slot: wait for the daemon's open, check that it
@@ -3690,19 +4234,31 @@ pub mod agent {
     /// pair: no byte reached the job and the pair carried nothing, so the
     /// daemon gives the slot back and a slow start does not spend the
     /// endpoint's pairs (`fastenv-snapshot-reports-health`). A pair that
-    /// connected is spent, as every other pair is.
-    fn inbound(e: &AgentEndpoint, fd: RawFd) {
+    /// connected is spent, unless the pair is reused: then every connection
+    /// that ends in band leaves it waiting for the next open.
+    fn inbound(e: &AgentEndpoint, fd: RawFd, reuse: bool) {
         loop {
-            if !inbound_once(e, fd) {
+            // A reused pair may wait idle for the job's whole life.
+            if reuse {
+                loop {
+                    match poll_in(fd, FRAME_TIMEOUT) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(_) => return,
+                    }
+                }
+            }
+            if !inbound_once(e, fd, reuse) {
                 return;
             }
         }
     }
 
     /// One open on an inbound or probe slot. True when the slot is still
-    /// unspent and waits for another open: only a probe whose connect found
-    /// nothing accepting.
-    fn inbound_once(e: &AgentEndpoint, fd: RawFd) -> bool {
+    /// unspent and waits for another open: a probe whose connect found nothing
+    /// accepting, and on a reused pair any such connect and any connection
+    /// that ended in band.
+    fn inbound_once(e: &AgentEndpoint, fd: RawFd, reuse: bool) -> bool {
         let open: Open = match read_frame(fd, Duration::from_secs(86_400)) {
             Ok(Some(o)) => o,
             _ => return false,
@@ -3740,20 +4296,27 @@ pub mod agent {
                     )),
                 )
                 .is_ok();
-                return answered && e.class == Class::Health;
+                return answered && (reuse || e.class == Class::Health);
             }
         };
         if write_frame(fd, &Reply::ok()).is_err() {
             return false;
         }
         let peer = stream.into_raw_fd();
-        let _ = pump(fd, peer, e.max_buffer_bytes as usize);
-        // SAFETY: descriptors this function took ownership of.
-        unsafe {
-            libc::close(peer);
-            libc::close(fd);
+        let cap = e.max_buffer_bytes as usize;
+        let free = if reuse {
+            stream::carry(fd, Some(peer), cap, stream::Carry::default()).clean
+        } else {
+            let _ = pump(fd, peer, cap);
+            false
+        };
+        // SAFETY: a descriptor this function took ownership of.
+        unsafe { libc::close(peer) };
+        if !free {
+            // SAFETY: the pair is spent; nothing else in the agent holds it.
+            unsafe { libc::close(fd) };
         }
-        false
+        free
     }
 }
 
@@ -3777,17 +4340,7 @@ pub mod job {
 
     /// Receive up to `buf.len()` payload bytes within `timeout`.
     pub fn recv(fd: RawFd, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
-            }
-            if !poll_in(fd, left)? {
-                continue;
-            }
-            return read_some(fd, buf);
-        }
+        read_some_by(fd, buf, Instant::now() + timeout)
     }
 
     /// Whether any control message — a descriptor — ever arrives on a slot.
@@ -3835,6 +4388,11 @@ pub mod job {
     }
 }
 
+// ---- the reused stream pair ----------------------------------------------------
+
+#[path = "relay_stream.rs"]
+mod stream;
+
 // ---- the datagram class --------------------------------------------------------
 
 #[path = "relay_datagram.rs"]
@@ -3872,6 +4430,7 @@ mod tests {
                 _ => Target::JobPort { port: 8080 },
             },
             slots: 2,
+            max_connections: None,
             max_buffer_bytes: 64 << 10,
             health_paths: match class {
                 Class::Health => vec!["/healthz".to_owned()],
@@ -3987,6 +4546,7 @@ mod tests {
                 max_flows,
             },
             slots: max_flows,
+            max_connections: None,
             max_buffer_bytes: 64 << 10,
             health_paths: vec![],
         }
@@ -4404,7 +4964,12 @@ mod tests {
                 row
             })
             .collect();
-        std::thread::spawn(move || agent::run(&AgentSpec { endpoints: rows }));
+        std::thread::spawn(move || {
+            agent::run(&AgentSpec {
+                endpoints: rows,
+                wire: None,
+            })
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !listening(job_port) {
             assert!(Instant::now() < deadline, "the agent never listened");
@@ -4704,9 +5269,89 @@ mod tests {
                 idle_timeout_ms: 5_000,
             },
             slots: 4,
+            max_connections: None,
             max_buffer_bytes: 64 << 10,
             health_paths: vec![],
         }
+    }
+
+    /// A reused relay over `d` with no agent: the test holds the job's ends.
+    fn reused_pairs(d: Declared, health: Option<u16>) -> Pairs {
+        let granted = match health {
+            Some(_) => vec![],
+            None => vec![d.name.clone()],
+        };
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mut pairs = Setup {
+            incarnation: "inc-bad-frame".to_owned(),
+            declarations: Arc::new(Declarations::load(vec![d]).expect("a valid table")),
+            granted,
+            health,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::new(FixedResolver::new()) as Arc<dyn Resolve>,
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect("setup");
+        pairs.reuse_pairs();
+        pairs.relay.start().expect("start");
+        pairs
+    }
+
+    /// A frame of no known kind, with an `END` right behind it.
+    const BAD_FRAME_THEN_END: [u8; 10] = [9, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+
+    /// Everything the relay still writes on `fd` before it ends the pair.
+    fn drained(fd: RawFd) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match job::recv(fd, &mut buf, Duration::from_secs(5)).expect("the pair ends") {
+                0 => return got,
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// A malformed frame in place of a CONNECT head spends the pair, even with
+    /// a good `END` behind it. The client is still told why.
+    #[test]
+    fn a_bad_frame_in_a_connect_head_spends_the_reused_pair() {
+        let mut d = vendor(&["api.anthropic.com"]);
+        d.slots = 1;
+        let pairs = reused_pairs(d, None);
+        let id = pairs.relay.endpoint_ids()["vendor"];
+        let fd = pairs.job_ends[0].as_raw_fd();
+        assert!(job::open(fd, &Open::of(&id, 0)).expect("open").ok);
+        job::send(fd, &BAD_FRAME_THEN_END).expect("send");
+        let told = String::from_utf8_lossy(&drained(fd)).into_owned();
+        assert!(told.contains(CONNECT_REQUEST_MALFORMED), "{told}");
+        assert!(!pairs.relay.has_slot("vendor"), "the pair was not spent");
+        assert!(job::open(fd, &Open::of(&id, 0)).is_err());
+        pairs.relay.close();
+    }
+
+    /// A malformed frame in place of a probe's answer spends the pair too.
+    #[test]
+    fn a_bad_frame_in_a_probe_answer_spends_the_reused_pair() {
+        let mut d = declared("db-health", Class::Health, 0);
+        d.slots = 1;
+        let pairs = reused_pairs(d, Some(8080));
+        let fd = pairs.job_ends[0].as_raw_fd();
+        let agent = std::thread::spawn(move || {
+            let _: Option<Open> = read_frame(fd, Duration::from_secs(5)).expect("the open");
+            write_frame(fd, &Reply::ok()).expect("the reply");
+            write_all(fd, &BAD_FRAME_THEN_END).expect("the frames");
+        });
+        assert!(pairs
+            .relay
+            .probe("db-health", "/healthz", Duration::from_secs(5))
+            .is_err());
+        agent.join().expect("the agent");
+        assert!(!pairs.relay.has_slot("db-health"), "the pair was not spent");
+        pairs.relay.close();
     }
 
     /// The settled allowlist is the Docker agent sandbox's, exactly: the
@@ -4911,6 +5556,7 @@ mod tests {
                 port,
             },
             slots,
+            max_connections: None,
             max_buffer_bytes: 64 << 10,
             health_paths: vec![],
         }
@@ -5251,16 +5897,16 @@ mod tests {
     /// Nothing is unshared: the job port is a host loopback listener the test
     /// holds, so this proves the probe protocol and no containment.
     fn health_relay(port: u16, paths: &[&str], defeat: Defeat) -> Relay {
+        health_relay_with(port, paths, defeat, false)
+    }
+
+    fn health_relay_with(port: u16, paths: &[&str], defeat: Defeat, reuse: bool) -> Relay {
         let mut d = declared("db-health", Class::Health, 0);
         d.to = Target::JobPort { port };
         d.slots = 4;
         d.health_paths = paths.iter().map(|p| p.to_string()).collect();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let Pairs {
-            job_ends,
-            agent: spec,
-            relay,
-        } = Setup {
+        let mut pairs = Setup {
             incarnation: "inc-health".to_owned(),
             declarations: Arc::new(Declarations::load(vec![d]).expect("a valid table")),
             granted: vec![],
@@ -5273,6 +5919,14 @@ mod tests {
         }
         .open()
         .expect("setup");
+        if reuse {
+            pairs.reuse_pairs();
+        }
+        let Pairs {
+            job_ends,
+            agent: spec,
+            relay,
+        } = pairs;
         relay.start().expect("start");
         // One agent row per job end, so the agent serves exactly the
         // descriptors this process holds, wherever they were numbered.
@@ -5287,10 +5941,53 @@ mod tests {
                 row
             })
             .collect();
-        std::thread::spawn(move || agent::run(&AgentSpec { endpoints: rows }));
+        let wire = spec.wire;
+        std::thread::spawn(move || {
+            agent::run(&AgentSpec {
+                endpoints: rows,
+                wire,
+            })
+        });
         // The agent above is this build's, which keeps a refused probe pair open.
         relay.reuse_refused_probes(true);
         relay
+    }
+
+    /// A reused health endpoint answers far more probes than it has pairs,
+    /// `tcp` and `http`, and also after probes that found nothing accepting.
+    #[test]
+    fn a_reused_probe_pair_answers_probe_after_probe() {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let relay = health_relay_with(port, &["/healthz"], Defeat::None, true);
+        for _ in 0..10 {
+            assert!(relay
+                .probe_tcp("db-health", Duration::from_secs(5))
+                .is_err());
+        }
+        let l = TcpListener::bind(("127.0.0.1", port)).expect("the job's own port");
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 512];
+                    if io::Read::read(&mut s, &mut head).is_ok_and(|n| n > 0) {
+                        let _ = io::Write::write_all(&mut s, b"HTTP/1.0 200 OK\r\n\r\n");
+                    }
+                });
+            }
+        });
+        for n in 0..50 {
+            let tcp = relay.probe_tcp("db-health", Duration::from_secs(5));
+            assert!(tcp.is_ok_and(|r| r.ready), "tcp probe {n}");
+            let http = relay.probe("db-health", "/healthz", Duration::from_secs(5));
+            assert!(
+                http.as_ref().is_ok_and(|r| r.ready),
+                "http probe {n}: {http:?}"
+            );
+        }
+        assert_eq!(relay.stats().reasons.get(SLOTS_EXHAUSTED), None);
+        relay.close();
     }
 
     /// A job port that speaks TCP and never HTTP, the way Postgres waits for
