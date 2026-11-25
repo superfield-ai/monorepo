@@ -646,7 +646,7 @@ Still waiting on others, re-checked 22 October 2026:
 - `platform-blueprint-audit` no longer waits for a Blueprint release tag. It pins a release by its manifest hash, cut from one commit. No Blueprint release tag exists yet. `platform-expert-model` follows its own dependencies in the plan.
 - `fastenv-ebpf-program` waits for the owner to decide whether the optional `fastenv-ext-ebpf` tier is kept. Core FastEnv never loads BPF (`crates/fastenv/docs/prd.md` N-4), so `platform-tasks-ci-acceptance` no longer depends on it.
 
-`melt-runtime-rootless` merged on 21 October 2026. Its rootless launcher tests are opt-in, listed in `ci/not-run-in-ci.tsv`.
+`melt-runtime-rootless` merged on 21 October 2026. The owner decision of 25 November 2026 removed the rootless tier, its tests and their rows in `ci/not-run-in-ci.tsv` (`melt-runtime-rootless-tier-removed`, [melt/docs/decisions.md](../melt/docs/decisions.md), 2026-11-25).
 
 The `blueprint-*` features live in this plan with touchpoints under `blueprint/` ("Where ctl and blueprint live" in section 3). Four are open. `blueprint-deterministic-evaluator` is one of them, at rank 190, because `platform-blueprint-audit` depends on it.
 

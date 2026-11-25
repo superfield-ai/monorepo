@@ -27,11 +27,6 @@ pub(crate) fn geteuid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub(crate) fn getegid() -> u32 {
-    // SAFETY: getegid takes no arguments and cannot fail.
-    unsafe { libc::getegid() }
-}
-
 /// The file system type magic of the file system holding `p`.
 pub(crate) fn fs_type(p: &Path) -> io::Result<i64> {
     let c = cstr(p)?;

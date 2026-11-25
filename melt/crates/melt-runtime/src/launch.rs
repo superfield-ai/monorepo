@@ -23,11 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::net;
-use crate::rootless::{run_in_userns, Access, Enter};
 use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys::{self, cstr, WaitStatus};
-use crate::unpack::ensure_layer;
+use crate::unpack::{ensure_layer, remove_tree};
 use crate::unpriv::Tier;
 use crate::users;
 
@@ -239,8 +238,6 @@ struct Bind {
 
 struct Device {
     path: CString,
-    /// The host's node, bind-mounted over `path` when the launcher cannot `mknod` (rootless).
-    host: CString,
     major: u32,
     minor: u32,
 }
@@ -278,10 +275,6 @@ struct Plan {
     cap_last: u32,
     log_fd: RawFd,
     binds: Vec<Bind>,
-    /// A user namespace: device nodes are bind-mounted from the host's `/dev`, since `mknod` is refused.
-    rootless: bool,
-    /// Rootless on the host network: the kernel refuses a new sysfs, so the host's `/sys` is bind-mounted.
-    bind_sys: bool,
 }
 
 /// One launch at a time per process. A concurrent `clone` would hold a copy of this launch's error pipe until it
@@ -301,7 +294,6 @@ pub struct Container {
     tier: Tier,
     dir: PathBuf,
     network: Network,
-    access: Access,
     exit: Mutex<Option<Exit>>,
     cleaned: Mutex<bool>,
     /// The cgroup's usage, read when the container was cleaned up and before its cgroup was removed.
@@ -321,18 +313,11 @@ pub(crate) fn launch(
     store: &ImageStore,
     cgroup_root: &Path,
     containers: &Path,
-    access: &Access,
     spec: LaunchSpec<'_>,
 ) -> Result<Container> {
-    if access.is_rootless() && spec.network == Network::Private {
-        return Err(Error::Unsupported(
-            "a private network needs root: rootless mode runs services on the host network only (set the service's network to host)"
-                .into(),
-        ));
-    }
     let mut lowers = Vec::new();
     for layer in spec.image.layers.iter().rev() {
-        ensure_layer(store, layer, access)?;
+        ensure_layer(store, layer)?;
         lowers.push(layer.digest.hex().to_string());
     }
     if lowers.is_empty() {
@@ -351,7 +336,7 @@ pub(crate) fn launch(
     // address, and no cleanup writes a policy that this launch is still building.
     let _net = (spec.network == Network::Bridge).then(net::lock);
     let outcome = (|| {
-        let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd(), access)?;
+        let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd())?;
         let cgroup = Cgroup::create(cgroup_root, &spec.id, &spec.limits)?;
         let join = |pid: i32| -> Result<()> {
             if spec.network != Network::Bridge {
@@ -374,7 +359,7 @@ pub(crate) fn launch(
             net::attach(&bridge, &spec.id, pid, address)?;
             net::sync(&bridge, containers)
         };
-        match spawn(&plan, &cgroup, spec.network, access, join) {
+        match spawn(&plan, &cgroup, spec.network, join) {
             Ok(pid) => {
                 // PID 1 is our unreaped child, so the number cannot be reused before these two calls.
                 let identity = sys::pidfd_open(pid).and_then(|fd| Ok((fd, sys::start_time(pid)?)));
@@ -394,14 +379,9 @@ pub(crate) fn launch(
                     start_time,
                     adopted: false,
                     cgroup: Some(cgroup),
-                    tier: if access.is_rootless() {
-                        Tier::Rootless
-                    } else {
-                        Tier::Root
-                    },
+                    tier: Tier::Root,
                     dir: dir.clone(),
                     network: spec.network,
-                    access: access.clone(),
                     exit: Mutex::new(None),
                     cleaned: Mutex::new(false),
                     final_usage: Mutex::new(None),
@@ -414,7 +394,7 @@ pub(crate) fn launch(
         }
     })();
     if outcome.is_err() {
-        let _ = access.remove_tree(&dir);
+        let _ = remove_tree(&dir);
     }
     outcome
 }
@@ -425,19 +405,14 @@ fn plan(
     lowers: &[String],
     spec: &LaunchSpec<'_>,
     log_fd: RawFd,
-    access: &Access,
 ) -> Result<Plan> {
     let rootfs = dir.join("rootfs");
-    let mut opts = format!(
+    let opts = format!(
         "lowerdir={},upperdir={},workdir={}",
         lowers.join(":"),
         dir.join("upper").display(),
         dir.join("work").display()
     );
-    if access.is_rootless() {
-        // Inside a user namespace the kernel may not read `trusted.*`, so overlayfs keeps its markers in `user.*`.
-        opts.push_str(",userxattr");
-    }
     // The kernel copies at most one page of mount options.
     if opts.len() >= 4000 {
         return Err(Error::Unsupported(format!(
@@ -534,7 +509,6 @@ fn plan(
     .map(|(n, major, minor)| {
         Ok(Device {
             path: under(&format!("dev/{n}"))?,
-            host: c(&format!("/dev/{n}"))?,
             major: *major,
             minor: *minor,
         })
@@ -586,8 +560,6 @@ fn plan(
         cap_last: sys::cap_last_cap(),
         log_fd,
         binds: binds_for(&spec.mounts)?,
-        rootless: access.is_rootless(),
-        bind_sys: access.is_rootless() && spec.network == Network::Host,
     })
 }
 
@@ -675,13 +647,11 @@ fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     }
 }
 
-/// Clone the container, put it in its cgroup, map its ids (rootless), run `attach` on its PID while it waits,
-/// and then release it.
+/// Clone the container, put it in its cgroup, run `attach` on its PID while it waits, and then release it.
 fn spawn(
     plan: &Plan,
     cgroup: &Cgroup,
     network: Network,
-    access: &Access,
     attach: impl FnOnce(i32) -> Result<()>,
 ) -> Result<i32> {
     let _one_at_a_time = LAUNCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -691,9 +661,6 @@ fn spawn(
         libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
     if network != Network::Host {
         flags |= libc::CLONE_NEWNET;
-    }
-    if access.is_rootless() {
-        flags |= libc::CLONE_NEWUSER;
     }
     // SAFETY: a clone without CLONE_VM and with a null stack behaves like fork(2). The child only runs `child`,
     // which makes system calls on memory prepared before this point and never returns.
@@ -710,11 +677,9 @@ fn spawn(
     if pid < 0 {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if errno == libc::EPERM {
-            return Err(Error::Host(if access.is_rootless() {
-                "clone into a new user namespace was refused (EPERM); an AppArmor profile or the kernel's user namespace limits forbid it for this executable".into()
-            } else {
-                "clone into new namespaces was refused (EPERM); the launcher needs root with CAP_SYS_ADMIN".into()
-            }));
+            return Err(Error::Host(
+                "clone into new namespaces was refused (EPERM); the launcher needs root with CAP_SYS_ADMIN".into(),
+            ));
         }
         return Err(Error::Launch {
             step: "clone",
@@ -738,14 +703,6 @@ fn spawn(
             "cannot move the container into {} ({e})",
             cgroup.path().display()
         ))));
-    }
-    if let Access::Rootless(map) = access {
-        // The child waits on the sync pipe with no ids mapped yet. Map them before it goes on.
-        if let Err(why) = crate::rootless::apply_maps(pid, map) {
-            return Err(abort(Error::Host(format!(
-                "cannot map the user namespace's ids: {why}"
-            ))));
-        }
     }
     attach(pid).map_err(&abort)?;
     sys::write_all(&sync_w, &[1]).map_err(|e| abort(e.into()))?;
@@ -872,35 +829,14 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
         )
     );
     for d in &p.devices {
-        if p.rootless {
-            // mknod is refused in a user namespace. Bind the host's node onto an empty file instead.
-            let fd = libc::open(
+        must!(
+            S_DEVNODES,
+            libc::mknod(
                 d.path.as_ptr(),
-                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
-                0o666,
-            );
-            must!(S_DEVNODES, fd);
-            libc::close(fd);
-            must!(
-                S_DEVNODES,
-                libc::mount(
-                    d.host.as_ptr(),
-                    d.path.as_ptr(),
-                    NONE,
-                    libc::MS_BIND,
-                    std::ptr::null()
-                )
-            );
-        } else {
-            must!(
-                S_DEVNODES,
-                libc::mknod(
-                    d.path.as_ptr(),
-                    libc::S_IFCHR | 0o666,
-                    libc::makedev(d.major, d.minor)
-                )
-            );
-        }
+                libc::S_IFCHR | 0o666,
+                libc::makedev(d.major, d.minor)
+            )
+        );
     }
     for (target, at) in &p.links {
         must!(S_DEVNODES, libc::symlink(target.as_ptr(), at.as_ptr()));
@@ -928,29 +864,7 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
         )
     );
     let ro = libc::MS_RDONLY | nosuid_nodev | libc::MS_NOEXEC;
-    if p.bind_sys {
-        // A new sysfs is refused unless the user namespace owns the network namespace. Bind the host's, then make
-        // it read-only; the remount is best effort, because its flags are locked to the host mount's.
-        must!(
-            S_SYS,
-            libc::mount(
-                c"/sys".as_ptr(),
-                p.sys_dir.as_ptr(),
-                NONE,
-                libc::MS_BIND | libc::MS_REC,
-                std::ptr::null()
-            )
-        );
-        libc::mount(
-            NONE,
-            p.sys_dir.as_ptr(),
-            NONE,
-            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | nosuid_nodev | libc::MS_NOEXEC,
-            std::ptr::null(),
-        );
-    } else {
-        must!(S_SYS, mount(c"sysfs", &p.sys_dir, c"sysfs", ro, None));
-    }
+    must!(S_SYS, mount(c"sysfs", &p.sys_dir, c"sysfs", ro, None));
     must!(
         S_CGROUP,
         mount(c"cgroup", &p.cgroup_dir, c"cgroup2", ro, None)
@@ -1193,7 +1107,6 @@ impl Container {
             tier,
             dir,
             network,
-            access: Access::Root,
             exit: Mutex::new(None),
             cleaned: Mutex::new(false),
             final_usage: Mutex::new(None),
@@ -1381,10 +1294,7 @@ impl Container {
             f.write_all(bytes)?;
             std::os::unix::fs::fchown(&f, Some(uid), Some(gid))
         };
-        match &self.access {
-            Access::Root => write()?,
-            Access::Rootless(_) => self.in_userns(write)?,
-        }
+        write()?;
         Ok(())
     }
 
@@ -1403,43 +1313,7 @@ impl Container {
             )));
         }
         let target = format!("/proc/{}/root{path}", self.pid);
-        match &self.access {
-            Access::Root => Ok(fs::read(target)?),
-            Access::Rootless(_) => {
-                // A file of a container user is not readable by the host user, so a helper in the container's
-                // user namespace reads it and hands the bytes back through a temporary file.
-                let (r, w) = sys::pipe()?;
-                let reader = std::thread::scope(|s| {
-                    let h = s.spawn(|| {
-                        let mut buf = Vec::new();
-                        let mut f = File::from(r);
-                        let _ = f.read_to_end(&mut buf);
-                        buf
-                    });
-                    let sent = self.in_userns(|| {
-                        let bytes = fs::read(&target)?;
-                        sys::write_all(&w, &bytes)
-                    });
-                    drop(w);
-                    (sent, h.join().unwrap_or_default())
-                });
-                reader.0?;
-                Ok(reader.1)
-            }
-        }
-    }
-
-    /// Run `f` in a helper process that holds this container's user namespace (rootless only).
-    fn in_userns(&self, f: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
-        let ns = File::open(format!("/proc/{}/ns/user", self.pid))?;
-        // The pidfd says the number still names PID 1, so the namespace just opened is the container's.
-        if sys::pidfd_exited(&self.pidfd)? {
-            return Err(Error::Unhealthy(format!(
-                "container {} has exited",
-                self.id
-            )));
-        }
-        run_in_userns(Enter::Existing(&ns), f).map_err(Error::from)
+        Ok(fs::read(target)?)
     }
 
     /// The unprivileged tier has no mount namespace, so `/proc/<pid>/root` is the host's root, not the service's.
@@ -1635,7 +1509,7 @@ impl Container {
                 ))
             })?;
         }
-        self.access.remove_tree(&self.dir)?;
+        remove_tree(&self.dir)?;
         if self.network == Network::Bridge {
             let _net = net::lock();
             let containers = self.dir.parent().unwrap_or(&self.dir);
@@ -1697,7 +1571,6 @@ pub(crate) fn adopt(
     record: &ContainerRecord,
     cgroup_root: Option<&Path>,
     containers: &Path,
-    access: &Access,
 ) -> Adoption {
     if !valid_id(&record.id) || record.pid <= 1 {
         return Adoption::Refused(format!(
@@ -1749,7 +1622,6 @@ pub(crate) fn adopt(
         tier: record.tier,
         dir,
         network: record.network,
-        access: access.clone(),
         exit: Mutex::new(None),
         cleaned: Mutex::new(false),
         final_usage: Mutex::new(None),

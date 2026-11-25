@@ -4538,16 +4538,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refuse_bridge_off_root(&s, Tier::Root), Ok(()));
-        for tier in [Tier::Rootless, Tier::Unprivileged] {
-            let e = refuse_bridge_off_root(&s, tier).unwrap_err();
-            assert!(
-                e.contains(&format!(
-                    "network: bridge needs the root tier, and this host gives the {tier} tier"
-                )),
-                "{e}"
-            );
-            assert!(e.contains("bridged: db, api"), "{e}");
-        }
+        let e = refuse_bridge_off_root(&s, Tier::Unprivileged).unwrap_err();
+        assert!(
+            e.contains(
+                "network: bridge needs the root tier, and this host gives the unprivileged tier"
+            ),
+            "{e}"
+        );
+        assert!(e.contains("bridged: db, api"), "{e}");
         let plain = two("    network: host\n", "").unwrap();
         assert_eq!(refuse_bridge_off_root(&plain, Tier::Unprivileged), Ok(()));
     }
