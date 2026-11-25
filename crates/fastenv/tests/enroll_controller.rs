@@ -35,6 +35,15 @@
 // - `defeat_run_releasing_before_the_token_is_written_the_command_finds_no_token`
 // - `unenroll_controller_refuses_the_principals_tokens_and_no_other`
 // - `unenroll_controller_from_a_foreign_peer_is_refused`
+//
+// Renewal (feature `fastenv-run-enrolled-renews-its-token`), through the shipped command with this binary
+// as the held command, except the defeat run, which calls the library.
+//
+// - `run_enrolled_renew_replaces_the_token_before_it_expires`
+// - `run_enrolled_without_renew_expires_as_before`
+// - `a_refused_renewal_is_logged_and_the_command_runs_on`
+// - `a_renewal_issues_only_to_the_process_enrolled_now`
+// - `defeat_run_renewal_writing_in_place_exposes_a_torn_token`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -406,6 +415,7 @@ fn a_pid_inside_the_job_cgroup_root_is_refused_by_name() {
         principal: WORKER.into(),
         pid: std::process::id(),
         ttl_secs: None,
+        renew: false,
     };
     let why = watcher_token::enroll_controller(&r.server, &record().controllers, &req)
         .expect_err("refused");
@@ -422,6 +432,7 @@ fn defeat_run_without_the_cgroup_check_a_workload_is_enrolled() {
         principal: WORKER.into(),
         pid: std::process::id(),
         ttl_secs: None,
+        renew: false,
     };
     let controllers = record().controllers;
     // Undefeated: refused, nothing issued.
@@ -791,6 +802,7 @@ fn defeat_run_dropping_the_recorded_tier_the_grant_tier_job_is_not_granted() {
         principal: DEPLOYER.into(),
         pid: std::process::id(),
         ttl_secs: None,
+        renew: false,
     };
     // Defeated: the recorded tier is dropped from the token, and the deploy's create is not granted.
     let t = watcher_token::enroll_controller_with_defeat(
@@ -1053,6 +1065,7 @@ fn unenroll_controller_from_a_foreign_peer_is_refused() {
         principal: WORKER.into(),
         pid: std::process::id(),
         ttl_secs: None,
+        renew: false,
     };
     // Set up in process, past the cgroup check this rig would otherwise apply.
     watcher_token::enroll_controller_with_defeat(
@@ -1074,5 +1087,257 @@ fn unenroll_controller_from_a_foreign_peer_is_refused() {
     assert!(
         r.server.authority().is_enrolled(WORKER),
         "nothing was unenrolled"
+    );
+}
+
+// ---- renewal (feature `fastenv-run-enrolled-renews-its-token`) --------------------------------
+
+/// The command `run-enrolled` holds in the renewal tests: this binary re-executed. At each second of
+/// `FASTENV_EC_AT` it reads the token file, asks the server with what it read, and appends one line to
+/// the report. It exits with `FASTENV_EC_EXIT`. In an ordinary run it returns at once.
+#[test]
+fn renewing_command_helper() {
+    let Ok(at) = std::env::var("FASTENV_EC_AT") else {
+        return;
+    };
+    let var = |n: &str| std::env::var(n).expect(n);
+    let started = Instant::now();
+    let mut report = std::fs::File::create(var("FASTENV_EC_REPORT")).unwrap();
+    for secs in at.split(',').map(|s| s.parse::<u64>().unwrap()) {
+        std::thread::sleep(Duration::from_secs(secs).saturating_sub(started.elapsed()));
+        let token = std::fs::read_to_string(var("FASTENV_EC_TOKEN")).unwrap();
+        let reply = call_on(
+            Path::new(&var("FASTENV_EC_V1")),
+            token.trim(),
+            operation_query(),
+        );
+        writeln!(report, "{}", json!({"token": token.trim(), "reply": reply})).unwrap();
+    }
+    std::process::exit(var("FASTENV_EC_EXIT").parse().unwrap());
+}
+
+/// The shipped `fastenv run-enrolled --ttl-secs 6 [--renew]` around [`renewing_command_helper`].
+fn renewing_command(r: &Rig, renew: bool, at: &str, exit: i32) -> (Command, PathBuf) {
+    let token = r.root.path().join("run.token");
+    let report = r.root.path().join("report.jsonl");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    c.arg("run-enrolled")
+        .arg("--wire-config")
+        .arg(operator_file(r))
+        .args(["--principal", WORKER, "--ttl-secs", "6"])
+        .arg("--out")
+        .arg(&token);
+    if renew {
+        c.arg("--renew");
+    }
+    c.args(["--", "env"])
+        .arg(format!("FASTENV_EC_AT={at}"))
+        .arg(format!("FASTENV_EC_EXIT={exit}"))
+        .arg(format!("FASTENV_EC_V1={}", r.v1.display()))
+        .arg(format!("FASTENV_EC_TOKEN={}", token.display()))
+        .arg(format!("FASTENV_EC_REPORT={}", report.display()))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "renewing_command_helper", "--nocapture"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (c, report)
+}
+
+fn report_lines(report: &Path) -> Vec<Value> {
+    std::fs::read_to_string(report)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+#[test]
+fn run_enrolled_renew_replaces_the_token_before_it_expires() {
+    let r = rig("renew", |_| {});
+    let (mut c, report) = renewing_command(&r, true, "1,9", 0);
+    let o = c.output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{stderr}");
+    let seen = report_lines(&report);
+    assert_eq!(seen.len(), 2, "{seen:?} {stderr}");
+    assert_ne!(seen[0]["token"], seen[1]["token"]);
+    for s in &seen {
+        assert!(admitted(&s["reply"]), "{s}");
+        assert!(
+            !text(&s["reply"]).contains(fastenv::socket_grant::GRANT_EXPIRED),
+            "{s}"
+        );
+    }
+    // Two renewals in nine seconds of a six second lifetime, each named by its ID and nothing else.
+    let ids: BTreeSet<&str> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("fastenv: run-enrolled: renewed token_id "))
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    assert_eq!(ids.len(), 2, "{stderr}");
+    let last = std::fs::read_to_string(r.root.path().join("run.token")).unwrap();
+    for token in [
+        seen[0]["token"].as_str().unwrap(),
+        seen[1]["token"].as_str().unwrap(),
+        last.trim(),
+    ] {
+        assert!(!contains_bytes(&o.stderr, token), "a token is on stderr");
+        assert!(!contains_bytes(&o.stdout, token), "a token is on stdout");
+    }
+    assert_eq!(
+        std::fs::metadata(r.root.path().join("run.token"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn run_enrolled_without_renew_expires_as_before() {
+    let r = rig("norenew", |_| {});
+    let (mut c, report) = renewing_command(&r, false, "1,9", 0);
+    let o = c.output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{stderr}");
+    let seen = report_lines(&report);
+    assert_eq!(seen.len(), 2, "{seen:?} {stderr}");
+    assert_eq!(seen[0]["token"], seen[1]["token"]);
+    assert!(admitted(&seen[0]["reply"]), "{}", seen[0]);
+    assert_eq!(
+        seen[1]["reply"]["error"]["message"],
+        json!(fastenv::socket_grant::GRANT_EXPIRED),
+        "{}",
+        seen[1]
+    );
+    assert!(!stderr.contains("renew"), "{stderr}");
+}
+
+#[test]
+fn a_refused_renewal_is_logged_and_the_command_runs_on() {
+    let r = rig("renewrefused", |_| {});
+    // The first renewal is due at 4 s. The command reads at 1 s and at 5 s, and exits 7.
+    let (mut c, report) = renewing_command(&r, true, "1,5", 7);
+    let child = c.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while report_lines(&report).is_empty() {
+        assert!(Instant::now() < deadline, "the command did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        watcher_token::request_unenroll(&r.operator, WORKER),
+        Ok(true)
+    );
+    let o = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(7), "{stderr}");
+    let refused: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("renewal failed"))
+        .collect();
+    assert_eq!(
+        refused.len(),
+        1,
+        "not retried before the next interval: {stderr}"
+    );
+    assert!(
+        refused[0].contains(fastenv::socket_grant::NOT_ENROLLED),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("renewed token_id"), "{stderr}");
+    let seen = report_lines(&report);
+    assert_eq!(seen.len(), 2, "the command ran on: {seen:?}");
+    assert_eq!(seen[0]["token"], seen[1]["token"], "it holds what it had");
+    assert!(
+        !r.server.authority().is_enrolled(WORKER),
+        "a renewal never enrolls"
+    );
+}
+
+/// A renewal issues only to the process that is enrolled now. It never takes the principal back from a
+/// later enrollment, and never enrolls a principal that has none.
+#[test]
+fn a_renewal_issues_only_to_the_process_enrolled_now() {
+    let r = rig("renewrule", |_| {});
+    let renew = |pid| watcher_token::request_renew(&r.operator, WORKER, pid, None);
+    let not_enrolled = |pid| {
+        let why = renew(pid).expect_err("refused");
+        assert!(why.contains(fastenv::socket_grant::NOT_ENROLLED), "{why}");
+    };
+    let a = Worker::start(&r.v1);
+    let b = Worker::start(&r.v1);
+    not_enrolled(a.pid());
+    r.enroll(WORKER, a.pid()).unwrap();
+    renew(a.pid()).expect("the enrolled process renews");
+    r.enroll(WORKER, b.pid()).unwrap();
+    not_enrolled(a.pid());
+    renew(b.pid()).expect("the later enrollment stands");
+    let why = renew(gone_pid()).expect_err("refused");
+    assert!(
+        why.contains(watcher_token::CONTROLLER_PROCESS_REFUSED),
+        "{why}"
+    );
+    let why =
+        watcher_token::request_renew(&r.operator, "stranger", b.pid(), None).expect_err("refused");
+    assert!(
+        why.contains(watcher_token::CONTROLLER_NOT_RECORDED),
+        "{why}"
+    );
+}
+
+#[test]
+fn defeat_run_renewal_writing_in_place_exposes_a_torn_token() {
+    let r = rig("torn", |_| {});
+    // How many reads of the token file, over a run with a renewal, saw less than a whole token line.
+    let torn = |tag: &str, defeat| {
+        let out = r.root.path().join(format!("{tag}.token"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut torn, mut whole, mut renewals) = (0, BTreeSet::new(), 0);
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let mut count = 0;
+                let code = watcher_token::run_enrolled_renewing_with_defeat(
+                    &r.operator,
+                    WORKER,
+                    Some(3),
+                    &out,
+                    &["sleep".to_owned(), "3".to_owned()],
+                    |_| {},
+                    &mut |res| {
+                        res.expect("renewed");
+                        count += 1;
+                    },
+                    defeat,
+                );
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(code, Ok(0));
+                count
+            });
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                match std::fs::read_to_string(&out) {
+                    Ok(t) if t.ends_with('\n') => {
+                        whole.insert(t);
+                    }
+                    Ok(_) => torn += 1,
+                    Err(_) => {}
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            renewals = run.join().unwrap();
+        });
+        assert!(renewals >= 1, "{tag}: no renewal ran");
+        assert!(!whole.is_empty(), "{tag}: no token was read");
+        torn
+    };
+    assert!(
+        torn("defeated", watcher_token::Defeat::WriteInPlace) > 0,
+        "written in place, a reader sees a partial token"
+    );
+    assert_eq!(
+        torn("control", watcher_token::Defeat::None),
+        0,
+        "the rename never shows one"
     );
 }

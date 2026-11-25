@@ -770,12 +770,25 @@ fn serve_log_stream(b: &dyn Backend, v: &Value, w: &mut UnixStream) {
     let _ = writeln!(w, "{}", json!({"end": {"reason": "closed", "note": ""}}));
 }
 
-fn serve_connection(b: Arc<dyn Backend>, stream: UnixStream) {
+/// What a check says of one request line of a connection: the refusal line to answer with, or `None` to
+/// let the fixture answer it.
+pub type LineCheck = Box<dyn FnMut(&str) -> Option<String> + Send>;
+
+/// Makes the check of one connection.
+type Checks = Arc<dyn Fn(&UnixStream) -> LineCheck + Send + Sync>;
+
+fn serve_connection(b: Arc<dyn Backend>, mut check: LineCheck, stream: UnixStream) {
     let Ok(mut w) = stream.try_clone() else {
         return;
     };
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
+        if let Some(refusal) = check(&line) {
+            if writeln!(w, "{refusal}").is_err() {
+                return;
+            }
+            continue;
+        }
         let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         if v.get("query").and_then(Value::as_str) == Some("logs") {
             serve_log_stream(b.as_ref(), &v, &mut w);
@@ -812,6 +825,24 @@ pub fn serve_controlled(
     socket: &Path,
     backend: Arc<dyn Backend>,
 ) -> std::io::Result<ServerControl> {
+    listen(socket, backend, Arc::new(|_| Box::new(|_| None)))
+}
+
+/// [`serve`], asking `check` about every request line first, so a test can put a token authority in
+/// front of the fixture.
+pub fn serve_checked(
+    socket: &Path,
+    backend: Arc<dyn Backend>,
+    check: impl Fn(&UnixStream) -> LineCheck + Send + Sync + 'static,
+) -> std::io::Result<()> {
+    listen(socket, backend, Arc::new(check)).map(|_| ())
+}
+
+fn listen(
+    socket: &Path,
+    backend: Arc<dyn Backend>,
+    checks: Checks,
+) -> std::io::Result<ServerControl> {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
     let control = ServerControl::default();
@@ -825,7 +856,8 @@ pub fn serve_controlled(
                     held.0.lock().unwrap_or_else(|p| p.into_inner()).push(c);
                 }
                 let b = backend.clone();
-                std::thread::spawn(move || serve_connection(b, conn));
+                let check = checks(&conn);
+                std::thread::spawn(move || serve_connection(b, check, conn));
             }
         })?;
     Ok(control)

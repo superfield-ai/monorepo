@@ -213,6 +213,11 @@ enum Commands {
         /// The token lifetime in seconds (default 900, at most 3600).
         #[arg(long)]
         ttl_secs: Option<u64>,
+        /// Keep the token fresh while COMMAND runs: at two thirds of its lifetime, write a new one
+        /// to OUT in one rename and log its ID and expiry on stderr. A refused renewal is logged, and
+        /// COMMAND keeps running.
+        #[arg(long)]
+        renew: bool,
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -835,6 +840,7 @@ fn main() -> Result<()> {
             principal,
             out,
             ttl_secs,
+            renew,
             command,
         } => {
             let text = std::fs::read_to_string(&wire_config)
@@ -844,9 +850,34 @@ fn main() -> Result<()> {
             let announce = |t: &fastenv::watcher_token::IssuedToken| {
                 println!("token_id {} expires_ms {}", t.token_id, t.expires_ms);
             };
-            match fastenv::watcher_token::run_enrolled(
-                &socket, &principal, ttl_secs, &out, &command, announce,
-            ) {
+            // A closed stderr must not end the supervisor, so a failed write is dropped.
+            let mut renewed = |r: Result<&fastenv::watcher_token::IssuedToken, &str>| {
+                use std::io::Write as _;
+                let line = match r {
+                    Ok(t) => format!(
+                        "renewed token_id {} expires_ms {}",
+                        t.token_id, t.expires_ms
+                    ),
+                    Err(why) => format!("renewal failed, the command keeps running: {why}"),
+                };
+                let _ = writeln!(std::io::stderr(), "fastenv: run-enrolled: {line}");
+            };
+            let ran = if renew {
+                fastenv::watcher_token::run_enrolled_renewing(
+                    &socket,
+                    &principal,
+                    ttl_secs,
+                    &out,
+                    &command,
+                    announce,
+                    &mut renewed,
+                )
+            } else {
+                fastenv::watcher_token::run_enrolled(
+                    &socket, &principal, ttl_secs, &out, &command, announce,
+                )
+            };
+            match ran {
                 Err(why) => {
                     eprintln!("fastenv: run-enrolled: {why}");
                     std::process::exit(1);

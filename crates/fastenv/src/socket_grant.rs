@@ -578,6 +578,14 @@ impl Authority {
         self.lock().enrollments.remove(principal);
     }
 
+    /// Whether `principal`'s enrollment now is exactly the process `peer`.
+    pub fn is_enrolled_as(&self, principal: &str, peer: &Peer) -> bool {
+        self.lock()
+            .enrollments
+            .get(principal)
+            .is_some_and(|e| e.matches(peer))
+    }
+
     /// Whether `principal` holds an enrollment now.
     pub fn is_enrolled(&self, principal: &str) -> bool {
         self.lock().enrollments.contains_key(principal)
