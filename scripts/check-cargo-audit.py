@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The dependency audit gate: cargo audit on Cargo.lock, offline, against a pinned database.
+"""The dependency audit gate: cargo audit on each audited lockfile, offline, against a pinned database.
 
 The docker CI lane has no egress, so this never downloads. ci/Dockerfile installs cargo-audit at
 the version ci/cargo-audit.version pins, and checks out the RustSec advisory database at the
@@ -15,8 +15,11 @@ revision ci/advisory-db.rev pins. This script refuses, by name:
     or when a listed version has no finding (cargo audit ignores by id only, so an entry without
     `versions` would also hide the advisory on every other version of the crate)
   - any advisory, or any unmaintained or unsound warning, that no entry ignores
+  - a crate below its floor in ci/advisory-floors.toml, which covers the advisories the pinned database cannot see
+  - a floor entry with no crate, no patched version, or no advisory, and a missing floor file
 
-It reads only Cargo.lock and needs no compile. cargo audit runs with --no-fetch and --no-yanked:
+It audits the lockfiles in LOCKS with one ignore list, and reports every lockfile's failures in one run.
+It reads only those lockfiles and needs no compile. cargo audit runs with --no-fetch and --no-yanked:
 the yanked check needs the live crates.io index, which the lane cannot reach.
 
 The database is found at $CARGO_AUDIT_DB, else /opt/rustsec-advisory-db (the CI image), else
@@ -40,6 +43,10 @@ import tomllib
 VERSION_FILE = "ci/cargo-audit.version"
 REV_FILE = "ci/advisory-db.rev"
 IGNORE_FILE = "ci/cargo-audit-ignore.toml"
+FLOORS_FILE = "ci/advisory-floors.toml"
+# ctl/crates/flowd-proto-grpc is a workspace member, so cargo builds it from the root lock. Its own committed lock is
+# still what GitHub reads, so it is audited too.
+LOCKS = ("Cargo.lock", "ctl/crates/flowd-proto-grpc/Cargo.lock")
 IMAGE_DB = "/opt/rustsec-advisory-db"
 MAX_DB_AGE_DAYS = 30
 MAX_REVIEW_DAYS = 180
@@ -161,7 +168,7 @@ def check_ignores_match(ignores, found):
     for ident, (crate, versions) in sorted(ignores.items()):
         if ident not in found:
             raise GateError(
-                f"{IGNORE_FILE} entry {ident} matches no finding in Cargo.lock. The advisory is fixed or "
+                f"{IGNORE_FILE} entry {ident} matches no finding in {', '.join(LOCKS)}. The advisory is fixed or "
                 f"withdrawn, so delete the entry."
             )
         have_crate, have_versions = found[ident]
@@ -178,9 +185,64 @@ def check_ignores_match(ignores, found):
         unused = sorted(versions - have_versions)
         if unused:
             raise GateError(
-                f"{IGNORE_FILE} entry {ident} lists {crate} {', '.join(unused)}, which Cargo.lock no longer "
+                f"{IGNORE_FILE} entry {ident} lists {crate} {', '.join(unused)}, which no audited lockfile still "
                 f"holds with this finding. Delete the version from the entry."
             )
+
+
+def merge_findings(reports):
+    """Union the findings of several lockfiles, so one ignore entry covers each of them."""
+    merged = {}
+    for found in reports:
+        for ident, (crate, versions) in found.items():
+            merged.setdefault(ident, (crate, set()))[1].update(versions)
+    return merged
+
+
+def version_key(text):
+    """Order crate versions. A pre-release sorts below its release, so 9.0.5-rc1 is below the floor 9.0.5."""
+    core, dash, _ = text.split("+", 1)[0].partition("-")
+    try:
+        numbers = tuple(int(part) for part in core.split("."))
+    except ValueError:
+        raise GateError(f"{text!r} is not a crate version")
+    if len(numbers) != 3:
+        raise GateError(f"{text!r} is not a crate version")
+    return numbers, 0 if dash else 1
+
+
+def load_floors(text):
+    """Parse the floor list into (crate, patched, advisories). Refuse an incomplete entry."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise GateError(f"{FLOORS_FILE} is not valid TOML: {err}")
+    if set(data) != {"floor"}:
+        raise GateError(f"{FLOORS_FILE} must hold [[floor]] entries and nothing else")
+    floors = []
+    for n, entry in enumerate(data["floor"], 1):
+        where = f"{FLOORS_FILE} entry {n}"
+        if set(entry) != {"crate", "patched", "advisories"}:
+            raise GateError(f"{where} must have exactly crate, patched, and advisories")
+        advisories = entry["advisories"]
+        if (not isinstance(entry["crate"], str) or not entry["crate"].strip() or not isinstance(entry["patched"], str)
+                or not isinstance(advisories, list) or not advisories
+                or not all(isinstance(a, str) and a.strip() for a in advisories)):
+            raise GateError(f"{where} needs a crate name, a patched version, and a non-empty list of advisories")
+        version_key(entry["patched"])
+        floors.append((entry["crate"], entry["patched"], tuple(advisories)))
+    return floors
+
+
+def below_floor(lock_text, floors):
+    """Return one line for every package in a lockfile that is below its floor."""
+    packages = tomllib.loads(lock_text).get("package", [])
+    lines = []
+    for crate, patched, advisories in floors:
+        for package in packages:
+            if package["name"] == crate and version_key(package["version"]) < version_key(patched):
+                lines.append(f"{crate} {package['version']} is below {patched} ({', '.join(advisories)})")
+    return lines
 
 
 def check_cargo_audit(want):
@@ -195,8 +257,8 @@ def check_cargo_audit(want):
         raise GateError(f"cargo-audit on PATH is {have}, but {VERSION_FILE} pins {want}")
 
 
-def audit_args(db):
-    return ["cargo", "audit", "--db", db, "--no-fetch", "--no-yanked", "--deny", "warnings"]
+def audit_args(db, lock):
+    return ["cargo", "audit", "--db", db, "--no-fetch", "--no-yanked", "--deny", "warnings", "--file", lock]
 
 
 def run(env, today):
@@ -205,22 +267,32 @@ def run(env, today):
     committed = check_database(db, read_pin(REV_FILE), today)
     with open(IGNORE_FILE, encoding="utf-8") as fh:
         ignores = load_ignores(fh.read(), today)
-    out = subprocess.run(audit_args(db) + ["--json"], capture_output=True, text=True)
-    try:
-        report = json.loads(out.stdout)
-    except json.JSONDecodeError:
-        raise GateError(f"cargo audit gave no JSON report (exit {out.returncode}): {out.stderr.strip()}")
-    check_ignores_match(ignores, findings(report))
-    print(f"advisory database {read_pin(REV_FILE)[:12]} of {committed}, {len(ignores)} reviewed ignore entries", flush=True)
-    args = audit_args(db)
-    for ident in sorted(ignores):
-        args += ["--ignore", ident]
-    verdict = subprocess.run(args)
-    if verdict.returncode != 0:
-        raise GateError(
-            "cargo audit found an advisory that no reviewed entry ignores. Upgrade the crate, or add an "
-            f"entry to {IGNORE_FILE} with a reason and a review date."
-        )
+    with open(FLOORS_FILE, encoding="utf-8") as fh:
+        floors = load_floors(fh.read())
+    reports = []
+    for lock in LOCKS:
+        out = subprocess.run(audit_args(db, lock) + ["--json"], capture_output=True, text=True)
+        try:
+            reports.append(findings(json.loads(out.stdout)))
+        except json.JSONDecodeError:
+            raise GateError(f"cargo audit gave no JSON report for {lock} (exit {out.returncode}): {out.stderr.strip()}")
+    check_ignores_match(ignores, merge_findings(reports))
+    print(f"advisory database {read_pin(REV_FILE)[:12]} of {committed}, {len(ignores)} reviewed ignore entries, "
+          f"{len(floors)} version floors", flush=True)
+    failures = []
+    for lock in LOCKS:
+        with open(lock, encoding="utf-8") as fh:
+            failures += [f"{lock}: {line}" for line in below_floor(fh.read(), floors)]
+        args = audit_args(db, lock)
+        for ident in sorted(ignores):
+            args += ["--ignore", ident]
+        if subprocess.run(args).returncode != 0:
+            failures.append(
+                f"{lock}: cargo audit found an advisory that no reviewed entry ignores. Upgrade the crate, or add an "
+                f"entry to {IGNORE_FILE} with a reason and a review date."
+            )
+    if failures:
+        raise GateError("\n  ".join(failures))
 
 
 def selftest():
@@ -272,7 +344,25 @@ def selftest():
     refused(lambda: check_ignores_match({"RUSTSEC-3": ("crypto-bigint", frozenset({"0.5.5"}))}, findings(report)),
             "found in crypto-bigint 0.7.5, which")
     refused(lambda: check_ignores_match({"RUSTSEC-1": ("zip", frozenset({"7.2.0", "8.0.0"}))}, findings(report)),
-            "lists zip 8.0.0, which Cargo.lock no longer holds")
+            "lists zip 8.0.0, which no audited lockfile still holds")
+
+    assert merge_findings([findings(report), {"RUSTSEC-1": ("zip", {"8.0.0"})}])["RUSTSEC-1"] == ("zip", {"7.2.0", "8.0.0"})
+
+    floor = '[[floor]]\ncrate = "zip"\npatched = "9.0.5"\nadvisories = ["GHSA-a"]\n'
+    floors = load_floors(floor)
+    assert floors == [("zip", "9.0.5", ("GHSA-a",))]
+
+    def lock(*versions, name="zip"):
+        return "".join(f'[[package]]\nname = "{name}"\nversion = "{v}"\n' for v in versions)
+
+    assert below_floor(lock("9.0.5", "9.8.2", "10.0.0"), floors) == []
+    assert below_floor(lock("7.2.0", name="zip-other"), floors) == []
+    assert below_floor(lock("9.8.2", "7.2.0"), floors) == ["zip 7.2.0 is below 9.0.5 (GHSA-a)"]
+    assert below_floor(lock("9.0.4"), floors) and below_floor(lock("9.0.5-rc1"), floors)
+    refused(lambda: load_floors(""), "must hold [[floor]] entries")
+    refused(lambda: load_floors(floor.replace('patched = "9.0.5"\n', "")), "exactly crate, patched, and advisories")
+    refused(lambda: load_floors(floor.replace('["GHSA-a"]', "[]")), "non-empty list of advisories")
+    refused(lambda: load_floors(floor.replace('"9.0.5"', '"9"')), "is not a crate version")
 
     with tempfile.TemporaryDirectory() as tmp:
         refused(lambda: check_database(os.path.join(tmp, "absent"), "0" * 40, today), "is missing")
@@ -292,9 +382,11 @@ def selftest():
         refused(lambda: check_database(db, "f" * 40, today), "but ci/advisory-db.rev pins")
 
     assert database_path({"CARGO_AUDIT_DB": "/x"}) == "/x"
-    assert "--no-fetch" in audit_args("/x") and "warnings" in audit_args("/x")
+    assert "--no-fetch" in audit_args("/x", "l") and "warnings" in audit_args("/x", "l")
+    assert audit_args("/x", "some.lock")[-2:] == ["--file", "some.lock"]
     print("SELFTEST PASS  the audit gate refuses an expired, incomplete, unused, or far ignore entry, a finding "
-          "at a version its entry does not list, and a missing, unpinned, or stale advisory database.")
+          "at a version its entry does not list, a crate below its floor, and a missing, unpinned, or stale "
+          "advisory database.")
 
 
 if __name__ == "__main__":
@@ -307,4 +399,4 @@ if __name__ == "__main__":
     except GateError as err:
         print(f"FAIL  cargo audit gate: {err}", file=sys.stderr)
         sys.exit(1)
-    print("PASS  cargo audit: no unreviewed advisory in Cargo.lock.")
+    print(f"PASS  cargo audit: no unreviewed advisory and no crate below its floor in {', '.join(LOCKS)}.")
