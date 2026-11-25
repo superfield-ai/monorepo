@@ -1426,3 +1426,47 @@ fn a_run_step_reply_concludes_the_same_way_in_the_ledger_and_in_reduce() {
     run.expect = crate::types::FlowExpect::Json;
     assert_ledger_and_reduce_agree(vec![run], &[r#"{"success": false}"#]);
 }
+
+/// A contested bound member refuses the whole save, again on a retry. With
+/// only an unbound entity contested the rest is saved and the set is spent.
+#[test]
+fn a_contested_bound_member_refuses_the_whole_save() {
+    let store = std::env::temp_dir().join(scratch_name("forgectl-bound-save"));
+    let _ = std::fs::remove_dir_all(&store);
+    let mut first = Database::new();
+    for id in ["x", "y", "z"] {
+        first.add_feature(make_feature(id));
+    }
+    first.save(&store).unwrap();
+    let mut held = Database::load(&store).unwrap();
+    let mut other = Database::load(&store).unwrap();
+    other.features.get_mut("x").unwrap().agent_handoff = "theirs".to_string();
+    other.save(&store).unwrap();
+
+    held.store.borrow_mut().bound.push(
+        ["x", "y"]
+            .map(|id| ("features".to_string(), id.to_string()))
+            .into(),
+    );
+    for id in ["x", "y", "z"] {
+        held.features.get_mut(id).unwrap().agent_handoff = "ours".to_string();
+    }
+    for _ in 0..2 {
+        let why = held.save(&store).unwrap_err();
+        assert!(why.contains("Nothing was written"), "{why}");
+        let disk = Database::load(&store).unwrap();
+        assert_eq!(disk.features["x"].agent_handoff, "theirs");
+        assert_eq!(disk.features["y"].agent_handoff, "do stuff");
+        assert_eq!(disk.features["z"].agent_handoff, "do stuff");
+    }
+
+    // Bind only `y`: the contested `x` is now outside every bound set.
+    held.store.borrow_mut().bound = vec![[("features".to_string(), "y".to_string())].into()];
+    let why = held.save(&store).unwrap_err();
+    assert!(why.contains("x.yaml changed on disk"), "{why}");
+    let disk = Database::load(&store).unwrap();
+    assert_eq!(disk.features["y"].agent_handoff, "ours");
+    assert_eq!(disk.features["z"].agent_handoff, "ours");
+    assert!(held.store.borrow().bound.is_empty());
+    let _ = std::fs::remove_dir_all(&store);
+}

@@ -224,11 +224,11 @@ pub enum Commands {
         id: String,
         status: FeatureStatus,
     },
-    /// Record a feature whose work merged outside forgectl (a PR in another
-    /// repo, say). Refuses unless `--commit` is on trunk and contains the
-    /// feature's local branch tip, when that branch exists. `--ci-exit` is
-    /// advisory evidence, never a block. `--replace <old>` swaps the merge
-    /// commit already recorded for `--commit`; `<old>` is kept as superseded.
+    /// Record a feature merged outside forgectl (a PR elsewhere, say). Refuses
+    /// unless `--commit` is on trunk and contains the feature's local branch
+    /// tip, if any. `--ci-exit` is advisory evidence, never a block. `--replace
+    /// <old>` swaps the recorded merge commit for `--commit`, keeping `<old>`.
+    /// A new record moves flake audits as `merge-feature` does; a repeat none.
     AdoptMerged {
         id: String,
         #[arg(long)]
