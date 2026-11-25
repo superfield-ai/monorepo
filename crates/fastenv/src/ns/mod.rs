@@ -104,7 +104,7 @@ pub const PREPARED_LINE: &str = "prepared";
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
 pub const FEATURES: &str =
-    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse relay-datagram-ingress";
+    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse relay-datagram-ingress relay-pair-reuse";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -2221,6 +2221,7 @@ mod tests {
                     #[cfg(debug_assertions)]
                     one_job_socket: false,
                 }],
+                wire: Some(crate::relay::PAIR_REUSE_WIRE),
             }),
             pinned_root: false,
         };
@@ -2254,6 +2255,7 @@ mod tests {
         };
         let too_many = crate::relay::AgentSpec {
             endpoints: vec![row(crate::relay::MAX_SLOTS_PER_GRANT + 1)],
+            wire: None,
         };
         let args = a(&["--root", "/r", "--relay", &too_many.to_arg(), "--", "x"]);
         assert!(
@@ -2262,6 +2264,7 @@ mod tests {
         );
         let ok = crate::relay::AgentSpec {
             endpoints: vec![row(1)],
+            wire: None,
         };
         let args = a(&["--root", "/r", "--relay", &ok.to_arg(), "--", "x"]);
         assert_eq!(RunSpec::parse(&args).unwrap().relay, Some(ok));

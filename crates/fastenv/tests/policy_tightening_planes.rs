@@ -268,6 +268,7 @@ fn the_relay_plane_reports_a_live_pair_after_revoke_as_residue() {
             port,
         },
         slots: 1,
+        max_connections: None,
         max_buffer_bytes: 65536,
         health_paths: vec![],
     };

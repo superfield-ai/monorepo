@@ -2594,7 +2594,22 @@ impl Server {
             defeat,
         }
         .open()
-        .map(|pairs| {
+        .map(|mut pairs| {
+            // A pair is reused only when the job's agent frames its connections, which the
+            // launcher says by listing `relay-pair-reuse`.
+            if self.launcher.reuses_relay_pairs() {
+                pairs.reuse_pairs();
+                eprintln!(
+                    "fastenv serve: relay of {inc}: pairs are reused, so slots bounds the \
+                     connections at once (the launcher lists relay-pair-reuse)"
+                );
+            } else {
+                eprintln!(
+                    "fastenv serve: relay of {inc}: a pair is spent when its connection closes, \
+                     so slots bounds the connections in all (the launcher does not list \
+                     relay-pair-reuse)"
+                );
+            }
             // A refused probe gives its pair back only when the job's agent keeps it open for the
             // next probe, which the launcher says by listing `relay-probe-reuse`.
             pairs
