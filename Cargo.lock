@@ -4976,6 +4976,7 @@ dependencies = [
  "libc",
  "melt-core",
  "melt-lease",
+ "melt-web-bundle",
  "p256 0.14.0",
  "sha2 0.11.0",
  "subtle",
