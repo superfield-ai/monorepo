@@ -117,6 +117,7 @@ mod v2 {
             image: "ci-image:latest".to_string(),
             builder_image: "docker:27".to_string(),
             builder_platform: "linux/amd64".to_string(),
+            image_contexts: Vec::new(),
             secrets: Vec::new(),
             mounts: Vec::new(),
             network_rules: Vec::new(),

@@ -211,6 +211,11 @@ pub struct FlowdConfig {
     /// (`docs/technical/ci-node-oci-registry.md`).
     #[serde(default)]
     pub oci_registry: Option<crate::oci_registry::OciRegistryNodeConfig>,
+    /// `forgectl-ci-image-named-build-contexts`: the node's grant of named
+    /// extra build contexts for `dockerfile:` image builds, name to host
+    /// directory. A registered project's `image_contexts` can name only these.
+    #[serde(default)]
+    pub build_contexts: std::collections::BTreeMap<String, String>,
     /// `merge-feature`'s push credential and identity (§5.1, §7.1). `None`
     /// means this node cannot perform `merge-feature` at all — `crate::gate`
     /// refuses naming that, rather than guessing at a remote.
@@ -512,6 +517,8 @@ pub struct RegisteredProjectYaml {
     pub builder_image: String,
     #[serde(default = "default_builder_platform")]
     pub builder_platform: String,
+    #[serde(default)]
+    pub image_contexts: Vec<String>,
     #[serde(default)]
     pub secrets: Vec<SecretSourceEntryYaml>,
     #[serde(default)]

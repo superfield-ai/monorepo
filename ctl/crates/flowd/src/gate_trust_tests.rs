@@ -34,6 +34,7 @@ fn project(key: &crate::receipt::ReceiptKey) -> proto::RegisteredProject {
         image: "rust:1.80".to_string(),
         builder_image: "docker:cli".to_string(),
         builder_platform: "linux/amd64".to_string(),
+        image_contexts: Vec::new(),
         secrets: Vec::new(),
         mounts: Vec::new(),
         network_rules: Vec::new(),

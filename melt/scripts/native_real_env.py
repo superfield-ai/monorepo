@@ -9,7 +9,7 @@ profile on the native provider". The wrapper is melt/scripts/native-real-env.sh;
 - blobs/<hex>: one single-layer image per workload image of the fixture. Each is a flat, deterministic tar
   (sorted, uid 0, mtime 0, no device nodes) made from a public image pinned by digest (PINNED below) plus a
   small overlay this script writes. Its digest is the sha256 of the tar. The postgres overlay adds a start
-  script that runs initdb on an empty volume. The app overlay adds /app, a busybox shell script with the
+  script. The app overlay adds /app, a busybox shell script with the
   `seed`, `serve` and `worker` modes the fixture names. Both add /etc/passwd and /etc/group entries for the
   invoking uid and gid, because the job runs as that uid (fastenv-ns maps it one to one) and initdb looks
   itself up. So the digests depend on the host's uid and gid, and are written into the spec, never committed.
@@ -17,7 +17,8 @@ profile on the native provider". The wrapper is melt/scripts/native-real-env.sh;
 - volumes/: the operator volume registry (version 1) with the `pgdata` volume, owned by the first deploy's
   principal and scoped to `typical/postgres`, and the shared read-only `worker-lease` volume the scaled worker's
   lease sockets are bound in (`lease_volume.volume_dir` is its data directory). `reset-volumes OUT` makes them
-  empty again before a run.
+  empty again before a run, and removes the deployment record under melt/native. Nothing here fills `pgdata`: the fixture's `initdb` job writes it before Postgres
+  starts (deploy.md, "A setup job writes its service's volume").
 - pki/: a throwaway CA, the queue API's server identity (api.pem, api.key, for api.internal) and the deploy
   controller's identity (ctl.pem, ctl.key), made with openssl. The test starts the queue API with them.
 - typical.yaml: the fixture tests/fixtures/native/typical-app.yaml with the built images, the secret files,
@@ -70,13 +71,10 @@ BUFFER = 64 << 10
 SLOTS = 8
 
 PG_START = """#!/bin/sh
-# Start Postgres on the pgdata volume as the job's own uid. initdb runs once, on an empty volume.
+# Start Postgres on the pgdata volume as the job's own uid. The initdb job wrote the cluster: this never
+# makes one, so Postgres starts only on the data that job left.
 set -eu
 D=/var/lib/postgresql/data
-if [ ! -s "$D/PG_VERSION" ]; then
-  /usr/lib/postgresql/16/bin/initdb -D "$D" -U app_admin --auth=scram-sha-256 \\
-    --pwfile=/run/secrets/db_admin_password >/dev/null
-fi
 exec /usr/lib/postgresql/16/bin/postgres -D "$D" -p 6543 -c listen_addresses=127.0.0.1 \\
   -c unix_socket_directories= -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap
 """
@@ -293,6 +291,8 @@ def write_secrets(out):
 
 
 def reset_volumes(out):
+    # The deployment record of an earlier run says its initdb job ran. An emptied volume needs it again.
+    subprocess.run(["rm", "-rf", os.path.join(out, "melt", "native")], check=True)
     d = os.path.join(out, "volumes")
     if os.path.exists(d):
         subprocess.run(["chmod", "-R", "u+w", d], check=True)
@@ -331,27 +331,7 @@ def reset_volumes(out):
     }
     with open(os.path.join(d, "volumes.json"), "w") as f:
         json.dump(state, f)
-    init_pgdata(out, os.path.join(d, "data", "pgdata"))
     return d
-
-
-def init_pgdata(out, pgdata):
-    """Run initdb into the pgdata volume on the host, as the invoking uid, with the pinned postgres image.
-
-    Why: the server measures a service's readiness once, at activate, and every probe spends one of the health
-    endpoint's setup-time pairs (`relay::open_probe`, `slots-exhausted`). A cold initdb takes seconds, longer
-    than the pairs last at one probe per 50 ms, so Postgres on an empty volume never reads ready. The start
-    script still runs initdb itself on an empty volume; this only makes the first start a warm one.
-    """
-    uid, gid = os.getuid(), os.getgid()
-    ident = os.path.join(out, "initdb-passwd")
-    with open(ident, "w") as f:
-        f.write("melt:x:%d:%d:melt:/nonexistent:/bin/sh\n" % (uid, gid))
-    secret = os.path.join(out, "secrets", "db_admin_password")
-    run("docker", "run", "--rm", "--network", "none", "--user", "%d:%d" % (uid, gid),
-        "-v", "%s:/etc/passwd:ro" % ident, "-v", "%s:/d" % pgdata, "-v", "%s:/pw:ro" % secret,
-        PINNED["postgres"], "/usr/lib/postgresql/16/bin/initdb", "-D", "/d", "-U", "app_admin",
-        "--auth=scram-sha-256", "--pwfile=/pw", stdout=subprocess.DEVNULL)
 
 
 def openssl(cwd, *args):
@@ -412,7 +392,7 @@ def write_spec(out, fixture, digests, secret_dir, pki):
         ('root: "@ROOT@/melt"', 'root: "%s/melt"' % out),
         # The lease volume's data directory, which reset_volumes registers: fastenv's <volumes.dir>/data/<id>.
         ('volume_dir: "@ROOT@/lease"', 'volume_dir: "%s/volumes/data/%s"' % (out, LEASE_VOLUME)),
-        # Postgres starts through the image's start script, which runs initdb on an empty volume.
+        # Postgres starts through the image's start script.
         ("entrypoint: [/usr/local/bin/postgres, -p, \"6543\", -D, /var/lib/postgresql/data]",
          "entrypoint: [/usr/local/bin/melt-pg-start]\n    ingress: [pg]"),
     ]

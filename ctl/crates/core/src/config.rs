@@ -642,6 +642,10 @@ pub struct Config {
     /// place that fallback happens, so a resolved-but-unset value here is not
     /// itself "no image configured".
     pub ci_image: Resolved<String>,
+    /// See [`CiSection::image_contexts`].
+    pub ci_image_contexts: Resolved<Vec<String>>,
+    /// The node's grant of named build contexts (global `build_contexts`).
+    pub build_context_grants: Resolved<std::collections::BTreeMap<String, String>>,
     /// Environment variable names forwarded into the CI container.
     pub ci_env: Resolved<Vec<String>>,
     /// Extra `docker run` flags for the CI container — the cache-mount escape
@@ -744,6 +748,8 @@ impl Default for Config {
             ci_workflow: Resolved::default_of(String::new()),
             required_checks: Resolved::default_of(Vec::new()),
             ci_image: Resolved::default_of(String::new()),
+            ci_image_contexts: Resolved::default_of(Vec::new()),
+            build_context_grants: Resolved::default_of(Default::default()),
             ci_env: Resolved::default_of(Vec::new()),
             ci_docker_args: Resolved::default_of(Vec::new()),
             ci_require_test_evidence: Resolved::default_of(false),

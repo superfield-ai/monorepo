@@ -453,6 +453,7 @@ fn wire_spec(digest_char: char, volume: bool) -> ServiceSpec {
                 name: "data".into(),
                 path: "/data".into(),
                 read_only: false,
+                before_service: None,
             }]
         } else {
             vec![]

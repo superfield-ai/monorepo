@@ -257,6 +257,7 @@ pub(super) fn volumes_and_writer_fencing(ctx: &Ctx) -> R {
         name: name.clone(),
         path: "/data".into(),
         read_only: false,
+        before_service: None,
     }];
     submit(
         ctx,

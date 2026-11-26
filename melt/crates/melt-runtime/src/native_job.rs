@@ -26,6 +26,7 @@
 //!   and says the activation consumed a receipt (`receipt_consumed: true`). Anything else (the mode is not
 //!   offered, the activation is refused, or it succeeds with no consumed receipt) stops the exact incarnation
 //!   and is `Unsupported` (`credentials.activation`), so a job never runs without its credential.
+//! - A call refused `grant-expired` rereads the token file, dials again and is made once more ([`RereadBackend`]).
 //! - A dropped connection is dialed again (`connect` knows the socket and the token). A read that was never
 //!   written is repeated. A mutation whose reply was lost is reconciled by asking the provider for the stored
 //!   operation under the same request ID, and is resent with that same ID only if the provider holds none.
@@ -271,7 +272,91 @@ fn no_activation(mode: &str, why: &str) -> JobError {
     }
 }
 
+type Wire = WireBackend<UnixTransport>;
+
+/// A wire client that outlives its token (feature `fastenv-run-enrolled-renews-its-token`). A call
+/// refused `grant-expired` was refused before any effect. The client then reads the token file again,
+/// dials, and makes the same call once more. A second `grant-expired` is the call's answer. So is the
+/// first one when no new connection can be made.
+pub struct RereadBackend {
+    dial: Box<dyn Fn() -> Result<Wire, String> + Send + Sync>,
+    current: RwLock<Arc<Wire>>,
+}
+
+impl RereadBackend {
+    /// `dial` reads the token file and connects. It runs now, and again after each expiry.
+    pub fn new(
+        dial: impl Fn() -> Result<Wire, String> + Send + Sync + 'static,
+    ) -> Result<RereadBackend, String> {
+        let current = RwLock::new(Arc::new(dial()?));
+        Ok(RereadBackend {
+            dial: Box::new(dial),
+            current,
+        })
+    }
+
+    fn call<T>(&self, f: impl Fn(&Wire) -> Result<T, BackendError>) -> Result<T, BackendError> {
+        let used = self
+            .current
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match f(&used) {
+            Err(e) if token_expired(&e) => {
+                let Ok(fresh) = (self.dial)() else {
+                    return Err(e);
+                };
+                let fresh = Arc::new(fresh);
+                *self.current.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+                f(&fresh)
+            }
+            other => other,
+        }
+    }
+
+    /// [`WireBackend::attest`], under the same rule.
+    pub fn attest(
+        &self,
+        incarnation: &fastenv::backend::IncarnationId,
+    ) -> Result<Value, BackendError> {
+        self.call(|b| b.attest(incarnation))
+    }
+}
+
+fn token_expired(e: &BackendError) -> bool {
+    matches!(e, BackendError::Refused(r) if r.reason == fastenv::socket_grant::GRANT_EXPIRED)
+}
+
+impl Backend for RereadBackend {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        self.call(|b| b.capabilities())
+    }
+    fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+        self.call(|b| b.submit(env))
+    }
+    fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+        self.call(|b| b.operation(s, r))
+    }
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        self.call(|b| b.snapshot(scope))
+    }
+    fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError> {
+        self.call(|b| b.events(scope, after))
+    }
+    fn logs(&self, i: &IncarnationId, from: LogCursor) -> Result<LogStream, BackendError> {
+        self.call(|b| b.logs(i, from))
+    }
+}
+
 /// Dial the operator's fastenv service socket with a job token.
+fn dial_reread(
+    socket: &std::path::Path,
+    token_file: &std::path::Path,
+) -> Result<RereadBackend, String> {
+    let (socket, token_file) = (socket.to_path_buf(), token_file.to_path_buf());
+    RereadBackend::new(move || dial(&socket, &token_file))
+}
+
 fn dial(
     socket: &std::path::Path,
     token_file: &std::path::Path,
@@ -480,7 +565,7 @@ impl NativeJobs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Arc::new(NoTokenYet {
                 token_file: token_file.to_path_buf(),
             }),
-            _ => Arc::new(dial(socket, token_file)?),
+            _ => Arc::new(dial_reread(socket, token_file)?),
         };
         let mut jobs = Self::new(backend, deployment, session)?;
         jobs.dial = Some(Dial {
@@ -507,7 +592,7 @@ impl NativeJobs {
         let Some(d) = &self.dial else {
             return false;
         };
-        match dial(&d.socket, &d.token_file) {
+        match dial_reread(&d.socket, &d.token_file) {
             Ok(b) => {
                 *self.backend.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(b);
                 true
@@ -827,16 +912,19 @@ impl NativeJobs {
                     name: m.volume.clone(),
                     path: m.path.clone(),
                     read_only: true,
+                    before_service: None,
                 })
                 .chain(job.output_mount.iter().map(|m| VolumeMount {
                     name: m.volume.clone(),
                     path: m.path.clone(),
                     read_only: false,
+                    before_service: None,
                 }))
                 .chain(job.broker_mount.iter().map(|m| VolumeMount {
                     name: m.volume.clone(),
                     path: m.path.clone(),
                     read_only: self.broker_read_only(),
+                    before_service: None,
                 }))
                 .collect(),
             files: Vec::new(),
@@ -1036,5 +1124,77 @@ impl JobHost for NativeJobs {
             Err(JobError::Failed(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_job_fixture::{serve_checked, FixtureProvider, LineCheck};
+    use std::sync::Mutex;
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// ADVISORY (fixture): the real wire client against the fixture provider, behind a check that refuses
+    /// every operation line whose token is not the one named live, with the gate's own reply shape.
+    #[test]
+    fn grant_expired_rereads_the_token_file_and_retries_once() {
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = Dir(base.join(format!("nj-exp-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (socket, token_file) = (dir.0.join("s"), dir.0.join("t"));
+        let live = Arc::new(Mutex::new("first".to_owned()));
+        // The token of every operation line, in order. The hello of a new connection is not one.
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (l, s) = (Arc::clone(&live), Arc::clone(&seen));
+        serve_checked(&socket, Arc::new(FixtureProvider::new()), move |_| {
+            let (live, seen) = (Arc::clone(&l), Arc::clone(&s));
+            let check: LineCheck = Box::new(move |line| {
+                let v: Value = serde_json::from_str(line).ok()?;
+                if v.get("hello").is_some() {
+                    return None;
+                }
+                let token = v["token"].as_str()?.to_owned();
+                seen.lock().unwrap().push(token.clone());
+                (token != *live.lock().unwrap()).then(|| {
+                    serde_json::json!({"ok": false, "error": {
+                        "kind": "refused", "message": fastenv::socket_grant::GRANT_EXPIRED }})
+                    .to_string()
+                })
+            });
+            check
+        })
+        .unwrap();
+        std::fs::write(&token_file, "first\n").unwrap();
+        let jobs = NativeJobs::connect(
+            &socket,
+            &token_file,
+            "shop",
+            "00000000-0000-4000-8000-000000000001",
+        )
+        .unwrap();
+        jobs.observe("web").unwrap();
+
+        // The token is renewed under the client, and the one it holds expires.
+        std::fs::write(&token_file, "second\n").unwrap();
+        *live.lock().unwrap() = "second".to_owned();
+        seen.lock().unwrap().clear();
+        jobs.observe("web")
+            .expect("the call is retried with the reread token");
+        assert_eq!(*seen.lock().unwrap(), ["first", "second"]);
+
+        // The file holds nothing newer: one retry, and the call fails naming the refusal.
+        *live.lock().unwrap() = "third".to_owned();
+        seen.lock().unwrap().clear();
+        let why = jobs.observe("web").unwrap_err().to_string();
+        assert!(why.contains(fastenv::socket_grant::GRANT_EXPIRED), "{why}");
+        assert_eq!(*seen.lock().unwrap(), ["second", "second"]);
     }
 }

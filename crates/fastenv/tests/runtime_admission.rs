@@ -1220,3 +1220,175 @@ fn real_cgroup_cpu_quota_throttles_and_does_not_kill() {
     assert!(ev.iter().all(|e| !e.is_exit()));
     assert_eq!(after.oom_kill, 0);
 }
+
+// ---- the setup-job hand-over (native-setup-job-writes-its-service-volume) ------------------
+
+fn hand_over(
+    v: &Volumes,
+    inc: &str,
+    target: &str,
+    gen: u64,
+    life: &dyn Liveness,
+    service_live: Option<&str>,
+) -> Result<WriteToken, VolumeError> {
+    let live = || service_live.map(str::to_owned);
+    v.attach_hand_over(
+        "p1",
+        "shop/initdb",
+        "data",
+        inc,
+        gen,
+        life,
+        &HandOver {
+            service_scope: target,
+            service_live: &live,
+        },
+    )
+}
+
+#[test]
+fn volume_hand_over_admits_the_job_then_the_service_on_what_it_wrote() {
+    let (_d, l, v) = setup();
+    create(&v, &l, "data", Retain::Retain);
+    let job = hand_over(&v, "job-a", "shop/db", 0, &Fixed(vec![]), None).unwrap();
+    v.check_write(&job).unwrap();
+    std::fs::write(v.data_dir("data").join("PG_VERSION"), b"16").unwrap();
+    // The job is proven ended: the service takes the one writer and the job's token dies.
+    let ended = Fixed(vec![("job-a", Life::Terminated)]);
+    let svc = attach_w(&v, "svc", 1, &ended).unwrap();
+    assert!(v.check_write(&job).is_err());
+    v.check_write(&svc).unwrap();
+    assert!(v.data_dir("data").join("PG_VERSION").is_file());
+    assert!(v.audit().is_empty());
+}
+
+#[test]
+fn volume_hand_over_is_refused_while_the_service_runs() {
+    let (_d, l, v) = setup();
+    create(&v, &l, "data", Retain::Retain);
+    // A live incarnation of the service that holds nothing of the volume.
+    let e = hand_over(&v, "job-a", "shop/db", 0, &Fixed(vec![]), Some("svc")).unwrap_err();
+    assert!(matches!(e, VolumeError::ServiceLive { .. }), "{e}");
+    assert!(e.to_string().contains("service-live"), "{e}");
+    assert!(v.get("data").unwrap().attachments.is_empty());
+    // The service's own writer, running or not proven ended.
+    attach_w(&v, "svc", 0, &Fixed(vec![])).unwrap();
+    for life in [Life::Live, Life::Unknown] {
+        let running = Fixed(vec![("svc", life)]);
+        let e = hand_over(&v, "job-a", "shop/db", 1, &running, None).unwrap_err();
+        assert!(e.to_string().contains("service-live"), "{e}");
+    }
+}
+
+#[test]
+fn volume_a_job_with_no_ordering_before_the_service_is_refused() {
+    let (_d, l, v) = setup();
+    create(&v, &l, "data", Retain::Retain);
+    // No hand-over declared: the refusal a deploy met at 13405b316.
+    let e = v
+        .attach(
+            "p1",
+            "shop/initdb",
+            "data",
+            "job-a",
+            Access::ExclusiveWrite,
+            0,
+            &Fixed(vec![]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, VolumeError::Foreign(_)) && e.to_string().contains("ordered before"),
+        "{e}"
+    );
+    // Ordered before another service than the one the volume belongs to.
+    let e = hand_over(&v, "job-a", "shop/api", 0, &Fixed(vec![]), None).unwrap_err();
+    assert!(
+        matches!(e, VolumeError::Foreign(_)) && e.to_string().contains("not-ordered"),
+        "{e}"
+    );
+    assert!(v.get("data").unwrap().attachments.is_empty());
+}
+
+#[test]
+fn volume_two_concurrent_writers_are_refused_during_a_hand_over() {
+    let (_d, l, v) = setup();
+    create(&v, &l, "data", Retain::Retain);
+    hand_over(&v, "job-a", "shop/db", 0, &Fixed(vec![]), None).unwrap();
+    let running = Fixed(vec![("job-a", Life::Live)]);
+    // A second job, then the service as a writer, then the service as a reader.
+    let second = hand_over(&v, "job-b", "shop/db", 1, &running, None).unwrap_err();
+    let writer = attach_w(&v, "svc", 1, &running).unwrap_err();
+    let reader = v
+        .attach(
+            "p1",
+            "shop/db",
+            "data",
+            "svc-ro",
+            Access::ReadOnly,
+            1,
+            &running,
+        )
+        .unwrap_err();
+    for e in [second, writer, reader] {
+        assert!(e.to_string().contains("writer-attached"), "{e}");
+    }
+    assert_eq!(v.get("data").unwrap().attachments.len(), 1);
+}
+
+// ---- read-only attach from another scope (melt-native-read-only-volume-mounts) ---------------
+
+#[test]
+fn volume_read_only_attach_from_another_scope_needs_shared_readonly_and_never_writes() {
+    let (_d, l, v) = setup();
+    let mut shared = nv("data", Retain::Retain);
+    shared.shared_readonly = true;
+    v.create(shared, &l, DOMAIN, StorageCapability::PROVEN_TODAY)
+        .unwrap();
+    let ro = |inc: &str| {
+        v.attach(
+            "p1",
+            "shop/worker",
+            "data",
+            inc,
+            Access::ReadOnly,
+            0,
+            &Fixed(vec![]),
+        )
+    };
+    // A shared-readonly volume admits a reader from another scope.
+    ro("worker-a").unwrap();
+    // A write through the same scope is refused `foreign`, by name.
+    let e = v
+        .attach(
+            "p1",
+            "shop/worker",
+            "data",
+            "worker-w",
+            Access::ExclusiveWrite,
+            0,
+            &Fixed(vec![]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, VolumeError::Foreign(_)) && e.to_string().contains("own service scope"),
+        "{e}"
+    );
+    // A volume not registered shared-readonly refuses the read-only attach, by name.
+    create(&v, &l, "private", Retain::Retain);
+    let e = v
+        .attach(
+            "p1",
+            "shop/worker",
+            "private",
+            "worker-b",
+            Access::ReadOnly,
+            0,
+            &Fixed(vec![]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, VolumeError::Foreign(_))
+            && e.to_string().contains("private is not shared read-only"),
+        "{e}"
+    );
+}

@@ -223,6 +223,7 @@ fn what_docker_cannot_enforce_is_refused_by_name_before_any_engine_call() {
             name: "data".into(),
             path: "/proc/x".into(),
             read_only: false,
+            before_service: None,
         }]
     });
     assert_eq!(x.field, "volumes.path");

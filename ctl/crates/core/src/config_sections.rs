@@ -162,6 +162,12 @@ pub struct CiSection {
     /// agent does.
     #[serde(default)]
     pub image: String,
+    /// `forgectl-ci-image-named-build-contexts`: extra named build contexts a
+    /// `dockerfile:` image copies from (`COPY --from=<name> ...`). Names
+    /// only: the node maps each name to a host directory in its global
+    /// `build_contexts`. A name the node does not grant refuses the build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_contexts: Vec<String>,
     /// Environment variable **names** forwarded from the host into the CI
     /// container — the CI-side twin of [`crate::SandboxConfig`]'s `env`.
     /// Names only, never values, for the same reason: `docker run -e NAME`
@@ -383,6 +389,11 @@ pub struct GlobalConfig {
     /// path names the new location if a leftover entry is ever seen here.
     #[serde(default)]
     pub flowd: FlowdSection,
+    /// `forgectl-ci-image-named-build-contexts`: the node's grant of named
+    /// extra build contexts, name to host directory. A project's
+    /// `ci.image_contexts` can name only these.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub build_contexts: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for GlobalConfig {
@@ -397,6 +408,7 @@ impl Default for GlobalConfig {
             cluster: ClusterSection::default(),
             logs: LogsSection::default(),
             flowd: FlowdSection::default(),
+            build_contexts: Default::default(),
         }
     }
 }

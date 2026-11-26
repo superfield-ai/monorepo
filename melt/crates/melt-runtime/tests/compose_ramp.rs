@@ -91,6 +91,7 @@ fn spec_of(name: &str) -> ServiceSpec {
                     name,
                     path,
                     read_only: false,
+                    before_service: None,
                 }]
             })
             .unwrap_or_default(),

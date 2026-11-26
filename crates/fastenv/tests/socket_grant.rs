@@ -1931,3 +1931,21 @@ mod gated_v0_connection {
         }
     }
 }
+
+#[test]
+fn a_setup_job_volume_hand_over_needs_the_target_service_in_the_grant() {
+    let w = world();
+    let mut g = grant();
+    g.ops = set(&["create"]);
+    let t = w.a.issue_root("worker-1", "job-1", g, None, None).unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    let create = |target: &str| {
+        line(
+            json!({"scope": scope_of("w1"), "body": {"op": "create", "spec": {"volumes": [
+                {"name": "vol-1", "path": "/d", "before_service": target}]}}}),
+            &t.token,
+        )
+    };
+    admitted(c.admit(&create("w1")));
+    assert_eq!(reason(c.admit(&create("w2"))), SCOPE_DENIED);
+}

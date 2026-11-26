@@ -671,6 +671,7 @@ impl ReplicaCredentials for QueueReplicaCredentials {
                 name: name.clone(),
                 path: path.clone(),
                 read_only: true,
+                before_service: None,
             })
             .collect()
     }

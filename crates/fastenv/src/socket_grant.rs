@@ -578,6 +578,14 @@ impl Authority {
         self.lock().enrollments.remove(principal);
     }
 
+    /// Whether `principal`'s enrollment now is exactly the process `peer`.
+    pub fn is_enrolled_as(&self, principal: &str, peer: &Peer) -> bool {
+        self.lock()
+            .enrollments
+            .get(principal)
+            .is_some_and(|e| e.matches(peer))
+    }
+
     /// Whether `principal` holds an enrollment now.
     pub fn is_enrolled(&self, principal: &str) -> bool {
         self.lock().enrollments.contains_key(principal)
@@ -1345,6 +1353,9 @@ struct View {
     /// may use is the grant's, not the request's (`fastenv-network-relay`).
     ingress: Vec<String>,
     mounts: Vec<String>,
+    /// The services a version 1 mount writes a volume for (`before_service`). The grant holds them
+    /// as it holds the request's own service.
+    hand_overs: Vec<String>,
     tier: Option<String>,
     profile: Option<String>,
     resources: BTreeMap<String, u64>,
@@ -1498,6 +1509,7 @@ fn v1_view(top: &serde_json::Map<String, Value>, verb: Verb) -> Result<View, Ref
     )?;
     // A version 1 volume mount names an operator-registered volume by `name`.
     let mut mounts = vec![];
+    let mut hand_overs = vec![];
     for m in spec
         .get("volumes")
         .and_then(Value::as_array)
@@ -1510,6 +1522,11 @@ fn v1_view(top: &serde_json::Map<String, Value>, verb: Verb) -> Result<View, Ref
             .and_then(Value::as_str)
             .ok_or_else(|| refuse("volumes", HOST_PATH_REFUSED))?;
         mounts.push(name.to_owned());
+        match m.get("before_service") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => hand_overs.push(s.clone()),
+            Some(_) => return Err(refuse("volumes", TOKEN_INVALID)),
+        }
     }
     let mut resources = BTreeMap::new();
     for src in [spec.get("limits"), body.and_then(|b| b.get("limits"))] {
@@ -1543,6 +1560,7 @@ fn v1_view(top: &serde_json::Map<String, Value>, verb: Verb) -> Result<View, Ref
         endpoints,
         ingress,
         mounts,
+        hand_overs,
         tier: spec.get("tier").and_then(Value::as_str).map(str::to_owned),
         profile: spec
             .get("profile")
@@ -1562,6 +1580,9 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
         if !grant.deployments.contains(d) || !grant.services.contains(s) {
             return Err(refuse("scope", SCOPE_DENIED));
         }
+    }
+    if v.hand_overs.iter().any(|s| !grant.services.contains(s)) {
+        return Err(refuse("volumes", SCOPE_DENIED));
     }
     // An operation of [`INCARNATION_SCOPED`] may name its incarnation instead
     // of its scope, because which service an incarnation belongs to is the
@@ -1714,6 +1735,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
             .into_iter()
             .chain(mount_ids(top.get("volumes"))?)
             .collect(),
+        hand_overs: vec![],
         tier: top.get("tier").and_then(Value::as_str).map(str::to_owned),
         profile: top
             .get("profile")
@@ -1736,6 +1758,7 @@ pub fn grant_covering(line: &Value) -> Result<Grant, Refusal> {
         g.deployments.insert(d);
         g.services.insert(s);
     }
+    g.services.extend(v.hand_overs);
     g.images.extend(v.images);
     g.endpoints.extend(v.endpoints);
     g.endpoints.extend(v.ingress);

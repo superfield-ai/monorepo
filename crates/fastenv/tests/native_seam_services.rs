@@ -827,6 +827,7 @@ fn mount(name: &str, read_only: bool) -> VolumeMount {
         name: name.into(),
         path: format!("/{name}"),
         read_only,
+        before_service: None,
     }
 }
 
@@ -1067,6 +1068,7 @@ fn mount_at(name: &str, path: &str, read_only: bool) -> VolumeMount {
         name: name.into(),
         path: path.into(),
         read_only,
+        before_service: None,
     }
 }
 
@@ -1436,4 +1438,198 @@ fn defeat_run_without_the_writer_fence_a_second_writer_is_accepted() {
     rig.volumes.set_defeat(VolumeDefeat::NoFencing);
     assert!(attempt("second").is_ok(), "the mutation accepts it");
     rig.volumes.set_defeat(VolumeDefeat::None);
+}
+
+// ---- a setup job writes its service's volume (native-setup-job-writes-its-service-volume) ------------
+//
+// ADVISORY, as above: the launcher mounts nothing. Observed: the real server's admission, fence and
+// detach. The write through the kernel bind is `melt-cli --test native_typical_real` on a grant host.
+
+/// A live domain watchdog on the rig's state directory, which a timed job's `prepare` needs.
+struct Dog(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Dog {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn hand_over_rig(tag: &str) -> (Rig, Dog) {
+    let rig = rig(tag, BOTH);
+    data_volume(&rig);
+    let t = rig._tmp.path();
+    let host = fixture::Host::new(&t.join("host")).unwrap();
+    let dog = fastenv::watchdog::Supervisor::open(
+        &t.join("state").join(fastenv::watchdog::DIR),
+        &host_boot_id().unwrap(),
+        Box::new(host.probe()),
+        Arc::new(fastenv::journal::SystemClock),
+        Default::default(),
+    )
+    .unwrap();
+    let keep = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let k = keep.clone();
+    std::thread::spawn(move || dog.run_while(|| k.load(std::sync::atomic::Ordering::SeqCst)));
+    (rig, Dog(keep))
+}
+
+/// A job's spec: a bounded workload that mounts `data` writable and ends before `before`.
+fn job_spec(rig: &Rig, job: &str, before: Option<&str>) -> ServiceSpec {
+    let mut m = mount_at("data", "/app", false);
+    m.before_service = before.map(str::to_owned);
+    let mut s = rig.spec(job, &[], vec![m]);
+    s.limits.wall_clock_secs = Some(300);
+    s
+}
+
+fn stop(rig: &Rig, who: &AdmittedAuthority, service: &str, n: u64, inc: &str) {
+    let r = rig.call(
+        Some(who),
+        service,
+        n,
+        Some(1),
+        Some(inc),
+        json!({"op": "stop", "grace_secs": 1}),
+    );
+    assert_eq!(r["ok"], json!(true), "{r}");
+}
+
+#[test]
+fn a_setup_job_writes_the_service_volume_ends_and_the_service_starts_on_it() {
+    let (rig, _dog) = hand_over_rig("ho-ok");
+    let who = rig.who(&[&rig.digest]);
+    let mut spec = job_spec(&rig, "initdb", Some("render"));
+    // The job ends by itself, as a setup job does.
+    spec.command[2] = "exit 0".into();
+    rig.create(&who, "initdb", 80, &spec);
+    let r = rig.prepare(Some(&who), "initdb", 81, 1);
+    assert_eq!(r["result"]["state"], json!("succeeded"), "{r}");
+    let inc = inc_of(&r);
+    let rec = rig.volumes.get("data").unwrap();
+    assert_eq!(rec.scope, "shop/render");
+    assert_eq!(rec.attachments.len(), 1);
+    assert_eq!(rec.attachments[0].incarnation, inc);
+    assert_eq!(rec.attachments[0].scope, "shop/initdb");
+    assert_eq!(rec.attachments[0].access, Access::ExclusiveWrite);
+    assert!(!rig.mounts_seen.lock().unwrap()[0].binds[0].read_only);
+    let a = activate(&rig, &who, "initdb", 82, &inc);
+    assert_eq!(a["ok"], json!(true), "{a}");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !rig.volumes.get("data").unwrap().attachments.is_empty() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the ended job's write was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    rig.create(
+        &who,
+        "render",
+        83,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", false)]),
+    );
+    let r = rig.prepare(Some(&who), "render", 84, 1);
+    assert_eq!(r["result"]["state"], json!("succeeded"), "{r}");
+    let rec = rig.volumes.get("data").unwrap();
+    assert_eq!(rec.generation, 2);
+    assert_eq!(rec.attachments[0].scope, "shop/render");
+}
+
+#[test]
+fn a_setup_job_volume_write_is_refused_while_the_service_runs() {
+    // The service mounts the volume, then one that does not: either is a live incarnation.
+    for (tag, mounted) in [("ho-run", true), ("ho-run-bare", false)] {
+        let (rig, _dog) = hand_over_rig(tag);
+        let who = rig.who(&[&rig.digest]);
+        let volumes = mounted.then(|| mount_at("data", "/app", false));
+        rig.create(
+            &who,
+            "render",
+            85,
+            &rig.spec("render", &[], volumes.into_iter().collect()),
+        );
+        let svc = inc_of(&rig.prepare(Some(&who), "render", 86, 1));
+        let a = activate(&rig, &who, "render", 87, &svc);
+        assert_eq!(a["ok"], json!(true), "{a}");
+        rig.create(
+            &who,
+            "initdb",
+            88,
+            &job_spec(&rig, "initdb", Some("render")),
+        );
+        let r = rig.prepare(Some(&who), "initdb", 89, 1);
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert!(refused_text(&r).contains("service-live"), "{r}");
+        assert!(!rig.job.join("ran-initdb").exists(), "no code ran");
+        stop(&rig, &who, "render", 90, &svc);
+    }
+}
+
+#[test]
+fn a_setup_job_volume_write_with_no_ordering_before_the_service_is_refused() {
+    let (rig, _dog) = hand_over_rig("ho-order");
+    let who = rig.who(&[&rig.digest]);
+    for (job, n, before, name) in [
+        ("initdb", 91, None, "foreign"),
+        ("seed", 93, Some("api"), "not-ordered"),
+    ] {
+        rig.create(&who, job, n, &job_spec(&rig, job, before));
+        let r = rig.prepare(Some(&who), job, n + 1, 1);
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert!(refused_text(&r).contains(name), "{r}");
+        assert!(!rig.job.join(format!("ran-{job}")).exists(), "no code ran");
+    }
+    assert!(rig.volumes.get("data").unwrap().attachments.is_empty());
+}
+
+#[test]
+fn a_second_volume_writer_is_refused_while_a_setup_job_holds_it() {
+    let (rig, _dog) = hand_over_rig("ho-two");
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "initdb",
+        95,
+        &job_spec(&rig, "initdb", Some("render")),
+    );
+    let r = rig.prepare(Some(&who), "initdb", 96, 1);
+    assert_eq!(r["result"]["state"], json!("succeeded"), "{r}");
+    let first = inc_of(&r);
+    rig.create(&who, "seed", 97, &job_spec(&rig, "seed", Some("render")));
+    let r = rig.prepare(Some(&who), "seed", 98, 1);
+    assert!(refused_text(&r).contains("writer-attached"), "{r}");
+    rig.create(
+        &who,
+        "render",
+        99,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", false)]),
+    );
+    let r = rig.prepare(Some(&who), "render", 100, 1);
+    assert!(refused_text(&r).contains("writer-attached"), "{r}");
+    assert_eq!(rig.volumes.get("data").unwrap().attachments.len(), 1);
+    stop(&rig, &who, "initdb", 101, &first);
+}
+
+#[test]
+fn a_volume_hand_over_from_anything_but_a_bounded_writer_is_refused_at_create() {
+    let (rig, _dog) = hand_over_rig("ho-shape");
+    let who = rig.who(&[&rig.digest]);
+    let mut unbounded = job_spec(&rig, "initdb", Some("render"));
+    unbounded.limits.wall_clock_secs = Some(0);
+    let mut reader = job_spec(&rig, "initdb", Some("render"));
+    reader.volumes[0].read_only = true;
+    let unnamed = job_spec(&rig, "initdb", Some("not a service"));
+    for (n, spec) in [(102, unbounded), (103, reader), (104, unnamed)] {
+        let r = rig.call(
+            Some(&who),
+            "initdb",
+            n,
+            None,
+            None,
+            json!({"op": "create", "spec": spec}),
+        );
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert!(refused_text(&r).contains("volumes.before_service"), "{r}");
+    }
 }

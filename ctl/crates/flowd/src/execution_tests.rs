@@ -111,6 +111,7 @@ fn project(project_id: &str, repository: &str, steps: Vec<ManifestStep>) -> Regi
         image: "ci-image:latest".to_string(),
         builder_image: "docker:27".to_string(),
         builder_platform: "linux/amd64".to_string(),
+        image_contexts: Vec::new(),
         secrets: Vec::new(),
         mounts: Vec::new(),
         network_rules: Vec::new(),
@@ -1252,6 +1253,63 @@ fn builder_records_recipe_context_base_image_entrypoint_and_platform() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// `forgectl-ci-image-named-build-contexts`: the confined builder passes the
+/// granted named contexts to `docker build`, mounts them read-only, and
+/// refuses a name the node does not grant before the builder runs.
+#[test]
+fn builder_passes_granted_named_contexts_and_refuses_ungranted_ones() {
+    let root = scratch_root("builder-ctx");
+    let (repo, oid) = repo_with_dockerfile(&root, "FROM scratch\nCOPY --from=web marker /marker\n");
+    let web = root.join("web-input");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("marker"), "x").unwrap();
+    let make = |granted: bool| {
+        let mut projects = HashMap::new();
+        let mut p = project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]);
+        p.image = "dockerfile:ci/Dockerfile".to_string();
+        p.image_contexts = vec!["web".to_string()];
+        projects.insert("ctl".to_string(), p);
+        let h = harness(projects, root.join("repos"), root.join("runs"));
+        h.runner
+            .answer("docker build", "FLOWD_BUILD_DIGEST=sha256:0123456789abcdef\n");
+        let grants = if granted {
+            std::collections::BTreeMap::from([("web".to_string(), web.display().to_string())])
+        } else {
+            Default::default()
+        };
+        let engine = h
+            .engine
+            .with_build_context_grants(grants)
+            .with_step_runner(Arc::clone(&h.runner) as Arc<dyn AttemptStepRuntime>);
+        (h.runner, engine)
+    };
+    let (runner, engine) = make(true);
+    engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .expect("begin with a granted context");
+    let command = runner.calls().first().expect("builder ran").0.clone();
+    assert!(
+        command.contains(&format!("--build-context web={}", web.display())),
+        "{command}"
+    );
+    let sandbox = runner.last_sandbox().expect("builder sandbox");
+    assert!(
+        sandbox
+            .docker_args
+            .contains(&format!("{0}:{0}:ro", web.display())),
+        "{:?}",
+        sandbox.docker_args
+    );
+
+    let (runner, engine) = make(false);
+    let err = engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap_err();
+    assert!(err.to_string().contains("does not grant the build context web"), "{err}");
+    assert!(runner.calls().is_empty(), "the builder must not run");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     forge_flowd_proto_grpc::durable::types::hex_encode(
         &forge_flowd_proto_grpc::durable::types::sha256_digest(bytes),
@@ -1705,6 +1763,7 @@ fn validate_registered_projects_refuses_invalid_registry_entries() {
         image: "ci:1".to_string(),
         builder_image: "docker:27".to_string(),
         builder_platform: "linux/amd64".to_string(),
+        image_contexts: Vec::new(),
         secrets: vec![],
         mounts: vec![],
         network_rules: vec![],

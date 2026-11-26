@@ -94,6 +94,10 @@
                 socket: "/run/flowd/flowd.sock".to_string(),
                 ..Default::default()
             },
+            build_contexts: std::collections::BTreeMap::from([(
+                "web".to_string(),
+                "/srv/web-input".to_string(),
+            )]),
         }
     }
 

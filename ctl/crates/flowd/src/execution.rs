@@ -217,6 +217,9 @@ pub struct AttemptEngine {
     profiles: ExecutionProfiles,
     /// Where manifest cache mounts live; `None` mounts no cache.
     cache_root: Option<PathBuf>,
+    /// `forgectl-ci-image-named-build-contexts`: the node's grant of named
+    /// build contexts (flowd config `build_contexts`), name to host directory.
+    build_context_grants: std::collections::BTreeMap<String, String>,
     /// Every call the gate run port received (tests).
     #[cfg(test)]
     pub(crate) gate_port_calls: std::sync::atomic::AtomicUsize,
@@ -277,6 +280,7 @@ impl AttemptEngine {
             install_profile: forge_flowd_protocol::InstallProfile::default(),
             profiles: ExecutionProfiles::default(),
             cache_root: None,
+            build_context_grants: Default::default(),
             #[cfg(test)]
             gate_port_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -288,6 +292,15 @@ impl AttemptEngine {
     /// trust profile. Without it no cache is mounted.
     pub fn with_cache_root(mut self, cache_root: PathBuf) -> Self {
         self.cache_root = Some(cache_root);
+        self
+    }
+
+    /// Grant named build contexts to `dockerfile:` image builds.
+    pub fn with_build_context_grants(
+        mut self,
+        grants: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.build_context_grants = grants;
         self
     }
 
@@ -1128,7 +1141,16 @@ impl AttemptEngine {
                     dockerfile_path.display()
                 ))
             })?;
-        let tag = format!("flowd-builder/{:016x}", fnv1a(&recipe));
+        // Refused by name before the builder runs: a context the node does not
+        // grant, or a granted directory that is missing.
+        let contexts = forge_sandbox::resolve_build_contexts(
+            &project.image_contexts,
+            &self.build_context_grants,
+        )
+        .map_err(ProtocolError::ExecutionFailed)?;
+        let tag_input = forge_sandbox::build_contexts::tag_input(&recipe, &contexts)
+            .map_err(ProtocolError::ExecutionFailed)?;
+        let tag = format!("flowd-builder/{:016x}", fnv1a(&tag_input));
         let label = format!("flowd.builder={}", execution_id);
         let mut sandbox = SandboxConfig {
             image: project.builder_image.clone(),
@@ -1156,10 +1178,19 @@ impl AttemptEngine {
                 ),
                 execution_id,
             ));
+        // The granted directories are visible in the builder, read-only, at
+        // the same path the nested `docker build` names them by.
+        for c in &contexts {
+            sandbox
+                .docker_args
+                .extend(["-v".to_string(), format!("{0}:{0}:ro", c.dir.display())]);
+        }
+        let context_args = forge_sandbox::build_contexts::build_context_args(&contexts).join(" ");
         let command = format!(
-            "docker build -f {} -t {} {} && docker inspect --format 'FLOWD_BUILD_DIGEST={{{{.Id}}}}' {}",
+            "docker build -f {} -t {} {} {} && docker inspect --format 'FLOWD_BUILD_DIGEST={{{{.Id}}}}' {}",
             dockerfile_path.display(),
             tag,
+            context_args,
             Path::new(workspace).join(&context_rel).display(),
             tag
         );

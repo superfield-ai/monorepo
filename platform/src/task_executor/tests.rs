@@ -51,7 +51,7 @@ fn catalog_with(d: &str) -> Catalog {
                      "source_mount":"/workspace","output_mount":"/out"}},
             "real_spin": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/bin/sh","-c","while :; do :; done"],
-                     "memory_bytes":268435456,"pids":64,"deadline_secs":3}},
+                     "memory_bytes":268435456,"pids":64,"deadline_secs":10}},
             "both": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","write","result.txt","hello-out"],"memory_bytes":268435456,
                      "deadline_secs":30,"source_mount":"/workspace","output_mount":"/out"}},
@@ -2968,7 +2968,7 @@ fn real_server_a_task_past_its_expiry_is_stopped_and_its_grant_is_revoked() {
         dir: s.dir.clone(),
         copies: StdMutex::default(),
     });
-    // A task that never ends by itself, with a 3 second deadline the real server's watchdog enforces.
+    // A task that never ends by itself, with a 10 second deadline (long enough that a loaded host still reads it running) the real server's watchdog enforces.
     let exec = TaskExecutor::granted(
         spy.clone(),
         e.root.clone(),
