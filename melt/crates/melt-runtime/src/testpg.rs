@@ -56,6 +56,13 @@ pub fn ensure_image() -> Result<std::path::PathBuf, String> {
     plain::pulled_store(IMAGE)
 }
 
+/// [`ensure_image`] for every pinned Postgres image, [`IMAGE`] and [`PGVECTOR_IMAGE`]. A hand run of the gates has no
+/// egress, so it fills the user's store with this first (`scripts/ci-image-hand-run.sh seed`).
+pub fn ensure_images() -> Result<std::path::PathBuf, String> {
+    ensure_image()?;
+    plain::pulled_store(PGVECTOR_IMAGE)
+}
+
 /// The Postgres programs of a pinned image, unpacked in the user's cache, for a test whose subject starts Postgres
 /// itself from a bin directory (Superfield's daemon provisioner runs `initdb`, `pg_ctl`, `pg_isready` and `psql`).
 /// Every program names the image's own loader and libraries in its headers, so it runs as a plain program of this
