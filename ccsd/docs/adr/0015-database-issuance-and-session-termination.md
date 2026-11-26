@@ -35,7 +35,7 @@ An engine with no server-side termination control never claims termination. Only
 * The password is 32 random bytes as 64 hex characters. Postgres receives a SCRAM-SHA-256 verifier only. The plaintext goes once into the vault-style secret `<role>:<password>` that the grant returns.
 * After the statement the adapter reads back the granted roles and the expiry. Scope assurance is `Verified` only when the read-back matches. A mismatch drops the role and reports `NotIssued`.
 * The delivery is `weak_path=true` always, because the consuming process receives the credential. The issuance result carries the weak-path marker and the audit outcome `OUTCOME_ALLOWED_WEAK_PATH`. No issuance path is `allowed` without it.
-* The admin credential is the ADR 0014 section 2 one, obtained through the `AdminSource` seam (core's vault in the broker process).
+* The admin credential is the ADR 0014 section 2 one, obtained through the `AdminSource` seam (core's vault in the broker process). Every admin login sends `search_path=pg_catalog` as a startup parameter, so an object an issued role or a database owner plants neither runs as the admin nor hides a session ([ADR 0014](0014-postgres-rotation-model.md) section 2, 25 November 2026).
 
 ### 3. Revocation is two controls
 
@@ -60,11 +60,11 @@ No password or verifier is in a log line, argv, the environment, or an audit rec
 
 * A consumer that copies the credential keeps a working login until `VALID UNTIL` or `deny_new_auth`, and an open session until `terminate_sessions`. That is the weak path of ADR 0008 and is audited as such.
 * Alternatives rejected. (a) Claim revoke from `NOLOGIN` alone: false for open sessions. (b) `pg_terminate_backend` without denying first: the client reconnects. (c) A role per scope: more roles, no least-privilege gain over groups.
-* Residual risk: the admin role can alter issued roles and signal their backends. The admin's temporary membership of an issued role is revoked even on failure. Core's policy and audit cover the admin credential's use, not the statements.
+* Residual risk: the admin role can alter issued roles and signal their backends. The admin's temporary membership of an issued role is revoked on success and on a refused statement. A lost connection can leave it granted until the next `terminate_sessions` call for that role. Core's policy and audit cover the admin credential's use, not the statements.
 
 ## Validation
 
-`ccsd/crates/core/tests/pg_issue_adapter.rs` (advisory, development host): a real Postgres. Scope, expiry (`VALID UNTIL` in the past refuses a new login), revoke with an open session (the session still answers, new logins are refused, no termination is claimed), termination (the session dies and the recount is zero), no password in the logs or the audit outcome, a weak-path tag on every issuance, and defeat runs for a termination that is a no-op and a claim made without a recount.
+`ccsd/crates/core/tests/pg_issue_adapter.rs` (advisory, development host): a real Postgres. Scope, expiry (`VALID UNTIL` in the past refuses a new login), revoke with an open session (the session still answers, new logins are refused, no termination is claimed), termination (the session dies and the recount is zero), no password in the logs or the audit outcome, a weak-path tag on every issuance, objects an issued role plants in a database of its own (a better `count` and an empty `pg_stat_activity` put first by the database's search path), and defeat runs for a termination that is a no-op and a claim made without a recount.
 
 Not proven: any engine but Postgres 16, a second host UID, a real application, TLS to the upstream (the connection code is shared with ADR 0014), a connection pool, delivery of the issued secret through core's socket to a workload (the adapter returns the grant, the wire path is the provider broker's and is not extended here).
 

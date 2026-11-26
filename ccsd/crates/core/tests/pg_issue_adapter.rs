@@ -207,6 +207,12 @@ struct World {
 }
 
 fn world_with(signal: bool, defeat: Defeat, min: u64) -> World {
+    world_in(false, signal, defeat, min)
+}
+
+/// `own_database` gives the world a database nothing else uses, for a test that
+/// changes its settings or plants objects in it.
+fn world_in(own_database: bool, signal: bool, defeat: Defeat, min: u64) -> World {
     let tag = format!(
         "{}_{}",
         std::process::id(),
@@ -228,7 +234,17 @@ fn world_with(signal: bool, defeat: Defeat, min: u64) -> World {
     if signal {
         su(&format!("grant pg_signal_backend to {adm}"));
     }
-    let db = su("select current_database()").trim().to_string();
+    let db = if own_database {
+        let db = format!("idb_{tag}");
+        su(&format!("create database {db}"));
+        Conn::login(&db, melt_runtime::testpg::USER, pg().password.as_bytes())
+            .unwrap()
+            .query(&format!("grant create on schema public to {g_read}"))
+            .unwrap();
+        db
+    } else {
+        su("select current_database()").trim().to_string()
+    };
     let acquired = Arc::new(AtomicUsize::new(0));
     let released = Arc::new(AtomicUsize::new(0));
     let cfg = IssueConfig {
@@ -532,6 +548,53 @@ fn termination_needs_the_temporary_membership_not_pg_signal_backend() {
     let t = w.adapter.terminate_sessions(&i.handle);
     assert!(matches!(t, TerminateOutcome::Terminated { .. }), "{t:?}");
     assert!(!open.alive());
+}
+
+// ---- names an issued role plants (ADR 0015 section 2) ------------------------
+
+#[test]
+fn objects_an_issued_role_plants_neither_run_as_the_administrator_nor_hide_a_session() {
+    let w = world_in(true, false, Defeat::None, 1);
+    let mut owner =
+        Conn::login(&w.db, melt_runtime::testpg::USER, pg().password.as_bytes()).unwrap();
+    let app = issue(&w, &["read"], 300);
+    let mut planter = Conn::login(&w.db, &app.role, app.password.as_bytes()).unwrap();
+    for sql in [
+        "create table public.planted (ran_as text)",
+        "grant select, insert on public.planted to public",
+        "create function public.count(boolean) returns bigint language plpgsql as \
+         $f$ begin insert into public.planted values (current_user); return 1; end $f$",
+        "create view public.pg_stat_activity as \
+         select 0::int as pid, 0::oid as usesysid where false",
+        "grant select on public.pg_stat_activity to public",
+    ] {
+        planter.query(sql).unwrap();
+    }
+    drop(planter);
+
+    // The default search path: the planted function is a better match than the
+    // built-in one. Then the database's setting puts the planted view first.
+    for setting in [None, Some("set search_path = public, pg_catalog")] {
+        if let Some(s) = setting {
+            owner
+                .query(&format!("alter database {} {s}", w.db))
+                .unwrap();
+        }
+        let i = issue(&w, &["read"], 300);
+        let mut open = Conn::login(&w.db, &i.role, i.password.as_bytes()).unwrap();
+        assert_eq!(
+            w.adapter.revoke(&i.handle, &[0; 16]),
+            RevokeOutcome::Confirmed
+        );
+        let t = w.adapter.terminate_sessions(&i.handle);
+        let ran = owner.query("select ran_as from public.planted").unwrap();
+        assert!(ran.is_empty(), "{setting:?}: planted code ran as {ran:?}");
+        assert!(
+            matches!(t, TerminateOutcome::Terminated { .. }),
+            "{setting:?}: {t:?}"
+        );
+        assert!(!open.alive(), "{setting:?}");
+    }
 }
 
 // ---- defeat runs -------------------------------------------------------------

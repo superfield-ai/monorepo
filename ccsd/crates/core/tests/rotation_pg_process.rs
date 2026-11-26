@@ -1568,6 +1568,133 @@ fn a_broker_killed_while_ending_sessions_is_never_complete_and_leaves_no_members
     assert_eq!(w.temporary_grants(), "0");
 }
 
+// ---- names the application plants (ADR 0014 section 2) -----------------------
+
+/// A superuser session on the test's own database.
+fn owner_of(w: &World) -> Held {
+    Held::login(
+        &w.n.db,
+        melt_runtime::testpg::USER,
+        pg().password.as_bytes(),
+    )
+    .unwrap()
+}
+
+/// Waits until the old login has no session left.
+fn wait_no_session(w: &World) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while w.sessions(&w.n.blue) != "0" {
+        assert!(Instant::now() < deadline, "the session did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_function_the_old_login_plants_never_runs_as_the_administrator() {
+    let w = World::new(Opts::default());
+    let blue = w.n.blue.clone();
+    // The group owns the database, so the application may create in `public`.
+    // Both functions are better matches than the built-in ones, and each
+    // records who ran it.
+    let mut app = Held::login(&w.n.db, &blue, w.old_pw.as_bytes()).unwrap();
+    for sql in [
+        "create table public.planted (what text, ran_as text)",
+        "grant select, insert, delete on public.planted to public",
+        "create function public.count(boolean) returns bigint language plpgsql as \
+         $f$ begin insert into public.planted values ('count', current_user); return 1; end $f$",
+        "create function public.shobj_description(oid, text) returns text language plpgsql as \
+         $f$ begin insert into public.planted values ('shobj_description', current_user); \
+         return pg_catalog.shobj_description($1, $2::name); end $f$",
+    ] {
+        app.query(sql).unwrap();
+    }
+    // Positive control: a session of the administrator with the default search
+    // path runs both.
+    let mut control = Held::login(&w.n.db, &w.n.admin, w.admin_pw.as_bytes()).unwrap();
+    control.query("select count(true)").unwrap();
+    control
+        .query("select shobj_description(0::oid, 'pg_authid')")
+        .unwrap();
+    assert_eq!(
+        app.query("select what from public.planted order by 1"),
+        Ok(vec!["count".to_string(), "shobj_description".to_string()])
+    );
+    app.query("delete from public.planted").unwrap();
+    drop((app, control));
+    wait_no_session(&w);
+
+    let mut held = w.old_session();
+    let job = w.ask_retire();
+    let f = w.wait(&job, "a settled retire", |f| f["in_flight"] == "none");
+    let ran = owner_of(&w)
+        .query("select what || ' as ' || ran_as from public.planted")
+        .unwrap();
+    assert!(ran.is_empty(), "planted code ran: {ran:?}");
+    assert_eq!(f["state"], "complete", "{f:?}");
+    let said = held.ended_with();
+    assert!(said.starts_with("57P01 "), "{said}");
+    assert_eq!(w.sessions(&blue), "0");
+    assert_eq!(w.can_login(&blue), "false");
+}
+
+#[test]
+fn a_session_list_the_old_login_plants_never_completes_a_job_while_a_session_lives() {
+    let w = World::new(Opts::default());
+    let (blue, db) = (w.n.blue.clone(), w.n.db.clone());
+    // An empty `pg_stat_activity` of the application's own, put first on the
+    // search path of the database it owns through its group.
+    let mut app = Held::login(&db, &blue, w.old_pw.as_bytes()).unwrap();
+    for sql in [
+        "create view public.pg_stat_activity as \
+         select 0::int as pid, 0::oid as usesysid where false"
+            .to_string(),
+        "grant select on public.pg_stat_activity to public".to_string(),
+        format!("alter database {db} set search_path = public, pg_catalog"),
+    ] {
+        app.query(&sql).unwrap();
+    }
+    drop(app);
+    wait_no_session(&w);
+    // The role's own settings say the same, so the test shows that what the
+    // client sends at startup outranks the database and the role.
+    let adm = w.n.admin.clone();
+    su(&format!("alter role {adm} set search_path = public"));
+    su(&format!(
+        "alter role {adm} in database {db} set search_path = public, pg_catalog"
+    ));
+    // The server refuses the signal, so the session stays open.
+    let mut owner = owner_of(&w);
+    owner
+        .query(
+            "revoke execute on function pg_catalog.pg_terminate_backend(int, bigint) from public",
+        )
+        .unwrap();
+    let mut held = w.old_session();
+    // Positive control: the administrator's session with no startup setting
+    // reads the planted list and counts nothing.
+    let mut control = Held::login(&db, &adm, w.admin_pw.as_bytes()).unwrap();
+    assert_eq!(
+        control.query("select current_setting('search_path')"),
+        Ok(vec!["public, pg_catalog".to_string()])
+    );
+    assert_eq!(
+        control.query("select count(*) from pg_stat_activity"),
+        Ok(vec!["0".to_string()])
+    );
+    drop(control);
+
+    let job = w.ask_retire();
+    w.wait_residual(&job);
+    assert_eq!(held.query("select 1"), Ok(vec!["1".to_string()]));
+    assert_eq!(w.sessions(&blue), "1");
+
+    owner
+        .query("grant execute on function pg_catalog.pg_terminate_backend(int, bigint) to public")
+        .unwrap();
+    w.retire_to_complete(&job);
+    assert_eq!(w.sessions(&blue), "0");
+}
+
 // ---- defeat runs ------------------------------------------------------------
 
 #[test]

@@ -251,8 +251,18 @@ impl Pg {
             deadline,
         };
         let mut out = BytesMut::new();
-        frontend::startup_message([("user", user), ("database", database)], &mut out)
-            .map_err(|_| ConnErr::Lost)?;
+        // The application may own the database or create in a schema, so no
+        // name this client sends may resolve outside `pg_catalog`. A startup
+        // setting outranks the database's and the role's (ADR 0014 section 2).
+        frontend::startup_message(
+            [
+                ("user", user),
+                ("database", database),
+                ("search_path", "pg_catalog"),
+            ],
+            &mut out,
+        )
+        .map_err(|_| ConnErr::Lost)?;
         pg.send(&out).await?;
         let mut scram: Option<ScramSha256> = None;
         let mut verified = false;
