@@ -390,7 +390,7 @@ pub const UNREADABLE_LOCAL_STATE_NOTICE: &str = "This file is this node's only c
 ///
 /// The error text names the file, because "which of the two sidecars, and
 /// where" is most of what a reader of the message needs.
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read {}: {}", path.display(), e))?;
     serde_json::from_str(&text).map_err(|e| format!("could not parse {}: {}", path.display(), e))
@@ -487,10 +487,12 @@ pub fn baseline_of(store: &Path) -> Result<Baseline, String> {
 /// `dag::recompute_status` runs over the features, because the claim lease it
 /// restores is the only input that derives `InProgress`.
 pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
-    let derived = load_derived(store);
+    let mut derived = load_derived(store);
+    let mut on_disk = derived.clone();
+    super::repair::restore_interrupted_save(store, db, &mut derived, &mut on_disk);
     let local = load_local(store)?;
     let baseline = Baseline {
-        derived: derived.clone(),
+        derived: on_disk,
         local: local.clone(),
     };
     derived.apply(db);
@@ -614,7 +616,7 @@ const MERGE_ATTEMPTS: usize = 32;
 /// copy of every flow, execution transcript, vendor and the sandbox, in no
 /// tree and on no ref, so an unreadable one stops the process rather than
 /// being written over.
-enum Unparseable {
+pub(super) enum Unparseable {
     Overwrite,
     Refuse,
 }
@@ -729,7 +731,7 @@ enum Unparseable {
 /// agent turn* left a truncated JSON object on disk. Pretty-printed because
 /// the only reader who ever opens one by hand is doing so because something
 /// has already gone wrong.
-fn publish<T: Serialize + DeserializeOwned>(
+pub(super) fn publish<T: Serialize + DeserializeOwned>(
     path: &Path,
     base: &T,
     mine: &T,
@@ -938,7 +940,7 @@ fn read_raw(path: &Path) -> Result<Option<String>, String> {
 // --- The merge ---
 
 /// How one top-level field of a sidecar is reconciled with the copy on disk.
-enum Rule {
+pub(super) enum Rule {
     /// A map of entities, keyed by id: merged key by key. This is the rule
     /// that matters — it is what lets a process that changed nothing about
     /// feature `x` leave `x`'s record exactly as it found it.
@@ -954,7 +956,7 @@ enum Rule {
 /// The catch-all is the rule for a field this build has no name for, and
 /// [`Rule::Whole`] is the safe answer for one: a value we cannot have changed
 /// compares equal to itself and stays as the disk has it.
-fn derived_rule(field: &str) -> Rule {
+pub(super) fn derived_rule(field: &str) -> Rule {
     match field {
         "features" => Rule::Entries,
         _ => Rule::Whole,
@@ -1078,6 +1080,11 @@ pub struct StoreState {
     /// one contested member refuses the whole save. A set is kept until a save
     /// lands.
     pub bound: Vec<BTreeSet<(String, String)>>,
+    /// Set when a save refused a bound set as a whole, and cleared by
+    /// [`crate::Database::take_refused_binding`]. The bound set stays, so a
+    /// retry of the same in-memory change is refused again. A session that
+    /// has to go on reloads from the disk instead.
+    pub bound_refused: bool,
 }
 
 /// The archived entities a save must leave exactly where it found them, by
