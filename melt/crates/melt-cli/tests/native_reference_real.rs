@@ -27,6 +27,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -141,6 +142,8 @@ impl Proc {
     fn spawn(name: &str, mut cmd: Command, log: &Path) -> Proc {
         let out = fs::File::create(log).unwrap();
         let child = cmd
+            // A group of its own, so a kill also ends what `run-enrolled` started.
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
             .stderr(out)
@@ -175,8 +178,12 @@ impl Proc {
         None
     }
 
+    /// SIGKILL to the child's whole process group, while the child still holds the group's id.
     fn kill(&mut self) {
-        let _ = self.child.kill();
+        if self.alive() {
+            // SAFETY: the group of our own child, which is not reaped.
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        }
         let _ = self.child.wait();
     }
 }
