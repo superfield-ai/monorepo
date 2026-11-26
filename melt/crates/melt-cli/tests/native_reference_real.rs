@@ -422,17 +422,9 @@ fn sha256_prefix(path: &str) -> String {
 fn the_reference_images_build_reproducibly() {
     let dir = Dir::new("nrb");
     let root = dir.0.clone();
-    let names = Names {
-        root: root.clone(),
-        registry: "127.0.0.1:5000".into(),
-        quic: 7443,
-        pg: 5432,
-        api: 8080,
-        api_image: None,
-        worker_image: None,
-    };
-    let spec = root.join("deploy.yaml");
-    write_spec(&spec, &names.spec());
+    // The checked-in spec itself: `melt image build --points-from` needs only a spec that parses.
+    let spec =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-reference/deploy.yaml");
     let (api, worker) = static_bins();
     for (bin, repo) in [(&api, REPO_API), (&worker, REPO_WORKER)] {
         let first = build_image(bin, &root.join("one"), &spec, repo).unwrap();
