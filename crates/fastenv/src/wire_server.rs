@@ -4554,7 +4554,11 @@ impl Server {
         // The journaled spec keeps a digest in place of each file's bytes. The bytes go to the
         // file store first, so a spec file never names bytes that are not stored.
         let mut value = serde_json::to_value(spec).map_err(io::Error::other)?;
-        if !spec.files.is_empty() && self.cfg.defeat != Defeat::JournalKeepsFileBytes {
+        #[cfg(debug_assertions)]
+        let digests_only = self.cfg.defeat != Defeat::JournalKeepsFileBytes;
+        #[cfg(not(debug_assertions))]
+        let digests_only = true;
+        if !spec.files.is_empty() && digests_only {
             let store = self.file_store_dir(principal, &env.scope);
             std::fs::DirBuilder::new()
                 .recursive(true)
