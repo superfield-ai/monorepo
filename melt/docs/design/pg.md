@@ -32,6 +32,7 @@ The source of each candidate was read before the choice.
 - **Notifications.** A notification that arrives during a query is kept. `wait_notification` blocks up to a deadline. A timeout between messages leaves the connection usable. A timeout in the middle of a message breaks it.
 - **Framing guard.** Bytes from the socket go into an inbox. The codec parses a whole message from it. A message longer than 256 MiB is refused before it is read.
 - **Broken connections.** Any I/O or framing failure marks the connection broken. A broken connection is dropped, never reused.
+- **Connections the server ended.** `idle_peer_closed` is true when the server ended an idle connection, for example when a CCSD password rotation retires its login (CCSD ADR 0014). The pool asks it at checkout. A caller that holds one connection asks it before each reuse.
 - **COPY.** It is refused. The connection is marked broken.
 
 ## Connection settings

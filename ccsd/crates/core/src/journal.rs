@@ -374,6 +374,9 @@ pub const REVOKE_CONFIRMED: u8 = 1;
 pub const REVOKE_PENDING: u8 = 2;
 pub const REVOKE_UNSUPPORTED: u8 = 3;
 pub const REVOKE_FAILED: u8 = 4;
+/// A rotation retire denied the old credential and open sessions remain
+/// ([`crate::provider::RevokeOutcome::Residual`]).
+pub const REVOKE_RESIDUAL: u8 = 5;
 
 /// Longest joined scope list in one event (64 scopes of 128 bytes plus joins).
 const MAX_SCOPE_JOIN: usize = 64 * 129;

@@ -995,7 +995,8 @@ impl Runtime {
             RevokeOutcome::Confirmed => (REVOKE_CONFIRMED, RevokeState::Confirmed),
             RevokeOutcome::Pending => (REVOKE_PENDING, RevokeState::Pending),
             RevokeOutcome::Unsupported => (REVOKE_UNSUPPORTED, RevokeState::Unsupported),
-            RevokeOutcome::Failed => (REVOKE_FAILED, RevokeState::Failed),
+            // A lease has no residual state: nothing is claimed.
+            RevokeOutcome::Failed | RevokeOutcome::Residual => (REVOKE_FAILED, RevokeState::Failed),
         };
         g.record_revoke_event(broker_uid, sid, operation_id, code, state)
     }

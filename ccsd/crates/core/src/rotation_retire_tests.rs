@@ -238,6 +238,7 @@ fn a_failed_or_unsupported_retire_is_never_reported_retired() {
         (RevokeOutcome::Failed, RetireStatus::Failed),
         (RevokeOutcome::Unsupported, RetireStatus::Unsupported),
         (RevokeOutcome::Pending, RetireStatus::Pending),
+        (RevokeOutcome::Residual, RetireStatus::Residual),
     ] {
         let e = lenv();
         let rt = lstocked(cfg_for(&e, true));

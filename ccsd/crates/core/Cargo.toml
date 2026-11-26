@@ -212,8 +212,8 @@ test-defeat-ambiguous-report = []
 # `tests/rotation_process.rs` for rotation reconcile.
 test-defeat-rotation-reconcile = []
 # Test-only. Adds the `ccsd-pg-broker` flags `--test-defeat-pg-retire-skip`,
-# `--test-defeat-pg-canary-pass` and `--test-defeat-pg-stage-reuse`, the defeat
-# runs of `tests/rotation_pg_process.rs`. No binary and no default build has them.
+# `--test-defeat-pg-terminate-skip`, `--test-defeat-pg-canary-pass` and
+# `--test-defeat-pg-stage-reuse`, the defeat runs of `tests/rotation_pg_process.rs`. No binary and no default build has them.
 test-defeat-pg-rotation = []
 # Test-only. Adds `pg_issue::Defeat`, the defeat runs of `tests/pg_issue_adapter.rs`.
 # No binary and no default build has it.

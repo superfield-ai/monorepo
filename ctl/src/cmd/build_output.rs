@@ -118,11 +118,7 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
     ) {
         Ok(lines) => {
             for l in lines {
-                println!(
-                    "  build output {}: {}",
-                    l.dir.display(),
-                    describe(&l)
-                );
+                println!("  build output {}: {}", l.dir.display(), describe(&l));
             }
         }
         Err(e) => eprintln!("  build output release skipped: {e}"),
@@ -211,7 +207,7 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
             ) {
                 Ok(lines) => {
                     for l in &lines {
-                        println!("{}: {}", l.dir.display(), describe(&l));
+                        println!("{}: {}", l.dir.display(), describe(l));
                     }
                     if dry_run {
                         println!("Dry run. Nothing changed.");

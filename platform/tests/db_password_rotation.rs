@@ -9,7 +9,7 @@
 //!
 //! NOT PROVEN (evidence tier: advisory): one host UID is administrator, broker, workload and test. One Postgres
 //! version. A plaintext loopback upstream (the TLS upstream is the workload path's code and is not run here). A
-//! session already open on the old role is not ended by retire (ADR 0014 section 6), so none is claimed. `melt
+//! request in flight on the old role while retire ends its sessions (ADR 0014 section 6). `melt
 //! deploy` does not start the broker in rotation mode, so the broker here is started by this test, as a supervisor
 //! would. No real timer, no scheduled rotation (the ccsd tick is not called by the daemon yet).
 //!
@@ -867,8 +867,16 @@ fn platform_keeps_serving_while_its_database_password_rotates_through_ccsd_and_t
     assert!(refused(&direct(&h.n.db, &green, &h.old_pw)));
     assert_eq!(h.can_login(&blue), "false");
     assert_eq!(h.can_login(&green), "true");
+    // Retire ended the sessions Platform held on the old login.
+    assert_eq!(
+        su(&format!(
+            "select count(*) from pg_stat_activity where usename = '{blue}'"
+        )),
+        "0"
+    );
 
-    // Platform serves, through the broker, as the new login, with the group's privileges.
+    // Platform serves, through the broker, as the new login, with the group's privileges. The connection it held
+    // across the retire was ended by the server, so the first request opens a new one.
     assert_eq!(h.current_user_through_broker(), green);
     assert!(h.platform().create("after").starts_with("HTTP/1.1 201"));
     let rows = su_db(

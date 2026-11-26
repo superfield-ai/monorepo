@@ -371,75 +371,116 @@ impl<A: AdminSource> PgIssueAdapter<A> {
     }
 
     async fn terminate_in(&self, pg: &mut Pg, role: &str) -> Result<TerminateOutcome, QueryErr> {
-        match role_state(pg, role).await? {
-            None => return Ok(TerminateOutcome::NoSessions),
-            Some(s) if s.can_login => return Ok(TerminateOutcome::NotDenied),
-            Some(_) => {}
-        }
-        // The server lets a role signal only backends whose privileges it
-        // holds. The membership is temporary and always revoked.
-        let grant = pg
-            .query(&format!(
-                "GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE",
-                ident(role)
-            ))
-            .await;
-        let out = match grant {
-            Ok(_) => self.signal_and_recount(pg, role).await,
-            Err(e) => Err(e),
-        };
-        let revoked = pg
-            .query(&format!("REVOKE {} FROM CURRENT_USER", ident(role)))
-            .await;
-        match (out, revoked) {
-            (Ok(t), Ok(_)) => Ok(t),
-            // A membership that could not be removed is a fault, not a claim.
-            (Ok(_), Err(e)) => Err(e),
-            (Err(e), _) => Err(e),
-        }
-    }
-
-    async fn signal_and_recount(
-        &self,
-        pg: &mut Pg,
-        role: &str,
-    ) -> Result<TerminateOutcome, QueryErr> {
-        let sessions = format!(
-            "FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() \
-             AND usesysid = (SELECT oid FROM pg_roles WHERE rolname = {})",
-            lit(role)
+        #[cfg(feature = "test-defeat-pg-issue")]
+        let (skip, claim) = (
+            self.cfg.defeat != Defeat::None,
+            self.cfg.defeat == Defeat::SkipTerminateAndClaim,
         );
-        if count(pg, &format!("SELECT count(*) {sessions}")).await? == 0 {
-            return Ok(TerminateOutcome::NoSessions);
-        }
-        #[cfg(feature = "test-defeat-pg-issue")]
-        let skip = self.cfg.defeat != Defeat::None;
         #[cfg(not(feature = "test-defeat-pg-issue"))]
-        let skip = false;
-        let signalled = if skip {
-            0
-        } else {
-            count(
-                pg,
-                &format!("SELECT count(pg_terminate_backend(pid)) {sessions}"),
-            )
-            .await?
+        let (skip, claim) = (false, false);
+        let how = Terminate {
+            wait: self.cfg.terminate_wait,
+            skip_signal: skip,
+            claim_without_recount: claim,
         };
-        #[cfg(feature = "test-defeat-pg-issue")]
-        if self.cfg.defeat == Defeat::SkipTerminateAndClaim {
-            return Ok(TerminateOutcome::Terminated { signalled: 1 });
+        terminate_role_sessions(pg, role, how).await
+    }
+}
+
+/// How [`terminate_role_sessions`] runs. The two flags are the defeat runs and
+/// are false in every default build.
+#[derive(Clone, Copy)]
+pub(crate) struct Terminate {
+    /// How long to wait for the recount to reach zero.
+    pub(crate) wait: Duration,
+    pub(crate) skip_signal: bool,
+    pub(crate) claim_without_recount: bool,
+}
+
+/// Terminates the open sessions of `role`, whose new authentication is already
+/// denied, over the admin connection `pg` (ADR 0015 section 3). The rotation
+/// retire (ADR 0014 section 6) uses it too. `Terminated` and `NoSessions` are
+/// both reads of a zero count on the server. An error means no claim, and the
+/// temporary membership may still be granted if the connection was lost: the
+/// caller revokes it on another connection.
+pub(crate) async fn terminate_role_sessions(
+    pg: &mut Pg,
+    role: &str,
+    how: Terminate,
+) -> Result<TerminateOutcome, QueryErr> {
+    match role_state(pg, role).await? {
+        None => return Ok(TerminateOutcome::NoSessions),
+        Some(s) if s.can_login => return Ok(TerminateOutcome::NotDenied),
+        Some(_) => {}
+    }
+    // The server lets a role signal only backends whose privileges it
+    // holds. The membership is temporary and always revoked.
+    let grant = pg
+        .query(&format!(
+            "GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE",
+            ident(role)
+        ))
+        .await;
+    let out = match grant {
+        Ok(_) => signal_and_recount(pg, role, how).await,
+        Err(e) => Err(e),
+    };
+    let revoked = revoke_membership(pg, role).await;
+    match (out, revoked) {
+        (Ok(t), Ok(())) => Ok(t),
+        // A membership that could not be removed is a fault, not a claim.
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Removes the temporary membership of `role` that the connected admin granted
+/// to itself. Postgres answers success with a warning when there is none, so
+/// it is safe to repeat.
+pub(crate) async fn revoke_membership(pg: &mut Pg, role: &str) -> Result<(), QueryErr> {
+    pg.query(&format!("REVOKE {} FROM CURRENT_USER", ident(role)))
+        .await
+        .map(|_| ())
+}
+
+async fn signal_and_recount(
+    pg: &mut Pg,
+    role: &str,
+    how: Terminate,
+) -> Result<TerminateOutcome, QueryErr> {
+    // Every backend of the role, with no filter on `backend_type`: Postgres
+    // hides that column from a viewer without the role's privileges, and a
+    // filter on it would then count zero.
+    let sessions = format!(
+        "FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+         AND usesysid = (SELECT oid FROM pg_roles WHERE rolname = {})",
+        lit(role)
+    );
+    if count(pg, &format!("SELECT count(*) {sessions}")).await? == 0 {
+        return Ok(TerminateOutcome::NoSessions);
+    }
+    let signalled = if how.skip_signal {
+        0
+    } else {
+        count(
+            pg,
+            &format!("SELECT count(pg_terminate_backend(pid)) {sessions}"),
+        )
+        .await?
+    };
+    if how.claim_without_recount {
+        return Ok(TerminateOutcome::Terminated { signalled: 1 });
+    }
+    let until = Instant::now() + how.wait;
+    loop {
+        let open = count(pg, &format!("SELECT count(*) {sessions}")).await?;
+        if open == 0 {
+            return Ok(TerminateOutcome::Terminated { signalled });
         }
-        let until = Instant::now() + self.cfg.terminate_wait;
-        loop {
-            let open = count(pg, &format!("SELECT count(*) {sessions}")).await?;
-            if open == 0 {
-                return Ok(TerminateOutcome::Terminated { signalled });
-            }
-            if Instant::now() >= until {
-                return Ok(TerminateOutcome::Residual { open });
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if Instant::now() >= until {
+            return Ok(TerminateOutcome::Residual { open });
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

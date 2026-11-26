@@ -52,7 +52,9 @@ use ccsd_protocol::SecretBytes;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::journal::{REVOKE_CONFIRMED, REVOKE_FAILED, REVOKE_PENDING, REVOKE_UNSUPPORTED};
+use crate::journal::{
+    REVOKE_CONFIRMED, REVOKE_FAILED, REVOKE_PENDING, REVOKE_RESIDUAL, REVOKE_UNSUPPORTED,
+};
 use crate::policy::DeliveryMode;
 use crate::provider::{
     CanaryOutcome, ProviderAdapter, RetireTarget, RevokeOutcome, RotationCall, StageOutcome,
@@ -284,6 +286,9 @@ pub enum RetireStatus {
     Pending,
     Failed,
     Unsupported,
+    /// The old credential is denied and its sessions remain open, so the job
+    /// is not complete.
+    Residual,
 }
 
 /// The journaled content of one step, shared by live calls and replay.
@@ -563,6 +568,7 @@ impl Job {
             REVOKE_PENDING => RetireStatus::Pending,
             REVOKE_FAILED => RetireStatus::Failed,
             REVOKE_UNSUPPORTED => RetireStatus::Unsupported,
+            REVOKE_RESIDUAL => RetireStatus::Residual,
             _ => RetireStatus::NotAttempted,
         }
     }
@@ -627,6 +633,7 @@ fn status_code(o: RevokeOutcome) -> u8 {
         RevokeOutcome::Pending => REVOKE_PENDING,
         RevokeOutcome::Unsupported => REVOKE_UNSUPPORTED,
         RevokeOutcome::Failed => REVOKE_FAILED,
+        RevokeOutcome::Residual => REVOKE_RESIDUAL,
     }
 }
 
@@ -1239,9 +1246,9 @@ impl Runtime {
                     match o {
                         RevokeOutcome::Confirmed => RotationState::Complete,
                         RevokeOutcome::Pending => RotationState::Retiring,
-                        RevokeOutcome::Unsupported | RevokeOutcome::Failed => {
-                            RotationState::Retiring
-                        }
+                        RevokeOutcome::Unsupported
+                        | RevokeOutcome::Failed
+                        | RevokeOutcome::Residual => RotationState::Retiring,
                     }
                 }
                 _ => {
