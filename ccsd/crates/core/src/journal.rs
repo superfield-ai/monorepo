@@ -5,11 +5,14 @@
 //! `hash = SHA-256(previous hash || len || payload)`. The state event and its
 //! signed audit record are one payload, so they commit or fail together. An
 //! append is acknowledged only after fsync. A record can also be written
-//! first ([`Journal::write`]) and made durable later by [`Durability::wait`],
-//! which callers run without the runtime's state lock: every caller waiting
-//! at once shares one fsync (group commit). An fsync that fails poisons the
-//! [`Durability`] for good, so no later fsync can report bytes durable that
-//! the failed one lost. The file is held under an
+//! first ([`Journal::write`]) and made durable later by
+//! [`Durability::wait_group`], which callers run without the runtime's state
+//! lock: every caller waiting at once shares one fsync (group commit). The
+//! caller that runs that fsync first holds the group open for at most
+//! [`GROUP_WAIT`] or [`GROUP_MAX_BYTES`], so callers that arrive close together
+//! join it. An fsync that fails poisons the [`Durability`] for good, so no
+//! later fsync can report bytes durable that the failed one lost. The file is
+//! held under an
 //! exclusive advisory lock for the life of the [`Journal`]: a second opener on
 //! the same host is refused. That excludes a second local writer only. It is
 //! not fencing of a partitioned host (ADR 0010 item 2, not implemented).
@@ -24,6 +27,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use ciborium::Value;
 use sha2::{Digest, Sha256};
@@ -35,6 +39,10 @@ use crate::latch::Scope;
 pub const MAX_RECORDS: u64 = 1 << 20;
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PAYLOAD: usize = 1 << 17;
+/// The longest a group commit waits for more records before its fsync.
+pub const GROUP_WAIT: Duration = Duration::from_millis(2);
+/// A group commit stops waiting once this many written bytes are not durable.
+pub const GROUP_MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug)]
 pub enum JournalError {
@@ -1165,10 +1173,13 @@ pub struct Journal {
 /// state lock so that a caller waits for its fsync without holding that lock.
 ///
 /// [`Journal::write`] writes a record under the state lock and advances
-/// `written`. [`Durability::wait`] returns once every byte up to a given end is
-/// fsynced. One caller at a time runs the fsync, of everything written when it
-/// starts, and every caller whose end that covers returns with it: a group
-/// commit. Under a slow disk the broker calls therefore wait for one shared
+/// `written`. [`Durability::wait_group`] and [`Durability::wait`] return once
+/// every byte up to a given end is fsynced. One caller at a time runs the
+/// fsync, of everything written when it starts, and every caller whose end
+/// that covers returns with it: a group commit. A group is held open (see
+/// [`Durability::wait_group`]) only while no caller waits in
+/// [`Durability::wait`], which holds the state lock, so nothing could join.
+/// Under a slow disk the callers therefore wait for one shared
 /// fsync each, not for one fsync per call ahead of them in the lock's queue
 /// (found 7 November 2026, feature
 /// `ccsd-broker-connections-still-drop-under-host-load`).
@@ -1184,6 +1195,15 @@ pub struct Durability {
     written: std::sync::atomic::AtomicU64,
     synced: std::sync::Mutex<Synced>,
     done: std::sync::Condvar,
+    /// Test-only: microseconds a group is held open, [`GROUP_WAIT`] by default.
+    #[cfg(test)]
+    pub(crate) group_wait_us: std::sync::atomic::AtomicU64,
+    /// Test-only: how many fsyncs of appended records ran.
+    #[cfg(test)]
+    pub(crate) syncs: std::sync::atomic::AtomicU64,
+    /// Test-only: the process-test hooks of `tests/journal_group_process.rs`.
+    #[cfg(feature = "test-journal-group-hooks")]
+    hooks: crate::journal_hooks::Hooks,
     /// Test-only: milliseconds each fsync takes before it runs, as a slow
     /// disk's does.
     #[cfg(test)]
@@ -1197,8 +1217,11 @@ pub struct Durability {
 struct Synced {
     /// Every byte before this offset is durable.
     durable: u64,
-    /// A caller is running the fsync now.
+    /// A caller is gathering a group or running its fsync now.
     syncing: bool,
+    /// Callers inside [`Durability::wait`]. While any is, no group is held
+    /// open.
+    urgent: usize,
     /// An fsync failed. Nothing is durable from here on.
     failed: bool,
 }
@@ -1213,6 +1236,12 @@ impl Durability {
                 ..Synced::default()
             }),
             done: std::sync::Condvar::new(),
+            #[cfg(test)]
+            group_wait_us: std::sync::atomic::AtomicU64::new(GROUP_WAIT.as_micros() as u64),
+            #[cfg(test)]
+            syncs: Default::default(),
+            #[cfg(feature = "test-journal-group-hooks")]
+            hooks: crate::journal_hooks::Hooks::from_env(),
             #[cfg(test)]
             sync_delay_ms: Default::default(),
             #[cfg(test)]
@@ -1250,16 +1279,40 @@ impl Durability {
         self.done.notify_all();
     }
 
-    /// Returns once every byte before `end` is fsynced, running the fsync
-    /// itself when no other caller is. `Broken` once any fsync has failed.
+    /// Returns once every byte before `end` is fsynced, running the fsync at
+    /// once when no other caller is, and ending any group being held open.
+    /// For a caller that holds the state lock, so nothing more can be
+    /// written. `Broken` once any fsync has failed.
     pub fn wait(&self, end: u64) -> Result<(), JournalError> {
         let mut s = self.lock();
+        s.urgent += 1;
+        self.done.notify_all();
+        let (mut s, r) = self.wait_until(s, end, false);
+        s.urgent -= 1;
+        r
+    }
+
+    /// [`Durability::wait`] for a caller that let the state lock go: when it
+    /// is the one to run the fsync, it first holds the group open for at most
+    /// [`GROUP_WAIT`], or until [`GROUP_MAX_BYTES`] are waiting, so that
+    /// records written meanwhile share that fsync. It returns `Ok` only after
+    /// an fsync that covers `end` succeeded.
+    pub fn wait_group(&self, end: u64) -> Result<(), JournalError> {
+        self.wait_until(self.lock(), end, true).1
+    }
+
+    fn wait_until<'a>(
+        &'a self,
+        mut s: std::sync::MutexGuard<'a, Synced>,
+        end: u64,
+        gather: bool,
+    ) -> (std::sync::MutexGuard<'a, Synced>, Result<(), JournalError>) {
         loop {
             if s.failed {
-                return Err(JournalError::Broken);
+                return (s, Err(JournalError::Broken));
             }
             if s.durable >= end {
-                return Ok(());
+                return (s, Ok(()));
             }
             if !s.syncing {
                 break;
@@ -1267,25 +1320,80 @@ impl Durability {
             s = self.done.wait(s).unwrap_or_else(|p| p.into_inner());
         }
         s.syncing = true;
-        drop(s);
-        // Everything written before the fsync starts is covered by it.
-        let target = self.written();
-        let r = self.sync_data();
+        if gather {
+            s = self.gather(s);
+        }
+        // A write failure may have poisoned the journal while the group was
+        // open.
+        let r = if s.failed {
+            drop(s);
+            Err(io::Error::other("the journal is poisoned"))
+        } else {
+            drop(s);
+            // Everything written before the fsync starts is covered by it.
+            let target = self.written();
+            self.sync_data(target).map(|()| target)
+        };
         let mut s = self.lock();
         s.syncing = false;
         match r {
-            Ok(()) => s.durable = s.durable.max(target),
+            Ok(target) => s.durable = s.durable.max(target),
             Err(_) => s.failed = true,
         }
         self.done.notify_all();
         if s.failed {
-            return Err(JournalError::Broken);
+            return (s, Err(JournalError::Broken));
         }
         debug_assert!(s.durable >= end, "the fsync covered {end}");
-        Ok(())
+        (s, Ok(()))
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    /// Holds the group open, with `syncing` claimed and the lock let go
+    /// between looks, until the bound, the size, an urgent caller or a failure.
+    fn gather<'a>(
+        &'a self,
+        mut s: std::sync::MutexGuard<'a, Synced>,
+    ) -> std::sync::MutexGuard<'a, Synced> {
+        #[cfg(test)]
+        let bound =
+            Duration::from_micros(self.group_wait_us.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(not(test))]
+        let bound = GROUP_WAIT;
+        let until = Instant::now() + bound;
+        while !s.failed && s.urgent == 0 && self.written() - s.durable < GROUP_MAX_BYTES {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            s = self
+                .done
+                .wait_timeout(s, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        s
+    }
+
+    /// Records the new end of the written bytes and wakes a gathering caller
+    /// whose group reached its size bound.
+    fn note_written(&self, end: u64) {
+        self.written.store(end, std::sync::atomic::Ordering::SeqCst);
+        let s = self.lock();
+        if s.syncing && end - s.durable >= GROUP_MAX_BYTES {
+            self.done.notify_all();
+        }
+    }
+
+    /// Test-only: whether replies go out before the fsync (the defeat run of
+    /// `tests/journal_group_process.rs`).
+    #[cfg(feature = "test-journal-group-hooks")]
+    pub(crate) fn ack_first(&self) -> bool {
+        self.hooks.ack_first
+    }
+
+    fn sync_data(&self, _target: u64) -> io::Result<()> {
+        #[cfg(feature = "test-journal-group-hooks")]
+        self.hooks.before_sync(_target);
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering;
@@ -1296,7 +1404,13 @@ impl Durability {
                 return Err(io::Error::other("injected journal fsync failure"));
             }
         }
-        self.file.sync_data()
+        #[cfg(test)]
+        self.syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.file.sync_data()?;
+        // Before any waiter learns of it, so the file never trails an answer.
+        #[cfg(feature = "test-journal-group-hooks")]
+        self.hooks.after_sync(_target);
+        Ok(())
     }
 }
 
@@ -1436,7 +1550,8 @@ impl Journal {
     }
 
     /// Writes one record without fsync and returns its end. It is not
-    /// acknowledged until [`Durability::wait`] for that end returns. On
+    /// acknowledged until [`Durability::wait_group`] or [`Durability::wait`]
+    /// for that end returns. On
     /// failure nothing is written: the file is cut back to its previous length.
     pub fn write(
         &mut self,
@@ -1487,9 +1602,7 @@ impl Journal {
         self.len += rec.len() as u64;
         self.records += 1;
         self.prev = hash;
-        self.durability
-            .written
-            .store(self.len, std::sync::atomic::Ordering::SeqCst);
+        self.durability.note_written(self.len);
         Ok(self.len)
     }
 }

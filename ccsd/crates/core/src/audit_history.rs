@@ -186,16 +186,20 @@ impl Runtime {
         uid: u32,
         verifier_too: bool,
     ) -> Result<(PathBuf, Vec<AuditEpoch>), Refusal> {
-        let g = self.guard()?;
-        let allowed = g.receipt_shipper(uid).is_ok()
-            || (verifier_too
-                && g.receipts
-                    .as_ref()
-                    .is_some_and(|r| r.verifiers.contains(&uid)));
-        if !allowed {
-            return Err(Refusal::Unauthorized);
-        }
-        Ok((g.cfg.journal_path(), g.epoch_log.clone()))
+        // The epochs' record counts and head hashes leave core only once the
+        // records are durable (group commit).
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            let allowed = g.receipt_shipper(uid).is_ok()
+                || (verifier_too
+                    && g.receipts
+                        .as_ref()
+                        .is_some_and(|r| r.verifiers.contains(&uid)));
+            if !allowed {
+                return Err(Refusal::Unauthorized);
+            }
+            Ok((g.cfg.journal_path(), g.epoch_log.clone()))
+        })
     }
 
     /// The stream epochs of this incarnation, oldest first, with their keys.
@@ -250,7 +254,9 @@ impl Runtime {
         } else {
             let mut all = Vec::new();
             scan(&path, |sa, rec| {
-                if rec.stream_epoch == epoch {
+                // The file may already hold records written after the epochs
+                // answer, which are not known durable.
+                if rec.stream_epoch == epoch && rec.sequence <= info.records {
                     all.push(sa.clone());
                 }
             })?;
