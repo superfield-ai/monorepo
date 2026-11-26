@@ -183,11 +183,15 @@ pub trait ReleaseAudit {
     fn accepted(
         &self,
         uid: u32,
+        key: KeyId,
         manifest: [u8; 32],
         sign: &mut dyn FnMut(),
     ) -> Result<(), AuditRefused>;
-    /// Records a refusal with its `RuntimeRefused` code, where possible.
-    fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]);
+    /// Records a refusal with its `RuntimeRefused` code, where possible. `key`
+    /// is the caller's code-signing key when the request named one it owns.
+    /// The record is bounded per UID (ADR 0040): past the limit it is counted
+    /// for a summary, and the caller still gets its own code.
+    fn refused(&self, uid: u32, key: Option<KeyId>, code: u16, manifest: [u8; 32]);
 }
 
 /// The signature of one typed transaction. A P-256 key signs the domain-tagged
@@ -357,7 +361,13 @@ impl TypedSigner {
             FORMAT_MELT_RELEASE_MANIFEST => {
                 let signed = self.sign_manifest(keys, uid, req, audit);
                 if let (Err(fault), Some(audit)) = (&signed, audit) {
-                    audit.refused(uid, fault.code(), Sha256::digest(req.payload).into());
+                    // The key is named only when the caller owns it.
+                    let key = keys
+                        .is_code_signing(uid, &req.key_id)
+                        .ok()
+                        .filter(|owned| *owned)
+                        .map(|_| req.key_id);
+                    audit.refused(uid, key, fault.code(), Sha256::digest(req.payload).into());
                 }
                 signed.map(TypedSignature::P256)
             }
@@ -421,9 +431,15 @@ impl TypedSigner {
             .unwrap()
             .reserve(&req.key_id, req.nonce, policy.budget_per_key)?;
         let mut signature = None;
-        audit.accepted(uid, Sha256::digest(req.payload).into(), &mut || {
-            signature = Some(keys.sign_release_manifest(uid, &req.key_id, req.format, req.payload));
-        })?;
+        audit.accepted(
+            uid,
+            req.key_id,
+            Sha256::digest(req.payload).into(),
+            &mut || {
+                signature =
+                    Some(keys.sign_release_manifest(uid, &req.key_id, req.format, req.payload));
+            },
+        )?;
         signature
             .ok_or(TypedSignFault::Unavailable)?
             .map_err(TypedSignFault::Key)

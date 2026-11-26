@@ -95,6 +95,10 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     {
         cfg.defeat_rotation_policy = s.defeat_rotation_policy;
     }
+    #[cfg(feature = "test-unopenable-signing-key")]
+    {
+        cfg.unopenable_signing_key = std::env::var_os("CCSD_TEST_UNOPENABLE_SIGNING_KEY").is_some();
+    }
     #[cfg(feature = "test-defeat-rotation-vault-flip")]
     {
         cfg.defeat_rotation_vault_flip = s.defeat_rotation_vault_flip;

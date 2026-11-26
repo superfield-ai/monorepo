@@ -195,6 +195,8 @@ Library only on 25 October 2026: `ccsd-core` had no wire message for any of this
 | 100 to 107 | the watcher's `BindFault`: `NotEnrolled` 100 to `PresentRefused` 107; a core refusal inside a bind keeps its own code |
 | 110 to 125 | typed signing (ADR 0018 section 4), and since [ADR 0040](adr/0040-durable-code-signing-keys-and-release-manifest.md) environment not allowed 123, name not allowed 124, wrong key class 125 |
 | 126 | `SigningKey(_)`, every code-signing key fault (ADR 0040) |
+| 127 | audit outcome 227 only: action 114 summary of refusals counted and not written (ADR 0040), never a reply |
+| 128 | audit outcome 228 only: action 115 record of a code-signing key entry that could not be opened and was skipped (ADR 0040), never a reply |
 
 `Provider(_)` was 60 until 15 November 2026, the code `Monitor(StaleGeneration)` also had, so a client that read only the number could not tell them apart. It moved to 63. The protocol version stays 1: the control wire is a prototype, and no client in the repository matched on 60. No other code changed. `refusal_codes_tests.rs` lists every refusal and fails on a duplicate, and a new variant fails to compile until it is listed there.
 

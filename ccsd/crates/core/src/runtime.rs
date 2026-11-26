@@ -285,6 +285,19 @@ pub struct Config {
     /// threshold. The defeat run of the missing-share test sets it.
     #[cfg(test)]
     pub defeat_approval_quorum: bool,
+    /// Test-only: release manifest refusals are all written, as before the
+    /// per-UID bound (ADR 0040). The defeat run of `typed_sign_tests.rs`.
+    #[cfg(test)]
+    pub(crate) defeat_no_refusal_limit: bool,
+    /// Test-only: `require_new_key` stops at the first entry it cannot open.
+    #[cfg(test)]
+    pub(crate) defeat_first_unreadable_stops: bool,
+    /// Test-only: every code-signing key entry fails to open, so a start meets
+    /// an unopenable key (`tests/signing_key_process.rs`, feature
+    /// `test-unopenable-signing-key`, set by the `ccsd` environment variable
+    /// `CCSD_TEST_UNOPENABLE_SIGNING_KEY`).
+    #[cfg(any(test, feature = "test-unopenable-signing-key"))]
+    pub unopenable_signing_key: bool,
     /// Test-only: a Tier 2 rotation start and its later steps need only one
     /// administrator, not a quorum bundle.
     #[cfg(test)]
@@ -504,6 +517,12 @@ impl Config {
             #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
             defeat_rotation_policy: false,
             #[cfg(test)]
+            defeat_no_refusal_limit: false,
+            #[cfg(test)]
+            defeat_first_unreadable_stops: false,
+            #[cfg(any(test, feature = "test-unopenable-signing-key"))]
+            unopenable_signing_key: false,
+            #[cfg(test)]
             defeat_approval_quorum: false,
             #[cfg(test)]
             defeat_tier2_single_admin: false,
@@ -720,6 +739,12 @@ pub(crate) mod code_map {
     /// Every `SigningKeyFault` shares it, the reason names the fault (ADR
     /// 0040). The range 126 to 129 was free.
     pub const SIGNING_KEY: u16 = 126;
+    /// Refusal records of a release manifest were counted, not written (ADR
+    /// 0040). The outcome of the summary record is 100 + this.
+    pub const REFUSALS_SUPPRESSED: u16 = 127;
+    /// A code-signing key entry could not be opened and was skipped (ADR 0040).
+    /// The outcome of its record is 100 + this.
+    pub const SIGNING_KEY_UNREADABLE: u16 = 128;
     /// `FenceFault` as `FENCE_BASE + index` (ADR 0027). The range 130 to 139
     /// was free (typed signing owns 110 to 125, code-signing keys 126).
     pub const FENCE_BASE: u16 = 130;
@@ -1003,6 +1028,8 @@ struct Inner {
     receipts: Option<receipt_ops::Receipts>,
     /// The writer fence of a recovered store (ADR 0027), from `fence.log`.
     fence: Option<crate::fencing::Fence>,
+    /// Refusal bounds and unreadable-key notes of code-signing (ADR 0040).
+    signing_audit: signing_key_ops::SigningAudit,
 }
 
 pub struct Runtime {
@@ -1421,6 +1448,7 @@ impl Runtime {
             team: team_ops::TeamState::default(),
             migration: migration::MigState::None,
             fence: None,
+            signing_audit: Default::default(),
             receipts,
         };
         inner.flush_receipt_events(0);
@@ -1569,6 +1597,7 @@ impl Runtime {
             migration: replay.migration,
             receipts,
             fence,
+            signing_audit: Default::default(),
         };
         inner.flush_receipt_events(0);
         let mut invalidated = Vec::new();
@@ -2215,6 +2244,7 @@ impl Runtime {
         let outcome = (|| {
             let mut g = self.guard()?;
             g.require_normal()?;
+            g.flush_refusal_summaries();
             let now = (g.cfg.clock)().max(g.high_water);
             g.journal
                 .append(&Event::CleanShutdown { time: now }, None)
