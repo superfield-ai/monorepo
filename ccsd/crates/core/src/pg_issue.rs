@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -109,6 +110,8 @@ pub enum Defeat {
     /// `terminate_sessions` signals nobody and then claims `Terminated`
     /// without the recount.
     SkipTerminateAndClaim,
+    /// `open` does not sweep a leftover temporary membership.
+    SkipSweep,
 }
 
 /// What the adapter is configured with. Nothing here is a secret.
@@ -190,11 +193,24 @@ pub enum TerminateOutcome {
     Unreachable,
 }
 
+/// What one admin connection found and removed on opening: temporary
+/// memberships of issued roles that an earlier connection granted to the admin
+/// and lost before it could revoke them (ADR 0014 section 6, ADR 0015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipSweep {
+    /// The issued roles whose leftover membership was revoked, in name order.
+    pub roles: Vec<String>,
+}
+
+/// Receives each non-empty [`MembershipSweep`], to write it to the audit trail.
+pub type SweepAudit = Arc<dyn Fn(&MembershipSweep) + Send + Sync>;
+
 /// The adapter. One per broker process.
 pub struct PgIssueAdapter<A: AdminSource> {
     cfg: IssueConfig,
     admin: A,
     rt: tokio::runtime::Runtime,
+    sweep_audit: Option<SweepAudit>,
 }
 
 struct Open<'a, A: AdminSource> {
@@ -208,7 +224,64 @@ impl<A: AdminSource> PgIssueAdapter<A> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(Self { cfg, admin, rt })
+        Ok(Self {
+            cfg,
+            admin,
+            rt,
+            sweep_audit: None,
+        })
+    }
+
+    /// Sends every non-empty membership sweep to `sink`, the caller's audit
+    /// trail. The adapter also prints one `ccsd-pg-broker: audit:` line.
+    pub fn with_sweep_audit(mut self, sink: SweepAudit) -> Self {
+        self.sweep_audit = Some(sink);
+        self
+    }
+
+    /// Revokes the admin's own leftover temporary membership of every issued
+    /// role. The grant of `terminate_role_sessions` is temporary, but a lost
+    /// connection or a dead broker leaves it granted, and a role with that
+    /// membership holds more rights than intended. Every admin connection
+    /// starts here, so the next one after the loss removes it. Only a row
+    /// that the admin granted to itself, with `INHERIT` and without `SET`, is
+    /// touched: the admin's own `ADMIN OPTION` rows of roles it created stay.
+    async fn sweep(&self, pg: &mut Pg) -> Result<(), QueryErr> {
+        #[cfg(feature = "test-defeat-pg-issue")]
+        if self.cfg.defeat == Defeat::SkipSweep {
+            return Ok(());
+        }
+        let rows = pg
+            .query(&format!(
+                "SELECT r.rolname FROM pg_catalog.pg_auth_members m \
+                 JOIN pg_catalog.pg_roles r ON r.oid = m.roleid \
+                 JOIN pg_catalog.pg_roles u ON u.oid = m.member \
+                 WHERE u.rolname = CURRENT_USER AND m.grantor = m.member \
+                 AND m.inherit_option AND NOT m.set_option \
+                 AND r.rolname LIKE '{}%' ORDER BY 1",
+                ISSUED_PREFIX.replace('_', "\\_")
+            ))
+            .await?;
+        let mut done = Vec::new();
+        for role in rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+        {
+            revoke_membership(pg, &role).await?;
+            done.push(role);
+        }
+        if !done.is_empty() {
+            let found = MembershipSweep { roles: done };
+            eprintln!(
+                "ccsd-pg-broker: audit: revoked leftover temporary membership of {} issued role(s): {}",
+                found.roles.len(),
+                found.roles.join(",")
+            );
+            if let Some(sink) = &self.sweep_audit {
+                sink(&found);
+            }
+        }
+        Ok(())
     }
 
     fn deadline(&self) -> Instant {
@@ -226,6 +299,15 @@ impl<A: AdminSource> PgIssueAdapter<A> {
             self.deadline(),
         ));
         drop(lease.password);
+        let r = match r {
+            Ok(mut pg) => match self.rt.block_on(self.sweep(&mut pg)) {
+                Ok(()) => Ok(pg),
+                Err(QueryErr::Lost) => Err(ConnErr::Lost),
+                // A refused sweep: the admin could not have granted it.
+                Err(QueryErr::Sql(_)) => Ok(pg),
+            },
+            Err(e) => Err(e),
+        };
         match r {
             Ok(pg) => Ok(Open {
                 pg,

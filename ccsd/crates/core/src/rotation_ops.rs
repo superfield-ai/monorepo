@@ -62,8 +62,8 @@ use crate::provider::{
 
 /// Most jobs the runtime keeps.
 pub const MAX_ROTATION_JOBS: usize = 4096;
-/// Retire attempts one job may make. A sixth is refused: an operator erases a
-/// stuck `Retiring` version by hand (ADR 0007).
+/// Retire attempts one job may make. A sixth is refused. The fifth that does
+/// not finish ends the job `retire_exhausted`, which an operator clears.
 pub const MAX_RETIRE_ATTEMPTS: u8 = 5;
 /// Seconds a broker has to settle one provider effect.
 pub const ROTATION_STEP_DEADLINE_SECS: u64 = 30;
@@ -129,6 +129,12 @@ pub enum RotationState {
     Complete = 6,
     Failed = 7,
     OutcomeUnknown = 8,
+    /// The fifth retire attempt did not finish. Terminal: no further retire is
+    /// asked, the old version stays `retiring` in the vault, and an operator
+    /// lists the job and clears it (`rotation_abort`, ADR 0007).
+    RetireExhausted = 9,
+    /// An operator cleared a `RetireExhausted` job. Terminal.
+    RetireCleared = 10,
 }
 
 impl RotationState {
@@ -142,12 +148,20 @@ impl RotationState {
             6 => RotationState::Complete,
             7 => RotationState::Failed,
             8 => RotationState::OutcomeUnknown,
+            9 => RotationState::RetireExhausted,
+            10 => RotationState::RetireCleared,
             _ => return None,
         })
     }
 
     fn terminal(self) -> bool {
-        matches!(self, RotationState::Complete | RotationState::Failed)
+        matches!(
+            self,
+            RotationState::Complete
+                | RotationState::Failed
+                | RotationState::RetireExhausted
+                | RotationState::RetireCleared
+        )
     }
 }
 
@@ -485,6 +499,7 @@ impl Job {
                         to,
                         RotationState::Complete
                             | RotationState::Retiring
+                            | RotationState::RetireExhausted
                             | RotationState::OutcomeUnknown
                     ),
                     RotationStep::Inspect => match self.unknown.map(|u| u.0) {
@@ -501,6 +516,7 @@ impl Job {
                             to,
                             RotationState::Complete
                                 | RotationState::Retiring
+                                | RotationState::RetireExhausted
                                 | RotationState::OutcomeUnknown
                         ),
                         _ => false,
@@ -534,6 +550,8 @@ impl Job {
                     }
                     // A human abort, or a restart's settled unknown.
                     (f, RotationState::Failed) if self.abortable_state(f) => true,
+                    // An operator clears a job whose retire attempts ran out.
+                    (RotationState::RetireExhausted, RotationState::RetireCleared) => true,
                     // The recorded retirement of a failed job's candidate.
                     (RotationState::Failed, RotationState::Failed) => true,
                     _ => false,
@@ -1267,6 +1285,17 @@ impl Runtime {
         if blocked {
             to = RotationState::Retiring;
         }
+        // The last attempt ended without a confirmed, complete retire: the job
+        // ends in a named state an operator clears, never a sixth refusal.
+        // `job.retire_attempts` already counts this effect's journaled intent.
+        let retire_settled = effect == RotationStep::Retire
+            || (effect == RotationStep::Inspect && unknown_effect == Some(RotationStep::Retire));
+        if to == RotationState::Retiring
+            && retire_settled
+            && job.retire_attempts >= MAX_RETIRE_ATTEMPTS
+        {
+            to = RotationState::RetireExhausted;
+        }
         let candidate = match report {
             RotationReport::Staged { candidate } => candidate,
             // Only a stage's found candidate has a digest to record.
@@ -1389,6 +1418,30 @@ impl Runtime {
             .and_then(|v| v.latest_active(&job.path).map(|e| e.tier))
             .unwrap_or(1);
         let epoch = g.authorize_rotation(actor_uid, job_id, &job.path, tier)?;
+        if job.state == RotationState::RetireExhausted {
+            // The operator's clear of an exhausted retire: one audited record.
+            let rec = StepRec {
+                time: now,
+                job_id,
+                operation_id: [0; 16],
+                identity: job.identity.clone(),
+                path: job.path.clone(),
+                actor_uid,
+                intent: 0,
+                state: RotationState::RetireCleared as u8,
+                old_version: job.old_version,
+                new_version: job.new_version,
+                policy_epoch: epoch,
+                deadline: job.deadline,
+                provider_status: 0,
+                lease: job.lease.unwrap_or([0; 16]),
+                candidate: job.candidate,
+                vault: None,
+                overlap_secs: job.overlap_secs,
+            };
+            let next = g.commit_rotation(actor_uid, rec, Some(job))?;
+            return Ok(next.view(job_id));
+        }
         if job.activated || job.state.terminal() {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::NotAbortable));
         }
