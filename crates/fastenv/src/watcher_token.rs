@@ -32,7 +32,9 @@
 //!   - Only the daemon's own uid may ask, from outside the job cgroup root (`SO_PEERCRED` and the
 //!     peer's cgroup), on a socket that is mode 0600 in a 0700 directory.
 //!   - The lifetime is the socket grant's: 15 minutes by default, 60 at most. There is no silent
-//!     renewal: the operator issues again. Issuing again to another process replaces the principal's
+//!     renewal: the operator issues again. The one exception is asked for by name,
+//!     `fastenv run-enrolled --renew` ([`run_enrolled_renewing`]). It issues new tokens to the same
+//!     enrolled pid while the command runs, and never extends one. Issuing again to another process replaces the principal's
 //!     enrollment, so every token held by the earlier process is refused from then on.
 //!   - `enroll-controller {principal, pid}` is the same pattern for a principal the operator recorded in
 //!     the `controllers` section of the operator file, with the grant that record names and nothing the
@@ -139,6 +141,9 @@ pub enum Defeat {
     /// `run_enrolled` releases the held command before it writes the token file. The token is written
     /// only after the command exits, so the command never finds it.
     ReleaseBeforeWrite,
+    /// A renewal of `run_enrolled` writes the new token into the live file, in two halves, instead of
+    /// replacing the file in one rename.
+    WriteInPlace,
 }
 
 /// The one other request the operator socket answers: enroll a recorded controller principal.
@@ -154,6 +159,11 @@ pub struct EnrollRequest {
     /// The lifetime in seconds. `None` is the socket grant's default (15 minutes).
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    /// A renewal: issue only if `pid` is the process the principal is enrolled as now. It enrolls
+    /// nothing, so it never undoes an `unenroll-controller` or takes the principal back from a later
+    /// enrollment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renew: bool,
 }
 
 /// The verb name of [`EnrollRequest`].
@@ -540,17 +550,22 @@ fn enroll_controller_impl(
     let auth = server.authority();
     // No unenroll first: `enroll` replaces this principal's own enrollment only when it succeeds, so a
     // refused re-enrollment never leaves a live principal with none. Another principal is untouched.
-    auth.enroll(Enrollment::controller(
-        &req.principal,
-        &peer,
-        &server.config().boot_id,
-    ))?;
+    if !req.renew {
+        auth.enroll(Enrollment::controller(
+            &req.principal,
+            &peer,
+            &server.config().boot_id,
+        ))?;
+    } else if !auth.is_enrolled_as(&req.principal, &peer) {
+        return Err(refuse("principal", socket_grant::NOT_ENROLLED));
+    }
     let issued = auth.issue_root(&req.principal, &req.principal, grant, ttl_ms, None)?;
     tracing::info!(
         principal = %req.principal,
         pid = req.pid,
         token_id = %issued.token_id,
-        "enrolled a controller"
+        renew = req.renew,
+        "issued a controller token"
     );
     Ok(IssuedToken {
         token: issued.token,
@@ -1161,11 +1176,33 @@ pub fn request_enroll(
     pid: u32,
     ttl_secs: Option<u64>,
 ) -> Result<IssuedToken, String> {
+    send_enroll(socket, principal, pid, ttl_secs, false)
+}
+
+/// Ask the operator socket at `socket` for a new token of the controller `principal`, which must still
+/// be enrolled as `pid`. Earlier tokens stay good until their own expiry.
+pub fn request_renew(
+    socket: &Path,
+    principal: &str,
+    pid: u32,
+    ttl_secs: Option<u64>,
+) -> Result<IssuedToken, String> {
+    send_enroll(socket, principal, pid, ttl_secs, true)
+}
+
+fn send_enroll(
+    socket: &Path,
+    principal: &str,
+    pid: u32,
+    ttl_secs: Option<u64>,
+    renew: bool,
+) -> Result<IssuedToken, String> {
     let req = EnrollRequest {
         verb: ENROLL_CONTROLLER.to_owned(),
         principal: principal.to_owned(),
         pid,
         ttl_secs,
+        renew,
     };
     send(
         socket,
@@ -1343,6 +1380,8 @@ fn send_raw(socket: &Path, line: &str) -> Result<Value, String> {
 const RUN_RELEASE: u8 = 1;
 /// The exit status of a held command that was never released.
 const NEVER_RAN: i32 = 126;
+/// How often [`run_enrolled_renewing`] looks for the command's exit and a due renewal.
+const RENEW_POLL: Duration = Duration::from_millis(50);
 
 /// The program `name` names: itself when it holds a `/`, else the first executable file of that name on
 /// `PATH`. Resolved before the fork, so the held child allocates nothing.
@@ -1394,8 +1433,62 @@ pub fn run_enrolled(
     }
     #[cfg(not(debug_assertions))]
     {
-        run_enrolled_impl(socket, principal, ttl_secs, out, argv, announce)
+        run_enrolled_impl(socket, principal, ttl_secs, out, argv, announce, None)
     }
+}
+
+/// Told of each renewal of [`run_enrolled_renewing`]: the new token, or why none was written.
+pub type Renewed<'a> = &'a mut dyn FnMut(Result<&IssuedToken, &str>);
+
+/// [`run_enrolled`] that keeps the command's token fresh while it runs (`--renew`). When two thirds of
+/// the lifetime has passed, it asks the operator socket for a new token for the same principal and pid
+/// ([`request_renew`]) and replaces `out` in one rename. A renewal that fails is told to `renewed`,
+/// tried again one interval later, and leaves the command running. Renewal ends when the command exits.
+pub fn run_enrolled_renewing(
+    socket: &Path,
+    principal: &str,
+    ttl_secs: Option<u64>,
+    out: &Path,
+    argv: &[String],
+    announce: impl FnOnce(&IssuedToken),
+    renewed: Renewed<'_>,
+) -> Result<i32, String> {
+    run_enrolled_impl(
+        socket,
+        principal,
+        ttl_secs,
+        out,
+        argv,
+        announce,
+        Some(renewed),
+        #[cfg(debug_assertions)]
+        Defeat::None,
+    )
+}
+
+/// [`run_enrolled_renewing`] with one protection turned off. Debug builds only.
+#[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_enrolled_renewing_with_defeat(
+    socket: &Path,
+    principal: &str,
+    ttl_secs: Option<u64>,
+    out: &Path,
+    argv: &[String],
+    announce: impl FnOnce(&IssuedToken),
+    renewed: Renewed<'_>,
+    defeat: Defeat,
+) -> Result<i32, String> {
+    run_enrolled_impl(
+        socket,
+        principal,
+        ttl_secs,
+        out,
+        argv,
+        announce,
+        Some(renewed),
+        defeat,
+    )
 }
 
 /// [`run_enrolled`] with one protection turned off. Debug builds only.
@@ -1409,9 +1502,12 @@ pub fn run_enrolled_with_defeat(
     announce: impl FnOnce(&IssuedToken),
     defeat: Defeat,
 ) -> Result<i32, String> {
-    run_enrolled_impl(socket, principal, ttl_secs, out, argv, announce, defeat)
+    run_enrolled_impl(
+        socket, principal, ttl_secs, out, argv, announce, None, defeat,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_enrolled_impl(
     socket: &Path,
     principal: &str,
@@ -1419,6 +1515,7 @@ fn run_enrolled_impl(
     out: &Path,
     argv: &[String],
     announce: impl FnOnce(&IssuedToken),
+    renewed: Option<Renewed<'_>>,
     #[cfg(debug_assertions)] defeat: Defeat,
 ) -> Result<i32, String> {
     use std::ffi::CString;
@@ -1473,18 +1570,19 @@ fn run_enrolled_impl(
         drop(w);
         crate::ns::wait_for(pid);
     };
-    let release = |w: OwnedFd| -> Result<i32, String> {
+    let release = |w: OwnedFd| -> Result<(), String> {
         let byte = [RUN_RELEASE];
         // SAFETY: writing one byte from a valid buffer to a descriptor this process owns.
         let n = unsafe { libc::write(w.as_raw_fd(), byte.as_ptr().cast(), 1) };
         drop(w);
-        let code = crate::ns::exit_code(crate::ns::wait_for(pid));
         if n == 1 {
-            Ok(code)
+            Ok(())
         } else {
+            crate::ns::wait_for(pid);
             Err("the held command could not be released".to_owned())
         }
     };
+    let wait = || crate::ns::exit_code(crate::ns::wait_for(pid));
     let t = match request_enroll(socket, principal, pid as u32, ttl_secs) {
         Ok(t) => t,
         Err(why) => {
@@ -1494,7 +1592,8 @@ fn run_enrolled_impl(
     };
     #[cfg(debug_assertions)]
     if defeat == Defeat::ReleaseBeforeWrite {
-        let code = release(hold_w)?;
+        release(hold_w)?;
+        let code = wait();
         write_token_file(out, &t.token).map_err(|e| format!("{}: {e}", out.display()))?;
         announce(&t);
         return Ok(code);
@@ -1504,7 +1603,74 @@ fn run_enrolled_impl(
         return Err(format!("{}: {e}", out.display()));
     }
     announce(&t);
-    release(hold_w)
+    release(hold_w)?;
+    let Some(renewed) = renewed else {
+        return Ok(wait());
+    };
+    let ttl_ms = ttl_secs.map_or(socket_grant::DEFAULT_TTL_MS, |s| s.saturating_mul(1000));
+    let interval_ms = ttl_ms.saturating_mul(2) / 3;
+    // Due when two thirds of the lifetime has passed: one third before the expiry.
+    let due_before = |expires_ms: u64| expires_ms.saturating_sub(ttl_ms - interval_ms);
+    let mut due_ms = due_before(t.expires_ms);
+    loop {
+        let mut status = 0;
+        // SAFETY: status is a valid int. WNOHANG never blocks.
+        let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if done == pid {
+            return Ok(crate::ns::exit_code(status));
+        }
+        if done < 0 && crate::ns::errno() != libc::EINTR {
+            return Err(format!("wait: {}", io::Error::last_os_error()));
+        }
+        // The command is not reaped here, so its pid names no other process.
+        if unix_ms() >= due_ms {
+            let fresh = request_renew(socket, principal, pid as u32, ttl_secs).and_then(|t| {
+                #[cfg(debug_assertions)]
+                let written = if defeat == Defeat::WriteInPlace {
+                    write_token_in_place(out, &t.token)
+                } else {
+                    write_token_file(out, &t.token)
+                };
+                #[cfg(not(debug_assertions))]
+                let written = write_token_file(out, &t.token);
+                written
+                    .map(|()| t)
+                    .map_err(|e| format!("{}: {e}", out.display()))
+            });
+            match &fresh {
+                Ok(t) => {
+                    due_ms = due_before(t.expires_ms);
+                    renewed(Ok(t));
+                }
+                Err(why) => {
+                    due_ms = unix_ms().saturating_add(interval_ms);
+                    renewed(Err(why));
+                }
+            }
+        }
+        std::thread::sleep(RENEW_POLL);
+    }
+}
+
+/// The wall clock the token authority stamps an expiry with, in epoch milliseconds.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The defeat: the new token goes into the live file, and a reader between the two writes holds half.
+#[cfg(debug_assertions)]
+fn write_token_in_place(path: &Path, token: &socket_grant::Token) -> io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    let (a, b) = token.expose().as_bytes().split_at(token.expose().len() / 2);
+    f.write_all(a)?;
+    std::thread::sleep(Duration::from_millis(300));
+    f.write_all(b)?;
+    f.write_all(b"\n")
 }
 
 /// Write `token` to `path` as a file of this uid with mode 0600, replacing an earlier token file in

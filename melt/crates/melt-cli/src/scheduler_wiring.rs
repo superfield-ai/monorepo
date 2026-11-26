@@ -3814,13 +3814,219 @@ pub(crate) mod tests {
         assert!(out.lines[0].contains("native provider"), "{:?}", out.lines);
     }
 
+    // ---- the scheduler outlives its token (feature fastenv-run-enrolled-renews-its-token) ----------------------
+    //
+    // Evidence class: ADVISORY (fixture). The scheduler is its own process, held and enrolled by the real
+    // `run_enrolled` over fastenv's real operator socket, and wired by `production_deps` as `melt deploy scheduler`
+    // is. Every line it sends passes the real socket grant gate (token, expiry, process binding, grant) before the
+    // provider double answers it. The queue API is the stub. No fastenv server runs a job.
+
+    const SCHEDULER_CHILD: &str = "MELT_SCHEDULER_CHILD_SPEC";
+
+    /// Runs only when `run_enrolled` re-executes this binary with the spec to run: it is the `melt deploy scheduler`
+    /// process, with the reconcile timings the other tests use. In an ordinary run it returns at once.
+    #[test]
+    fn child_scheduler() {
+        let Ok(path) = std::env::var(SCHEDULER_CHILD) else {
+            return;
+        };
+        let spec = crate::deploy::Spec::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let run = production_deps(&spec)
+            .and_then(|deps| scheduler_with(&spec, &deps, &|_, _, _| {}, fast));
+        let code = match run {
+            Ok(r) => r.code,
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
+    /// The operator's record of the scheduler principal: the replicas' lifecycle and nothing wider than the spec.
+    fn scheduler_record() -> fastenv::watcher_token::Record {
+        let replicas: Vec<String> = std::iter::once("render".to_owned())
+            .chain((1..=32).map(|n| format!("render-r{n}")))
+            .collect();
+        let text = json!({
+            "state_dir": "/unused",
+            "controllers": {"scheduler": {
+                "ops": ["capabilities", "create", "prepare", "activate", "stop", "remove", "status", "operation"],
+                "deployments": ["scaled"], "services": replicas,
+                "images": [format!("sha256:{}", "a".repeat(64))], "profiles": ["native-worker"],
+                "mounts": ["render-lease"], "tiers": ["grant"],
+                "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                             "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+            }},
+        })
+        .to_string();
+        let cfg = fastenv::wire_serve::OperatorConfig::parse(&text).expect("the record parses");
+        fastenv::watcher_token::Record {
+            controllers: cfg.controller_grants(),
+            ..Default::default()
+        }
+    }
+
+    /// Run the scheduler process under a 6 second token, crash one replica after 15 seconds, and say whether a new
+    /// replica started within `within` of that.
+    fn replica_started_after_15s(tag: &str, renew: bool, within: Duration) -> bool {
+        use fastenv::socket_grant::{Admit, StreamPeer};
+        use fastenv::watcher_token;
+        use fastenv::wire_server::{self, fixture};
+        use melt_runtime::native_job_fixture::{serve_checked, LineCheck};
+        use std::time::Instant;
+
+        let r = Returns::new(tag);
+        let d = r.dir.0.clone();
+        let dbl = Dbl::default();
+        dbl.register_volume("render-lease", &d.join("lease"));
+
+        let host = fixture::Host::new(&d.join("host")).unwrap();
+        let mut cfg = wire_server::Config::new(
+            d.join("state"),
+            &fastenv::launcher::barrier::host_boot_id().unwrap(),
+            host.cgroup_root().to_path_buf(),
+            &host.reported_root(),
+        );
+        cfg.profiles = vec!["native-worker".into()];
+        let server = wire_server::Server::open(
+            cfg,
+            Arc::new(fastenv::launcher::barrier::conformance::PlainHold {
+                dir: d.join("host"),
+                defeat: None,
+            }),
+            Box::new(host.probe()),
+        )
+        .unwrap();
+        let v1 = fastenv::service::bind(&d.join("v1.sock")).unwrap();
+        let serving = Arc::clone(&server);
+        std::thread::spawn(move || {
+            let _ = serving.serve(v1);
+        });
+        let operator = d.join("op").join("operator.sock");
+        let listener = watcher_token::bind(&operator).unwrap();
+        let serving = Arc::clone(&server);
+        std::thread::spawn(move || {
+            let _ = watcher_token::serve_record(listener, serving, scheduler_record());
+        });
+        // The provider double behind the real gate, on the socket the spec names.
+        let authority = Arc::clone(server.authority());
+        serve_checked(&d.join("fastenv.sock"), Arc::new(dbl.clone()), move |s| {
+            let peer = StreamPeer::of(s).expect("the peer is pinned");
+            let mut conn = authority.connect(Box::new(peer), None);
+            let check: LineCheck = Box::new(move |line| match conn.admit(line) {
+                Admit::Reply(v) => Some(v.to_string()),
+                Admit::Admitted(_) => None,
+            });
+            check
+        })
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&r.stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&done),
+        );
+        let argv: Vec<String> = vec![
+            "env".into(),
+            format!("{SCHEDULER_CHILD}={}", r.spec_path.display()),
+            std::env::current_exe().unwrap().display().to_string(),
+            "--exact".into(),
+            child_name("child_scheduler"),
+            "--nocapture".into(),
+        ];
+        let token_file = d.join("fastenv.token");
+        // The token `Returns` wrote is not the scheduler's.
+        std::fs::remove_file(&token_file).unwrap();
+        let started = Instant::now();
+        let process = std::thread::spawn(move || {
+            let announce = |_: &watcher_token::IssuedToken| {};
+            let principal = "scheduler";
+            if renew {
+                watcher_token::run_enrolled_renewing(
+                    &operator,
+                    principal,
+                    Some(6),
+                    &token_file,
+                    &argv,
+                    announce,
+                    &mut |_| {},
+                )
+            } else {
+                watcher_token::run_enrolled(
+                    &operator,
+                    principal,
+                    Some(6),
+                    &token_file,
+                    &argv,
+                    announce,
+                )
+            }
+        });
+        let wait = |limit: Duration, what: &dyn Fn() -> bool| {
+            let until = Instant::now() + limit;
+            while !what() && Instant::now() < until && !process.is_finished() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            what()
+        };
+        // The first replicas start under the first token.
+        let at_min = wait(Duration::from_secs(5), &|| dbl.running().len() == 2);
+        std::thread::sleep(Duration::from_secs(15).saturating_sub(started.elapsed()));
+        let before = dbl.running();
+        if let Some((_, inc)) = before.first() {
+            dbl.crash(inc);
+        }
+        let replaced = wait(within, &|| {
+            dbl.running()
+                .iter()
+                .any(|(_, inc)| before.iter().all(|(_, b)| b != inc))
+        });
+        // Stop the process before any assertion, so no failure leaves it running.
+        let stop_file = crate::native_deploy::stop_request(&r.spec);
+        std::fs::create_dir_all(stop_file.parent().unwrap()).unwrap();
+        std::fs::write(&stop_file, "stop\n").unwrap();
+        let code = process.join().unwrap();
+        done.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        assert!(at_min, "no replica started under the first token: {code:?}");
+        assert_eq!(before.len(), 2, "both replicas ran until the crash");
+        assert_eq!(code, Ok(0), "the scheduler stopped on request");
+        replaced
+    }
+
+    #[test]
+    fn the_scheduler_outlives_its_first_token() {
+        assert!(replica_started_after_15s(
+            "outlive",
+            true,
+            Duration::from_secs(20)
+        ));
+    }
+
+    #[test]
+    fn defeat_run_without_renew_the_scheduler_starts_no_replica_after_its_token_expires() {
+        assert!(!replica_started_after_15s(
+            "expire",
+            false,
+            Duration::from_secs(6)
+        ));
+    }
+
     // ---- the runbook kinds run verify-postflight after `melt deploy` of a scaled spec ---------------------------
 
     /// The libtest name of [`child_melt`], so a child runs only that function.
     fn child_melt_name() -> String {
+        child_name("child_melt")
+    }
+
+    /// The libtest name of the test `test` of this module.
+    fn child_name(test: &str) -> String {
         let m = module_path!();
         let rest = m.split_once("::").map(|x| x.1).unwrap_or(m);
-        format!("{rest}::child_melt")
+        format!("{rest}::{test}")
     }
 
     /// Runs only when a runbook step re-executes this binary with `CHILD_MELT_ARGS`: it is the `melt` process, with
