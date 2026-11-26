@@ -307,8 +307,9 @@ fn refusal_reply(e: &NestRefusal, pinned: &ParentPolicy) -> Value {
 }
 
 /// End a scope as the real server does for `nest_stop`: success only once the scope and everything below it is
-/// observed empty (`crates/fastenv/docs/service-seam.md`, the nesting frames). `SIGKILL` is asynchronous, so the
-/// kill alone says nothing. Returns the pids still alive when the bound ran out.
+/// observed empty (`crates/fastenv/docs/service-seam.md`, the nesting frames). `SIGKILL` is asynchronous and one
+/// sweep of `/proc` is not atomic, so it sweeps until one finds nothing. Returns the pids still alive when the bound
+/// ran out.
 fn stop_scope(fx: &mut NFx, id: &str) -> Vec<u32> {
     let leave = fx.stop_leaves_descendants;
     if let Some(sc) = fx.scopes.get_mut(id) {
@@ -1354,8 +1355,9 @@ fn a_launcher_without_nest_narrow_makes_the_tightening_end_what_it_cannot_narrow
         .prepare("job", &hostile("n1", "/work/n1", &marker, 0))
         .unwrap();
     ctl.activate(&id).unwrap();
-    // The whole subtree, both leaves exec'd. The held shell already carries the marker, and a process in the
-    // middle of `execve` shows no environment, so an earlier stop could miss the detached child.
+    // Wait for the whole subtree, not the first process. The held shell already carries the marker, so a tightening
+    // then lands while the child is still starting, and the fixture's `/proc` sweep can miss a `sleep` that is being
+    // forked or is inside `execve` (where it shows no environment).
     wait_for("both leaf processes", || {
         sleeping_leaves(&s.dir.to_string_lossy(), &id) == 2
     });
