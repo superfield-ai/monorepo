@@ -1,0 +1,26 @@
+[package]
+name = "native-reference"
+description = "Example: the native reference app. An api (HTTP and the Melt queue API over mutual-TLS QUIC, Postgres through a CCSD broker) and a scheduler-started worker, deployed by melt deploy on the fastenv provider."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "api"
+path = "src/api.rs"
+
+[[bin]]
+name = "worker"
+path = "src/worker.rs"
+
+[dependencies]
+melt-core = { version = "0.1.0", path = "../../crates/melt-core" }
+melt-pg = { version = "0.1.0", path = "../../crates/melt-pg" }
+melt-queue = { version = "0.1.0", path = "../../crates/melt-queue" }
+melt-quic = { version = "0.1.0", path = "../../crates/melt-quic" }
+melt-worker = { version = "0.1.0", path = "../../crates/melt-worker" }
+base64 = "0.23.1"
+libc = "0.2"
+serde_json = "1"
+sha2 = "0.11.0"
