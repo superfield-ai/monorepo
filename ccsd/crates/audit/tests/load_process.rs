@@ -20,7 +20,9 @@
 //!
 //! The record counts are `CCSD_LOAD_RECORDS` and `CCSD_LOAD_BACKLOG`. The
 //! offered rate is `CCSD_LOAD_RATE` in records a second, 0 for as fast as
-//! `CCSD_LOAD_PRODUCERS` clients can go. Every test prints one `load:` line per
+//! `CCSD_LOAD_PRODUCERS` clients can go. With 500 a second or more offered,
+//! the load test also requires core to make at least 400 a second (feature
+//! `ccsd-core-journal-group-commit`). Every test prints one `load:` line per
 //! measurement: run with `--nocapture` to read them.
 
 mod common;
@@ -42,6 +44,10 @@ use harness::{stack, start_sink, wait_for, Stack};
 /// Records of the ordinary test run. The 100 000 record run sets the variable.
 const DEFAULT_RECORDS: u64 = 2_000;
 const DEFAULT_BACKLOG: u64 = 2_000;
+/// With at least this many records a second offered, core must make
+/// [`MADE_FLOOR`] a second.
+const FLOOR_APPLIES_AT: u64 = 500;
+const MADE_FLOOR: f64 = 400.0;
 const SAMPLE: Duration = Duration::from_millis(100);
 
 fn knob(name: &str, default: u64) -> u64 {
@@ -291,6 +297,13 @@ fn a_load_of_records_ships_with_receipt_lag_under_the_threshold() {
         println!("load: {line}");
     }
     assert_eq!(denied, 0, "an operation was refused for the deadline");
+    if rate >= FLOOR_APPLIES_AT {
+        let made = records as f64 / made_in.as_secs_f64();
+        assert!(
+            made >= MADE_FLOOR,
+            "core made {made:.0} records a second of {rate} offered, under {MADE_FLOOR}"
+        );
+    }
     lag.verdict().unwrap();
     assert!(head > records);
     assert_eq!(ack, head);
