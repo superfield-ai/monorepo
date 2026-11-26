@@ -20,6 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const DIGEST: &str = "sha256:00000000000000000000000000000000000000000000000000000000000000aa";
 /// A synthetic login. It is never a real credential. Tests assert it appears nowhere it should not.
@@ -66,6 +67,54 @@ fn scratch(tag: &str) -> PathBuf {
     p
 }
 
+/// The live, non-zombie pids whose process group is one of `groups`, read from `/proc`.
+fn live_in_groups(groups: &[i32]) -> Vec<i32> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let rest = stat.rsplit_once(')').unwrap().1;
+        let mut f = rest.split_whitespace();
+        let state = f.next().unwrap_or("");
+        let pgrp: i32 = f.nth(1).and_then(|x| x.parse().ok()).unwrap_or(-1);
+        if state != "Z" && state != "X" && groups.contains(&pgrp) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Wait until no member of a killed process group is alive. `SIGKILL` is asynchronous, and reaping the leader says
+/// nothing about the other members.
+fn wait_group_gone(pgid: i32) -> Result<(), HostError> {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = live_in_groups(&[pgid]);
+        if left.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(HostError::Failed(format!(
+                "processes {left:?} of group {pgid} outlived the kill"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// End a job's process group the way the real server does for `stop` and `remove`: success only once every member
+/// is observed gone.
+fn end_group(job: &mut Job) -> Result<(), HostError> {
+    // SAFETY: signalling the process group this double started.
+    unsafe { libc::kill(-job.pgid, libc::SIGKILL) };
+    let _ = job.child.wait();
+    wait_group_gone(job.pgid)
+}
+
 impl FsHost {
     fn new(root: &Path) -> FsHost {
         fs::create_dir_all(root.join("vols")).unwrap();
@@ -95,29 +144,19 @@ impl FsHost {
     /// The live, non-zombie pids of every job's process group.
     fn live_pids(&self) -> Vec<i32> {
         let groups: Vec<i32> = self.jobs.lock().unwrap().values().map(|j| j.pgid).collect();
-        let mut out = Vec::new();
-        for e in fs::read_dir("/proc").unwrap().flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let rest = stat.rsplit_once(')').unwrap().1;
-            let mut f = rest.split_whitespace();
-            let state = f.next().unwrap_or("");
-            let pgrp: i32 = f.nth(1).and_then(|x| x.parse().ok()).unwrap_or(-1);
-            if state != "Z" && state != "X" && groups.contains(&pgrp) {
-                out.push(pid);
-            }
-        }
-        out
+        live_in_groups(&groups)
     }
     fn kill_all(&self) {
+        let mut groups = Vec::new();
         for j in self.jobs.lock().unwrap().values_mut() {
             // SAFETY: signalling the process group this double started.
             unsafe { libc::kill(-j.pgid, libc::SIGKILL) };
             let _ = j.child.wait();
+            groups.push(j.pgid);
+        }
+        for pgid in groups {
+            // Called from `Drop`, so a survivor is not a second panic.
+            let _ = wait_group_gone(pgid);
         }
     }
     fn substitute(&self, s: &str, request: &NativeCiRequest) -> String {
@@ -246,9 +285,7 @@ impl NativeCiHost for FsHost {
         let skip = self.knobs.lock().unwrap().skip_kill_on_stop;
         let mut jobs = self.jobs.lock().unwrap();
         if let (Some(j), false) = (jobs.get_mut(id), skip) {
-            // SAFETY: signalling the process group this double started.
-            unsafe { libc::kill(-j.pgid, libc::SIGKILL) };
-            let _ = j.child.wait();
+            end_group(j)?;
         }
         Ok(())
     }
@@ -270,9 +307,7 @@ impl NativeAgentHost for FsHost {
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(j) = jobs.get_mut(id) {
             if !skip {
-                // SAFETY: signalling the process group this double started.
-                unsafe { libc::kill(-j.pgid, libc::SIGKILL) };
-                let _ = j.child.wait();
+                end_group(j)?;
             }
             j.removed = true;
         }
