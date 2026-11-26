@@ -41,6 +41,11 @@ use serde_json::{json, Value};
 const DEPLOY: &str = "melt-deploy";
 const SCHEDULER: &str = "melt-scheduler";
 const DEPLOYMENT: &str = "reference";
+/// The principal `ccsd --fastenv` watches the server as, and the receipt issuer the server enrolls for it.
+const WATCHER: &str = "ccsd-watcher";
+const ISSUER_ID: &str = "07070707070707070707070707070707";
+const AUDIENCE: &str = "fastenv-reference";
+const DOMAIN: &str = "reference";
 const REPO_API: &str = "registry.example/reference/api";
 const REPO_WORKER: &str = "registry.example/reference/worker";
 const SPEC: &str = include_str!("../../../examples/native-reference/deploy.yaml");
@@ -982,9 +987,25 @@ fn step_serve(run: &mut Run) -> Step {
     // Each principal registers the volumes its own jobs mount: the replicas' lease volume is the scheduler's.
     let mut sched = grant;
     sched["volume_prefixes"] = json!(["lease"]);
+    // CCSD's receipt key. The server enrolls its public half, and `ccsd --fastenv` signs with it.
+    let o = Command::new(ccsd_bin("ccsd-ctl"))
+        .args(["receipt-key", "create"])
+        .arg(root.join("receipt.key"))
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    let public_key = text
+        .split_whitespace()
+        .skip_while(|w| *w != "public_key")
+        .nth(1)
+        .ok_or_else(|| format!("receipt-key create printed no public_key: {text}"))?;
     let cfg = json!({
+        "ccsd": {"issuer_id": ISSUER_ID, "key_epoch": 1, "audience": AUDIENCE, "domain": DOMAIN,
+                 "public_key": public_key, "policy_epoch": 1, "prepare_ttl_ms": 60_000,
+                 "watchers": [WATCHER]},
         "state_dir": root.join("op"),
-        "cgroup_root": format!("fe-nr-{}", std::process::id()),
+        // Named after this run's own root, so runs in one test process never share a cgroup.
+        "cgroup_root": format!("fe-{}", root.file_name().ok_or("no root name")?.to_string_lossy()),
         "images": {
             "cache_dir": root.join("cache"), "node_registry": format!("http://{registry}"),
             "policy_revision": 1,
@@ -1072,6 +1093,13 @@ fn step_volumes(run: &mut Run) -> Step {
         run.say(String::from_utf8_lossy(&o.stdout).trim().to_owned());
     }
     Ok(())
+}
+
+/// A new file only this uid reads.
+fn private_file(path: &Path, text: &str) -> Result<(), String> {
+    fs::write(path, text)
+        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(0o600)))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn ccsd_bin(name: &str) -> PathBuf {
@@ -1164,7 +1192,47 @@ fn step_ccsd(run: &mut Run) -> Step {
         "--rotation-provider".to_string(),
         PG_PROVIDER.to_string(),
     ];
-    run.ccsd = Some(start(&extra, "ccsd.log")?);
+    // The daemon watches the shipped server. Its token is issued to its own process, after it started.
+    let (token, file) = (root.join("ccsd.token"), root.join("ccsd-fastenv.json"));
+    private_file(&token, "pending\n")?;
+    let enrollment = json!({
+        "socket": root.join("v1.sock"), "peer_uid": me(), "token_file": token,
+        "receipt_key_file": root.join("receipt.key"), "domain": DOMAIN, "audience": AUDIENCE,
+        "issuer_id": ISSUER_ID, "key_epoch": 1,
+    });
+    private_file(&file, &enrollment.to_string())?;
+    let mut extra = extra;
+    extra.extend(["--fastenv".to_string(), file.display().to_string()]);
+    let daemon = start(&extra, "ccsd.log")?;
+    let o = Command::new(&run.fastenv)
+        .arg("issue-watcher-token")
+        .arg("--wire-config")
+        .arg(run.op_json())
+        .args([
+            "--principal",
+            WATCHER,
+            "--pid",
+            &daemon.child.id().to_string(),
+            "--out",
+        ])
+        .arg(&token)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(format!(
+            "issue-watcher-token: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ));
+    }
+    wait_for("ccsd to adopt its fastenv watcher token", 30, || {
+        daemon
+            .text()
+            .contains("--fastenv: adopted the new watcher token")
+            .then(|| "ok".to_owned())
+    })
+    .map_err(|e| format!("{e}: {}", daemon.text()))?;
+    run.ccsd = Some(daemon);
     Ok(())
 }
 
@@ -1262,12 +1330,7 @@ fn trust_query(port: u16, sql: &str) -> Result<(), String> {
             b'R' if payload != [0, 0, 0, 0] => {
                 return Err(format!("the server asked for authentication {payload:?}"))
             }
-            b'E' => {
-                return Err(format!(
-                    "{}",
-                    String::from_utf8_lossy(&payload).replace('\0', " ")
-                ))
-            }
+            b'E' => return Err(String::from_utf8_lossy(&payload).replace('\0', " ")),
             b'Z' if !sent => {
                 let q = format!("{sql}\0");
                 let mut m = vec![b'Q'];
@@ -1467,10 +1530,11 @@ fn step_scheduler_renewal(run: &mut Run) -> Step {
     let t0 = run
         .scheduler_started
         .ok_or("the scheduler was never started")?;
-    let first = started(&scheduler_log(run));
-    // The first token lapsed at 60 s. Ask for work only past 90 s.
+    // The first token lapsed at 60 s. Ask for work only past 90 s, when the idle replicas have drained, so the work
+    // needs a replica the scheduler starts then.
     let at = t0 + Duration::from_secs(90);
     std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    let before = started(&scheduler_log(run));
     let mut ids = Vec::new();
     for i in 0..3 {
         ids.push(enqueue(run, &format!("late-{i}"), 6000, false)?);
@@ -1480,17 +1544,22 @@ fn step_scheduler_renewal(run: &mut Run) -> Step {
         if log.contains("grant-expired") {
             return Some("grant-expired".to_owned());
         }
-        (started(&log).len() > first.len()).then(|| "started".to_owned())
+        started(&log).difference(&before).next().cloned()
     });
     let log = scheduler_log(run);
     match seen {
         Ok(s) if s == "grant-expired" => Err(format!(
             "the scheduler was refused grant-expired after its first token lapsed:\n{log}"
         )),
-        Ok(_) => {
+        Ok(replica) => {
             for id in &ids {
                 completed(run, id, 240).map_err(|e| format!("{e}; scheduler log:\n{log}"))?;
             }
+            run.say(format!(
+                "scheduler-renewal: {replica} started {} s after the scheduler, with {} replicas started before",
+                t0.elapsed().as_secs(),
+                before.len()
+            ));
             Ok(())
         }
         Err(e) => {
@@ -1525,7 +1594,32 @@ fn step_stop(run: &mut Run) -> Step {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // `melt deploy stop` ends the scheduler loop alone. The log says what it leaves for the cleanup.
+    let cfg = run.cfg.clone().ok_or("no server config")?;
+    let placement =
+        placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    run.say(format!(
+        "stop: the scheduler exited 0, and {} job processes and these processes of the run still run: {:?}",
+        cgroup_processes(&placement.root),
+        processes_naming(&run.root().display().to_string())
+            .iter()
+            .map(|p| p.chars().take(120).collect::<String>())
+            .collect::<Vec<_>>()
+    ));
     Ok(())
+}
+
+/// The processes in a cgroup and every cgroup under it.
+fn cgroup_processes(p: &Path) -> usize {
+    fs::read_to_string(p.join("cgroup.procs")).map_or(0, |t| t.lines().count())
+        + fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| cgroup_processes(&e.path()))
+            .sum::<usize>()
 }
 
 /// Every process whose command line names `needle`, other than this one.
@@ -1549,30 +1643,11 @@ fn processes_naming(needle: &str) -> Vec<String> {
 
 fn step_cleanup(run: &mut Run) -> Step {
     let root = run.root().display().to_string();
-    // The server's own jobs are in its cgroup root. The deploy's own stop took the brokers it started.
+    // The harness ends what the run started. The server's jobs are in its cgroup root.
     let cfg = run.cfg.clone().ok_or("no server config")?;
     let placement =
         placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    let jobs = |p: &Path| -> usize {
-        fn count(p: &Path) -> usize {
-            fs::read_to_string(p.join("cgroup.procs"))
-                .map(|t| t.lines().count())
-                .unwrap_or(0)
-                + fs::read_dir(p)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.path().is_dir())
-                    .map(|e| count(&e.path()))
-                    .sum::<usize>()
-        }
-        count(p)
-    };
-    let live_jobs = jobs(&placement.root);
-    run.say(format!(
-        "cleanup: {live_jobs} processes under the server's cgroup root before it ends"
-    ));
     // End the processes the run started, clients first.
     run.admin_broker.take();
     run.ccsd.take();
@@ -1589,19 +1664,14 @@ fn step_cleanup(run: &mut Run) -> Step {
     if placement.root.exists() {
         return Err(format!("{} remains", placement.root.display()));
     }
-    let brokers: Vec<String> = fs::read_dir(run.root().join("volumes/data/pg-app"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    let live: Vec<&String> = brokers
+    let live: Vec<PathBuf> = ["pg-app", "pg-admin"]
         .iter()
-        .filter(|n| n.starts_with(".s.PGSQL"))
-        .filter(|n| {
-            std::os::unix::net::UnixStream::connect(run.root().join("volumes/data/pg-app").join(n))
-                .is_ok()
-        })
+        .flat_map(|v| fs::read_dir(run.root().join("volumes/data").join(v)))
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".s.PGSQL"))
+        .map(|e| e.path())
+        .filter(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
         .collect();
     if !live.is_empty() {
         return Err(format!("a broker still answers: {live:?}"));

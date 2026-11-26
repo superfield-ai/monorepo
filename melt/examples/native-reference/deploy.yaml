@@ -92,7 +92,7 @@ services:
     profile: native-worker
     egress: [queue-api]
     env: {MELT_WORKER_API_ADDR: '127.0.0.1:7444', MELT_WORKER_API_NAME: api.internal, MELT_POLL_MS: '500', MELT_REPORT_MS: '1000', MAX_CONCURRENT_TASKS: '1'}
-    scale: {min: 0, max: 2, agent_type: worker, slots_per_replica: 1, idle_after_secs: 300}
+    scale: {min: 0, max: 2, agent_type: worker, slots_per_replica: 1, idle_after_secs: 20}
     lease_volume: {volume: lease, volume_dir: /native-reference-root/volumes/data/lease, path: /run/melt-lease}
     drain_grace: 10
     limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}
