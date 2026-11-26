@@ -234,6 +234,12 @@ const PROJECTS_DDL: &[&str] = &[
 /// a member of the owner role for the length of this seed, so it can create and alter the table, and it is removed
 /// again by `AUDIT_OWNERSHIP_DDL`.
 ///
+/// Search path (26 November 2026, `pg-rotation-retire-followups-and-qualified-admin-sql`). The admin statements of
+/// this seed name every catalog relation, type and operator they use through `pg_catalog`. The application's group
+/// may own the database or hold CREATE on a schema, so it can put a schema ahead of `pg_catalog` with `ALTER
+/// DATABASE ... SET search_path` and plant a view named `pg_roles` or `pg_trigger` there. An unqualified name
+/// would then read the planted rows and skip a role or a trigger the seed means to make.
+///
 /// Roles are cluster-wide, while the seed's advisory lock is per database. Two seeds of two databases on one
 /// cluster can both pass the existence check. The later `create role` then waits for the earlier seed to commit,
 /// and fails with `unique_violation` on `pg_authid_rolname_index`, or with `duplicate_object` if the role is
@@ -242,14 +248,14 @@ const PROJECTS_DDL: &[&str] = &[
 const AUDIT_ROLES_DDL: &[&str] = &[
     "do $$
     begin
-        if not exists (select 1 from pg_roles where rolname = 'platform_audit_owner') then
+        if not exists (select 1 from pg_catalog.pg_roles where rolname operator(pg_catalog.=) 'platform_audit_owner') then
             begin
                 create role platform_audit_owner nologin;
             exception when duplicate_object or unique_violation then
                 null;
             end;
         end if;
-        if not exists (select 1 from pg_roles where rolname = 'platform_app') then
+        if not exists (select 1 from pg_catalog.pg_roles where rolname operator(pg_catalog.=) 'platform_app') then
             begin
                 create role platform_app nologin;
             exception when duplicate_object or unique_violation then
@@ -266,7 +272,7 @@ const AUDIT_ROLES_DDL: &[&str] = &[
 /// statement then grants nothing.
 const APP_LOGIN_MEMBERSHIP_DDL: &[&str] = &["do $$
     begin
-        if exists (select 1 from pg_roles where rolname = 'app_rw') then
+        if exists (select 1 from pg_catalog.pg_roles where rolname operator(pg_catalog.=) 'app_rw') then
             grant platform_app to app_rw;
         end if;
     end $$"];
@@ -281,13 +287,13 @@ const AUDIT_APPEND_ONLY_DDL: &[&str] = &[
     end $$",
     "do $$
     begin
-        if not exists (select 1 from pg_trigger where tgname = 'audit_log_no_change'
-                and tgrelid = 'audit_log'::regclass) then
+        if not exists (select 1 from pg_catalog.pg_trigger where tgname operator(pg_catalog.=) 'audit_log_no_change'
+                and tgrelid operator(pg_catalog.=) 'audit_log'::pg_catalog.regclass) then
             create trigger audit_log_no_change before update or delete on audit_log
                 for each row execute function audit_log_append_only();
         end if;
-        if not exists (select 1 from pg_trigger where tgname = 'audit_log_no_truncate'
-                and tgrelid = 'audit_log'::regclass) then
+        if not exists (select 1 from pg_catalog.pg_trigger where tgname operator(pg_catalog.=) 'audit_log_no_truncate'
+                and tgrelid operator(pg_catalog.=) 'audit_log'::pg_catalog.regclass) then
             create trigger audit_log_no_truncate before truncate on audit_log
                 for each statement execute function audit_log_append_only();
         end if;

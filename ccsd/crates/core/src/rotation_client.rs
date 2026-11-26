@@ -310,6 +310,8 @@ pub fn state_name(code: u8) -> &'static str {
         6 => "complete",
         7 => "failed",
         8 => "outcome_unknown",
+        9 => "retire_exhausted",
+        10 => "retire_cleared",
         _ => "?",
     }
 }

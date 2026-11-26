@@ -461,7 +461,7 @@ fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
             d.database
         ));
     }
-    Connection::connect(&ConnectOptions {
+    open_pinned(&ConnectOptions {
         host: d.admin_broker.endpoint.display().to_string(),
         port: d.admin_broker.socket,
         user: d.admin_role.clone(),
@@ -478,6 +478,41 @@ fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
             p.display()
         )
     })
+}
+
+/// The one setting every admin session of this module makes first (ccsd ADR 0014, "Search path"). The application
+/// that owns the database can put a schema ahead of `pg_catalog` with `ALTER DATABASE ... SET search_path`, or
+/// `ALTER ROLE`, and plant a view or a function there that a statement of the ceremony would resolve to instead
+/// of the catalog's: `pg_roles`, `pg_tables`, `format`, an operator, a type. `search_path = pg_catalog` set by
+/// the session outranks both, and the statements name every other object with a schema (`public.%I`).
+const PIN_SEARCH_PATH: &str = "set search_path = pg_catalog";
+
+/// Logs in and pins the name lookup before any statement runs.
+fn open_pinned(opts: &ConnectOptions) -> Result<Connection, melt_pg::PgError> {
+    let mut c = Connection::connect(opts)?;
+    c.batch_execute(PIN_SEARCH_PATH)?;
+    Ok(c)
+}
+
+/// Which of the four roles of the declaration the database already holds.
+fn roles_present(admin: &mut Connection, d: &PgRotationSpec) -> Result<Vec<String>, String> {
+    let names = [&d.rotation_admin, &d.group, &d.blue, &d.green];
+    let rows = admin
+        .query(
+            "select rolname from pg_roles where rolname in ($1, $2, $3, $4)",
+            &[
+                Some(names[0].as_str()),
+                Some(names[1].as_str()),
+                Some(names[2].as_str()),
+                Some(names[3].as_str()),
+            ],
+        )
+        .map_err(|e| format!("pg_rotation {}: cannot read pg_roles: {e}", d.role))?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|r| r.first().cloned().flatten())
+        .collect())
 }
 
 fn q(d: &PgRotationSpec, name: &str) -> Result<String, String> {
@@ -549,22 +584,7 @@ fn ceremony_sql(
 fn provision(d: &PgRotationSpec) -> Result<String, String> {
     let mut admin = admin_connection(d)?;
     let names = [&d.rotation_admin, &d.group, &d.blue, &d.green];
-    let rows = admin
-        .query(
-            "select rolname from pg_roles where rolname in ($1, $2, $3, $4)",
-            &[
-                Some(names[0].as_str()),
-                Some(names[1].as_str()),
-                Some(names[2].as_str()),
-                Some(names[3].as_str()),
-            ],
-        )
-        .map_err(|e| format!("pg_rotation {}: cannot read pg_roles: {e}", d.role))?;
-    let present: Vec<String> = rows
-        .rows
-        .iter()
-        .filter_map(|r| r.first().cloned().flatten())
-        .collect();
+    let present = roles_present(&mut admin, d)?;
     if present.len() == names.len() {
         return Ok(format!(
             "pg_rotation {}: roles {}, {}, {} and {} exist, so nothing was provisioned and no password changed",
@@ -963,9 +983,15 @@ mod tests {
 
     /// A spec with one job whose `database` entry is the one a declaration names. No path here exists.
     fn spec_text(extra: &str) -> String {
+        spec_text_for("app_rw", "appdb", extra)
+    }
+
+    fn spec_text_for(role: &str, db: &str, extra: &str) -> String {
         format!(
-            "release: r1\nruntime: {{root: /nonexistent/pgrot-unit, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    database: {{role: app_rw, name: appdb, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\n{extra}",
-            d = "0".repeat(64)
+            "release: r1\nruntime: {{root: /nonexistent/pgrot-unit, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    database: {{role: {role}, name: {db}, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\n{extra}",
+            d = "0".repeat(64),
+            role = role,
+            db = db
         )
     }
 
@@ -1060,5 +1086,98 @@ mod tests {
         assert!(!valid_role("a; drop role x"));
         assert!(!valid_role("A"));
         assert!(!valid_role("1a"));
+    }
+
+    /// The test's own declaration: a role and database no other test uses.
+    fn shadow_entry(tag: &str) -> String {
+        format!("pg_rotation:\n  - role: {tag}\n    database: pgrot_{tag}\n    broker: {{endpoint: /nonexistent/pgrot-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:5432'\n    grant_tables: {{except_tables: [], except_sequences: []}}\n")
+    }
+
+    /// The database's own search path names a schema ahead of `pg_catalog` that holds a `pg_roles` claiming every
+    /// role of the declaration exists, and a `format` that builds an empty command. The ceremony must read the real
+    /// catalog and build the real grants. `pin` false is the defeat run: the session keeps the database's path.
+    fn run_ceremony_with_planted_names(pin: bool) -> (Vec<String>, String, String) {
+        let pg = melt_runtime::testpg::start();
+        let su = |sql: &str| pg.psql(sql).expect("superuser sql");
+        let tag = if pin { "shadowprobe" } else { "shadowdefeat" };
+        let db = format!("pgrot_{tag}");
+        su(&format!("create database {db}"));
+        let opts = |db: &str| ConnectOptions {
+            host: pg.host.to_string(),
+            port: pg.port,
+            user: melt_runtime::testpg::USER.to_string(),
+            password: melt_core::Redacted::new(pg.password.clone()),
+            database: db.to_string(),
+            timeout: Some(PG_TIMEOUT),
+            statement_timeout: None,
+        };
+        let mut owner = Connection::connect(&opts(&db)).unwrap();
+        owner
+            .batch_execute(&format!(
+                "create schema shadow;
+                 create table public.probe_t (x int);
+                 create view shadow.pg_roles as
+                     select r::name as rolname from unnest(array['{tag}_rotadm', '{tag}_grp',
+                         '{tag}_blue', '{tag}_green']) r;
+                 create function shadow.format(text, text, text) returns text
+                     language sql as $f$ select ''::text $f$;
+                 alter database {db} set search_path = shadow, pg_catalog, public"
+            ))
+            .expect("plant the shadow schema");
+        drop(owner);
+        let spec = Spec::parse(&spec_text_for(tag, &db, &shadow_entry(tag))).unwrap();
+        let d = &spec.pg_rotation[0];
+        let mut admin = if pin {
+            open_pinned(&opts(&db)).unwrap()
+        } else {
+            Connection::connect(&opts(&db)).unwrap()
+        };
+        let present = roles_present(&mut admin, d).unwrap();
+        let sql = ceremony_sql(
+            d,
+            &melt_pg::scram_verifier("a"),
+            &melt_pg::scram_verifier("b"),
+        )
+        .unwrap();
+        // A planted name may break the ceremony or change what it does: both are the planted names at work.
+        if let Err(e) = admin.batch_execute(&sql) {
+            return (present, format!("ceremony refused: {e}"), String::new());
+        }
+        let made = su(&format!(
+            "select count(*) from pg_roles where rolname like '{tag}\\_%'"
+        ));
+        let granted = Connection::connect(&opts(&db))
+            .unwrap()
+            .query(
+                &format!("select pg_catalog.has_table_privilege('{tag}_grp', 'public.probe_t', 'select')::text"),
+                &[],
+            )
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap_or_default();
+        (present, made.trim().to_string(), granted)
+    }
+
+    #[test]
+    fn pg_rotation_provisioning_ignores_catalog_names_planted_ahead_on_the_search_path() {
+        let (present, made, granted) = run_ceremony_with_planted_names(true);
+        assert!(
+            present.is_empty(),
+            "the planted pg_roles was read: {present:?}"
+        );
+        assert_eq!(made, "4", "the four roles were made");
+        assert_eq!(granted, "true", "the grant ran through the real format");
+    }
+
+    #[test]
+    fn defeat_run_pg_rotation_provisioning_without_the_pin_uses_the_planted_names() {
+        // The unpinned session reads the planted `pg_roles` and the planted `format`. The outcome is not the
+        // honest one, or the ceremony fails outright: either way the honest test above would fail.
+        let (present, made, granted) = run_ceremony_with_planted_names(false);
+        assert!(
+            !present.is_empty() || made != "4" || granted != "true",
+            "the planted names changed nothing: {present:?} {made} {granted}"
+        );
     }
 }

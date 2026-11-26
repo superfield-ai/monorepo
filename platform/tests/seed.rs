@@ -657,3 +657,37 @@ fn two_seeds_at_once_on_one_cluster_both_succeed_and_leave_what_one_seed_leaves(
         drop_dbs_and_roles(&pg, &[&a, &b]);
     }
 }
+
+/// A schema ahead of `pg_catalog` on the database's search path holds views named like the catalogs the seed's
+/// admin statements read. The application's group can plant them (ccsd ADR 0014, "Search path"). They claim the
+/// two audit roles and both triggers exist. A seed that reads them skips the `create role` and the `create trigger`.
+/// The seed must read the real catalogs: the roles exist and so do both triggers.
+#[test]
+fn the_admin_statements_of_the_seed_ignore_catalog_names_planted_ahead_on_the_search_path() {
+    let pg = melt_runtime::testpg::start();
+    new_db(&pg, "planted");
+    conn(&pg, "planted")
+        .batch_execute(
+            "create schema shadow;
+             create view shadow.pg_roles as
+                 select 'platform_audit_owner'::name as rolname union all select 'platform_app'::name;
+             create view shadow.pg_trigger as
+                 select 'audit_log_no_change'::name as tgname, 0::oid as tgrelid
+                 union all select 'audit_log_no_truncate'::name, 0::oid;
+             alter database planted set search_path = shadow, pg_catalog, public",
+        )
+        .expect("plant the shadow schema");
+    seed_ok(&pg, "planted");
+    let roles = audit_roles(&pg);
+    assert!(roles.contains("platform_audit_owner login=false"), "{roles}");
+    assert!(roles.contains("platform_app login=false"), "{roles}");
+    let triggers = conn(&pg, "planted")
+        .query(
+            "select count(*) from pg_catalog.pg_trigger
+             where tgname in ('audit_log_no_change', 'audit_log_no_truncate')",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(triggers[0][0].as_deref(), Some("2"));
+}
