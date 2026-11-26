@@ -679,7 +679,10 @@ fn the_admin_statements_of_the_seed_ignore_catalog_names_planted_ahead_on_the_se
         .expect("plant the shadow schema");
     seed_ok(&pg, "planted");
     let roles = audit_roles(&pg);
-    assert!(roles.contains("platform_audit_owner login=false"), "{roles}");
+    assert!(
+        roles.contains("platform_audit_owner login=false"),
+        "{roles}"
+    );
     assert!(roles.contains("platform_app login=false"), "{roles}");
     let triggers = conn(&pg, "planted")
         .query(
