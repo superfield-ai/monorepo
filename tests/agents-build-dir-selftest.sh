@@ -8,10 +8,15 @@ bash "$ROOT/scripts/check-agents-build-dir.sh" "$ROOT/AGENTS.md"
 printf -- '- Give a parallel worker a private `CARGO_TARGET_DIR` and delete it when done.\n' >"$T/old.md"
 if bash "$ROOT/scripts/check-agents-build-dir.sh" "$T/old.md" 2>/dev/null; then
   echo "agents-build-dir-selftest: FAIL: old wording passed" >&2; exit 1; fi
-# defeat run: the real recipe without --init must fail (ci-image-recipe-needs-init)
-sed 's/ --init / /' "$ROOT/AGENTS.md" >"$T/noinit.md"
-if bash "$ROOT/scripts/check-agents-build-dir.sh" "$T/noinit.md" 2>/dev/null; then
-  echo "agents-build-dir-selftest: FAIL: recipe without --init passed" >&2; exit 1; fi
+# defeat runs: the real script without --init (ci-image-recipe-needs-init), without --network none, or with
+# --privileged must fail
+for edit in 's/ --init / /' 's/ --network none / /' 's/ --init / --init --privileged /'; do
+  sed "$edit" "$ROOT/scripts/ci-image-hand-run.sh" >"$T/bad.sh"
+  if cmp -s "$ROOT/scripts/ci-image-hand-run.sh" "$T/bad.sh"; then
+    echo "agents-build-dir-selftest: FAIL: '$edit' changed nothing" >&2; exit 1; fi
+  if bash "$ROOT/scripts/check-agents-build-dir.sh" "$ROOT/AGENTS.md" "$T/bad.sh" 2>/dev/null; then
+    echo "agents-build-dir-selftest: FAIL: script passed after '$edit'" >&2; exit 1; fi
+done
 # two workers: derived dirs differ, share one root, no shared lock path
 derive() { (cd "$1" && echo "$T/root/$(basename "$PWD")"); }
 mkdir -p "$T/wt-a" "$T/wt-b"
