@@ -556,6 +556,23 @@ Refused by `melt deploy` and `melt deploy plan` before any provider call, by the
 
 Tests: `native_deploy::tests::a_setup_job_volume_is_handed_over_by_volumes_or_by_volumes_of` and `a_setup_job_volume_with_no_ordering_before_its_service_is_refused_by_name`; the server and the volume registry in `crates/fastenv/tests/native_seam_services.rs` and `runtime_admission.rs` (fixture launcher, advisory); the real write in `tests/native_typical_real.rs` on a grant host.
 
+## Read-only volume mounts
+
+Feature `melt-native-read-only-volume-mounts`. On the native provider a `volumes` entry is either `name: path`, a writable mount, or `name: {path: <in-job dir>, read_only: true}`, a read-only one. `read_only: false` is the plain form. The long form takes no other key, and the legacy provider refuses it.
+
+```yaml
+volumes:
+  ccsd-run: {path: /run/ccsd, read_only: true}
+```
+
+- fastenv admits a read-only attach to a volume of another scope only when the operator registered it `--shared-readonly`. It refuses a read-only attach to any other volume, `foreign: <id> is not shared read-only across service scopes`. A write through a read-only mount fails in the job, and a writable attach to another scope's volume stays refused `foreign: <id> may be written only by its own service scope`. The volume's own scope may also attach it read-only.
+- A read-only job entry is never handed over (`volumes_of` is not needed for it), because it writes nothing.
+- The mount is a bind of a registered volume's data directory. The provider still mounts no host directory.
+
+**The CCSD socket pattern.** A service reaches a host CCSD through a socket inside a shared volume. The operator registers a volume over a directory with `fastenv register-volume --shared-readonly`, starts ccsd with `--socket <that directory>/ccsd.sock`, and the workload mounts the volume read-only. Connecting to a Unix socket on a read-only mount works. The same form lets a scaled worker read a CA certificate that another service's volume holds.
+
+Tests: `native_deploy::tests::a_read_only_volume_entry_maps_to_a_read_only_mount_and_the_plain_form_stays_writable`; `volume_read_only_attach_from_another_scope_needs_shared_readonly_and_never_writes` in `crates/fastenv/tests/runtime_admission.rs`; the file read, the socket connect and the refused write in `crates/fastenv/tests/read_only_mount_real.rs` on a grant host (advisory).
+
 ## Native resource bounds
 
 Feature `melt-native-spec-disk-and-cpu-bounds`. A fastenv server admits no workload without a memory, pids, disk and cpu bound above zero (`workload_request` in `crates/fastenv/src/quota/admission.rs`). It refuses one at `prepare` with `limits.<field>: unbounded-limit`. A real run on the developer host on 5 November 2026 hit that refusal for `limits.disk_bytes`, because no spec field carried a disk bound. Code: `Spec::parse` in `deploy.rs` (the field), `map_as` and `ProviderTools` in `native_deploy.rs` (the mapping).

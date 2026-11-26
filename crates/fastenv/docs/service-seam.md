@@ -1867,6 +1867,10 @@ The server does not know the client's run order. `before_service` is the job's d
 server enforces is that the two never hold the volume together. Shared writes between two running workloads stay
 unsupported.
 
+#### Read-only attach of a shared volume
+
+Feature `melt-native-read-only-volume-mounts`. A mount with `read_only: true` attaches as `Access::ReadOnly` and binds read-only. The volume's own scope is always admitted. Any other scope of the same principal is admitted only when the volume was registered `--shared-readonly`, and is refused `foreign` ("<id> is not shared read-only across service scopes") otherwise. A writable mount of another scope's volume stays refused `foreign` ("may be written only by its own service scope"), so a reader never writes. A Unix socket in the data directory is reachable through the read-only bind. Tests: `volume_read_only_attach_from_another_scope_needs_shared_readonly_and_never_writes` (`runtime_admission.rs`), and `read_only_mount_real.rs` on a grant host.
+
 ### Launcher moved from Melt, as implemented
 
 Feature `fastenv-launcher-from-melt`, under the owner decision of 23 October 2026 that fastenv is the one

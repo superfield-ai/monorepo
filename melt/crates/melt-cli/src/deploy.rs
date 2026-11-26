@@ -481,6 +481,9 @@ pub struct NativeFields {
     /// provider admits no workload without one, so a native workload that omits it is refused at plan time
     /// (`docs/design/deploy.md`, "Native resource bounds"). The legacy launcher bounds no disk and refuses it.
     pub disk_mb: Option<u64>,
+    /// Names of the `volumes` entries written `{path, read_only: true}`. The native provider mounts each one
+    /// read-only (`docs/design/deploy.md`, "Read-only volume mounts"). The legacy launcher refuses them.
+    pub read_only_volumes: std::collections::BTreeSet<String>,
 }
 
 impl NativeFields {
@@ -495,6 +498,7 @@ impl NativeFields {
             || self.lease_volume.is_some()
             || self.run_once
             || self.disk_mb.is_some()
+            || !self.read_only_volumes.is_empty()
     }
 }
 
@@ -1039,6 +1043,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
     }
     let mut volumes = BTreeMap::new();
+    let mut read_only_volumes = std::collections::BTreeSet::new();
     match f.get("volumes") {
         None => {}
         Some(Value::Object(m)) => {
@@ -1048,10 +1053,33 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
                         "{what}: volume name {k:?} is not a plain file name"
                     ));
                 }
-                let target = v
-                    .as_str()
+                let (path, ro) = match v {
+                    Value::Object(o) => {
+                        if let Some(bad) = o.keys().find(|x| *x != "path" && *x != "read_only") {
+                            return Err(format!(
+                                "{what}: volume {k} has an unknown key {bad:?}; the long form has path and read_only"
+                            ));
+                        }
+                        let ro = match o.get("read_only") {
+                            None => false,
+                            Some(Value::Bool(b)) => *b,
+                            Some(_) => {
+                                return Err(format!(
+                                    "{what}: volume {k} read_only must be true or false"
+                                ))
+                            }
+                        };
+                        (o.get("path"), ro)
+                    }
+                    other => (Some(other), false),
+                };
+                let target = path
+                    .and_then(|p| p.as_str())
                     .filter(|t| t.starts_with('/'))
                     .ok_or_else(|| format!("{what}: volume {k} must name an absolute path"))?;
+                if ro {
+                    read_only_volumes.insert(k.clone());
+                }
                 if target == SECRETS_TARGET {
                     return Err(format!("{what}: volume {k} would cover {SECRETS_TARGET}"));
                 }
@@ -1077,6 +1105,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     let mut native = NativeFields {
         profile: f.string("profile")?,
         disk_mb,
+        read_only_volumes,
         ..NativeFields::default()
     };
     if let Some(c) = f.get("credentials") {
@@ -2618,6 +2647,12 @@ impl Workload {
         // The same rule: a service with no peers keeps the fingerprint it had before peers existed.
         if !self.peers.is_empty() {
             doc.push(("peers", json!(self.peers).to_string()));
+        }
+        if !self.native.read_only_volumes.is_empty() {
+            doc.push((
+                "read_only_volumes",
+                json!(self.native.read_only_volumes).to_string(),
+            ));
         }
         hex(&Sha256::digest(ordered_object(&doc).as_bytes()))
     }

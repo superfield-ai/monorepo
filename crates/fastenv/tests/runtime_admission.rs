@@ -1334,3 +1334,61 @@ fn volume_two_concurrent_writers_are_refused_during_a_hand_over() {
     }
     assert_eq!(v.get("data").unwrap().attachments.len(), 1);
 }
+
+// ---- read-only attach from another scope (melt-native-read-only-volume-mounts) ---------------
+
+#[test]
+fn volume_read_only_attach_from_another_scope_needs_shared_readonly_and_never_writes() {
+    let (_d, l, v) = setup();
+    let mut shared = nv("data", Retain::Retain);
+    shared.shared_readonly = true;
+    v.create(shared, &l, DOMAIN, StorageCapability::PROVEN_TODAY)
+        .unwrap();
+    let ro = |inc: &str| {
+        v.attach(
+            "p1",
+            "shop/worker",
+            "data",
+            inc,
+            Access::ReadOnly,
+            0,
+            &Fixed(vec![]),
+        )
+    };
+    // A shared-readonly volume admits a reader from another scope.
+    ro("worker-a").unwrap();
+    // A write through the same scope is refused `foreign`, by name.
+    let e = v
+        .attach(
+            "p1",
+            "shop/worker",
+            "data",
+            "worker-w",
+            Access::ExclusiveWrite,
+            0,
+            &Fixed(vec![]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, VolumeError::Foreign(_)) && e.to_string().contains("own service scope"),
+        "{e}"
+    );
+    // A volume not registered shared-readonly refuses the read-only attach, by name.
+    create(&v, &l, "private", Retain::Retain);
+    let e = v
+        .attach(
+            "p1",
+            "shop/worker",
+            "private",
+            "worker-b",
+            Access::ReadOnly,
+            0,
+            &Fixed(vec![]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, VolumeError::Foreign(_))
+            && e.to_string().contains("private is not shared read-only"),
+        "{e}"
+    );
+}
