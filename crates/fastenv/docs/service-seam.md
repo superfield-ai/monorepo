@@ -1436,6 +1436,18 @@ operator's `host_binds`, the scratch-root `/workspace`, a volume) fails the laun
 that bind's source. The bound file keeps its inode's owner, the daemon's uid, which the job's user namespace maps
 to the job's own uid, so a `0400` file is readable by the job and by nobody else in it.
 
+**Where delivered file bytes live, and for how long** (feature `fastenv-journal-keeps-no-secret-file-bytes`). The
+journaled spec (`<state>/specs/<digest>.json`) holds, for each file, the SHA-256 of its content (`content_sha256`)
+and never its bytes. The bytes live in the file store, `<state>/secret-files/<scope hash>/<content sha256>`, a `0700`
+directory of `0600` files that `write_spec` fills before the spec is stored. A restart, a replace or a watchdog
+recovery reads them from there with no client present (`read_spec`). If a stored file is gone, the prepare fails by
+name ("delivered file ... is not in the file store") and nothing is launched. The store directory is removed when the
+service's last incarnation is removed (`do_remove`). The scratch copies the launcher binds into the job are
+separate, live under the launcher's `scratch`, and are removed at reap. The scaled path keeps no bytes at all
+(melt `deploy.md`, "Secrets of a scaled service"). A spec stored before this change still holds `content` and is read
+as it is. Defeat run: `Defeat::JournalKeepsFileBytes` writes the bytes into the spec again, and
+`defeat_run_a_journal_that_keeps_file_bytes_fails_the_scan` shows the scan finds them.
+
 Decided from canon, not by the owner: env reaches the job through fastenv-ns's environment, not a new launcher
 flag, because `ns::RunSpec` already defines the job's environment as the launcher's own and a new flag would need a
 reinstall of the root-owned launcher. Files are read-only binds, as the docker adapter mounts them, because a
