@@ -2274,6 +2274,45 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
             }
         }
     }
+    // The relay endpoints and the lease volume each workload names, and the image an upstream workload imports
+    // (feature `melt-native-reference-app-grant-host-e2e`). A plan names every mapping it admits.
+    for w in spec.jobs.iter().chain(&spec.services) {
+        if !w.native.ingress.is_empty() {
+            lines.push(format!(
+                "{}: ingress through the relay endpoints {}",
+                w.name,
+                w.native.ingress.join(", ")
+            ));
+        }
+        if !w.native.egress.is_empty() {
+            lines.push(format!(
+                "{}: egress through the relay endpoints {}",
+                w.name,
+                w.native.egress.join(", ")
+            ));
+        }
+        if let Some(l) = &w.native.lease_volume {
+            lines.push(format!(
+                "{}: lease volume {} mounted read-only at {}, one socket for each replica",
+                w.name, l.volume, l.path
+            ));
+        }
+        if let (Some(registry), None) = (
+            spec.fastenv.as_ref().and_then(|f| f.registry.as_ref()),
+            &w.layout,
+        ) {
+            if melt_runtime::ImageRef::parse(&w.image)
+                .ok()
+                .and_then(|i| i.registry().map(|r| !registry.contains(r)))
+                .unwrap_or(false)
+            {
+                lines.push(format!(
+                    "{}: image {} is imported into the node registry at deploy",
+                    w.name, w.image
+                ));
+            }
+        }
+    }
     if let Some(st) = &state {
         for name in st.services.keys() {
             let named = spec
