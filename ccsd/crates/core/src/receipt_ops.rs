@@ -301,26 +301,30 @@ impl Inner {
 impl Runtime {
     /// Signed records above `after`, at most `max`, for the shipper.
     pub fn audit_pull(&self, uid: u32, after: u64, max: usize) -> Result<AuditBatch, Refusal> {
-        let g = self.guard()?;
-        g.receipt_shipper(uid)?;
-        let r = g.receipts.as_ref().ok_or(Refusal::Unauthorized)?;
-        let start = after.max(r.pending.base.saturating_sub(1));
-        let skip = usize::try_from(start + 1 - r.pending.base).unwrap_or(usize::MAX);
-        let records = r
-            .pending
-            .records
-            .iter()
-            .skip(skip)
-            .take(max.min(MAX_PULL))
-            .cloned()
-            .collect();
-        Ok(AuditBatch {
-            store_id: g.cfg.store_id,
-            incarnation: g.incarnation,
-            epoch: g.audit.epoch,
-            head: r.head,
-            acknowledged: r.tracker.acknowledged(),
-            records,
+        // Records leave core only once durable: a group-commit call returns
+        // after everything it saw is fsynced.
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            g.receipt_shipper(uid)?;
+            let r = g.receipts.as_ref().ok_or(Refusal::Unauthorized)?;
+            let start = after.max(r.pending.base.saturating_sub(1));
+            let skip = usize::try_from(start + 1 - r.pending.base).unwrap_or(usize::MAX);
+            let records = r
+                .pending
+                .records
+                .iter()
+                .skip(skip)
+                .take(max.min(MAX_PULL))
+                .cloned()
+                .collect();
+            Ok(AuditBatch {
+                store_id: g.cfg.store_id,
+                incarnation: g.incarnation,
+                epoch: g.audit.epoch,
+                head: r.head,
+                acknowledged: r.tracker.acknowledged(),
+                records,
+            })
         })
     }
 
@@ -331,51 +335,57 @@ impl Runtime {
         receipt: &[u8],
         signature: [u8; 64],
     ) -> Result<u64, Refusal> {
-        let mut g = self.guard()?;
-        g.receipt_shipper(uid)?;
-        let now = g.receipt_now();
-        let signed = SignedReceipt {
-            bytes: receipt.to_vec(),
-            signature,
-        };
-        let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
-        let out = r.tracker.accept(&signed, &r.pending, now);
-        if out.is_ok() {
-            r.trim();
-        }
-        g.flush_receipt_events(uid);
-        out.map_err(Refusal::Receipt)
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            g.receipt_shipper(uid)?;
+            let now = g.receipt_now();
+            let signed = SignedReceipt {
+                bytes: receipt.to_vec(),
+                signature,
+            };
+            let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
+            let out = r.tracker.accept(&signed, &r.pending, now);
+            if out.is_ok() {
+                r.trim();
+            }
+            g.flush_receipt_events(uid);
+            out.map_err(Refusal::Receipt)
+        })
     }
 
     /// The shipper's own acknowledgement. Refused and audited unless core
     /// was started with the development trust.
     pub fn shipper_ack(&self, uid: u32, sequence: u64) -> Result<u64, Refusal> {
-        let mut g = self.guard()?;
-        g.receipt_shipper(uid)?;
-        let now = g.receipt_now();
-        let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
-        let out = r.tracker.accept_shipper_ack(sequence, now);
-        if out.is_ok() {
-            r.trim();
-        }
-        g.flush_receipt_events(uid);
-        out.map_err(Refusal::Receipt)
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            g.receipt_shipper(uid)?;
+            let now = g.receipt_now();
+            let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
+            let out = r.tracker.accept_shipper_ack(sequence, now);
+            if out.is_ok() {
+                r.trim();
+            }
+            g.flush_receipt_events(uid);
+            out.map_err(Refusal::Receipt)
+        })
     }
 
     /// Retention state, for the shipper, an administrator or a responder.
     pub fn audit_status(&self, uid: u32) -> Result<AuditStatus, Refusal> {
-        let mut g = self.guard()?;
-        if !g.cfg.admins.contains(&uid) && !g.cfg.responders.contains(&uid) {
-            g.receipt_shipper(uid)?;
-        }
-        let now = g.receipt_now();
-        let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
-        let rep = r.tracker.report(now);
-        Ok(AuditStatus {
-            acknowledged: rep.acknowledged,
-            head: rep.head,
-            health: rep.health,
-            trust: rep.trust,
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            if !g.cfg.admins.contains(&uid) && !g.cfg.responders.contains(&uid) {
+                g.receipt_shipper(uid)?;
+            }
+            let now = g.receipt_now();
+            let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
+            let rep = r.tracker.report(now);
+            Ok(AuditStatus {
+                acknowledged: rep.acknowledged,
+                head: rep.head,
+                health: rep.health,
+                trust: rep.trust,
+            })
         })
     }
 

@@ -276,8 +276,14 @@ test-fixture-identity-gateway = []
 # for the defeat run of `tests/identity_gateway_process.rs`.
 test-defeat-gateway-binding = []
 
+# Test-only. Adds the hooks of `tests/journal_group_process.rs`: three
+# `CCSD_TEST_JOURNAL_*` environment variables that record the journal's durable
+# end, stall a group between its write and its fsync, and (the defeat run)
+# answer before the fsync. No default build has it.
+test-journal-group-hooks = []
+
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key"] }
+ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency
