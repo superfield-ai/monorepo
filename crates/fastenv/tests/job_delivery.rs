@@ -792,7 +792,6 @@ fn defeat_run_a_server_that_drops_delivery_hands_the_job_no_launch_environment()
     );
 }
 
-
 // ---- the journal keeps no delivered file bytes (`fastenv-journal-keeps-no-secret-file-bytes`) ----
 
 const FILE_SECRET: &str = "file-secret-7c1e9a40b2d85f63";
