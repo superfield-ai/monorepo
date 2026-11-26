@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, appliance removal gate, formatting, clippy, fastenv manifest gate, melt check (default)
-#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, appliance removal gate, formatting, clippy, fastenv release build, fastenv manifest gate, melt check (default)
+#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, the fastenv release build, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
 #   scripts/ci-gates.sh platform  fast, plus Platform's tests, git round trip and smoke only (the platform CI profile)
-#   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, and the fastenv manifest gate (the blueprint CI profile)
+#   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, the fastenv release build, and the fastenv manifest gate (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace and the fastenv redesign-pending feature (developer host)
 #   scripts/ci-gates.sh wham   fast, plus clippy and tests for Wham's packages and melt/examples/wham-demo, the one mode that builds them (opt in)
@@ -98,7 +98,7 @@
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
 # runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
-# and the fastenv manifest gate,
+# the fastenv release build, and the fastenv manifest gate,
 # because no Rust source changed. It also runs the tests whose
 # code embeds a document, and fails if that set of readers changes. Its report
 # counts the checks it ran plus the tests it executed.
@@ -449,6 +449,12 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   git ls-files '*package.json' | grep -v node_modules >"$edges_nodes" || true
   python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" --check-builds
   rm -f "$edges_meta" "$edges_nodes"
+
+  step "fastenv release build"
+  # Every other step builds with debug assertions on, so code that compiles only with them (an unguarded use of the
+  # debug-only `wire_server::Defeat`) would reach main unseen and break every release build
+  # (`fastenv-release-build-compiles`).
+  cargo build --release --locked -p fastenv
 
   step "fastenv manifest gate"
   # fastenv's static gate on the committed example CI manifest. It rejects a manifest that would

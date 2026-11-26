@@ -283,9 +283,11 @@ impl Daemon {
 
 const ZERO_REQUEST_ID: RequestId = [0; 16];
 
-/// Runs one database broker call to core on tokio's blocking pool, so a call
-/// waiting for the runtime's state lock never holds an async worker and the
-/// daemon keeps reading every other frame, a reauthorization among them. A
+/// Runs one call to core on tokio's blocking pool (the database broker calls
+/// and session prepare, bind and use), so a call waiting for the runtime's
+/// state lock or its group's fsync never holds an async worker: the daemon
+/// keeps reading every other frame, a reauthorization among them, and a group
+/// is not limited to one call per worker. A
 /// call the pool lost (a panic, or a runtime shutting down) is `Unavailable`.
 async fn off_worker<T: Send + 'static>(
     rt: &Arc<Runtime>,
@@ -688,7 +690,9 @@ async fn serve_connection(
                     destination,
                     delivery_mode: dm,
                 };
-                rt.prepare_session(peer.uid, ids, req)
+                let uid = peer.uid;
+                off_worker(rt, move |rt| rt.prepare_session(uid, ids, req))
+                    .await
                     .map(|session_id| Message::SessionPrepared { session_id })
                     .map_err(DaemonOutcomeError::Refusal)
             }
@@ -773,7 +777,9 @@ async fn serve_connection(
                     digest,
                     observed_at,
                 };
-                rt.bind_session(peer.uid, session_id, ev)
+                let uid = peer.uid;
+                off_worker(rt, move |rt| rt.bind_session(uid, session_id, ev))
+                    .await
                     .map(|_| {
                         if let Some(h) = &bind_hook {
                             h(BoundSession {
@@ -965,7 +971,9 @@ async fn serve_connection(
                     incarnation_id,
                     observed_at,
                 };
-                rt.authorize_use(peer.uid, session_id, live)
+                let uid = peer.uid;
+                off_worker(rt, move |rt| rt.authorize_use(uid, session_id, live))
+                    .await
                     .map(|ack| Message::SessionUses {
                         session_id: ack.session_id,
                         expires_at: ack.expires_at,

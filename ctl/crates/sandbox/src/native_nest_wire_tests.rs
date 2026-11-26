@@ -93,6 +93,18 @@ fn live_procs(server: &str) -> Vec<(u32, String, Vec<String>)> {
     out
 }
 
+/// The scope's live `sleep` processes: the leaves of [`level`]'s command. Once both exist, nothing more forks.
+fn sleeping_leaves(server: &str, scope: &str) -> usize {
+    live_procs(server)
+        .into_iter()
+        .filter(|(pid, s, _)| {
+            s == scope
+                && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|c| c.trim() == "sleep")
+        })
+        .count()
+}
+
 fn kill9(pid: i32) {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
@@ -294,7 +306,11 @@ fn refusal_reply(e: &NestRefusal, pinned: &ParentPolicy) -> Value {
     refused(e.code(), &reason)
 }
 
-fn stop_scope(fx: &mut NFx, id: &str) {
+/// End a scope as the real server does for `nest_stop`: success only once the scope and everything below it is
+/// observed empty (`crates/fastenv/docs/service-seam.md`, the nesting frames). `SIGKILL` is asynchronous and one
+/// sweep of `/proc` is not atomic, so it sweeps until one finds nothing. Returns the pids still alive when the bound
+/// ran out.
+fn stop_scope(fx: &mut NFx, id: &str) -> Vec<u32> {
     let leave = fx.stop_leaves_descendants;
     if let Some(sc) = fx.scopes.get_mut(id) {
         if let Some(c) = sc.child.as_mut() {
@@ -308,14 +324,25 @@ fn stop_scope(fx: &mut NFx, id: &str) {
         }
         sc.child = None;
     }
-    if !leave {
-        // A detached descendant left its process group. The server finds it by the scope it was born in.
-        let tag = fx.dir.to_string_lossy().to_string();
-        for (pid, _, lineage) in live_procs(&tag) {
-            if lineage.iter().any(|l| l == id) {
-                kill9(pid as i32);
-            }
+    if leave {
+        return Vec::new();
+    }
+    // A detached descendant left its process group. The server finds it by the scope it was born in.
+    let tag = fx.dir.to_string_lossy().to_string();
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let left: Vec<u32> = live_procs(&tag)
+            .into_iter()
+            .filter(|(_, _, lineage)| lineage.iter().any(|l| l == id))
+            .map(|(pid, _, _)| pid)
+            .collect();
+        if left.is_empty() || Instant::now() >= until {
+            return left;
         }
+        for pid in &left {
+            kill9(*pid as i32);
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -462,7 +489,10 @@ fn handle(fx: &mut NFx, line: &str) -> Value {
             json!({"scope": id})
         }
         "nest_cancel" | "nest_stop" => {
-            stop_scope(fx, &id);
+            let left = stop_scope(fx, &id);
+            if !left.is_empty() {
+                return refused("scope", &format!("not observed empty: {left:?}"));
+            }
             json!({"scope": id})
         }
         "nest_narrow" => {
@@ -1325,7 +1355,12 @@ fn a_launcher_without_nest_narrow_makes_the_tightening_end_what_it_cannot_narrow
         .prepare("job", &hostile("n1", "/work/n1", &marker, 0))
         .unwrap();
     ctl.activate(&id).unwrap();
-    wait_for("the process", || !process_inventory(&marker).is_empty());
+    // Wait for the whole subtree, not the first process. The held shell already carries the marker, so a tightening
+    // then lands while the child is still starting, and the fixture's `/proc` sweep can miss a `sleep` that is being
+    // forked or is inside `execve` (where it shows no environment).
+    wait_for("both leaf processes", || {
+        sleeping_leaves(&s.dir.to_string_lossy(), &id) == 2
+    });
     // The adapter refuses by name and says what to do.
     let err = host.narrow(&id, ctl.policy(&id).unwrap()).unwrap_err();
     match &err {
