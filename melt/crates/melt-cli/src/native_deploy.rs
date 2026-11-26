@@ -2139,6 +2139,37 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
     plan_with(spec, reach, NativeDefeat::None)
 }
 
+/// The relay endpoints and the lease volume each workload names, and each upstream image the deploy copies into
+/// the node registry (feature `melt-native-reference-app-grant-host-e2e`).
+fn mapping_lines(spec: &Spec) -> Vec<String> {
+    let mut lines = Vec::new();
+    for w in spec.jobs.iter().chain(&spec.services) {
+        for (direction, endpoints) in [("ingress", &w.native.ingress), ("egress", &w.native.egress)]
+        {
+            if !endpoints.is_empty() {
+                lines.push(format!(
+                    "{}: {direction} through the relay endpoints {}",
+                    w.name,
+                    endpoints.join(", ")
+                ));
+            }
+        }
+        if let Some(l) = &w.native.lease_volume {
+            lines.push(format!(
+                "{}: lease volume {} mounted read-only at {}, one socket for each replica",
+                w.name, l.volume, l.path
+            ));
+        }
+        if w.layout.is_none() && node_of(spec).is_some_and(|node| imported_into(w, node)) {
+            lines.push(format!(
+                "{}: image {} is imported into the node registry at deploy",
+                w.name, w.image
+            ));
+        }
+    }
+    lines
+}
+
 /// [`plan`] with a defeat run's fault. Only `SkipScaledPreflight` changes what a plan does.
 #[doc(hidden)]
 pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Report, String> {
@@ -2274,6 +2305,7 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
             }
         }
     }
+    lines.extend(mapping_lines(spec));
     if let Some(st) = &state {
         for name in st.services.keys() {
             let named = spec
@@ -2759,6 +2791,33 @@ mod tests {
         assert_eq!(w[0].service, "worker");
         assert_eq!(w[0].template.profile, "native-worker");
         assert!(w[0].template.incarnation_env.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plan_names_each_relay_endpoint_lease_volume_and_imported_image() {
+        let (s, dir) = typical_with(|t| {
+            t.replace(
+                "deployment: typical}",
+                "deployment: typical, registry: 'http://127.0.0.1:5000'}",
+            )
+        });
+        let lines = mapping_lines(&s);
+        for want in [
+            "seed: egress through the relay endpoints postgres",
+            "api: egress through the relay endpoints postgres",
+            "api: ingress through the relay endpoints api",
+            "worker: egress through the relay endpoints queue-api",
+            "worker: lease volume worker-lease mounted read-only at /run/melt-lease, one socket for each replica",
+            "postgres: image registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2 is imported into the node registry at deploy",
+        ] {
+            assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+        }
+        let _ = fs::remove_dir_all(dir);
+        // With no node registry the deploy imports nothing, and no line says it does.
+        let (s, dir) = typical_with(|t| t);
+        let lines = mapping_lines(&s);
+        assert!(!lines.iter().any(|l| l.contains("imported")), "{lines:?}");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3631,7 +3690,15 @@ mod tests {
             "{:?}",
             r.lines
         );
-        assert!(!r.lines.iter().any(|l| l.contains("vendor-api")));
+        // No refusal names the endpoint. The plan lists it as a mapping it admitted.
+        assert!(!r
+            .lines
+            .iter()
+            .any(|l| l.starts_with("refused: ") && l.contains("vendor-api")));
+        assert!(r
+            .lines
+            .iter()
+            .any(|l| l == "render: egress through the relay endpoints queue-api, vendor-api"));
     }
 
     #[test]

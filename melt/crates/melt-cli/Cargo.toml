@@ -26,6 +26,10 @@ name = "deploy_snapshot_root"
 path = "tests/deploy_snapshot_root.rs"
 required-features = ["root-tier"]
 
+[package.metadata.ci]
+# `tests/native_reference_real.rs` builds the reference app (`cargo build -p native-reference`).
+builds = ["native-reference"]
+
 [package.metadata.melt]
 # Named only by ../melt-web-bundle/tests/support/mod.rs, the test signer tests/web_bundle.rs includes.
 unused-ok = ["p256", "tempfile"]
