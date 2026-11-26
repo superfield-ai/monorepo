@@ -601,10 +601,18 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // One read of every touched path, answering both of the questions the
     // rest of this function has about it: has somebody else moved it since we
     // loaded, and what is in it right now.
-    let before = Inspection::of(&change, store, &state.baseline);
+    let mut before = Inspection::of(&change, store, &state.baseline);
+    // A bound entity this save did not change is still part of the set that
+    // lands together: an audit edited meanwhile refuses the save too.
+    before.recheck_bound(store, &state.baseline, &state.bound);
     if before.contests_any(&state.bound) {
         // Before any file and any sidecar: what depends on a bound entity, an
         // archive move or a cached merge commit, must not land without it.
+        // The binding stays, so a retry of this same in-memory change is
+        // refused again. A session that must go on instead asks
+        // `Database::take_refused_binding` and reloads
+        // (`forgectl-plan-save-sidecars-recoverable`).
+        state.bound_refused = true;
         return Err(Failure::refused(before.refusal(false)));
     }
     let change = change.minus_contested(&before);
@@ -625,9 +633,15 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // the file it never got to is not its to put back, however sure it is
     // about what used to be in it. See [`reconcile`].
     let mut published = Published::default();
+    if !state.bound.is_empty() {
+        // What the held-back sidecar write will need if it dies after the plan
+        // commit: the next load restores it from this record.
+        super::repair::record_repair(store, db, &state.bound).map_err(Failure::failed)?;
+    }
     if let Err(failure) =
         write_and_commit(store, db, &change, &desired, &before, state, &mut published)
     {
+        super::repair::discard_repair(store);
         return Err(git::reconcile(
             store, &published, &desired, &before, state, failure,
         ));
@@ -642,8 +656,18 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // The sidecars [`write_and_commit`] held back for a bound set. No undo
     // from here: the commit has landed.
     if !state.bound.is_empty() {
-        sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
+        // The commit has landed, so the binding is spent whatever the write
+        // does. A failed write leaves the repair record for the next load.
         state.bound.clear();
+        let written =
+            injected_sidecar_fault().and_then(|()| sidecar::write(store, db, &mut state.sidecars));
+        if let Err(message) = written {
+            return Err(Failure::failed(format!(
+                "{message}. The plan commit landed; the next forgectl command restores \
+                 the sidecar entries from it."
+            )));
+        }
+        super::repair::discard_repair(store);
     }
 
     if before.contested.is_empty() {
@@ -653,6 +677,22 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // to hear that the rest was not, because the mutation it asked for is
     // still only in memory.
     Err(Failure::refused(before.refusal(true)))
+}
+
+/// A debug-build fault: fail the sidecar write that follows a bound save's plan
+/// commit, so a test can prove the next command repairs it. A release build
+/// has no such variable.
+#[cfg(debug_assertions)]
+fn injected_sidecar_fault() -> Result<(), String> {
+    match std::env::var_os("FORGECTL_TEST_FAIL_SIDECAR_AFTER_COMMIT") {
+        Some(_) => Err("injected fault: the sidecar write failed after the plan commit".into()),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn injected_sidecar_fault() -> Result<(), String> {
+    Ok(())
 }
 
 /// Everything a save does once it has decided what to write: the projection
@@ -1178,6 +1218,29 @@ impl Inspection {
             contested,
             branch,
             tip,
+        }
+    }
+
+    /// Compare every baseline file of a bound entity, changed by this save or
+    /// not, with the disk, and mark a difference as contested.
+    fn recheck_bound(
+        &mut self,
+        store: &Path,
+        baseline: &BTreeMap<PathBuf, String>,
+        bound: &[BTreeSet<(String, String)>],
+    ) {
+        for (relative, loaded) in baseline {
+            if self.prior.contains_key(relative) {
+                continue;
+            }
+            let entity = entity_of(relative);
+            if !bound.iter().any(|set| set.contains(&entity)) {
+                continue;
+            }
+            let current = std::fs::read_to_string(store.join(relative)).ok();
+            if current.as_deref() != Some(loaded.as_str()) {
+                self.contested.insert(relative.clone(), Contest::Changed);
+            }
         }
     }
 
