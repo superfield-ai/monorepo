@@ -954,9 +954,10 @@ fn d05_a_replaced_host_activates_only_after_fencing_evidence() {
     said.add(text);
     other_unaffected(&b, b_pid);
 
-    // Item 2 by the expiry wait: too soon, then after the lifetime. Activate.
-    let (ok5, text) = fence_ctl(&d.socket, &["expiry-wait"]);
-    assert!(!ok5, "too soon: {text}");
+    // Item 2 by the expiry wait, after the lifetime. Activate. The "too soon"
+    // refusal is proven with an injected clock in
+    // fence_ops_tests::manual_attestation_and_the_expiry_wait_activate: a
+    // wall-clock assertion here raced the lifetime under load.
     std::thread::sleep(Duration::from_secs(lifetime + 1));
     let (ok6, text) = fence_ctl(&d.socket, &["expiry-wait"]);
     assert!(ok6, "{text}");

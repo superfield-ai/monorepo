@@ -64,7 +64,10 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn call(socket: &Path, message: Message) -> Option<Message> {
-    let mut s = UnixStream::connect(socket).ok()?;
+    // Each failure names its step on stderr, so a flake shows the I/O error.
+    let mut s = UnixStream::connect(socket)
+        .map_err(|e| eprintln!("seal call: connect {}: {e}", socket.display()))
+        .ok()?;
     s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
     write_frame(
         &mut s,
@@ -73,8 +76,12 @@ fn call(socket: &Path, message: Message) -> Option<Message> {
             message,
         },
     )
+    .map_err(|e| eprintln!("seal call: write: {e:?}"))
     .ok()?;
-    read_frame(&mut s).ok().map(|f| f.message)
+    read_frame(&mut s)
+        .map_err(|e| eprintln!("seal call: read: {e:?}"))
+        .ok()
+        .map(|f| f.message)
 }
 
 fn private(base: &Path, name: &str) -> PathBuf {
