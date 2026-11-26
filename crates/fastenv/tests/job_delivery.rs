@@ -791,3 +791,114 @@ fn defeat_run_a_server_that_drops_delivery_hands_the_job_no_launch_environment()
         "defeat run: the launch environment still reached the launcher: {got:?}"
     );
 }
+
+// ---- the journal keeps no delivered file bytes (`fastenv-journal-keeps-no-secret-file-bytes`) ----
+
+const FILE_SECRET: &str = "file-secret-7c1e9a40b2d85f63";
+
+fn secret_spec() -> ServiceSpec {
+    let mut s = spec();
+    s.files.push(FileMount {
+        path: "/srv/secrets/db".into(),
+        content: FILE_SECRET.into(),
+        mode: None,
+    });
+    s
+}
+
+fn holds_secret(dir: &Path) -> Vec<PathBuf> {
+    every_byte_under(dir)
+        .into_iter()
+        .filter(|(_, b)| contains(b, FILE_SECRET.as_bytes()))
+        .map(|(p, _)| p)
+        .collect()
+}
+
+fn prepare_ok(r: &Rig, n: u64) -> String {
+    let prepared = r.call("svc", n, Some(1), json!({"op": "prepare"}));
+    assert_eq!(prepared["ok"], json!(true), "{prepared}");
+    prepared["result"]["result"]["incarnation"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// After a deploy with a delivered file, no file under the specs directory holds its bytes. They live
+/// in the 0600 file store, and a second prepare of the same generation still delivers them.
+#[test]
+fn the_journaled_spec_holds_no_delivered_file_bytes_and_a_later_prepare_still_delivers_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig("file-bytes", true, wire_server::Defeat::None);
+    assert_eq!(r.create("svc", 1, &secret_spec())["ok"], json!(true));
+    let state = r._root.path().join("state");
+    assert!(!every_byte_under(&state.join("specs")).is_empty());
+    assert_eq!(holds_secret(&state.join("specs")), Vec::<PathBuf>::new());
+    assert_eq!(holds_secret(&state.join("journal")), Vec::<PathBuf>::new());
+    let stored = holds_secret(&state.join("secret-files"));
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(
+        std::fs::metadata(&stored[0]).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(stored[0].parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    prepare_ok(&r, 2);
+    let got = r.recording.as_ref().unwrap().got.lock().unwrap().clone();
+    assert_eq!(got[0].files[0].content, FILE_SECRET.as_bytes());
+}
+
+/// When the stored bytes are gone, a prepare is refused naming the file, never delivered empty.
+#[test]
+fn a_prepare_with_the_stored_file_bytes_gone_fails_by_name() {
+    let r = rig("file-gone", true, wire_server::Defeat::None);
+    assert_eq!(r.create("svc", 1, &secret_spec())["ok"], json!(true));
+    let state = r._root.path().join("state");
+    std::fs::remove_dir_all(state.join("secret-files")).unwrap();
+    let prepared = r.call("svc", 2, Some(1), json!({"op": "prepare"}));
+    assert_eq!(prepared["result"]["state"], json!("failed"), "{prepared}");
+    assert!(
+        prepared.to_string().contains("not in the file store"),
+        "{prepared}"
+    );
+    assert!(r.recording.as_ref().unwrap().got.lock().unwrap().is_empty());
+}
+
+/// A replace delivers the new spec's bytes, and the daemon reopened on the same state still delivers the
+/// first generation's.
+#[test]
+fn a_replace_delivers_its_own_file_bytes_with_none_in_the_specs_directory() {
+    let r = rig("file-replace", true, wire_server::Defeat::None);
+    assert_eq!(r.create("svc", 1, &secret_spec())["ok"], json!(true));
+    let mut s2 = secret_spec();
+    s2.files[0].content = "second-secret-1d2c3b4a".into();
+    let rep = r.call("svc", 2, Some(1), json!({"op": "replace", "spec": s2}));
+    assert_eq!(rep["ok"], json!(true), "{rep}");
+    let state = r._root.path().join("state");
+    assert!(holds_secret(&state.join("specs")).is_empty());
+    assert!(every_byte_under(&state.join("specs"))
+        .iter()
+        .all(|(_, b)| !contains(b, b"second-secret-1d2c3b4a")));
+    let prepared = r.call("svc", 3, Some(2), json!({"op": "prepare"}));
+    assert_eq!(prepared["ok"], json!(true), "{prepared}");
+    let got = r.recording.as_ref().unwrap().got.lock().unwrap().clone();
+    assert_eq!(got[0].files[0].content, b"second-secret-1d2c3b4a");
+}
+
+/// Defeat run: with the bytes written into the journaled spec again, the scan finds them.
+#[test]
+fn defeat_run_a_journal_that_keeps_file_bytes_fails_the_scan() {
+    let r = rig(
+        "file-defeat",
+        true,
+        wire_server::Defeat::JournalKeepsFileBytes,
+    );
+    assert_eq!(r.create("svc", 1, &secret_spec())["ok"], json!(true));
+    let state = r._root.path().join("state");
+    assert_eq!(holds_secret(&state.join("specs")).len(), 1);
+}
