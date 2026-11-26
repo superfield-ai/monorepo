@@ -242,3 +242,22 @@ fn refuses_a_dir_that_is_not_strictly_under_the_build_root() {
     assert!(unsafe_path(&child, &root).is_none());
     assert!(unsafe_path(&root.join("child/../child"), &root).is_none());
 }
+
+#[test]
+fn a_read_only_tree_is_freed_and_the_bytes_are_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch("readonly");
+    let ledger = root.join(LEDGER_FILE);
+    let dir = make_dir(&root, "ro");
+    std::fs::write(dir.join("debug/big"), vec![0u8; 4096]).unwrap();
+    std::fs::set_permissions(dir.join("debug/artifact"), std::fs::Permissions::from_mode(0o444))
+        .unwrap();
+    std::fs::set_permissions(dir.join("debug"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    register(&ledger, &root, rec("merged-f", &dir)).unwrap();
+    let lines = release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
+    assert!(!dir.exists(), "the read-only tree must be gone");
+    let l = lines.iter().find(|l| l.dir == dir).unwrap();
+    assert_eq!(l.outcome, Outcome::Freed);
+    assert_eq!(l.bytes, 4097);
+}

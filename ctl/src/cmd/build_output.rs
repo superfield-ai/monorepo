@@ -85,9 +85,9 @@ fn state_of(db: &Database, id: &str) -> FeatureState {
     }
 }
 
-fn describe(o: &Outcome) -> String {
-    match o {
-        Outcome::Freed => "freed".into(),
+fn describe(l: &build_output::Line) -> String {
+    match &l.outcome {
+        Outcome::Freed => format!("freed {} bytes", l.bytes),
         Outcome::KeptActive => "kept: feature is not merged or abandoned".into(),
         Outcome::KeptUnknownFeature => "kept: feature is not in the plan".into(),
         Outcome::KeptInUse => "kept: a process has a file open under it".into(),
@@ -121,7 +121,7 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
                 println!(
                     "  build output {}: {}",
                     l.dir.display(),
-                    describe(&l.outcome)
+                    describe(&l)
                 );
             }
         }
@@ -211,7 +211,7 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
             ) {
                 Ok(lines) => {
                     for l in &lines {
-                        println!("{}: {}", l.dir.display(), describe(&l.outcome));
+                        println!("{}: {}", l.dir.display(), describe(&l));
                     }
                     if dry_run {
                         println!("Dry run. Nothing changed.");
