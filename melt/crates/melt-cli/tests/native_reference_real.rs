@@ -205,45 +205,53 @@ fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
-fn cargo(args: &[&str]) {
-    let status = Command::new(env!("CARGO"))
-        .args(args)
+/// `cargo <args>` into this test's own target directory, with `rustflags` as `RUSTFLAGS`, or with none.
+fn cargo(args: &[&str], rustflags: Option<&str>) {
+    let mut c = Command::new(env!("CARGO"));
+    c.args(args)
         .arg("--target-dir")
         .arg(target_dir())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        // A flag from either variable would replace the static-link flag of `static_bin`.
-        .env_remove("RUSTFLAGS")
+        // The encoded form would win over `RUSTFLAGS`.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .status()
-        .unwrap();
+        .env_remove("RUSTFLAGS");
+    if let Some(f) = rustflags {
+        c.env("RUSTFLAGS", f);
+    }
+    let status = c.status().unwrap();
     assert!(status.success(), "cargo {args:?} failed");
 }
 
 /// A workspace binary built into this test's own target directory, and its path.
 fn workspace_bin(package: &str, bin: &str) -> PathBuf {
-    cargo(&["build", "--quiet", "--locked", "-p", package, "--bin", bin]);
+    cargo(
+        &["build", "--quiet", "--locked", "-p", package, "--bin", bin],
+        None,
+    );
     let p = target_dir().join("debug").join(bin);
     assert!(p.is_file(), "no {}", p.display());
     p
 }
 
-/// The reference app's two binaries, built static (`cargo build -p native-reference` with `+crt-static`), so the
-/// image needs no libc. `--target` keeps the flag off build scripts and procedural macros.
+/// The reference app's two binaries, built static so the image needs no libc:
+/// `cargo build -p native-reference --release --target <host triple>` with RUSTFLAGS
+/// `-C target-feature=+crt-static`. `--target` keeps the flag off build scripts and procedural macros.
 fn static_bins() -> (PathBuf, PathBuf) {
     let triple = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
-    let flags = format!("target.{triple}.rustflags=['-C', 'target-feature=+crt-static']");
-    cargo(&[
-        "build",
-        "--quiet",
-        "--locked",
-        "-p",
-        "native-reference",
-        "--target",
-        &triple,
-        "--config",
-        &flags,
-    ]);
-    let dir = target_dir().join(&triple).join("debug");
+    cargo(
+        &[
+            "build",
+            "--quiet",
+            "--locked",
+            "-p",
+            "native-reference",
+            "--release",
+            "--target",
+            &triple,
+        ],
+        Some("-C target-feature=+crt-static"),
+    );
+    let dir = target_dir().join(&triple).join("release");
     (dir.join("api"), dir.join("worker"))
 }
 
@@ -1603,7 +1611,13 @@ fn step_stop(run: &mut Run) -> Step {
         cgroup_processes(&placement.root),
         processes_naming(&run.root().display().to_string())
             .iter()
-            .map(|p| p.chars().take(120).collect::<String>())
+            // Short paths first, so the cut keeps what names each process.
+            .map(|p| p
+                .replace(&run.root().display().to_string(), "<root>")
+                .replace(&target_dir().display().to_string(), "<target>")
+                .chars()
+                .take(200)
+                .collect::<String>())
             .collect::<Vec<_>>()
     ));
     Ok(())
