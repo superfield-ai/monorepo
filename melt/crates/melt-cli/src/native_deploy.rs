@@ -32,7 +32,9 @@ use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
     RollbackClaim, RunStep, Selection, State,
 };
-use melt_runtime::native_job::{JobExit, JobHost, JobPhase, JobSpec, NativeJobs, SourceMount};
+use melt_runtime::native_job::{
+    JobExit, JobHost, JobPhase, JobSpec, NativeJobs, RereadBackend, SourceMount,
+};
 use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
 use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
@@ -161,11 +163,7 @@ fn env_refusal(step: &str, e: CcsdError) -> String {
 }
 
 /// Bind the opted-in workload's prepared incarnation `inc` through CCSD with its variable ([`EnvOptIn`]).
-fn bind_env(
-    backend: &WireBackend<UnixTransport>,
-    opt: &EnvOptIn,
-    inc: &IncarnationId,
-) -> Result<(), String> {
+fn bind_env(backend: &RereadBackend, opt: &EnvOptIn, inc: &IncarnationId) -> Result<(), String> {
     let mode = melt_pg::CredentialMode::ENVIRONMENT;
     let rec = backend.attest(inc).map_err(|e| {
         format!("database credentials {mode}: cannot read the prepared record of incarnation {inc} from fastenv; the deploy token's grant needs the op attest: {e}")
@@ -214,7 +212,7 @@ pub(crate) fn scram_verifier_socket_refusals(spec: &Spec) -> Vec<String> {
 /// answers `ControlOk` and never the verifier: it is in no wire spec, release record, file or report line here. It is
 /// asked for only when the job is prepared, so a job the deployment record shows ran (`run_once`) never reaches CCSD.
 fn bind_scram_verifier(
-    backend: &WireBackend<UnixTransport>,
+    backend: &RereadBackend,
     job: &str,
     v: &ScramVerifierSpec,
     inc: &IncarnationId,
@@ -262,7 +260,7 @@ impl ActivationBinds {
 /// The deploy's step between prepare and activate: bind every opted-in workload and every `scram_verifier` job, and
 /// nothing else. `map_as` refuses a workload that names both, so one incarnation gets one bind.
 fn before_activate(
-    backend: &WireBackend<UnixTransport>,
+    backend: &RereadBackend,
     binds: &ActivationBinds,
     name: &str,
     inc: &IncarnationId,
@@ -1421,21 +1419,25 @@ pub fn run_scaled(
     crate::scheduler_wiring::run_scaled(configs, deps, stop, observe)
 }
 
-pub(crate) fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
+/// The provider client of `melt deploy`, `melt deploy scheduler` and the backup worker. It reads the
+/// token file again when a call is refused `grant-expired` ([`RereadBackend`]).
+pub(crate) fn connect(spec: &Spec) -> Result<RereadBackend, String> {
     let c = spec
         .fastenv
-        .as_ref()
+        .clone()
         .expect("checked when the spec was parsed");
-    let token = fs::read_to_string(&c.token_file)
-        .map_err(|e| format!("cannot read the job token {}: {e}", c.token_file.display()))?;
-    let t = UnixTransport::connect(&c.socket).map_err(|e| {
-        format!(
-            "cannot reach the fastenv service at {}: {e}",
-            c.socket.display()
-        )
-    })?;
-    WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
-        .map_err(|e| format!("the fastenv service refused the connection: {e}"))
+    RereadBackend::new(move || {
+        let token = fs::read_to_string(&c.token_file)
+            .map_err(|e| format!("cannot read the job token {}: {e}", c.token_file.display()))?;
+        let t = UnixTransport::connect(&c.socket).map_err(|e| {
+            format!(
+                "cannot reach the fastenv service at {}: {e}",
+                c.socket.display()
+            )
+        })?;
+        WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
+            .map_err(|e| format!("the fastenv service refused the connection: {e}"))
+    })
 }
 
 fn options(spec: &Spec) -> Options {
@@ -2318,11 +2320,7 @@ pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn reconcile(
-    spec: &Spec,
-    backend: &WireBackend<UnixTransport>,
-    want: &Desired,
-) -> Result<Report, String> {
+fn reconcile(spec: &Spec, backend: &RereadBackend, want: &Desired) -> Result<Report, String> {
     let path = State::path_for(&spec.root, &want.deployment);
     let binds = ActivationBinds::of(spec);
     let step = |name: &str, inc: &IncarnationId| before_activate(backend, &binds, name, inc);
@@ -2335,7 +2333,7 @@ fn reconcile(
 /// the job starts. A run that fails after the snapshot restores it, once the run is unwound.
 fn reconcile_guarded(
     spec: &Spec,
-    backend: &WireBackend<UnixTransport>,
+    backend: &RereadBackend,
     want: &Desired,
     defeat: NativeDefeat,
 ) -> Result<Report, String> {
