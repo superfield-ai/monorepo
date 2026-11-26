@@ -59,6 +59,8 @@ pub mod identity_gateway;
 pub mod install;
 pub mod install_cli;
 pub mod journal;
+#[cfg(feature = "test-journal-group-hooks")]
+mod journal_hooks;
 pub mod keys;
 pub mod latch;
 pub mod log_source;
