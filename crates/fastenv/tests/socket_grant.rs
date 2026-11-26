@@ -1559,7 +1559,7 @@ mod gated_v0_connection {
 
         // Process A, the creator, is this test process. Process B is a forked
         // child. Both are enrolled, under different principals.
-        let (_client_a, server_a) = UnixStream::pair().unwrap();
+        let (client_a, server_a) = UnixStream::pair().unwrap();
         let me = StreamPeer::of(&server_a).unwrap().now().unwrap().unwrap();
         w.a.enroll(Enrollment::controller("creator-a", &me, BOOT))
             .unwrap();
@@ -1885,7 +1885,7 @@ mod gated_v0_connection {
         let w = world();
         let root = tmp();
         // The creator process is a controller.
-        let (_client_a, server_a) = UnixStream::pair().unwrap();
+        let (client_a, server_a) = UnixStream::pair().unwrap();
         let me = StreamPeer::of(&server_a).unwrap().now().unwrap().unwrap();
         w.a.enroll(Enrollment::controller("ctl-del", &me, BOOT))
             .unwrap();
@@ -1926,6 +1926,9 @@ mod gated_v0_connection {
         assert_eq!(worker.ask(&req2)["error"]["message"], GRANT_EXPIRED);
 
         worker.exit();
+        // The creator's connection carried no request, so no revocation closes
+        // it. Hang up, or its server thread never ends.
+        drop(client_a);
         for h in [h_a, h_b, h_b2, h_b3] {
             let _ = h.join();
         }
