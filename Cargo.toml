@@ -16,6 +16,7 @@ members = [
     # Wham research (kept outside the default gates, 14 November 2026): see "Wham" below.
     "melt/examples/wham-demo",
     "melt/examples/web-reference",
+    "melt/examples/native-reference",
     "ccsd/crates/*",
     # Wham stays a set of workspace members, and every gate passes `--exclude` for each (owner decision, 14 November
     # 2026). ci/check-wham-excluded.sh holds that list and fails when a crate outside Wham depends on a Wham crate.
