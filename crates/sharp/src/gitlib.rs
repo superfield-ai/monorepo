@@ -1141,6 +1141,58 @@ fn change_location(c: &gix::diff::tree_with_rewrites::Change) -> String {
     }
 }
 
+/// One side of a conflict as an index entry: the mode and object id git would stage.
+#[derive(Clone, Copy)]
+struct SideEntry {
+    mode: gix::objs::tree::EntryMode,
+    id: gix::hash::ObjectId,
+}
+
+/// The base, ours and theirs entries of a conflict, in the order of `changes_in_resolution`.
+/// gix-merge 0.24 dropped `Conflict::entries`, so they are read from the two changes. The base
+/// is the state before either change. A side that deleted the path has no entry.
+fn conflict_entries(c: &gix::merge::tree::Conflict) -> [Option<SideEntry>; 3] {
+    use gix::diff::tree_with_rewrites::Change as C;
+    let before = |x: &C| match x {
+        C::Addition { .. } => None,
+        C::Deletion { entry_mode, id, .. } => Some(SideEntry {
+            mode: *entry_mode,
+            id: *id,
+        }),
+        C::Modification {
+            previous_entry_mode,
+            previous_id,
+            ..
+        } => Some(SideEntry {
+            mode: *previous_entry_mode,
+            id: *previous_id,
+        }),
+        C::Rewrite {
+            source_entry_mode,
+            source_id,
+            ..
+        } => Some(SideEntry {
+            mode: *source_entry_mode,
+            id: *source_id,
+        }),
+    };
+    let after = |x: &C| match x {
+        C::Deletion { .. } => None,
+        C::Addition { entry_mode, id, .. }
+        | C::Modification { entry_mode, id, .. }
+        | C::Rewrite { entry_mode, id, .. } => Some(SideEntry {
+            mode: *entry_mode,
+            id: *id,
+        }),
+    };
+    let (ours, theirs) = c.changes_in_resolution();
+    [
+        before(ours).or_else(|| before(theirs)),
+        after(ours),
+        after(theirs),
+    ]
+}
+
 fn conflict_kind(c: &gix::merge::tree::Conflict) -> String {
     use gix::diff::tree_with_rewrites::Change as C;
     use gix::merge::tree::{Resolution, ResolutionFailure as F};
@@ -1148,7 +1200,10 @@ fn conflict_kind(c: &gix::merge::tree::Conflict) -> String {
     let is_rename = |x: &C| matches!(x, C::Rewrite { .. });
     let both_added = matches!(ours, C::Addition { .. }) && matches!(theirs, C::Addition { .. });
     match &c.resolution {
-        Ok(Resolution::OursModifiedTheirsModifiedThenBlobContentMerge { .. }) => {
+        Ok(Resolution::OursModifiedTheirsModifiedThenBlobContentMerge { .. })
+        | Ok(Resolution::OursModifiedTheirsModifiedThenAncestor)
+        | Err(F::ModeConflict { .. })
+        | Err(F::DistinctTypes { .. }) => {
             if both_added {
                 "add-add".into()
             } else if is_rename(ours) || is_rename(theirs) {
@@ -1164,7 +1219,11 @@ fn conflict_kind(c: &gix::merge::tree::Conflict) -> String {
         | Err(F::OursModifiedTheirsRenamedTypeMismatch)
         | Err(F::OursDeletedTheirsRenamed)
         | Err(F::OursModifiedTheirsDirectoryThenOursRenamed { .. })
-        | Err(F::OursDirectoryTheirsNonDirectoryTheirsRenamed { .. }) => "rename-related".into(),
+        | Err(F::OursDirectoryTheirsNonDirectoryTheirsRenamed { .. })
+        | Err(F::DirectoryRename { .. })
+        | Err(F::DirectoryRenameSplit { .. })
+        | Err(F::DirectoryRenameBlocked { .. })
+        | Err(F::DirectoryRenameCollision { .. }) => "rename-related".into(),
         Err(F::OursModifiedTheirsDeleted) => "modify-delete".into(),
         Err(F::OursAddedTheirsAddedTypeMismatch { .. }) => "add-add".into(),
         Err(F::SubmoduleMerge) | Err(F::SubmoduleAddAdd) => "submodule".into(),
@@ -1207,7 +1266,7 @@ pub fn merge_trees(
     for c in outcome.conflicts.iter().filter(|c| c.is_unresolved(how)) {
         let (ours_change, theirs_change) = c.changes_in_resolution();
         let path = change_location(ours_change);
-        let [base_e, ours_e, theirs_e] = c.entries();
+        let [base_e, ours_e, theirs_e] = conflict_entries(c);
         let merged_id = c.content_merge().map(|m| ObjectId(m.merged_blob_id));
         conflicts.push(Conflict {
             path,

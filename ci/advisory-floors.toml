@@ -25,3 +25,14 @@ advisories = ["GHSA-q54r-jf2p-rfr2"]
 crate = "gix-packetline"
 patched = "0.21.5"
 advisories = ["GHSA-2vh6-hw4j-32ww"]
+
+# From the audit of 26 November 2026 (workspace-advisories-second-pass-and-db-refresh). RustSec lists these too. rustix has no floor: 0.38.44 is a separate line that cargo audit does not flag.
+[[floor]]
+crate = "quinn-udp"
+patched = "0.5.16"
+advisories = ["RUSTSEC-2026-0538"]
+
+[[floor]]
+crate = "url"
+patched = "2.5.9"
+advisories = ["RUSTSEC-2026-0592"]
