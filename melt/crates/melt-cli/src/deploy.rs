@@ -3440,7 +3440,7 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 /// `melt deploy stop <spec>`: stop every service the spec names. Volumes, secrets, and records stay.
 pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     let mut lines = stop_workloads(spec)?;
-    lines.extend(pg_rotation::stop(spec));
+    lines.extend(pg_rotation::stop(spec)?);
     Ok(lines)
 }
 
@@ -3469,6 +3469,12 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         return crate::compose::cli(args);
     }
     let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy resume <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
+    if args == ["--help"] {
+        return Ok((
+            0,
+            format!("{usage}\nresume: after a host restart, start the session supervisor and broker of each pg_rotation entry again\n"),
+        ));
+    }
     if let [sub, file, role] = args {
         if sub == "pg-supervise" {
             // The detached process `melt deploy` starts for a rotation broker (feature

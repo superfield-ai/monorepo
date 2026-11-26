@@ -772,3 +772,26 @@ fn deploy_creates_no_schedule() {
     }
     h.stop(&spec);
 }
+
+/// `melt deploy --help` lists every host-restart step an operator needs: `resume` has its own line, and the top-level
+/// usage names it too. No spec is read.
+#[test]
+fn deploy_help_lists_resume() {
+    let melt = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_melt"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = melt(&["deploy", "--help"]);
+    let out = String::from_utf8_lossy(&help.stdout);
+    assert_eq!(help.status.code(), Some(0), "{help:?}");
+    assert!(out.contains("melt deploy resume <spec.yaml>"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("resume: ")), "{out}");
+    let top = melt(&[]);
+    let err = String::from_utf8_lossy(&top.stderr);
+    assert!(
+        err.contains("melt deploy [plan|status|stop|resume|"),
+        "{err}"
+    );
+}
