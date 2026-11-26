@@ -148,6 +148,7 @@ pub mod git;
 pub(crate) mod lock;
 pub mod merge_driver;
 pub mod paths;
+pub(crate) mod repair;
 pub mod results;
 pub mod schema;
 pub mod sidecar;
@@ -223,6 +224,7 @@ include!("test_support.rs");
 #[cfg(test)]
 mod tests {
     include!("tests/store.rs");
+    include!("tests/bound_audits.rs");
     include!("tests/archive_and_races.rs");
     include!("tests/process_races.rs");
     include!("tests/contention.rs");

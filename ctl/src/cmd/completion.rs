@@ -479,6 +479,7 @@ pub(super) fn execute(
                     return outcome;
                 }
                 flake_audits_after_merge(db, &id, &admission, now);
+                db.save_feature_with_flake_audits(&id);
                 // Silent: --no-push is an explicit request to stay local.
                 return CommandOutcome::changed();
             }
@@ -545,6 +546,7 @@ pub(super) fn execute(
                     return outcome;
                 }
                 flake_audits_after_merge(db, &id, &admission, now);
+                db.save_feature_with_flake_audits(&id);
                 let merge_sha = forge_git::git_head_sha(&trunk).unwrap_or_default();
                 if let Err(e) = forge_git::record_pending_push(&trunk, &merge_sha, &output) {
                     eprintln!("could not record the pending push: {e}");
@@ -620,6 +622,7 @@ pub(super) fn execute(
                 println!("{line}");
             }
             flake_audits_after_merge(db, &id, &admission, now);
+            db.save_feature_with_flake_audits(&id);
             CommandOutcome::changed()
         }
 

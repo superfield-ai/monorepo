@@ -222,6 +222,29 @@ fn run_shell(db: &mut Database, db_path: &Path, agent: Option<&str>) -> i32 {
                                          It is NOT on disk."
                                     );
                                     unsaved = db.last_save_outcome().failure_exit_code();
+                                    // A refused bound save (an adoption and its
+                                    // audits) leaves its change in memory next to
+                                    // a disk that has moved on, and nothing would
+                                    // ever make that save succeed. Start the
+                                    // session over from the disk, so that this
+                                    // one refusal is the only thing it costs.
+                                    if db.take_refused_binding() {
+                                        match Database::load_with_config(
+                                            db_path,
+                                            db.config().clone(),
+                                        ) {
+                                            Ok(fresh) => {
+                                                *db = fresh;
+                                                unsaved = 0;
+                                                println!(
+                                                    "The refused change was dropped from this \
+                                                     session, which now matches the disk. \
+                                                     Run the command again."
+                                                );
+                                            }
+                                            Err(e) => println!("Could not reload: {}", e),
+                                        }
+                                    }
                                 }
                             }
                         }
