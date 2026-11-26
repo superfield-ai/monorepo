@@ -1034,10 +1034,11 @@ mod release {
         fn accepted(
             &self,
             uid: u32,
+            key: KeyId,
             manifest: [u8; 32],
             sign: &mut dyn FnMut(),
         ) -> Result<(), AuditRefused> {
-            self.rt.accepted(uid, manifest, &mut || {
+            self.rt.accepted(uid, key, manifest, &mut || {
                 let rt = Arc::clone(&self.rt);
                 let deny = std::thread::spawn(move || {
                     rt.deny(ADMIN, crate::latch::Scope::Principal(UID)).is_ok()
@@ -1050,8 +1051,8 @@ mod release {
             })
         }
 
-        fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]) {
-            self.rt.refused(uid, code, manifest);
+        fn refused(&self, uid: u32, key: Option<KeyId>, code: u16, manifest: [u8; 32]) {
+            self.rt.refused(uid, key, code, manifest);
         }
     }
 
@@ -1378,5 +1379,301 @@ mod release {
             Message::Signature(_)
         ));
         verify_audit_trail(&dir.path().join("journal.log")).unwrap();
+    }
+
+    // --- ccsd-signing-key-audit-bound-key-id-and-isolation (ADR 0040) ---
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const T0: u64 = 1_700_000_000;
+
+    /// A store whose clock the test moves. The handle sets the time.
+    fn timed(change: impl FnOnce(&mut Config)) -> (Store, Arc<AtomicU64>) {
+        let now = Arc::new(AtomicU64::new(T0));
+        let c = Arc::clone(&now);
+        let st = Store::with(|cfg| {
+            cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
+            change(cfg);
+        });
+        (st, now)
+    }
+
+    /// A format 2 request `uid` makes that fails to parse (code 112).
+    fn malformed_as(st: &Store, s: &TypedSigner, uid: u32) -> TypedSignFault {
+        s.sign_audited(
+            &st.keys,
+            uid,
+            &TypedRequest {
+                key_id: st.key,
+                format: FORMAT_MELT_RELEASE_MANIFEST,
+                nonce: 1,
+                approved_digest: digest(b"x"),
+                payload: b"x",
+            },
+            Some(st.rt.as_ref()),
+        )
+        .unwrap_err()
+    }
+
+    /// Every audit record of `action`, decoded.
+    fn rows(st: &Store, action: Action) -> Vec<AuditRecord> {
+        let mut out = Vec::new();
+        crate::journal::replay_readonly(&st.dir.path().join("journal.log"), |_, a| {
+            if let Some(a) = a {
+                let r = AuditRecord::decode(&a.bytes).unwrap();
+                if r.action == action as u8 {
+                    out.push(r);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    fn refusals(st: &Store) -> usize {
+        rows(st, Action::ReleaseManifestSign)
+            .iter()
+            .filter(|r| r.outcome == 212)
+            .count()
+    }
+
+    fn summaries(st: &Store) -> Vec<(u32, u64, u64)> {
+        rows(st, Action::ReleaseManifestSign)
+            .iter()
+            .filter(|r| r.outcome == 227)
+            .map(|r| {
+                (
+                    r.principal_uid,
+                    u64::from_be_bytes(r.detail[..8].try_into().unwrap()),
+                    u64::from_be_bytes(r.detail[8..16].try_into().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refusal_records_are_bounded_per_uid_and_summarized() {
+        let (st, now) = timed(|_| {});
+        let s = st.signer(release_policy(10));
+        for _ in 0..100 {
+            // Each reply carries its own code, written or not.
+            assert_eq!(malformed_as(&st, &s, UID).code(), 112);
+        }
+        assert_eq!(refusals(&st), 32);
+        assert!(summaries(&st).is_empty());
+        // A second UID in the same window has its own 32.
+        for _ in 0..40 {
+            assert_eq!(malformed_as(&st, &s, 2000).code(), 112);
+        }
+        assert_eq!(refusals(&st), 64);
+        // The first request after the window writes the summary, then its own.
+        now.store(T0 + 61, Ordering::SeqCst);
+        assert_eq!(malformed_as(&st, &s, UID).code(), 112);
+        assert_eq!(summaries(&st), vec![(UID, 68, T0)]);
+        assert_eq!(refusals(&st), 65);
+        // The other UID's count waits for its own next request.
+        assert_eq!(malformed_as(&st, &s, 2000).code(), 112);
+        assert_eq!(summaries(&st), vec![(UID, 68, T0), (2000, 8, T0)]);
+        st.verify_audit();
+    }
+
+    #[test]
+    fn refusal_records_are_bounded_across_uids() {
+        let (st, now) = timed(|_| {});
+        let s = st.signer(release_policy(10));
+        for uid in 3000..3010 {
+            for _ in 0..30 {
+                malformed_as(&st, &s, uid);
+            }
+        }
+        assert_eq!(refusals(&st), 256);
+        now.store(T0 + 61, Ordering::SeqCst);
+        for uid in 3000..3010 {
+            malformed_as(&st, &s, uid);
+        }
+        let counted: u64 = summaries(&st).iter().map(|s| s.1).sum();
+        assert_eq!(counted, 300 - 256);
+        st.verify_audit();
+    }
+
+    #[test]
+    fn defeat_without_the_limit_the_journal_grows_with_each_refusal() {
+        let (st, _) = timed(|cfg| cfg.defeat_no_refusal_limit = true);
+        let s = st.signer(release_policy(10));
+        for _ in 0..100 {
+            malformed_as(&st, &s, UID);
+        }
+        assert_eq!(refusals(&st), 100);
+    }
+
+    #[test]
+    fn an_accepted_signature_is_never_rate_limited() {
+        let (st, _) = timed(|_| {});
+        let s = st.signer(release_policy(10));
+        for _ in 0..40 {
+            malformed_as(&st, &s, UID);
+        }
+        assert_eq!(refusals(&st), 32);
+        let sig = st.sign(&s, golden_version(), GOLDEN).unwrap();
+        assert!(verifies(&st.public, GOLDEN, &sig));
+        assert_eq!(
+            st.releases().iter().filter(|r| r.0 == 0).count(),
+            1,
+            "the accepted record is written"
+        );
+    }
+
+    #[test]
+    fn a_clean_stop_writes_the_pending_summary() {
+        let (st, _) = timed(|_| {});
+        let s = st.signer(release_policy(10));
+        for _ in 0..50 {
+            malformed_as(&st, &s, UID);
+        }
+        assert!(summaries(&st).is_empty());
+        let Store { dir, rt, .. } = st;
+        let Ok(rt) = Arc::try_unwrap(rt) else {
+            panic!("one handle")
+        };
+        rt.shutdown_clean().map_err(|e| e.why).unwrap();
+        // After a reopen the summary is in the journal.
+        let (rt, _) = Runtime::open(config(dir.path())).unwrap();
+        let mut found = Vec::new();
+        crate::journal::replay_readonly(&dir.path().join("journal.log"), |_, a| {
+            if let Some(a) = a {
+                let r = AuditRecord::decode(&a.bytes).unwrap();
+                if r.action == Action::ReleaseManifestSign as u8 && r.outcome == 227 {
+                    found.push(u64::from_be_bytes(r.detail[..8].try_into().unwrap()));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found, vec![18]);
+        drop(rt);
+        verify_audit_trail(&dir.path().join("journal.log")).unwrap();
+    }
+
+    #[test]
+    fn every_114_and_115_record_names_its_key() {
+        let (st, _) = timed(|_| {});
+        let s = st.signer(release_policy(10));
+        // A format refusal from a UID that owns no code-signing key: zeros.
+        malformed_as(&st, &s, 2000);
+        // A refusal after the key resolved, for the owner.
+        malformed_as(&st, &s, UID);
+        // An accepted signature.
+        st.sign(&s, golden_version(), GOLDEN).unwrap();
+        let rows114 = rows(&st, Action::ReleaseManifestSign);
+        assert_eq!(rows114.len(), 3);
+        assert_eq!(rows114[0].session_id, [0; 16]);
+        assert_eq!(rows114[1].session_id, st.key);
+        assert_eq!((rows114[2].outcome, rows114[2].session_id), (0, st.key));
+        // Create (in `Store::new`), import and delete.
+        let (imported, _) = st
+            .rt
+            .signing_key_import(ADMIN, UID, "second", 1, pkcs8().as_bytes(), &st.keys)
+            .unwrap();
+        st.rt.signing_key_delete(ADMIN, "second", &st.keys).unwrap();
+        let ids: Vec<[u8; 16]> = rows(&st, Action::SigningKeyChange)
+            .iter()
+            .map(|r| r.session_id)
+            .collect();
+        assert_eq!(ids, vec![st.key, imported, imported]);
+        st.verify_audit();
+    }
+
+    /// A runtime reopened over `st`'s store, as after a restart: no key store
+    /// holds any key yet. Its one vault entry cannot be opened.
+    fn reopened_with_an_unreadable_key(st: Store) -> Store {
+        let Store { dir, rt, .. } = st;
+        let Ok(rt) = Arc::try_unwrap(rt) else {
+            panic!("one handle")
+        };
+        rt.shutdown_clean().map_err(|e| e.why).unwrap();
+        let (rt, _) = Runtime::open(config(dir.path())).unwrap();
+        rt.corrupt_first_vault_entry();
+        let keys = KeyStore::default();
+        let (key, public) = rt
+            .signing_key_create(ADMIN, UID, "fresh", 1, &keys)
+            .unwrap_or_else(|r| panic!("{r:?}"));
+        Store {
+            dir,
+            rt: Arc::new(rt),
+            keys,
+            key,
+            public,
+        }
+    }
+
+    #[test]
+    fn an_unreadable_key_is_skipped_named_and_blocks_nothing() {
+        let st = reopened_with_an_unreadable_key(Store::new());
+        let bad = Sha256::digest(b"/ccsd/signing-keys/web-dev");
+        let named = |st: &Store| -> usize {
+            rows(st, Action::SigningKeyChange)
+                .iter()
+                .filter(|r| r.outcome == 228 && r.detail.as_slice() == bad.as_slice())
+                .count()
+        };
+        // The create in `reopened_with_an_unreadable_key` succeeded.
+        assert_eq!(named(&st), 1);
+        // An import of another key succeeds, and both sign.
+        let (second, public) = st
+            .rt
+            .signing_key_import(ADMIN, UID, "second", 1, pkcs8().as_bytes(), &st.keys)
+            .unwrap();
+        // A second create writes no second 228 record.
+        st.rt
+            .signing_key_create(ADMIN, UID, "third", 1, &st.keys)
+            .unwrap();
+        assert_eq!(named(&st), 1);
+        let s = st.signer(release_policy(10));
+        let v = golden_version();
+        let sig = st.sign(&s, v, GOLDEN).unwrap();
+        assert!(verifies(&st.public, GOLDEN, &sig));
+        let sig = st.request(
+            &s,
+            second,
+            v + 1,
+            &at_version(v + 1),
+            digest(&at_version(v + 1)),
+        );
+        assert!(verifies(&public, &at_version(v + 1), &sig.unwrap()));
+        st.verify_audit();
+    }
+
+    #[test]
+    fn defeat_the_first_unreadable_entry_stops_the_create() {
+        let (st, _) = timed(|cfg| cfg.defeat_first_unreadable_stops = true);
+        let Store { dir, rt, .. } = st;
+        let Ok(rt) = Arc::try_unwrap(rt) else {
+            panic!("one handle")
+        };
+        rt.shutdown_clean().map_err(|e| e.why).unwrap();
+        let mut cfg = config(dir.path());
+        cfg.defeat_first_unreadable_stops = true;
+        let (rt, _) = Runtime::open(cfg).unwrap();
+        rt.corrupt_first_vault_entry();
+        let got = rt.signing_key_create(ADMIN, UID, "fresh", 1, &KeyStore::default());
+        assert!(matches!(got, Err(Refusal::Vault(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_loaded_duplicate_is_refused_without_unsealing() {
+        let st = Store::new();
+        let der = pkcs8();
+        st.rt
+            .signing_key_import(ADMIN, UID, "first", 1, der.as_bytes(), &st.keys)
+            .unwrap();
+        let before = st.rt.unseal_count();
+        assert_eq!(
+            st.rt
+                .signing_key_import(ADMIN, UID, "again", 1, der.as_bytes(), &st.keys),
+            Err(already_held())
+        );
+        assert_eq!(st.rt.unseal_count(), before);
+        assert_eq!(before, 0, "a loaded key is never unsealed");
     }
 }

@@ -218,6 +218,10 @@ pub enum RevokeOutcome {
     Pending,
     Unsupported,
     Failed,
+    /// New authentication is denied and the server did not show zero open
+    /// sessions of the credential. Only a rotation retire answers it
+    /// (ADR 0014 section 6). Nothing is claimed as retired.
+    Residual,
 }
 
 /// Why a broker-side mint did not produce a credential. Carries no text, so a

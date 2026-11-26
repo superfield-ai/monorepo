@@ -395,7 +395,9 @@ impl Connection {
         self.broken
     }
 
-    pub(crate) fn idle_peer_closed(&self) -> bool {
+    /// True when the server ended this idle connection, for example after `pg_terminate_backend`. A holder of one
+    /// connection asks before it reuses it, as the pool does at checkout. Never ask in the middle of a query.
+    pub fn idle_peer_closed(&self) -> bool {
         // An ErrorResponse waiting on an idle connection is the server saying goodbye.
         if self.inbox.first() == Some(&b'E') {
             return true;

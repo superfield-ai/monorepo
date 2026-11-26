@@ -176,6 +176,7 @@ pub fn run<S: AppJwtSigner>(
                 Some(RevokeOutcome::Pending) => "pending",
                 Some(RevokeOutcome::Unsupported) => "unsupported",
                 Some(RevokeOutcome::Failed) => "failed",
+                Some(RevokeOutcome::Residual) => "residual",
                 None => "none",
             };
             log(&format!(

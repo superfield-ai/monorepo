@@ -851,3 +851,222 @@ fn an_adoption_whose_plan_commit_fails_writes_nothing() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The plan commit lands and the sidecar write then fails (a debug-only
+/// fault): the cached merge commit is lost, and the next command of any kind
+/// restores it, so the rerun of the adoption reports it instead of refusing it
+/// as already done.
+#[test]
+fn a_failed_sidecar_write_is_repaired_by_the_next_command() {
+    let (root, repo, store, on_trunk, _) = setup("sidecar-repair");
+
+    let mut cmd = crate::support::forgectl();
+    let failed = cmd
+        .current_dir(&repo)
+        .arg("--db")
+        .arg(&store)
+        .args(["adopt-merged", "ext", "--commit", &on_trunk])
+        .env("FORGECTL_TEST_FAIL_SIDECAR_AFTER_COMMIT", "1")
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", out(&failed));
+    assert!(
+        feature_yaml(&store, "ext").is_empty() || !feature_yaml(&store, "ext").contains("proposed"),
+        "the plan commit landed"
+    );
+    assert_eq!(derived_merge_commit_or_none(&store, "ext"), None);
+
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
+    assert!(shown.contains("Status: merged"), "{shown}");
+    assert_eq!(
+        derived_merge_commit_or_none(&store, "ext"),
+        Some(on_trunk.clone()),
+        "the next command restores the cached merge commit: {shown}"
+    );
+    assert!(
+        !forge_core::plan::sidecar::derived_path(&store)
+            .with_file_name("repair.json")
+            .exists(),
+        "the repair record is spent"
+    );
+
+    let said = adopt(&repo, &store, "ext", &on_trunk);
+    assert!(said.contains("already adopted at"), "{said}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `derived_merge_commit`, for a cache that may not exist yet.
+fn derived_merge_commit_or_none(store: &Path, id: &str) -> Option<String> {
+    let path = forge_core::plan::sidecar::derived_path(store);
+    let text = std::fs::read_to_string(path).ok()?;
+    let cache: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(cache["features"][id]["merge_commit"].as_str()?.to_string())
+}
+
+/// In `forgectl shell`, an adoption another process contested is refused, and
+/// the session carries on: a later save with no conflict succeeds.
+#[test]
+fn a_refused_save_does_not_block_the_session() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (root, repo, store, on_trunk, _) = setup("shell-refused");
+    let o = forgectl(&repo, &store, None, &["add-feature", "third", "w", "third"]);
+    assert!(o.status.success(), "add-feature: {}", out(&o));
+    let third = trunk_commit(&repo, "third");
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+
+    let real_path = std::env::var("PATH").unwrap();
+    let armed = root.join("armed");
+    std::fs::write(&armed, "").unwrap();
+    let shim = format!(
+        "#!/bin/sh\n\
+         PATH='{real_path}'\n\
+         case \" $* \" in *\" --is-ancestor \"*)\n\
+         if [ -e '{armed}' ]; then\n\
+         rm '{armed}'\n\
+         '{bin}' --db '{store}' adopt-merged third --commit {third} >&2 || exit 1\n\
+         fi;;\n\
+         esac\n\
+         exec git \"$@\"\n",
+        armed = armed.display(),
+        bin = crate::support::forgectl().get_program().to_string_lossy(),
+        store = store.display(),
+    );
+    crate::support::write_executable_atomic(&root.join("shim/git"), shim.as_bytes());
+
+    let mut child = crate::support::forgectl()
+        .current_dir(&repo)
+        .arg("--db")
+        .arg(&store)
+        .arg("shell")
+        .env(
+            "PATH",
+            format!("{}:{real_path}", root.join("shim").display()),
+        )
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script =
+        format!("adopt-merged dependent --commit {on_trunk}\nadd-feature later w later\nexit\n");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let shell = child.wait_with_output().unwrap();
+    let said = out(&shell);
+
+    assert!(!armed.exists(), "the second writer never ran: {said}");
+    assert!(said.contains("changed on disk"), "{said}");
+    assert_eq!(shell.status.code(), Some(0), "{said}");
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "later"]));
+    assert!(
+        shown.contains("later"),
+        "the later save landed: {shown}\n{said}"
+    );
+    assert!(
+        feature_yaml(&store, "dependent").contains("dependent"),
+        "{said}"
+    );
+    assert!(
+        derived_merge_commit_or_none(&store, "dependent").is_none(),
+        "the refused adoption was not recorded: {said}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `merge-feature` binds its save the way `adopt-merged` does: another writer
+/// changes an audit while the merge lands, the whole save is refused, and the
+/// adoption of the merge commit records the feature and the audit change.
+#[test]
+fn merge_feature_refuses_a_contested_audit_as_a_whole() {
+    let (root, repo, store, _, _) = setup("merge-feature-race");
+    let o = forgectl(&repo, &store, None, &["add-feature", "third", "w", "third"]);
+    assert!(o.status.success(), "add-feature: {}", out(&o));
+    let third = trunk_commit(&repo, "third");
+    git(&repo, &["branch", "feature/auth", "main"]);
+    git(&repo, &["checkout", "-q", "feature/auth"]);
+    std::fs::write(repo.join("auth.rs"), "fn login() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "auth"]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let (socket, _log_root) = start_scratch_flowd_granting(&["set-ci", "merge-feature"], None);
+    let xdg = xdg_config_home_for(&socket);
+    for args in [
+        vec!["add-feature", "auth", "users cannot log in", "feature/auth"],
+        vec!["set-criteria", "auth", "--criterion", "login works"],
+        vec!["sync-branch", "auth"],
+        vec!["set-ci", "auth", "--green", "true", "--executed", "1"],
+    ] {
+        let o = forgectl(&repo, &store, Some(&xdg), &args);
+        assert!(o.status.success(), "{args:?}: {}", out(&o));
+    }
+    open_audit(&repo, &store, "skipped", FLAKY_TEST, "ext", true);
+
+    let real_path = std::env::var("PATH").unwrap();
+    let armed = root.join("armed");
+    std::fs::write(&armed, "").unwrap();
+    let shim = format!(
+        "#!/bin/sh\n\
+         PATH='{real_path}'\n\
+         if [ \"$1\" = merge ] && [ -e '{armed}' ]; then\n\
+         rm '{armed}'\n\
+         '{bin}' --db '{store}' adopt-merged third --commit {third} >&2 || exit 1\n\
+         fi\n\
+         exec git \"$@\"\n",
+        armed = armed.display(),
+        bin = crate::support::forgectl().get_program().to_string_lossy(),
+        store = store.display(),
+    );
+    crate::support::write_executable_atomic(&root.join("shim/git"), shim.as_bytes());
+
+    let before = feature_yaml(&store, "auth");
+    let mut cmd = crate::support::forgectl();
+    let refused = cmd
+        .current_dir(&repo)
+        .arg("--db")
+        .arg(&store)
+        .args(["merge-feature", "auth", "--no-push"])
+        .env(
+            "PATH",
+            format!("{}:{real_path}", root.join("shim").display()),
+        )
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .unwrap();
+    assert!(
+        !armed.exists(),
+        "the second writer never ran: {}",
+        out(&refused)
+    );
+    assert_eq!(refused.status.code(), Some(4), "{}", out(&refused));
+    assert_eq!(before, feature_yaml(&store, "auth"), "{}", out(&refused));
+    assert_eq!(derived_merge_commit_or_none(&store, "auth"), None);
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(
+        shown.contains("by third"),
+        "the other writer's entry stays: {shown}"
+    );
+    assert!(!shown.contains("by auth"), "{shown}");
+
+    let merge = git(&repo, &["rev-parse", "HEAD"]);
+    let said = adopt(&repo, &store, "auth", &merge);
+    assert!(said.contains("Adopted auth"), "{said}");
+    let shown = audit_shown(&repo, &store, "skipped");
+    assert!(shown.contains("by auth"), "{shown}");
+    assert!(shown.contains("by third"), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -139,6 +139,17 @@ impl Inner {
                 )
                 .map_err(journal_refusal)?;
         }
+        if publish {
+            self.epoch_log.push(AuditEpoch {
+                store_id: self.cfg.store_id,
+                incarnation: self.incarnation,
+                epoch,
+                audit_key: signer.public_key(),
+                prev_head,
+                records: 0,
+                head_hash: [0; 32],
+            });
+        }
         self.audit = AuditState {
             head: genesis_hash(&self.cfg.store_id, self.incarnation, epoch, &prev_head),
             signer,
@@ -167,12 +178,14 @@ impl Runtime {
         if let Err(e) = r {
             return g.refuse(uid, AuditAction::AuditKeyRotate, [0; 16], e);
         }
-        let path = g.cfg.journal_path();
-        drop(g);
-        scan(&path, |_, _| {})
+        Ok(g.epoch_log.clone())
     }
 
-    fn history_caller(&self, uid: u32, verifier_too: bool) -> Result<PathBuf, Refusal> {
+    fn history_caller(
+        &self,
+        uid: u32,
+        verifier_too: bool,
+    ) -> Result<(PathBuf, Vec<AuditEpoch>), Refusal> {
         let g = self.guard()?;
         let allowed = g.receipt_shipper(uid).is_ok()
             || (verifier_too
@@ -182,14 +195,14 @@ impl Runtime {
         if !allowed {
             return Err(Refusal::Unauthorized);
         }
-        Ok(g.cfg.journal_path())
+        Ok((g.cfg.journal_path(), g.epoch_log.clone()))
     }
 
     /// The stream epochs of this incarnation, oldest first, with their keys.
     /// The shipper UID or a configured verifier UID may ask.
     pub fn audit_epochs(&self, uid: u32) -> Result<Vec<AuditEpoch>, Refusal> {
-        let path = self.history_caller(uid, true)?;
-        scan(&path, |_, _| {})
+        let (_, epochs) = self.history_caller(uid, true)?;
+        Ok(epochs)
     }
 
     /// Records of stream epoch `epoch` above `after`, at most `max`. Only the
@@ -201,18 +214,48 @@ impl Runtime {
         after: u64,
         max: usize,
     ) -> Result<AuditBatch, Refusal> {
-        let path = self.history_caller(uid, false)?;
+        let (path, epochs) = self.history_caller(uid, false)?;
         let max = max.min(receipt_ops::MAX_PULL);
-        let mut records = Vec::new();
-        let epochs = scan(&path, |sa, rec| {
-            if rec.stream_epoch == epoch && rec.sequence > after && records.len() < max {
-                records.push(sa.clone());
-            }
-        })?;
         let info = epochs
             .iter()
             .find(|e| e.epoch == epoch)
-            .ok_or(Refusal::Unavailable)?;
+            .ok_or(Refusal::Unavailable)?
+            .clone();
+        let newest = epochs.iter().map(|e| e.epoch).max().unwrap_or(0);
+        let take = |all: &[SignedAudit]| -> Vec<SignedAudit> {
+            let from = usize::try_from(after).unwrap_or(usize::MAX).min(all.len());
+            all[from..].iter().take(max).cloned().collect()
+        };
+        let records = if epoch < newest {
+            let mut cache = self.history_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let all = match cache.as_ref() {
+                Some((e, all)) if *e == epoch => Arc::clone(all),
+                _ => {
+                    let mut all = Vec::new();
+                    scan(&path, |sa, rec| {
+                        if rec.stream_epoch == epoch {
+                            all.push(sa.clone());
+                        }
+                    })?;
+                    let all = Arc::new(all);
+                    *cache = Some((epoch, Arc::clone(&all)));
+                    all
+                }
+            };
+            let out = take(&all);
+            if after + out.len() as u64 >= all.len() as u64 {
+                *cache = None;
+            }
+            out
+        } else {
+            let mut all = Vec::new();
+            scan(&path, |sa, rec| {
+                if rec.stream_epoch == epoch {
+                    all.push(sa.clone());
+                }
+            })?;
+            take(&all)
+        };
         Ok(AuditBatch {
             store_id: info.store_id,
             incarnation: info.incarnation,

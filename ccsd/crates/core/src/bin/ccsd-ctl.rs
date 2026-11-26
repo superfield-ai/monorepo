@@ -18,6 +18,8 @@
 //! ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
 //! ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
 //! ccsd-ctl --socket PATH rotation abort JOB_HEX32
+//! ccsd-ctl --socket PATH rotation exhausted
+//! ccsd-ctl --socket PATH rotation clear JOB_HEX32
 //! ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
 //! ccsd-ctl --socket PATH rotation show [JOB_HEX32]
 //! ccsd-ctl --socket PATH rotation schedules
@@ -31,7 +33,7 @@
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
 //! ccsd-ctl --socket PATH audit rotate-key
 //! ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
-//! ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired
+//! ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR]
 //!     --checkpoint-socket SOCKET --checkpoint-key HEX64
@@ -116,7 +118,10 @@
 //!   inspect, the broker asks the provider what the unknown effect left
 //!   (`in_flight inspect` until it answers), and core moves the job to the
 //!   state the answer proves or leaves it `outcome_unknown` when the inspect
-//!   learned nothing. Run `rotation show JOB` to read the result. Code:
+//!   learned nothing. Run `rotation show JOB` to read the result. A job whose
+//!   fifth retire did not finish ends `retire_exhausted`: `rotation exhausted`
+//!   lists those jobs and `rotation clear JOB` moves one to `retire_cleared`,
+//!   an audited record (the abort call, wire type 104). Code:
 //!   `ccsd_core::rotation_client`. `rotation schedules` (wire types 160 and
 //!   161) lists each scheduled rotation the daemon runs: `next_due`,
 //!   `last_tick`, `last_result`, `last_job` and the `refusal` the last tick
@@ -245,6 +250,8 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
   ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
   ccsd-ctl --socket PATH rotation abort JOB_HEX32
+  ccsd-ctl --socket PATH rotation exhausted
+  ccsd-ctl --socket PATH rotation clear JOB_HEX32
   ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
   ccsd-ctl --socket PATH rotation show [JOB_HEX32]
   ccsd-ctl --socket PATH rotation schedules
@@ -257,7 +264,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
   ccsd-ctl --socket PATH audit rotate-key
   ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
-  ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired
+  ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
   ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
   ccsd-ctl receipt-key create FILE";
@@ -910,6 +917,33 @@ fn rotation(
             let job = client.rotation_abort(id).map_err(|e| core("abort", e))?;
             println!("{}", display_job(&job));
         }
+        // An operator clears a job whose retire attempts ran out. It is the
+        // abort call: core moves `retire_exhausted` to `retire_cleared`.
+        "clear" => {
+            let id = job_arg(&mut it)?;
+            no_more(&mut it)?;
+            let job = client.rotation_abort(id).map_err(|e| core("clear", e))?;
+            println!("{}", display_job(&job));
+        }
+        "exhausted" => {
+            no_more(&mut it)?;
+            let jobs = client
+                .rotation_jobs(None)
+                .map_err(|e| core("exhausted", e))?;
+            let stuck: Vec<_> = jobs
+                .iter()
+                .filter(|j| ccsd_core::rotation_client::state_name(j.state) == "retire_exhausted")
+                .collect();
+            if stuck.is_empty() {
+                println!("no job has an exhausted retire");
+            }
+            for (i, j) in stuck.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                println!("{}", display_job(j));
+            }
+        }
         "reconcile" => {
             let id = job_arg(&mut it)?;
             no_more(&mut it)?;
@@ -1369,10 +1403,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let verb = it.next().ok_or_else(|| {
                 Failure::Usage("stage, status, promote or erase-retired is required".into())
             })?;
-            if let Some(extra) = it.next() {
-                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
-            }
-            match ccsd_core::seal_client::service_command(std::path::Path::new(&service), &verb) {
+            let flag_args: Vec<String> = it.collect();
+            match ccsd_core::seal_client::service_command_with(
+                std::path::Path::new(&service),
+                &verb,
+                flag_args,
+            ) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())

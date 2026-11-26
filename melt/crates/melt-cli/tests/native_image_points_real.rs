@@ -322,6 +322,7 @@ struct Host {
     fastenv: PathBuf,
     probe: PathBuf,
     tool: String,
+    tag: String,
 }
 
 impl Host {
@@ -338,6 +339,7 @@ impl Host {
             registry,
             probe,
             tool,
+            tag: tag.to_owned(),
         }
     }
 
@@ -383,7 +385,7 @@ impl Host {
     /// Make the run's root, its secret and registered volumes, and start the shipped `fastenv serve` for the images
     /// `apps`.
     fn start(&mut self, apps: &[&str]) -> PathBuf {
-        let root = Dir::new("nip-");
+        let root = Dir::new(&format!("nip-{}", self.tag));
         let r = root.0.clone();
         for d in ["secrets", "melt", "v/data/data", "v/data/pg", "v/data/seed"] {
             std::fs::create_dir_all(r.join(d)).unwrap();
@@ -409,7 +411,7 @@ impl Host {
         images.push(&self.tool);
         let cfg = json!({
             "state_dir": r.join("op"),
-            "cgroup_root": format!("fe-nip-{}", std::process::id()),
+            "cgroup_root": format!("fe-nip-{}-{}", self.tag, std::process::id()),
             "images": {
                 "cache_dir": r.join("cache"), "node_registry": format!("http://{node}"),
                 "policy_revision": 1,

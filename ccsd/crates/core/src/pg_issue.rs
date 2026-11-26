@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -109,6 +110,8 @@ pub enum Defeat {
     /// `terminate_sessions` signals nobody and then claims `Terminated`
     /// without the recount.
     SkipTerminateAndClaim,
+    /// `open` does not sweep a leftover temporary membership.
+    SkipSweep,
 }
 
 /// What the adapter is configured with. Nothing here is a secret.
@@ -190,11 +193,24 @@ pub enum TerminateOutcome {
     Unreachable,
 }
 
+/// What one admin connection found and removed on opening: temporary
+/// memberships of issued roles that an earlier connection granted to the admin
+/// and lost before it could revoke them (ADR 0014 section 6, ADR 0015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipSweep {
+    /// The issued roles whose leftover membership was revoked, in name order.
+    pub roles: Vec<String>,
+}
+
+/// Receives each non-empty [`MembershipSweep`], to write it to the audit trail.
+pub type SweepAudit = Arc<dyn Fn(&MembershipSweep) + Send + Sync>;
+
 /// The adapter. One per broker process.
 pub struct PgIssueAdapter<A: AdminSource> {
     cfg: IssueConfig,
     admin: A,
     rt: tokio::runtime::Runtime,
+    sweep_audit: Option<SweepAudit>,
 }
 
 struct Open<'a, A: AdminSource> {
@@ -208,7 +224,64 @@ impl<A: AdminSource> PgIssueAdapter<A> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(Self { cfg, admin, rt })
+        Ok(Self {
+            cfg,
+            admin,
+            rt,
+            sweep_audit: None,
+        })
+    }
+
+    /// Sends every non-empty membership sweep to `sink`, the caller's audit
+    /// trail. The adapter also prints one `ccsd-pg-broker: audit:` line.
+    pub fn with_sweep_audit(mut self, sink: SweepAudit) -> Self {
+        self.sweep_audit = Some(sink);
+        self
+    }
+
+    /// Revokes the admin's own leftover temporary membership of every issued
+    /// role. The grant of `terminate_role_sessions` is temporary, but a lost
+    /// connection or a dead broker leaves it granted, and a role with that
+    /// membership holds more rights than intended. Every admin connection
+    /// starts here, so the next one after the loss removes it. Only a row
+    /// that the admin granted to itself, with `INHERIT` and without `SET`, is
+    /// touched: the admin's own `ADMIN OPTION` rows of roles it created stay.
+    async fn sweep(&self, pg: &mut Pg) -> Result<(), QueryErr> {
+        #[cfg(feature = "test-defeat-pg-issue")]
+        if self.cfg.defeat == Defeat::SkipSweep {
+            return Ok(());
+        }
+        let rows = pg
+            .query(&format!(
+                "SELECT r.rolname FROM pg_catalog.pg_auth_members m \
+                 JOIN pg_catalog.pg_roles r ON r.oid = m.roleid \
+                 JOIN pg_catalog.pg_roles u ON u.oid = m.member \
+                 WHERE u.rolname = CURRENT_USER AND m.grantor = m.member \
+                 AND m.inherit_option AND NOT m.set_option \
+                 AND r.rolname LIKE '{}%' ORDER BY 1",
+                ISSUED_PREFIX.replace('_', "\\_")
+            ))
+            .await?;
+        let mut done = Vec::new();
+        for role in rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+        {
+            revoke_membership(pg, &role).await?;
+            done.push(role);
+        }
+        if !done.is_empty() {
+            let found = MembershipSweep { roles: done };
+            eprintln!(
+                "ccsd-pg-broker: audit: revoked leftover temporary membership of {} issued role(s): {}",
+                found.roles.len(),
+                found.roles.join(",")
+            );
+            if let Some(sink) = &self.sweep_audit {
+                sink(&found);
+            }
+        }
+        Ok(())
     }
 
     fn deadline(&self) -> Instant {
@@ -226,6 +299,15 @@ impl<A: AdminSource> PgIssueAdapter<A> {
             self.deadline(),
         ));
         drop(lease.password);
+        let r = match r {
+            Ok(mut pg) => match self.rt.block_on(self.sweep(&mut pg)) {
+                Ok(()) => Ok(pg),
+                Err(QueryErr::Lost) => Err(ConnErr::Lost),
+                // A refused sweep: the admin could not have granted it.
+                Err(QueryErr::Sql(_)) => Ok(pg),
+            },
+            Err(e) => Err(e),
+        };
         match r {
             Ok(pg) => Ok(Open {
                 pg,
@@ -371,75 +453,116 @@ impl<A: AdminSource> PgIssueAdapter<A> {
     }
 
     async fn terminate_in(&self, pg: &mut Pg, role: &str) -> Result<TerminateOutcome, QueryErr> {
-        match role_state(pg, role).await? {
-            None => return Ok(TerminateOutcome::NoSessions),
-            Some(s) if s.can_login => return Ok(TerminateOutcome::NotDenied),
-            Some(_) => {}
-        }
-        // The server lets a role signal only backends whose privileges it
-        // holds. The membership is temporary and always revoked.
-        let grant = pg
-            .query(&format!(
-                "GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE",
-                ident(role)
-            ))
-            .await;
-        let out = match grant {
-            Ok(_) => self.signal_and_recount(pg, role).await,
-            Err(e) => Err(e),
-        };
-        let revoked = pg
-            .query(&format!("REVOKE {} FROM CURRENT_USER", ident(role)))
-            .await;
-        match (out, revoked) {
-            (Ok(t), Ok(_)) => Ok(t),
-            // A membership that could not be removed is a fault, not a claim.
-            (Ok(_), Err(e)) => Err(e),
-            (Err(e), _) => Err(e),
-        }
-    }
-
-    async fn signal_and_recount(
-        &self,
-        pg: &mut Pg,
-        role: &str,
-    ) -> Result<TerminateOutcome, QueryErr> {
-        let sessions = format!(
-            "FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() \
-             AND usesysid = (SELECT oid FROM pg_roles WHERE rolname = {})",
-            lit(role)
+        #[cfg(feature = "test-defeat-pg-issue")]
+        let (skip, claim) = (
+            self.cfg.defeat != Defeat::None,
+            self.cfg.defeat == Defeat::SkipTerminateAndClaim,
         );
-        if count(pg, &format!("SELECT count(*) {sessions}")).await? == 0 {
-            return Ok(TerminateOutcome::NoSessions);
-        }
-        #[cfg(feature = "test-defeat-pg-issue")]
-        let skip = self.cfg.defeat != Defeat::None;
         #[cfg(not(feature = "test-defeat-pg-issue"))]
-        let skip = false;
-        let signalled = if skip {
-            0
-        } else {
-            count(
-                pg,
-                &format!("SELECT count(pg_terminate_backend(pid)) {sessions}"),
-            )
-            .await?
+        let (skip, claim) = (false, false);
+        let how = Terminate {
+            wait: self.cfg.terminate_wait,
+            skip_signal: skip,
+            claim_without_recount: claim,
         };
-        #[cfg(feature = "test-defeat-pg-issue")]
-        if self.cfg.defeat == Defeat::SkipTerminateAndClaim {
-            return Ok(TerminateOutcome::Terminated { signalled: 1 });
+        terminate_role_sessions(pg, role, how).await
+    }
+}
+
+/// How [`terminate_role_sessions`] runs. The two flags are the defeat runs and
+/// are false in every default build.
+#[derive(Clone, Copy)]
+pub(crate) struct Terminate {
+    /// How long to wait for the recount to reach zero.
+    pub(crate) wait: Duration,
+    pub(crate) skip_signal: bool,
+    pub(crate) claim_without_recount: bool,
+}
+
+/// Terminates the open sessions of `role`, whose new authentication is already
+/// denied, over the admin connection `pg` (ADR 0015 section 3). The rotation
+/// retire (ADR 0014 section 6) uses it too. `Terminated` and `NoSessions` are
+/// both reads of a zero count on the server. An error means no claim, and the
+/// temporary membership may still be granted if the connection was lost: the
+/// caller revokes it on another connection.
+pub(crate) async fn terminate_role_sessions(
+    pg: &mut Pg,
+    role: &str,
+    how: Terminate,
+) -> Result<TerminateOutcome, QueryErr> {
+    match role_state(pg, role).await? {
+        None => return Ok(TerminateOutcome::NoSessions),
+        Some(s) if s.can_login => return Ok(TerminateOutcome::NotDenied),
+        Some(_) => {}
+    }
+    // The server lets a role signal only backends whose privileges it
+    // holds. The membership is temporary and always revoked.
+    let grant = pg
+        .query(&format!(
+            "GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE",
+            ident(role)
+        ))
+        .await;
+    let out = match grant {
+        Ok(_) => signal_and_recount(pg, role, how).await,
+        Err(e) => Err(e),
+    };
+    let revoked = revoke_membership(pg, role).await;
+    match (out, revoked) {
+        (Ok(t), Ok(())) => Ok(t),
+        // A membership that could not be removed is a fault, not a claim.
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Removes the temporary membership of `role` that the connected admin granted
+/// to itself. Postgres answers success with a warning when there is none, so
+/// it is safe to repeat.
+pub(crate) async fn revoke_membership(pg: &mut Pg, role: &str) -> Result<(), QueryErr> {
+    pg.query(&format!("REVOKE {} FROM CURRENT_USER", ident(role)))
+        .await
+        .map(|_| ())
+}
+
+async fn signal_and_recount(
+    pg: &mut Pg,
+    role: &str,
+    how: Terminate,
+) -> Result<TerminateOutcome, QueryErr> {
+    // Every backend of the role, with no filter on `backend_type`: Postgres
+    // hides that column from a viewer without the role's privileges, and a
+    // filter on it would then count zero.
+    let sessions = format!(
+        "FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+         AND usesysid = (SELECT oid FROM pg_roles WHERE rolname = {})",
+        lit(role)
+    );
+    if count(pg, &format!("SELECT count(*) {sessions}")).await? == 0 {
+        return Ok(TerminateOutcome::NoSessions);
+    }
+    let signalled = if how.skip_signal {
+        0
+    } else {
+        count(
+            pg,
+            &format!("SELECT count(pg_terminate_backend(pid)) {sessions}"),
+        )
+        .await?
+    };
+    if how.claim_without_recount {
+        return Ok(TerminateOutcome::Terminated { signalled: 1 });
+    }
+    let until = Instant::now() + how.wait;
+    loop {
+        let open = count(pg, &format!("SELECT count(*) {sessions}")).await?;
+        if open == 0 {
+            return Ok(TerminateOutcome::Terminated { signalled });
         }
-        let until = Instant::now() + self.cfg.terminate_wait;
-        loop {
-            let open = count(pg, &format!("SELECT count(*) {sessions}")).await?;
-            if open == 0 {
-                return Ok(TerminateOutcome::Terminated { signalled });
-            }
-            if Instant::now() >= until {
-                return Ok(TerminateOutcome::Residual { open });
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if Instant::now() >= until {
+            return Ok(TerminateOutcome::Residual { open });
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

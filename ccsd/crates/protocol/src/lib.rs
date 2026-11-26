@@ -1552,6 +1552,8 @@ pub const PROVIDER_REVOKE_CONFIRMED: u8 = 0;
 pub const PROVIDER_REVOKE_PENDING: u8 = 1;
 pub const PROVIDER_REVOKE_UNSUPPORTED: u8 = 2;
 pub const PROVIDER_REVOKE_FAILED: u8 = 3;
+/// A rotation retire denied the old credential and sessions remain open.
+pub const PROVIDER_REVOKE_RESIDUAL: u8 = 4;
 /// `ProviderLeaseWire.state`.
 pub const PROVIDER_LEASE_MINTING: u8 = 0;
 pub const PROVIDER_LEASE_ACCEPTED: u8 = 1;

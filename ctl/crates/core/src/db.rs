@@ -376,6 +376,13 @@ impl Database {
         self.store.borrow_mut().bound.push(set);
     }
 
+    /// Whether a save refused a bound set as a whole, and forget it. The change
+    /// it held is still in memory next to a disk that has moved on, and every
+    /// retry is refused again: a long-lived session reloads.
+    pub fn take_refused_binding(&self) -> bool {
+        std::mem::take(&mut self.store.borrow_mut().bound_refused)
+    }
+
     // --- The archive ---
 
     /// Read an archived feature's file and put the real record in place of the

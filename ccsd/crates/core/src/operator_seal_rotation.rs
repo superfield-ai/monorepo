@@ -238,6 +238,16 @@ impl ServiceAdmin {
         }
     }
 
+    /// Test-only: the peer checks are skipped, to show what they prevent.
+    #[cfg(feature = "test-defeat-seal-peer-check")]
+    pub fn defeat_peer_check(socket: &Path, peer: SealPeer) -> ServiceAdmin {
+        let mut t = UnixTransport::new(socket, peer);
+        t.defeat_peer_check = true;
+        ServiceAdmin {
+            transport: Box::new(t),
+        }
+    }
+
     /// One request with no instance. Returns the numbers after the status.
     fn rpc(&self, op: u8, args: Vec<Value>) -> Result<Vec<u64>, SealError> {
         let mut req = vec![codec::uint(u64::from(op)), codec::bytes(&[0u8; 16])];

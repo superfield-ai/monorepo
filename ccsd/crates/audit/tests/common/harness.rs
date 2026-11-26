@@ -108,6 +108,11 @@ impl Drop for Stack {
 }
 
 pub fn start_sink(root: &Path, sock: &Path) -> Proc {
+    start_sink_with(root, sock, &[])
+}
+
+/// The sink with extra flags, such as the test-only `--test-stall-ms`.
+pub fn start_sink_with(root: &Path, sock: &Path, extra: &[&str]) -> Proc {
     let dir = root.join("sink");
     private(&dir);
     let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"));
@@ -117,6 +122,7 @@ pub fn start_sink(root: &Path, sock: &Path) -> Proc {
         "--socket",
         sock.to_str().unwrap(),
     ]);
+    c.args(extra);
     spawn_ready(c)
 }
 
@@ -245,6 +251,12 @@ impl Stack {
     /// stopped with it) and starts it again on the same store. A new stream
     /// epoch begins.
     pub fn restart_core(&mut self) {
+        self.stop_core();
+        self.start_core();
+    }
+
+    /// Stops `ccsd` with SIGTERM and waits for it. Its journal is then free.
+    pub fn stop_core(&mut self) {
         // SAFETY: SIGTERM to the exact pid of the child this test started.
         assert_eq!(
             unsafe { libc::kill(self.ccsd.id() as i32, libc::SIGTERM) },
@@ -252,6 +264,10 @@ impl Stack {
         );
         let _ = self.ccsd.wait();
         let _ = std::fs::remove_file(&self.sock);
+    }
+
+    /// Starts `ccsd` again on the same store, after [`Stack::stop_core`].
+    pub fn start_core(&mut self) {
         let id = self
             .log()
             .split("with store id ")

@@ -31,6 +31,7 @@ fn revoke_code(o: RevokeOutcome) -> u8 {
         RevokeOutcome::Pending => p::PROVIDER_REVOKE_PENDING,
         RevokeOutcome::Unsupported => p::PROVIDER_REVOKE_UNSUPPORTED,
         RevokeOutcome::Failed => p::PROVIDER_REVOKE_FAILED,
+        RevokeOutcome::Residual => p::PROVIDER_REVOKE_RESIDUAL,
     }
 }
 
@@ -309,6 +310,8 @@ pub fn state_name(code: u8) -> &'static str {
         6 => "complete",
         7 => "failed",
         8 => "outcome_unknown",
+        9 => "retire_exhausted",
+        10 => "retire_cleared",
         _ => "?",
     }
 }
@@ -332,6 +335,7 @@ fn provider_status_name(code: u8) -> &'static str {
         2 => "pending",
         3 => "unsupported",
         4 => "failed",
+        5 => "residual",
         _ => "?",
     }
 }

@@ -308,6 +308,7 @@ impl ProviderClient {
             RevokeOutcome::Pending => p::PROVIDER_REVOKE_PENDING,
             RevokeOutcome::Unsupported => p::PROVIDER_REVOKE_UNSUPPORTED,
             RevokeOutcome::Failed => p::PROVIDER_REVOKE_FAILED,
+            RevokeOutcome::Residual => p::PROVIDER_REVOKE_RESIDUAL,
         };
         match self.call(Message::ProviderRevokeReport {
             operation_id,

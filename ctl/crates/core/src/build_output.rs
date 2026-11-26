@@ -73,6 +73,42 @@ pub struct Line {
     pub dir: PathBuf,
     pub feature: Option<String>,
     pub outcome: Outcome,
+    /// Bytes under the dir when it was freed (or would be, on a dry run).
+    /// Zero for every other outcome.
+    pub bytes: u64,
+}
+
+/// Make every directory under `dir` (and `dir`) owner-readable, writable and
+/// searchable, so `remove_dir_all` can delete it. Cached trees such as the
+/// Go module cache and fastenv image trees are read-only. Symlinks are never
+/// followed. Returns the bytes of regular files seen.
+fn open_up_and_measure(dir: &Path, chmod: bool) -> u64 {
+    use std::os::unix::fs::PermissionsExt;
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if chmod {
+            if let Ok(m) = std::fs::symlink_metadata(&d) {
+                let mut p = m.permissions();
+                p.set_mode(p.mode() | 0o700);
+                let _ = std::fs::set_permissions(&d, p);
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if m.is_dir() {
+                stack.push(e.path());
+            } else {
+                total += m.len();
+            }
+        }
+    }
+    total
 }
 
 /// Read the ledger. A missing file is an empty ledger. A malformed line is an error.
@@ -287,6 +323,7 @@ pub fn release(
                 dir: r.dir.clone(),
                 feature: Some(r.feature.clone()),
                 outcome,
+                bytes: 0,
             })
         };
         if !r.dir.is_absolute() {
@@ -330,7 +367,13 @@ pub fn release(
             continue;
         }
         if dry_run {
-            line(Outcome::Freed);
+            let bytes = open_up_and_measure(&r.dir, false);
+            lines.push(Line {
+                dir: r.dir.clone(),
+                feature: Some(r.feature.clone()),
+                outcome: Outcome::Freed,
+                bytes,
+            });
             keep.push(r.clone());
             continue;
         }
@@ -345,8 +388,14 @@ pub fn release(
                 continue;
             }
         };
+        let bytes = open_up_and_measure(&target, true);
         match std::fs::remove_dir_all(&target) {
-            Ok(()) => line(Outcome::Freed),
+            Ok(()) => lines.push(Line {
+                dir: r.dir.clone(),
+                feature: Some(r.feature.clone()),
+                outcome: Outcome::Freed,
+                bytes,
+            }),
             Err(e) => {
                 line(Outcome::Refused(format!("remove failed: {e}")));
                 keep.push(r.clone());
@@ -360,6 +409,7 @@ pub fn release(
                 dir: d.clone(),
                 feature: None,
                 outcome: Outcome::Unowned,
+                bytes: 0,
             });
         }
     }

@@ -158,6 +158,7 @@ pub fn revoke_from_wire(code: u8) -> Result<RevokeOutcome, Refusal> {
         p::PROVIDER_REVOKE_PENDING => Ok(RevokeOutcome::Pending),
         p::PROVIDER_REVOKE_UNSUPPORTED => Ok(RevokeOutcome::Unsupported),
         p::PROVIDER_REVOKE_FAILED => Ok(RevokeOutcome::Failed),
+        p::PROVIDER_REVOKE_RESIDUAL => Ok(RevokeOutcome::Residual),
         _ => Err(bad()),
     }
 }

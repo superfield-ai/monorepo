@@ -27,7 +27,7 @@ Not proven: two UIDs, two hosts, a real object-lock store, a hardware seal, load
 
 ## Load and backlog measurements (25 November 2026)
 
-Feature `ccsd-lag-threshold-load-tests`, `crates/audit/tests/load_process.rs`. **One host measures local I/O only:** no network between core, shipper, sink and verifier, no object-lock store, one UID. The sink is a local directory with one fsync per record. Release build, 16 cores, 62 GB, ext4 on NVMe, shared with other builds, so the host load is part of each result. Advisory evidence.
+Feature `ccsd-lag-threshold-load-tests`, `crates/audit/tests/load_process.rs`. **One host measures local I/O only:** no network between core, shipper, sink and verifier, no object-lock store, one UID. The sink is a local directory with one fsync per record (replaced by batches, see "Shipping speed after the fix"). Release build, 16 cores, 62 GB, ext4 on NVMe, shared with other builds, so the host load is part of each result. Advisory evidence.
 
 **Terms.** The *receipt gap* is the longest time without an advance while records were unacknowledged, sampled every 100 ms from `AuditStatus`. It is what the 10 s alert and the 60 s denial act on. The *record age* is the longest time the oldest unacknowledged record had been waiting. No deadline acts on it. A record is one refused `SessionPrepare`. "Made" is the rate four clients reached at core's socket. "Offered 0" means as fast as they could.
 
@@ -57,6 +57,29 @@ Feature `ccsd-lag-threshold-load-tests`, `crates/audit/tests/load_process.rs`. *
 CCSD_LOAD_RECORDS=100000 CCSD_LOAD_BACKLOG=100000 \
   cargo test --release -p ccsd-audit --test load_process -- --nocapture --test-threads=1
 ```
+
+## Shipping speed after the fix (26 November 2026)
+
+Feature `ccsd-audit-shipping-keeps-pace-under-load`. The 60 s deadline, the 10 s alert and the gated operations are unchanged. Three causes were found by measurement and fixed.
+
+- **The epochs answer replayed the whole journal.** Core now keeps the stream epochs as it appends (`epoch_log` in `runtime.rs`), so `audit_epochs` and `rotate_audit_key` answer from memory. `crates/audit/tests/epochs_cost.rs` fills a stopped core's journal to 2,000 and to 100,000 records, restarts the real `ccsd`, and times the real `AuditEpochsRequest`: median 37 us and 38 us, against 4.7 ms and 235 ms with the old core (the defeat run, same host, same test).
+- **History pulls replayed the whole journal 256 records at a time.** Core now reads an earlier epoch once and serves the pulls from that read (`history_cache`, one epoch, dropped when the pull ends). An earlier epoch never changes.
+- **The sink made one file durable at a time.** The first fix (one batch per pull, `AuditSink::append_batch`) was not enough: 256 fsyncs one after another cost 256 journal commits, and the cost rose as the sink directory grew (10,000 records took 10 s at first and 55 s after 40,000). A batch is now written under temporary names, every file is fsynced at once (16 threads, so the filesystem commits them together, about 8 times faster in a scratch measurement on this host), the directory is fsynced, the files are renamed in sequence order, and the directory is fsynced again. The sink answers only after the last rename is durable. A name ending `.rec` therefore always holds durable bytes, and a kill at any point leaves a contiguous prefix. The verifier reads a batch of up to 256 objects in one round trip (`read_batch`), and still verifies every signature and every link of the chain.
+
+`crates/audit/tests/ship_process.rs` proves the durability rule with the real sink process: a sink killed between the write and the fsync (test-only `--test-stall-ms`) acknowledges nothing and publishes nothing, and the retry leaves the stream contiguous. The defeat run (test-only `--test-ack-first`, the sink answers before the batch is durable) finds acknowledged records that are not retained.
+
+Same host, release build, other tenants on the disk (the load average and the I/O pressure moved between runs). Logs are under `~/tmp/ccsd-ship-load/`.
+
+| Case | Before | After |
+| ---- | ------ | ----- |
+| 2,000 records, as fast as made | made 598/s, shipped 509/s at an idle host; made 94/s, shipped 87/s at load 16 | made 124/s, shipped 124/s, receipt gap 0.46 s (load 6.8) |
+| 100,000 records, as fast as made | made 119/s, shipped 103/s, receipt gap 6.7 s, record age 171 s (the earlier measurement above); made 132/s, shipped 119/s, gap 10.1 s, record age 119 s (after the epochs and batch fixes, before the parallel fsync) | made 159/s, shipped 159/s, receipt gap 0.47 s, record age 0.76 s, at most 83 unacknowledged, 0 refused (load 6.2) |
+| 100,000 records, 500/s offered | not run before | made 165/s, shipped 165/s, receipt gap 0.42 s, 0 refused (load 6.6) |
+| 100,002-record backlog, sink returns | 1,227 s to lift the denial (81/s) | 186 s (536/s, load 6.5). 253 s (394/s) before the parallel fsync |
+
+- **The shipper now keeps pace with whatever core makes.** The two 100,000-record runs shipped exactly as fast as core made records, with the receipt gap under 0.5 s. The 2,000-record and 100,000-record runs shipped at 124/s and 159/s, within a factor of 2.
+- **The made rate is core's own journal fsync, not shipping.** At 500/s offered the host made 165/s, so the 500/s case was not reached here. On an idle disk the 2,000-record run made 598/s. The 100,000-record run made before the parallel fsync, while the disk showed 32 to 53 percent full I/O stall from other tenants, had a receipt gap of 10.1 s, and the 500/s run of that time a gap of 32 s. The host's disk set those gaps. Whether the 500/s case holds on a quiet host is not shown.
+- **One host.** The measurement still covers local I/O only: no network, no object-lock store, one UID.
 
 ## References
 

@@ -377,6 +377,23 @@ impl Inner {
         now: u64,
         detail: [u8; 32],
     ) -> Result<(), Refusal> {
+        self.commit_vault_keyed(next, kind, action, uid, outcome, now, [0; 16], detail)
+    }
+
+    /// As [`Self::commit_vault_detail`], with the 16-byte `id` the signed audit
+    /// record carries in its id slot (a code-signing key ID, ADR 0040).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_vault_keyed(
+        &mut self,
+        next: Vault,
+        kind: u8,
+        action: AuditAction,
+        uid: u32,
+        outcome: u16,
+        now: u64,
+        id: [u8; 16],
+        detail: [u8; 32],
+    ) -> Result<(), Refusal> {
         let seal = self.seal.as_ref().ok_or(vf(VaultFault::NotInitialized))?;
         let (bytes, hash) = next.encode(seal).map_err(vf)?;
         let newp = self.cfg.dir.join(VAULT_NEW_FILE);
@@ -385,7 +402,7 @@ impl Inner {
         #[cfg(any(test, feature = "test-kill-at-step"))]
         seal_migration::crash("before_activation")?;
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
+        let meta = Meta::new(uid, action, id, epoch, outcome).with_detail(detail);
         let committed = self.commit(
             Event::VaultCommit {
                 time: now,

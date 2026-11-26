@@ -193,6 +193,11 @@ test-defeat-macos-refusal = []
 # defeat run of `tests/install_process.rs`. No binary and no default build has it.
 test-defeat-skip-install-check = []
 test-defeat-rotation-policy = []
+# Test-only. Adds `runtime::Config::unopenable_signing_key` and the `ccsd`
+# environment variable `CCSD_TEST_UNOPENABLE_SIGNING_KEY`: every code-signing
+# key entry fails to open, for `tests/signing_key_process.rs`. No binary and no
+# default build has it.
+test-unopenable-signing-key = []
 # Test-only. Adds `runtime::Config::defeat_rotation_vault_flip` and the `ccsd`
 # flag `--test-defeat-rotation-vault-flip`: activation skips the vault flip,
 # for the defeat run of `tests/rotation_process.rs`.
@@ -212,8 +217,8 @@ test-defeat-ambiguous-report = []
 # `tests/rotation_process.rs` for rotation reconcile.
 test-defeat-rotation-reconcile = []
 # Test-only. Adds the `ccsd-pg-broker` flags `--test-defeat-pg-retire-skip`,
-# `--test-defeat-pg-canary-pass` and `--test-defeat-pg-stage-reuse`, the defeat
-# runs of `tests/rotation_pg_process.rs`. No binary and no default build has them.
+# `--test-defeat-pg-terminate-skip`, `--test-defeat-pg-canary-pass` and
+# `--test-defeat-pg-stage-reuse`, the defeat runs of `tests/rotation_pg_process.rs`. No binary and no default build has them.
 test-defeat-pg-rotation = []
 # Test-only. Adds `pg_issue::Defeat`, the defeat runs of `tests/pg_issue_adapter.rs`.
 # No binary and no default build has it.
@@ -272,7 +277,7 @@ test-fixture-identity-gateway = []
 test-defeat-gateway-binding = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency

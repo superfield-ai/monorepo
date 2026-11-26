@@ -294,6 +294,9 @@ pub enum Defeat {
     /// (`relay::Defeat::RefusedProbeSpendsPair`). A job that starts listening after more probes than
     /// its health endpoint has pairs then reads unhealthy.
     RelayRefusedProbeSpendsPair,
+    /// Write each delivered file's bytes into the journaled spec, the way the daemon did before
+    /// `fastenv-journal-keeps-no-secret-file-bytes`. The scan of the specs directory then finds them.
+    JournalKeepsFileBytes,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -881,6 +884,7 @@ impl Server {
                 | Defeat::HealthyWithoutProbe
                 | Defeat::RootPidIsServer
                 | Defeat::RelayRefusedProbeSpendsPair
+                | Defeat::JournalKeepsFileBytes
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -3542,7 +3546,7 @@ impl Server {
         })
     }
 
-    fn do_remove(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
+    fn do_remove(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
         let inc = ticket
             .incarnation
             .clone()
@@ -3586,6 +3590,7 @@ impl Server {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(inc.as_str());
+        self.drop_file_store_if_last(&ticket.principal, &env.scope, &inc);
         Ok(Step {
             result: json!({"incarnation": inc.to_string()}),
             lifecycle: Some((inc, Lifecycle::Removed, None)),
@@ -4521,12 +4526,74 @@ impl Server {
             .join(format!("{}.json", hex::encode(h.finalize())))
     }
 
+    /// The directory a service's delivered file bytes live in, `<state>/secret-files/<scope hash>`.
+    /// The journaled spec holds a digest of each file, never its bytes; the bytes are here so a
+    /// restart, a replace or a watchdog recovery can deliver them with no client present. The
+    /// directory is `0700`, each file `0600`, and the directory goes when the service's last
+    /// incarnation is removed (`do_remove`).
+    fn file_store_dir(&self, principal: &str, scope: &Scope) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"secret-files");
+        h.update([0]);
+        h.update(principal.as_bytes());
+        h.update([0]);
+        h.update(scope.deployment_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(scope.service_id.as_str().as_bytes());
+        self.cfg
+            .dir
+            .join("secret-files")
+            .join(hex::encode(h.finalize()))
+    }
+
     fn write_spec(&self, principal: &str, env: &Envelope, spec: &ServiceSpec) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let path = self.spec_path(principal, env, &crate::journal::spec_digest(spec));
+        // The journaled spec keeps a digest in place of each file's bytes. The bytes go to the
+        // file store first, so a spec file never names bytes that are not stored.
+        let mut value = serde_json::to_value(spec).map_err(io::Error::other)?;
+        if !spec.files.is_empty() && self.cfg.defeat != Defeat::JournalKeepsFileBytes {
+            let store = self.file_store_dir(principal, &env.scope);
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&store)?;
+            let entries = value
+                .get_mut("files")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| io::Error::other("the spec's files are not a list"))?;
+            for (entry, f) in entries.iter_mut().zip(&spec.files) {
+                let name = hex::encode(Sha256::digest(f.content.as_bytes()));
+                let blob = store.join(&name);
+                if !blob.exists() {
+                    let tmp = store.join(format!("{name}.{}.tmp", env.request));
+                    {
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&tmp)?;
+                        file.write_all(f.content.as_bytes())?;
+                        file.sync_all()?;
+                    }
+                    std::fs::rename(&tmp, &blob)?;
+                }
+                let obj = entry
+                    .as_object_mut()
+                    .ok_or_else(|| io::Error::other("a spec file entry is not an object"))?;
+                obj.remove("content");
+                obj.insert("content_sha256".into(), Value::String(name));
+            }
+            if let Ok(d) = std::fs::File::open(&store) {
+                let _ = d.sync_all();
+            }
+        }
         // Two requests may store the same spec at once: each writes its own
         // temporary file, and the rename leaves the same bytes either way.
         let tmp = path.with_extension(format!("{}.tmp", env.request));
-        let bytes = serde_json::to_vec(spec).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec(&value).map_err(io::Error::other)?;
         {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
@@ -4539,6 +4606,53 @@ impl Server {
         Ok(())
     }
 
+    /// Put each file's bytes back from the file store. A spec stored before this change holds
+    /// `content` and has no digest to resolve. A missing blob refuses by name.
+    fn restore_file_bytes(
+        &self,
+        principal: &str,
+        env: &Envelope,
+        value: &mut Value,
+    ) -> io::Result<()> {
+        let Some(entries) = value.get_mut("files").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        let store = self.file_store_dir(principal, &env.scope);
+        for entry in entries {
+            let Some(obj) = entry.as_object_mut() else {
+                continue;
+            };
+            let Some(name) = obj.remove("content_sha256") else {
+                continue;
+            };
+            let name = name.as_str().unwrap_or_default().to_owned();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::other("a spec file digest is not a digest"));
+            }
+            let bytes = std::fs::read(store.join(&name)).map_err(|e| {
+                io::Error::other(format!(
+                    "delivered file {name} is not in the file store ({e}): the service must be created again by a client that holds it"
+                ))
+            })?;
+            let content = String::from_utf8(bytes).map_err(io::Error::other)?;
+            obj.insert("content".into(), Value::String(content));
+        }
+        Ok(())
+    }
+
+    /// Remove a service's stored file bytes once none of its incarnations is left to remove.
+    fn drop_file_store_if_last(&self, principal: &str, scope: &Scope, removing: &IncarnationId) {
+        let others = self.journal.all_incarnations().into_iter().any(|i| {
+            i.principal == principal
+                && &i.scope == scope
+                && &i.id != removing
+                && i.lifecycle != Lifecycle::Removed
+        });
+        if !others {
+            let _ = std::fs::remove_dir_all(self.file_store_dir(principal, scope));
+        }
+    }
+
     fn read_spec(&self, principal: &str, env: &Envelope, g: Generation) -> io::Result<ServiceSpec> {
         let bytes = match self.journal.spec_digest_of(principal, &env.scope, g) {
             Some(d) => match std::fs::read(self.spec_path(principal, env, &d)) {
@@ -4549,7 +4663,9 @@ impl Server {
             },
             None => std::fs::read(self.legacy_spec_path(principal, env, g))?,
         };
-        let spec: ServiceSpec = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let mut value: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        self.restore_file_bytes(principal, env, &mut value)?;
+        let spec: ServiceSpec = serde_json::from_value(value).map_err(io::Error::other)?;
         // The spec that comes back must be the one the generation was
         // allocated for, or the journal and the store disagree and nothing runs.
         match self.journal.spec_digest_of(principal, &env.scope, g) {
