@@ -146,6 +146,7 @@ fn wire_spec(spec: &AppSpec) -> ServiceSpec {
                 name: v.name.clone(),
                 path: v.path.clone(),
                 read_only: false,
+                before_service: None,
             })
             .collect(),
         files: Vec::new(),

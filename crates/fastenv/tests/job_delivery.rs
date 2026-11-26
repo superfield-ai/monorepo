@@ -564,6 +564,7 @@ fn an_env_or_file_entry_that_cannot_be_delivered_as_asked_is_refused_by_field() 
                     name: "data".into(),
                     path: "/data".into(),
                     read_only: true,
+                    before_service: None,
                 });
                 s.files.push(file("/data/x", None));
                 s

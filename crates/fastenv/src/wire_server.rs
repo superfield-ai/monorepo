@@ -132,7 +132,7 @@ use crate::launcher::barrier::{
 };
 use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
-use crate::quota::volume::{Access, JournalLiveness, Life, Liveness, Volumes};
+use crate::quota::volume::{Access, HandOver, JournalLiveness, Life, Liveness, Volumes};
 use crate::recovery::{self, Adopted, ProcessProbe, Report};
 use crate::relay::{self, Readiness};
 use crate::reservations::{
@@ -3736,8 +3736,26 @@ impl Server {
                     Some("volumes"),
                 ));
             };
-            let token = vols
-                .attach(
+            let token = match &m.before_service {
+                // The setup-job hand-over: the writer is this job, and the volume stays the
+                // service's. It detaches with the job, as every writer does.
+                Some(service) if access == Access::ExclusiveWrite => {
+                    let deployment = ticket.scope.deployment_id.as_str();
+                    let live = || self.live_incarnation_of(&ticket.principal, deployment, service);
+                    vols.attach_hand_over(
+                        &ticket.principal,
+                        &scope,
+                        &m.name,
+                        inc.as_str(),
+                        rec.generation,
+                        &life,
+                        &HandOver {
+                            service_scope: &format!("{deployment}/{service}"),
+                            service_live: &live,
+                        },
+                    )
+                }
+                _ => vols.attach(
                     &ticket.principal,
                     &scope,
                     &m.name,
@@ -3745,8 +3763,9 @@ impl Server {
                     access,
                     rec.generation,
                     &life,
-                )
-                .map_err(|e| e.refusal())?;
+                ),
+            }
+            .map_err(|e| e.refusal())?;
             self.volume_grants
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -3772,6 +3791,29 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// An incarnation of the service that is not proven ended. A `Failed` one that still holds a
+    /// volume is caught by the volume's own attachment.
+    fn live_incarnation_of(
+        &self,
+        principal: &str,
+        deployment: &str,
+        service: &str,
+    ) -> Option<String> {
+        self.journal
+            .all_incarnations()
+            .into_iter()
+            .find(|v| {
+                v.principal == principal
+                    && v.scope.deployment_id.as_str() == deployment
+                    && v.scope.service_id.as_str() == service
+                    && !matches!(
+                        v.lifecycle,
+                        Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                    )
+            })
+            .map(|v| v.id.to_string())
     }
 
     // ---- the root pid -----------------------------------------------------------

@@ -827,16 +827,19 @@ impl NativeJobs {
                     name: m.volume.clone(),
                     path: m.path.clone(),
                     read_only: true,
+                    before_service: None,
                 })
                 .chain(job.output_mount.iter().map(|m| VolumeMount {
                     name: m.volume.clone(),
                     path: m.path.clone(),
                     read_only: false,
+                    before_service: None,
                 }))
                 .chain(job.broker_mount.iter().map(|m| VolumeMount {
                     name: m.volume.clone(),
                     path: m.path.clone(),
                     read_only: self.broker_read_only(),
+                    before_service: None,
                 }))
                 .collect(),
             files: Vec::new(),

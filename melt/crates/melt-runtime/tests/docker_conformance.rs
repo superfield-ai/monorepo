@@ -211,6 +211,7 @@ fn verify_app_fixture_on_real_engine(h: &DockerHarness) {
             name: vol_name,
             path: "/data".into(),
             read_only: false,
+            before_service: None,
         }],
         files: vec![FileMount {
             path: "/etc/app.conf".into(),

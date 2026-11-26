@@ -242,6 +242,13 @@ pub struct VolumeMount {
     pub path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// The setup-job hand-over: the service, in the job's own deployment, that owns this volume and
+    /// that this job ends before. The job writes the volume only while that service has no live
+    /// incarnation (`quota::volume::Volumes::attach_hand_over`). Only a writable mount of a bounded
+    /// job (`limits.wall_clock_secs`) names one. Absent from the encoding when unset, so a spec
+    /// that does not ask has the digest it always had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_service: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -952,6 +959,25 @@ impl Capabilities {
             }
         }
         self.admit_exposure(spec)?;
+        for m in &spec.volumes {
+            let Some(service) = &m.before_service else {
+                continue;
+            };
+            let why = if ServiceId::parse(service).is_err() {
+                "it does not name a service of this deployment"
+            } else if m.read_only {
+                "only a writable mount is handed over; drop it from a read-only mount"
+            } else if spec.limits.wall_clock_secs.unwrap_or(0) == 0 {
+                "only a job writes a volume before its service starts, and a job declares limits.wall_clock_secs"
+            } else {
+                continue;
+            };
+            return Err(Refusal::new(
+                "volumes.before_service",
+                &format!("{}: {service:?}: {why}", m.name),
+                None,
+            ));
+        }
         if spec.limits.disk_bytes.is_some() && self.disk.is_none() {
             return Err(Refusal::new(
                 "limits.disk_bytes",

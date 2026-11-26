@@ -43,11 +43,13 @@ fn two_entries_mapped(spec: &WireSpec) -> Result<(), String> {
             name: "pg-api".into(),
             path: "/run/melt-db/pg-api".into(),
             read_only: true,
+            before_service: None,
         },
         VolumeMount {
             name: "pg-api-audit".into(),
             path: "/run/melt-db/pg-api-audit".into(),
             read_only: true,
+            before_service: None,
         },
     ];
     if spec.volumes != want {
@@ -117,7 +119,8 @@ fn a_native_api_with_two_broker_entries_mounts_each_volume_read_only_with_the_br
         vec![VolumeMount {
             name: "pg-api".into(),
             path: "/run/melt-db/pg-api".into(),
-            read_only: true
+            read_only: true,
+            before_service: None,
         }]
     );
     assert_eq!(
@@ -125,7 +128,8 @@ fn a_native_api_with_two_broker_entries_mounts_each_volume_read_only_with_the_br
         vec![VolumeMount {
             name: "pg-seed".into(),
             path: "/run/melt-db/pg-seed".into(),
-            read_only: true
+            read_only: true,
+            before_service: None,
         }]
     );
     assert_eq!(d.jobs[0].spec.env["MELT_DB_USER"], "postgres");

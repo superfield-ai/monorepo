@@ -4944,6 +4944,7 @@ mod tests {
                     name: volume.into(),
                     path: path.clone(),
                     read_only: true,
+                    before_service: None,
                 }]
             );
             assert_eq!(spec.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
