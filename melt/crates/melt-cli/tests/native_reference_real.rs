@@ -1601,7 +1601,7 @@ fn step_stop(run: &mut Run) -> Step {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // `melt deploy stop` ends the scheduler loop alone. The log says what it leaves for the cleanup.
+    // `melt deploy stop` leaves workloads running. The log says what it leaves for the cleanup.
     let cfg = run.cfg.clone().ok_or("no server config")?;
     let placement =
         placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)

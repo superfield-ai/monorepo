@@ -801,7 +801,7 @@ The order an operator follows differs from "Operator order for a new host" in th
 - `initdb` runs with trust authentication. Between the two deploys the run sends Postgres the SCRAM verifier of the password CCSD holds, and requires SCRAM from then on. It does not use `scram_verifier`.
 - The data volume and the broker volumes are registered for the deploy principal. The lease volume is registered for the scheduler's principal ("Replica credentials").
 
-`melt deploy stop` ends the scheduler loop and exits 0. It leaves the unscaled services, the replicas and the brokers running, as "Worker scaling" states. The run logs what is left, and its cleanup step ends those processes through the server's cgroup, then asserts that no process of the run, no server cgroup and no listening broker remains. `melt deploy stop` does not do that. Feature `melt-deploy-stop-ends-every-native-workload` covers making `stop` end everything.
+`melt deploy stop` ends the scheduler loop and each `pg_rotation` entry's session supervisor and broker, and exits 0. It leaves running the unscaled services, the replicas, the administrator's broker and the servers (`melt registry serve`, `fastenv serve`, `fastenv watchdog` and `ccsd`). The run logs what is left. Its cleanup step ends the administrator's broker, `ccsd` and the servers, ends the jobs through the server's cgroup, then asserts that no process of the run, no server cgroup and no listening broker remains. `melt deploy stop` does not do that. Feature `melt-deploy-stop-ends-every-native-workload` covers making `stop` end everything.
 
 | Request | Outcome | Evidence |
 | --- | --- | --- |
