@@ -46,7 +46,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1338,6 +1338,113 @@ fn a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses() {
     assert_eq!(client_recv(&a, Duration::from_millis(200)), None);
 }
 
+/// Send `packet` from a client whose flow has ended until its one pair takes it. The agent gives the
+/// pair back only when it answers the end frame, and a packet that arrives before that is counted
+/// `flows-busy`: every send is delivered or counted, never both and never neither.
+fn send_to_a_new_flow(r: &Inbound, server: &UdpPeer, c: &UdpSocket, packet: &[u8]) {
+    let seen = server.packets().len();
+    wait_until("the next flow to carry the packet", || {
+        let busy = r.dropped(relay::FLOWS_BUSY);
+        c.send_to(packet, r.to).unwrap();
+        wait_until("the packet to be carried or counted", || {
+            server.packets().len() > seen || r.dropped(relay::FLOWS_BUSY) > busy
+        });
+        server.packets().len() > seen
+    });
+}
+
+/// A flow expires while its client still sends, and the next packet follows the rule for the reason.
+/// After `flow-idle` the client's next packet opens a new flow, with a job socket of its own. After
+/// the grant's lease (`flow-expired`) every later packet is dropped, counted `flow-expired` and
+/// never reaches the job. In both, a reply the job sends to the old flow reaches nobody.
+#[test]
+fn an_expired_flow_is_ended_and_the_next_packet_follows_the_rule() {
+    // Idle: one pair, so the new flow takes the pair the old one held.
+    let server = UdpPeer::start(false);
+    let idle = Bounds {
+        idle_timeout_ms: 1_000,
+        ..WIDE
+    };
+    let r = Inbound::start(
+        "in-idle-expiry",
+        ingress_decl("in", server.addr.port(), 1, &idle),
+        Opts::default(),
+    );
+    let client = host_client();
+    client.send_to(b"first", r.to).unwrap();
+    assert!(server.wait_for(1, Duration::from_secs(5)));
+    let old = server.senders()[0];
+    wait_until("the idle flow to end", || r.ended(relay::FLOW_IDLE) == 1);
+    assert_eq!((r.stats().live, r.pairs.relay.live_pairs()), (0, 0));
+    server.sock.send_to(b"late-before", old).unwrap();
+    assert_eq!(client_recv(&client, Duration::from_millis(200)), None);
+
+    send_to_a_new_flow(&r, &server, &client, b"second");
+    assert_eq!(
+        server.packets(),
+        vec![b"first".to_vec(), b"second".to_vec()]
+    );
+    let new = server.senders()[1];
+    assert_ne!(old, new, "the next flow has its own socket");
+    assert_eq!(r.stats().opened, 2);
+    // The old flow's reply goes first, so it would arrive first if it were carried.
+    server.sock.send_to(b"late-after", old).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    server.sock.send_to(b"for-the-new-flow", new).unwrap();
+    assert_eq!(
+        client_recv(&client, Duration::from_secs(5)),
+        Some((b"for-the-new-flow".to_vec(), r.to))
+    );
+    assert_eq!(client_recv(&client, Duration::from_millis(200)), None);
+    drop(r);
+
+    // Lease: the grant expires under a client that never stops sending.
+    let server = UdpPeer::start(false);
+    let r = Inbound::start(
+        "in-lease-expiry",
+        ingress_decl("in", server.addr.port(), 2, &WIDE),
+        Opts {
+            ttl_ms: 3_000,
+            ..Opts::default()
+        },
+    );
+    let client = host_client();
+    client.send_to(b"in-lease", r.to).unwrap();
+    assert!(server.wait_for(1, Duration::from_secs(5)));
+    let old = server.senders()[0];
+    server.sock.send_to(b"in-lease-reply", old).unwrap();
+    assert_eq!(
+        client_recv(&client, Duration::from_secs(5)),
+        Some((b"in-lease-reply".to_vec(), r.to))
+    );
+    wait_until("the lease to end the flow", || {
+        client.send_to(b"still-sending", r.to).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        r.ended(relay::FLOW_EXPIRED) == 1
+    });
+    // Let the packets sent around the expiry be handled before counting the next ones.
+    std::thread::sleep(Duration::from_millis(200));
+    let dropped = r.dropped(relay::FLOW_EXPIRED);
+    // The old client, and one that never had a flow although a pair is free.
+    let newcomer = host_client();
+    for c in [&client, &newcomer] {
+        c.send_to(b"after-lease", r.to).unwrap();
+    }
+    wait_until("both later packets to be counted", || {
+        r.dropped(relay::FLOW_EXPIRED) >= dropped + 2
+    });
+    assert_eq!(r.dropped(relay::FLOW_EXPIRED), dropped + 2);
+    server.sock.send_to(b"late-after-lease", old).unwrap();
+    for c in [&client, &newcomer] {
+        assert_eq!(client_recv(c, Duration::from_millis(200)), None);
+    }
+    assert!(!server.packets().iter().any(|p| p == b"after-lease"));
+    assert_eq!(distinct(&server.senders()), BTreeSet::from([old]));
+    let st = r.stats();
+    assert_eq!((st.opened, st.live), (1, 0), "{st:?}");
+    assert_eq!(r.ended(relay::FLOW_IDLE), 0);
+}
+
 /// Revocation ends every live flow, and the next packet from any client, old or new, is dropped,
 /// counted `flow-revoked` and never reaches the job.
 #[test]
@@ -1492,10 +1599,11 @@ fn a_gone_agent_ends_its_inbound_flow_as_job_closed() {
 
 // ---- datagram ingress: the launcher feature ------------------------------------
 
-/// A launcher that answers only the question the capability report and a create ask. Nothing here
-/// prepares a job.
+/// A launcher that answers whether it serves the class, as the test says at that moment, and counts
+/// every job it is asked to start. It starts none.
 struct FeatureLauncher {
-    serves: bool,
+    serves: Arc<AtomicBool>,
+    prepared: Arc<AtomicU64>,
 }
 
 impl fastenv::launcher::barrier::HoldLauncher for FeatureLauncher {
@@ -1510,17 +1618,29 @@ impl fastenv::launcher::barrier::HoldLauncher for FeatureLauncher {
         _argv: &[String],
         _barrier: OwnedFd,
     ) -> std::io::Result<fastenv::launcher::barrier::Held> {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
         Err(std::io::Error::other("this launcher starts no job"))
     }
+    fn prepare_relayed(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        _job_ends: Vec<OwnedFd>,
+        _agent: &AgentSpec,
+    ) -> std::io::Result<fastenv::launcher::barrier::Held> {
+        self.prepare(argv, barrier)
+    }
     fn serves_datagram_ingress(&self) -> bool {
-        self.serves
+        self.serves.load(Ordering::SeqCst)
     }
 }
 
 /// A server whose launcher does not list `relay-datagram-ingress` advertises no such endpoint and
-/// refuses a spec that names one as unsupported, by name. A launcher that lists it is advertised.
+/// refuses a `create` and a `replace` that name one as unsupported, by name. A `prepare` of a spec
+/// created while the launcher listed it is refused the same way once it no longer does. No job is
+/// started in any of these. A launcher that lists it is advertised and is asked to start the job.
 #[test]
-fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported() {
+fn a_launcher_without_datagram_ingress_is_refused_by_name() {
     use fastenv::backend::Mutation;
     use fastenv::socket_grant::{Enrollment, Grant, Peer};
     use fastenv::wire_server;
@@ -1530,7 +1650,9 @@ fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsup
         .split_whitespace()
         .any(|f| f == "relay-datagram-ingress"));
     let boot = fastenv::launcher::barrier::host_boot_id().unwrap();
-    for serves in [false, true] {
+    for listed in [false, true] {
+        let serves = Arc::new(AtomicBool::new(listed));
+        let prepared = Arc::new(AtomicU64::new(0));
         let tmp = tmpdir("feature");
         let dir = tmp.path();
         let host = fastenv::wire_server::fixture::Host::new(&dir.join("host")).expect("host");
@@ -1545,13 +1667,16 @@ fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsup
         ));
         let server = wire_server::Server::open(
             cfg,
-            Arc::new(FeatureLauncher { serves }),
+            Arc::new(FeatureLauncher {
+                serves: Arc::clone(&serves),
+                prepared: Arc::clone(&prepared),
+            }),
             Box::new(host.probe()),
         )
         .expect("open the server");
         assert_eq!(
             server.capabilities().ingress_endpoints,
-            if serves {
+            if listed {
                 vec!["queue-in".to_owned()]
             } else {
                 Vec::new()
@@ -1576,7 +1701,7 @@ fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsup
         let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
         let digest = format!("sha256:{}", "d".repeat(64));
         let grant = Grant {
-            ops: set(&["capabilities", "create"]),
+            ops: set(&["capabilities", "create", "replace", "prepare"]),
             deployments: set(&["shop"]),
             services: set(&["queue"]),
             images: set(&[&digest]),
@@ -1610,30 +1735,50 @@ fn a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsup
             let _ = serving.serve(listener);
         });
         let spec = wire_spec(&digest, &["/bin/true"], &[], &["queue-in"]);
-        let create = serde_json::json!({
-            "protocol": 1,
-            "session": "00000000-0000-4000-8000-000000000001",
-            "request": "00000000-0000-4000-8000-000000000002",
-            "scope": {"deployment_id": "shop", "service_id": "queue"},
-            "body": serde_json::to_value(Mutation::Create { spec }).unwrap(),
-            "token": token.token.expose(),
-        });
-        let stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
-        let mut w = stream.try_clone().unwrap();
-        writeln!(w, "{create}").unwrap();
-        let mut line = String::new();
-        BufReader::new(stream)
-            .read_line(&mut line)
-            .expect("a reply");
-        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if serves {
-            assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
-        } else {
+        // One request on a connection of its own, and its reply.
+        let ask = |n: u32, generation: Option<u64>, body: Mutation| -> serde_json::Value {
+            let request = serde_json::json!({
+                "protocol": 1,
+                "session": "00000000-0000-4000-8000-000000000001",
+                "request": format!("00000000-0000-4000-8000-{n:012}"),
+                "scope": {"deployment_id": "shop", "service_id": "queue"},
+                "expected_generation": generation,
+                "body": serde_json::to_value(body).unwrap(),
+                "token": token.token.expose(),
+            });
+            let stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
+            let mut w = stream.try_clone().unwrap();
+            writeln!(w, "{request}").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream)
+                .read_line(&mut line)
+                .expect("a reply");
+            serde_json::from_str(&line).unwrap()
+        };
+        let unsupported =
+            "endpoint \"queue-in\" is unsupported: it is a datagram_ingress endpoint \
+                           and launcher feature-launcher does not list relay-datagram-ingress";
+        let refused_by_name = |reply: serde_json::Value| {
             let r = &reply["error"]["refusal"];
             assert_eq!(r["field"], "network.ingress", "{reply}");
             assert_eq!(r["missing_capability"], "relay-datagram-ingress", "{reply}");
-            let why = r["reason"].as_str().unwrap_or_default();
-            assert!(why.contains("\"queue-in\" is unsupported"), "{reply}");
+            assert_eq!(r["reason"], unsupported, "{reply}");
+        };
+        let create = ask(1, None, Mutation::Create { spec: spec.clone() });
+        if listed {
+            assert_eq!(create["ok"], serde_json::json!(true), "{create}");
+            // The installed launcher changes under the created spec.
+            serves.store(false, Ordering::SeqCst);
+            refused_by_name(ask(2, Some(1), Mutation::Prepare));
+            assert_eq!(prepared.load(Ordering::SeqCst), 0);
+            // The control: with the feature listed, the same spec reaches the launcher.
+            serves.store(true, Ordering::SeqCst);
+            let reply = ask(3, Some(1), Mutation::Prepare);
+            assert_eq!(prepared.load(Ordering::SeqCst), 1, "{reply}");
+        } else {
+            refused_by_name(create);
+            refused_by_name(ask(4, None, Mutation::Replace { spec }));
+            assert_eq!(prepared.load(Ordering::SeqCst), 0);
         }
     }
 }

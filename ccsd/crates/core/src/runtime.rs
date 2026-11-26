@@ -10,16 +10,19 @@
 //! Rules this module enforces, all fail closed:
 //!
 //! * No state change is acknowledged before its journal record (state event
-//!   plus signed audit) is fsynced. A failed write changes nothing. The broker
-//!   calls (a database connection's authorization and reauthorization, a proxy
-//!   stream's reauthorization, a session renewal) write their record under the
-//!   state lock and wait for its fsync after they let the lock go, so their
-//!   fsyncs are shared and never serialize the lock (group commit,
+//!   plus signed audit) is fsynced. A failed write changes nothing. The
+//!   frequent calls (session prepare, bind, use and renewal, a database
+//!   connection's authorization and reauthorization, a proxy request's
+//!   authorization and a stream's reauthorization, and the audit shipper's
+//!   epochs, pull, receipt, acknowledgement and status) write their records
+//!   under the state lock and wait for the fsync after they let the lock go, so
+//!   their fsyncs are shared and never serialize the lock (group commit,
 //!   [`journal::Durability`]). Such a call answers only after every record it
 //!   wrote or saw is durable. Every other call makes what it sees durable
 //!   before it reads, and fsyncs its own record under the lock. A failed fsync
-//!   stops the runtime (`Stopped`): the records it applied are not durable, so
-//!   nothing more is granted and the restart is unclean.
+//!   stops the runtime (`Stopped`): every call of the failed group is
+//!   `Unavailable`, the records they applied are not durable, so nothing more
+//!   is granted and the restart is unclean.
 //! * A denial begins as an in-memory `emergency_stop`, takes effect at once,
 //!   and is acknowledged durable only after the latch slot is fsynced. If the
 //!   latch cannot be written the runtime enters `Stopped`, refuses every grant,
@@ -979,8 +982,8 @@ struct Inner {
     journal: Journal,
     /// The key stores that hold this store's code-signing keys (ADR 0040).
     key_stores: Vec<KeyStore>,
-    /// Set while a broker call holds the lock ([`Runtime::deferred`]): its
-    /// records are written, and made durable after the lock is let go.
+    /// Set while a group-commit call holds the lock ([`Runtime::deferred`]):
+    /// its records are written, and made durable after the lock is let go.
     defer_sync: bool,
     latch: Option<Latch>,
     state: State,
@@ -1656,11 +1659,11 @@ impl Runtime {
         self.lock_state()
     }
 
-    /// Runs a broker call: `f` under the state lock with its journal records
-    /// written but not fsynced, then, with the lock let go, a wait until every
-    /// record written by then is durable, the records `f` saw among them. Its
-    /// answer, a grant or a refusal, is returned only after that. Callers that
-    /// wait at the same time share one fsync. A failed fsync stops the
+    /// Runs a group-commit call: `f` under the state lock with its journal
+    /// records written but not fsynced, then, with the lock let go, a wait
+    /// until every record written by then is durable, the records `f` saw among
+    /// them. Its answer, a grant or a refusal, is returned only after that.
+    /// Callers that wait at the same time share one fsync. A failed fsync stops the
     /// runtime and the call is `Unavailable`.
     fn deferred<T>(
         &self,
@@ -1697,7 +1700,16 @@ impl Runtime {
         }
         drop(g);
         let sync_at = Instant::now();
-        if self.durable.wait(end).is_err() {
+        #[cfg(feature = "test-journal-group-hooks")]
+        if self.durable.ack_first() {
+            // Defeat run: the answer goes out while the group still fsyncs.
+            let durable = Arc::clone(&self.durable);
+            std::thread::spawn(move || {
+                let _ = durable.wait_group(end);
+            });
+            return (out, checks, std::time::Duration::ZERO);
+        }
+        if self.durable.wait_group(end).is_err() {
             if let Ok(mut g) = self.lock_state() {
                 g.settle();
             }
@@ -1853,109 +1865,113 @@ impl Runtime {
         ids: SessionIds,
         mut request: policy::Request,
     ) -> Result<[u8; 16], Refusal> {
-        let mut g = self.guard()?;
-        g.require_normal()?;
-        if let Err(r) = g.audit_gate() {
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
-        }
-        let now = g.now()?;
-        // The authenticated UID is the principal. The body never chooses it.
-        request.uid = uid;
-        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let id = random16()?;
-        if g.is_denied(&Scope::Principal(uid)) || g.is_denied(&Scope::Store) {
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Denied);
-        }
-        let Some(policy) = g.policy.as_ref() else {
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::NoPolicy);
-        };
-        if let Err(d) = policy.evaluate(&request) {
-            return g.refuse(
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            g.require_normal()?;
+            if let Err(r) = g.audit_gate() {
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
+            }
+            let now = g.now()?;
+            // The authenticated UID is the principal. The body never chooses it.
+            request.uid = uid;
+            let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+            let id = random16()?;
+            if g.is_denied(&Scope::Principal(uid)) || g.is_denied(&Scope::Store) {
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Denied);
+            }
+            let Some(policy) = g.policy.as_ref() else {
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::NoPolicy);
+            };
+            if let Err(d) = policy.evaluate(&request) {
+                return g.refuse(
+                    uid,
+                    AuditAction::SessionPrepare,
+                    [0; 16],
+                    Refusal::Policy(d),
+                );
+            }
+            if request.local_lifetime_secs > SESSION_MAX_LIFETIME_SECS {
+                let r = Refusal::Policy(Denial::LocalLifetime);
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
+            }
+            if ids.digest == [0; 32] {
+                let r = Refusal::BindingMismatch;
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
+            }
+            if ids.job_deadline.is_some_and(|d| d <= now) {
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Expired);
+            }
+            if g.nonces.contains(&ids.nonce) || g.sessions.contains_key(&id) {
+                return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Replay);
+            }
+            if g.sessions.len() >= MAX_SESSIONS {
+                return Err(Refusal::Unavailable);
+            }
+            let rec = SessionRecord {
+                id,
                 uid,
-                AuditAction::SessionPrepare,
-                [0; 16],
-                Refusal::Policy(d),
+                service_id: ids.service_id,
+                incarnation_id: ids.incarnation_id,
+                nonce: ids.nonce,
+                policy_epoch: epoch,
+                created: now,
+                expiry: ids
+                    .job_deadline
+                    .unwrap_or(u64::MAX)
+                    .min(now + request.local_lifetime_secs),
+                provider_credential: false,
+                digest: ids.digest,
+                job_deadline: ids.job_deadline.unwrap_or(0),
+                window_secs: request.local_lifetime_secs,
+            };
+            let meta = Meta::new(uid, AuditAction::SessionPrepare, id, epoch, OUTCOME_ALLOWED);
+            g.commit(Event::SessionPrepared(rec.clone()), Some(meta))?;
+            g.nonces.insert(rec.nonce);
+            g.sessions.insert(
+                id,
+                Session {
+                    renewed_at: rec.created,
+                    rec,
+                    status: Status::Prepared,
+                },
             );
-        }
-        if request.local_lifetime_secs > SESSION_MAX_LIFETIME_SECS {
-            let r = Refusal::Policy(Denial::LocalLifetime);
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
-        }
-        if ids.digest == [0; 32] {
-            let r = Refusal::BindingMismatch;
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
-        }
-        if ids.job_deadline.is_some_and(|d| d <= now) {
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Expired);
-        }
-        if g.nonces.contains(&ids.nonce) || g.sessions.contains_key(&id) {
-            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Replay);
-        }
-        if g.sessions.len() >= MAX_SESSIONS {
-            return Err(Refusal::Unavailable);
-        }
-        let rec = SessionRecord {
-            id,
-            uid,
-            service_id: ids.service_id,
-            incarnation_id: ids.incarnation_id,
-            nonce: ids.nonce,
-            policy_epoch: epoch,
-            created: now,
-            expiry: ids
-                .job_deadline
-                .unwrap_or(u64::MAX)
-                .min(now + request.local_lifetime_secs),
-            provider_credential: false,
-            digest: ids.digest,
-            job_deadline: ids.job_deadline.unwrap_or(0),
-            window_secs: request.local_lifetime_secs,
-        };
-        let meta = Meta::new(uid, AuditAction::SessionPrepare, id, epoch, OUTCOME_ALLOWED);
-        g.commit(Event::SessionPrepared(rec.clone()), Some(meta))?;
-        g.nonces.insert(rec.nonce);
-        g.sessions.insert(
-            id,
-            Session {
-                renewed_at: rec.created,
-                rec,
-                status: Status::Prepared,
-            },
-        );
-        Ok(id)
+            Ok(id)
+        })
     }
 
     /// Step 5: bind the session to the observed incarnation. Single use.
     pub fn bind_session(&self, uid: u32, id: [u8; 16], ev: Evidence) -> Result<(), Refusal> {
-        let mut g = self.guard()?;
-        if let Err(r) = g.audit_gate() {
-            return g.refuse(uid, AuditAction::SessionBind, id, r);
-        }
-        let now = g.check_session(uid, &id, AuditAction::SessionBind)?;
-        let s = &g.sessions[&id];
-        let fail = if s.status != Status::Prepared {
-            Some(Refusal::Replay)
-        } else if ev.nonce != s.rec.nonce || ev.incarnation_id != s.rec.incarnation_id {
-            Some(Refusal::IncarnationMismatch)
-        } else if ev.service_id != s.rec.service_id || ev.digest != s.rec.digest {
-            Some(Refusal::BindingMismatch)
-        } else if !fresh(now, ev.observed_at) {
-            Some(Refusal::StaleLiveness)
-        } else {
-            // Activation is what a required monitored source gates: a session
-            // that is not bound grants nothing, and one that is bound is the
-            // credentialed work ADR 0006 refuses to start while monitoring is
-            // lost.
-            g.source_gate(now).err()
-        };
-        if let Some(r) = fail {
-            return g.refuse(uid, AuditAction::SessionBind, id, r);
-        }
-        let epoch = s.rec.policy_epoch;
-        let meta = Meta::new(uid, AuditAction::SessionBind, id, epoch, OUTCOME_ALLOWED);
-        g.commit(Event::SessionBound { id, time: now }, Some(meta))?;
-        g.sessions.get_mut(&id).expect("checked").status = Status::Bound;
-        Ok(())
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            if let Err(r) = g.audit_gate() {
+                return g.refuse(uid, AuditAction::SessionBind, id, r);
+            }
+            let now = g.check_session(uid, &id, AuditAction::SessionBind)?;
+            let s = &g.sessions[&id];
+            let fail = if s.status != Status::Prepared {
+                Some(Refusal::Replay)
+            } else if ev.nonce != s.rec.nonce || ev.incarnation_id != s.rec.incarnation_id {
+                Some(Refusal::IncarnationMismatch)
+            } else if ev.service_id != s.rec.service_id || ev.digest != s.rec.digest {
+                Some(Refusal::BindingMismatch)
+            } else if !fresh(now, ev.observed_at) {
+                Some(Refusal::StaleLiveness)
+            } else {
+                // Activation is what a required monitored source gates: a session
+                // that is not bound grants nothing, and one that is bound is the
+                // credentialed work ADR 0006 refuses to start while monitoring is
+                // lost.
+                g.source_gate(now).err()
+            };
+            if let Some(r) = fail {
+                return g.refuse(uid, AuditAction::SessionBind, id, r);
+            }
+            let epoch = s.rec.policy_epoch;
+            let meta = Meta::new(uid, AuditAction::SessionBind, id, epoch, OUTCOME_ALLOWED);
+            g.commit(Event::SessionBound { id, time: now }, Some(meta))?;
+            g.sessions.get_mut(&id).expect("checked").status = Status::Bound;
+            Ok(())
+        })
     }
 
     /// Authorizes one use of a bound session. The audit record is durable
@@ -1966,39 +1982,41 @@ impl Runtime {
         id: [u8; 16],
         live: Liveness,
     ) -> Result<Authorization, Refusal> {
-        let mut g = self.guard()?;
-        if let Err(r) = g.audit_gate() {
-            return g.refuse(uid, AuditAction::SessionUse, id, r);
-        }
-        let now = g.check_session(uid, &id, AuditAction::SessionUse)?;
-        let s = &g.sessions[&id];
-        let fail = if s.status != Status::Bound {
-            Some(Refusal::Replay)
-        } else if live.incarnation_id != s.rec.incarnation_id {
-            Some(Refusal::IncarnationMismatch)
-        } else if !fresh(now, live.observed_at) {
-            Some(Refusal::StaleLiveness)
-        } else {
-            // Ongoing credential authorization stops with monitoring, too.
-            g.source_gate(now).err()
-        };
-        if let Some(r) = fail {
-            return g.refuse(uid, AuditAction::SessionUse, id, r);
-        }
-        let out = Authorization {
-            session_id: id,
-            expires_at: s.rec.expiry,
-            policy_epoch: s.rec.policy_epoch,
-        };
-        let meta = Meta::new(
-            uid,
-            AuditAction::SessionUse,
-            id,
-            out.policy_epoch,
-            OUTCOME_ALLOWED,
-        );
-        g.commit(Event::AuditOnly { time: now }, Some(meta))?;
-        Ok(out)
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            if let Err(r) = g.audit_gate() {
+                return g.refuse(uid, AuditAction::SessionUse, id, r);
+            }
+            let now = g.check_session(uid, &id, AuditAction::SessionUse)?;
+            let s = &g.sessions[&id];
+            let fail = if s.status != Status::Bound {
+                Some(Refusal::Replay)
+            } else if live.incarnation_id != s.rec.incarnation_id {
+                Some(Refusal::IncarnationMismatch)
+            } else if !fresh(now, live.observed_at) {
+                Some(Refusal::StaleLiveness)
+            } else {
+                // Ongoing credential authorization stops with monitoring, too.
+                g.source_gate(now).err()
+            };
+            if let Some(r) = fail {
+                return g.refuse(uid, AuditAction::SessionUse, id, r);
+            }
+            let out = Authorization {
+                session_id: id,
+                expires_at: s.rec.expiry,
+                policy_epoch: s.rec.policy_epoch,
+            };
+            let meta = Meta::new(
+                uid,
+                AuditAction::SessionUse,
+                id,
+                out.policy_epoch,
+                OUTCOME_ALLOWED,
+            );
+            g.commit(Event::AuditOnly { time: now }, Some(meta))?;
+            Ok(out)
+        })
     }
 
     /// Extends a bound session's local deadline (chapter 7 "Liveness, expiry,
@@ -2122,6 +2140,10 @@ impl Runtime {
     /// provider, which is `Confirmed` only on a broker's confirmed revocation.
     pub fn session_view(&self, uid: u32, id: [u8; 16]) -> Result<SessionView, Refusal> {
         let g = self.guard()?;
+        // After a failed fsync the sessions in memory may not be durable.
+        if g.journal.durability().failed() {
+            return Err(Refusal::Unavailable);
+        }
         let s = match g.sessions.get(&id) {
             Some(s) if s.rec.uid == uid => s,
             _ => return Err(Refusal::UnknownSession),
@@ -2758,3 +2780,7 @@ mod receipt_ops_tests;
 #[cfg(test)]
 #[path = "audit_gate_tests.rs"]
 mod audit_gate_tests;
+
+#[cfg(test)]
+#[path = "journal_group_tests.rs"]
+mod journal_group_tests;

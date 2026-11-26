@@ -81,6 +81,22 @@ Same host, release build, other tenants on the disk (the load average and the I/
 - **The made rate is core's own journal fsync, not shipping.** At 500/s offered the host made 165/s, so the 500/s case was not reached here. On an idle disk the 2,000-record run made 598/s. The 100,000-record run made before the parallel fsync, while the disk showed 32 to 53 percent full I/O stall from other tenants, had a receipt gap of 10.1 s, and the 500/s run of that time a gap of 32 s. The host's disk set those gaps. Whether the 500/s case holds on a quiet host is not shown.
 - **One host.** The measurement still covers local I/O only: no network, no object-lock store, one UID.
 
+## Group commit of core's journal (26 November 2026)
+
+Feature `ccsd-core-journal-group-commit`. The ceiling above was core's own journal: one fsync a record, under the state lock. Session prepare, bind and use, and the shipper's epochs, pull, receipt, acknowledgement and status, now join the group commit the broker calls already used ([ADR 0013](0013-postgres-static-key-broker.md) step 5). Each writes its records under the state lock and answers after a shared fsync. The caller that runs the fsync holds the group open for at most 2 ms or 64 KiB, and not at all while a caller that holds the lock waits. A single sequential caller therefore pays at most 2 ms more.
+
+- **Nothing leaves core before it is durable.** No reply, grant or refusal, goes out before every record it wrote or saw is fsynced. A pull, an epochs answer and a status name durable records only, and a history pull stops at the epochs answer's last record. A failed fsync fails every call of its group as `Unavailable` and stops the runtime. Session views, epochs, pulls and status are then refused, and the restart reconciles.
+- **Kill test.** `crates/core/tests/journal_group_process.rs` kills the real `ccsd` after a group is written and before its fsync, then cuts the journal at the last fsynced offset, as a power loss may. Every answered operation is in it, and both the cut and the uncut journal restart as one contiguous chain. The defeat run (answer before the fsync) loses answered operations. `crates/core/src/journal_group_tests.rs` covers the failed fsync, the shipper's answers and the 2 ms latency bound. This simulates a power loss. It does not prove the disk keeps what fsync reports.
+
+The load run of the criterion, same host, release build, all three load tests at once (`CCSD_LOAD_RECORDS=100000 CCSD_LOAD_RATE=500 cargo test --release -p ccsd-audit --test load_process -- --nocapture`). The test now fails under 400 records a second made. Logs are under `~/tmp/ccsd-group-load/`.
+
+| Run | Made /s | Shipped /s | Receipt gap | Record age | Refused (code 22) | Host (1 min load, full I/O stall over 10 s) | Result |
+| --- | ------- | ---------- | ----------- | ---------- | ----------------- | ------------------------------------------- | ------ |
+| 1   | 167     | 166        | 28 s        | 28 s       | 0                 | load 7 to 69, stall up to 70 percent, other builds and test runs | failed the 400 floor |
+| 2   | 420     | 420        | 0.35 s      | 0.45 s     | 0                 | load 7 to 14, stall about 8 percent         | passed |
+
+- **The rate still follows the disk.** Four sequential clients give a group of at most four, so the made rate is about four records per fsync and wait. A busy disk (run 1) stays far below 400. Run 2 passed with a small margin. A single `fdatasync` probe on the same filesystem read 779 a second (median 0.9 ms) just before run 2, and 68 a second (90th percentile 75 ms) shortly after run 1.
+
 ## References
 
 [ADR 0011](0011-audit-receipts.md), [ADR 0021](0021-receipt-verification-in-core.md), [ADR 0023](0023-offhost-audit-sink-and-verifier.md).
