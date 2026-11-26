@@ -17,6 +17,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -395,6 +396,33 @@ pub(super) fn state_dir(spec: &Spec) -> PathBuf {
     spec.root.join("pg-rotation")
 }
 
+/// The root's deploy lock, held until dropped. `deploy`, `stop` and `resume` take it before they read or change
+/// [`state_dir`], and the session supervisor takes it while it starts a broker again, so a stop never runs between
+/// a start and its record. It waits for any holder. Not re-entrant: a second call in one process blocks on the
+/// first. The descriptor is close-on-exec, so no broker or supervisor this process starts holds the lock.
+pub(super) fn lock_state(spec: &Spec) -> Result<fs::File, String> {
+    let path = spec.root.join("pg-rotation.lock");
+    let fail = |e: std::io::Error| format!("pg_rotation: cannot lock {}: {e}", path.display());
+    fs::create_dir_all(&spec.root).map_err(fail)?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(fail)?;
+    loop {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(fail(e));
+        }
+    }
+}
+
 fn ccsd_failure(d: &PgRotationSpec, step: &str, e: CcsdError) -> String {
     format!(
         "pg_rotation {}: CCSD at {} refused {step}: {e}. It needs the deploying UID as an --admin, and a policy that allows UID {} on {} and {}",
@@ -440,8 +468,13 @@ pub(crate) fn declared_sockets(spec: &Spec) -> Vec<PathBuf> {
 /// spec with no `pg_rotation:` returns at once and touches nothing.
 pub(crate) fn ensure(spec: &Spec) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
+    // Taken once, before the first change under the state directory, and held for every declaration after it.
+    let mut lock = None;
     for d in &spec.pg_rotation {
         lines.push(provision(d)?);
+        if lock.is_none() {
+            lock = Some(lock_state(spec)?);
+        }
         // A supervisor that runs would start the broker again behind this call, so it ends first.
         super::pg_session::stop_supervisor(spec, d);
         lines.push(start_broker(spec, d)?);
@@ -941,6 +974,10 @@ pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
             vec!["the spec declares no pg_rotation, so nothing was resumed".into()],
         );
     }
+    let _lock = match lock_state(spec) {
+        Ok(l) => l,
+        Err(e) => return (1, vec![format!("error: {e}")]),
+    };
     let mut code = 0;
     let mut lines = Vec::new();
     for d in &spec.pg_rotation {
@@ -956,8 +993,12 @@ pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
 }
 
 /// `melt deploy stop`: end each broker this deploy started, found by its pid file and checked by its command line.
-pub(crate) fn stop(spec: &Spec) -> Vec<String> {
+pub(crate) fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    if spec.pg_rotation.is_empty() {
+        return Ok(out);
+    }
+    let _lock = lock_state(spec)?;
     for d in &spec.pg_rotation {
         // The supervisor first, or it would start the broker again.
         if let Some(pid) = super::pg_session::stop_supervisor(spec, d) {
@@ -974,7 +1015,7 @@ pub(crate) fn stop(spec: &Spec) -> Vec<String> {
         }
         super::pg_session::forget(spec, d);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1020,7 +1061,7 @@ mod tests {
         assert!(spec.pg_rotation.is_empty());
         assert_eq!(ensure(&spec), Ok(Vec::new()));
         assert!(plan_lines(&spec).is_empty());
-        assert!(stop(&spec).is_empty());
+        assert_eq!(stop(&spec), Ok(Vec::new()));
         assert!(!state_dir(&spec).exists());
     }
 

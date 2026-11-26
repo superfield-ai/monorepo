@@ -28,7 +28,6 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -39,7 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use melt_cred::ccsd::{CcsdClient, CcsdError};
 
 use super::pg_rotation::{
-    binding_of, broker_pid, launch, session_file, state_dir, PgRotationSpec, SESSION_SECS,
+    binding_of, broker_pid, launch, lock_state, session_file, state_dir, PgRotationSpec,
+    SESSION_SECS,
 };
 use super::Spec;
 
@@ -204,6 +204,22 @@ fn renew(d: &PgRotationSpec, session: [u8; 16], incarnation: [u8; 16]) -> Renewa
     }
 }
 
+/// Debug builds only: the pause point of the test that runs `resume` and `stop` at once. With
+/// `MELT_TEST_PG_RESUME_PAUSE=<path>` a supervisor that `resume` started, having read the session record and not yet
+/// recorded its pid, creates `<path>.paused` and waits for `<path>`. `resume` waits for it all that time. The wait
+/// ends before `resume` gives up on the supervisor. A release build has none of this.
+#[cfg(debug_assertions)]
+fn resume_test_pause() {
+    let Some(go) = std::env::var_os("MELT_TEST_PG_RESUME_PAUSE").map(PathBuf::from) else {
+        return;
+    };
+    let _ = fs::write(go.with_extension("paused"), "");
+    let deadline = Instant::now() + READY_TIMEOUT - Duration::from_secs(5);
+    while !go.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The supervisor loop. Returns only when its own state cannot be read.
 pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
     let d = spec
@@ -215,6 +231,10 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
     // `melt deploy resume` records `restarting` before it starts this process.
     let before = read_recorded(spec, d).filter(|r| r.state == "restarting");
     let mut restarting = before.is_some();
+    #[cfg(debug_assertions)]
+    if restarting {
+        resume_test_pause();
+    }
     let me = std::process::id();
     let _ = fs::write(supervisor_pid_file(spec, d), format!("{me}\n"));
     // The deploy bound this session moments ago, so it has its whole bound left. A restart has the same bound to
@@ -266,8 +286,9 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                 }
             }
             if need_rebind {
-                match launch(spec, d, true) {
-                    Ok(c) => {
+                // The lock lasts until the new broker and its record are in place, so a stop sees both or neither.
+                match lock_state(spec).and_then(|lock| Ok((launch(spec, d, true)?, lock))) {
+                    Ok((c, _lock)) => {
                         child = Some(c);
                         (session, incarnation) = read_session(spec, d)?;
                         last_renew = Some(Instant::now());
@@ -346,27 +367,9 @@ pub(super) fn forget(spec: &Spec, d: &PgRotationSpec) {
     }
 }
 
-/// Holds `<role>.supervisor.lock` until dropped, so two commands never each start a supervisor.
-fn lock_start(spec: &Spec, d: &PgRotationSpec) -> Result<fs::File, String> {
-    let path = state_dir(spec).join(format!("{}.supervisor.lock", d.role));
-    let fail = |e: std::io::Error| format!("pg_rotation {}: {}: {e}", d.role, path.display());
-    let f = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(fail)?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(fail(std::io::Error::last_os_error()));
-    }
-    Ok(f)
-}
-
-/// `melt deploy resume` for `d`: start the supervisor again from the deploy state. A declaration with no session
-/// record was never started by a deploy, or was stopped, and stays as it is. A restart that cannot happen is
-/// recorded, so `melt deploy status` names it.
+/// `melt deploy resume` for `d`, under the caller's deploy lock: start the supervisor again from the deploy state.
+/// A declaration with no session record was never started by a deploy, or was stopped, and stays as it is. A restart
+/// that cannot happen is recorded, so `melt deploy status` names it.
 pub(super) fn resume(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<String>, String> {
     if !session_file(spec, d).exists() {
         return Ok(vec![format!(
@@ -380,9 +383,10 @@ pub(super) fn resume(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<String>, Str
     })
 }
 
-/// Start the supervisor for a broker this deploy started, unless one runs. A broker with no recorded session was
-/// started by hand, and is not this deploy's to renew: the line says so. `restart` is [`resume`]: the status says a
-/// restart is in progress until the supervisor reports.
+/// Start the supervisor for a broker this deploy started, unless one runs. The caller holds the deploy lock
+/// ([`lock_state`]), so two commands never each start one. A broker with no recorded session was started by hand,
+/// and is not this deploy's to renew: the line says so. `restart` is [`resume`]: the status says a restart is in
+/// progress until the supervisor reports.
 pub(super) fn ensure_supervisor(
     spec: &Spec,
     d: &PgRotationSpec,
@@ -394,7 +398,6 @@ pub(super) fn ensure_supervisor(
             d.role
         )]);
     }
-    let _lock = lock_start(spec, d)?;
     if let Some(pid) = supervisor_pid(spec, d) {
         return Ok(vec![format!(
             "pg_rotation {}: session supervisor already runs (pid {pid})",

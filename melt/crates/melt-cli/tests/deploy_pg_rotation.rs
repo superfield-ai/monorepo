@@ -29,6 +29,7 @@ mod support_ccsd;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -591,13 +592,40 @@ impl Host {
         (supervisor, broker)
     }
 
-    /// `melt deploy resume`, the startup path. `disabled` is the defeat run's switch.
-    fn resume(&self, disabled: bool) -> Run {
+    /// `melt deploy <sub>` for the last deployed spec, not yet run.
+    fn melt(&self, sub: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
-        cmd.args(["deploy", "resume"])
+        cmd.args(["deploy", sub])
             .arg(self.dir.join("src/deploy.yaml"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env(TIER_CAP, "unprivileged");
+        cmd
+    }
+
+    /// Every running session supervisor and rotation broker of this deploy, found by command line and not by any
+    /// pid file: a supervisor names a spec under this run's directory, and a broker listens in the application's
+    /// endpoint.
+    fn rotation_processes(&self) -> Vec<i32> {
+        let spec = fs::canonicalize(self.dir.join("src/deploy.yaml")).unwrap();
+        let (spec, endpoint) = (
+            spec.display().to_string(),
+            self.app_ep.0.display().to_string(),
+        );
+        fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|pid| {
+                let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+                let pair = |a: &[u8], b: &[u8]| args.windows(2).any(|w| w[0] == a && w[1] == b);
+                pair(b"pg-supervise", spec.as_bytes()) || pair(b"--socket-dir", endpoint.as_bytes())
+            })
+            .collect()
+    }
+
+    /// `melt deploy resume`, the startup path. `disabled` is the defeat run's switch.
+    fn resume(&self, disabled: bool) -> Run {
+        let mut cmd = self.melt("resume");
         if disabled {
             cmd.env("MELT_TEST_NO_PG_RESUME", "1");
         }
@@ -1235,6 +1263,97 @@ fn after_a_simulated_host_restart_resume_brings_the_broker_back_with_no_redeploy
         stopped.text
     );
     assert!(h.through_broker().is_err(), "a stopped broker came back");
+}
+
+/// `resume` and `stop` at once (feature `melt-deploy-resume-serialized-and-documented`): `resume` is paused after the
+/// session record is read, by the supervisor it started and still waits for, and `stop` runs meanwhile. Once both
+/// exit, no supervisor and no broker of this deploy runs. Needs a debug build, which has the pause point. Defeat run:
+/// with the deploy lock off, `stop` finds no supervisor and removes the records, and the paused supervisor then
+/// starts a broker that this test finds running.
+#[test]
+fn resume_and_stop_at_once_leave_no_broker() {
+    let mut h = Host::new("race");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    // The control: the scan finds both processes of a deploy, and neither holds the deploy lock's file.
+    let (supervisor, broker) = (h.supervisor_pid(), h.broker_pid());
+    let mut found = h.rotation_processes();
+    found.sort_unstable();
+    let mut want = vec![supervisor, broker];
+    want.sort_unstable();
+    assert_eq!(found, want);
+    let lock = h.root().join("pg-rotation.lock");
+    for pid in found {
+        let held: Vec<PathBuf> = fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+            .filter(|t| t.ends_with("pg-rotation.lock"))
+            .collect();
+        assert!(held.is_empty(), "pid {pid} inherited {held:?}");
+    }
+    let file = fs::File::open(&lock).unwrap();
+    // SAFETY: a non-blocking flock on a descriptor this test owns, released when it is dropped.
+    let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(free, 0, "the deploy lock is still held after the deploy");
+    drop(file);
+
+    h.power_off();
+    h.start_ccsd_again();
+    let go = h.dir.join("resume.go");
+    let spawn = |sub: &str| {
+        let mut cmd = h.melt(sub);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if sub == "resume" {
+            cmd.env("MELT_TEST_PG_RESUME_PAUSE", &go);
+        }
+        cmd.spawn().unwrap()
+    };
+    let resume = spawn("resume");
+    let paused = go.with_extension("paused");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !paused.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "resume never reached the pause point: {}",
+            h.supervisor_log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut stop = spawn("stop");
+    // Long enough for a stop that does not wait to finish. The pause itself ends after 10 seconds.
+    let until = Instant::now() + Duration::from_secs(5);
+    while stop.try_wait().unwrap().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stop_ran_through = stop.try_wait().unwrap().is_some();
+    fs::write(&go, "").unwrap();
+    let resumed = resume.wait_with_output().unwrap();
+    let stopped = stop.wait_with_output().unwrap();
+    // Many times what a supervisor left behind takes to start a broker.
+    std::thread::sleep(Duration::from_secs(5));
+    let left: Vec<String> = h
+        .rotation_processes()
+        .into_iter()
+        .map(|p| {
+            let cmd = fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
+            format!("{p}: {}", String::from_utf8_lossy(&cmd).replace('\0', " "))
+        })
+        .collect();
+    assert!(
+        left.is_empty(),
+        "left running after resume and stop exited (stop finished while resume was paused: {stop_ran_through}): {left:#?}\nresume: {:?}\nstop: {:?}",
+        text(&resumed),
+        text(&stopped)
+    );
+    assert!(resumed.status.success(), "{:?}", text(&resumed));
+    assert!(stopped.status.success(), "{:?}", text(&stopped));
+    assert!(!stop_ran_through, "stop did not wait for resume");
+    let out = text(&stopped).0;
+    assert!(out.contains("stopped the session supervisor"), "{out}");
+    assert!(!h.root().join("pg-rotation/app_rw.session").exists());
+    assert!(h.through_broker().is_err(), "a stopped broker serves");
 }
 
 /// Criterion 2: `melt deploy status` says `DEGRADED` while a restart is in progress and `FAILED` by name when the
