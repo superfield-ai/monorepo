@@ -167,8 +167,77 @@ pub fn service_command(
     service_socket: &std::path::Path,
     verb: &str,
 ) -> Result<String, CommandError> {
+    service_command_with(service_socket, verb, Vec::new())
+}
+
+/// The peer `seal-service` expects (ADR 0038) from `--service-uid UID`,
+/// `--service-key HEX64` and `--hardened`. No flag is the one-UID setup. A key
+/// needs the UID too, and `--hardened` needs both.
+pub fn service_peer(args: Vec<String>) -> Result<crate::operator_seal::SealPeer, CommandError> {
+    use crate::operator_seal::SealPeer;
+    let mut it = args.into_iter();
+    let mut f = Vec::new();
+    let mut hardened = false;
+    while let Some(a) = it.next() {
+        if a == "--hardened" && !hardened {
+            hardened = true;
+            continue;
+        }
+        let rest: Vec<String> = std::iter::once(a).chain(it.by_ref().take(1)).collect();
+        f.extend(flags(
+            &mut rest.into_iter(),
+            &["--service-uid", "--service-key"],
+        )?);
+    }
+    let uid = get(&f, "--service-uid");
+    let key = get(&f, "--service-key");
+    if hardened && (uid.is_none() || key.is_none()) {
+        return Err(usage(
+            "hardened seal-service needs --service-uid and --service-key",
+        ));
+    }
+    if uid.is_none() && key.is_some() {
+        return Err(usage("--service-key needs --service-uid"));
+    }
+    let uid = match uid {
+        Some(u) => u
+            .parse::<u32>()
+            .map_err(|_| usage(format!("--service-uid: invalid UID {u:?}")))?,
+        None => SealPeer::own().uid,
+    };
+    let key = match key {
+        Some(k) => {
+            let bad = || usage("--service-key must be 64 hex digits");
+            if k.len() != 64 || !k.is_ascii() {
+                return Err(bad());
+            }
+            let mut out = [0u8; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&k[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    Ok(SealPeer { uid, key })
+}
+
+/// As [`service_command`], with the service's flags (see [`service_peer`]).
+pub fn service_command_with(
+    service_socket: &std::path::Path,
+    verb: &str,
+    flag_args: Vec<String>,
+) -> Result<String, CommandError> {
     use crate::operator_seal::ServiceAdmin;
-    let admin = ServiceAdmin::unix(service_socket);
+    let peer = service_peer(flag_args)?;
+    #[cfg(feature = "test-defeat-seal-peer-check")]
+    let admin = if std::env::var_os("CCSD_CTL_DEFEAT_SEAL_PEER_CHECK").is_some() {
+        ServiceAdmin::defeat_peer_check(service_socket, peer)
+    } else {
+        ServiceAdmin::unix_peer(service_socket, peer)
+    };
+    #[cfg(not(feature = "test-defeat-seal-peer-check"))]
+    let admin = ServiceAdmin::unix_peer(service_socket, peer);
     let svc = |what: &str, e| CommandError::Core(format!("seal-service {what}: {e:?}"));
     match verb {
         "stage" => {
