@@ -463,6 +463,7 @@ fn test_configuration_and_deployment_isolation() {
     let mut cfg = FlowdConfig {
         docker_api: Default::default(),
         oci_registry: None,
+        build_contexts: Default::default(),
         // `ctl-unprivileged-by-default`: fixture paths live under the test
         // home, never a fixed root path.
         socket: crate::support::scratch_home().join("runtime/flowd.sock"),
