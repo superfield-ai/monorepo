@@ -48,7 +48,7 @@ use ccsd_core::journal::replay_readonly;
 use ccsd_core::receipt::ReceiptIssuer;
 use ccsd_protocol::audit_wire::{HEALTH_ALERT, HEALTH_DENY, HEALTH_OK, TRUST_RECEIPTS};
 use ccsd_protocol::Message;
-use harness::{me, stack, start_sink, wait_for, Stack, KEY_ID, SEED};
+use harness::{me, stack, start_sink, start_sink_with, wait_for, Stack, KEY_ID, SEED};
 
 #[test]
 fn a_record_reaches_retention_and_a_receipt_advances_core() {
@@ -382,4 +382,91 @@ fn a_running_core_rotates_the_audit_key_and_shipper_and_verifier_follow() {
     // The rotation is an audited record of the old epoch.
     assert!(s.actions().contains(&(Action::AuditKeyRotate as u8, 0)));
     assert!(!s.log().contains("panicked"));
+}
+
+/// Runs a batch of `n` records at `first` against a sink that stalls between
+/// the write and the fsync, kills the sink there, and returns whether the
+/// batch was acknowledged.
+fn batch_killed_mid_write(
+    root: &std::path::Path,
+    chain: &common::Chain,
+    first: u64,
+    n: u64,
+    extra: &[&str],
+    sock: &std::path::Path,
+) -> bool {
+    let sink = start_sink_with(root, sock, extra);
+    let objs: Vec<Vec<u8>> = (first..first + n).map(|s| chain.object(s)).collect();
+    let stream = chain.stream;
+    let client_sock = sock.to_path_buf();
+    let t = std::thread::spawn(move || {
+        RemoteSink::new(&client_sock)
+            .append_batch(stream, first, &objs)
+            .is_ok()
+    });
+    // The sink is inside its stall: the bytes are written, no fsync yet.
+    std::thread::sleep(Duration::from_millis(600));
+    // SAFETY: kill on the exact pid of the sink this test started.
+    assert_eq!(unsafe { libc::kill(sink.pid(), libc::SIGKILL) }, 0);
+    let acked = t.join().unwrap();
+    drop(sink);
+    acked
+}
+
+#[test]
+fn a_sink_killed_between_write_and_fsync_never_acknowledges_a_record_that_is_not_durable() {
+    let root = common::scratch("ship-killfsync");
+    let sock = root.join("s.sock");
+    let chain = common::Chain::new(1, 6);
+    // Records 1 to 3 are acknowledged by a healthy sink.
+    {
+        let _sink = start_sink(&root, &sock);
+        let objs: Vec<Vec<u8>> = (1..=3).map(|s| chain.object(s)).collect();
+        RemoteSink::new(&sock)
+            .append_batch(chain.stream, 1, &objs)
+            .unwrap();
+    }
+    // Records 4 to 6 are written and the sink dies before they are durable.
+    let acked = batch_killed_mid_write(&root, &chain, 4, 3, &["--test-stall-ms", "3000"], &sock);
+    assert!(!acked, "a batch that was not durable was acknowledged");
+    let _sink = start_sink(&root, &sock);
+    let sink = RemoteSink::new(&sock);
+    assert_eq!(
+        sink.sequences(chain.stream).unwrap(),
+        vec![1, 2, 3],
+        "nothing unacknowledged is published, the stream is contiguous"
+    );
+    // The restart retries the whole batch and the stream stays contiguous.
+    let objs: Vec<Vec<u8>> = (4..=6).map(|s| chain.object(s)).collect();
+    sink.append_batch(chain.stream, 4, &objs).unwrap();
+    assert_eq!(
+        sink.sequences(chain.stream).unwrap(),
+        (1..=6).collect::<Vec<_>>()
+    );
+    assert_eq!(sink.read(chain.stream, 5).unwrap(), chain.object(5));
+}
+
+/// The defeat run: a sink that answers before the batch is durable
+/// (test-only `--test-ack-first`). The same kill finds an acknowledged record
+/// that is not retained, so the test above would fail against it.
+#[test]
+fn defeat_a_sink_that_acknowledges_before_fsync_loses_an_acknowledged_record() {
+    let root = common::scratch("ship-killfsync-defeat");
+    let sock = root.join("s.sock");
+    let chain = common::Chain::new(1, 3);
+    let acked = batch_killed_mid_write(
+        &root,
+        &chain,
+        1,
+        3,
+        &["--test-stall-ms", "3000", "--test-ack-first"],
+        &sock,
+    );
+    assert!(acked, "the defeat sink answers first");
+    let _sink = start_sink(&root, &sock);
+    let missing = RemoteSink::new(&sock).sequences(chain.stream).unwrap();
+    assert!(
+        missing.is_empty(),
+        "the defeat run finds acknowledged records that are not durable"
+    );
 }

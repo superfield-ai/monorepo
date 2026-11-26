@@ -9,11 +9,17 @@ use ccsd_audit::sink::{LocalSink, SinkServer};
 fn main() {
     let mut dir = None;
     let mut socket = None;
+    #[cfg(feature = "test-sink-fsync-faults")]
+    let (mut stall_ms, mut ack_first) = (0u64, false);
     let mut a = std::env::args().skip(1);
     while let Some(f) = a.next() {
         match f.as_str() {
             "--dir" => dir = a.next().map(PathBuf::from),
             "--socket" => socket = a.next().map(PathBuf::from),
+            #[cfg(feature = "test-sink-fsync-faults")]
+            "--test-stall-ms" => stall_ms = a.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            #[cfg(feature = "test-sink-fsync-faults")]
+            "--test-ack-first" => ack_first = true,
             _ => {}
         }
     }
@@ -21,9 +27,20 @@ fn main() {
         eprintln!("usage: ccsd-audit-sink --dir DIR --socket PATH");
         std::process::exit(2);
     };
-    let sink = LocalSink::open(&dir).expect("sink directory");
+    #[allow(unused_mut)]
+    let mut sink = LocalSink::open(&dir).expect("sink directory");
+    #[cfg(feature = "test-sink-fsync-faults")]
+    {
+        sink.stall_before_durable_ms = stall_ms;
+    }
     let _ = std::fs::remove_file(&socket);
     let listener = ccsd_peercred::bind_private(&socket).expect("bind");
     println!("ready");
-    let _ = SinkServer::new(sink).serve(&listener);
+    #[allow(unused_mut)]
+    let mut server = SinkServer::new(sink);
+    #[cfg(feature = "test-sink-fsync-faults")]
+    {
+        server.ack_before_durable = ack_first;
+    }
+    let _ = server.serve(&listener);
 }
