@@ -523,8 +523,10 @@ if [ "$mode" = "docs" ]; then
   # profile runs them. A new or removed reader fails here until this list and
   # the tests below are updated with it. crates/fastenv is left out because
   # the profile does not cover its docs folder. It uses grep, not git, so it
-  # runs in the CI image. Each reader has a test below that names it: the
+  # runs in the CI image. Each reader has a test below that covers it: the
   # melt-cli tests for new.rs, and the two ccsd-core tests for the ccsd files.
+  # Platform's vendor guard embeds nothing. It reads platform/docs/billing.md
+  # at run time, so it stays below.
   expected_readers="ccsd/crates/core/src/capture_source_monitor_tests.rs
 ccsd/crates/core/src/pg_rotation.rs
 melt/crates/melt-cli/src/new.rs"
@@ -545,6 +547,14 @@ melt/crates/melt-cli/src/new.rs"
   mapfile -t docs_skip < <(python3 ci/flake-audits.py --skip-args)
   if [ "${#docs_skip[@]}" -gt 0 ]; then docs_skip=(-- --exact "${docs_skip[@]}"); fi
   cargo test --no-fail-fast -p melt-cli "${docs_skip[@]}" 2>&1 | tee "$test_log"
+  # Platform's vendor guard reads platform/docs/billing.md.
+  vendor_test=payments::tests::no_vendor_is_named_outside_an_adapter
+  cargo test --no-fail-fast -p superfield-platform --bin superfield-platform "$vendor_test" -- --exact 2>&1 |
+    tee -a "$test_log"
+  if ! grep -q "^test $vendor_test \.\.\. ok$" "$test_log"; then
+    echo "the docs mode did not run $vendor_test" >&2
+    exit 1
+  fi
   # ccsd-core embeds ADR 0014 (pg_rotation.rs) and ccsd's architecture.md (capture_source_monitor_tests.rs).
   ccsd_tests=(
     pg_rotation::tests::the_adr_coverage_table_agrees_with_the_code

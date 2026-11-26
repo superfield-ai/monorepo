@@ -58,7 +58,7 @@ echo "ok: markers"
 
 grep -q 'FORGE_CI_NO_FAIL_FAST' "$ROOT/scripts/ci-gates.sh" || fail "fail-fast: the script does not read FORGE_CI_NO_FAIL_FAST"
 if grep -n -- '--no-fail-fast' "$ROOT/scripts/ci-gates.sh" | grep -v 'fail_fast_args=(--no-fail-fast)' |
-  grep -v '^[0-9]*:#' | grep -v 'cargo test --no-fail-fast -p melt-cli' | grep -v 'cargo test --no-fail-fast -p ccsd-core' |
+  grep -v '^[0-9]*:#' | grep -v 'cargo test --no-fail-fast -p melt-cli' | grep -v 'cargo test --no-fail-fast -p superfield-platform' | grep -v 'cargo test --no-fail-fast -p ccsd-core' |
   grep -v 'forgectl run-ci' | grep -q .; then
   fail "fail-fast: a test run in the ci and ctl modes still passes --no-fail-fast unconditionally"
 fi
