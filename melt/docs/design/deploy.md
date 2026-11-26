@@ -808,7 +808,7 @@ The order an operator follows differs from "Operator order for a new host" in th
 | No QUIC ingress | The run stops at `quic-task`, and the task is never claimed | `grant_host_defeat_without_the_quic_ingress_the_task_is_never_claimed` |
 | No token renewal | The run stops at `scheduler-renewal`, naming `grant-expired` | `grant_host_defeat_without_renewal_the_scheduler_is_refused_grant_expired` |
 
-Grant-tier run, 26 November 2026, at commit GRANT_HEAD, with the installed launcher `/usr/local/libexec/fastenv/fastenv-ns` sha256 `b79584168b4972ff`, as the invoking user. All three `grant_host_*` cases passed. Advisory developer-host evidence, never protected-runner proof. CI does not run them (`ci/not-run-in-ci.tsv`). Not run: `scram_verifier` on a real server, a `melt deploy stop` that ends unscaled services, a consumer app, and a protected runner.
+Grant-tier run, 26 November 2026, at commit `6a7674c97`, with the installed launcher `/usr/local/libexec/fastenv/fastenv-ns` sha256 `b79584168b4972ff`, as the invoking user. All three `grant_host_*` cases passed. Advisory developer-host evidence, never protected-runner proof. CI does not run them (`ci/not-run-in-ci.tsv`). Not run: `scram_verifier` on a real server, a `melt deploy stop` that ends unscaled services, a consumer app, and a protected runner.
 
 ## Native replacements
 
