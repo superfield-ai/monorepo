@@ -3997,7 +3997,8 @@ Melt app's QUIC queue API, is reached from host loopback. Code:
 | `an_oversized_packet_is_dropped_both_ways_and_the_inbound_flow_goes_on`               | An oversized client packet and an oversized job reply are not delivered, both are counted, and the flow still carries both ways                         |
 | `a_full_pair_drops_whole_packets_and_counts_them`                                     | A pair nobody reads drops later packets as `flow-pair-full`, and every frame on it is whole                                                             |
 | `a_gone_agent_ends_its_inbound_flow_as_job_closed`                                    | A killed agent ends its live flow as `flow-job-closed`, and a later packet goes nowhere                                                                 |
-| `a_server_whose_launcher_lacks_the_feature_refuses_a_datagram_ingress_as_unsupported` | The capability report and the `create` answer, with and without the launcher feature                                                                    |
+| `an_expired_flow_is_ended_and_the_next_packet_follows_the_rule`                       | After `flow-idle` the next packet opens a new flow. After `flow-expired` it is dropped and counted. A late reply to the old flow reaches nobody         |
+| `a_launcher_without_datagram_ingress_is_refused_by_name`                              | The capability report, and the `create`, `replace` and `prepare` refusals by name with no job started, with and without the launcher feature            |
 | `grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job` | Grant tier: `fastenv serve` runs a melt-quic server in a job that a host client and a second job call with mutual TLS. Listed in `ci/not-run-in-ci.tsv` |
 
 The cases are in `tests/network_datagrams.rs` unless a module path names them.
