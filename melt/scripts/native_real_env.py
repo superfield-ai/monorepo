@@ -427,8 +427,9 @@ def write_integrations(out, pg_in, api_in, queue_tcp):
         endpoint("postgres", "database", {"kind": "addr", "addr": "127.0.0.1", "port": pg_in}, PG_EGRESS_PORT),
         endpoint("pg", "ingress", {"kind": "job_port", "port": PG_JOB_PORT}, pg_in),
         endpoint("api", "ingress", {"kind": "job_port", "port": API_JOB_PORT}, api_in),
-        # The queue API speaks QUIC, which this relay does not carry; the endpoint is declared so the worker's
-        # egress maps, and it reaches a TCP port nothing serves.
+        # The queue API speaks QUIC. The relay carries QUIC on the `datagram_ingress` class (host loopback into a
+        # job) and the `datagram` class (a job to one declared peer). This endpoint is the TCP `queue` class: it is
+        # declared so the worker's egress maps, and it reaches a TCP port nothing serves.
         endpoint("queue-api", "queue", {"kind": "addr", "addr": "127.0.0.1", "port": queue_tcp}, QUEUE_EGRESS_PORT),
         # A readiness probe spends one pair, and the server probes every 50 ms until the job accepts, so the
         # postgres health endpoint takes what the 64-slot grant bound leaves (the api job holds all four).
