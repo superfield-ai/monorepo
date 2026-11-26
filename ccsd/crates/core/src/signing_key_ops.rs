@@ -3,6 +3,8 @@
 //! manifest signing. The vault holds the key, and every change is one
 //! journaled vault commit with its audit record.
 
+use std::collections::{BTreeMap, HashSet};
+
 use zeroize::Zeroizing;
 
 use super::*;
@@ -27,8 +29,51 @@ fn change_detail(key: &SigningKey) -> [u8; 32] {
     Sha256::digest(crate::keys::public_key(key)).into()
 }
 
+/// Most refusal records of action 114 one UID writes in one window (ADR 0040).
+const REFUSALS_PER_UID: u32 = 32;
+/// Most refusal records of action 114 all UIDs write in one window.
+const REFUSALS_TOTAL: u32 = 256;
+/// The window, in seconds.
+const REFUSAL_WINDOW_SECS: u64 = 60;
+
+/// What one UID wrote and what it was refused without a record, this window.
+struct UidWindow {
+    start: u64,
+    written: u32,
+    suppressed: u64,
+}
+
+/// State of the bounds on release manifest refusal records, and the entries
+/// already reported unreadable. In memory only (ADR 0040).
+#[derive(Default)]
+pub(super) struct SigningAudit {
+    uids: BTreeMap<u32, UidWindow>,
+    all_start: u64,
+    all_written: u32,
+    unreadable: HashSet<String>,
+    /// Test-only: how many vault entries were unsealed.
+    #[cfg(test)]
+    unseals: std::sync::atomic::AtomicUsize,
+}
+
+impl SigningAudit {
+    #[cfg(test)]
+    pub(crate) fn unseals(&self) -> usize {
+        self.unseals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// The private key a vault entry holds.
 fn open_key(inner: &Inner, path: &str) -> Result<SigningKey, Refusal> {
+    #[cfg(test)]
+    inner
+        .signing_audit
+        .unseals
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(any(test, feature = "test-unopenable-signing-key"))]
+    if inner.cfg.unopenable_signing_key {
+        return Err(vf(VaultFault::Tampered));
+    }
     let vault = inner.vault.as_ref().expect("checked");
     let seal = inner.seal.as_ref().expect("checked");
     let entry = vault
@@ -64,17 +109,66 @@ impl Inner {
             .for_each(KeyStore::unload_all_code_signing);
     }
 
+    /// Whether a loaded key store holds the code-signing key `name`, as `keys`
+    /// or any store this runtime loaded keys into.
+    fn loaded_id(&self, name: &str, keys: &KeyStore) -> Option<KeyId> {
+        std::iter::once(keys)
+            .chain(self.key_stores.iter())
+            .find_map(|k| k.code_signing_key(name))
+            .map(|(id, _)| id)
+    }
+
     /// Refuses the key `id` when any active vault entry already holds it,
-    /// loaded or not: two names for one key would stop the next start.
-    fn require_new_key(&self, id: &KeyId) -> Result<(), Refusal> {
-        let vault = self.vault.as_ref().expect("checked");
-        for entry in vault.signing_keys() {
-            let held = open_key(self, &entry.path)?;
-            if signing_keys::key_id(&crate::keys::public_key(&held)) == *id {
+    /// loaded or not: two names for one key would stop the next start. A loaded
+    /// key is compared in memory and never unsealed. An entry that cannot be
+    /// opened is skipped and named once (ADR 0040), so it blocks nothing.
+    fn require_new_key(&mut self, uid: u32, id: &KeyId, keys: &KeyStore) -> Result<(), Refusal> {
+        let paths: Vec<String> = self
+            .vault
+            .as_ref()
+            .expect("checked")
+            .signing_keys()
+            .map(|e| e.path.clone())
+            .collect();
+        for path in paths {
+            let name = &path[crate::vault::SIGNING_KEY_PREFIX.len()..];
+            let held = match self.loaded_id(name, keys) {
+                Some(held) => held,
+                None => match open_key(self, &path) {
+                    Ok(k) => signing_keys::key_id(&crate::keys::public_key(&k)),
+                    #[cfg(test)]
+                    Err(r) if self.cfg.defeat_first_unreadable_stops => return Err(r),
+                    Err(_) => {
+                        self.note_unreadable(uid, &path);
+                        continue;
+                    }
+                },
+            };
+            if held == *id {
                 return Err(sf(SigningKeyFault::KeyAlreadyHeld));
             }
         }
         Ok(())
+    }
+
+    /// Logs the entry `path` that could not be opened, and writes one 115
+    /// record for it, once per path in this process.
+    fn note_unreadable(&mut self, uid: u32, path: &str) {
+        if !self.signing_audit.unreadable.insert(path.to_string()) {
+            return;
+        }
+        eprintln!("ccsd: code-signing key {path} cannot be opened and is skipped");
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::SigningKeyChange,
+            [0; 16],
+            epoch,
+            OUTCOME_DENIED_BASE + code_map::SIGNING_KEY_UNREADABLE,
+        )
+        .with_detail(Sha256::digest(path.as_bytes()).into());
+        let time = (self.cfg.clock)().max(self.high_water);
+        let _ = self.commit(Event::AuditOnly { time }, Some(meta));
     }
 
     /// Commits the new key `key` under `name`, then loads it.
@@ -99,7 +193,7 @@ impl Inner {
             return Err(sf(SigningKeyFault::NameTaken));
         }
         let id = signing_keys::key_id(&crate::keys::public_key(&key));
-        self.require_new_key(&id)?;
+        self.require_new_key(uid, &id, keys)?;
         // A workload key under the same ID: never overwritten.
         if keys.holds(&id) {
             return Err(sf(SigningKeyFault::KeyAlreadyHeld));
@@ -118,13 +212,14 @@ impl Inner {
             )
             .map_err(vf)?;
         let detail = change_detail(&key);
-        self.commit_vault_detail(
+        self.commit_vault_keyed(
             next,
             VAULT_IMPORT,
             AuditAction::SigningKeyChange,
             uid,
             OUTCOME_ALLOWED,
             now,
+            id,
             detail,
         )?;
         let public = keys
@@ -152,23 +247,103 @@ impl Inner {
         self.now().map(|_| ())
     }
 
+    /// One action 114 record, with the key `key` in its id slot.
     fn release_record(
         &mut self,
         uid: u32,
         outcome: u16,
-        manifest: [u8; 32],
+        key: KeyId,
+        detail: [u8; 32],
     ) -> Result<(), Refusal> {
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let meta = Meta::new(
-            uid,
-            AuditAction::ReleaseManifestSign,
-            [0; 16],
-            epoch,
-            outcome,
-        )
-        .with_detail(manifest);
+        let meta = Meta::new(uid, AuditAction::ReleaseManifestSign, key, epoch, outcome)
+            .with_detail(detail);
         let time = (self.cfg.clock)().max(self.high_water);
         self.commit(Event::AuditOnly { time }, Some(meta))
+    }
+
+    /// Writes the summary of `uid`'s unwritten refusals, 100 + code 127: the
+    /// count and the window start, big-endian, in the first 16 bytes.
+    fn release_summary(&mut self, uid: u32, count: u64, start: u64) -> Result<(), Refusal> {
+        let mut detail = [0; 32];
+        detail[..8].copy_from_slice(&count.to_be_bytes());
+        detail[8..16].copy_from_slice(&start.to_be_bytes());
+        self.release_record(
+            uid,
+            OUTCOME_DENIED_BASE + code_map::REFUSALS_SUPPRESSED,
+            [0; 16],
+            detail,
+        )
+    }
+
+    /// Ends `uid`'s window when it is over, writing its summary first.
+    fn roll_refusal_window(&mut self, uid: u32, now: u64) {
+        let over = self
+            .signing_audit
+            .uids
+            .get(&uid)
+            .is_some_and(|w| now >= w.start.saturating_add(REFUSAL_WINDOW_SECS));
+        if !over {
+            return;
+        }
+        let w = self.signing_audit.uids.remove(&uid).expect("checked");
+        if w.suppressed > 0 && self.release_summary(uid, w.suppressed, w.start).is_err() {
+            // Not written: the count stays with the next window.
+            self.signing_audit.uids.insert(
+                uid,
+                UidWindow {
+                    start: now,
+                    written: 0,
+                    suppressed: w.suppressed,
+                },
+            );
+        }
+    }
+
+    /// Writes every pending summary, as a clean stop does. A failure leaves the
+    /// count unwritten: the stop goes on.
+    pub(super) fn flush_refusal_summaries(&mut self) {
+        let pending: Vec<(u32, u64, u64)> = self
+            .signing_audit
+            .uids
+            .iter()
+            .filter(|(_, w)| w.suppressed > 0)
+            .map(|(uid, w)| (*uid, w.suppressed, w.start))
+            .collect();
+        for (uid, count, start) in pending {
+            if self.release_summary(uid, count, start).is_ok() {
+                if let Some(w) = self.signing_audit.uids.get_mut(&uid) {
+                    w.suppressed = 0;
+                }
+            }
+        }
+    }
+
+    /// Whether `uid` may write one more refusal record now. A refusal that may
+    /// not is counted for its summary.
+    fn refusal_slot(&mut self, uid: u32, now: u64) -> bool {
+        #[cfg(test)]
+        if self.cfg.defeat_no_refusal_limit {
+            return true;
+        }
+        let a = &mut self.signing_audit;
+        if now >= a.all_start.saturating_add(REFUSAL_WINDOW_SECS) {
+            a.all_start = now;
+            a.all_written = 0;
+        }
+        let w = a.uids.entry(uid).or_insert(UidWindow {
+            start: now,
+            written: 0,
+            suppressed: 0,
+        });
+        if w.written < REFUSALS_PER_UID && a.all_written < REFUSALS_TOTAL {
+            w.written += 1;
+            a.all_written += 1;
+            true
+        } else {
+            w.suppressed += 1;
+            false
+        }
     }
 }
 
@@ -195,6 +370,8 @@ impl Runtime {
             let key = match open_key(&g, path) {
                 Ok(k) => k,
                 Err(r) => {
+                    // The start refusal names the entry (ADR 0040).
+                    eprintln!("ccsd: code-signing key {path} cannot be opened: {r:?}");
                     if let Refusal::Vault(f) = &r {
                         g.poison_vault(0, f);
                     }
@@ -207,6 +384,23 @@ impl Runtime {
                 .map_err(|_| Refusal::Unavailable)?;
         }
         Ok(found.len())
+    }
+
+    /// Test-only: how many vault entries were unsealed so far.
+    #[cfg(test)]
+    pub(crate) fn unseal_count(&self) -> usize {
+        self.inner.lock().unwrap().signing_audit.unseals()
+    }
+
+    /// Test-only: flips one ciphertext bit of the first active vault entry in
+    /// memory, so that entry cannot be opened.
+    #[cfg(test)]
+    pub(crate) fn corrupt_first_vault_entry(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.vault
+            .as_mut()
+            .expect("a vault")
+            .corrupt_first_ciphertext();
     }
 
     /// Makes a new P-256 code-signing key inside core. Administrators only.
@@ -296,19 +490,20 @@ impl Runtime {
                 .map_err(vf)?;
             // Unloaded first: a commit that stops half way signs nothing.
             keys.unload_code_signing(name);
-            let committed = g.commit_vault_detail(
+            let id = signing_keys::key_id(&crate::keys::public_key(&key));
+            let committed = g.commit_vault_keyed(
                 next,
                 VAULT_RETIRE,
                 AuditAction::SigningKeyChange,
                 uid,
                 OUTCOME_ALLOWED,
                 now,
+                id,
                 detail,
             );
             // Nothing was journaled, so the vault still holds the key: load it
             // again. A poisoned vault means the journal took the delete.
             if committed.is_err() && !g.vault_poisoned {
-                let id = signing_keys::key_id(&crate::keys::public_key(&key));
                 keys.load_code_signing(id, owner_uid, name, key)
                     .map_err(|_| Refusal::Unavailable)?;
             }
@@ -336,6 +531,7 @@ impl ReleaseAudit for Runtime {
     fn accepted(
         &self,
         uid: u32,
+        key: KeyId,
         manifest: [u8; 32],
         sign: &mut dyn FnMut(),
     ) -> Result<(), AuditRefused> {
@@ -343,7 +539,11 @@ impl ReleaseAudit for Runtime {
         // Checked again under the lock that writes the record.
         g.release_admit(uid)
             .map_err(|r| AuditRefused::Runtime(r.code()))?;
-        g.release_record(uid, OUTCOME_ALLOWED, manifest)
+        let now = (g.cfg.clock)().max(g.high_water);
+        g.roll_refusal_window(uid, now);
+        // An accepted signature is never limited: it spends a version, and the
+        // per-key budget bounds those.
+        g.release_record(uid, OUTCOME_ALLOWED, key, manifest)
             .map_err(|_| AuditRefused::Unwritten)?;
         // Signed under the same lock, so no denial or stop returns between the
         // record and the signature. Lock order is the runtime, then the key
@@ -353,9 +553,18 @@ impl ReleaseAudit for Runtime {
         Ok(())
     }
 
-    fn refused(&self, uid: u32, code: u16, manifest: [u8; 32]) {
+    fn refused(&self, uid: u32, key: Option<KeyId>, code: u16, manifest: [u8; 32]) {
         if let Ok(mut g) = self.guard() {
-            let _ = g.release_record(uid, OUTCOME_DENIED_BASE + code, manifest);
+            let now = (g.cfg.clock)().max(g.high_water);
+            g.roll_refusal_window(uid, now);
+            if g.refusal_slot(uid, now) {
+                let _ = g.release_record(
+                    uid,
+                    OUTCOME_DENIED_BASE + code,
+                    key.unwrap_or([0; 16]),
+                    manifest,
+                );
+            }
         }
     }
 }
