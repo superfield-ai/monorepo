@@ -731,7 +731,7 @@ fn map_as(
             .map(|(name, path)| VolumeMount {
                 name: name.clone(),
                 path: path.clone(),
-                read_only: false,
+                read_only: w.native.read_only_volumes.contains(name),
                 before_service: None,
             })
             .chain(broker_mounts)
@@ -936,6 +936,10 @@ fn hand_overs(spec: &Spec, jobs: &mut [DesiredJob]) -> Vec<String> {
     for w in &spec.jobs {
         let mut targets = BTreeMap::new();
         for volume in w.volumes.keys() {
+            // A read-only mount writes nothing, so there is nothing to hand over.
+            if w.native.read_only_volumes.contains(volume) {
+                continue;
+            }
             let writers: Vec<&Workload> = spec
                 .services
                 .iter()
@@ -2801,6 +2805,33 @@ mod tests {
         let r = desired(&s).map(|d| d.jobs[0].spec.volumes[0].before_service.clone());
         let _ = fs::remove_dir_all(dir);
         r
+    }
+
+    #[test]
+    fn a_read_only_volume_entry_maps_to_a_read_only_mount_and_the_plain_form_stays_writable() {
+        let (s, dir) = typical_with(|t| t);
+        let d = desired(&s).unwrap();
+        assert!(d.jobs[0].spec.volumes.iter().all(|m| !m.read_only));
+        let _ = fs::remove_dir_all(dir);
+        let form = |ro: &str| {
+            let ro = ro.to_string();
+            move |t: String| {
+                t.replacen(
+                    "pgdata: /var/lib/postgresql/data",
+                    &format!("pgdata: {{path: /var/lib/postgresql/data, read_only: {ro}}}"),
+                    1,
+                )
+            }
+        };
+        let (s, dir) = typical_with(form("true"));
+        let d = desired(&s).unwrap();
+        let m = &d.jobs[0].spec.volumes[0];
+        assert_eq!((m.name.as_str(), m.read_only), ("pgdata", true));
+        assert_eq!(m.path, "/var/lib/postgresql/data");
+        let _ = fs::remove_dir_all(dir);
+        let (s, dir) = typical_with(form("false"));
+        assert!(!desired(&s).unwrap().jobs[0].spec.volumes[0].read_only);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
