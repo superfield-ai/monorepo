@@ -35,7 +35,7 @@ Provider revocation status survives the same failure by being derived, not store
 
 ### Journal faults
 
-Added 26 November 2026 (`ccsd-audit-durability-after-journal-fault`). Core answers no operation that has no durable audit record. After any journal write or fsync failure it fails closed:
+Added 26 November 2026 (`ccsd-audit-durability-after-journal-fault`). Core never answers with a grant, or an audited refusal, receipt event or session close, whose record it could not write. After any journal write or fsync failure it fails closed:
 
 - **Refused by name.** Every operation, a refusal included, is `JournalFault` (`RuntimeRefused.code` 25) and grants nothing. The call that hit the failure gets the same answer, whether the record was a grant, a refusal, a receipt event or a session close. Release manifest signing keeps its code 121 (its own name for a record it could not make) for the request whose record failed.
 - **Until it is recorded.** A journal that writes again first appends and fsyncs one audit record of the failure (action 116, principal 0, outcome 125), then serves. The next call tries this, so the daemon's one-second tick ends the state without a client.
