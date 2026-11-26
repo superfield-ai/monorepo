@@ -350,7 +350,9 @@ impl Runtime {
         monitor_uid: u32,
         incidents: &[Incident],
     ) -> Result<IncidentOutcome, Refusal> {
-        let mut g = self.guard()?;
+        // A leak denies its lease even under a journal fault: the commit
+        // below then refuses by name, with the stop in force.
+        let mut g = self.guard_for_denial()?;
         g.monitor_only(monitor_uid)?;
         for i in incidents {
             if !g.source_registered(&i.source) {
@@ -434,6 +436,8 @@ impl Runtime {
             let ack = g.deny_scope(monitor_uid, Scope::Lease(lease));
             out.denials.push((lease, ack));
         }
+        // A close written for a denial may be what failed.
+        g.unfaulted()?;
         Ok(out)
     }
 

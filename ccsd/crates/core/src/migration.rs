@@ -190,13 +190,13 @@ fn revoke_confirmed(cfg: &Config) -> bool {
 
 impl Inner {
     /// Records an erase that did not finish, or the retry that finished it.
-    /// The record is best effort: the refusal is what the caller sees.
-    fn audit_erase(&mut self, uid: u32, outcome: u16, digest: [u8; 32]) {
-        let Ok(now) = self.now() else { return };
+    /// A clock set back writes none: the refusal is what the caller sees.
+    fn audit_erase(&mut self, uid: u32, outcome: u16, digest: [u8; 32]) -> Result<(), Refusal> {
+        let Ok(now) = self.now() else { return Ok(()) };
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, AuditAction::MigrationErase, [0; 16], epoch, outcome)
             .with_detail(digest);
-        let _ = self.commit(Event::AuditOnly { time: now }, Some(meta));
+        self.audit(Event::AuditOnly { time: now }, meta)
     }
 }
 
@@ -626,7 +626,7 @@ impl Runtime {
         let erased = finish_erase(&g.cfg);
         g.crash_at("erase_after_vault")?;
         if erased.is_err() {
-            g.audit_erase(uid, OUTCOME_ERASE_INCOMPLETE, digest);
+            g.audit_erase(uid, OUTCOME_ERASE_INCOMPLETE, digest)?;
             return Err(vf(VaultFault::EraseIncomplete));
         }
         Ok(signed(
@@ -656,7 +656,7 @@ impl Runtime {
         // The receipt says the old secrets are gone: retry what a failed erase
         // left, and issue it only when the revoke is observed.
         if finish_erase(&g.cfg).is_err() {
-            g.audit_erase(uid, OUTCOME_ERASE_INCOMPLETE, digest);
+            g.audit_erase(uid, OUTCOME_ERASE_INCOMPLETE, digest)?;
             return Err(vf(VaultFault::EraseIncomplete));
         }
         Ok(signed(

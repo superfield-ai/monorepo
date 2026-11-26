@@ -1274,9 +1274,28 @@ impl Durability {
         self.lock().failed
     }
 
-    fn poison(&self) {
-        self.lock().failed = true;
+    /// Cuts a failed write back with no group fsync running beside it. A
+    /// writeback error is reported to one fsync of the file only, so a cut
+    /// back that ran beside a group's fsync could take the error and leave
+    /// that fsync to report success. A failure poisons the journal before any
+    /// other fsync starts.
+    fn cut_back(&self, cut: impl FnOnce() -> io::Result<()>) -> bool {
+        let mut s = self.lock();
+        // Ends a group being held open.
+        s.urgent += 1;
         self.done.notify_all();
+        while s.syncing {
+            s = self.done.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+        s.urgent -= 1;
+        s.syncing = true;
+        drop(s);
+        let ok = cut().is_ok();
+        let mut s = self.lock();
+        s.syncing = false;
+        s.failed |= !ok;
+        self.done.notify_all();
+        ok
     }
 
     /// Returns once every byte before `end` is fsynced, running the fsync at
@@ -1588,14 +1607,12 @@ impl Journal {
         if let Err(e) = self.file.write_all_at(&rec, self.len) {
             // A failed cut back, or its fsync, leaves the file unknown. An
             // fsync error also poisons every later fsync (see `Durability`).
-            if self
-                .file
-                .set_len(self.len)
-                .and_then(|()| self.file.sync_data())
-                .is_err()
+            let (file, len) = (&self.file, self.len);
+            if !self
+                .durability
+                .cut_back(|| file.set_len(len).and_then(|()| file.sync_data()))
             {
                 self.broken = true;
-                self.durability.poison();
             }
             return Err(JournalError::Io(e));
         }
@@ -1749,6 +1766,33 @@ mod tests {
         // A zero or oversized length is refused outright.
         std::fs::write(&p, [0u8; 40]).unwrap();
         assert!(matches!(collect(&p), Err(JournalError::Corrupt(_))));
+    }
+
+    /// A cut back runs after the group fsync already under way, never beside
+    /// it, and its failure poisons the journal before any later fsync.
+    #[test]
+    fn a_cut_back_never_runs_beside_a_group_fsync() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::create(&dir.path().join("j")).unwrap();
+        let end = j.write(&ev(1), None).unwrap();
+        let d = j.durability();
+        d.sync_delay_ms.store(300, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| d.wait_group(end));
+            while !d.lock().syncing {
+                std::thread::yield_now();
+            }
+            let mut durable_at_cut = 0;
+            assert!(!d.cut_back(|| {
+                durable_at_cut = d.durable();
+                Err(io::Error::other("injected cut back failure"))
+            }));
+            assert_eq!(durable_at_cut, end, "the cut back ran beside the fsync");
+            assert!(leader.join().unwrap().is_ok());
+        });
+        assert!(d.failed());
+        assert!(matches!(j.write(&ev(2), None), Err(JournalError::Broken)));
     }
 
     #[test]

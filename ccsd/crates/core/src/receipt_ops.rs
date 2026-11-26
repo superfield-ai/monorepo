@@ -225,11 +225,12 @@ impl Inner {
         (self.cfg.clock)().max(self.high_water)
     }
 
-    /// Journals the audit records the tracker queued. `uid` is the caller.
-    pub(super) fn flush_receipt_events(&mut self, uid: u32) {
+    /// Journals the audit records the tracker queued. `uid` is the caller,
+    /// who gets no answer when one cannot be written.
+    pub(super) fn flush_receipt_events(&mut self, uid: u32) -> Result<(), Refusal> {
         let now = self.receipt_now();
         let Some(r) = self.receipts.as_mut() else {
-            return;
+            return Ok(());
         };
         let events = r.tracker.take_events();
         let mut journal = Vec::new();
@@ -241,8 +242,9 @@ impl Inner {
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         for (action, outcome, detail) in journal {
             let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
-            let _ = self.commit(Event::AuditOnly { time: now }, Some(meta));
+            self.audit(Event::AuditOnly { time: now }, meta)?;
         }
+        Ok(())
     }
 
     /// Refuses new grants and proxy use once the deadline has passed.
@@ -262,11 +264,12 @@ impl Inner {
     }
 
     /// Audits the 10 s alert and the start of the denial, each once.
-    fn receipt_watch(&mut self) {
+    fn receipt_watch(&mut self) -> Result<(), Refusal> {
         let now = self.receipt_now();
         let Some(r) = self.receipts.as_mut() else {
-            return;
+            return Ok(());
         };
+        let before = (r.alerted, r.denied);
         let health = r.tracker.health(now);
         let (head, ack) = (r.head, r.tracker.acknowledged());
         let record = match health {
@@ -293,8 +296,15 @@ impl Inner {
             let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
             let meta = Meta::new(0, AuditAction::ReceiptAlert, [0; 16], epoch, outcome)
                 .with_detail(detail);
-            let _ = self.commit(Event::AuditOnly { time: now }, Some(meta));
+            if let Err(e) = self.audit(Event::AuditOnly { time: now }, meta) {
+                // Not recorded: the next tick records it.
+                if let Some(r) = self.receipts.as_mut() {
+                    (r.alerted, r.denied) = before;
+                }
+                return Err(e);
+            }
         }
+        Ok(())
     }
 }
 
@@ -348,7 +358,7 @@ impl Runtime {
             if out.is_ok() {
                 r.trim();
             }
-            g.flush_receipt_events(uid);
+            g.flush_receipt_events(uid)?;
             out.map_err(Refusal::Receipt)
         })
     }
@@ -365,7 +375,7 @@ impl Runtime {
             if out.is_ok() {
                 r.trim();
             }
-            g.flush_receipt_events(uid);
+            g.flush_receipt_events(uid)?;
             out.map_err(Refusal::Receipt)
         })
     }
@@ -392,8 +402,7 @@ impl Runtime {
     /// Audits the alert and the denial. The daemon calls it every second.
     pub fn receipt_tick(&self) -> Result<(), Refusal> {
         let mut g = self.guard()?;
-        g.receipt_watch();
-        Ok(())
+        g.receipt_watch()
     }
 
     /// The deadline gate for an operation the daemon runs outside the

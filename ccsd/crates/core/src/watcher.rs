@@ -77,6 +77,7 @@ fn transient(f: &UseFault) -> bool {
                     | Refusal::RenewTooEarly
                     | Refusal::SourcePaused
                     | Refusal::Unavailable
+                    | Refusal::JournalFault
             )
     )
 }

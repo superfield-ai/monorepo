@@ -33,6 +33,19 @@ On startup core compares the journal's last clean-shutdown marker, the latch, an
 
 Provider revocation status survives the same failure by being derived, not stored first: every invalidated lease with revocation capability is re-queued on reconciliation, and the report distinguishes `local_denied` from `provider_confirmed`, `provider_pending`, `provider_unsupported` and `provider_failed`. CCSD never reports provider invalidation it has not observed. Monitor-triggered denials from [ADR 0006](0006-monitoring.md) use the same two outcomes; the resumable health pause for degraded sources is a separate state named `source_paused` that lifts automatically, while incident freezes never do.
 
+### Journal faults
+
+Added 26 November 2026 (`ccsd-audit-durability-after-journal-fault`). Core answers no operation that has no durable audit record. After any journal write or fsync failure it fails closed:
+
+- **Refused by name.** Every operation, a refusal included, is `JournalFault` (`RuntimeRefused.code` 25) and grants nothing. The call that hit the failure gets the same answer, whether the record was a grant, a refusal, a receipt event or a session close. Release manifest signing keeps its code 121 (its own name for a record it could not make) for the request whose record failed.
+- **Until it is recorded.** A journal that writes again first appends and fsyncs one audit record of the failure (action 116, principal 0, outcome 125), then serves. The next call tries this, so the daemon's one-second tick ends the state without a client.
+- **A failed fsync lasts.** A retried fsync cannot prove lost pages durable, so the process never leaves the state and the runtime is `Stopped`. The next start is unclean, reconciles (below) and writes the record before it answers. Core finds that start's duty by a best-effort marker, `journal.fault` in the store directory. If a second disk failure keeps the marker from being written, the start still reconciles, but writes no action 116 record.
+- **Denials stay possible.** `emergency_stop`, `deny`, a monitor's leak denial and an unhealthy source report still take effect. `deny` is acknowledged from the latch with `journal_recorded: false`. The authority state can still be read, and ending a proxy request or database connection, which writes nothing, still works.
+- **A clean stop is refused** while a failure is not recorded, so the restart reconciles.
+- **One writeback error, one fsync.** The fsync that cuts a failed write back never runs beside a group's fsync, so it cannot take the error that fsync must report.
+
+Evidence: `ccsd/crates/core/src/journal_fault_tests.rs`, with injected write and fsync failures and their defeat runs. Developer-host unit evidence only, with no real disk failure.
+
 ### Store incarnation
 
 `store_incarnation` is an unsigned integer starting at 1 at bootstrap and incremented on every restore or recovery activation. It is recorded in the manifest, the external registry/checkpoint, every seal binding, every lease, every approval request and share envelope ([ADR 0001](0001-approval-protocol.md)), and as the start of a new audit stream epoch. Anything bound to an older incarnation is invalid, which is the restoration half of adversarial finding AR-03. This is the single vocabulary for "which life of the store"; policy epoch, roster epoch and audit stream epoch keep their narrower meanings.

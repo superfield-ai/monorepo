@@ -123,7 +123,11 @@ impl Runtime {
         source: &str,
         healthy: bool,
     ) -> Result<(), Refusal> {
-        let mut g = self.guard()?;
+        let mut g = if healthy {
+            self.guard()?
+        } else {
+            self.guard_for_denial()?
+        };
         if !g.cfg.monitors.contains(&monitor_uid) {
             return Err(Refusal::Unauthorized);
         }
@@ -140,7 +144,7 @@ impl Runtime {
         }
         if !healthy {
             g.source_health.remove(source);
-            // Best effort: the pause already holds in memory.
+            // The pause already holds in memory. The answer needs the record.
             let t = (g.cfg.clock)().max(g.high_water);
             let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
             let meta = Meta::new(
@@ -150,8 +154,7 @@ impl Runtime {
                 epoch,
                 OUTCOME_ALLOWED + 1,
             );
-            let _ = g.commit(Event::AuditOnly { time: t }, Some(meta));
-            return Ok(());
+            return g.audit(Event::AuditOnly { time: t }, meta);
         }
         g.require_normal()?;
         let now = g.now()?;
@@ -543,6 +546,8 @@ impl Inner {
         );
         #[cfg(test)]
         let committed = if self.cfg.defeat_proxy_audit {
+            // The unsafe variant keeps no fail-closed state either.
+            self.journal_fault = false;
             Ok(())
         } else {
             committed

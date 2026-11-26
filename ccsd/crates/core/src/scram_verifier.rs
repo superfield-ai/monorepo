@@ -107,7 +107,7 @@ impl Inner {
         )
         .with_detail(digest);
         let t = (self.cfg.clock)().max(self.high_water);
-        let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+        self.audit(Event::AuditOnly { time: t }, meta)?;
         Err(why)
     }
 }
@@ -301,10 +301,7 @@ impl Inner {
                 drop(password);
                 Ok((version, verifier))
             }
-            Err(f) => {
-                g.poison_vault(uid, &f);
-                Err(Refusal::Vault(f))
-            }
+            Err(f) => Err(g.poison_vault(uid, &f)),
         }
     }
 }
