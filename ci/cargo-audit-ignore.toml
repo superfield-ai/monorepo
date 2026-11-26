@@ -85,3 +85,15 @@ async-imap release drops it: 0.12.0, the newest in the index, still requires pin
 has no pin-utils (melt-etl-pin-utils-rustsec-2026-0441, melt/docs/decisions.md)."""
 review_by = "2027-02-15"
 versions = ["0.1.1"]
+
+[[ignore]]
+id = "RUSTSEC-2026-0543"
+crate = "chrono"
+reason = """chrono is flagged unmaintained, not vulnerable. No fixed version exists: the advisory \
+says every version is affected, and the recommended alternatives are jiff and time. chrono is a \
+workspace dependency (Cargo.toml) that dozens of crates and their serde types name, so replacing \
+it is a workspace-wide rewrite of timestamp types and database encodings, not a dependency bump. \
+The warning is about upkeep, and no exploitable defect is reported. Review again for a chrono \
+release or a planned move to jiff or time."""
+review_by = "2027-05-20"
+versions = ["0.4.44"]
