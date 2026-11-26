@@ -952,6 +952,7 @@ fn main() -> ExitCode {
             .with_install_profile(install_profile)
             .with_execution_profiles(execution_profiles.clone())
             .with_cache_root(config.cache_root.clone())
+            .with_build_context_grants(config.build_contexts.clone())
             .with_receipt_key(std::sync::Arc::clone(&receipt_key))
             .with_attempt_watchdog(attempt_watchdog),
         );

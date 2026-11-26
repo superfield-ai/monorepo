@@ -57,6 +57,7 @@ pub fn validate_registered_projects(
             image: entry.image.clone(),
             builder_image: entry.builder_image.clone(),
             builder_platform: entry.builder_platform.clone(),
+            image_contexts: entry.image_contexts.clone(),
             secrets: entry
                 .secrets
                 .iter()

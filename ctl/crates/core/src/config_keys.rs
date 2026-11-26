@@ -39,6 +39,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
 /// feature is the one person certain to hit it.
 pub(crate) const GLOBAL_KEYS: &[&str] = &[
     "agent_name",
+    "build_contexts",
     "cluster",
     "credentials",
     "flowd",
@@ -80,6 +81,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "evidence_reuse",
             "groups",
             "image",
+            "image_contexts",
             "max_concurrent",
             "memory_flag_basis",
             "memory_headroom",

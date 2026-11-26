@@ -831,7 +831,15 @@ fn run_ci_attempt(
     let forge_sandbox::ResolvedImage {
         image: resolved_image,
         hold: _image_hold,
-    } = forge_sandbox::resolve_image_held(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
+    } = forge_sandbox::resolve_image_held_with(
+        &image_spec,
+        worktree.as_deref(),
+        db.ci_docker_args(),
+        &forge_sandbox::resolve_build_contexts(
+            &db.config().ci_image_contexts.value,
+            &db.config().build_context_grants.value,
+        )?,
+    )?;
     let mut sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),

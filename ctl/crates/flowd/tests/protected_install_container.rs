@@ -1198,6 +1198,7 @@ async fn peer_receipt(
         image: sup::STEP_IMAGE.into(),
         builder_image: sup::STEP_IMAGE.into(),
         builder_platform: "linux/amd64".into(),
+        image_contexts: Vec::new(),
         secrets: Vec::new(),
         mounts: Vec::new(),
         network_rules: Vec::new(),

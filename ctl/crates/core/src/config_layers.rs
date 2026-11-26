@@ -43,6 +43,12 @@ pub(crate) fn apply_global(config: &mut Config, global: &GlobalConfig) {
             layer: Layer::Global,
         };
     }
+    if !global.build_contexts.is_empty() {
+        config.build_context_grants = Resolved {
+            value: global.build_contexts.clone(),
+            layer: Layer::Global,
+        };
+    }
     if !global.state_dir.is_empty() {
         config.state_dir = Resolved {
             value: PathBuf::from(&global.state_dir),
@@ -161,6 +167,11 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
         Layer::Project,
     );
     set_str(&mut config.ci_image, &project.ci.image, Layer::Project);
+    set_list(
+        &mut config.ci_image_contexts,
+        &project.ci.image_contexts,
+        Layer::Project,
+    );
     set_list(&mut config.ci_env, &project.ci.env, Layer::Project);
     set_list(
         &mut config.ci_docker_args,

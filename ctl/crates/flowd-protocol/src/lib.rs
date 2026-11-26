@@ -1210,6 +1210,10 @@ pub struct RegisteredProject {
     /// gets no Docker control credentials and no push credentials.
     pub builder_image: String,
     pub builder_platform: String,
+    /// Names of extra build contexts the `dockerfile:` image copies from,
+    /// granted by the node's `build_contexts` (`forgectl-ci-image-named-build-contexts`).
+    #[serde(default)]
+    pub image_contexts: Vec<String>,
     /// Secret *references* the attempt may use; values are resolved by the
     /// authority at run time from protected sources.
     pub secrets: Vec<SecretSourceEntry>,

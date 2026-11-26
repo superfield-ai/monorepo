@@ -573,3 +573,76 @@ fn without_the_hold_another_build_removes_the_tag_and_create_fails() {
     let err = scratch.create(&t1).unwrap_err();
     assert!(err.contains("No such image"), "{err}");
 }
+
+/// A one-file context directory under the scratch dir, and a Dockerfile that
+/// copies that file out of the named context `web`.
+fn context_spec(scratch: &DockerScratch, content: &str) -> (String, Vec<crate::BuildContext>) {
+    let ctx = scratch.dir.join("web-input");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::write(ctx.join("marker"), content).unwrap();
+    let path = scratch.dir.join("Dockerfile.ctx");
+    std::fs::write(&path, "FROM scratch\nCOPY --from=web marker /marker\n").unwrap();
+    let grants = std::collections::BTreeMap::from([("web".to_string(), ctx.display().to_string())]);
+    let contexts = crate::resolve_build_contexts(&["web".to_string()], &grants).unwrap();
+    (
+        format!("dockerfile:{}:{}", path.display(), scratch.dir.display()),
+        contexts,
+    )
+}
+
+/// The `/marker` file of `tag`'s image, read through `docker create` and
+/// `docker cp`.
+fn marker_of(tag: &str) -> String {
+    let out = Command::new("docker")
+        .args(["create", "--pull", "never", tag, "/nothing"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let cp = Command::new("docker")
+        .args(["cp", &format!("{id}:/marker"), "-"])
+        .output()
+        .unwrap();
+    let _ = Command::new("docker").args(["rm", &id]).output();
+    assert!(cp.status.success(), "{cp:?}");
+    // `docker cp -` writes a tar stream: the file's bytes are in it.
+    String::from_utf8_lossy(&cp.stdout).into_owned()
+}
+
+/// Criterion 1: a Dockerfile copies a file from a granted named context.
+/// Builds a real image, so it is listed in ci/not-run-in-ci.tsv.
+#[test]
+fn a_dockerfile_copies_a_file_from_a_granted_named_context() {
+    if !docker_builds_here() {
+        forge_test_skip::skipping!("no docker on this host");
+        return;
+    }
+    let scratch = DockerScratch::new("ctx-copy");
+    let (spec, contexts) = context_spec(&scratch, "from-the-context");
+    let (tag, _hold) =
+        crate::resolve_dockerfile_with(&scratch.retention, &spec, None, &[], &contexts).unwrap();
+    assert!(marker_of(&tag).contains("from-the-context"));
+}
+
+/// Criterion 3: the same Dockerfile with different context content gets a
+/// different tag, and each run's image holds its own content. Defeat run:
+/// with the tag over the Dockerfile bytes only, the second build reuses the
+/// first tag and this fails. Builds real images, so it is listed in
+/// ci/not-run-in-ci.tsv.
+#[test]
+fn two_builds_with_different_context_content_never_share_an_image() {
+    if !docker_builds_here() {
+        forge_test_skip::skipping!("no docker on this host");
+        return;
+    }
+    let scratch = DockerScratch::new("ctx-swap");
+    let (spec, contexts) = context_spec(&scratch, "first");
+    let (t1, _run_a) =
+        crate::resolve_dockerfile_with(&scratch.retention, &spec, None, &[], &contexts).unwrap();
+    let (spec, contexts) = context_spec(&scratch, "second");
+    let (t2, _run_b) =
+        crate::resolve_dockerfile_with(&scratch.retention, &spec, None, &[], &contexts).unwrap();
+    assert_ne!(t1, t2);
+    assert!(marker_of(&t1).contains("first"));
+    assert!(marker_of(&t2).contains("second"));
+}

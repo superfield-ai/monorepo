@@ -484,9 +484,21 @@ pub fn resolve_image_held(
     dir: Option<&str>,
     docker_args: &[String],
 ) -> Result<ResolvedImage, String> {
+    resolve_image_held_with(image, dir, docker_args, &[])
+}
+
+/// [`resolve_image_held`] with named extra build contexts
+/// (`forgectl-ci-image-named-build-contexts`), already resolved against the
+/// node grant by [`resolve_build_contexts`].
+pub fn resolve_image_held_with(
+    image: &str,
+    dir: Option<&str>,
+    docker_args: &[String],
+    contexts: &[BuildContext],
+) -> Result<ResolvedImage, String> {
     if image.starts_with(DOCKERFILE_PREFIX) {
         let retention = images::Retention::system()?;
-        let (image, hold) = resolve_dockerfile(&retention, image, dir, docker_args)?;
+        let (image, hold) = resolve_dockerfile_with(&retention, image, dir, docker_args, contexts)?;
         return Ok(ResolvedImage {
             image,
             hold: Some(hold),
@@ -505,11 +517,24 @@ pub fn resolve_image_held(
 
 /// Build a `dockerfile:` spec under `retention`'s prefix, holding its tag
 /// first, then prune what the build superseded.
+#[cfg(test)]
 pub(crate) fn resolve_dockerfile(
     retention: &images::Retention,
     image: &str,
     dir: Option<&str>,
     docker_args: &[String],
+) -> Result<(String, images::ImageHold), String> {
+    resolve_dockerfile_with(retention, image, dir, docker_args, &[])
+}
+
+/// [`resolve_dockerfile`] with named extra build contexts. The tag covers a
+/// digest of every context's content.
+pub(crate) fn resolve_dockerfile_with(
+    retention: &images::Retention,
+    image: &str,
+    dir: Option<&str>,
+    docker_args: &[String],
+    contexts: &[BuildContext],
 ) -> Result<(String, images::ImageHold), String> {
     let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
         return Err(format!("{image} is not a {DOCKERFILE_PREFIX} spec"));
@@ -539,7 +564,7 @@ pub(crate) fn resolve_dockerfile(
     };
     let bytes = std::fs::read(&read_path)
         .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
-    let tag = retention.tag_for_bytes(&bytes);
+    let tag = retention.tag_for_bytes(&build_contexts::tag_input(&bytes, contexts)?);
     // `ctl-sandbox-build-prunes-live-run-tags`: held before the build, so a
     // prune that runs while this one builds, or between this build and the
     // run's container, keeps the tag. A prune that ran just before the hold
@@ -562,6 +587,7 @@ pub(crate) fn resolve_dockerfile(
             args.push(format!("HTTPS_PROXY={}", proxy_val));
         }
     }
+    args.extend(build_contexts::build_context_args(contexts));
     args.push(build_context.clone());
 
     let status = Command::new("docker")
@@ -1428,6 +1454,8 @@ mod private_home;
 mod private_home_tests;
 
 pub mod backend;
+pub mod build_contexts;
+pub use build_contexts::{resolve_build_contexts, BuildContext};
 pub mod bounded_lock;
 pub mod egress;
 pub mod egress_proxy;
