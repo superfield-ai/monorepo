@@ -982,8 +982,8 @@ struct Inner {
     journal: Journal,
     /// The key stores that hold this store's code-signing keys (ADR 0040).
     key_stores: Vec<KeyStore>,
-    /// Set while a broker call holds the lock ([`Runtime::deferred`]): its
-    /// records are written, and made durable after the lock is let go.
+    /// Set while a group-commit call holds the lock ([`Runtime::deferred`]):
+    /// its records are written, and made durable after the lock is let go.
     defer_sync: bool,
     latch: Option<Latch>,
     state: State,
