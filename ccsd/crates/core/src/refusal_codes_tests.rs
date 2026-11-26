@@ -493,3 +493,26 @@ fn the_published_codes_are_pinned() {
     assert_eq!(BindFault::NotEnrolled.code(), 100);
     assert_eq!(BindFault::PresentRefused(String::new()).code(), 107);
 }
+
+/// Codes 127 and 128 are audit outcomes (227, 228) of ADR 0040, never a reply.
+/// No refusal may use them, and `OUTCOME_DENIED_BASE` plus each is the outcome.
+#[test]
+fn the_signing_audit_codes_127_and_128_are_pinned_and_unused_by_any_refusal() {
+    assert_eq!(code_map::REFUSALS_SUPPRESSED, 127);
+    assert_eq!(code_map::SIGNING_KEY_UNREADABLE, 128);
+    assert_eq!(
+        crate::audit::OUTCOME_DENIED_BASE + code_map::REFUSALS_SUPPRESSED,
+        227
+    );
+    assert_eq!(
+        crate::audit::OUTCOME_DENIED_BASE + code_map::SIGNING_KEY_UNREADABLE,
+        228
+    );
+    for f in [
+        crate::signing_keys::SigningKeyFault::NoSuchKey,
+        crate::signing_keys::SigningKeyFault::KeyAlreadyHeld,
+    ] {
+        let c = Refusal::SigningKey(f).code();
+        assert!(c != 127 && c != 128);
+    }
+}

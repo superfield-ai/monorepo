@@ -258,9 +258,20 @@ impl Verifier {
                 &prev_head,
             ),
         ));
+        // Objects are read from the sink a batch at a time: one round trip for
+        // up to 256 records, not one each.
+        let mut ahead: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
         while done < upto {
             let n = done + 1;
-            let obj = match self.sink.read(stream, n) {
+            if ahead.is_empty() {
+                let want = usize::try_from(upto - done).unwrap_or(usize::MAX).min(256);
+                ahead = self
+                    .sink
+                    .read_batch(stream, n, want)
+                    .map_err(Refusal::Sink)?
+                    .into();
+            }
+            let obj = match ahead.pop_front().ok_or(SinkError::NotFound) {
                 Ok(o) => o,
                 Err(SinkError::NotFound) => {
                     let later = self.sink.sequences(stream).map_err(Refusal::Sink)?;

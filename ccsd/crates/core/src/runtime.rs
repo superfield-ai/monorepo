@@ -285,6 +285,19 @@ pub struct Config {
     /// threshold. The defeat run of the missing-share test sets it.
     #[cfg(test)]
     pub defeat_approval_quorum: bool,
+    /// Test-only: release manifest refusals are all written, as before the
+    /// per-UID bound (ADR 0040). The defeat run of `typed_sign_tests.rs`.
+    #[cfg(test)]
+    pub(crate) defeat_no_refusal_limit: bool,
+    /// Test-only: `require_new_key` stops at the first entry it cannot open.
+    #[cfg(test)]
+    pub(crate) defeat_first_unreadable_stops: bool,
+    /// Test-only: every code-signing key entry fails to open, so a start meets
+    /// an unopenable key (`tests/signing_key_process.rs`, feature
+    /// `test-unopenable-signing-key`, set by the `ccsd` environment variable
+    /// `CCSD_TEST_UNOPENABLE_SIGNING_KEY`).
+    #[cfg(any(test, feature = "test-unopenable-signing-key"))]
+    pub unopenable_signing_key: bool,
     /// Test-only: a Tier 2 rotation start and its later steps need only one
     /// administrator, not a quorum bundle.
     #[cfg(test)]
@@ -504,6 +517,12 @@ impl Config {
             #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
             defeat_rotation_policy: false,
             #[cfg(test)]
+            defeat_no_refusal_limit: false,
+            #[cfg(test)]
+            defeat_first_unreadable_stops: false,
+            #[cfg(any(test, feature = "test-unopenable-signing-key"))]
+            unopenable_signing_key: false,
+            #[cfg(test)]
             defeat_approval_quorum: false,
             #[cfg(test)]
             defeat_tier2_single_admin: false,
@@ -720,6 +739,12 @@ pub(crate) mod code_map {
     /// Every `SigningKeyFault` shares it, the reason names the fault (ADR
     /// 0040). The range 126 to 129 was free.
     pub const SIGNING_KEY: u16 = 126;
+    /// Refusal records of a release manifest were counted, not written (ADR
+    /// 0040). The outcome of the summary record is 100 + this.
+    pub const REFUSALS_SUPPRESSED: u16 = 127;
+    /// A code-signing key entry could not be opened and was skipped (ADR 0040).
+    /// The outcome of its record is 100 + this.
+    pub const SIGNING_KEY_UNREADABLE: u16 = 128;
     /// `FenceFault` as `FENCE_BASE + index` (ADR 0027). The range 130 to 139
     /// was free (typed signing owns 110 to 125, code-signing keys 126).
     pub const FENCE_BASE: u16 = 130;
@@ -966,6 +991,9 @@ struct Inner {
     denied: HashSet<Scope>,
     high_water: u64,
     audit: AuditState,
+    /// Every stream epoch of this incarnation, oldest first, kept as records
+    /// are appended so the epochs answer needs no journal replay.
+    epoch_log: Vec<AuditEpoch>,
     seal: Option<DynSeal>,
     vault: Option<Vault>,
     leases: HashMap<[u8; 16], provider_ops::Lease>,
@@ -1000,6 +1028,8 @@ struct Inner {
     receipts: Option<receipt_ops::Receipts>,
     /// The writer fence of a recovered store (ADR 0027), from `fence.log`.
     fence: Option<crate::fencing::Fence>,
+    /// Refusal bounds and unreadable-key notes of code-signing (ADR 0040).
+    signing_audit: signing_key_ops::SigningAudit,
 }
 
 pub struct Runtime {
@@ -1009,6 +1039,10 @@ pub struct Runtime {
     durable: Arc<Durability>,
     /// The MCP interface UIDs (ADR 0016), read without the state lock.
     mcp_peers: BTreeSet<u32>,
+    /// The records of the one earlier epoch the shipper is pulling, read from
+    /// the journal once. An earlier epoch never changes, so this saves a replay
+    /// of the whole journal for every pull of 256 records.
+    history_cache: Mutex<Option<(u64, Arc<Vec<SignedAudit>>)>>,
 }
 
 /// The calls that keep access already granted alive (a reauthorization of an
@@ -1092,6 +1126,7 @@ struct Replay {
     high_water: u64,
     audit_epoch: u64,
     audit_head: [u8; 32],
+    epochs: Vec<AuditEpoch>,
     seen_any: bool,
     /// Newest journaled vault commit: counter and manifest hash.
     vault: Option<(u64, [u8; 32])>,
@@ -1125,6 +1160,7 @@ impl Replay {
             high_water: 0,
             audit_epoch: 0,
             audit_head: [0; 32],
+            epochs: Vec::new(),
             seen_any: false,
             vault: None,
             leases: HashMap::new(),
@@ -1148,6 +1184,10 @@ impl Replay {
         if let Some(a) = audit {
             AuditRecord::decode(&a.bytes).map_err(|_| corrupt("undecodable audit"))?;
             self.audit_head = a.hash();
+            if let (Ok(rec), Some(cur)) = (AuditRecord::decode(&a.bytes), self.epochs.last_mut()) {
+                cur.records = rec.sequence;
+                cur.head_hash = a.hash();
+            }
         }
         match event {
             Event::Bootstrap {
@@ -1161,11 +1201,25 @@ impl Replay {
                 self.store_id = Some(*store_id);
                 self.incarnation = *incarnation;
             }
-            Event::Started { epoch, .. } => {
+            Event::Started {
+                epoch,
+                audit_key,
+                prev_head,
+                ..
+            } => {
                 if *epoch != self.audit_epoch + 1 {
                     return Err(corrupt("audit epoch not sequential"));
                 }
                 self.audit_epoch = *epoch;
+                self.epochs.push(AuditEpoch {
+                    store_id: self.store_id.unwrap_or([0; 16]),
+                    incarnation: self.incarnation,
+                    epoch: *epoch,
+                    audit_key: *audit_key,
+                    prev_head: *prev_head,
+                    records: 0,
+                    head_hash: [0; 32],
+                });
             }
             Event::ProviderMintIntent { .. }
             | Event::ProviderMintOutcome { .. }
@@ -1348,6 +1402,8 @@ impl Runtime {
             .as_ref()
             .map(|r| receipt_ops::Receipts::new(r, cfg.store_id, incarnation, 1, now))
             .transpose()?;
+        let cfg_store_id = cfg.store_id;
+        let first_key = signer.public_key();
         let mut inner = Inner {
             cfg,
             journal,
@@ -1361,6 +1417,15 @@ impl Runtime {
             nonces: HashSet::new(),
             denied: HashSet::new(),
             high_water: now,
+            epoch_log: vec![AuditEpoch {
+                store_id: cfg_store_id,
+                incarnation,
+                epoch: 1,
+                audit_key: first_key,
+                prev_head: [0; 32],
+                records: 0,
+                head_hash: [0; 32],
+            }],
             audit: AuditState {
                 signer,
                 epoch: 1,
@@ -1383,10 +1448,12 @@ impl Runtime {
             team: team_ops::TeamState::default(),
             migration: migration::MigState::None,
             fence: None,
+            signing_audit: Default::default(),
             receipts,
         };
         inner.flush_receipt_events(0);
         Ok(Runtime {
+            history_cache: Mutex::new(None),
             mcp_peers: inner.cfg.mcp_peers.clone(),
             keep_alive: KeepAliveGate::new(&inner.cfg),
             durable: inner.journal.durability(),
@@ -1479,6 +1546,16 @@ impl Runtime {
             .map(|r| receipt_ops::Receipts::new(r, cfg.store_id, incarnation, epoch, now))
             .transpose()?;
 
+        let mut epoch_log = std::mem::take(&mut replay.epochs);
+        epoch_log.push(AuditEpoch {
+            store_id: cfg.store_id,
+            incarnation,
+            epoch,
+            audit_key: signer.public_key(),
+            prev_head: replay.audit_head,
+            records: 0,
+            head_hash: [0; 32],
+        });
         let mut inner = Inner {
             cfg,
             journal,
@@ -1496,6 +1573,7 @@ impl Runtime {
             nonces: replay.nonces,
             denied,
             high_water: now,
+            epoch_log,
             audit: AuditState {
                 signer,
                 epoch,
@@ -1519,6 +1597,7 @@ impl Runtime {
             migration: replay.migration,
             receipts,
             fence,
+            signing_audit: Default::default(),
         };
         inner.flush_receipt_events(0);
         let mut invalidated = Vec::new();
@@ -1545,6 +1624,7 @@ impl Runtime {
         };
         Ok((
             Runtime {
+                history_cache: Mutex::new(None),
                 mcp_peers: inner.cfg.mcp_peers.clone(),
                 keep_alive: KeepAliveGate::new(&inner.cfg),
                 durable: inner.journal.durability(),
@@ -2164,6 +2244,7 @@ impl Runtime {
         let outcome = (|| {
             let mut g = self.guard()?;
             g.require_normal()?;
+            g.flush_refusal_summaries();
             let now = (g.cfg.clock)().max(g.high_water);
             g.journal
                 .append(&Event::CleanShutdown { time: now }, None)
@@ -2477,6 +2558,10 @@ impl Inner {
         if let Some(s) = &signed {
             self.audit.seq += 1;
             self.audit.head = s.hash();
+            if let Some(cur) = self.epoch_log.last_mut() {
+                cur.records = self.audit.seq;
+                cur.head_hash = self.audit.head;
+            }
             if let Some(r) = self.receipts.as_mut() {
                 r.note(s, self.audit.seq, time);
             }

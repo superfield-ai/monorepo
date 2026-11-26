@@ -109,7 +109,40 @@ pub trait AuditSink {
     /// Retains `bytes` at `(stream, sequence)`. The same bytes again are
     /// accepted (a retry). Other bytes are [`SinkError::Immutable`].
     fn append(&self, stream: StreamId, sequence: u64, bytes: &[u8]) -> Result<(), SinkError>;
+    /// Retains `records` at `first`, `first + 1`, and so on, and returns only
+    /// once every one of them is durable. On an error none is acknowledged: a
+    /// caller repeats the whole batch, and an object already retained with the
+    /// same bytes is accepted again. A cut batch leaves a contiguous prefix.
+    fn append_batch(
+        &self,
+        stream: StreamId,
+        first: u64,
+        records: &[Vec<u8>],
+    ) -> Result<(), SinkError> {
+        for (i, r) in records.iter().enumerate() {
+            self.append(stream, first + i as u64, r)?;
+        }
+        Ok(())
+    }
     fn read(&self, stream: StreamId, sequence: u64) -> Result<Vec<u8>, SinkError>;
+    /// Up to `count` objects from `first` on, stopping at the first one that
+    /// is not retained. An empty answer means `first` is not retained.
+    fn read_batch(
+        &self,
+        stream: StreamId,
+        first: u64,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>, SinkError> {
+        let mut out = Vec::new();
+        for n in first..first.saturating_add(count as u64) {
+            match self.read(stream, n) {
+                Ok(o) => out.push(o),
+                Err(SinkError::NotFound) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
     /// The retained sequences of one stream, ascending.
     fn sequences(&self, stream: StreamId) -> Result<Vec<u64>, SinkError>;
     fn streams(&self) -> Result<Vec<StreamId>, SinkError>;
@@ -122,6 +155,11 @@ pub trait AuditSink {
 /// A write-once sink in one directory the sink's own account owns (0700).
 pub struct LocalSink {
     root: PathBuf,
+    /// Test-only: milliseconds a batch waits after its bytes are written and
+    /// before they are made durable and published, so a test can kill the sink
+    /// between the write and the fsync.
+    #[cfg(feature = "test-sink-fsync-faults")]
+    pub stall_before_durable_ms: u64,
 }
 
 impl LocalSink {
@@ -136,6 +174,8 @@ impl LocalSink {
         }
         Ok(Self {
             root: root.to_path_buf(),
+            #[cfg(feature = "test-sink-fsync-faults")]
+            stall_before_durable_ms: 0,
         })
     }
 
@@ -176,6 +216,71 @@ impl AuditSink for LocalSink {
             f.sync_all()
         })();
         // Closed to change again whatever happened above.
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o500));
+        r?;
+        Ok(())
+    }
+
+    /// One batch, one durable commit. Each record is written under a
+    /// temporary name, every file and then the directory is fsynced, and only
+    /// then are the records renamed to their names in sequence order. A name
+    /// ending `.rec` therefore always names durable bytes, a kill at any point
+    /// leaves a contiguous prefix, and the caller is answered after the last
+    /// rename is durable.
+    fn append_batch(
+        &self,
+        stream: StreamId,
+        first: u64,
+        records: &[Vec<u8>],
+    ) -> Result<(), SinkError> {
+        if records.iter().any(|r| r.len() > MAX_OBJECT_BYTES) {
+            return Err(SinkError::TooLarge);
+        }
+        let dir = self.stream_dir(stream);
+        if !dir.exists() {
+            fs::create_dir(&dir)?;
+        }
+        let mut todo: Vec<(u64, &Vec<u8>)> = Vec::new();
+        for (i, bytes) in records.iter().enumerate() {
+            let seq = first + i as u64;
+            match fs::read(self.object(stream, seq)) {
+                Ok(existing) if existing == *bytes => {}
+                Ok(_) => return Err(SinkError::Immutable),
+                Err(_) => todo.push((seq, bytes)),
+            }
+        }
+        if todo.is_empty() {
+            return Ok(());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let r = (|| -> io::Result<()> {
+            let mut files = Vec::with_capacity(todo.len());
+            for (seq, bytes) in &todo {
+                let tmp = dir.join(format!("{seq:020}.tmp"));
+                // A leftover of a batch that was cut short.
+                let _ = fs::remove_file(&tmp);
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o400)
+                    .open(&tmp)?;
+                f.write_all(bytes)?;
+                files.push(f);
+            }
+            #[cfg(feature = "test-sink-fsync-faults")]
+            std::thread::sleep(std::time::Duration::from_millis(
+                self.stall_before_durable_ms,
+            ));
+            sync_all_parallel(&files)?;
+            fs::File::open(&dir)?.sync_all()?;
+            for (seq, _) in &todo {
+                fs::rename(
+                    dir.join(format!("{seq:020}.tmp")),
+                    self.object(stream, *seq),
+                )?;
+            }
+            fs::File::open(&dir)?.sync_all()
+        })();
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o500));
         r?;
         Ok(())
@@ -225,6 +330,36 @@ impl AuditSink for LocalSink {
     }
 }
 
+/// Threads that fsync one batch's files together.
+const SYNC_THREADS: usize = 16;
+
+/// Fsyncs every file. The fsyncs run at once, so the filesystem makes them
+/// durable in a few journal commits and not one commit each: one at a time a
+/// 256-record batch took 256 commits (measured 8 times slower on the
+/// developer host). Returns once every file is durable, or at the first error.
+fn sync_all_parallel(files: &[fs::File]) -> io::Result<()> {
+    if files.len() <= 1 {
+        return files.iter().try_for_each(|f| f.sync_all());
+    }
+    let per = files.len().div_ceil(SYNC_THREADS);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(per)
+            .map(|chunk| s.spawn(move || chunk.iter().try_for_each(|f| f.sync_all())))
+            .collect();
+        let mut result = Ok(());
+        for h in handles {
+            let r = h
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("fsync thread panicked")));
+            if result.is_ok() {
+                result = r;
+            }
+        }
+        result
+    })
+}
+
 const OP_APPEND: u8 = 1;
 const OP_READ: u8 = 2;
 const OP_SEQUENCES: u8 = 3;
@@ -232,6 +367,11 @@ const OP_STREAMS: u8 = 4;
 const OP_OVERWRITE: u8 = 5;
 const OP_TRUNCATE: u8 = 6;
 const OP_DELETE: u8 = 7;
+const OP_APPEND_BATCH: u8 = 8;
+const OP_READ_BATCH: u8 = 9;
+/// Most records one batch request carries.
+pub const MAX_BATCH: usize = 256;
+const MAX_BATCH_BYTES: usize = MAX_BATCH * (MAX_OBJECT_BYTES + 4);
 
 const ST_OK: u8 = 0;
 const ST_IMMUTABLE: u8 = 1;
@@ -246,7 +386,12 @@ fn read_request(c: &mut UnixStream) -> io::Result<(u8, Vec<u8>, u64, Vec<u8>)> {
     let mut head = [0u8; 1 + 32 + 8 + 4];
     c.read_exact(&mut head)?;
     let len = u32::from_le_bytes(head[41..45].try_into().unwrap()) as usize;
-    if len > MAX_OBJECT_BYTES {
+    let limit = if head[0] == OP_APPEND_BATCH {
+        MAX_BATCH_BYTES
+    } else {
+        MAX_OBJECT_BYTES
+    };
+    if len > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut payload = vec![0u8; len];
@@ -257,6 +402,20 @@ fn read_request(c: &mut UnixStream) -> io::Result<(u8, Vec<u8>, u64, Vec<u8>)> {
         u64::from_le_bytes(head[33..41].try_into().unwrap()),
         payload,
     ))
+}
+
+/// A batch payload is each record as a u32 length and its bytes.
+pub(crate) fn split_batch(mut p: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    while !p.is_empty() {
+        let n = u32::from_le_bytes(p.get(..4)?.try_into().ok()?) as usize;
+        out.push(p.get(4..4 + n)?.to_vec());
+        p = &p[4 + n..];
+        if out.len() > MAX_BATCH {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn reply(c: &mut UnixStream, status: u8, payload: &[u8]) -> io::Result<()> {
@@ -277,11 +436,18 @@ fn status_of(e: &SinkError) -> u8 {
 /// Serves one [`AuditSink`] on a Unix socket, one request per connection.
 pub struct SinkServer<S: AuditSink> {
     sink: S,
+    /// Test-only defeat: a batch is answered before it is made durable.
+    #[cfg(feature = "test-sink-fsync-faults")]
+    pub ack_before_durable: bool,
 }
 
 impl<S: AuditSink> SinkServer<S> {
     pub fn new(sink: S) -> Self {
-        Self { sink }
+        Self {
+            sink,
+            #[cfg(feature = "test-sink-fsync-faults")]
+            ack_before_durable: false,
+        }
     }
 
     fn handle(&self, c: &mut UnixStream) -> io::Result<()> {
@@ -289,6 +455,39 @@ impl<S: AuditSink> SinkServer<S> {
         let Some(s) = StreamId::from_wire(&stream) else {
             return reply(c, ST_BAD_REQUEST, &[]);
         };
+        if op == OP_APPEND_BATCH {
+            let Some(records) = split_batch(&payload) else {
+                return reply(c, ST_BAD_REQUEST, &[]);
+            };
+            #[cfg(feature = "test-sink-fsync-faults")]
+            if self.ack_before_durable {
+                reply(c, ST_OK, &[])?;
+                let _ = self.sink.append_batch(s, seq, &records);
+                return Ok(());
+            }
+            return match self.sink.append_batch(s, seq, &records) {
+                Ok(()) => reply(c, ST_OK, &[]),
+                Err(e) => reply(c, status_of(&e), &[]),
+            };
+        }
+        if op == OP_READ_BATCH {
+            let count = payload
+                .get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map_or(0, |b| u32::from_le_bytes(b) as usize)
+                .min(MAX_BATCH);
+            return match self.sink.read_batch(s, seq, count) {
+                Ok(objs) => {
+                    let mut p = Vec::new();
+                    for o in &objs {
+                        p.extend_from_slice(&(o.len() as u32).to_le_bytes());
+                        p.extend_from_slice(o);
+                    }
+                    reply(c, ST_OK, &p)
+                }
+                Err(e) => reply(c, status_of(&e), &[]),
+            };
+        }
         let r: Result<Vec<u8>, SinkError> = match op {
             OP_APPEND => self.sink.append(s, seq, &payload).map(|_| vec![]),
             OP_READ => self.sink.read(s, seq),
@@ -369,8 +568,23 @@ impl AuditSink for RemoteSink {
         self.call(OP_APPEND, s, seq, bytes).map(|_| ())
     }
 
+    fn append_batch(&self, s: StreamId, first: u64, records: &[Vec<u8>]) -> Result<(), SinkError> {
+        let mut payload = Vec::new();
+        for r in records {
+            payload.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            payload.extend_from_slice(r);
+        }
+        self.call(OP_APPEND_BATCH, s, first, &payload).map(|_| ())
+    }
+
     fn read(&self, s: StreamId, seq: u64) -> Result<Vec<u8>, SinkError> {
         self.call(OP_READ, s, seq, &[])
+    }
+
+    fn read_batch(&self, s: StreamId, first: u64, count: usize) -> Result<Vec<Vec<u8>>, SinkError> {
+        let n = count.min(MAX_BATCH) as u32;
+        let b = self.call(OP_READ_BATCH, s, first, &n.to_le_bytes())?;
+        split_batch(&b).ok_or_else(|| SinkError::Io("malformed batch reply".into()))
     }
 
     fn sequences(&self, s: StreamId) -> Result<Vec<u64>, SinkError> {

@@ -27,7 +27,7 @@
 ## Consequences and limits
 
 - **The authenticated path is the kernel's answer for the peer UID.** In one UID, which is what is proven, the verifier cannot tell core from any other process of that UID. With two UIDs it can. A compromised core host can name any key. That is the trust ADR 0011 already gives core's audit key. It is not a new weakness, and a verifier on another host needs a different channel (not built).
-- **History costs a journal replay per pull.** The journal is bounded (`MAX_BYTES`) and a pull returns at most 256 records, so a long history takes many replays. The shipper asks for history only while the sink lacks it.
+- **History costs a journal replay per pull.** The journal is bounded (`MAX_BYTES`) and a pull returns at most 256 records, so a long history takes many replays. The shipper asks for history only while the sink lacks it. Since 26 November 2026 (`ccsd-audit-shipping-keeps-pace-under-load`) core keeps the epoch list as it appends, so `audit_epochs` replays nothing, and one earlier epoch's records are read once and served from memory while the shipper pulls them.
 - **Earlier epochs are shipped but not acknowledged to core.** Core's tracker covers the current epoch. The deadline for a restart is therefore the 60 s of the new epoch, whether or not the history is shipped by then: while it is not, the verifier signs nothing and core is denied.
 - **Gate coverage is by source scan.** The enumeration test reads `impl Runtime` blocks. A grant added outside one (another type, a free function) is not seen. The daemon's two signing calls are checked by text. Provider mint, broker release and the App JWT are proven at the runtime, not over the wire, because they need a configured broker.
 

@@ -124,6 +124,8 @@ impl Shipper {
                         e.epoch
                     )));
                 }
+                let mut objs = Vec::with_capacity(batch.records.len());
+                let first = after + 1;
                 for r in &batch.records {
                     let signed = SignedAudit {
                         bytes: r.bytes.clone(),
@@ -136,16 +138,36 @@ impl Shipper {
                             "core sent a record out of order or of another epoch".into(),
                         ));
                     }
-                    self.sink
-                        .append(stream, rec.sequence, &object_bytes(&signed))
-                        .map_err(ShipError::Sink)?;
+                    objs.push(object_bytes(&signed));
                     after = rec.sequence;
-                    shipped += 1;
                 }
+                // One durable commit for the whole pull.
+                self.sink
+                    .append_batch(stream, first, &objs)
+                    .map_err(ShipError::Sink)?;
+                shipped += objs.len();
             }
         }
         self.history_done_for.store(current, Ordering::Relaxed);
         Ok(shipped)
+    }
+
+    fn flush_run(
+        &self,
+        stream: StreamId,
+        first: u64,
+        run: &mut Vec<Vec<u8>>,
+        pass: &mut Pass,
+    ) -> Result<(), ShipError> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        self.sink
+            .append_batch(stream, first, run)
+            .map_err(ShipError::Sink)?;
+        pass.shipped += run.len();
+        run.clear();
+        Ok(())
     }
 
     fn call(&self, message: Message) -> Result<Message, ShipError> {
@@ -193,6 +215,9 @@ impl Shipper {
             pass.shipped += self.ship_history(batch.epoch)?;
         }
         let mut last = None;
+        // Consecutive records go to the sink as one batch, one durable commit.
+        let mut run: Vec<Vec<u8>> = Vec::new();
+        let mut run_first = 0;
         for r in &batch.records {
             let signed = SignedAudit {
                 bytes: r.bytes.clone(),
@@ -205,12 +230,16 @@ impl Shipper {
                 last = Some((rec.sequence, signed.hash()));
                 continue;
             }
-            self.sink
-                .append(stream, rec.sequence, &object_bytes(&signed))
-                .map_err(ShipError::Sink)?;
-            pass.shipped += 1;
+            if !run.is_empty() && run_first + run.len() as u64 != rec.sequence {
+                self.flush_run(stream, run_first, &mut run, &mut pass)?;
+            }
+            if run.is_empty() {
+                run_first = rec.sequence;
+            }
+            run.push(object_bytes(&signed));
             last = Some((rec.sequence, signed.hash()));
         }
+        self.flush_run(stream, run_first, &mut run, &mut pass)?;
         let Some((sequence, hash)) = last else {
             return Ok(pass);
         };

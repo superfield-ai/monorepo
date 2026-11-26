@@ -1407,9 +1407,12 @@ fn no_password_is_in_argv_environment_files_logs_journal_or_audit() {
     assert!(w.holders(planted.as_bytes()).is_empty());
     let texts = vec!["a log line with ".to_string() + planted];
     assert_eq!(holders_of(&[], &texts, &[], planted.as_bytes()), ["text 0"]);
-    let mut argv_child = Command::new("sleep")
-        .arg("30")
+    // The child blocks on its piped stdin until the test closes it, so the
+    // argv stays readable however long the scan takes under load.
+    let mut argv_child = Command::new("sh")
+        .args(["-c", "read _", "sh"])
         .arg(planted)
+        .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let mut env_child = Command::new("sleep")
@@ -1428,6 +1431,7 @@ fn no_password_is_in_argv_environment_files_logs_journal_or_audit() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    drop(argv_child.stdin.take());
     let _ = (argv_child.kill(), env_child.kill());
     let _ = (argv_child.wait(), env_child.wait());
     assert_eq!(

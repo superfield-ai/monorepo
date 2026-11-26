@@ -328,19 +328,25 @@ fn retire_retry_is_bounded_and_the_bound_survives_a_restart() {
     for n in 1..=MAX_RETIRE_ATTEMPTS {
         let v = rstep(&rt, &sts, job, RotationStep::Retire).unwrap();
         assert_eq!(v.retire_attempts, n);
-        assert_eq!(v.state, RotationState::Retiring);
+        let want = if n == MAX_RETIRE_ATTEMPTS {
+            RotationState::RetireExhausted
+        } else {
+            RotationState::Retiring
+        };
+        assert_eq!(v.state, want);
     }
-    let refused = Err(Refusal::Rotation(RotationFault::RetryExhausted));
+    // The state is terminal: a further retire is refused by name.
+    let refused = Err(Refusal::Rotation(RotationFault::BadState));
     assert_eq!(
         rt.rotation_advance(ADMIN, job, RotationStep::Retire),
         refused
     );
     drop(rt);
     let rt = reopen(cfg_for(&e, true));
-    assert_eq!(
-        rt.rotation_job(ADMIN, job).unwrap().retire_attempts,
-        MAX_RETIRE_ATTEMPTS
-    );
+    let v = rt.rotation_job(ADMIN, job).unwrap();
+    assert_eq!(v.retire_attempts, MAX_RETIRE_ATTEMPTS);
+    assert_eq!(v.state, RotationState::RetireExhausted);
+    assert!(v.old_retiring && !v.rotated);
     assert_eq!(
         rt.rotation_advance(ADMIN, job, RotationStep::Retire),
         refused
@@ -348,6 +354,77 @@ fn retire_retry_is_bounded_and_the_bound_survives_a_restart() {
     // The operator's way out stays open: the old key is erased by hand.
     rt.retire_secret(ADMIN, KEY, 1).unwrap();
     assert_eq!(old_key(&rt), EntryState::Retired);
+}
+
+#[test]
+fn an_exhausted_retire_is_listed_and_cleared_by_an_operator_and_both_are_audited() {
+    use crate::audit::{verifying_key, AuditRecord};
+    let e = lenv();
+    let rt = lstocked(cfg_for(&e, true));
+    let sts = Sts::new(&e, true);
+    let job = start(&rt);
+    to_active(&rt, &sts, job);
+    *sts.inner.retire_old.lock().unwrap() = RevokeOutcome::Failed;
+    for _ in 0..MAX_RETIRE_ATTEMPTS {
+        rstep(&rt, &sts, job, RotationStep::Retire).unwrap();
+    }
+    let listed: Vec<_> = rt
+        .rotation_jobs(ADMIN)
+        .unwrap()
+        .into_iter()
+        .filter(|j| j.state == RotationState::RetireExhausted)
+        .collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].job_id, job);
+    // Only an administrator clears it.
+    assert_eq!(rt.rotation_abort(APP, job), Err(Refusal::Unauthorized));
+    let v = rt.rotation_abort(ADMIN, job).unwrap();
+    assert_eq!(v.state, RotationState::RetireCleared);
+    assert!(v.old_retiring && !v.rotated);
+    // Cleared once: a second clear is refused.
+    assert_eq!(
+        rt.rotation_abort(ADMIN, job),
+        Err(Refusal::Rotation(RotationFault::NotAbortable))
+    );
+    drop(rt);
+    let mut key = None;
+    let mut states = Vec::new();
+    let _j = Journal::open(&e.cfg().dir.join("journal.log"), |ev, audit| {
+        if let Event::Started { audit_key, .. } = ev {
+            key = Some(*audit_key);
+        }
+        if let Event::RotationStep {
+            intent: 0, state, ..
+        } = ev
+        {
+            states.push((*state, audit.cloned()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let vk = verifying_key(&key.unwrap()).unwrap();
+    let tail: Vec<u8> = states.iter().rev().take(2).map(|s| s.0).collect();
+    assert_eq!(
+        tail,
+        [
+            RotationState::RetireCleared as u8,
+            RotationState::RetireExhausted as u8
+        ]
+    );
+    for s in states.iter().rev().take(2) {
+        let signed = s.1.as_ref().expect("audited");
+        assert!(signed.verify(&vk));
+        let rec = AuditRecord::decode(&signed.bytes).unwrap();
+        assert_eq!(rec.action, AuditAction::RotationStep as u8);
+        assert_eq!(rec.session_id, job);
+    }
+    drop(_j);
+    // After a restart the cleared state replays.
+    let rt = reopen(cfg_for(&e, true));
+    assert_eq!(
+        rt.rotation_job(ADMIN, job).unwrap().state,
+        RotationState::RetireCleared
+    );
 }
 
 // ---- outstanding leases and tokens of the old version -------------------------

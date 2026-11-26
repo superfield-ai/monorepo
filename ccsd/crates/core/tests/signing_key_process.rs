@@ -7,6 +7,7 @@
 //! - `no_file_log_argument_or_environment_holds_a_private_key`
 //! - `a_tier_2_key_is_refused_naming_the_missing_ceremony`
 //! - `delete_erases_the_key_for_good`
+//! - `a_start_with_an_unopenable_key_names_it`
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -47,12 +48,19 @@ fn manifest(version: u64) -> Vec<u8> {
 struct Site {
     dir: tempfile::TempDir,
     admin: u32,
+    /// Starts `ccsd` with every signing key entry failing to open (feature
+    /// `test-unopenable-signing-key`).
+    unopenable: std::cell::Cell<bool>,
 }
 
 impl Site {
     fn new(admin: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let site = Site { dir, admin };
+        let site = Site {
+            dir,
+            admin,
+            unopenable: std::cell::Cell::new(false),
+        };
         std::fs::create_dir(site.store()).unwrap();
         std::fs::set_permissions(site.store(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
@@ -85,18 +93,14 @@ impl Site {
         std::fs::read_to_string(self.path("ccsd.log")).unwrap_or_default()
     }
 
-    /// Starts `ccsd`: a new store the first time, then the same store.
-    fn start(&self) -> Daemon {
-        let socket = self.path("s");
-        let _ = std::fs::remove_file(&socket);
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path("ccsd.log"))
-            .unwrap();
+    /// The `ccsd` command: a new store the first time, then the same store.
+    fn command(&self, socket: &Path) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        if self.unopenable.get() {
+            c.env("CCSD_TEST_UNOPENABLE_SIGNING_KEY", "1");
+        }
         c.arg("--socket")
-            .arg(&socket)
+            .arg(socket)
             .args(["--allow-uid", &me().to_string()])
             .args(["--admin", &self.admin.to_string()])
             .args(["--allow-uid", &self.admin.to_string()])
@@ -109,6 +113,19 @@ impl Site {
             Some(rest) => c.args(["--store-id", &rest[..32]]),
             None => c.arg("--create-store"),
         };
+        c
+    }
+
+    /// Starts `ccsd`: a new store the first time, then the same store.
+    fn start(&self) -> Daemon {
+        let socket = self.path("s");
+        let _ = std::fs::remove_file(&socket);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path("ccsd.log"))
+            .unwrap();
+        let mut c = self.command(&socket);
         let mut child = c
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -449,6 +466,28 @@ fn a_tier_2_key_is_refused_naming_the_missing_ceremony() {
     }
     // Nothing was made, not even a vault.
     assert!(!site.store().join("vault.db").exists());
+    d.stop();
+}
+
+#[test]
+fn a_start_with_an_unopenable_key_names_it() {
+    let site = Site::new(me());
+    let d = site.start();
+    d.create(NAME);
+    d.stop();
+
+    site.unopenable.set(true);
+    let socket = site.path("s2");
+    let out = site.command(&socket).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("/ccsd/signing-keys/web-dev"), "{err}");
+    assert!(!socket.exists(), "nothing was served");
+
+    // Defeat run: the same store starts when its key opens.
+    site.unopenable.set(false);
+    let d = site.start();
+    d.public(NAME, &site.path("again.pem"));
     d.stop();
 }
 

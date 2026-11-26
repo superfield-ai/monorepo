@@ -197,6 +197,7 @@ impl AdminSource for TestAdmin {
 }
 
 struct World {
+    password: String,
     db: String,
     tag: String,
     t_read: String,
@@ -267,13 +268,14 @@ fn world_in(own_database: bool, signal: bool, defeat: Defeat, min: u64) -> World
         cfg,
         TestAdmin {
             role: adm,
-            password,
+            password: password.clone(),
             acquired: acquired.clone(),
             released: released.clone(),
         },
     )
     .unwrap();
     World {
+        password,
         db,
         tag,
         t_read,
@@ -548,6 +550,69 @@ fn termination_needs_the_temporary_membership_not_pg_signal_backend() {
     let t = w.adapter.terminate_sessions(&i.handle);
     assert!(matches!(t, TerminateOutcome::Terminated { .. }), "{t:?}");
     assert!(!open.alive());
+}
+
+// ---- a lost connection after the temporary grant (ADR 0014 section 6) ----------
+
+/// The roles `adm` holds as its own temporary inheriting membership.
+fn leftover(w: &World, role: &str) -> String {
+    su(&format!(
+        "select count(*) from pg_auth_members m \
+         join pg_roles r on r.oid = m.roleid join pg_roles u on u.oid = m.member \
+         where r.rolname = '{role}' and u.rolname = 'iadm_{}' \
+         and m.grantor = m.member and m.inherit_option",
+        w.tag
+    ))
+    .trim()
+    .to_string()
+}
+
+/// The admin grants itself the temporary membership and its connection drops
+/// before the revoke: the state a lost connection leaves.
+fn lose_connection_after_grant(w: &World, role: &str) {
+    let adm = format!("iadm_{}", w.tag);
+    let pw = w.password.clone();
+    let mut c = Conn::login(&w.db, &adm, pw.as_bytes()).unwrap();
+    c.query(&format!(
+        "GRANT {role} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE"
+    ))
+    .unwrap();
+    drop(c);
+}
+
+#[test]
+fn a_membership_left_by_a_lost_connection_is_swept_on_the_next_connection_and_audited() {
+    let mut w = world();
+    let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let sink = seen.clone();
+    w.adapter = w.adapter.with_sweep_audit(Arc::new(move |s| {
+        sink.lock().unwrap().push(s.roles.clone())
+    }));
+    let i = issue(&w, &["read"], 300);
+    lose_connection_after_grant(&w, &i.role);
+    assert_eq!(leftover(&w, &i.role), "1", "the lost connection left it");
+    // The next admin connection removes it, and the call still answers.
+    assert_eq!(
+        w.adapter.revoke(&i.handle, &[0; 16]),
+        RevokeOutcome::Confirmed
+    );
+    assert_eq!(leftover(&w, &i.role), "0", "the sweep revoked it");
+    assert_eq!(*seen.lock().unwrap(), vec![vec![i.role.clone()]]);
+    // A clean connection finds nothing and writes no audit entry.
+    assert_eq!(
+        w.adapter.revoke(&i.handle, &[0; 16]),
+        RevokeOutcome::Confirmed
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn defeat_run_without_the_sweep_the_membership_stays() {
+    let w = world_with(true, Defeat::SkipSweep, 1);
+    let i = issue(&w, &["read"], 300);
+    lose_connection_after_grant(&w, &i.role);
+    let _ = w.adapter.revoke(&i.handle, &[0; 16]);
+    assert_eq!(leftover(&w, &i.role), "1", "the defeated adapter swept");
 }
 
 // ---- names an issued role plants (ADR 0015 section 2) ------------------------

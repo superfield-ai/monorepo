@@ -1876,6 +1876,7 @@ impl AttemptEngine {
 #[cfg(test)]
 mod tests {
     include!("execution_tests.rs");
+    include!("execution_builder_tests.rs");
     include!("execution_application_tests.rs");
     include!("execution_cancel_tests.rs");
     include!("attempt_state_tests.rs");
