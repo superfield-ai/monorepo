@@ -350,6 +350,8 @@ No password is in an argument, an environment variable, a file or a log line. Th
 
 A session supervisor, `melt deploy pg-supervise`, keeps the broker's 60 second session (ccsd ADR 0035). A host restart ends it and the broker. `melt deploy resume <spec.yaml>` brings both back for each entry whose session record is still under `<root>/pg-rotation/`, which `melt deploy stop` removes. `melt deploy status` says `DEGRADED` while that restart is in progress and `FAILED` with the reason when it fails. Melt installs no boot unit, so the host's start-up runs the command after it starts `ccsd`.
 
+`deploy`, `stop` and `resume` take one lock per runtime root, `<root>/pg-rotation.lock`, before they read or change `<root>/pg-rotation/`, and each waits for the holder. A deploy takes it after it provisions its first entry and keeps it until its last supervisor reports. The supervisor takes it while it binds a new session and starts the broker again, so a stop never runs between that start and its record. No broker or supervisor inherits the lock. `resume_and_stop_at_once_leave_no_broker` runs `stop` against a paused `resume`, with a pause point that only a debug build has.
+
 The operator still starts `ccsd` with the deployer as `--admin`, `--pg-broker UID=PROVIDER` and `--rotation-provider PROVIDER`, applies the policy (a `rotate` rule on `path`, an `authorize` rule for the paths), imports the Postgres administrator's password and starts that administrator's broker. The rotation is `ccsd-ctl rotation`, or a schedule the CCSD daemon ticks (`--rotation-schedule`, `--rotation-adapter`, `--rotation-tick-ms`). `melt deploy` writes no schedule.
 
 | Request | Outcome | Evidence |
