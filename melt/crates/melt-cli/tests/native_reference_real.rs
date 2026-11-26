@@ -22,10 +22,9 @@
 //! Each step prints `step <name>: ok` or `step <name>: refused: <the first refusal>`, in the order build, registry,
 //! serve, volumes, ccsd, deploy, http, quic-task, scheduler-renewal, stop, cleanup, and the log of the run holds them.
 
-
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -107,9 +106,6 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        if std::env::var_os("MELT_KEEP_RUN").is_some() {
-            return;
-        }
         unseal(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -213,9 +209,7 @@ fn cargo(args: &[&str]) {
 
 /// A workspace binary built into this test's own target directory, and its path.
 fn workspace_bin(package: &str, bin: &str) -> PathBuf {
-    cargo(&[
-        "build", "--quiet", "--locked", "-p", package, "--bin", bin,
-    ]);
+    cargo(&["build", "--quiet", "--locked", "-p", package, "--bin", bin]);
     let p = target_dir().join("debug").join(bin);
     assert!(p.is_file(), "no {}", p.display());
     p
@@ -371,8 +365,10 @@ fn write_pki(dir: &Path) {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        p.distinguished_name
-            .push(rcgen::DnType::CommonName, format!("native-reference-{name}"));
+        p.distinguished_name.push(
+            rcgen::DnType::CommonName,
+            format!("native-reference-{name}"),
+        );
         let cert = p.signed_by(&key, &issuer).unwrap();
         fs::write(dir.join(format!("{name}.pem")), cert.pem()).unwrap();
         fs::write(dir.join(format!("{name}.key")), key.serialize_pem()).unwrap();
@@ -488,7 +484,10 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
     provider.set_profiles(&["native-service", "native-worker"]);
     provider.set_relay(
         &["pg", "api", "queue-in"],
-        &[("pg-health", 6543, &["/"]), ("api-health", 8080, &["/healthz"])],
+        &[
+            ("pg-health", 6543, &["/"]),
+            ("api-health", 8080, &["/healthz"]),
+        ],
     );
     provider.set_egress(&["queue-api"]);
     provider.set_volume_root(&root.join("vols"));
@@ -610,7 +609,11 @@ impl Run {
         let _ = writeln!(f, "{line}");
     }
 
-    fn step(&mut self, name: &'static str, f: impl FnOnce(&mut Run) -> Step) -> Result<(), Stopped> {
+    fn step(
+        &mut self,
+        name: &'static str,
+        f: impl FnOnce(&mut Run) -> Step,
+    ) -> Result<(), Stopped> {
         match f(self) {
             Ok(()) => {
                 self.say(format!("step {name}: ok"));
@@ -632,7 +635,15 @@ impl Run {
     }
 
     /// `fastenv run-enrolled` as `principal` around `cmd`, with its output in `log`.
-    fn enrolled(&self, principal: &str, token: &str, renew: bool, ttl: Option<u64>, cmd: &[&str], log: &Path) -> Proc {
+    fn enrolled(
+        &self,
+        principal: &str,
+        token: &str,
+        renew: bool,
+        ttl: Option<u64>,
+        cmd: &[&str],
+        log: &Path,
+    ) -> Proc {
         let mut c = Command::new(&self.fastenv);
         c.arg("run-enrolled")
             .arg("--wire-config")
@@ -756,13 +767,17 @@ fn grant_for(spec: &Value, quic_in: bool) -> Value {
         "tiers": ["grant"],
         "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 64_000, "pids": 65_536,
                      "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
-        "volume_prefixes": ["pg", "lease"],
+        "volume_prefixes": [],
         "volume_max_bytes": 4u64 << 30,
         "volume_max_inodes": 1_000_000,
     })
 }
 
-fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> Option<String>) -> Result<String, String> {
+fn wait_for(
+    what: &str,
+    secs: u64,
+    mut f: impl FnMut() -> Option<String>,
+) -> Result<String, String> {
     let until = Instant::now() + Duration::from_secs(secs);
     loop {
         if let Some(v) = f() {
@@ -791,13 +806,17 @@ fn http(method: &str, port: u16, path: &str, body: &str) -> Result<(u16, String)
     )
     .map_err(|e| format!("write: {e}"))?;
     let mut text = String::new();
-    s.read_to_string(&mut text).map_err(|e| format!("read: {e}"))?;
+    s.read_to_string(&mut text)
+        .map_err(|e| format!("read: {e}"))?;
     let status = text
         .split(' ')
         .nth(1)
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| format!("no status line: {text:?}"))?;
-    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_owned();
     Ok((status, body))
 }
 
@@ -928,8 +947,12 @@ fn step_serve(run: &mut Run) -> Step {
     let n = &run.names;
     let registry = n.registry.clone();
     let spec = n.spec();
-    let image = melt_runtime::ImageRef::parse(melt_runtime::testpg::IMAGE).map_err(|e| e.to_string())?;
-    let pg_repo = format!("{registry}/{}", image.repository().ok_or("no postgres repository")?);
+    let image =
+        melt_runtime::ImageRef::parse(melt_runtime::testpg::IMAGE).map_err(|e| e.to_string())?;
+    let pg_repo = format!(
+        "{registry}/{}",
+        image.repository().ok_or("no postgres repository")?
+    );
     let repos = vec![
         format!("{registry}/reference/api"),
         format!("{registry}/reference/worker"),
@@ -955,11 +978,10 @@ fn step_serve(run: &mut Run) -> Step {
     let evidence_file = String::from_utf8_lossy(&rec.stdout).trim().to_owned();
     let grant = grant_for(&spec, quic_in);
     let mut deploy = grant.clone();
-    deploy["volume_prefixes"] = json!(["pg", "lease"]);
+    deploy["volume_prefixes"] = json!(["pg"]);
+    // Each principal registers the volumes its own jobs mount: the replicas' lease volume is the scheduler's.
     let mut sched = grant;
-    sched.as_object_mut().unwrap().remove("volume_prefixes");
-    sched.as_object_mut().unwrap().remove("volume_max_bytes");
-    sched.as_object_mut().unwrap().remove("volume_max_inodes");
+    sched["volume_prefixes"] = json!(["lease"]);
     let cfg = json!({
         "state_dir": root.join("op"),
         "cgroup_root": format!("fe-nr-{}", std::process::id()),
@@ -985,9 +1007,13 @@ fn step_serve(run: &mut Run) -> Step {
         Proc::spawn(log, c, &root.join(format!("{log}.log")))
     };
     let (ops, v1s) = (op.to_str().unwrap(), v1.to_str().unwrap());
-    let mut serve = spawn(&["serve", "--wire-config", ops, "--wire-socket", v1s], "serve");
+    let mut serve = spawn(
+        &["serve", "--wire-config", ops, "--wire-socket", v1s],
+        "serve",
+    );
     let dog = spawn(&["watchdog", "--wire-config", ops], "watchdog");
-    let operator = operator_socket(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?);
+    let operator =
+        operator_socket(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?);
     let started = Instant::now();
     let r = wait_for("fastenv serve to bind its sockets", 60, || {
         (operator.exists() && v1.exists()).then(|| "ok".to_owned())
@@ -1000,32 +1026,37 @@ fn step_serve(run: &mut Run) -> Step {
     }
     // Recovery marks the authority ready a moment after the sockets open.
     std::thread::sleep(Duration::from_millis(500));
-    run.say(format!("serve: sockets bound after {:?}", started.elapsed()));
+    run.say(format!(
+        "serve: sockets bound after {:?}",
+        started.elapsed()
+    ));
     run.cfg = Some(cfg);
     run.serve = vec![serve, dog];
     Ok(())
 }
 
 fn step_volumes(run: &mut Run) -> Step {
-    for (id, scope, shared) in [
-        ("pgdata", "reference/postgres", false),
-        ("pg-app", "reference/api", true),
-        ("pg-admin", "reference/migrate", true),
-        ("lease", "reference/worker", true),
+    // A volume belongs to the principal that registers it, and only that principal's jobs mount it. The scheduler
+    // creates the worker replicas, so the lease volume is the scheduler's.
+    for (id, scope, shared, owner) in [
+        ("pgdata", "reference/postgres", false, DEPLOY),
+        ("pg-app", "reference/api", true, DEPLOY),
+        ("pg-admin", "reference/migrate", true, DEPLOY),
+        ("lease", "reference/worker", true, SCHEDULER),
     ] {
         // The operator socket registers a volume only for an enrolled principal, so the command runs enrolled.
         let mut c = Command::new(&run.fastenv);
         c.arg("run-enrolled")
             .arg("--wire-config")
             .arg(run.op_json())
-            .args(["--principal", DEPLOY, "--out"])
+            .args(["--principal", owner, "--out"])
             .arg(run.root().join("token"))
             .arg("--")
             .arg(&run.fastenv);
         c.arg("register-volume")
             .arg("--wire-config")
             .arg(run.op_json())
-            .args(["--principal", DEPLOY, "--id", id, "--scope", scope]);
+            .args(["--principal", owner, "--id", id, "--scope", scope]);
         if shared {
             c.arg("--shared-readonly");
         }
@@ -1093,7 +1124,12 @@ fn step_ccsd(run: &mut Run) -> Step {
     }
     let policy = store.join("policy.json");
     fs::write(&policy, policy_json(&id, &upstream)).map_err(|e| e.to_string())?;
-    ccsd_ctl(&sock, &ctl, &["policy", "apply", policy.to_str().unwrap()], b"")?;
+    ccsd_ctl(
+        &sock,
+        &ctl,
+        &["policy", "apply", policy.to_str().unwrap()],
+        b"",
+    )?;
     // The Postgres administrator's password goes in on standard input, never as an argument, a file or the
     // environment of any process. The cluster's own authentication is trust: no password is checked.
     let mut pw = [0u8; 24];
@@ -1103,8 +1139,16 @@ fn step_ccsd(run: &mut Run) -> Step {
         &sock,
         &ctl,
         &[
-            "vault", "import", "--path", PG_ADMIN_PATH, "--owner-uid", &me().to_string(), "--tier", "1",
-            "--provider", PG_PROVIDER,
+            "vault",
+            "import",
+            "--path",
+            PG_ADMIN_PATH,
+            "--owner-uid",
+            &me().to_string(),
+            "--tier",
+            "1",
+            "--provider",
+            PG_PROVIDER,
         ],
         format!("{}\n", hex(&pw)).as_bytes(),
     )?;
@@ -1136,8 +1180,22 @@ fn start_admin_broker(run: &mut Run) -> Step {
         &sock,
         &ctl,
         &[
-            "session", "bind", "--workload", "pg-admin", "--uid", &me().to_string(), "--path", PG_ADMIN_PATH,
-            "--destination", &upstream, "--digest", &digest, "--scope", SCOPE, "--lifetime-secs", "60",
+            "session",
+            "bind",
+            "--workload",
+            "pg-admin",
+            "--uid",
+            &me().to_string(),
+            "--path",
+            PG_ADMIN_PATH,
+            "--destination",
+            &upstream,
+            "--digest",
+            &digest,
+            "--scope",
+            SCOPE,
+            "--lifetime-secs",
+            "60",
         ],
         b"",
     )?;
@@ -1176,8 +1234,11 @@ fn start_admin_broker(run: &mut Run) -> Step {
 /// A trust-auth login on the Postgres wire (melt-pg insists on a SCRAM exchange, which a trust cluster never
 /// offers), the simple query `sql`, and the first error text if the server answers one.
 fn trust_query(port: u16, sql: &str) -> Result<(), String> {
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(10))
-        .map_err(|e| format!("connect: {e}"))?;
+    let mut s = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(10),
+    )
+    .map_err(|e| format!("connect: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut body = Vec::new();
     body.extend_from_slice(&196_608u32.to_be_bytes());
@@ -1195,10 +1256,18 @@ fn trust_query(port: u16, sql: &str) -> Result<(), String> {
         s.read_exact(&mut head).map_err(|e| format!("read: {e}"))?;
         let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
         let mut payload = vec![0u8; len];
-        s.read_exact(&mut payload).map_err(|e| format!("read: {e}"))?;
+        s.read_exact(&mut payload)
+            .map_err(|e| format!("read: {e}"))?;
         match head[0] {
-            b'R' if payload != [0, 0, 0, 0] => return Err(format!("the server asked for authentication {payload:?}")),
-            b'E' => return Err(format!("{}", String::from_utf8_lossy(&payload).replace('\0', " "))),
+            b'R' if payload != [0, 0, 0, 0] => {
+                return Err(format!("the server asked for authentication {payload:?}"))
+            }
+            b'E' => {
+                return Err(format!(
+                    "{}",
+                    String::from_utf8_lossy(&payload).replace('\0', " ")
+                ))
+            }
             b'Z' if !sent => {
                 let q = format!("{sql}\0");
                 let mut m = vec![b'Q'];
@@ -1279,7 +1348,9 @@ fn step_http(run: &mut Run) -> Step {
         let (status, body) = http("GET", port, "/healthz", "")
             .map_err(|e| format!("/healthz request {i} of 300: {e}"))?;
         if status != 200 {
-            return Err(format!("/healthz request {i} of 300 answered {status}: {body}"));
+            return Err(format!(
+                "/healthz request {i} of 300 answered {status}: {body}"
+            ));
         }
     }
     Ok(())
@@ -1288,31 +1359,44 @@ fn step_http(run: &mut Run) -> Step {
 /// The controller client the scheduler's own identity gives, over QUIC from this process.
 fn pending(run: &Run) -> Result<u64, String> {
     let read = |n: &str| fs::read(run.root().join("pki").join(n)).map_err(|e| e.to_string());
-    let id = melt_quic::Identity::from_pem(&read("ctl.pem")?, &read("ctl.key")?).map_err(|e| e.to_string())?;
+    let id = melt_quic::Identity::from_pem(&read("ctl.pem")?, &read("ctl.key")?)
+        .map_err(|e| e.to_string())?;
     let trust = melt_quic::Trust::from_ca_pem(&read("ca.pem")?).map_err(|e| e.to_string())?;
     let addr: SocketAddr = format!("127.0.0.1:{}", run.names.quic).parse().unwrap();
-    let c = melt_worker::QuicControllerClient::connect(addr, "api.internal", &id, &trust, "reference")
-        .map_err(|e| format!("QUIC connect to the queue API at {addr}: {e}"))?;
+    let c =
+        melt_worker::QuicControllerClient::connect(addr, "api.internal", &id, &trust, "reference")
+            .map_err(|e| format!("QUIC connect to the queue API at {addr}: {e}"))?;
     c.pending("worker")
         .map_err(|e| format!("the queue API at {addr} over QUIC answered nothing: {e:?}"))
 }
 
-fn enqueue(run: &Run, key: &str, hold_ms: u64) -> Result<String, String> {
-    let body = json!({"key": key, "hold_ms": hold_ms}).to_string();
+fn enqueue(run: &Run, key: &str, hold_ms: u64, follow_up: bool) -> Result<String, String> {
+    let body = json!({"key": key, "hold_ms": hold_ms, "follow_up": follow_up}).to_string();
     let (status, text) = http("POST", run.names.api, "/tasks", &body)?;
     if status != 200 {
         return Err(format!("POST /tasks answered {status}: {text}"));
     }
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("{e}: {text}"))?;
-    v["id"].as_str().map(str::to_owned).ok_or(format!("no id: {text}"))
+    v["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(format!("no id: {text}"))
 }
 
-fn completed(run: &Run, id: &str, secs: u64) -> Result<(), String> {
+/// The api's view of task `id`.
+fn task(run: &Run, id: &str) -> Option<Value> {
+    let (s, body) = http("GET", run.names.api, &format!("/tasks/{id}"), "").ok()?;
+    (s == 200).then(|| serde_json::from_str(&body).ok())?
+}
+
+/// Wait for task `id` to complete, and return the api's view of it.
+fn completed(run: &Run, id: &str, secs: u64) -> Result<Value, String> {
     wait_for(&format!("task {id} to complete"), secs, || {
-        let (s, body) = http("GET", run.names.api, &format!("/tasks/{id}"), "").ok()?;
-        (s == 200 && body.contains("\"completed\"")).then(|| body)
+        task(run, id)
+            .filter(|t| t["status"] == "completed")
+            .map(|t| t.to_string())
     })
-    .map(|_| ())
+    .map(|t| serde_json::from_str(&t).unwrap())
 }
 
 fn scheduler_log(run: &Run) -> String {
@@ -1320,20 +1404,25 @@ fn scheduler_log(run: &Run) -> String {
 }
 
 fn step_quic_task(run: &mut Run) -> Step {
-    if let Ok(s) = std::env::var("MELT_PAUSE_AT_QUIC") {
-        run.say(format!("paused at quic-task, root {}", run.root().display()));
-        std::thread::sleep(Duration::from_secs(s.parse().unwrap_or(600)));
-    }
+    // The task asks its worker for a follow-up, which the worker asks the api to enqueue over QUIC.
+    let id = enqueue(run, "first", 0, true)?;
     // The queue API answers a controller over QUIC through the relay, from outside the host's jobs.
-    let n = wait_for("the queue API to answer over QUIC", 120, || pending(run).ok().map(|n| n.to_string()))
-        .map_err(|e| match pending(run) {
-            Err(why) => format!("{e}: {why}"),
-            Ok(_) => e,
-        })?;
-    run.say(format!("quic-task: the queue API answered over QUIC, {n} pending"));
+    let n = wait_for("the queue API to answer over QUIC", 120, || {
+        pending(run).ok().map(|n| n.to_string())
+    })
+    .map_err(|e| {
+        let state = task(run, &id).map(|t| t["status"].to_string());
+        let why = pending(run).err().unwrap_or_default();
+        format!("{e}: task {id} is {state:?}, never claimed: {why}")
+    })?;
+    run.say(format!(
+        "quic-task: the queue API answered over QUIC, {n} pending"
+    ));
     // The scheduler is the consumer's own process: enrolled, renewing, with a short token.
     let spec = run.root().join("scheduler.yaml");
-    let mut v: Value = serde_saphyr::from_str(&fs::read_to_string(run.root().join("deploy.yaml")).unwrap()).unwrap();
+    let mut v: Value =
+        serde_saphyr::from_str(&fs::read_to_string(run.root().join("deploy.yaml")).unwrap())
+            .unwrap();
     v["fastenv"]["token_file"] = run.root().join("sched-token").display().to_string().into();
     write_spec(&spec, &v);
     let log = run.root().join("scheduler.log");
@@ -1348,10 +1437,21 @@ fn step_quic_task(run: &mut Run) -> Step {
     );
     run.scheduler = Some(p);
     run.scheduler_started = Some(Instant::now());
-    let id = enqueue(run, "first", 0)?;
-    completed(run, &id, 240).map_err(|e| format!("{e}; scheduler log:\n{}", scheduler_log(run)))?;
+    let late = |e: String| format!("{e}; scheduler log:\n{}", scheduler_log(run));
+    let first = completed(run, &id, 240).map_err(late)?;
+    let next = first["follow_up"]
+        .as_str()
+        .ok_or_else(|| late(format!("task {id} completed with no follow-up: {first}")))?
+        .to_owned();
+    completed(run, &next, 120).map_err(late)?;
+    run.say(format!(
+        "quic-task: a worker replica completed {id}, and then {next}, which the api enqueued over QUIC"
+    ));
     if !scheduler_log(run).contains("worker: started") {
-        return Err(format!("no replica was started by the scheduler:\n{}", scheduler_log(run)));
+        return Err(format!(
+            "no replica was started by the scheduler:\n{}",
+            scheduler_log(run)
+        ));
     }
     Ok(())
 }
@@ -1364,14 +1464,16 @@ fn started(log: &str) -> BTreeSet<String> {
 }
 
 fn step_scheduler_renewal(run: &mut Run) -> Step {
-    let t0 = run.scheduler_started.ok_or("the scheduler was never started")?;
+    let t0 = run
+        .scheduler_started
+        .ok_or("the scheduler was never started")?;
     let first = started(&scheduler_log(run));
     // The first token lapsed at 60 s. Ask for work only past 90 s.
     let at = t0 + Duration::from_secs(90);
     std::thread::sleep(at.saturating_duration_since(Instant::now()));
     let mut ids = Vec::new();
     for i in 0..3 {
-        ids.push(enqueue(run, &format!("late-{i}"), 6000)?);
+        ids.push(enqueue(run, &format!("late-{i}"), 6000, false)?);
     }
     let seen = wait_for("a second replica", 120, || {
         let log = scheduler_log(run);
@@ -1382,9 +1484,9 @@ fn step_scheduler_renewal(run: &mut Run) -> Step {
     });
     let log = scheduler_log(run);
     match seen {
-        Ok(s) if s == "grant-expired" => {
-            Err(format!("the scheduler was refused grant-expired after its first token lapsed:\n{log}"))
-        }
+        Ok(s) if s == "grant-expired" => Err(format!(
+            "the scheduler was refused grant-expired after its first token lapsed:\n{log}"
+        )),
         Ok(_) => {
             for id in &ids {
                 completed(run, id, 240).map_err(|e| format!("{e}; scheduler log:\n{log}"))?;
@@ -1393,7 +1495,9 @@ fn step_scheduler_renewal(run: &mut Run) -> Step {
         }
         Err(e) => {
             if log.contains("grant-expired") {
-                Err(format!("the scheduler was refused grant-expired after its first token lapsed:\n{log}"))
+                Err(format!(
+                    "the scheduler was refused grant-expired after its first token lapsed:\n{log}"
+                ))
             } else {
                 Err(format!("{e}; scheduler log:\n{log}"))
             }
@@ -1447,8 +1551,9 @@ fn step_cleanup(run: &mut Run) -> Step {
     let root = run.root().display().to_string();
     // The server's own jobs are in its cgroup root. The deploy's own stop took the brokers it started.
     let cfg = run.cfg.clone().ok_or("no server config")?;
-    let placement = placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let placement =
+        placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     let jobs = |p: &Path| -> usize {
         fn count(p: &Path) -> usize {
             fs::read_to_string(p.join("cgroup.procs"))
@@ -1465,7 +1570,9 @@ fn step_cleanup(run: &mut Run) -> Step {
         count(p)
     };
     let live_jobs = jobs(&placement.root);
-    run.say(format!("cleanup: {live_jobs} processes under the server's cgroup root before it ends"));
+    run.say(format!(
+        "cleanup: {live_jobs} processes under the server's cgroup root before it ends"
+    ));
     // End the processes the run started, clients first.
     run.admin_broker.take();
     run.ccsd.take();
@@ -1492,7 +1599,8 @@ fn step_cleanup(run: &mut Run) -> Step {
         .iter()
         .filter(|n| n.starts_with(".s.PGSQL"))
         .filter(|n| {
-            std::os::unix::net::UnixStream::connect(run.root().join("volumes/data/pg-app").join(n)).is_ok()
+            std::os::unix::net::UnixStream::connect(run.root().join("volumes/data/pg-app").join(n))
+                .is_ok()
         })
         .collect();
     if !live.is_empty() {
@@ -1510,8 +1618,17 @@ fn assert_log_order(log: &[String]) {
     assert_eq!(
         steps,
         [
-            "build", "registry", "serve", "volumes", "ccsd", "deploy", "http", "quic-task",
-            "scheduler-renewal", "stop", "cleanup"
+            "build",
+            "registry",
+            "serve",
+            "volumes",
+            "ccsd",
+            "deploy",
+            "http",
+            "quic-task",
+            "scheduler-renewal",
+            "stop",
+            "cleanup"
         ],
         "{log:#?}"
     );
@@ -1531,12 +1648,14 @@ fn grant_host_the_reference_app_deploys_serves_scales_and_stops() {
         },
     );
     if let Err(s) = result {
-        panic!("the run stopped at step {}: {}\n{:#?}", s.step, s.why, run.log);
+        panic!(
+            "the run stopped at step {}: {}\n{:#?}",
+            s.step, s.why, run.log
+        );
     }
     let on_disk = fs::read_to_string(&run.log_file).unwrap();
     let lines: Vec<String> = on_disk.lines().map(str::to_owned).collect();
     assert_log_order(&lines);
-    let _ = BufReader::new(std::io::empty()).lines();
 }
 
 #[test]
@@ -1560,7 +1679,10 @@ fn grant_host_defeat_without_the_quic_ingress_the_task_is_never_claimed() {
         "the refusal does not name QUIC: {}",
         s.why
     );
-    assert!(run.log.iter().any(|l| l.starts_with("step quic-task: refused:")));
+    assert!(run
+        .log
+        .iter()
+        .any(|l| l.starts_with("step quic-task: refused:")));
     assert!(!run.log.iter().any(|l| l == "step scheduler-renewal: ok"));
 }
 
@@ -1581,20 +1703,4 @@ fn grant_host_defeat_without_renewal_the_scheduler_is_refused_grant_expired() {
     let s = result.expect_err("a scheduler whose token lapsed must be refused");
     assert_eq!(s.step, "scheduler-renewal", "{}\n{:#?}", s.why, run.log);
     assert!(s.why.contains("grant-expired"), "{}", s.why);
-}
-
-/// A debugging probe, off unless `MELT_QUIC_PROBE=<run root>,<port>` names a paused run.
-#[test]
-fn quic_probe() {
-    let Ok(v) = std::env::var("MELT_QUIC_PROBE") else {
-        return;
-    };
-    let (root, port) = v.split_once(',').unwrap();
-    let read = |n: &str| fs::read(Path::new(root).join("pki").join(n)).unwrap();
-    let id = melt_quic::Identity::from_pem(&read("ctl.pem"), &read("ctl.key")).unwrap();
-    let trust = melt_quic::Trust::from_ca_pem(&read("ca.pem")).unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let c = melt_worker::QuicControllerClient::connect(addr, "api.internal", &id, &trust, "reference");
-    println!("connect: {:?}", c.as_ref().err());
-    println!("pending: {:?}", c.unwrap().pending("worker"));
 }

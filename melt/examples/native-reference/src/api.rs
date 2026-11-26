@@ -3,17 +3,21 @@
 //! `api migrate` is a job: as the admin role, through its own CCSD broker, it applies the queue schema and grants
 //! the application's group role. `api serve` is the service: HTTP on `REF_HTTP_ADDR` and the Melt queue API over
 //! mutual-TLS QUIC on `REF_QUIC_ADDR`, reaching Postgres through its broker. No password is read anywhere.
+//!
+//! The queue API also serves the app op `reference.followup`: a worker that holds a live claim asks it, over QUIC,
+//! to enqueue one more task. `GET /tasks/<id>` of the first task then names the follow-up.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use melt_core::Config;
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_queue::api::{ControllerBinding, WorkerApiHandler, WorkerApiServer};
+use melt_queue::api::{AppOpCall, ControllerBinding, WorkerApiHandler, WorkerApiServer};
 use melt_queue::{NewTask, Queue};
 use melt_quic::{Identity, Trust};
 use serde_json::{json, Value};
@@ -21,6 +25,12 @@ use sha2::{Digest, Sha256};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The app op a worker calls on a live claim to enqueue one more task.
+const FOLLOWUP_OP: &str = "reference.followup";
+
+/// Each task whose worker asked for a follow-up, with the follow-up's id.
+type FollowUps = Arc<Mutex<HashMap<String, String>>>;
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
@@ -143,11 +153,36 @@ fn hold_ms(body: &[u8]) -> u64 {
         .map_or(0, |n| n.min(20_000))
 }
 
+/// The `follow_up` of a `POST /tasks` body: false when absent.
+fn wants_follow_up(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|v| v["follow_up"] == true)
+}
+
 struct State {
     pool: Pool,
     queue: Arc<Queue>,
     agent_type: String,
     ready: AtomicBool,
+    follow_ups: FollowUps,
+}
+
+/// Enqueue the one follow-up of the claimed task `call` proves. The key names the parent, so a retried call
+/// enqueues nothing twice.
+fn follow_up(queue: &Queue, agent_type: &str, seen: &FollowUps, call: &AppOpCall) -> (u16, Value) {
+    let key = format!("follow-up-{}", call.task_id);
+    let payload = json!({"n": 2});
+    let task = NewTask::new(agent_type, "reference.echo", &payload, &key)
+        .with_created_by(call.created_by.as_deref())
+        .with_traceparent(call.traceparent.as_deref());
+    match queue.enqueue(&task) {
+        Ok(e) => {
+            if let Ok(mut m) = seen.lock() {
+                m.insert(call.task_id.clone(), e.id.clone());
+            }
+            (200, json!({"id": e.id}))
+        }
+        Err(e) => (500, json!({"error": e.to_string()})),
+    }
 }
 
 fn route(s: &State, r: &Request) -> (u16, String) {
@@ -161,7 +196,8 @@ fn route(s: &State, r: &Request) -> (u16, String) {
         }
         ("POST", "/tasks") => {
             let key = task_key(&r.body);
-            let payload = json!({"n": 1, "hold_ms": hold_ms(&r.body)});
+            let payload =
+                json!({"n": 1, "hold_ms": hold_ms(&r.body), "follow_up": wants_follow_up(&r.body)});
             match s.queue.enqueue(&NewTask::new(
                 &s.agent_type,
                 "reference.echo",
@@ -186,7 +222,13 @@ fn route(s: &State, r: &Request) -> (u16, String) {
             });
             match asked {
                 Ok(rows) => match rows.rows.first().and_then(|r| r[0].clone()) {
-                    Some(st) => (200, json!({"id": id, "status": st}).to_string()),
+                    Some(st) => {
+                        let next = s.follow_ups.lock().ok().and_then(|m| m.get(id).cloned());
+                        (
+                            200,
+                            json!({"id": id, "status": st, "follow_up": next}).to_string(),
+                        )
+                    }
                     None => (404, json!({"error": "not found"}).to_string()),
                 },
                 Err(e) => (500, json!({"error": e.to_string()}).to_string()),
@@ -288,6 +330,19 @@ fn serve(env: &Config) -> Result<(), String> {
     let queue = Arc::new(Queue::new(pool.clone()));
     let handler = WorkerApiHandler::new(Arc::clone(&queue));
     handler.enroll_controller(controller, ControllerBinding { tenant });
+    let follow_ups = FollowUps::default();
+    let (q, agent, seen) = (
+        Arc::clone(&queue),
+        agent_type.clone(),
+        Arc::clone(&follow_ups),
+    );
+    handler
+        .register_app_op(
+            FOLLOWUP_OP,
+            &[&agent_type],
+            Arc::new(move |call: &AppOpCall| follow_up(&q, &agent, &seen, call)),
+        )
+        .map_err(|e| format!("register {FOLLOWUP_OP}: {e:?}"))?;
     let server = WorkerApiServer::bind(quic, &identity, &trust, Arc::clone(&handler))
         .map_err(|e| format!("bind the queue API: {e}"))?;
     let state = Arc::new(State {
@@ -295,6 +350,7 @@ fn serve(env: &Config) -> Result<(), String> {
         queue,
         agent_type,
         ready: AtomicBool::new(false),
+        follow_ups,
     });
     let listener = TcpListener::bind(&http).map_err(|e| format!("bind {http}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -373,6 +429,18 @@ mod tests {
         let (a, b) = (task_key(b""), task_key(b"not json"));
         assert_ne!(a, b);
         assert!(a.starts_with("ref-"));
+    }
+
+    #[test]
+    fn a_follow_up_is_asked_for_only_by_a_true_field() {
+        assert!(wants_follow_up(br#"{"follow_up":true}"#));
+        for body in [
+            &b""[..],
+            br#"{"follow_up":"true"}"#,
+            br#"{"follow_up":false}"#,
+        ] {
+            assert!(!wants_follow_up(body));
+        }
     }
 
     #[test]
