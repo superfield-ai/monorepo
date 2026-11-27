@@ -1295,6 +1295,13 @@ more than 80 seconds. `stat` counted the file's 4 MiB of blocks on ext4 before a
 
 The 60 and 180 second bounds and the formula are implementer defaults, not owner decisions.
 
+What ran under load, on 27 November 2026 at head `9efb806db`, with the installed launcher `b79584168b4972ff`, as an
+ordinary user, debug profile. Other work loaded the host at the same time. Five runs in a row of `record-profile` under
+the load script had a median `full avg10` of 65 to 77 percent. The limits case passed in four. In the third it failed,
+naming the pressure: the memory-bound service had not ended after 180 seconds with a peak of 89 percent. In that run
+`recovery-process-mount-pin-and-credential-inventories` also failed, on its fixed 60 second wait. In one run of an earlier series
+that case failed because a service that died with its server still read `Running`.
+
 Tests: the unit tests in `cases_limits.rs` (the deadline, the pressure reading, the script). At grant tier,
 `tests/native_limits.rs` runs two defeat runs, a job that writes past the bound it was to stay inside and a job that
 writes past its bound and never ends, and both fail the case. `tests/record_profile.rs` runs `record-profile` under
