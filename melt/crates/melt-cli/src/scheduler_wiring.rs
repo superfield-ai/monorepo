@@ -4137,6 +4137,7 @@ pub(crate) mod tests {
     // provider double answers it. The queue API is the stub. No fastenv server runs a job.
 
     const SCHEDULER_CHILD: &str = "MELT_SCHEDULER_CHILD_SPEC";
+    const SCHEDULER_CHILD_KEEPS: &str = "MELT_SCHEDULER_CHILD_KEEPS_REPLICAS";
 
     /// Runs only when `run_enrolled` re-executes this binary with the spec to run: it is the `melt deploy scheduler`
     /// process, with the reconcile timings the other tests use. In an ordinary run it returns at once.
@@ -4146,6 +4147,8 @@ pub(crate) mod tests {
             return;
         };
         let spec = crate::deploy::Spec::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        // A token that lapses can end no replica, so that run leaves them at the stop request.
+        TEST_KEEP_REPLICAS.with(|d| d.set(std::env::var_os(SCHEDULER_CHILD_KEEPS).is_some()));
         let run = production_deps(&spec)
             .and_then(|deps| scheduler_with(&spec, &deps, &|_, _, _| {}, fast));
         let code = match run {
@@ -4244,7 +4247,7 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&done),
         );
-        let argv: Vec<String> = vec![
+        let mut argv: Vec<String> = vec![
             "env".into(),
             format!("{SCHEDULER_CHILD}={}", r.spec_path.display()),
             std::env::current_exe().unwrap().display().to_string(),
@@ -4252,6 +4255,9 @@ pub(crate) mod tests {
             child_name("child_scheduler"),
             "--nocapture".into(),
         ];
+        if !renew {
+            argv.insert(1, format!("{SCHEDULER_CHILD_KEEPS}=1"));
+        }
         let token_file = d.join("fastenv.token");
         // The token `Returns` wrote is not the scheduler's.
         std::fs::remove_file(&token_file).unwrap();
