@@ -49,6 +49,8 @@ pub enum KmsError {
     DuplicateVersion(u32),
     /// A new master key must have a higher version than every existing one.
     VersionNotIncreasing(u32),
+    /// A chunk index past the content's last chunk, or a chunk of the wrong length (`chunk`).
+    BadChunk,
 }
 
 impl fmt::Display for KmsError {
@@ -66,6 +68,7 @@ impl fmt::Display for KmsError {
                 f,
                 "key version {v} must be higher than all existing versions"
             ),
+            KmsError::BadChunk => write!(f, "chunk index or length does not fit the content"),
         }
     }
 }

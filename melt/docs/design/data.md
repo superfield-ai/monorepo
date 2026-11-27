@@ -1,8 +1,8 @@
-# Data: registry writes on a caller's transaction, and the audit outbox
+# Data: registry writes on a caller's transaction, the audit outbox, and large content in chunks
 
 Status: built in feature `melt-data-registry-in-caller-tx`. Crate: `melt-data`.
 
-This note covers how the entity registry joins a caller's transaction, and how the audit record of such a write stays true. The registry itself, field encryption, and the audit log are described in the crate's module docs. The audit-first rule is the decision "there is no unaudited registry" of 29 September 2026 in `docs/decisions.md`.
+This note covers how the entity registry joins a caller's transaction, and how the audit record of such a write stays true. "Large content in chunks" at the end covers content too large to hold at once (feature `melt-chunked-encrypted-content-store`). The registry itself, field encryption, and the audit log are described in the crate's module docs. The audit-first rule is the decision "there is no unaudited registry" of 29 September 2026 in `docs/decisions.md`.
 
 ## Rule
 
@@ -60,7 +60,7 @@ A data move (`melt_data::moves`) may seal existing plaintext rows as encrypted e
 
 - Until it is drained, a staged entry is as protected as the write it records. The app role can delete outbox rows, because the drain must. Once drained, the entry sits in the insert-only audit database.
 - A role granted per table (`Access::Tables`) needs `audit_outbox` in its grants to use `create_in_tx`.
-- `update`, `register_type`, and `reencrypt_stale` have no transaction form yet.
+- `update`, `register_type`, `reencrypt_stale`, and `create_with_content` have no form on a caller's transaction yet.
 
 ## Tests
 
@@ -79,3 +79,71 @@ A data move (`melt_data::moves`) may seal existing plaintext rows as encrypted e
 - Defeat run: with the step committed on its own transaction outside the batch's, the failure test finds orphan entities.
 
 `crates/melt-data/tests/audit.rs` covers `AuditStager` on real Postgres: a committed entry drains once with every field unchanged, a rollback leaves no outbox row, and a justification is refused with no row written.
+
+## Large content in chunks
+
+Built in feature `melt-chunked-encrypted-content-store`. Crates: `melt-cred` (`chunk`) and `melt-data` (`registry::content`). The choice and its alternatives are the decision of 27 November 2026 in `docs/decisions.md`.
+
+### Why
+
+A whole value is one string in `entities.properties`. A read holds the stored row, the envelope, and the plaintext at once. A write fails once the sealed value passes Postgres's limit for one jsonb string, 268435455 bytes. A 97 MiB file held as hexadecimal text is refused with `ERROR 54000: string too long to represent as jsonb string`.
+
+### The API
+
+- `Registry::create_with_content` creates an entity with one content. It takes the content's name, its exact size in bytes, and a `Read` source.
+- `Registry::open_content` and `Registry::open_content_in_tenant` return a `ContentReader`, or `None` for no such entity or no such content.
+- `ContentReader::next_chunk` yields at most 1 MiB. The content is complete only when it returns `Ok(None)`. A caller that streams to a client must not report success before then.
+
+The content's name must be one of the type's `sensitive` properties, so every chunk is encrypted with the type's `kms_key_id`. The entity's properties must not hold that name. A type that stores content in chunks must therefore not require that property in its JSON Schema.
+
+### Storage
+
+Two framework tables in `schema::APP_DDL`.
+
+- `entity_content`: one row per content, with its entity, name, size, and chunk count. A name is unique per entity.
+- `entity_content_chunks`: one row per chunk, with its index and its envelope.
+
+Deleting the entity deletes both. An application must bump its seed version and run the seed before it runs this version of `melt-data`. Without the tables, `open_content` and `create_with_content` fail, and so does `reencrypt_stale` on a type with sensitive properties.
+
+### Encryption
+
+Content of `size` bytes is `max(1, ceil(size / 1 MiB))` chunks. Empty content is one empty chunk. Each chunk is one ordinary KMS envelope: AES-256-GCM, a random nonce, the key derived for the type's key id, and the key version in the header. Its authenticated context is `melt-chunk-v1|size|chunk size|index|count|content id/entity id/name`.
+
+So each of these fails to open: a chunk swapped or reordered within its content, a chunk from another content, a content moved to another entity or renamed, a chunk that was cut or changed, and a size or count rewritten in the manifest.
+
+The reader does not trust the manifest. A count that does not fit the size is refused at the open. A missing chunk, or one that does not authenticate, is `DataError::Chunk`, which names the content, the chunk index, and the count. Nothing from that chunk or past it is yielded. Chunks before it have already been yielded: they are authentic, and the caller learns from the error that the content is incomplete. The reader does not read rows past the count. A stored envelope longer than any chunk's is refused by the query, so it is never fetched.
+
+Nonces are random, so the bound of 2^32 envelopes per key id and key version counts every chunk: 4 PiB of content.
+
+### The write
+
+`create_with_content` runs one transaction on the app database. It checks the type and the properties, writes the `create` audit entry to the audit database, inserts the entity and the manifest, then reads, seals, and inserts one chunk at a time. A source that fails, ends early, or holds more than the declared size rolls everything back. The audit entry stays, as for a pooled `create` whose insert fails.
+
+The call holds one pool connection and an open transaction for as long as the source takes. An app that accepts slow uploads should receive them first, or size its pool for them.
+
+### The read
+
+The audit entry is written first, as for `get`: before the manifest or any chunk is fetched. If it cannot be written, there is no reader. One stream is one `read` entry. A lookup for an entity that does not exist, or of another tenant, is audited as denied.
+
+The reader takes a pool connection for each chunk and returns it. Content is written once, so the chunks it reads later are the ones the manifest named. If the entity is deleted during a read, the next chunk is missing and the read fails.
+
+### Content stored whole
+
+`open_content` on a name with no manifest reads the string property of that name, opened if it is sensitive, and yields its UTF-8 bytes in pieces of at most 1 MiB. The stored value is not changed. This read holds the whole value, as `get` does. A property that is not a string is refused. A name that is both a property and chunked content, which only `update` or a write around the registry can make, is refused.
+
+### Rotation
+
+`reencrypt_stale` also rewrites every chunk under an older key version, four rows at a time, with the same context. A chunk's version is read from the first bytes of its envelope. A chunk that does not open stops that type's run with `DataError::Chunk`, and no other type's. The returned count is the entities rewritten plus the chunked contents rewritten.
+
+### Limits
+
+- No form on a caller's transaction, and no replacing or appending content. A new version is a new entity.
+- The size must be known before the write.
+- No move turns content stored whole into chunks.
+- A role granted per table (`Access::Tables`) needs `entity_content` and `entity_content_chunks` in its grants to write or read content, and to run `reencrypt_stale` on any type with sensitive properties.
+
+### Tests
+
+- `crates/melt-cred/src/chunk.rs`: counts and lengths, round trips, every kind of moved or changed chunk, and the pinned context.
+- `crates/melt-data/tests/content_memory.rs`, on real Postgres: 200 MiB written from a generated stream and read back byte for byte. A counting allocator holds the reader's heap growth under 16 MiB. The same meter must see a reader that keeps its chunks.
+- `crates/melt-data/tests/content.rs`, on real Postgres: swapped, reordered, foreign, missing, cut, and oversized chunks, a rewritten manifest, the audit order and its refusal, content stored whole, writes that do not finish, and rotation.
