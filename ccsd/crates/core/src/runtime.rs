@@ -128,6 +128,7 @@ pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
 pub use migration::{
     BeginReceipt, MigrationStanding, ReceiveReport, TargetSession, ENROLLMENT_TOKEN_TTL_SECS,
 };
+pub use monitor_ops::incident_quorum::describe_incident_clear_payload;
 pub use monitor_ops::{
     ClearedBlocks, CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault,
     RotationItem, MAX_INCIDENTS,
@@ -319,6 +320,22 @@ pub struct Config {
     /// run of the restore tests sets it.
     #[cfg(test)]
     pub(crate) defeat_restore_team_carry: bool,
+    /// Test-only: a restore carries a block the old latch marks cleared. The
+    /// defeat run of the restore tests of a clear sets it.
+    #[cfg(test)]
+    pub(crate) defeat_restore_cleared_carry: bool,
+    /// Test-only: a team store clears incident blocks on one administrator,
+    /// with no quorum bundle. The defeat run of the quorum clear tests sets it.
+    #[cfg(test)]
+    pub(crate) defeat_clear_quorum: bool,
+    /// Test-only: a refused clean stop keeps no pending refusal count. The
+    /// defeat run of its tests sets it.
+    #[cfg(test)]
+    pub(crate) defeat_pending_refusals: bool,
+    /// Test-only: the block of a refused report on an optional source stops no
+    /// use. The defeat run of its test sets it.
+    #[cfg(test)]
+    pub(crate) defeat_optional_source_block: bool,
     /// Test-only (ADR 0019): a fenced or incoming shard still serves, so the
     /// old and the new incarnation can both serve. The second defeat run of
     /// the migration tests sets it.
@@ -550,6 +567,14 @@ impl Config {
             #[cfg(test)]
             defeat_restore_team_carry: false,
             #[cfg(test)]
+            defeat_restore_cleared_carry: false,
+            #[cfg(test)]
+            defeat_clear_quorum: false,
+            #[cfg(test)]
+            defeat_pending_refusals: false,
+            #[cfg(test)]
+            defeat_optional_source_block: false,
+            #[cfg(test)]
             defeat_migration_fence: false,
             #[cfg(test)]
             defeat_migration_erase_first: false,
@@ -707,6 +732,9 @@ pub enum Refusal {
     /// A clean stop could not write a pending signing refusal summary, so it
     /// wrote no clean-shutdown marker. Code 27.
     SigningSummaryUnwritten,
+    /// The store's format version is newer than this build reads, or its
+    /// format file does not parse. Code 28.
+    StoreFormatUnsupported,
     /// A development-only weak path (ADR 0008: environment delivery or a
     /// socket release of a static secret's plaintext) asked for under a
     /// policy whose mode is not `Development`: a production profile never
@@ -790,6 +818,8 @@ pub(crate) mod code_map {
     /// A clean stop could not write a signing refusal summary. In the fixed
     /// range 24 to 29.
     pub const SIGNING_SUMMARY_UNWRITTEN: u16 = 27;
+    /// The store holds records of a newer format. In the fixed range 24 to 29.
+    pub const STORE_FORMAT_UNSUPPORTED: u16 = 28;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
@@ -817,7 +847,8 @@ pub(crate) mod code_map {
         assert!(JOURNAL_FAULT > SEAL_SERVICE_NOT_AUTHENTICATED && JOURNAL_FAULT < PROXY_BASE);
         assert!(NO_INCIDENT_BLOCK > JOURNAL_FAULT);
         assert!(SIGNING_SUMMARY_UNWRITTEN > NO_INCIDENT_BLOCK);
-        assert!(SIGNING_SUMMARY_UNWRITTEN < PROXY_BASE);
+        assert!(STORE_FORMAT_UNSUPPORTED > SIGNING_SUMMARY_UNWRITTEN);
+        assert!(STORE_FORMAT_UNSUPPORTED < PROXY_BASE);
     };
 }
 
@@ -869,6 +900,7 @@ impl Refusal {
             Self::JournalFault => code_map::JOURNAL_FAULT,
             Self::NoIncidentBlock => code_map::NO_INCIDENT_BLOCK,
             Self::SigningSummaryUnwritten => code_map::SIGNING_SUMMARY_UNWRITTEN,
+            Self::StoreFormatUnsupported => code_map::STORE_FORMAT_UNSUPPORTED,
         }
     }
 }
@@ -1185,6 +1217,8 @@ struct Replay {
     denials: Vec<(u64, Scope)>,
     /// Latch sequences of the cleared `TooManyIncidents` blocks.
     cleared_blocks: HashSet<u64>,
+    /// The signing refusal summaries written.
+    summaries: Vec<signing_key_ops::Summary>,
     confirmed_latch_seq: u64,
     confirmed_torn: u64,
     high_water: u64,
@@ -1222,6 +1256,7 @@ impl Replay {
             nonces: HashSet::new(),
             denials: Vec::new(),
             cleared_blocks: HashSet::new(),
+            summaries: Vec::new(),
             confirmed_latch_seq: 0,
             confirmed_torn: 0,
             high_water: 0,
@@ -1253,6 +1288,7 @@ impl Replay {
             AuditRecord::decode(&a.bytes).map_err(|_| corrupt("undecodable audit"))?;
             self.audit_head = a.hash();
             if let (Ok(rec), Some(cur)) = (AuditRecord::decode(&a.bytes), self.epochs.last_mut()) {
+                self.summaries.extend(signing_key_ops::Summary::of(&rec));
                 cur.records = rec.sequence;
                 cur.head_hash = a.hash();
                 if [
@@ -1459,6 +1495,24 @@ fn journal_refusal(_: JournalError) -> Refusal {
     Refusal::Unavailable
 }
 
+/// The store's format version, refused by name when this build cannot read it
+/// (ADR 0010, "Store format").
+fn require_readable_format(cfg: &Config) -> Result<u64, Refusal> {
+    match crate::store_format::read(&cfg.dir) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            eprintln!(
+                "ccsd: the {} of the store in {} is not one this build reads (up to {})",
+                crate::store_format::FILE,
+                cfg.dir.display(),
+                crate::store_format::CURRENT
+            );
+            Err(Refusal::StoreFormatUnsupported)
+        }
+        Err(_) => Err(Refusal::Unavailable),
+    }
+}
+
 impl Runtime {
     /// Creates a new store: journal, preallocated latch, first audit epoch.
     /// Fails if either file exists.
@@ -1468,10 +1522,12 @@ impl Runtime {
 
     /// Bootstrap at a given store incarnation. Restore uses incarnation + 1.
     pub(crate) fn bootstrap_with(cfg: Config, incarnation: u64) -> Result<Runtime, Refusal> {
+        require_readable_format(&cfg)?;
         let now = (cfg.clock)();
         let mut journal = Journal::create(&cfg.journal_path()).map_err(journal_refusal)?;
         let latch = Latch::create(&cfg.latch_path(), cfg.store_id, incarnation)
             .map_err(|_| Refusal::Unavailable)?;
+        crate::store_format::stamp(&cfg.dir).map_err(|_| Refusal::Unavailable)?;
         journal
             .append(
                 &Event::Bootstrap {
@@ -1570,6 +1626,9 @@ impl Runtime {
 
     /// Opens an existing store and applies the restart rule of ADR 0010.
     pub fn open(cfg: Config) -> Result<(Runtime, RecoveryReport), Refusal> {
+        // Before anything of the store is read: a newer store may hold records
+        // this build would misread.
+        let format = require_readable_format(&cfg)?;
         let mut replay = Replay::new();
         let mut journal = Journal::open(&cfg.journal_path(), |e, a| replay.apply(e, a))
             .map_err(journal_refusal)?;
@@ -1592,6 +1651,8 @@ impl Runtime {
         let (latch_newer, torn) = match &contents {
             Some(c) => {
                 for r in &c.records {
+                    // The journal decides what is lifted, never a mark alone:
+                    // a journal that lacks a marked clear was rolled back.
                     if !(r.block && replay.cleared_blocks.contains(&r.seq)) {
                         denied.insert(r.scope);
                     }
@@ -1631,9 +1692,14 @@ impl Runtime {
             custody::load_vault(&cfg, replay.vault, incarnation)?
         };
 
+        let pending = signing_key_ops::read_pending(&cfg.dir)?;
         let now = (cfg.clock)().max(replay.high_water);
         let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
         let epoch = replay.audit_epoch + 1;
+        // Before the first record this build appends.
+        if format < crate::store_format::CURRENT {
+            crate::store_format::stamp(&cfg.dir).map_err(|_| Refusal::Unavailable)?;
+        }
         // Starting must be journaled: a start that is not recorded would let a
         // later crash look like a clean shutdown.
         journal
@@ -1655,6 +1721,7 @@ impl Runtime {
             .map(|r| receipt_ops::Receipts::new(r, cfg.store_id, incarnation, epoch, now))
             .transpose()?;
 
+        let summaries = std::mem::take(&mut replay.summaries);
         let mut epoch_log = std::mem::take(&mut replay.epochs);
         epoch_log.push(AuditEpoch {
             store_id: cfg.store_id,
@@ -1718,6 +1785,18 @@ impl Runtime {
         #[cfg(test)]
         inner.fail_appends_if_asked();
         inner.flush_receipt_events(0)?;
+        // A clear the journal holds and the latch does not mark, from a crash
+        // between the two or an older build, is marked now, so that a restore
+        // from this latch honours it.
+        if let Some(l) = &inner.latch {
+            if l.mark_cleared(&inner.cleared_blocks).is_err() {
+                inner.state = State::Stopped;
+            }
+        }
+        // The counts a refused clean stop kept get their summary records now.
+        // One that cannot be written stays kept, for a later try.
+        inner.load_pending_refusals(pending, &summaries);
+        let _ = inner.flush_refusal_summaries();
         // The earlier life failed to write or fsync its journal and could not
         // record that. Recorded before anything is answered.
         if inner.journal_fault_marker().exists() {
@@ -2433,7 +2512,8 @@ impl Runtime {
     /// Writes the clean-shutdown marker and releases the journal. Refused
     /// unless the runtime is `Normal`, so a pending reconcile is never
     /// forgotten, and while a signing refusal summary cannot be written. A
-    /// refusal hands the runtime back.
+    /// refusal keeps the pending refusal counts for the next start and hands
+    /// the runtime back.
     pub fn shutdown_clean(self) -> Result<(), Box<ShutdownRefused>> {
         let outcome = (|| {
             let mut g = self.guard()?;
@@ -2445,7 +2525,20 @@ impl Runtime {
             let now = (g.cfg.clock)().max(g.high_water);
             g.append_unsigned(&Event::CleanShutdown { time: now })
         })();
-        outcome.map_err(|why| Box::new(ShutdownRefused { runtime: self, why }))
+        outcome.map_err(|why| {
+            self.keep_pending_refusals();
+            Box::new(ShutdownRefused { runtime: self, why })
+        })
+    }
+
+    /// Writes the signing refusal counts that have no summary record yet to
+    /// the store directory, where the next start finds them (ADR 0040). It
+    /// needs neither the journal nor the random source. A process that ends
+    /// without a clean stop calls it. A failure is logged.
+    pub fn keep_pending_refusals(&self) {
+        if let Ok(mut g) = self.lock_state() {
+            g.keep_pending_refusals();
+        }
     }
 
     /// Verifies the complete audit trail in the journal file: every signature,
@@ -2465,8 +2558,8 @@ fn scope_covers(scope: &Scope, id: &[u8; 16], uid: u32) -> bool {
         Scope::Lease(l) | Scope::Session(l) => l == id,
         Scope::Principal(p) => *p == uid,
         Scope::Store => true,
-        // A source block gates new use ([`Inner::source_gate`]) and ends no
-        // session, as a freeze does.
+        // A source block gates new use ([`Inner::source_gate`]), mandatory or
+        // not, and ends no session, as a freeze does.
         Scope::Source(_) => false,
     }
 }
@@ -2554,6 +2647,14 @@ impl Inner {
     fn event_id(&self) -> Result<[u8; 16], Refusal> {
         #[cfg(test)]
         if self.fail_random {
+            return Err(Refusal::Unavailable);
+        }
+        // Test-only: the file `CCSD_TEST_FAIL_RANDOM` names fails the random
+        // source for as long as it exists.
+        #[cfg(feature = "test-fail-random")]
+        if std::env::var_os("CCSD_TEST_FAIL_RANDOM")
+            .is_some_and(|p| std::path::Path::new(&p).exists())
+        {
             return Err(Refusal::Unavailable);
         }
         random16()
@@ -2970,7 +3071,8 @@ impl Inner {
         let latch = self.latch.as_ref()?;
         let contents = latch.read().ok()?;
         if let Some(r) = contents.records.iter().find(|r| {
-            r.scope == scope && (!r.block || (block && !self.cleared_blocks.contains(&r.seq)))
+            let live = !r.cleared && !self.cleared_blocks.contains(&r.seq);
+            r.scope == scope && (!r.block || (block && live))
         }) {
             return Some(r.seq);
         }
@@ -2984,6 +3086,7 @@ impl Inner {
             scope,
             denier_uid: uid,
             block,
+            cleared: false,
         };
         latch.write(contents.next_free, &rec).ok()?;
         Some(seq)

@@ -875,6 +875,7 @@ impl Runtime {
         if !cfg.admins.contains(&req.uid) {
             return Err(Refusal::Unauthorized);
         }
+        require_readable_format(&cfg)?;
         let occupied = [
             cfg.journal_path(),
             cfg.latch_path(),
@@ -1062,10 +1063,18 @@ impl Runtime {
             let mut carried = 0usize;
             let mut torn = false;
             if let Some(c) = &prior {
+                #[cfg(test)]
+                let carry_cleared = cfg.defeat_restore_cleared_carry;
+                #[cfg(not(test))]
+                let carry_cleared = false;
                 for r in &c.records {
-                    // A block stays one the operator may clear. A block
-                    // cleared before the backup comes back as a block: the
-                    // old latch cannot say it was cleared.
+                    // A block the given latch marks cleared is not carried,
+                    // whatever the backup's age. A latch from before the clear
+                    // carries it: the clear is rolled back with it. A block
+                    // stays one the operator may clear.
+                    if r.cleared && !carry_cleared {
+                        continue;
+                    }
                     let Some(seq) = g.latch_scope(r.denier_uid, r.scope, now, r.block) else {
                         return Err(Refusal::Unavailable);
                     };

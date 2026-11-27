@@ -591,9 +591,15 @@ pub(crate) fn run(args: Args) -> ExitCode {
         match Arc::try_unwrap(rt) {
             Ok(rt) => match rt.shutdown_clean() {
                 Ok(()) => eprintln!("ccsd: store closed cleanly"),
-                Err(refused) => eprintln!("ccsd: store left for reconciliation: {:?}", refused.why),
+                // The next start reconciles. The pending refusal counts are
+                // kept for it.
+                Err(refused) => {
+                    eprintln!("ccsd: store left for reconciliation: {:?}", refused.why);
+                    code = ExitCode::FAILURE;
+                }
             },
-            Err(_) => {
+            Err(held) => {
+                held.keep_pending_refusals();
                 eprintln!("ccsd: a connection still held the store; it is left unclean");
                 code = ExitCode::FAILURE;
             }

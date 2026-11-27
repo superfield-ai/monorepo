@@ -317,11 +317,16 @@ impl Inner {
     /// passes. A freeze is reported before a pause, because a pause lifts by
     /// itself and a freeze never does, so answering `SourcePaused` for a frozen
     /// source would be a false promise.
+    ///
+    /// The block of a refused `TooManyIncidents` report refuses here whether its
+    /// source is mandatory, optional or no longer named (ADR 0010). The freeze
+    /// of a stored incident gates a mandatory source alone (ADR 0006).
     pub(super) fn source_gate(&self, now: u64) -> Result<(), Refusal> {
-        if self
-            .mandatory_sources()
-            .iter()
-            .any(|s| self.source_frozen(s))
+        if self.source_blocked()
+            || self
+                .mandatory_sources()
+                .iter()
+                .any(|s| self.source_frozen(s))
         {
             return Err(Refusal::SourceFrozen);
         }
@@ -329,6 +334,15 @@ impl Inner {
             return Err(Refusal::SourcePaused);
         }
         Ok(())
+    }
+
+    /// Whether any source holds a denial. Only a block ever denies one.
+    fn source_blocked(&self) -> bool {
+        #[cfg(test)]
+        if self.cfg.defeat_optional_source_block {
+            return false;
+        }
+        self.denied.iter().any(|s| matches!(s, Scope::Source(_)))
     }
 
     /// Latches what a report refused as `TooManyIncidents` names. A lease with
@@ -354,16 +368,7 @@ impl Inner {
     }
 
     /// The saved blocks an administrator may clear now, by latch sequence.
-    fn clearable_blocks(&self, uid: u32) -> Result<Vec<(u64, Scope)>, Refusal> {
-        if !self.cfg.admins.contains(&uid) {
-            return Err(Refusal::Unauthorized);
-        }
-        self.require_normal()?;
-        // Unfreeze in team mode takes a quorum (ADR 0004), which no call here
-        // carries.
-        if self.policy.as_ref().is_some_and(|p| p.mode == Mode::Team) {
-            return Err(Refusal::QuorumRequired);
-        }
+    pub(super) fn clearable_blocks(&self) -> Result<Vec<(u64, Scope)>, Refusal> {
         let contents = self
             .latch
             .as_ref()
@@ -381,8 +386,83 @@ impl Inner {
         Ok(blocks)
     }
 
+    /// Journals the clear of `blocks` with its audit record, marks the latch,
+    /// then lifts what no other record holds. A latch that cannot be marked
+    /// stops the runtime with nothing lifted: the journal holds the clear, and
+    /// the next start marks the latch and lifts the blocks.
+    pub(super) fn lift_blocks(
+        &mut self,
+        uid: u32,
+        blocks: Vec<(u64, Scope)>,
+        now: u64,
+        outcome: u16,
+    ) -> Result<ClearedBlocks, Refusal> {
+        let mut h = Sha256::new();
+        h.update(b"ccsd-incident-block-clear-v1\0");
+        for (seq, scope) in &blocks {
+            h.update(seq.to_le_bytes());
+            h.update([scope.kind()]);
+            h.update(scope.id_bytes());
+        }
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::IncidentBlockClear,
+            [0; 16],
+            epoch,
+            outcome,
+        )
+        .with_detail(h.finalize().into());
+        self.commit(
+            Event::IncidentBlocksCleared {
+                time: now,
+                uid,
+                blocks: blocks.clone(),
+            },
+            Some(meta),
+        )?;
+        self.cleared_blocks
+            .extend(blocks.iter().map(|(seq, _)| *seq));
+        let Some(records) = self.latch.as_ref().and_then(|l| {
+            l.mark_cleared(&self.cleared_blocks).ok()?;
+            Some(l.read().ok()?.records)
+        }) else {
+            self.state = State::Stopped;
+            return Err(Refusal::Unavailable);
+        };
+        // A scope another record or a stop still holds stays denied.
+        let held: BTreeSet<Scope> = records
+            .iter()
+            .filter(|r| !(r.block && self.cleared_blocks.contains(&r.seq)))
+            .map(|r| r.scope)
+            .collect();
+        let names = self.registered_sources();
+        let mut out = ClearedBlocks::default();
+        for (_, scope) in blocks {
+            if !held.contains(&scope) && !self.stopped.contains(&scope) {
+                self.denied.remove(&scope);
+            }
+            match scope {
+                Scope::Source(_) => {
+                    // A source configuration no longer names is shown by digest.
+                    let name = names
+                        .iter()
+                        .find(|s| source_scope(s) == scope)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let id = scope.id_bytes();
+                            id.iter().map(|b| format!("{b:02x}")).collect()
+                        });
+                    out.sources.push(name);
+                }
+                _ => out.leases.push(scope.id_bytes()),
+            }
+        }
+        Ok(out)
+    }
+
     /// Every source id configuration or policy registered.
-    fn registered_sources(&self) -> BTreeSet<String> {
+    pub(super) fn registered_sources(&self) -> BTreeSet<String> {
         let mut out = self.cfg.mandatory_sources.clone();
         if let Some(p) = &self.policy {
             out.extend(p.sources.keys().cloned());
@@ -742,81 +822,31 @@ impl Runtime {
     }
 
     /// Clears every saved `TooManyIncidents` block, after the operator checked
-    /// what the refused reports named (ADR 0010). Administrators only, in a
-    /// development policy. The clear is journaled with its audit record before
-    /// anything is lifted. It lifts no other denial, no stored freeze and no
-    /// `emergency_stop`, and revives no session. Both an accepted and a
-    /// refused clear are audited.
+    /// what the refused reports named (ADR 0010). Administrators only. In team
+    /// mode this is `QuorumRequired` (ADR 0004): use
+    /// [`Runtime::clear_incident_blocks_approved`]. The clear is journaled with
+    /// its audit record and marked in the latch before anything is lifted. It
+    /// lifts no other denial, no stored freeze and no `emergency_stop`, and
+    /// revives no session. Both an accepted and a refused clear are audited.
     pub fn clear_incident_blocks(&self, uid: u32) -> Result<ClearedBlocks, Refusal> {
         let mut g = self.guard()?;
-        let checked = g
-            .clearable_blocks(uid)
-            .and_then(|b| g.now().map(|now| (b, now)));
-        let (blocks, now) = match checked {
-            Ok(v) => v,
-            Err(r) => return g.refuse(uid, AuditAction::IncidentBlockClear, [0; 16], r),
-        };
-        let mut h = Sha256::new();
-        h.update(b"ccsd-incident-block-clear-v1\0");
-        for (seq, scope) in &blocks {
-            h.update(seq.to_le_bytes());
-            h.update([scope.kind()]);
-            h.update(scope.id_bytes());
-        }
-        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let meta = Meta::new(
-            uid,
-            AuditAction::IncidentBlockClear,
-            [0; 16],
-            epoch,
-            OUTCOME_ALLOWED,
-        )
-        .with_detail(h.finalize().into());
-        g.commit(
-            Event::IncidentBlocksCleared {
-                time: now,
-                uid,
-                blocks: blocks.clone(),
-            },
-            Some(meta),
-        )?;
-        g.cleared_blocks.extend(blocks.iter().map(|(seq, _)| *seq));
-        // A scope another record or a stop still holds stays denied.
-        let held: BTreeSet<Scope> = g
-            .latch
-            .as_ref()
-            .and_then(|l| l.read().ok())
-            .ok_or(Refusal::Unavailable)?
-            .records
-            .iter()
-            .filter(|r| !(r.block && g.cleared_blocks.contains(&r.seq)))
-            .map(|r| r.scope)
-            .collect();
-        let names = g.registered_sources();
-        let mut out = ClearedBlocks::default();
-        for (_, scope) in blocks {
-            if !held.contains(&scope) && !g.stopped.contains(&scope) {
-                g.denied.remove(&scope);
+        let checked = (|| {
+            g.require_admin(uid)?;
+            g.require_normal()?;
+            if g.is_team() && !g.defeat_clear_quorum() {
+                return Err(Refusal::QuorumRequired);
             }
-            match scope {
-                Scope::Source(_) => {
-                    // A source configuration no longer names is shown by digest.
-                    let name = names
-                        .iter()
-                        .find(|s| source_scope(s) == scope)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            let id = scope.id_bytes();
-                            id.iter().map(|b| format!("{b:02x}")).collect()
-                        });
-                    out.sources.push(name);
-                }
-                _ => out.leases.push(scope.id_bytes()),
-            }
+            Ok((g.clearable_blocks()?, g.now()?))
+        })();
+        match checked {
+            Ok((blocks, now)) => g.lift_blocks(uid, blocks, now, OUTCOME_ALLOWED),
+            Err(r) => g.refuse(uid, AuditAction::IncidentBlockClear, [0; 16], r),
         }
-        Ok(out)
     }
 }
+
+#[path = "incident_quorum.rs"]
+pub(super) mod incident_quorum;
 
 #[cfg(test)]
 #[path = "monitor_tests.rs"]

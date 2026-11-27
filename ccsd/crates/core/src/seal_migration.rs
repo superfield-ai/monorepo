@@ -230,7 +230,7 @@ impl Inner {
         }
     }
 
-    fn is_team(&self) -> bool {
+    pub(in crate::runtime) fn is_team(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p.mode == Mode::Team)
             || self.vault.as_ref().is_some_and(|v| v.team.is_some())
     }

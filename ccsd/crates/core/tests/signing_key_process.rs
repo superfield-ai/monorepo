@@ -227,10 +227,20 @@ impl Daemon {
         self.child.wait().unwrap();
     }
 
-    fn stop(mut self) {
+    fn stop(self) {
+        assert!(self.terminate().success());
+    }
+
+    /// SIGTERM to a daemon that waits for a reconcile: the clean stop is
+    /// refused and the exit says so (ADR 0010).
+    fn stop_unreconciled(self) {
+        assert_eq!(self.terminate().code(), Some(1));
+    }
+
+    fn terminate(mut self) -> std::process::ExitStatus {
         // SAFETY: the child is ours and not yet reaped.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        assert!(self.child.wait().unwrap().success());
+        self.child.wait().unwrap()
     }
 }
 
@@ -488,7 +498,8 @@ fn a_start_with_an_unopenable_key_names_it() {
     site.unopenable.set(false);
     let d = site.start();
     d.public(NAME, &site.path("again.pem"));
-    d.stop();
+    // The start that was refused left the store unclean.
+    d.stop_unreconciled();
 }
 
 #[test]
@@ -629,7 +640,8 @@ fn no_file_log_argument_or_environment_holds_a_private_key() {
     let d = site.start();
     images.push(process_image(d.child.id()));
     assert!(!holds(images.last().unwrap(), &secret));
-    d.stop();
+    // The kill left the store unclean.
+    d.stop_unreconciled();
 
     let log = site.log();
     assert!(log.contains("refused request"), "{log}");

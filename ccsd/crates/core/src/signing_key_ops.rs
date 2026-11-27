@@ -3,7 +3,8 @@
 //! manifest signing. The vault holds the key, and every change is one
 //! journaled vault commit with its audit record.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 
 use zeroize::Zeroizing;
 
@@ -36,6 +37,79 @@ const REFUSALS_TOTAL: u32 = 256;
 /// The window, in seconds.
 const REFUSAL_WINDOW_SECS: u64 = 60;
 
+/// The pending counts a refused clean stop kept, in the store directory
+/// (ADR 0040): a header, the audit stream epoch it was written in, and one
+/// line `uid count window_start` for each UID.
+pub(super) const PENDING_FILE: &str = "signing.pending";
+const PENDING_HEADER: &str = "ccsd-signing-pending 1";
+/// Longest file read.
+const MAX_PENDING_BYTES: u64 = 1 << 20;
+
+/// The counts [`PENDING_FILE`] holds.
+#[derive(Default)]
+pub(super) struct Pending {
+    epoch: u64,
+    /// UID, count and window start.
+    counts: Vec<(u32, u64, u64)>,
+}
+
+/// One written summary record.
+pub(super) struct Summary {
+    uid: u32,
+    start: u64,
+    epoch: u64,
+}
+
+impl Summary {
+    /// The summary `rec` is, if it is one.
+    pub(super) fn of(rec: &AuditRecord) -> Option<Summary> {
+        let summary = rec.action == AuditAction::ReleaseManifestSign as u8
+            && rec.outcome == OUTCOME_DENIED_BASE + code_map::REFUSALS_SUPPRESSED;
+        summary.then(|| Summary {
+            uid: rec.principal_uid,
+            start: u64::from_be_bytes(rec.detail[8..16].try_into().expect("8 bytes")),
+            epoch: rec.stream_epoch,
+        })
+    }
+}
+
+fn parse_pending(text: &str) -> Option<Pending> {
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    if lines.next()? != PENDING_HEADER {
+        return None;
+    }
+    let epoch = lines.next()?.parse().ok()?;
+    let counts = lines
+        .map(|l| {
+            let mut f = l.split(' ');
+            let uid = f.next()?.parse().ok()?;
+            let count = f.next()?.parse().ok()?;
+            let start = f.next()?.parse().ok()?;
+            f.next().is_none().then_some((uid, count, start))
+        })
+        .collect::<Option<_>>()?;
+    Some(Pending { epoch, counts })
+}
+
+/// Reads the kept counts of the store in `dir`, none when there is no file. A
+/// file that does not parse refuses the start.
+pub(super) fn read_pending(dir: &Path) -> Result<Pending, Refusal> {
+    use std::io::Read;
+    let mut text = String::new();
+    match std::fs::File::open(dir.join(PENDING_FILE)) {
+        Ok(f) => f
+            .take(MAX_PENDING_BYTES)
+            .read_to_string(&mut text)
+            .map_err(|_| Refusal::Unavailable)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Pending::default()),
+        Err(_) => return Err(Refusal::Unavailable),
+    };
+    parse_pending(&text).ok_or_else(|| {
+        eprintln!("ccsd: {PENDING_FILE} in {} does not parse", dir.display());
+        Refusal::Unavailable
+    })
+}
+
 /// What one UID wrote and what it was refused without a record, this window.
 struct UidWindow {
     start: u64,
@@ -51,6 +125,9 @@ pub(super) struct SigningAudit {
     all_start: u64,
     all_written: u32,
     unreadable: HashSet<String>,
+    /// The UIDs whose pending count [`PENDING_FILE`] holds with no summary
+    /// record yet. The file is removed when the last one is written.
+    kept: BTreeSet<u32>,
     /// Test-only: how many vault entries were unsealed.
     #[cfg(test)]
     unseals: std::sync::atomic::AtomicUsize,
@@ -276,7 +353,74 @@ impl Inner {
             OUTCOME_DENIED_BASE + code_map::REFUSALS_SUPPRESSED,
             [0; 16],
             detail,
-        )
+        )?;
+        if self.signing_audit.kept.remove(&uid) && self.signing_audit.kept.is_empty() {
+            self.remove_pending_file();
+        }
+        Ok(())
+    }
+
+    /// A file that stays names only counts the journal shows as written.
+    fn remove_pending_file(&self) {
+        let _ = std::fs::remove_file(self.cfg.dir.join(PENDING_FILE));
+    }
+
+    /// Takes up the counts a refused clean stop kept, except those `written`
+    /// shows a later epoch recorded before this start.
+    pub(super) fn load_pending_refusals(&mut self, pending: Pending, written: &[Summary]) {
+        #[cfg(test)]
+        if self.cfg.defeat_pending_refusals {
+            return;
+        }
+        let mut any = false;
+        for (uid, count, start) in pending.counts {
+            any = true;
+            let settled = written
+                .iter()
+                .any(|s| s.uid == uid && s.start == start && s.epoch > pending.epoch);
+            if settled || count == 0 {
+                continue;
+            }
+            self.signing_audit.uids.insert(
+                uid,
+                UidWindow {
+                    start,
+                    written: 0,
+                    suppressed: count,
+                },
+            );
+            self.signing_audit.kept.insert(uid);
+        }
+        if any && self.signing_audit.kept.is_empty() {
+            self.remove_pending_file();
+        }
+    }
+
+    /// Writes every pending count to [`PENDING_FILE`].
+    pub(super) fn keep_pending_refusals(&mut self) {
+        #[cfg(test)]
+        if self.cfg.defeat_pending_refusals {
+            return;
+        }
+        let mut text = format!("{PENDING_HEADER}\n{}\n", self.audit.epoch);
+        let mut kept = BTreeSet::new();
+        for (uid, w) in &self.signing_audit.uids {
+            if w.suppressed > 0 {
+                text.push_str(&format!("{uid} {} {}\n", w.suppressed, w.start));
+                kept.insert(*uid);
+            }
+        }
+        if kept.is_empty() {
+            return;
+        }
+        let path = self.cfg.dir.join(PENDING_FILE);
+        match crate::store_format::replace(&path, text.as_bytes()) {
+            Ok(()) => self.signing_audit.kept = kept,
+            Err(e) => eprintln!(
+                "ccsd: the pending signing refusal counts of {} UIDs are not kept: {e}",
+                kept.len()
+            ),
+        }
     }
 
     /// Ends `uid`'s window when it is over, writing its summary first.
