@@ -25,6 +25,8 @@ use std::time::Duration;
 
 #[path = "support/launcher.rs"]
 mod launcher_rule;
+#[path = "support/native_start.rs"]
+mod native_start;
 
 use fastenv::backend::*;
 use fastenv::conformance::native::{NativeHarness, NativeOptions, NO_ADOPTION};
@@ -65,13 +67,9 @@ fn start(what: &str) -> Option<NativeHarness> {
         client: None,
         authorized_image: None,
     };
-    match NativeHarness::start_with_faults(&opts) {
-        Ok(h) => Some(h),
-        Err(e) => {
-            println!("not run: {what}: {e}");
-            None
-        }
-    }
+    native_start::started(
+        NativeHarness::start_with_faults(&opts).map_err(|e| format!("{what}: {e}")),
+    )
 }
 
 fn uuid() -> String {
@@ -849,7 +847,8 @@ fn defeat_a_provider_that_declares_no_adoption_but_leaves_a_process_fails_the_in
         "the case created its scopes"
     );
     assert!(
-        matches!(&out, Outcome::Failed { reason } if reason.contains("a process remains")),
-        "a process left behind fails the case: {out:?}"
+        matches!(&out, Outcome::Failed { reason } if reason.contains("a process remains")
+            && reason.contains("host io pressure at the failure")),
+        "a process left behind fails the case, naming the io pressure: {out:?}"
     );
 }

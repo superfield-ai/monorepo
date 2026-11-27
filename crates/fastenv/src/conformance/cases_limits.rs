@@ -23,11 +23,15 @@
 //! a stated bound, and every failure of the case ends with the io pressure it saw ("The limits case on
 //! a busy disk" in `crates/fastenv/docs/service-seam.md`).
 //!
+//! The inventory case below allows for a busy disk in the same way.
+//!
 //! `recovery-process-mount-pin-and-credential-inventories` takes the four inventories of a live run:
 //! processes and cgroups (read from the host, not from the server), stored operations (read back from
 //! the server), mounts (the host's own mount table) and credentials (the modes the server grants). It
 //! pins the running process by pidfd and proves the server's stop ended exactly that process. The
 //! inventories after a restart need a harness that can restart its server, and the case says so by name.
+//! Its waits follow the host's io pressure ("The inventory case on a busy disk" in
+//! `crates/fastenv/docs/service-seam.md`), and every failure of it ends with the pressure it saw.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -37,10 +41,10 @@ use crate::conformance::VolumeControl;
 use crate::recovery::{cgroup_members, mounts_naming, LinuxProbe, ProcessProbe};
 use crate::run_cgroup::LIMIT_NOTE_PREFIX;
 
-/// How long a service is given to end on its own.
+/// How long a service is given to end on its own on a host that loses no time to io.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 
-/// The longest a service of the limits case is given, however stalled the host's io is.
+/// The longest a service is given to end, however stalled the host's io is.
 const EXIT_WAIT_MAX: Duration = Duration::from_secs(180);
 
 /// The `full` io pressure of the host over the last ten seconds, in percent: the share of that time in
@@ -54,16 +58,20 @@ fn io_full_avg10(proc_root: &Path) -> Option<f64> {
     value.parse().ok().filter(|v: &f64| v.is_finite())
 }
 
-/// The deadline of a limits service when the highest `full` io pressure seen is `full` percent:
-/// [`EXIT_WAIT`] stretched by the share of time the host lost to io, `EXIT_WAIT / (1 - full/100)`, and
-/// never past [`EXIT_WAIT_MAX`].
-fn exit_deadline(full: f64) -> Duration {
+/// The deadline of a wait of `base` when the highest `full` io pressure seen is `full` percent: `base`
+/// stretched by the share of time the host lost to io, `base / (1 - full/100)`, and never past `max`.
+fn stretched(base: Duration, max: Duration, full: f64) -> Duration {
     let left = 1.0 - full.clamp(0.0, 100.0) / 100.0;
-    let secs = EXIT_WAIT.as_secs_f64() / left;
-    Duration::from_secs_f64(secs.min(EXIT_WAIT_MAX.as_secs_f64()))
+    let secs = base.as_secs_f64() / left;
+    Duration::from_secs_f64(secs.min(max.as_secs_f64()))
 }
 
-/// The host's io pressure, as a failure of the limits case names it.
+/// The deadline of a service: [`EXIT_WAIT`] [`stretched`] up to [`EXIT_WAIT_MAX`].
+fn exit_deadline(full: f64) -> Duration {
+    stretched(EXIT_WAIT, EXIT_WAIT_MAX, full)
+}
+
+/// The host's io pressure, as a failure of the limits and inventory cases names it.
 fn io_pressure_report(proc_root: &Path) -> String {
     match std::fs::read_to_string(proc_root.join("pressure/io")) {
         Ok(text) => format!(
@@ -140,28 +148,6 @@ fn launch_in(ctx: &Ctx, scope: Scope, service: ServiceSpec) -> Result<Started, C
     })
 }
 
-/// Wait until the service's incarnation has ended on its own. Returns its view.
-fn ended(ctx: &Ctx, r: &Running) -> Result<ServiceView, CaseError> {
-    let until = Instant::now() + EXIT_WAIT;
-    loop {
-        let v = view(ctx, &r.scope)?;
-        if v.incarnation.as_ref() == Some(&r.inc)
-            && matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed)
-        {
-            return Ok(v);
-        }
-        if Instant::now() >= until {
-            return Err(CaseError::Fail(format!(
-                "{:?} did not end within {}s: it is {:?}",
-                r.scope.service_id,
-                EXIT_WAIT.as_secs(),
-                v.lifecycle
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 fn remove(ctx: &Ctx, r: &Running) {
     let _ = ctx.backend.submit(&env(
         &r.session,
@@ -172,9 +158,10 @@ fn remove(ctx: &Ctx, r: &Running) {
     ));
 }
 
-/// [`ended`] for a service of the limits case: its deadline follows the host's io pressure
-/// ([`exit_deadline`]), and a service that outlives it is reported with the pressure seen.
-fn ended_under_io(ctx: &Ctx, r: &Running) -> Result<ServiceView, CaseError> {
+/// Wait until the service's incarnation has ended on its own, and return its view. The deadline
+/// follows the host's io pressure ([`exit_deadline`]), and a service that outlives it is reported with
+/// the pressure seen.
+fn ended(ctx: &Ctx, r: &Running) -> Result<ServiceView, CaseError> {
     let started = Instant::now();
     let mut peak: Option<f64> = None;
     loop {
@@ -225,18 +212,15 @@ fn reported(v: &ServiceView) -> Vec<String> {
 /// Run `script` under `limits` until it ends on its own, then remove it. Returns the exit view.
 fn drive(ctx: &Ctx, tag: &str, script: &str, limits: Limits) -> Result<ServiceView, CaseError> {
     let started = launch(ctx, tag, shell(ctx, tag, script, limits))?;
-    let v = ended_under_io(ctx, &started.run);
+    let v = ended(ctx, &started.run);
     remove(ctx, &started.run);
     v
 }
 
-/// How a case waits for a service to end: [`ended`] or [`ended_under_io`].
-type Wait = fn(&Ctx, &Running) -> Result<ServiceView, CaseError>;
-
 /// The control every body starts with: `/bin/sh -c "exit 0"` runs and exits 0. A provider whose job root
 /// holds no shell (a server with no admitted image and no read-only host binds gives a job an empty
 /// scratch root) cannot run these workloads, and the case says that by name instead of failing.
-fn shell_runs(ctx: &Ctx, tag: &str, wait: Wait) -> Result<ServiceView, CaseError> {
+fn shell_runs(ctx: &Ctx, tag: &str) -> Result<ServiceView, CaseError> {
     let started = launch(ctx, tag, shell(ctx, tag, "exit 0", bounded(ctx)))?;
     if host_pid(&started.result).is_none() {
         remove(ctx, &started.run);
@@ -245,7 +229,7 @@ fn shell_runs(ctx: &Ctx, tag: &str, wait: Wait) -> Result<ServiceView, CaseError
             started.result
         )));
     }
-    let v = wait(ctx, &started.run);
+    let v = ended(ctx, &started.run);
     remove(ctx, &started.run);
     let v = v?;
     match v.exit {
@@ -260,15 +244,21 @@ fn shell_runs(ctx: &Ctx, tag: &str, wait: Wait) -> Result<ServiceView, CaseError
     }
 }
 
-// ---- limits-oom-cpu-pids-and-observed-disk ---------------------------------------------------------
-
-pub(super) fn limits(ctx: &Ctx) -> R {
-    limits_checks(ctx).map_err(|e| match e {
+/// A failure, ended with the io pressure the host reports as the case fails. Any other outcome is
+/// unchanged.
+fn naming_io_pressure(ctx: &Ctx, e: CaseError) -> CaseError {
+    match e {
         CaseError::Fail(reason) => {
             CaseError::Fail(format!("{reason}; {}", io_pressure_report(&ctx.proc_root)))
         }
         other => other,
-    })
+    }
+}
+
+// ---- limits-oom-cpu-pids-and-observed-disk ---------------------------------------------------------
+
+pub(super) fn limits(ctx: &Ctx) -> R {
+    limits_checks(ctx).map_err(|e| naming_io_pressure(ctx, e))
 }
 
 fn limits_checks(ctx: &Ctx) -> R {
@@ -276,7 +266,7 @@ fn limits_checks(ctx: &Ctx) -> R {
     let mut verified = Vec::new();
 
     // Control: a service that ends at once, well inside its bounds, reports no limit event.
-    let v = shell_runs(ctx, "lim-control", ended_under_io)?;
+    let v = shell_runs(ctx, "lim-control")?;
     ctx.check(reported(&v).is_empty(), || {
         format!("a service inside its bounds reported {:?}", v.note)
     })?;
@@ -402,7 +392,7 @@ fn drive_in_volume(
         before_service: None,
     }];
     let started = launch_in(ctx, scope, sp)?;
-    let v = ended_under_io(ctx, &started.run);
+    let v = ended(ctx, &started.run);
     remove(ctx, &started.run);
     v
 }
@@ -508,14 +498,21 @@ fn host_pid(result: &Value) -> Option<u32> {
         .and_then(|p| u32::try_from(p).ok())
 }
 
-/// Wait until `dir` holds no member, or is gone.
-fn emptied(dir: &Path) -> Result<Vec<u32>, CaseError> {
-    let until = Instant::now() + Duration::from_secs(10);
+/// How long a cgroup is given to empty on a host that loses no time to io, and the longest it is given.
+const EMPTY_WAIT: Duration = Duration::from_secs(10);
+const EMPTY_WAIT_MAX: Duration = Duration::from_secs(30);
+
+/// Wait until `dir` holds no member, or is gone, for [`EMPTY_WAIT`] [`stretched`] by the io pressure
+/// seen while waiting. Returns the members it still holds.
+fn emptied(ctx: &Ctx, dir: &Path) -> Result<Vec<u32>, CaseError> {
+    let started = Instant::now();
+    let mut peak = 0.0_f64;
     loop {
         let left = cgroup_members(dir)
             .map_err(|e| CaseError::Fail(format!("{}: {e}", dir.display())))?
             .unwrap_or_default();
-        if left.is_empty() || Instant::now() >= until {
+        peak = peak.max(io_full_avg10(&ctx.proc_root).unwrap_or(0.0));
+        if left.is_empty() || started.elapsed() >= stretched(EMPTY_WAIT, EMPTY_WAIT_MAX, peak) {
             return Ok(left);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -523,11 +520,15 @@ fn emptied(dir: &Path) -> Result<Vec<u32>, CaseError> {
 }
 
 pub(super) fn inventories(ctx: &Ctx) -> R {
+    inventory_checks(ctx).map_err(|e| naming_io_pressure(ctx, e))
+}
+
+fn inventory_checks(ctx: &Ctx) -> R {
     ctx.require_exec()?;
     let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
     let cgroup_fs = Path::new("/sys/fs/cgroup");
     let mut ops: Vec<(Envelope, Operation)> = Vec::new();
-    shell_runs(ctx, "inv-control", ended)?;
+    shell_runs(ctx, "inv-control")?;
 
     // A: a long-lived service. B: an entrypoint that leaves a detached process behind and exits.
     let a = launch(
@@ -618,7 +619,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         format!("the entrypoint that left a process exited {:?}", bv.exit)
     })?;
     let b_dir = root.join(format!("inc-{}", b.run.inc));
-    let left = emptied(&b_dir)?;
+    let left = emptied(ctx, &b_dir)?;
     ctx.check(left.is_empty(), || {
         format!(
             "{} still holds {left:?} after its incarnation exited: a leftover process is not reconciled",
@@ -636,7 +637,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     );
     let op = submit(ctx, &stop)?;
     ops.push((stop, op));
-    let left = emptied(&a_dir)?;
+    let left = emptied(ctx, &a_dir)?;
     ctx.check(left.is_empty(), || {
         format!("{} still holds {left:?} after stop", a_dir.display())
     })?;
@@ -665,7 +666,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         ctx.check(named.is_empty(), || {
             format!("a removed incarnation's mount is retained on the host: {named:?}")
         })?;
-        let left = emptied(dir)?;
+        let left = emptied(ctx, dir)?;
         ctx.check(left.is_empty(), || {
             format!("{} holds {left:?} after remove", dir.display())
         })?;
@@ -745,7 +746,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         ctx.check(named.is_empty(), || {
             format!("after the restart a removed incarnation's mount is on the host: {named:?}")
         })?;
-        let left = emptied(dir)?;
+        let left = emptied(ctx, dir)?;
         ctx.check(left.is_empty(), || {
             format!("after the restart {} holds {left:?}", dir.display())
         })?;
@@ -768,7 +769,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         // the process died with its server, its cgroup holds nothing, the pinned process is gone,
         // the incarnation reads ended once with a reason and is never relaunched, and remove then
         // leaves nothing of it.
-        let left = emptied(&c_dir)?;
+        let left = emptied(ctx, &c_dir)?;
         ctx.check(left.is_empty(), || {
             format!(
                 "{} holds {left:?} after its server died: a process remains",
@@ -796,7 +797,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         ctx.check(named.is_empty(), || {
             format!("after remove the ended incarnation's mount is on the host: {named:?}")
         })?;
-        let left = emptied(&c_dir)?;
+        let left = emptied(ctx, &c_dir)?;
         return ctx.check(left.is_empty(), || {
             format!("{} holds {left:?} after remove", c_dir.display())
         });
@@ -823,7 +824,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         Mutation::Stop { grace_secs: 1 },
     );
     submit(ctx, &stop)?;
-    let left = emptied(&c_dir)?;
+    let left = emptied(ctx, &c_dir)?;
     ctx.check(left.is_empty(), || {
         format!("{} still holds {left:?} after stop", c_dir.display())
     })?;
@@ -856,6 +857,10 @@ mod tests {
         assert_eq!(exit_deadline(100.0), EXIT_WAIT_MAX);
         assert_eq!(exit_deadline(-1.0), EXIT_WAIT);
         assert_eq!(exit_deadline(250.0), EXIT_WAIT_MAX);
+        let empty = |full| stretched(EMPTY_WAIT, EMPTY_WAIT_MAX, full);
+        assert_eq!(empty(0.0), EMPTY_WAIT);
+        assert_eq!(empty(50.0), Duration::from_secs(20));
+        assert_eq!(empty(90.0), EMPTY_WAIT_MAX);
     }
 
     #[test]

@@ -4,8 +4,10 @@
 //! What runs here. `conformance::native::NativeHarness` starts a throwaway version 1 server launched with
 //! the fastenv-ns named by `FASTENV_THROWAWAY_NS` (or built from this workspace), and the catalog runner
 //! runs the `native-worker` profile, the one the server advertises, against it. The two cases start real
-//! `/bin/sh` services in real run cgroups. Where the host does not allow a throwaway server, each test
-//! prints `not run:` with the refusal's name.
+//! `/bin/sh` services in real run cgroups. Where the host does not allow a throwaway server, each of
+//! these tests prints `not run:` with its name and the missing prerequisite, and fails instead under
+//! `FASTENV_HOST_GRANT=1` (`support/native_start.rs`). The CI lane never starts them
+//! (`ci/not-run-in-ci.tsv`).
 //!
 //! What each case must show. `limits-oom-cpu-pids-and-observed-disk` verifies a memory group OOM, CPU
 //! throttling and a pid refusal, each reported by the server with the exit, and observed-disk overshoot:
@@ -20,9 +22,10 @@
 //! because no OOM kill was reported. A job told to stay inside its disk bound writes past it, and the
 //! case fails naming the report. A job writes past its bound and never ends, and the case fails at its
 //! deadline, naming the host's io pressure. The server's disk report is stripped from every snapshot, and the
-//! limits case is not covered, naming the unreported disk use. A real process is planted in an exited incarnation's cgroup after the
-//! server cleaned it, and the inventory case fails naming it. A mount table line naming an incarnation is
-//! found by the mount inventory. Evidence tier: grant evidence from an unprotected developer host, advisory.
+//! limits case is not covered, naming the unreported disk use. A real process is planted in an exited
+//! incarnation's cgroup after the server cleaned it, and the inventory case fails naming it. A job of the
+//! inventory case never ends, and the case fails at its deadline. Both inventory failures name the host's
+//! io pressure. A mount table line naming an incarnation is found by the mount inventory. Evidence tier: grant evidence from an unprotected developer host, advisory.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -30,6 +33,8 @@ use std::sync::Mutex;
 
 #[path = "support/launcher.rs"]
 mod launcher_rule;
+#[path = "support/native_start.rs"]
+mod native_start;
 
 use fastenv::backend::*;
 use fastenv::conformance::native::{NativeHarness, NativeOptions};
@@ -93,13 +98,7 @@ fn start() -> Option<NativeHarness> {
         client: None,
         authorized_image: None,
     };
-    match NativeHarness::start(&opts) {
-        Ok(h) => Some(h),
-        Err(e) => {
-            println!("not run: native limits and inventories: {e}");
-            None
-        }
-    }
+    native_start::started(NativeHarness::start(&opts))
 }
 
 fn outcome<'a>(r: &'a Report, id: &str) -> &'a Outcome {
@@ -214,8 +213,8 @@ fn defeat_an_oom_kill_the_server_does_not_report_fails_the_limits_case() {
     }
 }
 
-/// The server is asked to run another script for every disk job whose service id starts with `job`:
-/// a workload that ignores its disk limit, in place of the one the case wrote.
+/// The server is asked to run another script for every job whose service id starts with `job`, in
+/// place of the one the case wrote: a workload that does not do what the case asked of it.
 struct IgnoresItsLimit<'a> {
     inner: &'a dyn Backend,
     job: &'static str,
@@ -442,9 +441,46 @@ fn defeat_a_leftover_process_the_server_did_not_reconcile_fails_the_inventory_ca
                 reason.contains("a leftover process is not reconciled")
                     && reason.contains(&pid.to_string()),
                 "{reason}"
-            )
+            );
+            assert!(
+                reason.contains("host io pressure at the failure"),
+                "{reason}"
+            );
         }
         other => panic!("an unreconciled leftover must fail the case, got {other:?}"),
+    }
+}
+
+#[test]
+fn defeat_an_inventory_job_that_never_ends_fails_the_inventory_case_in_time() {
+    let Some(h) = start() else { return };
+    // The case's second job is to leave a process behind and exit. It never exits.
+    let defeated = Over {
+        inner: &h,
+        backend: IgnoresItsLimit {
+            inner: h.backend(),
+            job: "inv-left",
+            script: "exec sleep 600",
+        },
+    };
+    let report = run_profile(&defeated, PROFILE);
+    match outcome(&report, INVENTORIES) {
+        Outcome::Failed { reason } => {
+            println!("{INVENTORIES}: {reason}");
+            assert!(
+                reason.contains("inv-left-") && reason.contains("did not end within"),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("full io pressure") || reason.contains("no io pressure"),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("host io pressure at the failure"),
+                "{reason}"
+            );
+        }
+        other => panic!("an inventory job that never ends must fail the case, got {other:?}"),
     }
 }
 
