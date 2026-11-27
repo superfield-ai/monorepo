@@ -2758,7 +2758,15 @@ fn new_request_id() -> String {
 
 fn map_queue_error(err: QueueError) -> (u16, Vec<u8>) {
     match err {
-        QueueError::Invalid(m) => failure_response(400, "invalid", "the request is invalid", &m),
+        QueueError::Invalid(m) => {
+            // The scheduler shows an operator this one refusal, so it has a fixed text of its own.
+            let message = if m.ends_with(crate::views::NOT_REGISTERED) {
+                "the agent type has no view, so it is not a registered type"
+            } else {
+                "the request is invalid"
+            };
+            failure_response(400, "invalid", message, &m)
+        }
         // These two carry constants of this crate, which a caller reads: the scheduler matches "unknown worker".
         QueueError::InvalidTransition(m) => error_response(409, "invalid_token", m),
         QueueError::NotAccepting(m) => error_response(409, "not_accepting", m),

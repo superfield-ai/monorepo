@@ -6,8 +6,8 @@
 //! `request_id`, the fixed code and message, and no planted marker. It then names each log line it expects, and the
 //! parent looks for that line.
 //!
-//! Covered: a database that refuses every connection with a marker in its error (every op that reads the database,
-//! both payload directions and an app op included), a real Postgres stopped under the server, a durable audit log
+//! Covered: a database that refuses every connection with a marker in its error (every op that answers a database
+//! failure with an error, both payload directions and an app op included), a real Postgres stopped under the server, a durable audit log
 //! whose insert fails with a marker, a payload sink and source and a wake listener that fail with a marker, a lost
 //! listener session, and malformed requests.
 //!
