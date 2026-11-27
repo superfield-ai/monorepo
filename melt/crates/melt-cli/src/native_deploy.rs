@@ -40,7 +40,7 @@ use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
 use sha2::{Digest, Sha256};
 
-use crate::deploy::plan::{refused, Reach};
+use crate::deploy::plan::{broker_checks, not_planned, refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
 use crate::deploy::{
     DbCredentials, Report, ScramVerifierSpec, Spec, Step, Workload, SCRAM_VERIFIER_ENV,
@@ -2200,8 +2200,9 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
     brokers.extend(scram_verifier_socket_refusals(spec));
-    if !brokers.is_empty() {
-        return Ok(refused(brokers));
+    let (brokers, unplanned) = broker_checks(spec, brokers);
+    if !brokers.is_empty() || !unplanned.is_empty() {
+        return Ok(not_planned(brokers, unplanned));
     }
     let backend = connect(spec)?;
     if reach == Reach::Apply {
@@ -3704,6 +3705,111 @@ mod tests {
             "api: keep (the spec no longer names it; melt deploy leaves it running)"
         );
         assert_eq!(s.provider.effects(), effects, "plan mutated the provider");
+    }
+
+    // ---- a plan with a database broker down (melt-deploy-plan-exits-nonzero-when-incomplete) ----------------
+
+    /// `api` reaches `app_rw` through the broker `pg_rotation:` declares, which only the deploy starts, and the job
+    /// `seed` reaches the database through the administrator's broker, which must already listen.
+    fn rotation_text(s: &Served) -> String {
+        let at = s.dir.display();
+        let rotated = format!(
+            "    database: {{role: app_rw, name: appdb, endpoint: {at}/pg-app, socket: 6571, volume: pg-app}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: {at}/pg-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: {at}/pg-adm, socket: 6572}}\n    ccsd_socket: {at}/ccsd.sock\n    upstream: '127.0.0.1:6570'\n"
+        );
+        s.text(&rotated).replace(
+            "    after: [db]\n",
+            &format!("    after: [db]\n    database: {{role: postgres, name: appdb, endpoint: {at}/pg-adm, socket: 6572, volume: pg-adm}}\n"),
+        )
+    }
+
+    /// `melt deploy plan` as the command line runs it: the exit code and the printed lines.
+    fn melt_deploy_plan(s: &Served, text: &str) -> (i32, String) {
+        let file = stop_spec_file(s, text);
+        crate::deploy::cli(&["plan".into(), file.display().to_string()]).unwrap()
+    }
+
+    /// The lines that say what a deploy would do to `name`.
+    fn action_lines<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
+        out.lines()
+            .filter(|l| {
+                ["create", "replace", "keep", "remove"]
+                    .iter()
+                    .any(|a| l.starts_with(&format!("{name}: {a} (")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_native_plan_with_every_dependency_up_prints_one_line_per_workload_and_exits_0() {
+        use std::os::unix::net::UnixListener;
+        let s = Served::new("plan-up");
+        for d in ["pg-app", "pg-adm"] {
+            fs::create_dir_all(s.dir.join(d)).unwrap();
+        }
+        let _admin = UnixListener::bind(s.dir.join("pg-adm/.s.PGSQL.6572")).unwrap();
+        // The rotation broker does not run yet, or left its socket behind. The deploy starts it either way.
+        for state in ["absent", "stale", "listening"] {
+            let socket = s.dir.join("pg-app/.s.PGSQL.6571");
+            let _ = fs::remove_file(&socket);
+            let held = (state != "absent").then(|| UnixListener::bind(&socket).unwrap());
+            let _held = held.filter(|_| state == "listening");
+            let (code, out) = melt_deploy_plan(&s, &rotation_text(&s));
+            assert_eq!(code, 0, "{state}: {out}");
+            for name in ["db", "job seed", "api"] {
+                assert_eq!(action_lines(&out, name).len(), 1, "{state} {name}: {out}");
+            }
+            assert!(out.contains("pg_rotation app_rw: provisions"), "{out}");
+            assert!(!out.contains("unplanned:"), "{state}: {out}");
+        }
+        assert!(s.provider.effects().is_empty(), "plan mutated");
+    }
+
+    #[test]
+    fn a_native_plan_with_a_database_broker_down_exits_2_naming_the_unplanned_step() {
+        use std::os::unix::net::UnixListener;
+        let s = Served::new("plan-down");
+        for d in ["pg-app", "pg-adm"] {
+            fs::create_dir_all(s.dir.join(d)).unwrap();
+        }
+        let admin = s.dir.join("pg-adm/.s.PGSQL.6572");
+        // Never started, then died and left its socket.
+        for state in ["absent", "stale"] {
+            if state == "stale" {
+                drop(UnixListener::bind(&admin).unwrap());
+            }
+            let (code, out) = melt_deploy_plan(&s, &rotation_text(&s));
+            assert_eq!(code, 2, "{state}: {out}");
+            for step in ["pg_rotation app_rw: admin broker unreachable", "job seed"] {
+                let want = format!(
+                    "unplanned: {step}: no CCSD Postgres broker listens at {}",
+                    admin.display()
+                );
+                assert!(out.contains(&want), "{state}: no {want:?} in {out}");
+            }
+            // The broker the deploy starts is not named as down, and nothing is called planned.
+            assert!(!out.contains("unplanned: api"), "{state}: {out}");
+            for name in ["db", "job seed", "api"] {
+                assert!(action_lines(&out, name).is_empty(), "{state}: {out}");
+            }
+            assert!(out.ends_with("nothing was changed\n"), "{state}: {out}");
+        }
+        // A workload's own broker, declared by no `pg_rotation:` entry, with a refusal beside it.
+        let text = s.text(&format!(
+            "    database: {{role: app_rw, name: appdb, endpoint: {}/pg-app, socket: 6571, volume: pg-app}}\n",
+            s.dir.display()
+        ));
+        let (code, out) = melt_deploy_plan(&s, &text);
+        assert_eq!(code, 2, "{out}");
+        assert!(
+            out.contains("unplanned: api: no CCSD Postgres broker listens at"),
+            "{out}"
+        );
+        fs::write(s.dir.join("pg-app/password"), "x").unwrap();
+        let (code, out) = melt_deploy_plan(&s, &text);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("refused: api: database endpoint"), "{out}");
+        assert!(out.contains("unplanned: api: "), "{out}");
+        assert!(s.provider.effects().is_empty(), "plan mutated");
     }
 
     #[test]
