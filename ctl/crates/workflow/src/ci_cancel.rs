@@ -16,6 +16,7 @@ pub fn cancel_ci_run(db: &Database, run_id: &str) -> Result<String, String> {
     }
     let socket = config.flowd_socket.value.clone();
     let project = crate::ledger_adopt::ledger_project(db);
+    let spawned = forge_ci::lazy_spawn::ensure_flowd_reachable(&socket);
     match forge_core::bound::cancel_run(&socket, &project, run_id, "forgectl ci cancel") {
         Ok(Some(CancelRunResponse::Stopping { run_ids })) => Ok(format!(
             "ci cancel {run_id}: stopping {}; flowd removes the container, frees the slot and \
@@ -46,6 +47,10 @@ pub fn cancel_ci_run(db: &Database, run_id: &str) -> Result<String, String> {
              not know the cancel_run request); restart it onto a current build",
             socket.display()
         )),
-        Err(e) => Err(format!("ci cancel {run_id}: {e}")),
+        Err(e) => Err(forge_ci::lazy_spawn::with_spawn_note(
+            format!("ci cancel {run_id}: {e}"),
+            &spawned,
+            &socket,
+        )),
     }
 }

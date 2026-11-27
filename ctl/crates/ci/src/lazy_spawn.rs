@@ -206,6 +206,15 @@ pub fn ensure_flowd_reachable(socket_path: &Path) -> SpawnOutcome {
     ensure_flowd_reachable_with(socket_path, &SpawnInputs::from_env())
 }
 
+/// The `ci-exec` preflight: [`ensure_flowd_reachable`], then the fixed refusal
+/// (with the spawn note) when the socket still does not answer. Run before a
+/// slot or a worktree exists.
+pub fn ensure_flowd_or_refuse(socket_path: &Path, caller_command: &str) -> Result<(), String> {
+    let spawned = ensure_flowd_reachable(socket_path);
+    forge_core::bound::refuse_if_unreachable(socket_path, caller_command)
+        .map_err(|message| with_spawn_note(message, &spawned, socket_path))
+}
+
 /// [`ensure_flowd_reachable`] with its environment inputs given explicitly.
 pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> SpawnOutcome {
     if is_reachable(socket_path) {
@@ -362,13 +371,18 @@ fn poll_until_reachable(
     }
 }
 
+/// The spawn wait with `$FLOWD_SPAWN_TIMEOUT_SECS` unset.
+const DEFAULT_SPAWN_WAIT_SECS: u64 = 30;
+
 /// How long to poll a freshly-spawned flowd for its socket to become
-/// connectable (`lazy-spawn.md` §2: "a short bounded window", explicitly not
-/// `daemon.md` §4's full fixed-refusal timeout). Configurable via
-/// `$FLOWD_SPAWN_TIMEOUT_SECS` — a few seconds is reasonable for a `--release`
-/// binary starting cold; unset defaults to 5.
+/// connectable (`lazy-spawn.md` §2: a bounded window). Configurable via
+/// `$FLOWD_SPAWN_TIMEOUT_SECS`. The default is far above flowd's startup
+/// budget because a loaded host stretches startup past it (`daemon.md` §4.1),
+/// and a daemon that dies is reported at once, never waited out.
 fn spawn_poll_timeout(value: Option<&str>) -> Duration {
-    let secs = value.and_then(|s| s.parse::<u64>().ok()).unwrap_or(5);
+    let secs = value
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SPAWN_WAIT_SECS);
     Duration::from_secs(secs)
 }
 
@@ -603,6 +617,20 @@ mod config_path_tests {
         let why = resolve_flowd_config_path(None, None, None).unwrap_err();
         assert!(why.contains("no HOME or XDG directories"), "{why}");
         assert!(why.contains("--config"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod spawn_wait_tests {
+    use super::*;
+
+    /// `flowd-respawn-and-start-budget`: starts of 20.6 s were recorded on a
+    /// loaded developer host, so a 5 s wait refused a daemon that was coming up.
+    #[test]
+    fn the_default_spawn_wait_outlasts_a_loaded_start_and_stays_overridable() {
+        assert_eq!(spawn_poll_timeout(None), Duration::from_secs(30));
+        assert_eq!(spawn_poll_timeout(Some("2")), Duration::from_secs(2));
+        assert_eq!(spawn_poll_timeout(Some("soon")), Duration::from_secs(30));
     }
 }
 

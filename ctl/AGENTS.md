@@ -195,6 +195,15 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   (`systemctl --user restart flowd` where the unit exists).
   `ls -l /proc/$(pgrep -x flowd)/exe` must name `~/.local/bin/flowd`, and
   reads `(deleted)` while the daemon is behind the file.
+- Where no unit exists, stop the old daemon with `kill <pid>`, taking the pid
+  from `pgrep -a -x flowd`: it is the one whose `--config` is yours. flowd comes
+  back by itself on the next command that sends it a request, from the installed
+  binary and your config (`docs/technical/daemon.md` §9.2.1). `forgectl peers`,
+  `show`, `next` and `claim` send none (`show --full` does when the project
+  declares a scheduled or tag profile), so they leave it stopped. To bring it
+  back at once,
+  run `forgectl registry sync` from the repository root, then check the
+  `/proc` link above.
 
 
 ## Driving a feature with workctl

@@ -136,10 +136,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     // before this preflight's own connect attempt (`crate::lazy_spawn`'s
     // module doc explains why the actual spawn lives here, not in
     // `forge_core::bound` itself).
-    let spawned = crate::lazy_spawn::ensure_flowd_reachable(request.flowd_socket);
-    bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec").map_err(|message| {
-        crate::lazy_spawn::with_spawn_note(message, &spawned, request.flowd_socket)
-    })?;
+    crate::lazy_spawn::ensure_flowd_or_refuse(request.flowd_socket, "forgectl ci-exec")?;
     let image = image_spec.to_string();
 
     let repo = request
