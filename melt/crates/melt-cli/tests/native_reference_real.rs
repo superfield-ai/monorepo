@@ -294,8 +294,15 @@ fn copy_evidence(root: &Path, to: &Path) -> std::io::Result<()> {
             let _ = fs::copy(&src, to.join(e.file_name()));
         }
     }
-    // The record-profile report, the deploy's records and broker logs, the job outputs and the server's journal.
-    for dir in ["evidence", "melt", "job-output", "op/state/journal"] {
+    // The record-profile report, the deploy's records and rotation broker logs, the job outputs and the server's
+    // journal. `melt/images` is melt's image store: large, and the same bytes on every run.
+    for dir in [
+        "evidence",
+        "melt/native",
+        "melt/pg-rotation",
+        "job-output",
+        "op/state/journal",
+    ] {
         copy_tree(&root.join(dir), &to.join(dir));
     }
     let mut load = String::new();
@@ -1984,10 +1991,13 @@ fn assert_forced_exit_evidence(run: &Run, s: &Stopped) {
         .flatten()
         .any(|e| e.path().extension().is_some_and(|x| x == "json"));
     assert!(report, "no record-profile report in {}", kept.display());
-    let found = file_holding(&kept.join("job-output"), FORCED_EXIT_GROUP);
+    // The job's own line. Postgres logs the refused statement too, and its service outlives the job.
+    let line = format!("TO \"{FORCED_EXIT_GROUP}\": ERROR");
+    let found = file_holding(&kept.join("job-output"), "api: GRANT ")
+        .filter(|f| fs::read_to_string(f).is_ok_and(|t| t.contains(&line)));
     assert!(
         found.is_some(),
-        "no job output in {} names {FORCED_EXIT_GROUP}",
+        "no job output in {} holds the api's refusal of {FORCED_EXIT_GROUP}",
         kept.display()
     );
     println!(
