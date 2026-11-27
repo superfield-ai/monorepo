@@ -18,6 +18,9 @@
 //! - A queue that cannot be read is unknown, never empty: it scales nothing up beyond `min`.
 //! - A drain is atomic in the queue API (`begin_drain`) before the exact incarnation is stopped. The stop
 //!   names the incarnation the authority bound, never a service name.
+//! - The lease is renewed on its own thread while a pass runs, so a provider call longer than the lease does not
+//!   lapse it. The thread only renews the held epoch. It never acquires one.
+//! - A lease that lapsed with no successor is taken back as a new epoch and is not reported as fenced.
 //! - A lost epoch is never acted on. The scheduler tries one fresh acquisition: a successor's live lease makes it standby
 //!   and mutates nothing. An epoch refused in the middle of a tick ends that tick.
 //! - A wake only hastens the next tick. Polling at `reconcile_interval_ms` is independent of wakes, so a lost
@@ -42,7 +45,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Chapter 6 defaults.
 pub const DEFAULT_RENEW_EVERY_MS: u64 = 5_000;
@@ -192,8 +197,11 @@ pub struct Unsupported {
 /// Why the controller authority refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtlError {
-    /// The epoch is not the one the authority holds, or the lease is gone. The caller stops acting.
+    /// The authority holds another epoch, or none: another controller took the deployment. The caller stops acting.
     Fenced(String),
+    /// The authority still holds this epoch, but its lease expired. No successor took it. The caller does nothing
+    /// more under it and acquires a new one.
+    Lapsed(String),
     /// Another session holds a live lease.
     Held,
     /// Cleanup of the bound incarnation is not reconciled (live or unknown). Capacity stays held.
@@ -342,9 +350,11 @@ impl FastenvController {
 
 fn map_err(e: ReservationError) -> CtlError {
     match e {
-        ReservationError::EpochStale { .. }
-        | ReservationError::LeaseExpired { .. }
-        | ReservationError::NoController => CtlError::Fenced(format!("{e:?}")),
+        ReservationError::EpochStale { .. } | ReservationError::NoController => {
+            CtlError::Fenced(format!("{e:?}"))
+        }
+        // The authority checks the epoch first, so an expired lease is still this controller's epoch.
+        ReservationError::LeaseExpired { .. } => CtlError::Lapsed(format!("{e:?}")),
         ReservationError::ControllerHeld { .. } => CtlError::Held,
         ReservationError::CleanupNotReconciled { .. } | ReservationError::CleanupUnknown { .. } => {
             CtlError::CleanupPending(format!("{e:?}"))
@@ -549,6 +559,8 @@ pub enum Defeat {
     NoFence,
     /// Treat every drain's grace as already expired: force a drain with live claims at once.
     NoDrainGrace,
+    /// Renew only at the start of a pass, never while it runs.
+    NoHeartbeat,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -567,8 +579,10 @@ pub struct BudgetReport {
 #[derive(Debug, Clone, Default)]
 pub struct TickReport {
     pub epoch: Option<u64>,
-    /// The authority refused the epoch. Nothing more was mutated.
+    /// The authority holds another controller's epoch, or none. Nothing more was mutated under the old one.
     pub fenced: bool,
+    /// This controller's own lease expired with no successor, and why. Nothing more was done under that epoch.
+    pub lapsed: Option<String>,
     /// Another controller holds the lease.
     pub standby: bool,
     pub started: Vec<String>,
@@ -592,7 +606,7 @@ pub struct TickReport {
 
 pub struct Scheduler<C, Q, L> {
     cfg: ScaleConfig,
-    ctl: C,
+    ctl: Arc<C>,
     queue: Q,
     launcher: L,
     clock: Arc<dyn Clock>,
@@ -634,7 +648,34 @@ fn new_request_id() -> String {
     )
 }
 
-impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
+/// Renew `epoch` every `every_ms` of `clock` until `done` is signalled or dropped. Returns the time of the last
+/// renewal. It only renews: a refusal ends it, and the next mutation of the pass is refused by the authority.
+fn heartbeat<C: ControllerClient>(
+    ctl: &C,
+    clock: &dyn Clock,
+    epoch: u64,
+    every_ms: u64,
+    mut renewed_ms: u64,
+    done: mpsc::Receiver<()>,
+) -> u64 {
+    // The clock is looked at several times in each renewal period, and an idle wait ends as soon as the pass does.
+    let look = Duration::from_millis((every_ms / 5).clamp(10, 250));
+    while done.recv_timeout(look) == Err(RecvTimeoutError::Timeout) {
+        let now = clock.now_ms();
+        if now.saturating_sub(renewed_ms) < every_ms {
+            continue;
+        }
+        match ctl.renew(epoch) {
+            Ok(()) => renewed_ms = now,
+            // The authority could not answer. The lease may still be live: ask again.
+            Err(CtlError::Unavailable(_)) => {}
+            Err(_) => break,
+        }
+    }
+    renewed_ms
+}
+
+impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
     pub fn new(
         cfg: ScaleConfig,
         trigger: &TriggerConfig,
@@ -651,7 +692,7 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         let store = RestartStore::open(state_dir, &cfg.agent_type)?;
         Ok(Scheduler {
             cfg,
-            ctl,
+            ctl: Arc::new(ctl),
             queue,
             launcher,
             clock,
@@ -710,6 +751,37 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         }
     }
 
+    /// Run `work` while the held lease is renewed every `renew_every_ms` on its own thread, so work that blocks
+    /// longer than the lease does not lapse it. With no epoch held, `work` just runs. A tick does this itself;
+    /// the caller uses it for provider work it does between ticks.
+    ///
+    /// The lease is held for as long as `work` runs: work that never returns keeps it.
+    pub fn keeping_lease<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(any(test, debug_assertions))]
+        if matches!(self.defeat, Defeat::NoFence | Defeat::NoHeartbeat) {
+            return work(self);
+        }
+        let Some(epoch) = self.epoch else {
+            return work(self);
+        };
+        let (ctl, clock) = (Arc::clone(&self.ctl), Arc::clone(&self.clock));
+        let (every_ms, renewed_ms) = (self.cfg.renew_every_ms, self.renewed_ms);
+        std::thread::scope(|s| {
+            let (done, wait) = mpsc::channel();
+            let beat =
+                s.spawn(move || heartbeat(&*ctl, &*clock, epoch, every_ms, renewed_ms, wait));
+            let out = work(self);
+            drop(done);
+            // `work` may have lost or replaced the epoch. The heartbeat's time belongs to the one it renewed.
+            match beat.join() {
+                Ok(at) if self.epoch == Some(epoch) => self.renewed_ms = self.renewed_ms.max(at),
+                Ok(_) => {}
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+            out
+        })
+    }
+
     /// Returns true when the epoch is held and the tick may continue.
     fn ensure_lease(&mut self, r: &mut TickReport) -> bool {
         let now = self.clock.now_ms();
@@ -727,10 +799,11 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                     self.renewed_ms = now;
                     true
                 }
-                Err(CtlError::Fenced(why)) => {
+                Err(lost @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
                     // The epoch is lost. Nothing is done under it. One fresh acquisition decides whether
                     // this controller is still the one: a successor's live lease makes it standby.
-                    self.fence(r, &why);
+                    let lapsed = matches!(lost, CtlError::Lapsed(_));
+                    self.lose(r, lost);
                     match self.ctl.acquire() {
                         Ok(e) => {
                             self.epoch = Some(e);
@@ -738,6 +811,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                             true
                         }
                         Err(CtlError::Held) => {
+                            // A lapsed lease another controller then took is a fence.
+                            r.fenced |= lapsed;
                             r.standby = true;
                             false
                         }
@@ -778,11 +853,20 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         }
     }
 
-    fn fence(&mut self, r: &mut TickReport, why: &str) {
+    /// Give up the held epoch after the authority refused it.
+    fn lose(&mut self, r: &mut TickReport, refusal: CtlError) {
         self.epoch = None;
-        r.fenced = true;
-        r.observations
-            .push(format!("fenced, no further mutation: {why}"));
+        let why = match refusal {
+            CtlError::Lapsed(why) => {
+                r.lapsed = Some(why.clone());
+                format!("controller lease lapsed, no further mutation under this epoch: {why}")
+            }
+            other => {
+                r.fenced = true;
+                format!("fenced, no further mutation: {other:?}")
+            }
+        };
+        r.observations.push(why);
     }
 
     fn record_failure(&mut self, now: u64, r: &mut TickReport) {
@@ -797,7 +881,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         r.failed.push(self.cfg.agent_type.clone());
     }
 
-    /// Run one reconcile pass. Every mutation presents the epoch the authority holds.
+    /// Run one reconcile pass. Every mutation presents the epoch the authority holds, and the lease is renewed
+    /// while the pass runs.
     pub fn tick(&mut self) -> TickReport {
         let now = self.clock.now_ms();
         self.hint = false;
@@ -807,6 +892,11 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
             r.degraded = self.store.state.degraded;
             return r;
         }
+        self.keeping_lease(|s| s.reconcile(now, r))
+    }
+
+    /// The pass itself, under the epoch [`Scheduler::tick`] holds.
+    fn reconcile(&mut self, now: u64, mut r: TickReport) -> TickReport {
         let Some(epoch) = self.epoch else {
             return r;
         };
@@ -903,8 +993,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                 Ok(_) => r
                                     .observations
                                     .push(format!("adopted {} by incarnation {inc}", rep.id)),
-                                Err(CtlError::Fenced(w)) => {
-                                    self.fence(&mut r, &w);
+                                Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                    self.lose(&mut r, e);
                                     return r;
                                 }
                                 Err(e) => r
@@ -917,8 +1007,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                             // Provably nothing launched, and older than a start could still be in flight.
                             match self.ctl.release(epoch, &rep.id) {
                                 Ok(()) => r.released.push(rep.id.clone()),
-                                Err(CtlError::Fenced(w)) => {
-                                    self.fence(&mut r, &w);
+                                Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                    self.lose(&mut r, e);
                                     return r;
                                 }
                                 Err(e) => r
@@ -967,8 +1057,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                     }
                                     free_supply += w.free_slots;
                                 }
-                                Err(CtlError::Fenced(w)) => {
-                                    self.fence(&mut r, &w);
+                                Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                    self.lose(&mut r, e);
                                     return r;
                                 }
                                 Err(e) => r
@@ -1004,8 +1094,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                     self.store.state.drain_started_ms.entry(rep.id.clone()).or_insert(now);
                                     r.draining.push(rep.id.clone());
                                 }
-                                Err(CtlError::Fenced(w)) => {
-                                    self.fence(&mut r, &w);
+                                Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                    self.lose(&mut r, e);
                                     return r;
                                 }
                                 Err(e) => r.observations.push(format!("mark {} draining refused: {e:?}", rep.id)),
@@ -1153,8 +1243,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                         r.draining.push(rep.id.clone());
                                         non_draining -= 1;
                                     }
-                                    Err(CtlError::Fenced(w)) => {
-                                        self.fence(&mut r, &w);
+                                    Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                        self.lose(&mut r, e);
                                         return r;
                                     }
                                     Err(e) => r.observations.push(format!(
@@ -1202,8 +1292,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                     self.store.state.cleanup.remove(&id);
                     r.released.push(id);
                 }
-                Err(CtlError::Fenced(w)) => {
-                    self.fence(&mut r, &w);
+                Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                    self.lose(&mut r, e);
                     return r;
                 }
                 Err(e) => r.observations.push(format!("release of {id} waits: {e:?}")),
@@ -1261,8 +1351,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                 let t0 = self.clock.now_ms();
                 let rep = match self.ctl.reserve(epoch, &new_request_id(), self.cfg.max) {
                     Ok(rep) => rep,
-                    Err(CtlError::Fenced(w)) => {
-                        self.fence(&mut r, &w);
+                    Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                        self.lose(&mut r, e);
                         break;
                     }
                     Err(e) => {
@@ -1280,8 +1370,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                         }
                         match self.ctl.set_state(epoch, &rep.id, ReplicaState::Starting, Some(&inc)) {
                             Ok(_) => r.started.push(rep.id.clone()),
-                            Err(CtlError::Fenced(w)) => {
-                                self.fence(&mut r, &w);
+                            Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                self.lose(&mut r, e);
                                 break;
                             }
                             Err(e) => r.observations.push(format!(

@@ -9,7 +9,7 @@ use fastenv::backend::{DeploymentId, Generation, IncarnationId, Scope};
 use fastenv::journal::Clock;
 use fastenv::quota::admission::{DomainConfig, Ledger, Resources, DOMAIN};
 use fastenv::reservations::{
-    DurableRecord, Liveness, Replica, ReplicaState, Reservations, Settings,
+    DurableRecord, Liveness, Replica, ReplicaState, ReservationError, Reservations, Settings,
 };
 use melt_runtime::provider_migration::Observed;
 use melt_runtime::scheduler::TriggerIntent;
@@ -56,7 +56,12 @@ struct Inner {
     lookup_unknown: bool,
     launch_cost_ms: u64,
     drained: Vec<String>,
+    /// Run once while the next `start` or `stop` blocks the pass.
+    during_start: Option<Hook>,
+    during_stop: Option<Hook>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 struct Cluster {
     inner: Mutex<Inner>,
@@ -130,6 +135,10 @@ impl Launcher for Cl {
     fn start(&self, replica: &Replica) -> Result<IncarnationId, LaunchError> {
         let cost = self.g().launch_cost_ms;
         self.0.clock.advance(cost);
+        let hook = self.g().during_start.take();
+        if let Some(h) = hook {
+            h();
+        }
         if self.g().launch_fails {
             return Err(LaunchError::Failed("image refused".into()));
         }
@@ -160,6 +169,10 @@ impl Launcher for Cl {
         }
     }
     fn stop(&self, inc: &IncarnationId) -> Result<(), String> {
+        let hook = self.g().during_stop.take();
+        if let Some(h) = hook {
+            h();
+        }
         let mut g = self.g();
         if let Some(e) = g.incs.get_mut(inc.as_str()) {
             e.1 = false;
@@ -866,6 +879,162 @@ fn overlapping_controllers_one_acts_and_the_predecessor_is_fenced() {
     );
     assert_eq!(env.cl.live(), before);
     assert!(replicas(&auth).len() <= 2);
+}
+
+// ---- a pass longer than the lease -----------------------------------------------------------------
+
+fn shop() -> DeploymentId {
+    DeploymentId::parse("shop").unwrap()
+}
+
+/// Let `ms` of controller time pass in 100 ms steps while the caller stays blocked. After each step it waits until
+/// the heartbeat has renewed: a second controller asks, is refused, and sees a lease renewed at most 300 ms of
+/// controller time ago. The real-time deadline only bounds a missing heartbeat, and fails loudly.
+fn blocked_under_a_renewed_lease(env: &Env, auth: &Arc<Reservations>, ms: u64) -> Hook {
+    let clock = Arc::clone(&env.clock);
+    let auth = Arc::clone(auth);
+    let rival = env.client(&auth, 2, &env.cfg(0, 1)).who;
+    Box::new(move || {
+        for _ in 0..ms / 100 {
+            clock.advance(100);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match auth.acquire_controller(&rival) {
+                    Err(ReservationError::ControllerHeld { expires_ms, .. })
+                        if expires_ms >= clock.now_ms() + 700 =>
+                    {
+                        break
+                    }
+                    Err(ReservationError::ControllerHeld { .. }) => {}
+                    other => panic!("the lease was not held through the pass: {other:?}"),
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the lease was not renewed while the pass was blocked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    })
+}
+
+#[test]
+fn a_start_longer_than_the_lease_keeps_the_epoch_and_is_reported_started() {
+    let env = Env::new();
+    let auth = env.authority(1);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 1), "a");
+    env.cl.set_pending(1);
+    env.cl.g().during_start = Some(blocked_under_a_renewed_lease(&env, &auth, 3_000));
+    let r = s.tick();
+    assert_eq!(r.started.len(), 1, "{r:?}");
+    assert!(!r.fenced && r.lapsed.is_none(), "{r:?}");
+    assert_eq!(replicas(&auth)[0].state, ReplicaState::Starting);
+    env.clock.advance(100);
+    let r = s.tick();
+    assert_eq!(r.epoch, Some(1), "{r:?}");
+    assert!(!r.fenced && r.lapsed.is_none(), "{r:?}");
+}
+
+#[test]
+fn a_stop_longer_than_the_lease_keeps_the_epoch_and_releases_in_the_same_pass() {
+    let env = Env::new();
+    let auth = env.authority(1);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 1), "a");
+    env.cl.set_pending(1);
+    s.tick();
+    register_all(&env, &auth);
+    env.clock.advance(500);
+    assert_eq!(s.tick().ready.len(), 1);
+    env.cl.set_pending(0);
+    env.cl.g().idle = Some(vec![replicas(&auth)[0].id.clone()]);
+    env.clock.advance(500);
+    assert_eq!(s.tick().draining.len(), 1);
+    env.cl.g().during_stop = Some(blocked_under_a_renewed_lease(&env, &auth, 3_000));
+    env.clock.advance(500);
+    let r = s.tick();
+    assert_eq!((r.stopped.len(), r.released.len()), (1, 1), "{r:?}");
+    assert!(!r.fenced && r.lapsed.is_none(), "{r:?}");
+    assert_eq!(auth.held_epoch(P, &shop()), Some(1));
+}
+
+#[test]
+fn work_between_ticks_longer_than_the_lease_keeps_the_epoch() {
+    let env = Env::new();
+    let auth = env.authority(1);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 1), "a");
+    assert_eq!(s.tick().epoch, Some(1));
+    let block = blocked_under_a_renewed_lease(&env, &auth, 3_000);
+    s.keeping_lease(|_| block());
+    let r = s.tick();
+    assert_eq!(r.epoch, Some(1), "{r:?}");
+    assert!(!r.fenced && r.lapsed.is_none(), "{r:?}");
+}
+
+/// Defeat run: renewal only at the start of a pass, as before. The slow start lapses the lease, the launched
+/// replica is never reported started, and a new epoch has to adopt it.
+#[test]
+fn without_the_heartbeat_a_start_longer_than_the_lease_lapses_it_and_is_never_reported_started() {
+    let env = Env::new();
+    let auth = env.authority(1);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 1), "a");
+    s.set_defeat(Defeat::NoHeartbeat);
+    env.cl.set_pending(1);
+    env.cl.g().launch_cost_ms = 3_000;
+    let r = s.tick();
+    assert!(r.started.is_empty(), "{r:?}");
+    assert!(
+        r.lapsed
+            .as_deref()
+            .is_some_and(|w| w.contains("LeaseExpired")),
+        "{r:?}"
+    );
+    assert!(!r.fenced, "no other controller exists: {r:?}");
+    assert_eq!(replicas(&auth)[0].state, ReplicaState::Prepared);
+    // The next pass takes the lease back and adopts what was launched, without a second start.
+    env.clock.advance(100);
+    let r = s.tick();
+    assert_eq!(r.epoch, Some(2), "{r:?}");
+    assert!(r.started.is_empty() && !r.fenced, "{r:?}");
+    assert_eq!(replicas(&auth)[0].state, ReplicaState::Starting);
+    assert_eq!(env.cl.live(), 1);
+}
+
+#[test]
+fn a_lapsed_lease_with_no_successor_is_taken_back_and_is_not_a_fence() {
+    let env = Env::new();
+    let auth = env.authority(1);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 1), "a");
+    assert_eq!(s.tick().epoch, Some(1));
+    env.clock.advance(1_200);
+    env.cl.set_pending(1);
+    let r = s.tick();
+    assert!(r.lapsed.is_some() && !r.fenced && !r.standby, "{r:?}");
+    assert_eq!((r.epoch, r.started.len()), (Some(2), 1), "{r:?}");
+}
+
+#[test]
+fn a_second_controller_that_takes_the_lease_mid_pass_fences_the_first() {
+    let env = Env::new();
+    let auth = env.authority(2);
+    let mut a = env.sched(&auth, 1, env.cfg(0, 2), "a");
+    let rival = env.client(&auth, 2, &env.cfg(0, 2)).who;
+    env.cl.set_pending(10);
+    let (during, clock) = (Arc::clone(&auth), Arc::clone(&env.clock));
+    env.cl.g().during_start = Some(Box::new(move || {
+        // The authority ends the first lease and a second controller takes the next epoch.
+        during.expire_controller(P, &shop()).unwrap();
+        assert_eq!(during.acquire_controller(&rival).unwrap().epoch.get(), 2);
+        // The first one's renewal period passes. Its heartbeat must not take the lease back.
+        clock.advance(400);
+    }));
+    let r = a.tick();
+    assert!(r.fenced && r.lapsed.is_none(), "{r:?}");
+    assert!(r.started.is_empty(), "{r:?}");
+    assert_eq!(replicas(&auth).len(), 1, "nothing more was reserved: {r:?}");
+    env.clock.advance(100);
+    let r = a.tick();
+    assert!(r.standby && r.started.is_empty(), "{r:?}");
+    assert_eq!(auth.held_epoch(P, &shop()), Some(2));
 }
 
 // ---- budgets --------------------------------------------------------------------------------------
