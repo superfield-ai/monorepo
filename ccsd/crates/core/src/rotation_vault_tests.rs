@@ -499,7 +499,7 @@ fn crash_at(which: Crashed, at: Boundary) -> (RotationJobView, Vec<(u64, EntrySt
     let _ = settle;
     match at {
         Boundary::BeforeRecord => {
-            assert_eq!(r, Err(Refusal::Unavailable), "{which:?}");
+            assert_eq!(r, Err(Refusal::JournalFault), "{which:?}");
             // Nothing was installed and no leftover file stays.
             assert_eq!(
                 std::fs::read(e.dir.path().join(VAULT_FILE)).unwrap(),

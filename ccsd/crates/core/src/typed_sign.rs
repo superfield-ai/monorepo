@@ -187,11 +187,18 @@ pub trait ReleaseAudit {
         manifest: [u8; 32],
         sign: &mut dyn FnMut(),
     ) -> Result<(), AuditRefused>;
-    /// Records a refusal with its `RuntimeRefused` code, where possible. `key`
-    /// is the caller's code-signing key when the request named one it owns.
-    /// The record is bounded per UID (ADR 0040): past the limit it is counted
-    /// for a summary, and the caller still gets its own code.
-    fn refused(&self, uid: u32, key: Option<KeyId>, code: u16, manifest: [u8; 32]);
+    /// Records a refusal with its `RuntimeRefused` code. `key` is the
+    /// caller's code-signing key when the request named one it owns. The record
+    /// is bounded per UID (ADR 0040): past the limit it is counted for a
+    /// summary, and the caller still gets its own code. An error replaces the
+    /// caller's code: the refusal could not be recorded (ADR 0010).
+    fn refused(
+        &self,
+        uid: u32,
+        key: Option<KeyId>,
+        code: u16,
+        manifest: [u8; 32],
+    ) -> Result<(), AuditRefused>;
 }
 
 /// The signature of one typed transaction. A P-256 key signs the domain-tagged
@@ -367,7 +374,12 @@ impl TypedSigner {
                         .ok()
                         .filter(|owned| *owned)
                         .map(|_| req.key_id);
-                    audit.refused(uid, key, fault.code(), Sha256::digest(req.payload).into());
+                    let recorded =
+                        audit.refused(uid, key, fault.code(), Sha256::digest(req.payload).into());
+                    // `Unavailable` (121) already says no record was made.
+                    if *fault != TypedSignFault::Unavailable {
+                        recorded?;
+                    }
                 }
                 signed.map(TypedSignature::P256)
             }

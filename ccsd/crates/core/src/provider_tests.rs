@@ -1393,16 +1393,19 @@ fn a_failed_journal_write_records_nothing_and_stays_minting() {
         intent.operation_id,
         MintResult::Minted(grant.report()),
     );
-    assert_eq!(r.unwrap_err(), Refusal::Unavailable);
-    // Still minting: nothing was claimed. A restart sees an unknown mint.
-    assert_eq!(rt.provider_leases().unwrap()[0].state, LeaseState::Minting);
+    assert_eq!(r.unwrap_err(), Refusal::JournalFault);
     // And a begin with a broken journal issues no intent.
     assert_eq!(
         rt.begin_mint(BROKER, id, good(300), live(&e, 1))
             .unwrap_err(),
-        Refusal::Unavailable
+        Refusal::JournalFault
     );
-    assert_eq!(rt.provider_leases().unwrap().len(), 1);
+    // Nothing is shown either until the journal writes again.
+    assert_eq!(rt.provider_leases().unwrap_err(), Refusal::JournalFault);
+    rt.journal_fail_appends().store(false, Ordering::SeqCst);
+    // Still minting: nothing was claimed. A restart sees an unknown mint.
+    let leases = rt.provider_leases().unwrap();
+    assert_eq!((leases.len(), leases[0].state), (1, LeaseState::Minting));
 }
 
 // ---- workload session renewal keeps provider state apart ---------------------

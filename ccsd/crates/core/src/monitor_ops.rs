@@ -350,18 +350,21 @@ impl Runtime {
         monitor_uid: u32,
         incidents: &[Incident],
     ) -> Result<IncidentOutcome, Refusal> {
-        let mut g = self.guard()?;
-        g.monitor_only(monitor_uid)?;
+        // A leak denies its lease even under a journal fault: the commit
+        // below then refuses by name, with the stop in force.
+        let mut g = self.guard_for_denial()?;
+        g.monitor_only(monitor_uid)
+            .map_err(|r| g.denial_refusal(r))?;
         for i in incidents {
-            if !g.source_registered(&i.source) {
-                return Err(mf(MonitorFault::UnknownSource));
-            }
-            if i.source.len() > crate::journal::MAX_SOURCE_ID {
-                return Err(mf(MonitorFault::UnknownSource));
+            if !g.source_registered(&i.source) || i.source.len() > crate::journal::MAX_SOURCE_ID {
+                return Err(g.denial_refusal(mf(MonitorFault::UnknownSource)));
             }
         }
         let mut out = IncidentOutcome::default();
         let mut attributed: Vec<[u8; 16]> = Vec::new();
+        // Every attributed lease stops before anything is written.
+        let named: BTreeSet<[u8; 16]> = incidents.iter().filter_map(|i| i.lease).collect();
+        g.denied.extend(named.iter().map(|l| Scope::Lease(*l)));
         for i in incidents {
             let key = i.key();
             if g.incidents.contains_key(&key) {
@@ -376,12 +379,9 @@ impl Runtime {
                 continue;
             }
             if g.incidents.len() >= MAX_INCIDENTS {
-                return Err(mf(MonitorFault::TooManyIncidents));
+                return Err(g.denial_refusal(mf(MonitorFault::TooManyIncidents)));
             }
-            // The in-memory stop comes first: it takes effect before anything
-            // is written, which is the point of an `emergency_stop`.
             if let Some(l) = i.lease {
-                g.denied.insert(Scope::Lease(l));
                 if !attributed.contains(&l) {
                     attributed.push(l);
                 }
@@ -396,7 +396,7 @@ impl Runtime {
                 OUTCOME_ALLOWED,
             )
             .with_detail(i.fingerprint);
-            g.commit(
+            let wrote = g.commit(
                 Event::LeakIncident {
                     time: now,
                     source: i.source.clone(),
@@ -414,7 +414,14 @@ impl Runtime {
                     },
                 },
                 Some(meta),
-            )?;
+            );
+            if let Err(r) = wrote {
+                // The latch takes every denial the journal cannot (ADR 0010).
+                for lease in &named {
+                    g.deny_scope(monitor_uid, Scope::Lease(*lease));
+                }
+                return Err(r);
+            }
             g.incidents.insert(
                 key,
                 StoredIncident {
@@ -434,6 +441,8 @@ impl Runtime {
             let ack = g.deny_scope(monitor_uid, Scope::Lease(lease));
             out.denials.push((lease, ack));
         }
+        // A close written for a denial may be what failed.
+        g.unfaulted()?;
         Ok(out)
     }
 

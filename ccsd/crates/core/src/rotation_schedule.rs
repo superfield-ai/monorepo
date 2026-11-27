@@ -334,7 +334,9 @@ impl Runtime {
             } else {
                 g.tick_one(s)
             };
-            g.note_tick(s, &action);
+            // A step that could not be written ends the tick by name.
+            g.unfaulted()?;
+            g.note_tick(s, &action)?;
             out.push(ScheduleOutcome {
                 id: s.id.clone(),
                 path: s.path.clone(),
@@ -395,7 +397,13 @@ impl Inner {
 
     /// Remembers what a tick did, to show it, and audits a refusal only the
     /// tick can produce when it differs from the last one shown.
-    fn note_tick(&mut self, s: &RotationSchedule, action: &Result<ScheduleAction, Refusal>) {
+    /// A refusal that cannot be recorded is not remembered, so a later tick
+    /// records it.
+    fn note_tick(
+        &mut self,
+        s: &RotationSchedule,
+        action: &Result<ScheduleAction, Refusal>,
+    ) -> Result<(), Refusal> {
         let time = (self.cfg.clock)().max(self.high_water);
         let repeat = match (action, self.schedule_last.get(&s.id).map(|l| &l.action)) {
             (Err(a), Some(Err(b))) => a == b,
@@ -409,6 +417,7 @@ impl Inner {
             id.copy_from_slice(&h.finalize()[..16]);
             let _: Result<(), Refusal> =
                 self.refuse(s.actor_uid, AuditAction::ScheduleRefused, id, why.clone());
+            self.unfaulted()?;
         }
         self.schedule_last.insert(
             s.id.clone(),
@@ -417,6 +426,7 @@ impl Inner {
                 action: action.clone(),
             },
         );
+        Ok(())
     }
 
     /// Test-only: a finished-looking window reports `Complete` for a job

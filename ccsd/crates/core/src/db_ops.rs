@@ -191,10 +191,7 @@ impl Runtime {
                         ),
                     })
                 }
-                (_, Err(f)) => {
-                    g.poison_vault(broker_uid, &f);
-                    Err(Refusal::Vault(f))
-                }
+                (_, Err(f)) => Err(g.poison_vault(broker_uid, &f)),
             }
         })
     }
