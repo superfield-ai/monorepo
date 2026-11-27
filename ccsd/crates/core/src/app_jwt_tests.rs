@@ -558,3 +558,13 @@ fn defeat_run_without_the_input_check_core_signs_any_bytes() {
         Err(Refusal::Unauthorized)
     );
 }
+
+#[test]
+fn sign_app_jwt_owes_the_record_of_a_replaced_seal_service() {
+    let e = env();
+    let rt = e.minting();
+    // It writes no record of its own before the App key is opened.
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, BROKER, 0, || {
+        rt.sign_app_jwt(BROKER, KEY_PATH, &good()).err()
+    });
+}

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::audit::OUTCOME_ERASE_INCOMPLETE;
+use crate::latch::source_scope;
 use crate::seal::SealError;
 use crate::typed_sign::{AuditRefused, ReleaseAudit};
 use crate::vault::VaultFault;
@@ -190,6 +191,221 @@ fn a_too_many_incidents_refusal_is_latched_and_survives_a_restart() {
             "faulted {faulted}"
         );
     }
+}
+
+// ---- the clear of a saved block ---------------------------------------------
+
+/// Reports `report` to a full incident store. It is refused, healthy or not.
+fn refused_report(rt: &Runtime, report: &[Incident]) {
+    full_incident_store(rt);
+    assert!(rt.record_incidents(MONITOR, report).is_err());
+}
+
+/// Restarts, confirming a reconcile when the restart asks for one.
+fn restarted(e: &Env, rt: Runtime) -> Runtime {
+    drop(rt);
+    let (rt, _) = Runtime::open(e.cfg()).unwrap();
+    if rt.state().unwrap() == State::ReconcileRequired {
+        rt.confirm_reconcile(RESPONDER).unwrap();
+    }
+    rt.report_source_health(MONITOR, SOURCE, true).unwrap();
+    rt
+}
+
+fn denies(rt: &Runtime, scope: Scope) -> bool {
+    rt.inner.lock().unwrap().denied.contains(&scope)
+}
+
+const CLEAR: u8 = AuditAction::IncidentBlockClear as u8;
+
+#[test]
+fn a_report_with_no_lease_blocks_its_source_until_an_administrator_clears_it() {
+    for faulted in [false, true] {
+        let e = env(false, false);
+        let rt = e.rt();
+        let id = e.active(&rt);
+        rt.authorize_use(APP, id, e.live()).unwrap();
+        full_incident_store(&rt);
+        write_fault(&rt).store(faulted, Ordering::SeqCst);
+        let want = if faulted {
+            Refusal::JournalFault
+        } else {
+            Refusal::Monitor(MonitorFault::TooManyIncidents)
+        };
+        assert_eq!(
+            rt.record_incidents(MONITOR, &[incident(1)]).err(),
+            Some(want)
+        );
+        // Nothing is revoked: the source is frozen and the store is not denied.
+        let block = source_scope(SOURCE);
+        assert!(denies(&rt, block) && !denies(&rt, Scope::Store));
+        write_fault(&rt).store(false, Ordering::SeqCst);
+        let rt = restarted(&e, rt);
+        assert!(denies(&rt, block), "faulted {faulted}");
+        assert!(rt.frozen_sources().unwrap().contains(SOURCE));
+        assert_eq!(
+            rt.prepare_session(APP, ids(2), req())
+                .and_then(|id| rt.bind_session(APP, id, bound(&e, 2))),
+            Err(Refusal::SourceFrozen)
+        );
+        // The same report again takes no second slot of the latch.
+        let slots = || {
+            let g = rt.inner.lock().unwrap();
+            g.latch.as_ref().unwrap().read().unwrap().next_free
+        };
+        let taken = slots();
+        refused_report(&rt, &[incident(1)]);
+        assert_eq!(slots(), taken);
+
+        let before = e.records().len();
+        assert_eq!(rt.clear_incident_blocks(APP), Err(Refusal::Unauthorized));
+        assert_eq!(
+            rt.clear_incident_blocks(RESPONDER),
+            Err(Refusal::Unauthorized)
+        );
+        assert!(denies(&rt, block));
+        assert_eq!(
+            rt.clear_incident_blocks(ADMIN),
+            Ok(ClearedBlocks {
+                leases: vec![],
+                sources: vec![SOURCE.to_string()],
+            })
+        );
+        assert_eq!(
+            rt.clear_incident_blocks(ADMIN),
+            Err(Refusal::NoIncidentBlock)
+        );
+        assert_eq!(
+            e.records()[before..],
+            [
+                (CLEAR, OUTCOME_DENIED_BASE + 41),
+                (CLEAR, OUTCOME_DENIED_BASE + 41),
+                (CLEAR, OUTCOME_ALLOWED),
+                (CLEAR, OUTCOME_DENIED_BASE + 26),
+            ]
+        );
+        assert!(!rt.frozen_sources().unwrap().contains(SOURCE));
+        // The clear survives a restart, and new use of the source goes through.
+        let rt = restarted(&e, rt);
+        assert!(!denies(&rt, block));
+        let id = rt.prepare_session(APP, ids(3), req()).unwrap();
+        rt.bind_session(APP, id, bound(&e, 3)).unwrap();
+        // A later refused report blocks it again.
+        refused_report(&rt, &[incident(2)]);
+        let rt = restarted(&e, rt);
+        assert!(denies(&rt, block));
+        rt.verify_audit().unwrap();
+    }
+}
+
+fn bound(e: &Env, n: u8) -> Evidence {
+    Evidence {
+        incarnation_id: [n; 16],
+        nonce: [n; 16],
+        service_id: [n; 16],
+        digest: [n; 32],
+        observed_at: e.time.load(Ordering::SeqCst),
+    }
+}
+
+#[test]
+fn a_clear_lifts_the_blocks_alone_and_revives_no_session() {
+    let e = env(false, false);
+    let rt = e.rt();
+    let id = e.active(&rt);
+    // A stored leak, a responder's denial and an emergency stop.
+    let mut stored = incident(7);
+    stored.lease = Some([7; 16]);
+    rt.record_incidents(MONITOR, &[stored.clone()]).unwrap();
+    rt.deny(RESPONDER, Scope::Principal(55)).unwrap();
+    let mut new = incident(1);
+    new.lease = Some(id);
+    let mut held = incident(2);
+    held.lease = Some([2; 16]);
+    let mut also = incident(3);
+    also.lease = Some([3; 16]);
+    // The report names the stored leak again, beside what is new.
+    refused_report(&rt, &[stored, new, held, also]);
+    // A responder denies a blocked lease, and another is stopped in memory.
+    rt.deny(RESPONDER, Scope::Lease([2; 16])).unwrap();
+    rt.emergency_stop(RESPONDER, Scope::Lease([3; 16])).unwrap();
+    let cleared = rt.clear_incident_blocks(ADMIN).unwrap();
+    let mut want = vec![id, [2; 16], [3; 16]];
+    want.sort_unstable();
+    let mut got = cleared.leases;
+    got.sort_unstable();
+    assert_eq!((got, cleared.sources), (want, vec![]));
+    assert!(!denies(&rt, Scope::Lease(id)));
+    for kept in [
+        Scope::Lease([7; 16]),
+        Scope::Lease([2; 16]),
+        Scope::Lease([3; 16]),
+        Scope::Principal(55),
+    ] {
+        assert!(denies(&rt, kept), "{kept:?}");
+    }
+    assert_eq!(
+        rt.authorize_use(APP, id, e.live()).err(),
+        Some(Refusal::Denied)
+    );
+    // The stop was memory alone. Everything durable is as it was.
+    let rt = restarted(&e, rt);
+    assert!(!denies(&rt, Scope::Lease(id)) && !denies(&rt, Scope::Lease([3; 16])));
+    for kept in [
+        Scope::Lease([7; 16]),
+        Scope::Lease([2; 16]),
+        Scope::Principal(55),
+    ] {
+        assert!(denies(&rt, kept), "{kept:?}");
+    }
+    assert_eq!(
+        rt.authorize_use(APP, id, e.live()).err(),
+        Some(Refusal::Denied)
+    );
+}
+
+/// The block's session close was never written. A clear and a restart still
+/// leave the session closed.
+#[test]
+fn a_cleared_block_leaves_its_session_closed_when_the_close_was_never_written() {
+    let e = env(false, false);
+    let rt = e.rt();
+    let id = e.active(&rt);
+    let mut leak = incident(1);
+    leak.lease = Some(id);
+    write_fault(&rt).store(true, Ordering::SeqCst);
+    refused_report(&rt, &[leak]);
+    write_fault(&rt).store(false, Ordering::SeqCst);
+    // A later denial is journaled past the block's latch sequence, so nothing
+    // but the clear itself tells the restart about the block.
+    rt.deny(RESPONDER, Scope::Principal(55)).unwrap();
+    rt.clear_incident_blocks(ADMIN).unwrap();
+    rt.shutdown_clean().unwrap();
+    let (rt, report) = Runtime::open(e.cfg()).unwrap();
+    assert_eq!(report.state, State::Normal);
+    rt.report_source_health(MONITOR, SOURCE, true).unwrap();
+    assert_eq!(
+        rt.authorize_use(APP, id, e.live()).err(),
+        Some(Refusal::Denied)
+    );
+}
+
+#[test]
+fn a_clear_is_refused_while_it_cannot_be_recorded_and_in_team_mode() {
+    let e = env(false, false);
+    let rt = e.rt();
+    refused_report(&rt, &[incident(1)]);
+    write_fault(&rt).store(true, Ordering::SeqCst);
+    assert_eq!(rt.clear_incident_blocks(ADMIN), Err(Refusal::JournalFault));
+    assert!(denies(&rt, source_scope(SOURCE)));
+    write_fault(&rt).store(false, Ordering::SeqCst);
+    // Unfreeze in team mode takes a quorum (ADR 0004).
+    rt.inner.lock().unwrap().policy.as_mut().unwrap().mode = policy::Mode::Team;
+    assert_eq!(
+        rt.clear_incident_blocks(ADMIN),
+        Err(Refusal::QuorumRequired)
+    );
+    assert!(denies(&rt, source_scope(SOURCE)));
 }
 
 // ---- refusals of the releases and of signing --------------------------------
@@ -394,4 +610,64 @@ fn a_fault_whose_marker_cannot_be_written_still_refuses_and_reconciles() {
     assert!(report.unclean_shutdown);
     assert_eq!(rt.state().unwrap(), State::ReconcileRequired);
     assert!(!e.records()[before..].contains(&FAULT));
+}
+
+#[test]
+fn load_signing_keys_owes_the_record_of_a_replaced_seal_service() {
+    let e = env(false, false);
+    let rt = e.rt();
+    rt.init_vault(ADMIN).unwrap();
+    let keys = crate::keys::KeyStore::default();
+    rt.signing_key_create(ADMIN, APP, "release", 1, &keys)
+        .unwrap();
+    // The start's key load writes no record before it opens a key.
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, 0, 0, || {
+        rt.load_signing_keys(&keys).err()
+    });
+}
+
+/// A clean stop under a failed random source cannot write the summary of the
+/// refusals it counted: it is refused by name and writes no marker. Once the
+/// source answers, the stop writes the summary.
+#[test]
+fn a_clean_stop_that_cannot_write_a_signing_refusal_summary_is_refused_by_name() {
+    const SUMMARY: (u8, u16) = (
+        AuditAction::ReleaseManifestSign as u8,
+        OUTCOME_DENIED_BASE + code_map::REFUSALS_SUPPRESSED,
+    );
+    let e = env(false, false);
+    let rt = e.rt();
+    for _ in 0..33 {
+        signing_refusal(&rt).unwrap();
+    }
+    let before = e.records();
+    rt.fail_random(true);
+    let Err(refused) = rt.shutdown_clean() else {
+        panic!("a clean stop with the summary unwritten")
+    };
+    assert_eq!(refused.why, Refusal::SigningSummaryUnwritten);
+    assert_eq!(e.records(), before);
+    let rt = refused.runtime;
+    rt.fail_random(false);
+    rt.shutdown_clean().unwrap();
+    assert_eq!(e.records()[before.len()..], [SUMMARY]);
+    let (_, report) = Runtime::open(e.cfg()).unwrap();
+    assert!(!report.unclean_shutdown);
+}
+
+/// A process that exits on that refusal leaves no clean-shutdown marker, so
+/// the next start reconciles. With nothing pending the stop goes through.
+#[test]
+fn a_refused_clean_stop_leaves_the_next_start_to_reconcile() {
+    for (refusals, unclean) in [(33, true), (32, false)] {
+        let e = env(false, false);
+        let rt = e.rt();
+        for _ in 0..refusals {
+            signing_refusal(&rt).unwrap();
+        }
+        rt.fail_random(true);
+        assert_eq!(rt.shutdown_clean().is_err(), unclean);
+        let (_, report) = Runtime::open(e.cfg()).unwrap();
+        assert_eq!(report.unclean_shutdown, unclean);
+    }
 }

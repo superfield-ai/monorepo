@@ -858,3 +858,12 @@ mod at_activation {
         );
     }
 }
+
+#[test]
+fn release_scram_verifier_owes_the_record_of_a_replaced_seal_service() {
+    let e = env();
+    let rt = e.stocked(e.cfg(), app_may_bootstrap());
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, APP, 1, || {
+        rt.release_scram_verifier(APP, ADMIN_PATH).err()
+    });
+}

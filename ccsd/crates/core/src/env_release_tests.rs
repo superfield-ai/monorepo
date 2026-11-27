@@ -476,3 +476,15 @@ fn the_release_goes_on_the_wire_as_type_71_for_the_receipt_s_own_incarnation() {
     assert_eq!(w.entries[0].value.expose(), PW);
     assert!(!format!("{w:?}").contains("SYNTHETIC"));
 }
+
+#[test]
+fn the_environment_release_owes_the_record_of_a_replaced_seal_service() {
+    let e = env_with(vec![opted_in()], |_| {});
+    // The session and the prepared record are in place, then the one
+    // release by its variable.
+    let (_, rel) = e.bind_env(1).unwrap();
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&e.rt, APP, 1, || {
+        e.rt.release_static_secret_env(APP, rel.session_id, VAR, ROLE)
+            .err()
+    });
+}

@@ -6,8 +6,11 @@
 //! from being latched: the space exists before any incident.
 //!
 //! Slot layout, little endian: magic `LTCH` (4), reserved (4), sequence (8),
-//! time (8), store incarnation (8), store ID (16), scope kind (1), padding (3),
-//! denier UID (4), scope ID (16), zero (24), SHA-256 of bytes 0..96 (32).
+//! time (8), store incarnation (8), store ID (16), scope kind (1), block (1),
+//! padding (2), denier UID (4), scope ID (16), zero (24), SHA-256 of bytes
+//! 0..96 (32). The block byte is 1 for the block of a refused
+//! `TooManyIncidents` report, which an administrator may clear, and 0 for
+//! every other denial.
 //! An all-zero slot is free. A non-zero slot whose checksum, magic, store ID or
 //! incarnation does not verify is **torn** and counts as a present denial of
 //! unknown scope. It is never read as empty.
@@ -35,6 +38,18 @@ pub enum Scope {
     Principal(u32),
     /// The whole store.
     Store,
+    /// One monitored log source, by [`source_scope`]'s digest of its ID.
+    Source([u8; 16]),
+}
+
+/// The scope of the monitored source `id`.
+pub fn source_scope(id: &str) -> Scope {
+    let mut h = Sha256::new();
+    h.update(b"ccsd-source-scope-v1\0");
+    h.update(id.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize()[..16]);
+    Scope::Source(out)
 }
 
 impl Scope {
@@ -44,12 +59,13 @@ impl Scope {
             Scope::Session(_) => 2,
             Scope::Principal(_) => 3,
             Scope::Store => 4,
+            Scope::Source(_) => 5,
         }
     }
 
     pub(crate) fn id_bytes(&self) -> [u8; 16] {
         match self {
-            Scope::Lease(id) | Scope::Session(id) => *id,
+            Scope::Lease(id) | Scope::Session(id) | Scope::Source(id) => *id,
             Scope::Principal(uid) => {
                 let mut out = [0u8; 16];
                 out[..4].copy_from_slice(&uid.to_le_bytes());
@@ -72,6 +88,7 @@ impl Scope {
                 )))
             }
             4 => id.iter().all(|b| *b == 0).then_some(Scope::Store),
+            5 => Some(Scope::Source(id)),
             _ => None,
         }
     }
@@ -85,6 +102,9 @@ pub struct LatchRecord {
     pub incarnation: u64,
     pub scope: Scope,
     pub denier_uid: u32,
+    /// The block of a refused `TooManyIncidents` report. Only such a record
+    /// is ever cleared.
+    pub block: bool,
 }
 
 /// What reading the latch found.
@@ -119,6 +139,7 @@ fn encode_slot(store_id: &[u8; 16], rec: &LatchRecord) -> [u8; SLOT_LEN] {
     s[24..32].copy_from_slice(&rec.incarnation.to_le_bytes());
     s[32..48].copy_from_slice(store_id);
     s[48] = rec.scope.kind();
+    s[49] = u8::from(rec.block);
     s[52..56].copy_from_slice(&rec.denier_uid.to_le_bytes());
     s[56..72].copy_from_slice(&rec.scope.id_bytes());
     let sum: [u8; 32] = Sha256::digest(&s[..96]).into();
@@ -127,7 +148,12 @@ fn encode_slot(store_id: &[u8; 16], rec: &LatchRecord) -> [u8; SLOT_LEN] {
 }
 
 fn decode_slot(store_id: &[u8; 16], incarnation: u64, s: &[u8]) -> Option<LatchRecord> {
-    if &s[0..4] != MAGIC || s[4..8] != [0; 4] || s[49..52] != [0; 3] || s[72..96] != [0; 24] {
+    if &s[0..4] != MAGIC
+        || s[4..8] != [0; 4]
+        || s[49] > 1
+        || s[50..52] != [0; 2]
+        || s[72..96] != [0; 24]
+    {
         return None;
     }
     let sum: [u8; 32] = Sha256::digest(&s[..96]).into();
@@ -148,6 +174,7 @@ fn decode_slot(store_id: &[u8; 16], incarnation: u64, s: &[u8]) -> Option<LatchR
         incarnation: rec_inc,
         scope: Scope::from_parts(s[48], s[56..72].try_into().ok()?)?,
         denier_uid: u32::from_le_bytes(s[52..56].try_into().ok()?),
+        block: s[49] == 1,
     })
 }
 
@@ -243,6 +270,7 @@ mod tests {
             incarnation: 1,
             scope,
             denier_uid: 0,
+            block: false,
         }
     }
 
@@ -254,12 +282,17 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().len(), FILE_LEN);
         l.write(0, &rec(1, Scope::Session([1; 16]))).unwrap();
         l.write(1, &rec(2, Scope::Principal(1000))).unwrap();
+        let mut block = rec(3, source_scope("spool"));
+        block.block = true;
+        l.write(2, &block).unwrap();
         drop(l);
         let c = Latch::open(&p, [7; 16], 1).unwrap().read().unwrap();
-        assert_eq!(c.records.len(), 2);
+        assert_eq!(c.records.len(), 3);
+        assert_eq!(c.records[2], block);
+        assert!(!c.records[0].block);
         assert_eq!(c.torn, 0);
-        assert_eq!(c.next_free, 2);
-        assert_eq!(c.max_seq(), 2);
+        assert_eq!(c.next_free, 3);
+        assert_eq!(c.max_seq(), 3);
     }
 
     #[test]

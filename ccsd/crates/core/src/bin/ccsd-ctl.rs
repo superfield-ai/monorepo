@@ -28,6 +28,7 @@
 //! ccsd-ctl --socket PATH team pending --out-dir DIR
 //! ccsd-ctl --socket PATH team execute BUNDLE_FILE
 //! ccsd-ctl --socket PATH team roster [--out FILE]
+//! ccsd-ctl --socket PATH incidents clear
 //! ccsd-ctl --socket PATH fence status
 //! ccsd-ctl --socket PATH fence item1|expiry-wait|activate
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
@@ -156,6 +157,12 @@
 //!   is the quorum exception: core refuses it in the hardened profile. A
 //!   refusal prints core's reason, then the fence status so the missing parts
 //!   show. Core takes every fence call only from an `--admin` UID.
+//! * `incidents clear` lifts every saved block of a refused `TooManyIncidents`
+//!   report, after the operator checked what it named (ADR 0010, wire types 218
+//!   and 219). It prints each lease and source it lifted. It lifts no other
+//!   denial and revives no session. Core takes it only from an `--admin` UID in
+//!   a development policy, refuses it as `NoIncidentBlock` when no block is
+//!   saved, and audits it.
 //! * `audit rotate-key` starts a new audit stream epoch under a new signing
 //!   key while core runs (ADR 0036, wire type 213). It prints each epoch and
 //!   its key. Core takes it only from an `--admin` UID.
@@ -255,6 +262,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
   ccsd-ctl --socket PATH rotation show [JOB_HEX32]
   ccsd-ctl --socket PATH rotation schedules
+  ccsd-ctl --socket PATH incidents clear
   ccsd-ctl --socket PATH team request policy|roster FILE --out-dir DIR [--validity-secs N]
   ccsd-ctl --socket PATH team pending --out-dir DIR
   ccsd-ctl --socket PATH team execute BUNDLE_FILE
@@ -1361,6 +1369,25 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         (Some("rotation"), Some(verb)) => {
             let socket = need_socket(socket)?;
             rotation(&socket, verb, it)
+        }
+        (Some("incidents"), Some("clear")) => {
+            let socket = need_socket(socket)?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            match call(&socket, Message::IncidentBlocksClear)? {
+                Message::IncidentBlocksCleared { leases, sources } => {
+                    println!("cleared {}", leases.len() + sources.len());
+                    for l in &leases {
+                        println!("lease {}", hex(l));
+                    }
+                    for s in &sources {
+                        println!("source {s}");
+                    }
+                    Ok(())
+                }
+                other => Err(refused(&socket, other)),
+            }
         }
         (Some("fence"), Some(verb)) => {
             let socket = need_socket(socket)?;

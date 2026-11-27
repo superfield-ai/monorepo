@@ -1054,7 +1054,10 @@ async fn serve_connection(
                         return;
                     }
                 };
-                let Some(scope) = crate::latch::Scope::from_parts(scope_kind, id16) else {
+                // No wire message denies a source: only a refused report does.
+                let Some(scope) = crate::latch::Scope::from_parts(scope_kind, id16)
+                    .filter(|s| !matches!(s, crate::latch::Scope::Source(_)))
+                else {
                     let _ = send_error(
                         &mut stream,
                         &config,
@@ -1095,7 +1098,10 @@ async fn serve_connection(
                         return;
                     }
                 };
-                let Some(scope) = crate::latch::Scope::from_parts(scope_kind, id16) else {
+                // No wire message denies a source: only a refused report does.
+                let Some(scope) = crate::latch::Scope::from_parts(scope_kind, id16)
+                    .filter(|s| !matches!(s, crate::latch::Scope::Source(_)))
+                else {
                     let _ = send_error(
                         &mut stream,
                         &config,
@@ -1396,7 +1402,8 @@ async fn serve_connection(
             | Message::MonitorCursorRequest { .. }
             | Message::MonitorRecordIncidents { .. }
             | Message::MonitorRecordGap { .. }
-            | Message::MonitorAckCursor { .. }) => {
+            | Message::MonitorAckCursor { .. }
+            | Message::IncidentBlocksClear) => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
                         &mut stream,
@@ -1830,6 +1837,7 @@ async fn serve_connection(
             | Message::IncidentReport { .. }
             | Message::RotationWork { .. }
             | Message::FrozenSources { .. }
+            | Message::IncidentBlocksCleared { .. }
             | Message::MonitorCursor { .. }
             | Message::MonitorIncidentsRecorded { .. }
             | Message::AuditBatch { .. }

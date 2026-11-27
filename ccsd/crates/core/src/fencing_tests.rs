@@ -512,6 +512,7 @@ fn audit_parts_name_distinct_actions_and_never_a_key() {
     let r = FenceEvent::EvidenceRefused {
         kind: EvidenceKind::ExpiryWait,
         why: EvidenceRefusal::Expired,
+        record: 3,
     }
     .audit_parts();
     assert_eq!(
@@ -523,13 +524,49 @@ fn audit_parts_name_distinct_actions_and_never_a_key() {
     );
     assert_eq!(
         FenceEvent::OldIncarnationRejected {
-            carrier: Carrier::Lease
+            carrier: Carrier::Lease,
+            record: 4
         }
         .audit_parts()
         .0 as u8,
         63
     );
     assert_eq!(FenceEvent::Step { tag: 4 }.audit_parts().0 as u8, 60);
+}
+
+#[test]
+fn refusals_and_rejections_stay_in_the_log_each_with_a_detail_of_its_own() {
+    let d = dir();
+    let mut f = fenced(d.path(), FencingMode::Infrastructure, Profile::Development);
+    for _ in 0..2 {
+        refused(f.record_expiry_wait(T0));
+    }
+    let mut raised = f.take_events();
+    raised.retain(|e| matches!(e, FenceEvent::EvidenceRefused { .. }));
+    drop(f);
+    let mut f = reopen(d.path());
+    all_item1(&mut f, T0);
+    f.record_infrastructure(&term(subj(), T0, T0 + 600), T0)
+        .unwrap();
+    f.verify(T0).unwrap();
+    f.activate(T0).unwrap();
+    drop(f);
+    let mut f = reopen(d.path());
+    f.take_events();
+    for _ in 0..2 {
+        assert_eq!(f.admit(Carrier::Approval, 1), Err(Admit::OldIncarnation));
+    }
+    let rejected = f.take_events();
+    drop(f);
+    let logged = reopen(d.path()).logged_events().to_vec();
+    let kept: Vec<_> = raised.into_iter().chain(rejected).collect();
+    assert_eq!(kept.len(), 4);
+    for e in &kept {
+        assert!(logged.contains(e), "{e:?} is not in {logged:?}");
+    }
+    let details: std::collections::HashSet<[u8; 32]> =
+        kept.iter().map(|e| e.audit_parts().2).collect();
+    assert_eq!(details.len(), 4);
 }
 
 // ---- unfenced_activation --------------------------------------------------------

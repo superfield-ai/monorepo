@@ -456,6 +456,14 @@ mod tests {
             89,
         );
         rt(Message::FrozenSourcesRequest, 90);
+        rt(Message::IncidentBlocksClear, 218);
+        rt(
+            Message::IncidentBlocksCleared {
+                leases: vec![[1; 16], [2; 16]],
+                sources: vec!["spool".into()],
+            },
+            219,
+        );
         rt(
             Message::FrozenSources {
                 sources: vec!["agent-log".into()],
