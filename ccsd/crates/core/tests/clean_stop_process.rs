@@ -65,8 +65,9 @@ impl Site {
         std::fs::read_to_string(self.path("ccsd.log")).unwrap_or_default()
     }
 
-    /// `ccsd` on a new store the first time, then on the same store.
-    fn spawn(&self) -> (Child, PathBuf) {
+    /// `ccsd` on a new store the first time, then on the same store. Dropped,
+    /// it is killed.
+    fn spawn(&self) -> Daemon {
         let socket = self.path("s");
         let _ = std::fs::remove_file(&socket);
         let before = self.log();
@@ -96,12 +97,11 @@ impl Site {
             .stderr(log)
             .spawn()
             .unwrap();
-        (child, socket)
+        Daemon { child, socket }
     }
 
     fn start(&self) -> Daemon {
-        let (child, socket) = self.spawn();
-        let mut daemon = Daemon { child, socket };
+        let mut daemon = self.spawn();
         let started = Instant::now();
         while UnixStream::connect(&daemon.socket).is_err() {
             if let Some(s) = daemon.child.try_wait().unwrap() {
@@ -254,15 +254,15 @@ fn ccsd_refuses_a_store_of_a_newer_format_by_name() {
     let journal = site.path("store").join("journal.log");
     let before = std::fs::read(&journal).unwrap();
     std::fs::write(&format, NEWER).unwrap();
-    let (mut child, socket) = site.spawn();
-    let status = wait(&mut child);
+    let mut refused = site.spawn();
+    let status = wait(&mut refused.child);
     assert!(!status.success(), "{}", site.log());
     assert!(
         site.log().contains("StoreFormatUnsupported"),
         "{}",
         site.log()
     );
-    assert!(!socket.exists());
+    assert!(!refused.socket.exists());
     assert_eq!(std::fs::read(&journal).unwrap(), before);
     assert_eq!(std::fs::read_to_string(&format).unwrap(), NEWER);
 }
