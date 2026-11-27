@@ -16,6 +16,7 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::coop::has_budget_remaining;
 use tokio::time::{sleep_until, Instant};
 use tokio_io_timeout::TimeoutStream;
 
@@ -58,12 +59,14 @@ impl Socket {
         offer: impl FnOnce(SockRef<'_>) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
         let polled = match polled {
-            // An error from this offer shows up on the runtime's next write, so it is not kept.
-            Poll::Pending => match offer(SockRef::from(&self.tcp)) {
+            // A task that has used its turn is told `Pending` too. It yields, and nothing is
+            // offered. An error from an offer shows up on the runtime's next write, so it is
+            // not kept.
+            Poll::Pending if has_budget_remaining() => match offer(SockRef::from(&self.tcp)) {
                 Ok(n) if n > 0 => Poll::Ready(Ok(n)),
                 _ => Poll::Pending,
             },
-            ready => ready,
+            other => other,
         };
         self.blocked = polled.is_pending();
         polled
