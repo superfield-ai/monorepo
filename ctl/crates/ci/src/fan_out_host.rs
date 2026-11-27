@@ -167,7 +167,8 @@ pub fn run_job_workflow(request: &JobWorkflowRequest<'_>) -> Result<CiExecResult
                 .to_string()
         })?
         .to_string();
-    forge_core::bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
+    // A stopped flowd is started here, before a slot or a worktree exists.
+    crate::lazy_spawn::ensure_flowd_or_refuse(request.flowd_socket, "forgectl ci-exec")?;
     let repo = request
         .repo
         .to_str()

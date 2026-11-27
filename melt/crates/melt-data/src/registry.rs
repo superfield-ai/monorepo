@@ -13,6 +13,10 @@
 //! its audit entry in that transaction, so the entry is durable if and only if the write commits. A read audits
 //! directly, before any property is fetched, because a read has happened whether or not the caller commits
 //! (`docs/design/data.md`).
+//!
+//! Content too large to hold at once is stored in encrypted chunks and read as a stream ([`content`]).
+
+pub mod content;
 
 use crate::audit::{AuditError, AuditLog, Exec};
 use crate::jsonschema::{Schema, SchemaError, Violation};
@@ -41,6 +45,16 @@ pub enum DataError {
     Kms(KmsError),
     /// The audit entry could not be written, so the access was refused. Nothing was read or changed.
     AuditUnavailable(AuditError),
+    /// A chunk of stored content was missing or did not authenticate. Nothing from it or past it was yielded.
+    Chunk {
+        content_id: String,
+        /// Counted from zero.
+        index: u64,
+        count: u64,
+        fault: content::ChunkFault,
+    },
+    /// The caller's content stream failed. Nothing was stored.
+    Source(std::io::Error),
 }
 
 impl fmt::Display for DataError {
@@ -67,6 +81,16 @@ impl fmt::Display for DataError {
             DataError::AuditUnavailable(e) => {
                 write!(f, "access refused because it could not be audited: {e}")
             }
+            DataError::Chunk {
+                content_id,
+                index,
+                count,
+                fault,
+            } => write!(
+                f,
+                "content {content_id}: chunk at index {index} of {count} {fault}"
+            ),
+            DataError::Source(e) => write!(f, "content stream failed: {e}"),
         }
     }
 }
@@ -639,8 +663,9 @@ impl Registry {
         }))
     }
 
-    /// Re-encrypt every entity of `entity_type` whose sensitive properties use an older key version.
-    /// Returns how many entities were rewritten. Old versions stay readable throughout, so this is safe
+    /// Re-encrypt every entity of `entity_type` whose sensitive properties use an older key version, and every stored
+    /// content chunk of those entities that does. Returns how many entities were rewritten, plus how many chunked
+    /// contents were. Old versions stay readable throughout, so this is safe
     /// to run under load (DATA-C-016, DATA-C-024). An entity that changed while it was being rewritten is
     /// skipped and picked up on the next run.
     pub fn reencrypt_stale(&self, who: &Accessor, entity_type: &str) -> Result<usize, DataError> {
@@ -682,7 +707,7 @@ impl Registry {
                 }
             }
         }
-        Ok(rewritten)
+        Ok(rewritten + self.reencrypt_stale_content(kms, key, entity_type)?)
     }
 }
 

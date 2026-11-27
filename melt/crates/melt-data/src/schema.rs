@@ -1,5 +1,5 @@
-//! The framework's own tables: the property graph, the schema version, the data-move journal, the runbook
-//! records and events, and the audit outbox.
+//! The framework's own tables: the property graph, large content in chunks, the schema version, the data-move
+//! journal, the runbook records and events, and the audit outbox.
 //!
 //! These are the first part of every application's master seed (`seed`). Every statement is
 //! `CREATE ... IF NOT EXISTS`. There is no `ALTER` and no backfill here (DATA-X-010). A change to one
@@ -42,6 +42,24 @@ pub const APP_DDL: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS relations_source_type ON relations (source_id, type)",
     "CREATE INDEX IF NOT EXISTS relations_target_type ON relations (target_id, type)",
+    // Large content of an entity, in encrypted chunks (`registry::content`, docs/design/data.md). One manifest row per
+    // content and one row per chunk, written in one transaction with the entity. `envelope` is the chunk sealed with
+    // the type's KMS key. The manifest is not trusted: every chunk authenticates the size and the count itself.
+    "CREATE TABLE IF NOT EXISTS entity_content (
+        content_id  UUID PRIMARY KEY,
+        entity_id   UUID NOT NULL REFERENCES entities (id) ON DELETE CASCADE,
+        name        TEXT NOT NULL,
+        size        BIGINT NOT NULL CHECK (size >= 0),
+        chunks      INTEGER NOT NULL CHECK (chunks >= 1),
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (entity_id, name)
+    )",
+    "CREATE TABLE IF NOT EXISTS entity_content_chunks (
+        content_id  UUID NOT NULL REFERENCES entity_content (content_id) ON DELETE CASCADE,
+        idx         INTEGER NOT NULL CHECK (idx >= 0),
+        envelope    TEXT NOT NULL,
+        PRIMARY KEY (content_id, idx)
+    )",
     // The schema version this database was seeded at. One row, written by the seed in the same
     // transaction as the schema (`seed::apply`).
     "CREATE TABLE IF NOT EXISTS schema_meta (

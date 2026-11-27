@@ -36,3 +36,7 @@ forge-core = { path = "../core" }
 # AttemptEngine` behind the gRPC service. No cycle: forge-flowd depends on
 # neither this crate nor the client.
 forge-flowd = { path = "../flowd" }
+# `tests/respawn_tests.rs` drives a forgectl command that needs a stopped flowd.
+# A dev-dependency cycle (forge-ci depends on this crate), which cargo allows.
+forge-ci = { path = "../ci" }
+forge-workflow = { path = "../workflow" }
