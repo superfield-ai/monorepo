@@ -8,6 +8,10 @@
 //! runtime, takes its lock, fetches an image, copies a secret or writes a record, so the runtime root is
 //! byte-identical before and after.
 //!
+//! A database broker the deploy reaches and does not start, and that does not answer, leaves the plan incomplete:
+//! it exits 2 with one `unplanned:` line for each step that needs that broker, and prints no workload line. Exit 0
+//! therefore means every workload has its line.
+//!
 //! Each workload gets one line, `<name>: <action> (<why>)`, a job's prefixed with `job `. The action is `create`,
 //! `replace`, `keep` or `remove`. A service the spec no longer names keeps running ("Limits"), so `melt deploy`
 //! removes nothing today, and the plan says `keep` for it.
@@ -16,11 +20,13 @@
 //! configuration is unchanged still runs healthy. Its `keep` line says that `melt deploy` restarts such a service
 //! when it does not.
 
+use std::path::PathBuf;
+
 use melt_runtime::{Runtime, Tier};
 
 use super::{
-    needs_deploy, read_recorded, refuse_bridge_off_root, refuse_database_credentials, Report, Spec,
-    Step, Workload,
+    needs_deploy, read_recorded, refuse_bridge_off_root, refuse_database_credentials, Probe,
+    Report, Spec, Step, Workload,
 };
 
 /// How far the plan reaches. `ReadOnly` is the command. `Apply` is the defeat run's switch: it makes the plan
@@ -33,7 +39,8 @@ pub(crate) enum Reach {
     Apply,
 }
 
-/// `melt deploy plan <spec>`. Exit code 0 when the spec would deploy, 2 with every refusal when it would not.
+/// `melt deploy plan <spec>`. Exit code 0 with a line for every workload when the spec would deploy, 2 naming every
+/// refusal and unplanned step when it would not or a database broker is down.
 pub fn plan(spec: &Spec) -> Result<Report, String> {
     let report = if spec.provider.is_some() {
         crate::native_deploy::plan(spec, Reach::ReadOnly)?
@@ -45,34 +52,128 @@ pub fn plan(spec: &Spec) -> Result<Report, String> {
     Ok(with_pg_rotation(spec, report))
 }
 
-/// A declared rotation broker is started by the deploy, so a plan must not refuse it for not listening yet. It names
-/// each declaration's actions first. Nothing is provisioned or started.
+/// Names each declaration's actions ahead of the rest of the report. Nothing is provisioned or started.
 fn with_pg_rotation(spec: &Spec, mut report: Report) -> Report {
-    if spec.pg_rotation.is_empty() {
-        return report;
-    }
-    let declared: Vec<String> = super::pg_rotation::declared_sockets(spec)
-        .iter()
-        .map(|p| format!("no CCSD Postgres broker listens at {}", p.display()))
-        .collect();
-    report
-        .lines
-        .retain(|l| !declared.iter().any(|d| l.contains(d.as_str())));
-    if report.code == 2 && !report.lines.iter().any(|l| l.starts_with("refused:")) {
-        report.lines.retain(|l| l != "nothing was changed");
-        report.code = 0;
-    }
     let mut lines = super::pg_rotation::plan_lines(spec);
     lines.append(&mut report.lines);
     report.lines = lines;
     report
 }
 
+/// Every database broker the deploy reaches: the step that needs it, its socket and what to start there. A
+/// `pg_rotation:` entry's administrator broker comes first, because the deploy provisions through it first.
+fn needed_brokers(spec: &Spec) -> Vec<(String, PathBuf, String)> {
+    let mut out = Vec::new();
+    for d in &spec.pg_rotation {
+        out.push((
+            format!("pg_rotation {}: admin broker unreachable", d.role),
+            d.admin_broker.path(),
+            format!(
+                "the administrator {} on database {}",
+                d.admin_role, d.database
+            ),
+        ));
+    }
+    if let Some(s) = &spec.snapshot {
+        if let Some(b) = &s.brokers {
+            for (k, e) in [
+                ("dump", b.dump.as_ref()),
+                ("maintenance", Some(&b.maintenance)),
+                ("staging", Some(&b.staging)),
+                ("scratch", b.scratch.as_ref()),
+            ] {
+                let Some(e) = e else { continue };
+                out.push((
+                    format!("snapshot: brokers {k}"),
+                    e.path(),
+                    "the admin role".into(),
+                ));
+            }
+        }
+        if let Some(n) = &s.native {
+            for (k, socket) in n.brokers.sockets() {
+                out.push((
+                    format!("snapshot: broker_volume {k}"),
+                    n.brokers.volume_dir.join(format!(".s.PGSQL.{socket}")),
+                    "the admin role".into(),
+                ));
+            }
+        }
+    }
+    for (kind, w) in spec
+        .jobs
+        .iter()
+        .map(|w| ("job", w))
+        .chain(spec.services.iter().map(|w| ("service", w)))
+    {
+        // The step is named as the provider's own refusals name the workload.
+        let step = match (spec.provider.is_some(), kind) {
+            (false, _) => format!("{kind} {}", w.name),
+            (true, "job") => format!("job {}", w.name),
+            (true, _) => w.name.clone(),
+        };
+        if let Some(Probe::PostgresBroker {
+            endpoint,
+            socket,
+            user,
+            ..
+        }) = w.health.as_ref().map(|h| &h.probe)
+        {
+            out.push((
+                format!("{step}: health broker"),
+                endpoint.join(format!(".s.PGSQL.{socket}")),
+                format!("role {user}"),
+            ));
+        }
+        for d in &w.databases {
+            if let Some(path) = d.credentials.socket_path() {
+                out.push((step.clone(), path, format!("role {}", d.role)));
+            }
+        }
+    }
+    out
+}
+
+/// Splits what the deploy's broker checks refuse into the refusals that stand and the steps the plan cannot plan.
+/// A broker a `pg_rotation:` entry declares is started by the deploy, so it is neither. Every other broker must
+/// answer now: a socket a dead broker left behind does not. Connects and closes. Sends and writes nothing.
+pub(crate) fn broker_checks(spec: &Spec, refusals: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let started = super::pg_rotation::declared_sockets(spec);
+    let needed = needed_brokers(spec);
+    let missing: Vec<String> = needed
+        .iter()
+        .map(|(_, path, _)| path)
+        .chain(&started)
+        .map(|p| format!("no CCSD Postgres broker listens at {}. ", p.display()))
+        .collect();
+    let refusals = refusals
+        .into_iter()
+        .filter(|r| !missing.iter().any(|m| r.contains(m.as_str())))
+        .collect();
+    let unplanned = needed
+        .into_iter()
+        .filter(|(_, path, _)| !started.contains(path) && !super::pg_rotation::listening(path))
+        .map(|(step, path, whose)| {
+            format!(
+                "{step}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for {whose} on that endpoint first",
+                path.display()
+            )
+        })
+        .collect();
+    (refusals, unplanned)
+}
+
 /// The refusal report: one `refused:` line each, then the promise that nothing changed.
 pub(crate) fn refused(refusals: Vec<String>) -> Report {
+    not_planned(refusals, Vec::new())
+}
+
+/// The report of a plan that stops: one `refused:` line each, one `unplanned:` line each, then the same promise.
+pub(crate) fn not_planned(refusals: Vec<String>, unplanned: Vec<String>) -> Report {
     let mut lines: Vec<String> = refusals
         .into_iter()
         .map(|r| format!("refused: {r}"))
+        .chain(unplanned.into_iter().map(|u| format!("unplanned: {u}")))
         .collect();
     lines.push("nothing was changed".into());
     Report { code: 2, lines }
@@ -84,7 +185,8 @@ pub(crate) fn legacy(spec: &Spec, tier: Tier, reach: Reach) -> Result<Report, St
     if let Err(e) = refuse_bridge_off_root(spec, tier) {
         refusals.push(e);
     }
-    refusals.extend(refuse_database_credentials(spec));
+    let (broker_refusals, unplanned) = broker_checks(spec, refuse_database_credentials(spec));
+    refusals.extend(broker_refusals);
     let order = spec.order()?;
     let recorded = match read_recorded(spec) {
         Ok(r) => r,
@@ -131,8 +233,8 @@ pub(crate) fn legacy(spec: &Spec, tier: Tier, reach: Reach) -> Result<Report, St
             refusals.append(&mut e);
         }
     }
-    if !refusals.is_empty() {
-        return Ok(refused(refusals));
+    if !refusals.is_empty() || !unplanned.is_empty() {
+        return Ok(not_planned(refusals, unplanned));
     }
     let any_change = services
         .iter()
@@ -224,7 +326,6 @@ pub(crate) fn tree_digest(root: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 
@@ -396,6 +497,51 @@ mod tests {
             before,
             "plan wrote under the runtime root"
         );
+    }
+
+    #[test]
+    fn a_legacy_plan_with_a_database_broker_down_exits_2_and_with_it_up_plans_every_workload() {
+        use std::os::unix::net::UnixListener;
+        let f = Fixture::new("brokers");
+        let d = f.dir.display().to_string();
+        for e in ["app", "adm", "h"] {
+            fs::create_dir_all(f.dir.join(e)).unwrap();
+        }
+        let spec = f.spec(&format!(
+            "    database: {{role: app_rw, name: appdb, endpoint: {d}/app, socket: 6571}}\n  - name: pg\n    image: registry.example/db:1@{DIGEST}\n    health: {{kind: pg, port: 6550, user: postgres, database: postgres, broker: {{endpoint: {d}/h, socket: 6552}}}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: {d}/app, socket: 6571}}\n    admin: {{role: postgres, endpoint: {d}/adm, socket: 6572}}\n    ccsd_socket: {d}/ccsd.sock\n    upstream: '127.0.0.1:6570'\n"
+        ));
+        let health = f.dir.join("h/.s.PGSQL.6552");
+        let admin = f.dir.join("adm/.s.PGSQL.6572");
+
+        // Both brokers the deploy does not start are down: one left its socket, one never ran.
+        drop(UnixListener::bind(&health).unwrap());
+        let r = plan(&spec).unwrap();
+        assert_eq!(r.code, 2, "{:?}", r.lines);
+        for want in [
+            format!("unplanned: pg_rotation app_rw: admin broker unreachable: no CCSD Postgres broker listens at {}", admin.display()),
+            format!("unplanned: service pg: health broker: no CCSD Postgres broker listens at {}", health.display()),
+        ] {
+            assert!(r.lines.iter().any(|l| l.starts_with(&want)), "{want}: {:?}", r.lines);
+        }
+        assert!(
+            !r.lines.iter().any(|l| l.contains(": create (")),
+            "{:?}",
+            r.lines
+        );
+
+        fs::remove_file(&health).unwrap();
+        let _health = UnixListener::bind(&health).unwrap();
+        let _admin = UnixListener::bind(&admin).unwrap();
+        let r = plan(&spec).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        for name in ["job seed", "db", "web", "pg"] {
+            let n = r
+                .lines
+                .iter()
+                .filter(|l| l.starts_with(&format!("{name}: create (")))
+                .count();
+            assert_eq!(n, 1, "{name}: {:?}", r.lines);
+        }
     }
 
     /// The defeat run: a plan that reaches the apply path (the deploy's own preparation) changes the root, and the
