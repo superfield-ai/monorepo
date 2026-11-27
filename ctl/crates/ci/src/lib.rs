@@ -727,8 +727,6 @@ mod tests {
         )
     }
 
-    /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
-    /// no report, is a lost outcome — not green, not a failure.
     /// `forgectl-sync-all-survives-caller-timeout`: a report a killed reader
     /// left in the git directory under this run's name is not this run's
     /// evidence.
@@ -762,6 +760,8 @@ mod tests {
         assert_eq!(result.tests_collected, 0);
     }
 
+    /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
+    /// no report, is a lost outcome — not green, not a failure.
     #[test]
     fn a_command_killed_by_a_signal_with_no_report_is_interrupted_not_failed() {
         let dir = std::env::temp_dir().join(format!(
