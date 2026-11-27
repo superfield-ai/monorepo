@@ -122,7 +122,7 @@ impl Inner {
         )
         .with_detail(digest);
         let t = (self.cfg.clock)().max(self.high_water);
-        let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+        self.audit(Event::AuditOnly { time: t }, meta)?;
         Err(why)
     }
 }
@@ -226,8 +226,7 @@ impl Runtime {
         let password = match opened {
             Ok(password) => password,
             Err(f) => {
-                g.poison_vault(peer_uid, &f);
-                return Err(Refusal::Vault(f));
+                return Err(g.poison_vault(peer_uid, &f));
             }
         };
         // The memory-hard work runs without the runtime's lock.

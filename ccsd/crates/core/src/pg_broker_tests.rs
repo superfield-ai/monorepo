@@ -2078,7 +2078,7 @@ fn a_failed_group_fsync_refuses_the_grant_and_stops_the_runtime() {
     assert_eq!(
         rt.authorize_db_connection(BROKER, session, connect(1), live())
             .err(),
-        Some(crate::runtime::Refusal::Unavailable)
+        Some(crate::runtime::Refusal::JournalFault)
     );
     assert_eq!(rt.state().unwrap(), crate::runtime::State::Stopped);
     rt.journal_fail_syncs().store(false, Ordering::SeqCst);

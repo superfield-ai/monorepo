@@ -174,6 +174,10 @@ pub enum Action {
     /// A durable code-signing key was created, imported or deleted (ADR 0040).
     /// `detail` is the SHA-256 of its 65-byte public key. A refusal has zeros.
     SigningKeyChange = 115,
+    /// A journal write or fsync failed earlier (ADR 0010). Written when the
+    /// journal writes again, before anything is answered. Principal 0, outcome
+    /// 100 + refusal code 25. `detail` is zeros.
+    JournalFault = 116,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

@@ -948,6 +948,22 @@ mod release {
         assert_eq!(s.ledger_mut().state(&st.key), Some((v + 1, 2)));
     }
 
+    /// ADR 0010: a refusal that cannot be recorded is not answered with its
+    /// own code.
+    #[test]
+    fn a_refusal_the_journal_cannot_record_answers_journal_fault() {
+        let st = Store::new();
+        let s = st.signer(release_policy(10));
+        st.rt
+            .journal_fail_appends()
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let got = st.sign(&s, golden_version() + 1, GOLDEN).unwrap_err();
+        assert_eq!(
+            got,
+            TypedSignFault::Runtime(crate::runtime::Refusal::JournalFault.code())
+        );
+    }
+
     #[test]
     fn without_an_audit_side_nothing_is_signed() {
         let st = Store::new();
@@ -1051,8 +1067,14 @@ mod release {
             })
         }
 
-        fn refused(&self, uid: u32, key: Option<KeyId>, code: u16, manifest: [u8; 32]) {
-            self.rt.refused(uid, key, code, manifest);
+        fn refused(
+            &self,
+            uid: u32,
+            key: Option<KeyId>,
+            code: u16,
+            manifest: [u8; 32],
+        ) -> Result<(), AuditRefused> {
+            self.rt.refused(uid, key, code, manifest)
         }
     }
 

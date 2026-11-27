@@ -127,17 +127,12 @@ impl Inner {
         #[cfg(not(any(test, feature = "test-defeat-audit-rotation")))]
         let publish = true;
         if publish {
-            self.journal
-                .append(
-                    &Event::Started {
-                        time: now,
-                        epoch,
-                        audit_key: signer.public_key(),
-                        prev_head,
-                    },
-                    None,
-                )
-                .map_err(journal_refusal)?;
+            self.append_unsigned(&Event::Started {
+                time: now,
+                epoch,
+                audit_key: signer.public_key(),
+                prev_head,
+            })?;
         }
         if publish {
             self.epoch_log.push(AuditEpoch {

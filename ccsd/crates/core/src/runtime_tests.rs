@@ -524,7 +524,7 @@ fn denial_only_in_latch(e: &Env) -> ([u8; 16], Runtime) {
     // New authority is impossible while the journal is down.
     assert_eq!(
         rt.prepare_session(APP, ids(9), req()),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
     set(&journal_fault, false);
     (id, rt)
@@ -733,15 +733,15 @@ fn journal_failure_changes_nothing() {
     // Policy, prepare, bind and use all fail closed and leave state untouched.
     assert_eq!(
         rt.apply_policy(ADMIN, &std_policy(2).encode()),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
     assert_eq!(
         rt.prepare_session(APP, ids(2), req()),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
     assert_eq!(
         rt.authorize_use(APP, id, live(&e, 1)),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
     set(&journal_fault, false);
     // The failed prepare did not burn its nonce or create a session.

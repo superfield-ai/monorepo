@@ -241,7 +241,7 @@ fn a_failed_group_fsync_fails_every_caller_and_releases_nothing() {
     // A caller that arrived after the stop is refused by the stopped state or
     // the poisoned journal. None is granted.
     assert!(answers.iter().all(|a| a.is_err()), "{answers:?}");
-    assert!(answers.contains(&Err(Refusal::Unavailable)), "{answers:?}");
+    assert!(answers.contains(&Err(Refusal::JournalFault)), "{answers:?}");
     assert_eq!(rt.state().unwrap(), State::Stopped);
     // A later fsync cannot prove the lost pages durable.
     rt.journal_fail_syncs().store(false, Ordering::SeqCst);
@@ -250,14 +250,17 @@ fn a_failed_group_fsync_fails_every_caller_and_releases_nothing() {
     // Nothing that may rest on a lost record leaves core.
     assert_eq!(
         rt.audit_pull(SHIPPER, 0, 256).err(),
-        Some(Refusal::Unavailable)
+        Some(Refusal::JournalFault)
     );
-    assert_eq!(rt.audit_epochs(SHIPPER).err(), Some(Refusal::Unavailable));
-    assert_eq!(rt.audit_status(SHIPPER).err(), Some(Refusal::Unavailable));
-    assert_eq!(rt.shipper_ack(SHIPPER, 1).err(), Some(Refusal::Unavailable));
+    assert_eq!(rt.audit_epochs(SHIPPER).err(), Some(Refusal::JournalFault));
+    assert_eq!(rt.audit_status(SHIPPER).err(), Some(Refusal::JournalFault));
+    assert_eq!(
+        rt.shipper_ack(SHIPPER, 1).err(),
+        Some(Refusal::JournalFault)
+    );
     assert_eq!(
         rt.session_view(APP, bound).err(),
-        Some(Refusal::Unavailable)
+        Some(Refusal::JournalFault)
     );
     assert_eq!(rt.durable.durable(), durable);
     let rt = match rt.shutdown_clean() {

@@ -484,3 +484,22 @@ fn defeat_a_store_that_serves_before_activation_lets_a_grant_through() {
         "the defeated gate serves a fenced store"
     );
 }
+
+/// ADR 0010: a step `fence.log` took, whose audit record could not be written,
+/// is recorded before the fence is shown again.
+#[test]
+fn a_fence_step_the_journal_cannot_record_is_recorded_before_anything_is_shown() {
+    let (_e, rt) = restored(Some(setup(Profile::Hardened, FencingMode::Infrastructure)));
+    let before = rt.verify_audit().unwrap();
+    let fail = rt.journal_fail_appends();
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.fence_submit(ADMIN, FenceStep::Item1With(&Fake)).err(),
+        Some(Refusal::JournalFault)
+    );
+    assert_eq!(rt.fence_view(ADMIN).err(), Some(Refusal::JournalFault));
+    fail.store(false, Ordering::SeqCst);
+    rt.fence_view(ADMIN).unwrap();
+    // The failure's record and one for each of the four item 1 parts, at least.
+    assert!(rt.verify_audit().unwrap() >= before + 5);
+}

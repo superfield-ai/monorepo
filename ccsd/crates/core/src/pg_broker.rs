@@ -1607,7 +1607,9 @@ fn transient(d: Declined) -> bool {
     match d {
         Declined::Unavailable(_) => true,
         Declined::Refused(c) => {
-            c == Refusal::StaleLiveness.code() || c == Refusal::Unavailable.code()
+            c == Refusal::StaleLiveness.code()
+                || c == Refusal::Unavailable.code()
+                || c == Refusal::JournalFault.code()
         }
     }
 }

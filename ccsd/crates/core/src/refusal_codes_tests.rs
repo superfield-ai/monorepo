@@ -253,6 +253,7 @@ fn every_refusal() -> Vec<Refusal> {
         Refusal::Provider(ProviderFault::BadRequest),
         Refusal::SigningKey(crate::signing_keys::SigningKeyFault::BadName),
         Refusal::Unavailable,
+        Refusal::JournalFault,
     ];
     v.extend(proxy_faults().into_iter().map(Refusal::Proxy));
     v.extend(monitor_faults().into_iter().map(Refusal::Monitor));
@@ -306,7 +307,8 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::AuditDeadline
             | Refusal::Receipt(_)
             | Refusal::SigningKey(_)
-            | Refusal::Unavailable => {}
+            | Refusal::Unavailable
+            | Refusal::JournalFault => {}
         }
     }
     v

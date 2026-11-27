@@ -789,10 +789,7 @@ impl Runtime {
                 expires_at: expiry,
                 value,
             }),
-            Err(f) => {
-                g.poison_vault(broker_uid, &f);
-                Err(vf(f))
-            }
+            Err(f) => Err(g.poison_vault(broker_uid, &f)),
         }
     }
 

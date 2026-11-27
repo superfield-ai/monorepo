@@ -489,7 +489,7 @@ fn use_intent_is_durable_before_the_value_exists() {
     let id = active(&e, &rt, 1);
     let fail = faults(&rt);
     fail.store(true, Ordering::SeqCst);
-    assert_eq!(release(&e, &rt, id, 1).unwrap_err(), Refusal::Unavailable);
+    assert_eq!(release(&e, &rt, id, 1).unwrap_err(), Refusal::JournalFault);
     fail.store(false, Ordering::SeqCst);
     let before = std::fs::metadata(e.path("journal.log")).unwrap().len();
     let got = release(&e, &rt, id, 1).unwrap();
@@ -788,11 +788,11 @@ fn failed_journal_write_changes_nothing_and_leaves_no_file() {
     fail.store(true, Ordering::SeqCst);
     assert_eq!(
         rt.import_secret(ADMIN, APP, "/app/key", 1, "prov-a", value(ROOT2)),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
     assert_eq!(
         rt.retire_secret(ADMIN, "/app/key", 1),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
     fail.store(false, Ordering::SeqCst);
     assert_eq!(std::fs::read(e.path(VAULT_FILE)).unwrap(), before);
