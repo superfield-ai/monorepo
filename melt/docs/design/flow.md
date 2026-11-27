@@ -2,7 +2,7 @@
 
 Status: built by `melt-flow-product-worker-host`, 10 November 2026. This is design step 12 of `ctl/docs/technical/control-flow-design.md`, the fourth use case, "a product flow on a task queue". The decision is the entry of 10 November 2026 in `docs/decisions.md`.
 
-Code: `crates/melt-flow/src/host.rs`, `prompt_port.rs`, `log_store.rs`, `reply_protection.rs`, and `log_ops.rs` (feature `api-server`). Tests: `crates/melt-flow/tests/host_flow.rs`, `tests/reply_protection.rs`, `tests/boundary.rs`, and the compile-fail doctests in `src/lib.rs`.
+Code: `crates/melt-flow/src/host.rs`, `prompt_port.rs`, `log_store.rs`, `reply_protection.rs`, and `log_ops.rs` (feature `api-server`). Tests: `crates/melt-flow/tests/host_flow.rs`, `tests/error_answers.rs`, `tests/reply_protection.rs`, `tests/boundary.rs`, and the compile-fail doctests in `src/lib.rs`.
 
 Evidence is advisory: a developer host with the rootless Postgres of `melt-runtime::testpg`, a real API server over mutual-TLS QUIC, the real `melt-inference` client, and the model-service double. No protected profile has run it, and no real model account has been called.
 
@@ -74,6 +74,13 @@ The provider names a batch only in its reply, and a batch has no key. The port p
 | a `seq` past the next one | `409 seq_gap` |
 | a digest other than the execution's | `409 flow_digest_mismatch` |
 | no live claim | `409 invalid_token`, before the op runs |
+| a missing or malformed field, or a record that is not a line of the event log | `400 invalid` |
+| the database fails | `500 store_failed` |
+| a reply cannot be sealed or opened | `500 reply_protection_failed` |
+
+Feature `melt-flow-log-ops-carry-no-internal-text`, 27 November 2026. Every error answer of both ops has the shape of the queue API's own (`docs/design/scheduler.md`, "Error answers"): `{"error": code, "message": text, "request_id": id}` and nothing else. The code and the text are constants of `log_ops`, so no database, seal, vault or parser error text can reach a caller. The request id is 32 hex characters the server chooses for the answer. An underlying error goes to the API server's log (standard error) only, on one line, `melt-flow: request <id>: <status> <code>: "<detail, escaped>"`. The `seq` numbers that `seq_conflict` and `seq_gap` named in their messages are now in that line. A refusal with nothing to add to its fixed text writes no line. The worker reads the status and the code, which are unchanged.
+
+Tests: `crates/melt-flow/tests/error_answers.rs` (feature `api-server`, run with `cargo test -p melt-flow --features api-server`, advisory, developer host). It runs both ops through a real `WorkerApiHandler` against a database that refuses every connection with a planted marker, a read and a write the database fails with the marker, a reply vault that fails with it, a stored record this server cannot read, malformed requests and the log's refusals. It checks each answer and the matching log line. Defeat run: with `answer` passing the underlying error through as the message, all four tests fail.
 
 `flow.log.replay` answers the digest and every record in order. The worker refuses a replay whose digest is not its flow's, so a flow edited while the task is parked is never folded over another flow's log.
 

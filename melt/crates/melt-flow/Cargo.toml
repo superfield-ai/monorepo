@@ -28,12 +28,14 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
 # The API server half: the flow.log.append and flow.log.replay app ops over the product's Postgres.
 melt-pg = { version = "0.1.0", path = "../melt-pg", optional = true }
 melt-queue = { version = "0.1.0", path = "../melt-queue", optional = true }
+# The request id of an op's error answer, chosen as the queue API chooses its own.
+melt-quic = { version = "0.1.0", path = "../melt-quic", optional = true }
 # The API server seals step replies with melt-data's key service (`reply_protection`). A worker never links it.
 melt-cred = { version = "0.1.0", path = "../melt-cred", optional = true }
 
 [features]
 # Off by default. The API server (never a worker) turns it on to register the log app ops.
-api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred"]
+api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred", "dep:melt-quic"]
 # Compiles the host's defeat switches (`defeat_adopt_for_test`, `defeat_run_check_for_test`) and the port's
 # `without_adopt_for_test`, which turn a production check off for a defeat run. No release build enables it. The
 # crate's own tests turn it on through the self dev-dependency below.
@@ -62,4 +64,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 
 [[test]]
 name = "host_flow"
+required-features = ["api-server"]
+
+[[test]]
+name = "error_answers"
 required-features = ["api-server"]
