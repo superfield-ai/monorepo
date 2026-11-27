@@ -133,14 +133,14 @@ The reader takes a pool connection for each chunk and returns it. Content is wri
 
 ### Rotation
 
-`reencrypt_stale` also rewrites every chunk under an older key version, four rows at a time, with the same context. A chunk's version is read from the first bytes of its envelope. The returned count is the entities rewritten plus the chunked contents rewritten.
+`reencrypt_stale` also rewrites every chunk under an older key version, four rows at a time, with the same context. A chunk's version is read from the first bytes of its envelope. A chunk that does not open stops that type's run with `DataError::Chunk`, and no other type's. The returned count is the entities rewritten plus the chunked contents rewritten.
 
 ### Limits
 
 - No form on a caller's transaction, and no replacing or appending content. A new version is a new entity.
 - The size must be known before the write.
 - No move turns content stored whole into chunks.
-- A role granted per table (`Access::Tables`) needs `entity_content` and `entity_content_chunks` in its grants to write or read content.
+- A role granted per table (`Access::Tables`) needs `entity_content` and `entity_content_chunks` in its grants to write or read content, and to run `reencrypt_stale` on any type with sensitive properties.
 
 ### Tests
 

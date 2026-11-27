@@ -378,7 +378,9 @@ impl Registry {
         );
         let mut rewritten = std::collections::HashSet::new();
         loop {
-            // The key version is the first four bytes of the envelope, so its first eight characters hold it.
+            // The key version is the first four bytes of the envelope, so its first eight characters hold it. A row
+            // that does not start as an envelope counts as stale: opening it fails by name, for its own type only. It
+            // is never handed to `decode`, whose error would stop every type's rotation.
             let page = {
                 let mut c = self.pool.get(self.wait)?;
                 c.query(
@@ -387,7 +389,9 @@ impl Registry {
                      join entity_content m on m.content_id = k.content_id
                      join entities e on e.id = m.entity_id
                      where e.type = $1 and (k.content_id, k.idx) > ($3::uuid, $4::int)
-                       and ('x' || encode(substring(decode(translate(left(k.envelope, 8), '-_', '+/'), 'base64') from 1 for 4), 'hex'))::bit(32)::bigint < $2::bigint
+                       and case when k.envelope ~ '^[A-Za-z0-9_-]{8}'
+                           then ('x' || encode(substring(decode(translate(left(k.envelope, 8), '-_', '+/'), 'base64') from 1 for 4), 'hex'))::bit(32)::bigint < $2::bigint
+                           else true end
                      order by k.content_id, k.idx limit 4",
                     &[Some(entity_type), Some(&current), Some(&after.0), Some(&after.1)],
                 )?

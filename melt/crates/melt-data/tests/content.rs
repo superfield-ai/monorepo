@@ -579,4 +579,33 @@ fn reencrypt_stale_moves_chunks_to_the_new_key() {
             ..
         })
     ));
+
+    // A row that does not start as an envelope fails its own type's rotation by name, and no other type's.
+    env.reg
+        .register_type(
+            &Accessor::system("test"),
+            "memo",
+            &json!({"type": "object"}),
+            &["text"],
+            Some("memo-key"),
+        )
+        .unwrap();
+    env.tamper(
+        "update entity_content_chunks set envelope = '!' where idx = 0 and content_id = (select content_id from entity_content where entity_id = $1::uuid)",
+        &[Some(&ids[1])],
+    );
+    let rotation = Accessor::system("rotation");
+    assert_eq!(rotating.reencrypt_stale(&rotation, "memo").unwrap(), 0);
+    let e = rotating.reencrypt_stale(&rotation, "document").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            DataError::Chunk {
+                index: 0,
+                fault: ChunkFault::Rejected(KmsError::BadEnvelope),
+                ..
+            }
+        ),
+        "{e:?}"
+    );
 }
