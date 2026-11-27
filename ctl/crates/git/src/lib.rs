@@ -65,6 +65,41 @@ pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
     run_in_env(cmd, args, dir, &[])
 }
 
+/// `forgectl-sync-all-survives-caller-timeout`: set beside
+/// `FORGECTL_CI_REPORT` by a client that reads the report back from
+/// [`ci_report_delivery_path`]. flowd then never copies the report of a run
+/// in its private clone into the live worktree.
+pub const CI_REPORT_DELIVERY_ENV: &str = "FORGECTL_CI_REPORT_DELIVERY";
+
+/// The one value of [`CI_REPORT_DELIVERY_ENV`].
+pub const CI_REPORT_DELIVERY_GIT_DIR: &str = "git-dir";
+
+/// Where the report a client named at `live_report` (a path in a checkout) is
+/// delivered instead: the same file name under `forgectl-ci-reports/` in that
+/// checkout's git directory, which is no part of its working tree. flowd
+/// writes it there and forgectl reads it there, so both resolve it here.
+/// `None` when the directory of `live_report` is not in a git checkout.
+pub fn ci_report_delivery_path(live_report: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = live_report.file_name()?;
+    let out = Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
+        .current_dir(live_report.parent()?)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let git_dir = String::from_utf8(out.stdout).ok()?;
+    let git_dir = git_dir.trim_end_matches('\n');
+    (!git_dir.is_empty()).then(|| {
+        std::path::Path::new(git_dir)
+            .join("forgectl-ci-reports")
+            .join(name)
+    })
+}
+
 /// [`run_in`], plus extra environment variables set on the child alone.
 ///
 /// Explicit `Command::env` calls, not a mutation of this process's own
