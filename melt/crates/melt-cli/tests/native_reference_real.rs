@@ -21,6 +21,12 @@
 //!
 //! Each step prints `step <name>: ok` or `step <name>: refused: <the first refusal>`, in the order build, registry,
 //! serve, volumes, ccsd, deploy, http, quic-task, scheduler-renewal, stop, cleanup, and the log of the run holds them.
+//!
+//! A refused step, or a panic, keeps the run's evidence under `~/tmp/melt-reference-evidence/<run>` before the run
+//! directory goes, and prints that path: the server logs, the specs, the deployment record, the `fastenv
+//! record-profile` output and report, the server's journal and every job's captured output. With
+//! `MELT_REFERENCE_DEFEAT_FAIL_MIGRATE=1` the full case forces the `migrate` job to exit 1, checks the kept evidence,
+//! and fails: a defeat run is never a pass.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -30,9 +36,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastenv::wire_serve::{operator_socket, placement_for, OperatorConfig};
+use melt_cred::ccsd::CcsdClient;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -54,7 +63,12 @@ const SPEC: &str = include_str!("../../../examples/native-reference/deploy.yaml"
 const WORKER_EGRESS_PORT: u16 = 7444;
 const PG_ADMIN_PATH: &str = "/melt/db/postgres";
 const PG_PROVIDER: &str = "melt-pg";
+/// The digest the administrator states for its own broker session.
+const ADMIN_DIGEST: [u8; 32] = [7; 32];
 const SCOPE: &str = "connect";
+/// The group role the forced job exit of the defeat run grants to. No cluster has it, so `api migrate` exits 1 and
+/// names it in its output.
+const FORCED_EXIT_GROUP: &str = "forced_job_exit_no_such_group";
 /// The installed launcher this evidence names, as its sha256 prefix.
 const LAUNCHER: &str = "/usr/local/libexec/fastenv/fastenv-ns";
 
@@ -194,6 +208,115 @@ impl Drop for Proc {
             self.kill();
         }
     }
+}
+
+// ---- the evidence of a failure ------------------------------------------------------------------------------
+
+/// Hard link every capture file under `from` to the same relative path under `to`. A job's output goes with its
+/// incarnation: the rollback of a failed deploy removes the job, and fastenv removes its spool. A link made while the
+/// incarnation exists keeps the bytes.
+fn link_captures(from: &Path, to: &Path) {
+    for e in fs::read_dir(from).into_iter().flatten().flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        match e.file_type() {
+            Ok(t) if t.is_dir() => link_captures(&src, &dst),
+            Ok(t)
+                if t.is_file() && src.extension().is_some_and(|x| x == "log") && !dst.exists() =>
+            {
+                if fs::create_dir_all(to).is_ok() {
+                    // The file can go between the listing and the link.
+                    let _ = fs::hard_link(&src, &dst);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A thread that calls `tick` every `every` until it is dropped.
+struct Ticker {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ticker {
+    fn start(every: Duration, mut tick: impl FnMut() + Send + 'static) -> Ticker {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !seen.load(Ordering::SeqCst) {
+                tick();
+                std::thread::sleep(every);
+            }
+        });
+        Ticker {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Copy the regular files under `from` into `to`, except the directories of delivered spec files (`*.files`).
+/// A file that cannot be read is skipped: keeping evidence never hides the failure it is kept for.
+fn copy_tree(from: &Path, to: &Path) {
+    for e in fs::read_dir(from).into_iter().flatten().flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        match e.file_type() {
+            Ok(t) if t.is_dir() && !src.extension().is_some_and(|x| x == "files") => {
+                copy_tree(&src, &dst)
+            }
+            Ok(t) if t.is_file() => {
+                if fs::create_dir_all(to).is_ok() {
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Copy what says why a run failed from its directory `root` into `to`. Keys, tokens, the CCSD store and the volumes
+/// stay behind.
+fn copy_evidence(root: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    fs::set_permissions(to, fs::Permissions::from_mode(0o700))?;
+    for e in fs::read_dir(root)?.flatten() {
+        let src = e.path();
+        // The server logs, the specs and the operator's config, which holds no secret.
+        let kept = src
+            .extension()
+            .is_some_and(|x| x == "log" || x == "yaml" || x == "pid")
+            || e.file_name() == "op.json";
+        if kept && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::copy(&src, to.join(e.file_name()));
+        }
+    }
+    // The record-profile report, the deploy's records and broker logs, the job outputs and the server's journal.
+    for dir in ["evidence", "melt", "job-output", "op/state/journal"] {
+        copy_tree(&root.join(dir), &to.join(dir));
+    }
+    let mut load = String::new();
+    for f in [
+        "/proc/loadavg",
+        "/proc/pressure/cpu",
+        "/proc/pressure/io",
+        "/proc/pressure/memory",
+    ] {
+        load.push_str(&format!(
+            "{f}\n{}",
+            fs::read_to_string(f).unwrap_or_default()
+        ));
+    }
+    fs::write(to.join("load.txt"), load)
 }
 
 /// The cargo target dir of this test: the melt binary is at `<target>/<profile>/melt`.
@@ -543,6 +666,8 @@ struct Opts {
     drop_quic_ingress: bool,
     /// `fastenv run-enrolled --renew` around the scheduler.
     renew: bool,
+    /// The `migrate` job grants to a role that does not exist, so it exits 1.
+    fail_migrate: bool,
 }
 
 /// The first refusal of a run: the step it stopped at and why.
@@ -559,6 +684,10 @@ struct Run {
     log: Vec<String>,
     log_file: PathBuf,
     _root: Dir,
+    /// Where the evidence of a failure was kept, once it was.
+    kept: Option<PathBuf>,
+    captures: Option<Ticker>,
+    admin_renewal: Option<Ticker>,
     opts: Opts,
     names: Names,
     // Dropped in order: the scheduler, the brokers and ccsd, then the servers, then the directories.
@@ -590,6 +719,7 @@ impl Drop for Run {
             }
         }
         self.scheduler.take();
+        self.admin_renewal.take();
         self.admin_broker.take();
         self.ccsd.take();
         for c in &mut self.serve {
@@ -603,6 +733,10 @@ impl Drop for Run {
             }
         }
         self.registry.take();
+        // A panic skips the step's own refusal line, so the evidence is kept here, after every process ended.
+        if std::thread::panicking() && self.kept.is_none() {
+            self.keep_evidence();
+        }
     }
 }
 
@@ -618,6 +752,26 @@ impl Run {
         let _ = writeln!(f, "{line}");
     }
 
+    /// Keep the run's evidence under `~/tmp/melt-reference-evidence`, and print where.
+    fn keep_evidence(&mut self) {
+        let root = self.root();
+        link_captures(&root.join("op/state/logs"), &root.join("job-output"));
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let to = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join("tmp/melt-reference-evidence")
+            .join(format!(
+                "{}-{at}",
+                root.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        self.say(format!("evidence: kept under {}", to.display()));
+        match copy_evidence(&root, &to) {
+            Ok(()) => self.kept = Some(to),
+            Err(e) => self.say(format!("evidence: not kept under {}: {e}", to.display())),
+        }
+    }
+
     fn step(
         &mut self,
         name: &'static str,
@@ -630,6 +784,7 @@ impl Run {
             }
             Err(why) => {
                 self.say(format!("step {name}: refused: {why}"));
+                self.keep_evidence();
                 Err(Stopped { step: name, why })
             }
         }
@@ -870,6 +1025,9 @@ fn run_reference(tag: &str, opts: Opts) -> (Run, Result<(), Stopped>) {
         log: Vec::new(),
         log_file,
         _root: dir,
+        kept: None,
+        captures: None,
+        admin_renewal: None,
         opts,
         names: Names {
             root: root.clone(),
@@ -976,6 +1134,11 @@ fn step_serve(run: &mut Run) -> Step {
         .arg(&evidence)
         .output()
         .map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("record-profile.log"),
+        [&rec.stdout[..], &rec.stderr[..]].concat(),
+    )
+    .map_err(|e| e.to_string())?;
     if !rec.status.success() {
         return Err(format!(
             "fastenv record-profile exited {:?}: {}{}",
@@ -1025,6 +1188,10 @@ fn step_serve(run: &mut Run) -> Step {
     });
     fs::create_dir_all(root.join("volumes")).map_err(|e| e.to_string())?;
     fs::write(root.join("op.json"), cfg.to_string()).map_err(|e| e.to_string())?;
+    let (spool, links) = (root.join("op/state/logs"), root.join("job-output"));
+    run.captures = Some(Ticker::start(Duration::from_millis(20), move || {
+        link_captures(&spool, &links)
+    }));
     let (op, v1) = (root.join("op.json"), root.join("v1.sock"));
     let spawn = |args: &[&str], log: &str| {
         let mut c = Command::new(&run.fastenv);
@@ -1240,6 +1407,53 @@ fn step_ccsd(run: &mut Run) -> Step {
     Ok(())
 }
 
+fn id16(text: &str) -> Result<[u8; 16], String> {
+    let bad = || format!("{text:?} is not 32 hex digits");
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        let pair = text.get(2 * i..2 * i + 2).ok_or_else(bad)?;
+        *b = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+/// The operator keeps the administrator's session alive. A session `ccsd-ctl session bind` binds ends after 60
+/// seconds unless its owner renews it, and the `migrate` job reaches the administrator's broker only after the second
+/// deploy imported its images, which can be later than that on a loaded host. So the run renews the session as its
+/// owner (`SessionRenew`, as `melt deploy pg-supervise` does for a rotation broker). A renewal that fails is written to
+/// `log`.
+fn renew_admin_session(
+    ccsd_socket: PathBuf,
+    session: [u8; 16],
+    incarnation: [u8; 16],
+    log: PathBuf,
+) -> Ticker {
+    // CCSD refuses a renewal that comes less than 20 seconds after the last extension.
+    const EVERY: Duration = Duration::from_secs(21);
+    let mut extended = Instant::now();
+    Ticker::start(Duration::from_millis(500), move || {
+        if extended.elapsed() < EVERY {
+            return;
+        }
+        let service = ccsd_core::broker_supervisor::workload_service_id("pg-admin");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let renewed = CcsdClient::connect(&ccsd_socket, Duration::from_secs(5))
+            .and_then(|mut c| c.session_renew(session, incarnation, service, ADMIN_DIGEST, now));
+        let line = match renewed {
+            Ok(expires_at) => {
+                extended = Instant::now();
+                format!("renewed at {now}, expires at {expires_at}")
+            }
+            Err(e) => format!("not renewed at {now}: {e}"),
+        };
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+            let _ = writeln!(f, "{line}");
+        }
+    })
+}
+
 /// The administrator's broker, on the database, in the volume `pg-admin`: the operator's step between the two
 /// deploys. It serves the `migrate` job and `melt deploy`'s own provisioning.
 fn start_admin_broker(run: &mut Run) -> Step {
@@ -1247,7 +1461,7 @@ fn start_admin_broker(run: &mut Run) -> Step {
     let sock = root.join("ccsd.sock");
     let ctl = ccsd_bin("ccsd-ctl");
     let upstream = format!("127.0.0.1:{}", run.names.pg);
-    let digest = format!("sha256:{}", hex(&[7u8; 32]));
+    let digest = format!("sha256:{}", hex(&ADMIN_DIGEST));
     let out = ccsd_ctl(
         &sock,
         &ctl,
@@ -1280,6 +1494,12 @@ fn start_admin_broker(run: &mut Run) -> Step {
     let [_, session, _, incarnation] = words.as_slice() else {
         return Err(format!("unexpected session bind output {out:?}"));
     };
+    run.admin_renewal = Some(renew_admin_session(
+        sock.clone(),
+        id16(session)?,
+        id16(incarnation)?,
+        root.join("admin-renewal.log"),
+    ));
     let mut c = Command::new(ccsd_bin("ccsd-pg-broker"));
     c.env_clear()
         .arg("--core-socket")
@@ -1391,6 +1611,15 @@ fn step_deploy(run: &mut Run) -> Step {
             .find(|w| w["name"] == "api")
             .unwrap();
         api["ingress"] = json!(["api"]);
+    }
+    if run.opts.fail_migrate {
+        let migrate = spec["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w["name"] == "migrate")
+            .unwrap();
+        migrate["env"]["REF_APP_GROUP"] = json!(FORCED_EXIT_GROUP);
     }
     write_spec(&root.join("deploy.yaml"), &spec);
     run.say("deploy: phase two, the whole spec".into());
@@ -1733,19 +1962,79 @@ fn assert_log_order(log: &[String]) {
     );
 }
 
+/// The defeat run's check: the forced exit stopped the deploy, and what was kept still holds the job's output, the
+/// server logs and the record-profile report after the rollback removed the job.
+fn assert_forced_exit_evidence(run: &Run, s: &Stopped) {
+    assert_eq!(s.step, "deploy", "{}\n{:#?}", s.why, run.log);
+    assert!(
+        s.why.contains("job migrate: exited with code 1"),
+        "{}",
+        s.why
+    );
+    let kept = run.kept.as_ref().expect("the evidence was kept");
+    for f in [
+        "run.log",
+        "serve.log",
+        "watchdog.log",
+        "registry.log",
+        "ccsd.log",
+        "admin-broker.log",
+        "deploy-full.log",
+        "record-profile.log",
+        "load.txt",
+    ] {
+        assert!(kept.join(f).is_file(), "{f} is not in {}", kept.display());
+    }
+    let report = fs::read_dir(kept.join("evidence"))
+        .expect("the record-profile report's directory")
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "json"));
+    assert!(report, "no record-profile report in {}", kept.display());
+    let found = file_holding(&kept.join("job-output"), FORCED_EXIT_GROUP);
+    assert!(
+        found.is_some(),
+        "no job output in {} names {FORCED_EXIT_GROUP}",
+        kept.display()
+    );
+    println!(
+        "defeat: job migrate's output is kept at {}",
+        found.unwrap().display()
+    );
+}
+
+/// The first file under `dir` that holds `needle`.
+fn file_holding(dir: &Path, needle: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            return file_holding(&p, needle);
+        }
+        String::from_utf8_lossy(&fs::read(&p).ok()?)
+            .contains(needle)
+            .then_some(p)
+    })
+}
+
 #[test]
 fn grant_host_the_reference_app_deploys_serves_scales_and_stops() {
     let name = "grant_host_the_reference_app_deploys_serves_scales_and_stops";
     if !host_ready(name) {
         return;
     }
+    let fail_migrate = std::env::var("MELT_REFERENCE_DEFEAT_FAIL_MIGRATE").as_deref() == Ok("1");
     let (run, result) = run_reference(
         "ok",
         Opts {
             drop_quic_ingress: false,
             renew: true,
+            fail_migrate,
         },
     );
+    if fail_migrate {
+        let s = result.expect_err("a run whose migrate job exits 1 must stop");
+        assert_forced_exit_evidence(&run, &s);
+        panic!("defeat run: the forced migrate exit stopped the run and its evidence is kept");
+    }
     if let Err(s) = result {
         panic!(
             "the run stopped at step {}: {}\n{:#?}",
@@ -1769,6 +2058,7 @@ fn grant_host_defeat_without_the_quic_ingress_the_task_is_never_claimed() {
         Opts {
             drop_quic_ingress: true,
             renew: true,
+            fail_migrate: false,
         },
     );
     let s = result.expect_err("a run without the QUIC ingress must stop");
@@ -1797,6 +2087,7 @@ fn grant_host_defeat_without_renewal_the_scheduler_is_refused_grant_expired() {
         Opts {
             drop_quic_ingress: false,
             renew: false,
+            fail_migrate: false,
         },
     );
     let s = result.expect_err("a scheduler whose token lapsed must be refused");
