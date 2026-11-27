@@ -35,7 +35,7 @@
 //!   on a full session. [`Sessions::check`] tells a full session from a restricted one in one lookup, so
 //!   `melt_http::session_auth_with` can answer a restricted session 403 on an ordinary route.
 
-use crate::authenticator::{AuthError, Authenticator, RevocationStore};
+use crate::authenticator::{AuthError, Authenticator, Denial, RevocationStore};
 use crate::token::{Claims, IssueRequest, Issuer, TokenError, TokenKind, Verifier};
 use std::fmt;
 use std::sync::Arc;
@@ -264,7 +264,7 @@ impl Sessions {
     ///
     /// A restricted session is refused here, like a forged one: every ordinary route refuses it.
     pub fn authenticate(&self, token: &str) -> Result<Claims, AuthError> {
-        let claims = self.authenticate_any(token)?;
+        let claims = self.authenticate_any(token).map_err(|d| d.error)?;
         if is_restricted(&claims) {
             return Err(AuthError::Unauthenticated);
         }
@@ -283,7 +283,7 @@ impl Sessions {
             RestrictedAction::RotatePassword
             | RestrictedAction::RegisterPasskey
             | RestrictedAction::ReadOwnIdentity
-            | RestrictedAction::SignOut => self.authenticate_any(token),
+            | RestrictedAction::SignOut => self.authenticate_any(token).map_err(|d| d.error),
         }
     }
 
@@ -292,6 +292,12 @@ impl Sessions {
     /// answers 403) without a second revocation lookup. A caller that acts on a `Restricted` answer must act only as
     /// a [`RestrictedAction`] allows, on `claims.sub` only.
     pub fn check(&self, token: &str) -> Result<SessionCheck, AuthError> {
+        self.check_explained(token).map_err(|d| d.error)
+    }
+
+    /// [`Sessions::check`], the same single check, whose refusal also says why the verifier refused the token
+    /// ([`Denial::fault`]), so a server can log it. The client answer must not depend on it (AUTH-C-032).
+    pub fn check_explained(&self, token: &str) -> Result<SessionCheck, Denial> {
         let claims = self.authenticate_any(token)?;
         Ok(if is_restricted(&claims) {
             SessionCheck::Restricted(claims)
@@ -300,10 +306,10 @@ impl Sessions {
         })
     }
 
-    fn authenticate_any(&self, token: &str) -> Result<Claims, AuthError> {
-        let claims = self.authenticator.authenticate_claims(token)?;
+    fn authenticate_any(&self, token: &str) -> Result<Claims, Denial> {
+        let claims = self.authenticator.authenticate_claims_explained(token)?;
         if claims.kind != TokenKind::User {
-            return Err(AuthError::Unauthenticated);
+            return Err(AuthError::Unauthenticated.into());
         }
         Ok(claims)
     }

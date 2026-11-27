@@ -17,8 +17,8 @@ use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_http::{
-    bearer_auth, session_auth, session_logout, set_session_cookie, text, Request, Router, Server,
-    StatusCode,
+    bearer_auth, session_auth, session_auth_with, session_logout, set_session_cookie, text,
+    Middleware, Next, Request, Router, Server, SessionAuthOptions, SessionRefusal, StatusCode,
 };
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
@@ -946,5 +946,242 @@ async fn a_revoked_bearer_token_gets_the_same_401() {
     });
     let srv = start(Server::new(router).layer(bearer_auth(down, None))).await;
     assert_eq!(bearer_get(srv.addr, "/orders", &fresh).await, 503);
+    srv.stop().await;
+}
+
+// ---- why session_auth refused ----
+
+type Seen = Arc<std::sync::Mutex<Vec<Option<SessionRefusal>>>>;
+
+/// An app's outer layer: it notes the [`SessionRefusal`] on each answer, which no client sees.
+fn note_refusals(seen: Seen) -> Middleware {
+    Arc::new(move |req: Request, next: Next| {
+        let seen = seen.clone();
+        Box::pin(async move {
+            let res = next.run(req).await;
+            let why = res.extensions().get::<SessionRefusal>().copied();
+            seen.lock().unwrap().push(why);
+            res
+        })
+    })
+}
+
+/// `GET /me` behind `session_auth_with(sessions, options)`, with the noting layer outside it.
+async fn serve_noting(sessions: Arc<Sessions>, options: SessionAuthOptions) -> (Running, Seen) {
+    let seen = Seen::default();
+    let router = Router::new().get("/me", |_req: Request| async { text(StatusCode::OK, "me") });
+    let server = Server::new(router)
+        .layer(note_refusals(seen.clone()))
+        .layer(session_auth_with(sessions, options));
+    (start(server).await, seen)
+}
+
+const UNAUTHORIZED_BODY: &str = r#"{"error":"unauthorized"}"#;
+
+/// Send `token` to `/me` and require the answer `status` and `body`, the extension `want`, and neither a `Debug`
+/// nor a `Display` text of it that holds the token or one of its parts.
+async fn refused_as(
+    srv: &Running,
+    seen: &Seen,
+    token: Option<&str>,
+    (status, body): (u16, &str),
+    want: SessionRefusal,
+) {
+    let r = call(srv.addr, "GET", "/me", "t", token, "").await;
+    assert_eq!((r.status, r.body.as_str()), (status, body), "{want:?}");
+    let got = seen
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the layer saw the answer");
+    assert_eq!(got, Some(want), "token {token:?}");
+    let got = got.unwrap();
+    let printed = format!("{got:?}\n{got:#?}\n{got}");
+    for part in token.into_iter().flat_map(|t| t.split('.').chain([t])) {
+        assert!(
+            part.is_empty() || !printed.contains(part),
+            "{want:?} prints part of the token"
+        );
+    }
+}
+
+/// A session server on the environment's own keys and clock, and each token refused as `want` with the plain 401.
+async fn each_gets_401_as(env: &Env, tokens: &[&str], want: SessionRefusal) {
+    let (srv, seen) = serve_noting(env.sessions(), SessionAuthOptions::new()).await;
+    for token in tokens {
+        refused_as(&srv, &seen, Some(token), (401, UNAUTHORIZED_BODY), want).await;
+    }
+    srv.stop().await;
+}
+
+fn signed(key: &p256::ecdsa::SigningKey, kid: &str, req: &IssueRequest) -> String {
+    Issuer::new(key.clone(), kid).issue(req).unwrap().0
+}
+
+fn user_request() -> IssueRequest<'static> {
+    IssueRequest::new(TokenKind::User, "alice", TTL, NOW)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_no_cookie_is_refused_as_missing() {
+    let env = Env::new().await;
+    let (srv, seen) = serve_noting(env.sessions(), SessionAuthOptions::new()).await;
+    refused_as(
+        &srv,
+        &seen,
+        None,
+        (401, UNAUTHORIZED_BODY),
+        SessionRefusal::Missing,
+    )
+    .await;
+    // An accepted request carries no refusal.
+    let good = env.sessions().issue("alice", &[]).unwrap().token;
+    let r = call(srv.addr, "GET", "/me", "t", Some(&good), "").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(seen.lock().unwrap().pop(), Some(None));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_token_is_refused_as_malformed() {
+    let env = Env::new().await;
+    let good = signed(&env.key, "k1", &user_request());
+    let (head, rest) = good.split_once('.').unwrap();
+    let (claims, signature) = rest.split_once('.').unwrap();
+    let alg_none = soft_authenticator::b64(br#"{"alg":"none","kid":"k1","typ":"JWT"}"#);
+    let alg_none = format!("{alg_none}.{claims}.{signature}");
+    let no_signature = format!("{head}.{claims}.");
+    // Rightly signed, but issued further ahead of this server's clock than the allowed skew.
+    let ahead = signed(
+        &env.key,
+        "k1",
+        &IssueRequest::new(TokenKind::User, "alice", TTL, NOW + 3600),
+    );
+    each_gets_401_as(
+        &env,
+        &["not-a-token", &alg_none, &no_signature, &ahead],
+        SessionRefusal::Malformed,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_signature_is_refused_as_bad_signature() {
+    let env = Env::new().await;
+    // Another key under the same key id.
+    let other_key = signed(&generate_signing_key().unwrap(), "k1", &user_request());
+    // The claims changed after signing.
+    let good = signed(&env.key, "k1", &user_request());
+    let parts: Vec<&str> = good.split('.').collect();
+    let mut claims: serde_json::Value =
+        serde_json::from_slice(&soft_authenticator::unb64(parts[1])).unwrap();
+    claims["sub"] = "mallory".into();
+    let claims = soft_authenticator::b64(claims.to_string().as_bytes());
+    let tampered = format!("{}.{claims}.{}", parts[0], parts[2]);
+    each_gets_401_as(&env, &[&other_key, &tampered], SessionRefusal::BadSignature).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_id_the_server_does_not_hold_is_refused_as_unknown_key() {
+    let env = Env::new().await;
+    let token = signed(&env.key, "k2", &user_request());
+    each_gets_401_as(&env, &[&token], SessionRefusal::UnknownKey).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_past_its_expiry_is_refused_as_expired() {
+    let env = Env::new().await;
+    let token = signed(&env.key, "k1", &user_request());
+    env.clock.store(NOW + TTL, Ordering::SeqCst);
+    each_gets_401_as(&env, &[&token], SessionRefusal::Expired).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_out_session_is_refused_as_revoked() {
+    let env = Env::new().await;
+    let sessions = env.sessions();
+    let session = sessions.issue("alice", &[]).unwrap();
+    tokio::task::spawn_blocking(move || sessions.revoke(&session.claims))
+        .await
+        .unwrap()
+        .unwrap();
+    each_gets_401_as(&env, &[&session.token], SessionRefusal::Revoked).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_genuine_token_that_is_no_session_is_refused_as_not_a_session() {
+    let env = Env::new().await;
+    let agent = signed(
+        &env.key,
+        "k1",
+        &IssueRequest::new(TokenKind::Agent, "bot", TTL, NOW),
+    );
+    let delegated = signed(
+        &env.key,
+        "k1",
+        &IssueRequest::new(TokenKind::Delegated, "worker", 600, NOW).bound_to("task", "alice"),
+    );
+    let twin = signed(&env.key, "k1", &user_request().in_twin("t1"));
+    each_gets_401_as(
+        &env,
+        &[&agent, &delegated, &twin],
+        SessionRefusal::NotASession,
+    )
+    .await;
+}
+
+/// The restricted session keeps both its answers: 401 by default, 403 with `forbid_restricted`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restricted_session_on_an_ordinary_route_is_refused_as_restricted() {
+    let env = Env::new().await;
+    let token = env.sessions().issue_restricted("alice").unwrap().token;
+    each_gets_401_as(&env, &[&token], SessionRefusal::Restricted).await;
+
+    let options = SessionAuthOptions::new().forbid_restricted();
+    let (srv, seen) = serve_noting(env.sessions(), options).await;
+    refused_as(
+        &srv,
+        &seen,
+        Some(&token),
+        (403, r#"{"error":"password change required"}"#),
+        SessionRefusal::Restricted,
+    )
+    .await;
+    srv.stop().await;
+}
+
+/// A revocation store that refuses the connection denies the request with the same 503 as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_revocation_store_is_refused_as_unavailable() {
+    let env = Env::new().await;
+    let down = Pool::new(
+        opts(
+            &env.pg,
+            &env.pg.name("app_rw"),
+            "not-the-password",
+            &env.pg.name("superfield_app"),
+        ),
+        1,
+    );
+    let sessions = Arc::new(
+        Sessions::new(
+            Issuer::new(env.key.clone(), "k1"),
+            Verifier::new(vec![("k1".into(), *env.key.verifying_key())]),
+            RevocationStore::new(down),
+            TTL,
+        )
+        .unwrap()
+        .with_clock(|| NOW),
+    );
+    let token = signed(&env.key, "k1", &user_request());
+    let (srv, seen) = serve_noting(sessions, SessionAuthOptions::new()).await;
+    refused_as(
+        &srv,
+        &seen,
+        Some(&token),
+        (503, "authentication unavailable"),
+        SessionRefusal::Unavailable,
+    )
+    .await;
     srv.stop().await;
 }
