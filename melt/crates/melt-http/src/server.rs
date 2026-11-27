@@ -4,7 +4,8 @@
 //! connection has two deadlines: the TLS handshake, then the first request head. At most
 //! `max_pending_handshakes` connections are pending at once. When the cap is full, a new
 //! connection evicts the oldest pending one, so a flood of stalled clients cannot make a real
-//! client wait. The defaults are in `docs/design/http.md`.
+//! client wait. A response the client stops taking ends after the send timeout (`send`). The
+//! defaults are in `docs/design/http.md`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -231,9 +232,10 @@ impl Server {
     /// How long a send may make no progress. A client that takes nothing for this long is cut
     /// off, and its response body is dropped, which frees whatever the body holds. On HTTP/1.1
     /// the connection is closed. On HTTP/2 a stalled stream is reset, and a connection whose
-    /// socket takes nothing is closed. A slow client that keeps reading is not cut off, and
-    /// neither is a body that is slow to produce its next frame. Zero turns the timeout off
-    /// (`docs/design/http.md`, "Stalled sends").
+    /// socket takes nothing is closed. A body that is slow to produce its next frame is not cut
+    /// off. A slow HTTP/1.1 client that keeps reading is not cut off either. An HTTP/2 client
+    /// shows progress only by its window updates, so it must read about half its window within
+    /// the timeout. Zero turns the timeout off (`docs/design/http.md`, "Stalled sends").
     pub fn send_timeout(mut self, d: Duration) -> Server {
         self.limits.send = d;
         self

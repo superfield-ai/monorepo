@@ -374,15 +374,23 @@ async fn a_slow_client_that_keeps_reading_is_not_cut_off() {
     srv.stop().await;
 }
 
-/// Each frame is many times what the client reads in one timeout.
+/// Each frame is many times what the client reads in one timeout. The client's window is small, so
+/// it grants room often.
 #[tokio::test]
 async fn a_slow_h2_client_that_keeps_reading_is_not_cut_off() {
-    let file = File::of(4 * MIB, 1);
+    let file = File::of(MIB, 3);
     let (srv, _slots) = serve(file.clone(), Duration::from_millis(500)).await;
-    let mut send = h2_over(TcpStream::connect(srv.addr).await.unwrap()).await;
+    let tcp = TcpStream::connect(srv.addr).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(64 * 1024)
+        .initial_connection_window_size(64 * 1024)
+        .handshake::<_, Empty<Bytes>>(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
     let res = h2_get(&mut send).await;
     let t = Instant::now();
-    let got = read_h2(res.into_body(), Duration::from_millis(25))
+    let got = read_h2(res.into_body(), Duration::from_millis(20))
         .await
         .expect("not cut off");
     assert_eq!(got, file.len());

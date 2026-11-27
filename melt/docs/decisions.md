@@ -1552,3 +1552,16 @@ Choice: on the native provider `melt deploy stop` ends the scheduler process, ev
 - Nothing is removed at the provider. A removed name cannot be created again, and the next deploy must start every name again.
 Alternatives: the stop command stopping replicas with its own token (refused: it does not see them); running the scheduler and the deploy as one principal (refused: a principal has one enrolled process); removing each incarnation at the provider (refused: a redeploy is then refused `already-exists`).
 Not proven: no protected runner. Evidence tier: advisory.
+
+## 2026-11-27: the send timeout buys the socket clock and keeps the stream clock
+
+Status: engineering choice inside the strategy, for feature `melt-http-send-timeout-and-zero-copy-body`. It changes no direction. The design is [design/http.md](design/http.md), "Stalled sends".
+Reason: a client that stops reading held its connection and its response body for good, so a few signed-in callers could hold every download slot. hyper has no write timeout. Separately, the wrapper that shares a connection with the linger hid vectored writes, so hyper copied every HTTP/1.1 body frame.
+Choice:
+- Buy `tokio-io-timeout` for the clock on a blocked write. Step 5 of "Buy versus build".
+- Wrap it where it is wrong for this use, as step 5 says. Under it, melt-http offers the bytes to the kernel before a write counts as blocked, through `socket2`. Without this, a slow reader that has not drained a third of the send buffer is cut off.
+- Build the HTTP/2 stream clock in melt-http: a body wrapper and the executor hyper runs each stream on. Step 5 finds no import: hyper and `h2` offer no timeout on a stream's send, and a clock on the socket never sees one stalled stream.
+- Default 30 seconds. Zero turns it off.
+Alternatives: only a socket clock (refused: an HTTP/2 client stops one stream and no write blocks); closing the whole HTTP/2 connection for one stalled stream (refused: a proxy shares a connection between callers); a minimum send rate (not asked for, and it needs a policy per app); `TCP_NOTSENT_LOWAT` or a smaller send buffer (refused: it tunes the kernel for every connection to fix how one flag is read).
+Consequence: every server now has a send timeout. An app whose clients may pause reading for more than 30 seconds raises it or turns it off.
+Not proven: no run on a real slow network, only loopback. HTTP/2 copies the first 247 bytes of each DATA frame inside `h2`.
