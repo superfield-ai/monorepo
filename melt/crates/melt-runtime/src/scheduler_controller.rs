@@ -615,6 +615,8 @@ pub struct Scheduler<C, Q, L> {
     renewed_ms: u64,
     last_tick_ms: Option<u64>,
     hint: bool,
+    /// Set by [`Scheduler::retire_tick`] and never cleared: every replica is drained and stopped, none is started.
+    retiring: bool,
     #[cfg(any(test, debug_assertions))]
     defeat: Defeat,
 }
@@ -701,6 +703,7 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             renewed_ms: 0,
             last_tick_ms: None,
             hint: false,
+            retiring: false,
             #[cfg(any(test, debug_assertions))]
             defeat: Defeat::None,
         })
@@ -893,6 +896,22 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             return r;
         }
         self.keeping_lease(|s| s.reconcile(now, r))
+    }
+
+    /// One pass that ends the worker type, for `melt deploy stop` (`docs/design/deploy.md`, "Stopping a
+    /// deployment"). It reconciles as [`Scheduler::tick`] does, then drains every replica it holds, stops each by
+    /// its exact incarnation and releases it. It starts none. A drain with a live claim waits up to `drain_grace`
+    /// and is then forced. A replica the registry holds no running worker for is stopped at once. Past the grace
+    /// every replica is stopped whatever the queue API answers, because the caller asked for the processes to end.
+    /// Call it until the authority holds no replica.
+    pub fn retire_tick(&mut self) -> TickReport {
+        self.retiring = true;
+        self.tick()
+    }
+
+    /// Every replica the authority holds now.
+    pub fn held_replicas(&self) -> Result<Vec<Replica>, CtlError> {
+        self.ctl.replicas()
     }
 
     /// The pass itself, under the epoch [`Scheduler::tick`] holds.
@@ -1145,10 +1164,87 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             }
         }
 
+        // Retiring replaces the drain pass: every replica that may run a process is drained and then stopped, in
+        // this pass or a later one, whatever the queue API answers once `drain_grace` has passed.
+        if self.retiring {
+            for rep in &replicas {
+                if self.store.state.cleanup.contains_key(&rep.id) {
+                    continue;
+                }
+                let Some(inc) = rep.incarnation.as_ref() else {
+                    continue;
+                };
+                let started = *self
+                    .store
+                    .state
+                    .drain_started_ms
+                    .entry(rep.id.clone())
+                    .or_insert(now);
+                let expired = now.saturating_sub(started) >= self.cfg.drain_grace_ms;
+                // Closing the claim gate is asked on every pass: repeating it is safe, and a call the queue API did
+                // not answer is not taken as closed.
+                match self.queue.begin_drain(&rep.id, inc.as_str()) {
+                    Ok(_) => {}
+                    // The registry holds no worker that may claim under this incarnation: it never registered, or it
+                    // is stopped. There is nothing to wait for.
+                    Err(QueueRefusal::UnknownWorker | QueueRefusal::NotAccepting) => {
+                        self.store.state.cleanup.insert(rep.id.clone(), false);
+                        continue;
+                    }
+                    Err(e) => {
+                        r.observations.push(format!(
+                            "begin_drain {} not answered while stopping: {e:?}",
+                            rep.id
+                        ));
+                        if expired {
+                            self.store.state.cleanup.insert(rep.id.clone(), false);
+                        }
+                        continue;
+                    }
+                }
+                // Recorded as draining only once the registry's gate is closed, so a successor can finish it.
+                if rep.state != ReplicaState::Draining {
+                    match self
+                        .ctl
+                        .set_state(epoch, &rep.id, ReplicaState::Draining, Some(inc))
+                    {
+                        Ok(_) => r.draining.push(rep.id.clone()),
+                        Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                            self.lose(&mut r, e);
+                            return r;
+                        }
+                        Err(e) => r
+                            .observations
+                            .push(format!("mark {} draining refused: {e:?}", rep.id)),
+                    }
+                }
+                match self.queue.finish_drain(&rep.id, inc.as_str(), false) {
+                    Ok(_) | Err(QueueRefusal::UnknownWorker) => {
+                        self.store.state.cleanup.insert(rep.id.clone(), false);
+                    }
+                    Err(_) if expired => {
+                        match self.queue.finish_drain(&rep.id, inc.as_str(), true) {
+                            Ok(abandoned) => r.forced.push((rep.id.clone(), abandoned)),
+                            Err(e) => r.observations.push(format!(
+                                "{} is stopped after drain_grace without a recorded drain: {e:?}",
+                                rep.id
+                            )),
+                        }
+                        self.store.state.cleanup.insert(rep.id.clone(), false);
+                    }
+                    // Live claims remain and the grace has not expired: wait.
+                    Err(QueueRefusal::NotAccepting) => {}
+                    Err(e) => r
+                        .observations
+                        .push(format!("drain of {} not finished: {e:?}", rep.id)),
+                }
+            }
+        }
+
         // 2. Drain pass: finish what is draining, stop only the exact incarnation.
         let draining: Vec<Replica> = replicas
             .iter()
-            .filter(|x| x.state == ReplicaState::Draining)
+            .filter(|x| !self.retiring && x.state == ReplicaState::Draining)
             .cloned()
             .collect();
         for rep in draining {
@@ -1210,7 +1306,7 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             })
             .collect();
         let mut non_draining = non_draining_ids.len() as u64;
-        if worker_list.is_some() && non_draining > self.cfg.min {
+        if !self.retiring && worker_list.is_some() && non_draining > self.cfg.min {
             match self.queue.idle_workers(
                 &self.cfg.agent_type,
                 self.cfg.idle_after_ms,
@@ -1300,7 +1396,13 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             }
         }
 
-        // 5. Scale up.
+        // 5. Scale up. A retiring pass starts nothing.
+        if self.retiring {
+            let _ = self.persist(&mut r);
+            r.degraded = self.store.state.degraded;
+            r.held = self.ctl.replicas().map(|v| v.len() as u64).unwrap_or(0);
+            return r;
+        }
         let persisted = self.persist(&mut r);
         let snapshot_after: Vec<Replica> = match self.ctl.replicas() {
             Ok(v) => v,
