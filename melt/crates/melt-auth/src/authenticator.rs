@@ -7,7 +7,7 @@
 //! once on every process (AUTH-C-026). Delegated tokens are single use: the first use records the token in the
 //! revocation table with an atomic insert, so a replay or a race has exactly one winner.
 
-use crate::token::{Claims, TokenError, TokenKind, Verifier, CLOCK_SKEW_SECS};
+use crate::token::{Claims, TokenFault, TokenKind, Verifier, CLOCK_SKEW_SECS};
 use melt_pg::{PgError, Pool};
 use std::collections::HashMap;
 use std::fmt;
@@ -95,6 +95,36 @@ impl std::error::Error for AuthError {}
 impl From<PgError> for AuthError {
     fn from(e: PgError) -> Self {
         AuthError::StoreUnavailable(e)
+    }
+}
+
+/// An [`AuthError`] with, when the verifier itself refused the token, the [`TokenFault`] it found. The fault is
+/// for the server's log only: a client answer must not depend on it (AUTH-C-032).
+#[derive(Debug)]
+pub struct Denial {
+    pub error: AuthError,
+    /// `None` when the token verified and a later check refused it, or the check could not run.
+    pub fault: Option<TokenFault>,
+}
+
+impl From<AuthError> for Denial {
+    fn from(error: AuthError) -> Self {
+        Denial { error, fault: None }
+    }
+}
+
+impl From<TokenFault> for Denial {
+    fn from(fault: TokenFault) -> Self {
+        let error = match fault {
+            TokenFault::Expired => AuthError::Expired,
+            TokenFault::Malformed | TokenFault::UnknownKey | TokenFault::BadSignature => {
+                AuthError::Unauthenticated
+            }
+        };
+        Denial {
+            error,
+            fault: Some(fault),
+        }
     }
 }
 
@@ -304,14 +334,8 @@ impl Authenticator {
         self
     }
 
-    fn verify(&self, token: &str) -> Result<Claims, AuthError> {
-        let claims = self
-            .verifier
-            .verify(token, (self.clock)())
-            .map_err(|e| match e {
-                TokenError::Expired => AuthError::Expired,
-                _ => AuthError::Unauthenticated,
-            })?;
+    fn verify(&self, token: &str) -> Result<Claims, Denial> {
+        let claims = self.verifier.verify_explained(token, (self.clock)())?;
         // Before any store lookup, so a token for the wrong environment is never consumed or cached.
         self.environment.admits(claims.twin.as_deref())?;
         Ok(claims)
@@ -333,19 +357,30 @@ impl Authenticator {
     /// [`Authenticator::authenticate`], returning the verified claims. A caller that may later revoke the
     /// token, such as a session logout, needs its `jti` and expiry.
     pub fn authenticate_claims(&self, token: &str) -> Result<Claims, AuthError> {
+        self.authenticate_claims_explained(token)
+            .map_err(|d| d.error)
+    }
+
+    /// [`Authenticator::authenticate_claims`], the same single check, with the [`TokenFault`] of a token the
+    /// verifier refused.
+    pub fn authenticate_claims_explained(&self, token: &str) -> Result<Claims, Denial> {
         let claims = self.verify(token)?;
         if claims.kind == TokenKind::Delegated {
-            return Err(AuthError::Forbidden(
-                "delegated tokens are for task submission only",
-            ));
+            return Err(
+                AuthError::Forbidden("delegated tokens are for task submission only").into(),
+            );
         }
         // Only user tokens may skip the store, and only for a moment. Everything else asks every time.
         // Twin teardown must take effect immediately, even for user credentials.
         let cacheable =
             claims.kind == TokenKind::User && claims.twin.is_none() && !self.cache_ttl.is_zero();
         if !(cacheable && self.recently_clear(&claims.jti)) {
-            if self.store.is_revoked(&claims.jti)? {
-                return Err(AuthError::Revoked);
+            if self
+                .store
+                .is_revoked(&claims.jti)
+                .map_err(AuthError::from)?
+            {
+                return Err(AuthError::Revoked.into());
             }
             if cacheable {
                 self.cache
@@ -364,7 +399,7 @@ impl Authenticator {
         token: &str,
         expected_task_id: &str,
     ) -> Result<Principal, AuthError> {
-        let claims = self.verify(token)?;
+        let claims = self.verify(token).map_err(|d| d.error)?;
         if claims.kind != TokenKind::Delegated {
             return Err(AuthError::Forbidden("not a delegated token"));
         }

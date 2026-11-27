@@ -105,6 +105,33 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
+/// Why [`Verifier::verify_explained`] refused a token, finer than [`TokenError`]. It is for the server's own log.
+/// No client answer may differ by it (AUTH-C-032). It holds nothing from the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenFault {
+    /// Not a token this module writes: the size, the encoding, the header (any `alg` but `ES256` included), the
+    /// signature's length, or, under a good signature, the claims or their lifetime rules (an `iat` too far ahead
+    /// of this clock included).
+    Malformed,
+    /// The header names a key id the verifier does not hold.
+    UnknownKey,
+    /// The signature does not verify under the named key, or is not in its one accepted (low `s`) form.
+    BadSignature,
+    /// Well formed and rightly signed, but past its expiry.
+    Expired,
+}
+
+impl From<TokenFault> for TokenError {
+    fn from(fault: TokenFault) -> TokenError {
+        match fault {
+            TokenFault::Expired => TokenError::Expired,
+            TokenFault::Malformed | TokenFault::UnknownKey | TokenFault::BadSignature => {
+                TokenError::Invalid
+            }
+        }
+    }
+}
+
 /// The lifetime cap for a class, tightened for twin credentials.
 fn max_ttl(kind: TokenKind, twin: bool) -> u64 {
     if twin {
@@ -310,60 +337,74 @@ impl Verifier {
 
     /// Verify signature, algorithm, structure, and expiry. Does not check revocation or scopes.
     pub fn verify(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
+        self.verify_explained(token, now).map_err(TokenError::from)
+    }
+
+    /// [`Verifier::verify`], the same checks in the same order, saying which kind of check failed so a server can
+    /// log it. The client answer must not depend on it (AUTH-C-032).
+    pub fn verify_explained(&self, token: &str, now: u64) -> Result<Claims, TokenFault> {
         if token.len() > MAX_TOKEN_BYTES {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::Malformed);
         }
         let parts: Vec<&str> = token.split('.').collect();
         let [h, p, s] = parts[..] else {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::Malformed);
         };
-        let header: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).map_err(|_| TokenError::Invalid)?)
-                .map_err(|_| TokenError::Invalid)?;
-        let hobj = header.as_object().ok_or(TokenError::Invalid)?;
+        let header: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(h)
+                .map_err(|_| TokenFault::Malformed)?,
+        )
+        .map_err(|_| TokenFault::Malformed)?;
+        let hobj = header.as_object().ok_or(TokenFault::Malformed)?;
         // The header must say ES256 and only carry the fields we write. Anything else, including `jku`, `jwk`,
         // `x5u`, `crit`, or a second algorithm, is refused rather than interpreted.
         if hobj.get("alg").and_then(Value::as_str) != Some(ALG)
             || hobj.get("typ").and_then(Value::as_str) != Some("JWT")
         {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::Malformed);
         }
         if hobj
             .keys()
             .any(|k| !matches!(k.as_str(), "alg" | "typ" | "kid"))
         {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::Malformed);
         }
         let kid = hobj
             .get("kid")
             .and_then(Value::as_str)
-            .ok_or(TokenError::Invalid)?;
-        let key = self.keys.get(kid).ok_or(TokenError::Invalid)?;
-        let sig_bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| TokenError::Invalid)?;
+            .ok_or(TokenFault::Malformed)?;
+        let key = self.keys.get(kid).ok_or(TokenFault::UnknownKey)?;
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(s)
+            .map_err(|_| TokenFault::Malformed)?;
         if sig_bytes.len() != 64 {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::Malformed);
         }
-        let sig = Signature::from_slice(&sig_bytes).map_err(|_| TokenError::Invalid)?;
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| TokenFault::Malformed)?;
         // A signature has two valid encodings, `s` and `n - s`. Accept only the low one, so a token has one string.
         if sig.normalize_s() != sig {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::BadSignature);
         }
         key.verify(format!("{h}.{p}").as_bytes(), &sig)
-            .map_err(|_| TokenError::Invalid)?;
+            .map_err(|_| TokenFault::BadSignature)?;
 
         // Only now is the payload trusted enough to parse.
-        let payload: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).map_err(|_| TokenError::Invalid)?)
-                .map_err(|_| TokenError::Invalid)?;
-        let claims = parse_claims(&payload).ok_or(TokenError::Invalid)?;
+        let payload: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(p)
+                .map_err(|_| TokenFault::Malformed)?,
+        )
+        .map_err(|_| TokenFault::Malformed)?;
+        let claims = parse_claims(&payload).ok_or(TokenFault::Malformed)?;
         if claims.iat > now.saturating_add(CLOCK_SKEW_SECS)
             || claims.exp <= claims.iat
             || claims.exp - claims.iat > max_ttl(claims.kind, claims.twin.is_some())
         {
-            return Err(TokenError::Invalid);
+            return Err(TokenFault::Malformed);
         }
         if claims.exp <= now {
-            return Err(TokenError::Expired);
+            return Err(TokenFault::Expired);
         }
         Ok(claims)
     }
