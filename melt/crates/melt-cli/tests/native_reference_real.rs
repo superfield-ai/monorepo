@@ -218,17 +218,16 @@ impl Drop for Proc {
 fn link_captures(from: &Path, to: &Path) {
     for e in fs::read_dir(from).into_iter().flatten().flatten() {
         let (src, dst) = (e.path(), to.join(e.file_name()));
-        match e.file_type() {
-            Ok(t) if t.is_dir() => link_captures(&src, &dst),
-            Ok(t)
-                if t.is_file() && src.extension().is_some_and(|x| x == "log") && !dst.exists() =>
-            {
-                if fs::create_dir_all(to).is_ok() {
-                    // The file can go between the listing and the link.
-                    let _ = fs::hard_link(&src, &dst);
-                }
-            }
-            _ => {}
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            link_captures(&src, &dst);
+        } else if t.is_file()
+            && src.extension().is_some_and(|x| x == "log")
+            && !dst.exists()
+            && fs::create_dir_all(to).is_ok()
+        {
+            // The file can go between the listing and the link.
+            let _ = fs::hard_link(&src, &dst);
         }
     }
 }
@@ -270,16 +269,11 @@ impl Drop for Ticker {
 fn copy_tree(from: &Path, to: &Path) {
     for e in fs::read_dir(from).into_iter().flatten().flatten() {
         let (src, dst) = (e.path(), to.join(e.file_name()));
-        match e.file_type() {
-            Ok(t) if t.is_dir() && !src.extension().is_some_and(|x| x == "files") => {
-                copy_tree(&src, &dst)
-            }
-            Ok(t) if t.is_file() => {
-                if fs::create_dir_all(to).is_ok() {
-                    let _ = fs::copy(&src, &dst);
-                }
-            }
-            _ => {}
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() && !src.extension().is_some_and(|x| x == "files") {
+            copy_tree(&src, &dst);
+        } else if t.is_file() && fs::create_dir_all(to).is_ok() {
+            let _ = fs::copy(&src, &dst);
         }
     }
 }
