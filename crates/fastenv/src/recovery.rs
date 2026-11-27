@@ -458,13 +458,7 @@ fn reconcile_one(
             // records its end. A cgroup that does not empty in the grace holds it uncertain.
             _ if jobs == JobsAtRestart::EndWithTheirServer => {
                 pin.kill()?;
-                finish_gone(
-                    journal,
-                    probe,
-                    inc,
-                    "the job ended with its server",
-                    report,
-                )
+                finish_gone(journal, probe, inc, "the job ended with its server", report)
             }
             Lifecycle::Activating => {
                 journal.transition(
