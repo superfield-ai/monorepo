@@ -1202,9 +1202,10 @@ its dry run.
 These start nothing, so a stopped flowd stays stopped after them: `peers`,
 `next`, and any other command that only reads or edits the plan; the claim
 commands, which only ask a running daemon whether it is stale; `workctl status`
-and `flowd grants list`, which report on a running daemon. A node that names
-`flowd.endpoint` never starts a daemon, and neither does an isolated or external
-profile (`$FLOWD_PROFILE`).
+and `flowd grants list`, which report on a running daemon. Nothing starts under
+an isolated or external profile (`$FLOWD_PROFILE`). On a node that names
+`flowd.endpoint`, the gate commands, `registry sync`, `ci cancel` and the ledger
+adoption send the v1 socket nothing, so they start nothing.
 
 ### 9.3 Trust rotation (`trust-rotation`)
 
