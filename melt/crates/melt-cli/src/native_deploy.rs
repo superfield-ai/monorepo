@@ -3342,7 +3342,7 @@ mod tests {
             name: "app".into(),
             credentials: DbCredentials::Broker {
                 endpoint: PathBuf::from("/srv/ccsd/pg"),
-                socket: 5432,
+                socket: 6571,
                 volume: Some("pg".into()),
                 path: Some("/run/melt-lease/pg".into()),
             },
