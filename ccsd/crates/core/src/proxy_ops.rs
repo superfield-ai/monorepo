@@ -94,6 +94,9 @@ pub(crate) struct ProxyUse {
     /// was given. A reauthorization refused as `StaleLiveness` before this
     /// time keeps the record, so the broker may retry inside the window.
     pub(super) window_end: u64,
+    /// A reauthorization failed with no record and the request was kept for a
+    /// retry. Its end owes that record.
+    pub(super) failed: Option<Refusal>,
 }
 
 /// Which static-key broker kind asks. An HTTP broker needs a valid adapter
@@ -255,6 +258,7 @@ impl Runtime {
                     path: req.path.to_string(),
                     kind: GateKind::Http,
                     window_end: out.expires_at,
+                    failed: None,
                 },
             );
             Ok(out)
@@ -271,28 +275,32 @@ impl Runtime {
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
         // A broker call: its record is fsynced after the lock is let go.
-        let g = self.lock_for_keep_alive()?;
+        let mut g = self.lock_for_keep_alive()?;
+        g.reauth_journal_gate(broker_uid, session_id, request_hash, None)?;
         self.deferred(g, |g| {
             g.reauthorize_stream(broker_uid, session_id, request_hash, live)
         })
     }
 
     /// The broker finished or abandoned a request. It cannot be reauthorized.
-    /// Nothing is journaled, so it waits for no fsync.
+    /// Nothing is journaled and no fsync waited for, unless a failed
+    /// reauthorization of the request still has no record.
     pub fn end_proxy_request(&self, broker_uid: u32, session_id: [u8; 16], request_hash: [u8; 32]) {
         if let Ok(mut g) = self.lock_state() {
-            if g.proxy_uses
-                .get(&(session_id, request_hash))
-                .is_some_and(|u| u.broker_uid == broker_uid)
-            {
-                g.proxy_uses.remove(&(session_id, request_hash));
+            if g.broker_use(broker_uid, session_id, request_hash).is_some() {
+                let ended = g.proxy_uses.remove(&(session_id, request_hash));
+                if let Some(why) = ended.and_then(|u| u.failed) {
+                    g.record_failed_end(broker_uid, session_id, request_hash, &why);
+                }
             }
         }
     }
 }
 
 impl Inner {
-    /// [`Runtime::reauthorize_proxy_stream`] under the state lock.
+    /// [`Runtime::reauthorize_proxy_stream`] under the state lock. A failure
+    /// that ends a request leaves a record, now or as soon as the journal
+    /// writes again (ADR 0010).
     pub(super) fn reauthorize_stream(
         &mut self,
         broker_uid: u32,
@@ -300,57 +308,125 @@ impl Inner {
         request_hash: [u8; 32],
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
-        let g = self;
-        g.require_normal()?;
-        let (path, kind) = match g.proxy_uses.get(&(session_id, request_hash)) {
-            Some(u) if u.broker_uid == broker_uid => (u.path.clone(), u.kind),
-            _ => {
-                return g.refuse(
-                    broker_uid,
-                    AuditAction::ProxyReauth,
-                    session_id,
-                    px(ProxyFault::UnknownRequest),
-                )
-            }
+        let known = self
+            .broker_use(broker_uid, session_id, request_hash)
+            .map(|u| (u.path.clone(), u.kind));
+        let Some((path, kind)) = known else {
+            self.require_normal()?;
+            return self.refuse(
+                broker_uid,
+                AuditAction::ProxyReauth,
+                session_id,
+                px(ProxyFault::UnknownRequest),
+            );
         };
-        let r = g.proxy_gate(
-            broker_uid,
-            session_id,
-            &live,
-            &path,
-            AuditAction::ProxyReauth,
-            kind,
-        );
-        let mut a = match r {
-            Ok(a) => a,
+        let before = self.reauth_records;
+        let out = self
+            .require_normal()
+            .and_then(|()| {
+                self.proxy_gate(
+                    broker_uid,
+                    session_id,
+                    &live,
+                    &path,
+                    AuditAction::ProxyReauth,
+                    kind,
+                )
+            })
+            .and_then(|mut a| {
+                a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+                self.commit_proxy_intent(broker_uid, session_id, PROXY_REAUTH, request_hash, &a)
+            });
+        match &out {
+            Ok(auth) => {
+                if let Some(u) = self.proxy_uses.get_mut(&(session_id, request_hash)) {
+                    u.window_end = auth.expires_at;
+                    u.failed = None;
+                }
+            }
             // A late liveness observation is transient: the database broker's
             // call waited in a queue on a loaded host. Inside the current
-            // window the record stays, so the broker's retry is decided on
+            // window the request stays, so the broker's retry is decided on
             // its own. Every other refusal, a stale one past the window, and
             // any refusal of an HTTP stream end the request for good.
             Err(Refusal::StaleLiveness)
-                if kind == GateKind::Postgres && g.inside_window(session_id, request_hash) =>
-            {
-                return Err(Refusal::StaleLiveness);
-            }
-            Err(e) => {
-                g.proxy_uses.remove(&(session_id, request_hash));
-                return Err(e);
-            }
-        };
-        a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
-        let out = g.commit_proxy_intent(broker_uid, session_id, PROXY_REAUTH, request_hash, &a);
-        match &out {
-            Ok(auth) => {
-                if let Some(u) = g.proxy_uses.get_mut(&(session_id, request_hash)) {
-                    u.window_end = auth.expires_at;
+                if kind == GateKind::Postgres && self.inside_window(session_id, request_hash) => {}
+            Err(why) => {
+                self.proxy_uses.remove(&(session_id, request_hash));
+                if self.reauth_records == before {
+                    self.record_failed_end(broker_uid, session_id, request_hash, why);
                 }
-            }
-            Err(_) => {
-                g.proxy_uses.remove(&(session_id, request_hash));
             }
         }
         out
+    }
+
+    /// The journal check of a reauthorization, before any other check. A
+    /// stream it refuses ends here. A database connection inside its window is
+    /// kept for the broker's retry and marked, so that its end is recorded.
+    /// A request of another kind than `only` is left alone.
+    pub(super) fn reauth_journal_gate(
+        &mut self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+        only: Option<GateKind>,
+    ) -> Result<(), Refusal> {
+        let Err(why) = self.require_journal() else {
+            return Ok(());
+        };
+        let Some(kind) = self
+            .broker_use(broker_uid, session_id, request_hash)
+            .map(|u| u.kind)
+            .filter(|kind| only.is_none_or(|o| o == *kind))
+        else {
+            return Err(why);
+        };
+        if kind == GateKind::Postgres && self.inside_window(session_id, request_hash) {
+            if let Some(u) = self.proxy_uses.get_mut(&(session_id, request_hash)) {
+                u.failed = Some(why.clone());
+            }
+        } else {
+            self.proxy_uses.remove(&(session_id, request_hash));
+            self.record_failed_end(broker_uid, session_id, request_hash, &why);
+        }
+        Err(why)
+    }
+
+    /// The record of a request a failed reauthorization ended: action
+    /// `ProxyReauth`, the refusal's outcome and the request hash. One that
+    /// cannot be written now is owed, and the runtime fails closed.
+    fn record_failed_end(
+        &mut self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+        why: &Refusal,
+    ) {
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            broker_uid,
+            AuditAction::ProxyReauth,
+            session_id,
+            epoch,
+            refusal_code(why),
+        )
+        .with_detail(request_hash);
+        let time = (self.cfg.clock)().max(self.high_water);
+        // The failure is owed or fails the runtime closed: nothing to answer.
+        let _ = self.audit_effect(Event::AuditOnly { time }, meta);
+    }
+
+    /// The open request `broker_uid` was authorized for.
+    fn broker_use(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+    ) -> Option<&ProxyUse> {
+        self.proxy_uses
+            .get(&(session_id, request_hash))
+            .filter(|u| u.broker_uid == broker_uid)
     }
 
     /// Whether the request's last authorization window has not ended yet.

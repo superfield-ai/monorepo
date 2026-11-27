@@ -633,6 +633,8 @@ struct View {
     seq: u64,
     prev: [u8; 32],
     last_time: u64,
+    /// The audit events of every step the log holds, in order.
+    logged: Vec<FenceEvent>,
 }
 
 fn corrupt<T>(_: T) -> FenceError {
@@ -661,24 +663,41 @@ impl View {
                     nonce: f.fixed().map_err(corrupt)?,
                 });
                 self.state = Some(Requested);
+                self.logged.push(FenceEvent::Step { tag: 1 });
             }
-            (K_FENCED, Some(Requested)) => self.state = Some(Fenced),
+            (K_FENCED, Some(Requested)) => {
+                self.state = Some(Fenced);
+                self.logged.push(FenceEvent::Step { tag: 2 });
+            }
             (K_ITEM1, Some(Fenced)) => {
                 let i = f.u8().map_err(corrupt)? as usize;
                 *self.item1.get_mut(i).ok_or(FenceError::Corrupt)? = Some(time);
+                self.logged.push(FenceEvent::Step { tag: 8 + i as u8 });
             }
             (K_ITEM2, Some(Fenced)) => {
-                let k = kind_of(f.u8().map_err(corrupt)?)?;
-                self.item2 = Some((k, time));
+                let kind = kind_of(f.u8().map_err(corrupt)?)?;
+                self.item2 = Some((kind, time));
+                self.logged.push(FenceEvent::EvidenceAccepted { kind });
             }
             (K_VERIFIED, Some(Fenced)) if self.complete() && self.item2.is_some() => {
-                self.state = Some(Verified)
+                self.state = Some(Verified);
+                self.logged.push(FenceEvent::Step { tag: 3 });
             }
             (K_EXCEPTION, Some(Fenced)) if self.complete() => {
                 self.unfenced = Some(f.text(MAX_END_CONDITION).map_err(corrupt)?.to_string());
             }
-            (K_ACTIVATED, Some(Verified)) => self.state = Some(Activated),
-            (K_ACTIVATED, Some(Fenced)) if self.unfenced.is_some() => self.state = Some(Activated),
+            (K_ACTIVATED, Some(Verified)) => {
+                self.state = Some(Activated);
+                self.logged.push(FenceEvent::Step { tag: 4 });
+            }
+            (K_ACTIVATED, Some(Fenced)) => {
+                // The exception takes effect here, not when it is written.
+                let text = self.unfenced.as_ref().ok_or(FenceError::Corrupt)?;
+                let end = Sha256::digest(text.as_bytes()).into();
+                self.state = Some(Activated);
+                self.logged.push(FenceEvent::UnfencedActivation { end });
+                self.logged.push(FenceEvent::Step { tag: 4 });
+            }
             _ => return Err(FenceError::Corrupt),
         }
         Ok(())
@@ -846,6 +865,12 @@ impl Fence {
 
     pub fn take_events(&mut self) -> Vec<FenceEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// The events of every step the log holds, in order, as the calls that
+    /// took them raised them. A refused or rejected carrier is not in the log.
+    pub fn logged_events(&self) -> &[FenceEvent] {
+        &self.view.logged
     }
 
     fn append(

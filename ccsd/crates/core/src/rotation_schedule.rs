@@ -398,12 +398,16 @@ impl Inner {
     /// Remembers what a tick did, to show it, and audits a refusal only the
     /// tick can produce when it differs from the last one shown.
     /// A refusal that cannot be recorded is not remembered, so a later tick
-    /// records it.
+    /// records it. Neither is a tick whose journal or random source failed
+    /// (`Unavailable`): it may hide a refusal that has no record.
     fn note_tick(
         &mut self,
         s: &RotationSchedule,
         action: &Result<ScheduleAction, Refusal>,
     ) -> Result<(), Refusal> {
+        if matches!(action, Err(Refusal::Unavailable)) {
+            return Ok(());
+        }
         let time = (self.cfg.clock)().max(self.high_water);
         let repeat = match (action, self.schedule_last.get(&s.id).map(|l| &l.action)) {
             (Err(a), Some(Err(b))) => a == b,
@@ -415,9 +419,12 @@ impl Inner {
             h.update(s.id.as_bytes());
             let mut id = [0u8; 16];
             id.copy_from_slice(&h.finalize()[..16]);
-            let _: Result<(), Refusal> =
+            let recorded: Result<(), Refusal> =
                 self.refuse(s.actor_uid, AuditAction::ScheduleRefused, id, why.clone());
-            self.unfaulted()?;
+            // Any other answer says no record was written.
+            if recorded.as_ref() != Err(why) {
+                return recorded;
+            }
         }
         self.schedule_last.insert(
             s.id.clone(),

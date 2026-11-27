@@ -450,6 +450,10 @@ pub struct Config {
     /// and no later call is refused (the defeat runs of `journal_fault_tests`).
     #[cfg(test)]
     pub(crate) defeat_fail_closed: bool,
+    /// Test-only: every journal write after a start's own first records
+    /// fails, so a test meets a start that cannot write.
+    #[cfg(test)]
+    pub(crate) fail_appends_after_start: bool,
     /// Test-only: a reauthorization reports no phase times.
     #[cfg(test)]
     pub(crate) defeat_phase_stamps: bool,
@@ -601,6 +605,8 @@ impl Config {
             defeat_durable_ack: false,
             #[cfg(test)]
             defeat_fail_closed: false,
+            #[cfg(test)]
+            fail_appends_after_start: false,
             #[cfg(test)]
             defeat_phase_stamps: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
@@ -1027,6 +1033,12 @@ struct Inner {
     /// Records of things that took effect and could not be written, oldest
     /// first. Written after the record of the failure (ADR 0010).
     owed: VecDeque<(Event, Meta)>,
+    /// Reauthorization records written by this process. A failed
+    /// reauthorization that added none still owes the end of its request.
+    reauth_records: u64,
+    /// Test-only: the random source fails for every audit record.
+    #[cfg(test)]
+    fail_random: bool,
     /// A vault write or authentication failed. All vault calls refuse until a
     /// restart verifies the files again.
     vault_poisoned: bool,
@@ -1160,6 +1172,8 @@ struct Replay {
     seen_any: bool,
     /// Newest journaled vault commit: counter and manifest hash.
     vault: Option<(u64, [u8; 32])>,
+    /// The action and detail of every fence step record (ADR 0025).
+    fence_records: Vec<(u8, [u8; 32])>,
     leases: HashMap<[u8; 16], provider_ops::Lease>,
     incidents: BTreeMap<monitor_ops::IncidentKey, monitor_ops::StoredIncident>,
     cursors: BTreeMap<String, CursorRecord>,
@@ -1193,6 +1207,7 @@ impl Replay {
             epochs: Vec::new(),
             seen_any: false,
             vault: None,
+            fence_records: Vec::new(),
             leases: HashMap::new(),
             incidents: BTreeMap::new(),
             cursors: BTreeMap::new(),
@@ -1217,6 +1232,11 @@ impl Replay {
             if let (Ok(rec), Some(cur)) = (AuditRecord::decode(&a.bytes), self.epochs.last_mut()) {
                 cur.records = rec.sequence;
                 cur.head_hash = a.hash();
+                if rec.action == AuditAction::FenceStep as u8
+                    || rec.action == AuditAction::UnfencedActivation as u8
+                {
+                    self.fence_records.push((rec.action, rec.detail));
+                }
             }
         }
         match event {
@@ -1470,6 +1490,9 @@ impl Runtime {
             leases: HashMap::new(),
             journal_fault: false,
             owed: VecDeque::new(),
+            reauth_records: 0,
+            #[cfg(test)]
+            fail_random: false,
             vault_poisoned: false,
             checkpoint_lag: false,
             source_health: HashMap::new(),
@@ -1486,6 +1509,8 @@ impl Runtime {
             signing_audit: Default::default(),
             receipts,
         };
+        #[cfg(test)]
+        inner.fail_appends_if_asked();
         inner.flush_receipt_events(0)?;
         Ok(Runtime {
             history_cache: Mutex::new(None),
@@ -1620,6 +1645,9 @@ impl Runtime {
             leases: replay.leases,
             journal_fault: false,
             owed: VecDeque::new(),
+            reauth_records: 0,
+            #[cfg(test)]
+            fail_random: false,
             vault_poisoned: false,
             checkpoint_lag: has_checkpoint,
             source_health: HashMap::new(),
@@ -1636,12 +1664,17 @@ impl Runtime {
             fence,
             signing_audit: Default::default(),
         };
+        #[cfg(test)]
+        inner.fail_appends_if_asked();
         inner.flush_receipt_events(0)?;
         // The earlier life failed to write or fsync its journal and could not
         // record that. Recorded before anything is answered.
         if inner.journal_fault_marker().exists() {
             inner.audit_journal_fault()?;
         }
+        // The earlier life may have ended before it recorded a step that
+        // `fence.log` holds. Recorded before anything is answered.
+        inner.record_logged_fence_steps(std::mem::take(&mut replay.fence_records))?;
         let mut invalidated = Vec::new();
         if reconcile {
             let ids: Vec<[u8; 16]> = inner
@@ -1841,6 +1874,21 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn journal_fail_appends(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.inner.lock().unwrap().journal.fail_appends)
+    }
+
+    /// Test-only: `n` more journal writes succeed, then every one fails.
+    #[cfg(test)]
+    pub(crate) fn journal_appends_left(&self, n: u64) {
+        let g = self.inner.lock().unwrap();
+        g.journal
+            .appends_left
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: the random source of the audit record IDs fails.
+    #[cfg(test)]
+    pub(crate) fn fail_random(&self, on: bool) {
+        self.inner.lock().unwrap().fail_random = on;
     }
 
     /// Test-only: makes every journal fsync fail.
@@ -2434,6 +2482,24 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
 }
 
 impl Inner {
+    #[cfg(test)]
+    fn fail_appends_if_asked(&self) {
+        if self.cfg.fail_appends_after_start {
+            self.journal
+                .fail_appends
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The ID of a new audit record, from the random source.
+    fn event_id(&self) -> Result<[u8; 16], Refusal> {
+        #[cfg(test)]
+        if self.fail_random {
+            return Err(Refusal::Unavailable);
+        }
+        random16()
+    }
+
     /// Makes every record written so far durable. After a failed fsync the
     /// state holds records that may not be, so the runtime stops: nothing is
     /// granted, and the clean-shutdown marker is refused, so the restart
@@ -2762,7 +2828,7 @@ impl Inner {
                     stream_epoch: self.audit.epoch,
                     sequence: self.audit.seq + 1,
                     prev_hash: self.audit.head,
-                    event_id: random16()?,
+                    event_id: self.event_id()?,
                     time,
                     principal_uid: m.uid,
                     action: m.action as u8,
@@ -2794,6 +2860,9 @@ impl Inner {
             if let Some(r) = self.receipts.as_mut() {
                 r.note(s, self.audit.seq, time);
             }
+        }
+        if meta.is_some_and(|m| m.action as u8 == AuditAction::ProxyReauth as u8) {
+            self.reauth_records += 1;
         }
         self.high_water = self.high_water.max(time);
         Ok(())

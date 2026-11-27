@@ -153,7 +153,7 @@ impl Inner {
 
     /// Logs the entry `path` that could not be opened, and writes one 115
     /// record for it, once per path in this process.
-    fn note_unreadable(&mut self, uid: u32, path: &str) {
+    pub(super) fn note_unreadable(&mut self, uid: u32, path: &str) {
         if !self.signing_audit.unreadable.insert(path.to_string()) {
             return;
         }
@@ -319,6 +319,15 @@ impl Inner {
                     w.suppressed = 0;
                 }
             }
+        }
+    }
+
+    /// Gives back the slot of a refusal record that was not written.
+    fn refund_refusal_slot(&mut self, uid: u32) {
+        let a = &mut self.signing_audit;
+        a.all_written = a.all_written.saturating_sub(1);
+        if let Some(w) = a.uids.get_mut(&uid) {
+            w.written = w.written.saturating_sub(1);
         }
     }
 
@@ -573,6 +582,9 @@ impl ReleaseAudit for Runtime {
                 key.unwrap_or([0; 16]),
                 manifest,
             );
+            if wrote.is_err() {
+                g.refund_refusal_slot(uid);
+            }
             g.recorded(wrote)
                 .map_err(|r| AuditRefused::Runtime(r.code()))?;
         }

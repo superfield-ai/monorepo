@@ -1555,3 +1555,6 @@ fn defeat_run_without_the_audit_requirement_a_request_is_authorized_unrecorded()
     assert!(r.is_ok(), "the unsafe variant authorizes with no audit");
     assert_eq!(events, 0, "and no use-intent exists");
 }
+
+#[path = "proxy_end_tests.rs"]
+mod proxy_end;

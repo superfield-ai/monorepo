@@ -2492,3 +2492,11 @@ fn defeat_run_without_phase_stamps_the_sync_time_is_missing() {
     let line = line.expect("the call itself took over a second");
     assert!(line.contains("sync_ms=0"), "{line}");
 }
+
+/// ADR 0010: core's journal fault clears when the journal writes again, so the
+/// broker retries it inside the window.
+#[test]
+fn a_journal_fault_is_a_transient_reauthorization_miss() {
+    let code = crate::runtime::Refusal::JournalFault.code();
+    assert!(transient(Declined::Refused(code)));
+}
