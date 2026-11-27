@@ -10,8 +10,8 @@
 //! Under io load (feature `fastenv-record-profile-disk-check-under-load`, "The limits case on a busy
 //! disk" in `service-seam.md`). With `FASTENV_IO_LOAD=1` as well, `scripts/io-pressure-load.sh` holds
 //! the host's io pressure at a median of 50 percent `full` or more while `record-profile` runs, five
-//! times (`FASTENV_IO_LOAD_RUNS`). In each run the limits case passes, or its failure names the io
-//! pressure. Every run is made and printed before any is judged. It writes about 16 GiB at a time under
+//! times (`FASTENV_IO_LOAD_RUNS`). In each run the limits case and the inventory case each pass, or
+//! their failure names the io pressure. Every run is made and printed before any is judged. It writes about 16 GiB at a time under
 //! `$HOME/tmp` and removes it.
 
 use std::path::{Path, PathBuf};
@@ -115,6 +115,9 @@ fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serv
 }
 
 const LIMITS: &str = "limits-oom-cpu-pids-and-observed-disk";
+const INVENTORIES: &str = "recovery-process-mount-pin-and-credential-inventories";
+/// The cases the load run judges.
+const JUDGED: [&str; 2] = [LIMITS, INVENTORIES];
 
 /// The `full` io pressure the load must reach, in percent.
 const LOADED: f64 = 50.0;
@@ -158,20 +161,24 @@ impl Drop for Load {
     }
 }
 
-/// The recorded run's limits case, and whether it meets the criterion: a pass, or a failure that names
+/// The recorded run's case `id`, and whether it meets the criterion: a pass, or a failure that names
 /// the io pressure.
-fn limits_outcome(run: &NativeRun) -> (String, bool) {
-    match &run.report.result(LIMITS).expect("the limits case").outcome {
+fn judged(run: &NativeRun, id: &str) -> (String, bool) {
+    match &run.report.result(id).expect("a judged case").outcome {
         o @ Outcome::Asserted { .. } => (format!("{o:?}"), true),
-        o @ Outcome::Failed { reason } => (format!("{o:?}"), reason.contains("io pressure")),
+        o @ Outcome::Failed { reason } => (
+            format!("{o:?}"),
+            reason.contains("host io pressure at the failure"),
+        ),
         o => (format!("{o:?}"), false),
     }
 }
 
 #[test]
-fn grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_io_pressure() {
+fn grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases_or_names_the_io_pressure(
+) {
     let name =
-        "grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_io_pressure";
+        "grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases_or_names_the_io_pressure";
     let set = |k: &str| std::env::var(k).as_deref() == Ok("1");
     if !set("FASTENV_HOST_GRANT") || !set("FASTENV_IO_LOAD") {
         eprintln!(
@@ -227,28 +234,31 @@ fn grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_i
         };
         let recorded: NativeRun =
             serde_json::from_slice(&std::fs::read(evidence).expect("the recorded run")).unwrap();
-        let (outcome, met) = limits_outcome(&recorded);
         // The other cases are not judged here. One that failed under the load is named.
         for c in &recorded.report.results {
             if let Outcome::Failed { reason } = &c.outcome {
-                if c.id != LIMITS {
+                if !JUDGED.contains(&c.id.as_str()) {
                     println!("run {run}: another case failed, {}: {reason}", c.id);
                 }
             }
         }
         println!(
             "run {run} of {runs}: {} s, full io pressure avg10 min {low} median {median} max {high}, \
-             record-profile {}, {LIMITS}: {outcome}",
+             record-profile {}",
             began.elapsed().as_secs(),
             o.status
         );
+        for id in JUDGED {
+            let (outcome, met) = judged(&recorded, id);
+            println!("run {run} of {runs}: {id}: {outcome}");
+            if !met {
+                unmet.push(format!("run {run}: {id}: {outcome}"));
+            }
+        }
         if median < LOADED {
             unmet.push(format!(
                 "run {run}: the median full io pressure was {median}%, under {LOADED}%"
             ));
-        }
-        if !met {
-            unmet.push(format!("run {run}: {outcome}"));
         }
     }
     assert!(unmet.is_empty(), "{}", unmet.join("\n"));
