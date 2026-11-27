@@ -299,6 +299,24 @@ fn the_socket_mode_is_0600_or_0660_for_a_named_group() {
     assert_eq!(mode(&sock), 0o600);
 }
 
+/// A rule that lets `uid` release `/db/role` over the socket.
+fn release_rule(uid: u32) -> crate::policy::Rule {
+    crate::policy::Rule {
+        id: "r".into(),
+        kind: crate::policy::RuleKind::Allow,
+        selectors: crate::policy::Selectors {
+            actions: BTreeSet::from([crate::policy::Action::Release]),
+            uids: BTreeSet::from([uid]),
+            paths: BTreeSet::from(["/db/role".to_string()]),
+            tiers: BTreeSet::from([0]),
+        },
+        constraints: crate::policy::Constraints {
+            delivery_modes: Some(BTreeSet::from([crate::policy::DeliveryMode::SocketRelease])),
+            ..Default::default()
+        },
+    }
+}
+
 /// Core with a pinned seal service, then an impostor takes the path.
 #[test]
 fn core_refuses_and_audits_a_service_that_is_replaced() {
@@ -319,20 +337,7 @@ fn core_refuses_and_audits_a_service_that_is_replaced() {
         key: Some(pinned),
     };
     let rt = Runtime::bootstrap(cfg).unwrap();
-    let rule = crate::policy::Rule {
-        id: "r".into(),
-        kind: crate::policy::RuleKind::Allow,
-        selectors: crate::policy::Selectors {
-            actions: BTreeSet::from([crate::policy::Action::Release]),
-            uids: BTreeSet::from([APP]),
-            paths: BTreeSet::from(["/db/role".to_string()]),
-            tiers: BTreeSet::from([0]),
-        },
-        constraints: crate::policy::Constraints {
-            delivery_modes: Some(BTreeSet::from([crate::policy::DeliveryMode::SocketRelease])),
-            ..Default::default()
-        },
-    };
+    let rule = release_rule(APP);
     let mut pol = crate::policy::tests::policy(vec![rule]);
     pol.store_id = STORE;
     pol.policy_epoch = 1;
@@ -369,6 +374,64 @@ fn core_refuses_and_audits_a_service_that_is_replaced() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].principal_uid, APP);
     assert_eq!(refused[0].outcome, crate::audit::OUTCOME_DENIED_BASE + 42);
+}
+
+/// ADR 0010 and ADR 0038: with the journal failing, a release and the key
+/// load that meet a replaced service are `JournalFault`, and the refusal's
+/// record is owed.
+#[test]
+fn a_replaced_service_met_under_a_journal_fault_is_journal_fault_and_owed() {
+    for load_keys in [false, true] {
+        let root = private_dir(if load_keys { "jk" } else { "jr" });
+        let sock = root.path().join("s.sock");
+        let (handle, pinned) = real(&root.path().join("svc"), &sock);
+        let store = root.path().join("store");
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        const ADMIN: u32 = 2;
+        const APP: u32 = 1000;
+        let mut cfg = Config::new(&store, STORE);
+        cfg.admins = BTreeSet::from([ADMIN]);
+        cfg.seal_service = Some(sock.clone());
+        cfg.seal_peer = SealPeer {
+            uid: me(),
+            key: Some(pinned),
+        };
+        let rt = Runtime::bootstrap(cfg).unwrap();
+        let mut pol = crate::policy::tests::policy(vec![release_rule(APP)]);
+        pol.store_id = STORE;
+        pol.policy_epoch = 1;
+        rt.apply_policy(ADMIN, &pol.encode()).unwrap();
+        rt.init_vault(ADMIN).unwrap();
+        let pw = Zeroizing::new(b"SYNTHETIC-PASSWORD-seal-peer".to_vec());
+        rt.store_static_secret(ADMIN, APP, "/db/role", pw).unwrap();
+        let keys = crate::keys::KeyStore::default();
+        rt.signing_key_create(ADMIN, APP, "release", 1, &keys)
+            .unwrap();
+        handle.stop();
+        let _fake = Impostor::bind(&root.path().join("fake"), &sock);
+        let got = if load_keys {
+            rt.journal_appends_left(0);
+            rt.load_signing_keys(&keys).err()
+        } else {
+            // The release's own record is written, and the refusal's is not.
+            rt.journal_appends_left(1);
+            rt.release_static_secret(APP, "/db/role").err()
+        };
+        assert_eq!(got, Some(Refusal::JournalFault), "load keys {load_keys}");
+        rt.journal_appends_left(u64::MAX);
+        rt.require_recorded().unwrap();
+        let mut refused = 0;
+        crate::journal::replay_readonly(&store.join("journal.log"), |_, a| {
+            if let Some(sa) = a {
+                let r = crate::audit::AuditRecord::decode(&sa.bytes).unwrap();
+                refused += usize::from(r.action == crate::audit::Action::SealServiceRefused as u8);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(refused, 1, "load keys {load_keys}");
+    }
 }
 
 #[cfg(feature = "test-defeat-seal-peer-check")]

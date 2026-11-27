@@ -178,6 +178,7 @@ impl Runtime {
                             path: c.path.to_string(),
                             kind: GateKind::Postgres,
                             window_end: auth.expires_at,
+                            failed: None,
                         },
                     );
                     Ok(DbGrant {
@@ -250,6 +251,15 @@ impl Runtime {
             }
         };
         let lock_wait = started.elapsed();
+        let mut g = g;
+        let only = Some(GateKind::Postgres);
+        if let Err(r) = g.reauth_journal_gate(broker_uid, session_id, connection_hash, only) {
+            let phases = ReauthPhases {
+                lock_wait,
+                ..ReauthPhases::default()
+            };
+            return (Err(r), phases);
+        }
         #[cfg(test)]
         let defeat_stamps = g.cfg.defeat_phase_stamps;
         let (out, checks, sync) = self.deferred_phased(g, |g| {

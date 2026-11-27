@@ -1163,6 +1163,9 @@ pub struct Journal {
     pub torn_tail: u64,
     #[cfg(test)]
     pub(crate) fail_appends: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: how many more writes succeed before every one fails.
+    #[cfg(test)]
+    pub(crate) appends_left: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Test-only: milliseconds each append waits before it writes, as a slow
     /// disk's fsync does.
     #[cfg(test)]
@@ -1251,6 +1254,11 @@ impl Durability {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Synced> {
         self.synced.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(feature = "test-journal-group-hooks")]
+    fn appends_fail_by_hook(&self) -> bool {
+        self.hooks.appends_fail()
     }
 
     /// The end of the last record written.
@@ -1511,6 +1519,8 @@ impl Journal {
             #[cfg(test)]
             fail_appends: Default::default(),
             #[cfg(test)]
+            appends_left: std::sync::Arc::new(u64::MAX.into()),
+            #[cfg(test)]
             append_delay_ms: Default::default(),
         })
     }
@@ -1590,6 +1600,25 @@ impl Journal {
         if self.fail_appends.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(JournalError::Io(io::Error::other(
                 "injected journal write failure",
+            )));
+        }
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            match self.appends_left.load(SeqCst) {
+                0 => {
+                    return Err(JournalError::Io(io::Error::other(
+                        "injected journal write failure",
+                    )))
+                }
+                u64::MAX => {}
+                n => self.appends_left.store(n - 1, SeqCst),
+            }
+        }
+        #[cfg(feature = "test-journal-group-hooks")]
+        if self.durability.appends_fail_by_hook() {
+            return Err(JournalError::Io(io::Error::other(
+                "test hook: journal write failure",
             )));
         }
         let payload = encode_payload(event, audit);

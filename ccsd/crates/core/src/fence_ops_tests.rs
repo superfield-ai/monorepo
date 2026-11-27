@@ -503,3 +503,128 @@ fn a_fence_step_the_journal_cannot_record_is_recorded_before_anything_is_shown()
     // The failure's record and one for each of the four item 1 parts, at least.
     assert!(rt.verify_audit().unwrap() >= before + 5);
 }
+
+/// ADR 0025 decision 7: a step `fence.log` holds, whose record a process never
+/// wrote, is recorded once by the next start.
+#[test]
+fn every_step_fence_log_holds_is_recorded_once_by_the_next_start() {
+    let cfg = || setup(Profile::Development, FencingMode::Infrastructure);
+    for unfenced in [false, true] {
+        let (e, rt) = restored(Some(cfg()));
+        rt.fence_submit(ADMIN, FenceStep::Item1With(&Fake)).unwrap();
+        let v = rt.fence_view(ADMIN).unwrap();
+        let record = Exception {
+            subject: subject(&v),
+            signed_at: e.now(),
+            not_after: e.now() + 600,
+            end_condition: "until host A is rebuilt".into(),
+        };
+        let exception = crate::fencing::SignedException {
+            signatures: ops()
+                .iter()
+                .take(2)
+                .map(|s| s.sign_exception(&record))
+                .collect(),
+            record,
+        };
+        if !unfenced {
+            rt.fence_submit(ADMIN, FenceStep::Infrastructure(&term(&e, &v)))
+                .unwrap();
+        }
+        rt.journal_fail_appends().store(true, Ordering::SeqCst);
+        let step = if unfenced {
+            FenceStep::Unfenced(&exception)
+        } else {
+            FenceStep::Activate
+        };
+        assert_eq!(
+            rt.fence_submit(ADMIN, step).err(),
+            Some(Refusal::JournalFault)
+        );
+        drop(rt);
+        for start in 0..2 {
+            let (rt, _) = Runtime::open(e.cfg(Some(cfg()))).unwrap();
+            let g = rt.inner.lock().unwrap();
+            let logged = g.fence.as_ref().unwrap().logged_events().to_vec();
+            drop(g);
+            // requested, fenced, four item 1 parts, then two steps of the last
+            // call, with the evidence before them when not unfenced.
+            assert_eq!(logged.len(), if unfenced { 8 } else { 9 });
+            for event in logged {
+                let (action, outcome, detail) = event.audit_parts();
+                let mut found = 0;
+                crate::journal::replay_readonly(&e.dir.path().join("journal.log"), |_, a| {
+                    if let Some(a) = a {
+                        let r = AuditRecord::decode(&a.bytes).unwrap();
+                        if (r.action, r.outcome, r.detail) == (action as u8, outcome, detail) {
+                            found += 1;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(found, 1, "{event:?}, unfenced {unfenced}, start {start}");
+            }
+            rt.verify_audit().unwrap();
+        }
+    }
+}
+
+/// ADR 0010: a rejected carrier that cannot be recorded is `JournalFault`, and
+/// its record is owed.
+#[test]
+fn a_rejection_the_journal_cannot_record_is_journal_fault() {
+    let (e, rt) = restored(Some(setup(Profile::Hardened, FencingMode::Infrastructure)));
+    rt.fence_submit(ADMIN, FenceStep::Item1With(&Fake)).unwrap();
+    let v = rt.fence_view(ADMIN).unwrap();
+    rt.fence_submit(ADMIN, FenceStep::Infrastructure(&term(&e, &v)))
+        .unwrap();
+    rt.fence_submit(ADMIN, FenceStep::Activate).unwrap();
+    let before = rt.verify_audit().unwrap();
+    let fail = rt.journal_fail_appends();
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.admit_incarnation(ADMIN, Carrier::Lease, 1),
+        Err(Refusal::JournalFault)
+    );
+    fail.store(false, Ordering::SeqCst);
+    rt.fence_view(ADMIN).unwrap();
+    // The failure's record and the rejection's.
+    assert_eq!(rt.verify_audit().unwrap(), before + 2);
+}
+
+/// ADR 0010: a start that cannot write the record of a logged step does not
+/// open, and a later start writes it.
+#[test]
+fn a_start_that_cannot_record_a_logged_fence_step_does_not_open() {
+    let cfg = || setup(Profile::Hardened, FencingMode::Infrastructure);
+    let (e, rt) = restored(Some(cfg()));
+    rt.journal_fail_appends().store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.fence_submit(ADMIN, FenceStep::Item1With(&Fake)).err(),
+        Some(Refusal::JournalFault)
+    );
+    drop(rt);
+    // Without the marker the start's first owed write is the replay.
+    std::fs::remove_file(e.dir.path().join("journal.fault")).unwrap();
+    let mut failing = e.cfg(Some(cfg()));
+    failing.fail_appends_after_start = true;
+    assert_eq!(Runtime::open(failing).err(), Some(Refusal::JournalFault));
+    let part = crate::fencing::FenceEvent::Step { tag: 8 };
+    let (action, _, detail) = part.audit_parts();
+    let recorded = || {
+        let mut found = 0;
+        crate::journal::replay_readonly(&e.dir.path().join("journal.log"), |_, a| {
+            if let Some(a) = a {
+                let r = AuditRecord::decode(&a.bytes).unwrap();
+                found += usize::from((r.action, r.detail) == (action as u8, detail));
+            }
+            Ok(())
+        })
+        .unwrap();
+        found
+    };
+    assert_eq!(recorded(), 0);
+    Runtime::open(e.cfg(Some(cfg()))).unwrap();
+    assert_eq!(recorded(), 1);
+}

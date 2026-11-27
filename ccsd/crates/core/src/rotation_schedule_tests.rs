@@ -757,3 +757,58 @@ fn a_tick_s_refusal_the_journal_cannot_record_is_not_reported() {
     );
     assert_eq!(schedule_audits(&e).len(), 1);
 }
+
+/// ADR 0010: a tick whose step cannot be written is `JournalFault`, and a
+/// later tick takes the step.
+#[test]
+fn a_tick_s_step_the_journal_cannot_record_ends_the_tick_by_name() {
+    let e = env();
+    let rt = stocked_with(cfg_with(&e, vec![sched(KEY, 1)]), &e);
+    at(&e, ANCHOR);
+    let fail = rt.journal_fail_appends();
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.scheduled_rotation_tick().err(),
+        Some(Refusal::JournalFault)
+    );
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(views(&rt)[0].last, None);
+    assert!(jobs(&rt).is_empty());
+    started(tick(&rt));
+}
+
+/// A failed random source leaves a tick's refusal without a record, so the
+/// tick does not remember it and a later tick records it.
+#[test]
+fn a_refusal_the_random_source_leaves_unrecorded_is_not_remembered() {
+    let e = env();
+    let rt = stocked_with(cfg_with(&e, vec![sched("/app/noadapter", 1)]), &e);
+    at(&e, ANCHOR);
+    rt.fail_random(true);
+    assert_eq!(
+        rt.scheduled_rotation_tick().err(),
+        Some(Refusal::Unavailable)
+    );
+    rt.fail_random(false);
+    assert_eq!(views(&rt)[0].last, None);
+    assert!(schedule_audits(&e).is_empty());
+    assert_eq!(
+        tick(&rt),
+        Err(Refusal::Schedule(ScheduleFault::UnsupportedAdapter))
+    );
+    assert_eq!(schedule_audits(&e).len(), 1);
+}
+
+/// The same for a step's own refusal: its failed record reads as
+/// `Unavailable`, which the tick returns and does not remember.
+#[test]
+fn a_step_refusal_the_random_source_leaves_unrecorded_is_not_remembered() {
+    let e = env();
+    let rt = stocked_with(cfg_with(&e, vec![sched(KEY, 1)]), &e);
+    rt.deny(RESPONDER, Scope::Principal(ADMIN)).ok();
+    at(&e, ANCHOR);
+    rt.fail_random(true);
+    assert_eq!(tick(&rt), Err(Refusal::Unavailable));
+    rt.fail_random(false);
+    assert_eq!(views(&rt)[0].last, None);
+}

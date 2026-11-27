@@ -544,3 +544,12 @@ fn open_config_for_test(s: StoreArgs) -> RuntimeConfig {
     fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
     cfg
 }
+
+/// ADR 0010: a start that cannot write its journal says so in words.
+#[test]
+fn a_start_stopped_by_a_journal_fault_names_the_files() {
+    use ccsd_core::runtime::Refusal;
+    let named = start::refusal_name(&Refusal::JournalFault);
+    assert_eq!(named, start::refusal_name(&Refusal::Unavailable));
+    assert!(named.contains("journal"), "{named}");
+}

@@ -291,3 +291,41 @@ fn an_unlink_failure_on_the_software_kek_path_is_reported_and_retried() {
     assert!(!kek_dir.join(KEK_FILE).exists());
     tgt.migrate_activate(ADMIN, &receipt).unwrap();
 }
+
+/// ADR 0010: an erase that did not finish and cannot be recorded is
+/// `JournalFault` at both calls, and each record is owed.
+#[test]
+fn an_unfinished_erase_the_journal_cannot_record_is_journal_fault_and_owed() {
+    let e = env("erj-");
+    let src = stocked(&e);
+    let t = target();
+    let (_tgt, act) = received(&src, &t);
+    let kek_dir = e.store().join("kek");
+    fs::set_permissions(&kek_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    // The erase itself is journaled, and its unfinished record is not.
+    src.journal_appends_left(1);
+    assert_eq!(src.migrate_erase(ADMIN, &act), Err(Refusal::JournalFault));
+    // The journal writes again: the owed record is written first.
+    src.journal_appends_left(u64::MAX);
+    src.require_recorded().unwrap();
+    assert_eq!(
+        erase_outcomes(&e.cfg()),
+        vec![OUTCOME_ALLOWED_DEVELOPMENT_RESET, OUTCOME_ERASE_INCOMPLETE]
+    );
+    src.journal_appends_left(0);
+    assert_eq!(
+        src.migrate_erase_receipt(ADMIN, &act),
+        Err(Refusal::JournalFault)
+    );
+    src.journal_appends_left(u64::MAX);
+    src.require_recorded().unwrap();
+    assert_eq!(
+        erase_outcomes(&e.cfg()),
+        vec![
+            OUTCOME_ALLOWED_DEVELOPMENT_RESET,
+            OUTCOME_ERASE_INCOMPLETE,
+            OUTCOME_ERASE_INCOMPLETE
+        ]
+    );
+    fs::set_permissions(&kek_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}

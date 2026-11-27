@@ -67,7 +67,7 @@ pub enum Outcome {
 
 /// Whether a renewal refusal may clear by itself. Every other refusal lapses
 /// the session, so the list is the short one.
-fn transient(f: &UseFault) -> bool {
+pub(crate) fn transient(f: &UseFault) -> bool {
     matches!(
         f,
         UseFault::Stale

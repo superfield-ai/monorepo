@@ -184,6 +184,35 @@ impl Inner {
         wrote
     }
 
+    /// At start: writes the record of every step `fence.log` holds that the
+    /// journal lacks (ADR 0025 decision 7), as principal 0. `journaled` is the
+    /// action and detail of each fence step record of the journal.
+    pub(super) fn record_logged_fence_steps(
+        &mut self,
+        mut journaled: Vec<(u8, [u8; 32])>,
+    ) -> Result<(), Refusal> {
+        let Some(f) = self.fence.as_ref() else {
+            return Ok(());
+        };
+        #[cfg(feature = "test-journal-group-hooks")]
+        if crate::journal_hooks::fence_replay_off() {
+            return Ok(());
+        }
+        for e in f.logged_events().to_vec() {
+            let (action, outcome, detail) = e.audit_parts();
+            let wanted = (action as u8, detail);
+            if let Some(i) = journaled.iter().position(|r| *r == wanted) {
+                journaled.swap_remove(i);
+                continue;
+            }
+            let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+            let t = (self.cfg.clock)().max(self.high_water);
+            let meta = Meta::new(0, action, [0; 16], epoch, outcome).with_detail(detail);
+            self.audit(Event::AuditOnly { time: t }, meta)?;
+        }
+        Ok(())
+    }
+
     /// Whether the store may take something that carries `incarnation`.
     /// Without a fence, every incarnation check stays where it was.
     pub(super) fn admit_incarnation(
