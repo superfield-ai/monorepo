@@ -332,7 +332,7 @@ The v2 runtime supervision engine (`flowd-v2-runtime-supervision`, `docs/flowd-t
   - `MAX_CONCURRENT_CONTROL = 50`: dedicated semaphore capacity for small authenticated read and cancel operations (`GetServerInfo`, `CancelExecution`, `RenewExecutionLease`, session management). Small control operations are isolated from build workloads and cannot be starved.
   - `MAX_CONCURRENT_WATCHERS = 100`: dedicated streaming capacity for concurrent event watchers.
 - **Latency and timing budgets**:
-  - **Daemon startup and self-check budget**: `<= 2.0s`. Ensures fast daemon restart, crash recovery, and socket re-binding.
+  - **Daemon startup and self-check budget**: `<= 2.0s`, on a host whose docker daemon answers promptly. Ensures fast daemon restart, crash recovery, and socket re-binding. On the developer host (16 cpus) on 27 November 2026, five starts at a load near 12 each completed in 0.11s to 0.12s, and five starts made by a `forgectl` command in 0.11s to 0.16s (`flowd-respawn-and-start-budget`). About three quarters of a start is serial `docker` command round trips, so a loaded host stretches it: of 158 earlier starts in that host's spawn log the median was 0.28s, one in ten took over 2.0s, and the longest took 20.6s. The budget is therefore not a bound a client may wait on; §9.2.1 gives that bound.
   - **Connection and TLS handshake budget**: `<= 1.0s`. Bounds handshake duration and prevents client hangs under degraded network conditions.
   - **Control latency under heavy build load**: `<= 50ms`. Achieved by isolating control semaphore capacity from build execution and delegating all synchronous runtime backend calls to `tokio::task::spawn_blocking`, ensuring the async network event loop is never blocked.
   - **Watchdog termination grace period**: `5.0s`. The independent watchdog (§4.2) issues graceful termination (`docker stop -t 5`) followed by immediate hard termination (`docker kill`, `docker rm -f`) after 5.0 seconds, allowing processes to flush diagnostics while guaranteeing prompt resource reclamation.
@@ -1177,6 +1177,34 @@ and writes and commits nothing. `--image <name@sha256:digest>` supplies one,
 which it writes to `ci.image`. An operator layer that already sets
 `sandbox.image` needs no flag. A Melt app copies its tag's image from
 `melt/docs/design/consumer-ci.md`. `consumer-melt-ci-image` added this.
+
+### 9.2.1 How a stopped flowd comes back (`flowd-respawn-and-start-budget`)
+
+A host with no unit needs no one to start flowd again. A command that is about
+to send flowd a request over the v1 socket, and finds nothing answering, starts
+it ([`lazy-spawn.md`](lazy-spawn.md)):
+
+1. The binary is `$FLOWD_BIN`, else `flowd` on `PATH`: the installed release,
+   never a cargo build.
+2. The config is `$FLOWD_CONFIG`, else the user `config.yaml` (§5.0). flowd is
+   started only when that config names the socket the command asked for.
+3. The command waits up to 30s for the socket (`$FLOWD_SPAWN_TIMEOUT_SECS`
+   changes it), then sends its request. A daemon that exits first is reported at
+   once. A refusal names the spawn log, `<socket>.spawn.log`.
+
+These commands start it: the confined CI steps of `run-ci`, `sync-all`,
+`ci-exec` (one step or a job workflow) and `ci-worker`; the gate commands (§7),
+such as `merge-feature`; `registry sync`; `ci cancel`; the ledger adoption that
+`sync-branch`, `check-merge-ready` and `merge-feature` run; `show --full` and
+`show-plan` when the project declares a scheduled or tag profile; and `workctl`'s confined steps and
+its dry run.
+
+These start nothing, so a stopped flowd stays stopped after them: `peers`,
+`next`, and any other command that only reads or edits the plan; the claim
+commands, which only ask a running daemon whether it is stale; `workctl status`
+and `flowd grants list`, which report on a running daemon. A node that names
+`flowd.endpoint` never starts a daemon, and neither does an isolated or external
+profile (`$FLOWD_PROFILE`).
 
 ### 9.3 Trust rotation (`trust-rotation`)
 

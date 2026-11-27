@@ -59,7 +59,9 @@ flowd adopts the same shape:
   immediately refuse (`daemon.md` §4's fixed refusal). It resolves a
   `flowd` binary (§3 below), spawns it detached with `--config` pointed at
   the same config the caller would have used, polls for the socket to
-  become connectable up to a short bounded window, and only then either
+  become connectable up to a bounded window (30s by default,
+  [`daemon.md`](daemon.md) §9.2.1, which also lists the commands that start
+  flowd), and only then either
   proceeds with the connection or falls through to the existing fixed
   refusal — unchanged in wording, since "flowd could not be reached, even
   after trying to start it" is still exactly the operator-actionable
