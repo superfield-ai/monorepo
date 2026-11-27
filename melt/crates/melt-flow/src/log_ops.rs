@@ -15,6 +15,11 @@
 //!
 //! `flow.log.replay` answers every stored record in order, with the digest the execution began with.
 //!
+//! Every error answer of both ops is `{"error": code, "message": text, "request_id": id}` and nothing else, as the
+//! queue API's own are. The code and the text are constants of this module, so no database, seal, vault or parser
+//! error text can reach a caller. An underlying error, or the detail of a refusal, goes to the server log (standard
+//! error) only, on one line that starts `melt-flow: request <id>:` with the answer's request id.
+//!
 //! A step reply is never stored in the clear. `register` takes the product's [`ReplyProtection`]: each
 //! `step_finished` record is sealed before insert and opened on replay (and before the `seq_conflict` comparison),
 //! so the worker sends and receives plain `encode_line` text. See `reply_protection` for the stored format.
@@ -26,6 +31,7 @@ use forge_flow_model::event_log::{decode_line, LogRecord};
 use melt_pg::escape::quote_ident;
 use melt_pg::{Connection, PgError, Pool};
 use melt_queue::api::{AppOpCall, AppOpError, WorkerApiHandler};
+use melt_quic::TraceContext;
 use serde_json::{json, Value};
 
 use crate::log_store::{OP_APPEND, OP_REPLAY};
@@ -77,48 +83,86 @@ pub fn register(
 }
 
 /// Why an op answered other than `200`.
-enum Refusal {
-    Status(u16, &'static str, String),
-    Pg(PgError),
+struct Refusal {
+    status: u16,
+    code: &'static str,
+    /// The whole text the caller reads. It is `&'static str`, so no error text can be put in it.
+    message: &'static str,
+    /// The underlying error, or what varied in this refusal. It goes to the server log only.
+    cause: Option<String>,
+}
+
+impl Refusal {
+    fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+        Refusal {
+            status,
+            code,
+            message,
+            cause: None,
+        }
+    }
+
+    fn because(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
+        self
+    }
 }
 
 impl From<PgError> for Refusal {
     fn from(e: PgError) -> Self {
-        Refusal::Pg(e)
+        Refusal::new(
+            500,
+            "store_failed",
+            "the event log is unavailable, retry later",
+        )
+        .because(e.to_string())
     }
 }
 
 impl From<SealError> for Refusal {
     fn from(e: SealError) -> Self {
-        Refusal::Status(500, "reply_protection_failed", e.to_string())
+        Refusal::new(
+            500,
+            "reply_protection_failed",
+            "a step reply could not be sealed or opened",
+        )
+        .because(e.to_string())
     }
 }
 
 fn answer(r: Result<Value, Refusal>) -> (u16, Value) {
-    match r {
-        Ok(v) => (200, v),
-        Err(Refusal::Status(status, code, message)) => {
-            (status, json!({ "error": code, "message": message }))
-        }
-        Err(Refusal::Pg(e)) => (
-            500,
-            json!({ "error": "store_failed", "message": e.to_string() }),
-        ),
+    let refusal = match r {
+        Ok(v) => return (200, v),
+        Err(refusal) => refusal,
+    };
+    let Refusal {
+        status,
+        code,
+        message,
+        cause,
+    } = refusal;
+    // 32 random hex characters chosen by the server, as for the queue API's own error answers.
+    let request_id = TraceContext::new_root().trace_id;
+    if let Some(cause) = cause {
+        // The cause is escaped, so text it quotes from a caller cannot start a second log line.
+        eprintln!("melt-flow: request {request_id}: {status} {code}: {cause:?}");
     }
+    (
+        status,
+        json!({ "error": code, "message": message, "request_id": request_id }),
+    )
 }
 
-fn bad(message: impl Into<String>) -> Refusal {
-    Refusal::Status(400, "invalid", message.into())
-}
-
-fn text_of<'a>(v: &'a Value, key: &str) -> Result<&'a str, Refusal> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad(format!("{key} must be text")))
+fn bad(message: &'static str) -> Refusal {
+    Refusal::new(400, "invalid", message)
 }
 
 fn append(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Value, Refusal> {
-    let digest = text_of(&call.body, "flow_digest")?;
+    let digest = call
+        .body
+        .get("flow_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("flow_digest must be text"))?;
     let mut incoming = Vec::new();
     for line in call
         .body
@@ -127,7 +171,9 @@ fn append(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Va
         .ok_or_else(|| bad("records must be a list"))?
     {
         let text = line.as_str().ok_or_else(|| bad("a record must be text"))?;
-        let record = decode_line(text).map_err(|e| bad(format!("a record: {e:?}")))?;
+        let record = decode_line(text).map_err(|e| {
+            bad("a record is not a line of the event log").because(format!("{e:?}"))
+        })?;
         incoming.push((text, record));
     }
     let tenant = call.binding.tenant.as_str();
@@ -142,10 +188,10 @@ fn append(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Va
         )?;
         if let Some(row) = held.rows.first() {
             if row[0].as_deref() != Some(digest) {
-                return Err(Refusal::Status(
+                return Err(Refusal::new(
                     409,
                     "flow_digest_mismatch",
-                    "the execution began with another flow".into(),
+                    "the execution began with another flow",
                 ));
             }
         }
@@ -167,14 +213,19 @@ fn append(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Va
                     &[Some(tenant), Some(execution), Some(&seq)],
                 )?;
                 let stored = existing.rows[0][0].as_deref().unwrap_or_default();
-                let same = decode_line(&replies.open(tenant, execution, stored)?)
-                    .is_ok_and(|have: LogRecord| &have == record);
-                if !same {
-                    return Err(Refusal::Status(
+                let have: Result<LogRecord, _> =
+                    decode_line(&replies.open(tenant, execution, stored)?);
+                if !have.as_ref().is_ok_and(|have| have == record) {
+                    let why = match have {
+                        Ok(_) => "holds another event".to_string(),
+                        Err(e) => format!("does not decode: {e:?}"),
+                    };
+                    return Err(Refusal::new(
                         409,
                         "seq_conflict",
-                        format!("seq {} is already stored with another event", record.seq),
-                    ));
+                        "that seq is already stored with another event",
+                    )
+                    .because(format!("the stored seq {} {why}", record.seq)));
                 }
             } else if record.seq == next {
                 let seq = record.seq.to_string();
@@ -193,11 +244,14 @@ fn append(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Va
                 next += 1;
                 stored += 1;
             } else {
-                return Err(Refusal::Status(
-                    409,
-                    "seq_gap",
-                    format!("seq {} would leave a hole after {}", record.seq, next),
-                ));
+                return Err(
+                    Refusal::new(409, "seq_gap", "a record would leave a hole in the log").because(
+                        format!(
+                            "seq {} would leave a hole: the next seq is {next}",
+                            record.seq
+                        ),
+                    ),
+                );
             }
         }
         Ok(json!({ "stored": stored, "next_seq": next }))

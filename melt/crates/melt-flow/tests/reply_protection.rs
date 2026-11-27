@@ -9,9 +9,8 @@
 //! - a sealed reply moved to another row does not open, a vault that answers another text is refused, a sealed record
 //!   is never decoded as an empty reply, and a record stored before sealing still replays.
 //!
-//! The key service is melt-data's (`melt_cred::kms::Kms`). No Postgres and no `api-server` feature, so the `ci`
-//! lane's plain `cargo test -p melt-flow` runs this file. `tests/host_flow.rs` runs the same choices through the real
-//! `log_ops` and Postgres, locally only.
+//! The key service is melt-data's (`melt_cred::kms::Kms`). No Postgres. `tests/host_flow.rs` runs the same choices
+//! through the real `log_ops` and Postgres.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
