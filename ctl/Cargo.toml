@@ -59,7 +59,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 serde-saphyr = "1"
 shlex = "1"
-# `src/recorder.rs`: fork, setsid and waitpid for the detached CI recorder.
+# `src/cmd/recorder.rs`: fork, setsid and waitpid for the detached CI recorder.
 libc = "0.2"
 
 [dev-dependencies]

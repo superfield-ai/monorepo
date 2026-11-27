@@ -506,7 +506,7 @@ pub fn run() {
     // the verdict with it. Here, before the plan is loaded or a thread
     // exists: this forks, and only the recorder's worker returns.
     if let Some(name) = recorded_command(&cli.command) {
-        if let Err(why) = recorder::detach(name, &config.state_dir.value) {
+        if let Err(why) = cmd::recorder::detach(name, &config.state_dir.value) {
             eprintln!("Error: {name}: refused: could not start the detached CI recorder: {why}");
             std::process::exit(1);
         }

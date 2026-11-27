@@ -14,6 +14,7 @@ pub(crate) mod flake_audit;
 mod migrate;
 mod plan;
 mod pr;
+pub(crate) mod recorder;
 mod system;
 mod workflow;
 

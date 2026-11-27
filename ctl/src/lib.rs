@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod cmd;
-mod recorder;
 pub use cmd::build_output::BuildOutputCommands;
 pub use cmd::flake_audit::FlakeAuditCommands;
 
