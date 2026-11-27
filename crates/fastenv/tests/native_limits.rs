@@ -17,7 +17,9 @@
 //! which this harness cannot make. Neither is ever a pass, and neither may fail.
 //!
 //! The defeat runs. The server's limit report is stripped from every snapshot, and the limits case fails
-//! because no OOM kill was reported. The server's disk report is stripped from every snapshot, and the
+//! because no OOM kill was reported. A job told to stay inside its disk bound writes past it, and the
+//! case fails naming the report. A job writes past its bound and never ends, and the case fails at its
+//! deadline, naming the host's io pressure. The server's disk report is stripped from every snapshot, and the
 //! limits case is not covered, naming the unreported disk use. A real process is planted in an exited incarnation's cgroup after the
 //! server cleaned it, and the inventory case fails naming it. A mount table line naming an incarnation is
 //! found by the mount inventory. Evidence tier: grant evidence from an unprotected developer host, advisory.
@@ -210,6 +212,106 @@ fn defeat_an_oom_kill_the_server_does_not_report_fails_the_limits_case() {
         }
         other => panic!("an unreported OOM kill must fail the case, got {other:?}"),
     }
+}
+
+/// The server is asked to run another script for every disk job whose service id starts with `job`:
+/// a workload that ignores its disk limit, in place of the one the case wrote.
+struct IgnoresItsLimit<'a> {
+    inner: &'a dyn Backend,
+    job: &'static str,
+    script: &'static str,
+}
+
+impl Backend for IgnoresItsLimit<'_> {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        self.inner.capabilities()
+    }
+    fn submit(&self, request: &Envelope) -> Result<Operation, BackendError> {
+        let mut request = request.clone();
+        if request.scope.service_id.as_str().starts_with(self.job) {
+            if let Mutation::Create { spec } = &mut request.body {
+                spec.command = vec!["/bin/sh".into(), "-c".into(), self.script.into()];
+            }
+        }
+        self.inner.submit(&request)
+    }
+    fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+        self.inner.operation(s, r)
+    }
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        self.inner.snapshot(scope)
+    }
+    fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError> {
+        self.inner.events(scope, after)
+    }
+    fn logs(&self, i: &IncarnationId, from: LogCursor) -> Result<LogStream, BackendError> {
+        self.inner.logs(i, from)
+    }
+}
+
+/// The limits case against a server whose disk job `job` runs `script` instead. Returns why it failed.
+fn failure_of_a_job_that_ignores_its_limit(
+    job: &'static str,
+    script: &'static str,
+) -> Option<String> {
+    let h = start()?;
+    let defeated = Over {
+        inner: &h,
+        backend: IgnoresItsLimit {
+            inner: h.backend(),
+            job,
+            script,
+        },
+    };
+    let report = run_profile(&defeated, PROFILE);
+    match outcome(&report, LIMITS) {
+        Outcome::Failed { reason } => {
+            println!("{LIMITS}: {reason}");
+            Some(reason.clone())
+        }
+        other => panic!("a workload that ignores its disk limit must fail the case, got {other:?}"),
+    }
+}
+
+#[test]
+fn defeat_a_job_that_writes_past_the_bound_it_was_to_stay_inside_fails_the_limits_case() {
+    // The case's control job is to write a sixteenth of its 1 MiB bound. It writes four times it.
+    let Some(reason) = failure_of_a_job_that_ignores_its_limit(
+        "lim-disk-under",
+        "head -c 4194304 /dev/zero > /data/fill && sync /data/fill && exit 0",
+    ) else {
+        return;
+    };
+    assert!(
+        reason.contains("a job inside its observed disk bound was reported"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("host io pressure at the failure"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn defeat_a_job_that_writes_past_its_disk_bound_and_never_ends_fails_the_limits_case_in_time() {
+    let Some(reason) = failure_of_a_job_that_ignores_its_limit(
+        "lim-disk",
+        "head -c 4194304 /dev/zero > /data/fill && exec sleep 600",
+    ) else {
+        return;
+    };
+    assert!(
+        reason.contains("lim-disk-") && reason.contains("did not end within"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("full io pressure") || reason.contains("no io pressure"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("host io pressure at the failure"),
+        "{reason}"
+    );
 }
 
 /// The server answers truly, and every disk report it made is dropped on the way to the case.

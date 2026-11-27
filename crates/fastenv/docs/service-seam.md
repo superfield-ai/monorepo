@@ -1276,6 +1276,39 @@ that still holds the barrier descriptor, because PID 1 also parents the relay ag
 (`NsHold`) gives each held job one pipe for its stdout and stderr and returns the read end in `Held::output`
 ("The job output capture").
 
+**The limits case on a busy disk** (feature `fastenv-record-profile-disk-check-under-load`, 27 November 2026). Code:
+`conformance/cases_limits.rs`.
+
+The cause was proven on the developer host on 27 November 2026. The case's disk job ended its write with a bare `sync`,
+which flushes every filesystem of the host, so the job waited for every other process's writes. Under 55 to 60 percent
+`full` io pressure, `sync` of one 4 MiB file took 100 to 330 ms and a bare `sync` took 42 to 58 seconds. The unchanged
+case failed with "did not end within 60s" while the job's `sync` sat in the kernel wait `wb_wait_for_completion` for
+more than 80 seconds. `stat` counted the file's 4 MiB of blocks on ext4 before any flush.
+
+- The disk job runs `sync /data/fill`, so it waits for its own file. The server's disk report is unchanged.
+- Each service of this case is given 60 seconds divided by the share of time the host did not lose to io:
+  `60 / (1 - p/100)` seconds, where `p` is the highest `full avg10` of `/proc/pressure/io` seen while waiting. The
+  deadline never passes 180 seconds. With no pressure, or no pressure file, it is 60 seconds.
+- A service that outlives its deadline fails the case, which names the pressure seen and the deadline. Every failure of
+  this case ends with `/proc/pressure/io` as it read at the failure.
+- Other cases keep their fixed 60 seconds.
+
+The 60 and 180 second bounds and the formula are implementer defaults, not owner decisions.
+
+What ran under load, on 27 November 2026 at head `9efb806db`, with the installed launcher `b79584168b4972ff`, as an
+ordinary user, debug profile. Other work loaded the host at the same time. Five runs in a row of `record-profile` under
+the load script had a median `full avg10` of 65 to 77 percent. The limits case passed in four. In the third it failed,
+naming the pressure: the memory-bound service had not ended after 180 seconds with a peak of 89 percent. In that run
+`recovery-process-mount-pin-and-credential-inventories` also failed, on its fixed 60 second wait. In one run of an earlier series
+that case failed because a service that died with its server still read `Running`.
+
+Tests: the unit tests in `cases_limits.rs` (the deadline, the pressure reading, the script). At grant tier,
+`tests/native_limits.rs` runs two defeat runs, a job that writes past the bound it was to stay inside and a job that
+writes past its bound and never ends, and both fail the case. `tests/record_profile.rs` runs `record-profile` under
+`scripts/io-pressure-load.sh` with `FASTENV_IO_LOAD=1`. All of it is advisory developer-host evidence. Not covered: the
+other cases of the profile under io load, and a filesystem that counts a file's blocks only after a flush of the whole
+filesystem.
+
 **The job output capture** (feature `fastenv-ns-job-output-capture`, 15 November 2026). `NsHold::prepare_mounted`
 makes one close-on-exec pipe per held job and hands the write end to the installed `fastenv-ns` as the descriptors 1
 and 2 it is spawned with (`Stdio`), so the job's stdout and stderr both reach it. The launcher is unchanged and
