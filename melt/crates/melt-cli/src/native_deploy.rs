@@ -1196,6 +1196,10 @@ thread_local! {
     pub(crate) static DEFEAT_DROP_INITIAL_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+mod stop;
+pub use stop::stop;
+pub(crate) use stop::{running, BACKUP_WORKER_LOCK, SCHEDULER_LOCK};
+
 /// The scheduler wiring of every scaled service of a native spec. Every refusal is returned at once.
 pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
     let selection = melt_runtime::native::select(spec.provider.as_deref(), spec.tier.as_deref())
@@ -1398,8 +1402,11 @@ fn lease_volume_of(w: &Workload) -> Result<crate::deploy::LeaseVolume, Vec<Strin
     }
 }
 
-/// Run the scheduler loop of every scaled service until `stop`. `tune` adjusts each configuration after the
-/// mapping: the tests shorten the reconcile timings with it, the binary passes nothing.
+/// Run the scheduler loop of every scaled service until `stop`, which leaves the replicas as they are: only the
+/// stop request of `melt deploy stop` ends them ([`crate::scheduler_wiring::scheduler_with`]). `tune` adjusts each configuration after the
+/// mapping: the tests shorten the reconcile timings with it.
+// The binary's scheduler process is `scheduler_with`, which also ends the replicas on the stop request.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_scaled(
     spec: &Spec,
     deps: &dyn ScaleDeps,
@@ -1416,7 +1423,8 @@ pub fn run_scaled(
     for c in &mut configs {
         tune(c);
     }
-    crate::scheduler_wiring::run_scaled(configs, deps, stop, observe)
+    let keep = AtomicBool::new(false);
+    crate::scheduler_wiring::run_scaled(configs, deps, stop, &keep, observe)
 }
 
 /// The provider client of `melt deploy`, `melt deploy scheduler` and the backup worker. It reads the
@@ -1939,6 +1947,8 @@ pub fn backup_worker(spec: &Spec) -> Result<Report, String> {
     let stop = melt_worker::Shutdown::new();
     let stop_file = stop_request(spec);
     let started = std::time::SystemTime::now();
+    // `melt deploy stop` waits until this lock is free.
+    let _running = running(spec, BACKUP_WORKER_LOCK)?;
     let watcher = {
         let stop = stop.clone();
         std::thread::spawn(move || {
@@ -2321,35 +2331,6 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
         }
     }
     Ok(Report { code: 0, lines })
-}
-
-/// `melt deploy stop` on a native spec: ask the running scheduler loops to stop. Unscaled native services stay
-/// refused, as before: the native provider stops only an exact incarnation, never by service name.
-pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
-    let scaled: Vec<&str> = spec
-        .services
-        .iter()
-        .filter(|w| w.native.scale.is_some())
-        .map(|w| w.name.as_str())
-        .collect();
-    if scaled.is_empty() {
-        return Err("melt deploy stop is not implemented for the native provider: it would stop by service name, and the native provider stops only an exact incarnation".into());
-    }
-    let path = stop_request(spec);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    fs::write(&path, b"stop\n").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let mut lines: Vec<String> = scaled
-        .iter()
-        .map(|s| {
-            format!("{s}: the scheduler loop was asked to stop; its replicas stay as they are")
-        })
-        .collect();
-    if spec.services.len() > scaled.len() {
-        lines.push("unscaled native services are not stopped: the native provider stops only an exact incarnation, never by service name".into());
-    }
-    Ok(lines)
 }
 
 fn reconcile(spec: &Spec, backend: &RereadBackend, want: &Desired) -> Result<Report, String> {
@@ -3391,26 +3372,207 @@ mod tests {
             .any(|r| r.starts_with("services.render.user")));
     }
 
-    #[test]
-    fn stop_asks_the_loop_to_stop_and_an_unscaled_native_spec_stays_refused() {
-        let dir = std::env::temp_dir().join(format!("melt-scale-stop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let mut s = scaled("    scale: {max: 2}\n");
-        s.root = dir.clone();
-        let lines = stop(&s).unwrap();
-        assert!(stop_request(&s).exists());
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("render: the scheduler loop was asked to stop")));
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("unscaled native services are not stopped")));
-        let _ = fs::remove_dir_all(&dir);
+    // ---- melt deploy stop on the native provider (feature melt-deploy-stop-ends-every-native-workload) ---------
+    //
+    // Evidence class: ADVISORY (fixture). The provider is `FixtureProvider` over a unix socket. The broker is a
+    // shell process under the broker's program name and session argument. No fastenv server and no CCSD ran.
 
-        let plain = Spec::parse(&text(NATIVE_TOP, "    profile: native-service\n")).unwrap();
-        assert!(stop(&plain)
-            .unwrap_err()
-            .contains("stops only an exact incarnation"));
+    /// `Served`'s spec with a second job, `hang`, and the file `melt deploy stop` reads.
+    fn stop_spec_file(s: &Served, text: &str) -> PathBuf {
+        let p = s.dir.join("stop.yaml");
+        fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn melt_deploy_stop(file: &Path) -> (i32, String) {
+        crate::deploy::cli(&["stop".into(), file.display().to_string()]).expect("melt deploy stop")
+    }
+
+    /// Start a process under `name` at the provider, as a job a deploy left running.
+    fn run_at_provider(provider: &FixtureProvider, deployment: &str, name: &str) {
+        use melt_runtime::native_job_fixture::FixtureProvider as P;
+        let wire = {
+            let s = Spec::parse(&text(NATIVE_TOP, "    profile: native-service\n")).unwrap();
+            let mut w = map_workload(&s.services[0], "grant", None).expect("mapped");
+            w.command = vec!["/task".into(), "hang".into()];
+            w.readiness = None;
+            w
+        };
+        let submit = |p: &P, n: u8, incarnation: Option<IncarnationId>, body: Mutation| {
+            let op = p
+                .submit(&Envelope {
+                    protocol: PROTOCOL_VERSION,
+                    session: SessionId::parse("00000000-0000-4000-8000-000000000001").unwrap(),
+                    request: RequestId::parse(&format!(
+                        "00000000-0000-4000-8000-{:08x}{:04x}",
+                        name.bytes().map(u32::from).sum::<u32>(),
+                        n
+                    ))
+                    .unwrap(),
+                    scope: Scope {
+                        deployment_id: DeploymentId::parse(deployment).unwrap(),
+                        service_id: ServiceId::parse(name).unwrap(),
+                    },
+                    expected_generation: None,
+                    incarnation,
+                    body,
+                })
+                .unwrap();
+            match op.state {
+                fastenv::backend::OperationState::Succeeded { result } => result,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        submit(provider, 1, None, Mutation::Create { spec: wire });
+        let inc = submit(provider, 2, None, Mutation::Prepare)["incarnation"]
+            .as_str()
+            .and_then(|i| IncarnationId::parse(i).ok())
+            .expect("prepared");
+        submit(provider, 3, Some(inc), Mutation::Activate);
+    }
+
+    #[test]
+    fn stop_ends_every_job_and_service_of_a_native_spec_and_a_redeploy_starts_them_again() {
+        let s = Served::new("stop-all");
+        let spec = s.spec("");
+        let d = deploy(&spec).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        // A job still running when the stop arrives.
+        let hang = format!(
+            "jobs:\n  - name: hang\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, hang]\n    profile: native-service\n{BOUNDS}"
+        );
+        let file = stop_spec_file(&s, &s.text("").replace("jobs:\n", &hang));
+        run_at_provider(&s.provider, "plan", "hang");
+        let mut live = s.provider.live();
+        live.sort();
+        assert_eq!(live, ["api", "db", "hang"]);
+
+        let (code, out) = melt_deploy_stop(&file);
+        assert_eq!(code, 0, "{out}");
+        assert!(s.provider.live().is_empty(), "{:?}", s.provider.live());
+        for name in ["api", "db", "hang"] {
+            assert!(out.contains(&format!("{name}: stopped ")), "{out}");
+        }
+        assert!(out.contains("no process of the spec runs"), "{out}");
+        // The reverse of the run order: the api goes before the database it dials.
+        let stops: Vec<String> = s
+            .provider
+            .effects()
+            .into_iter()
+            .filter(|e| e.starts_with("stop:"))
+            .collect();
+        let at = |n: &str| stops.iter().position(|e| e == n).expect("stopped");
+        assert!(at("stop:api") < at("stop:db"), "{stops:?}");
+        // The records stay: the job that ran to exit 0 keeps its note, and a stopped service says so.
+        let id = DeploymentId::parse("plan").unwrap();
+        let state = State::load(&State::path_for(&spec.root, &id))
+            .unwrap()
+            .expect("the record stays");
+        assert!(state.job_ran_to_exit_0("seed"));
+        assert_eq!(
+            state.services["api"].note.as_deref(),
+            Some(melt_runtime::native::NOTE_STOPPED)
+        );
+
+        // A second stop finds nothing to end.
+        let effects = s.provider.effects();
+        let (code, out) = melt_deploy_stop(&file);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(s.provider.effects(), effects);
+
+        // The next deploy starts the services again.
+        let again = deploy(&spec).unwrap();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+        let mut live = s.provider.live();
+        live.sort();
+        assert_eq!(live, ["api", "db"]);
+    }
+
+    /// A process under the broker's program name and session argument, recorded as `melt deploy` records the broker
+    /// it started for `role`.
+    fn recorded_broker(spec: &Spec, role: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh")
+            .arg0("/nonexistent/ccsd-pg-broker")
+            .args(["-c", "while :; do sleep 0.1; done", "broker"])
+            .args(["--session-id", "session-1"])
+            .spawn()
+            .unwrap();
+        let dir = spec.root.join("pg-rotation");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{role}.pid")), child.id().to_string()).unwrap();
+        fs::write(
+            dir.join(format!("{role}.session")),
+            "session-1 incarnation-1\n",
+        )
+        .unwrap();
+        child
+    }
+
+    #[test]
+    fn stop_of_a_native_spec_with_no_scaled_service_ends_its_broker() {
+        let s = Served::new("stop-broker");
+        let d = deploy(&s.spec("")).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        let at = s.dir.display();
+        let rotated = format!(
+            "    database: {{role: app_rw, name: appdb, endpoint: {at}/pg-app, socket: 6571, volume: pg-app}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: {at}/pg-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: {at}/pg-adm, socket: 6572}}\n    ccsd_socket: {at}/ccsd.sock\n    upstream: '127.0.0.1:6570'\n"
+        );
+        let text = s.text(&rotated);
+        let spec = Spec::parse(&text).unwrap();
+        assert!(spec.services.iter().all(|w| w.native.scale.is_none()));
+        let file = stop_spec_file(&s, &text);
+        let mut broker = recorded_broker(&spec, "app_rw");
+        let pid = broker.id();
+
+        let (code, out) = melt_deploy_stop(&file);
+        let ended = broker.try_wait().unwrap();
+        let _ = broker.kill();
+        let _ = broker.wait();
+        assert!(ended.is_some(), "the broker still runs: {out}");
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(&format!(
+                "pg_rotation app_rw: stopped the broker (pid {pid})"
+            )),
+            "{out}"
+        );
+        assert!(!spec.root.join("pg-rotation/app_rw.pid").exists());
+        assert!(!spec.root.join("pg-rotation/app_rw.session").exists());
+        assert!(s.provider.live().is_empty(), "{:?}", s.provider.live());
+    }
+
+    #[test]
+    fn a_stop_the_provider_ignores_exits_1_naming_the_process_left() {
+        let s = Served::new("stop-ignored");
+        let extra = "    stop_grace_secs: 1\n";
+        let d = deploy(&s.spec(extra)).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        s.provider.finish("db", 0);
+        s.provider.ignore_stop(true);
+        let file = stop_spec_file(&s, &s.text(extra));
+        let (code, out) = melt_deploy_stop(&file);
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("could not stop: api: api still holds a Running incarnation"),
+            "{out}"
+        );
+        assert!(!out.contains("no process of the spec runs"), "{out}");
+        assert_eq!(s.provider.live(), ["api"]);
+    }
+
+    #[test]
+    fn a_stop_that_cannot_reach_the_provider_exits_1_and_says_so() {
+        let s = Served::new("stop-unreachable");
+        let file = stop_spec_file(&s, &s.text("").replace("fastenv.sock", "absent.sock"));
+        let (code, out) = melt_deploy_stop(&file);
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains(
+                "could not stop: every job, service and replica of the spec: cannot reach"
+            ),
+            "{out}"
+        );
     }
 
     // ---- melt deploy plan on the native provider (feature melt-deploy-plan-dry-run) ---------------------------

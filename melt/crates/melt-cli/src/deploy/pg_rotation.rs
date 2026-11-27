@@ -934,17 +934,32 @@ pub(super) fn broker_pid(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
 pub(super) fn kill_broker(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
     let file = pid_file(spec, d);
     let pid = broker_pid(spec, d)?;
-    // SAFETY: kill on a pid whose command line is this broker's, read just above.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    // A reaped process has no /proc entry, and a zombie has an empty command line.
-    while fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(20));
+    // The pid is of a process whose command line is this broker's, read just above.
+    if end_process(pid) {
+        let _ = fs::remove_file(&file);
     }
-    let _ = fs::remove_file(&file);
     Some(pid)
+}
+
+/// Whether `pid` runs. A reaped process has no /proc entry, and a zombie has an empty command line.
+pub(super) fn runs(pid: i32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
+}
+
+/// `SIGTERM`, then `SIGKILL` after 10 seconds, to a process the caller has identified. True when it is gone.
+pub(super) fn end_process(pid: i32) -> bool {
+    for (signal, wait) in [(libc::SIGTERM, 10), (libc::SIGKILL, 5)] {
+        // SAFETY: kill on a pid the caller read from its record and checked by its command line.
+        unsafe { libc::kill(pid, signal) };
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        while runs(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !runs(pid) {
+            return true;
+        }
+    }
+    false
 }
 
 /// What `melt deploy status` prints for each declaration: whether the broker's CCSD session is kept alive, and the
@@ -992,30 +1007,45 @@ pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
     (code, lines)
 }
 
-/// `melt deploy stop`: end each broker this deploy started, found by its pid file and checked by its command line.
+/// `melt deploy stop`: end each broker this deploy started, found by its pid file and checked by its command line,
+/// and its session supervisor. A process that survives is the error, and the records of that entry stay.
 pub(crate) fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    let mut left = Vec::new();
     if spec.pg_rotation.is_empty() {
         return Ok(out);
     }
     let _lock = lock_state(spec)?;
     for d in &spec.pg_rotation {
         // The supervisor first, or it would start the broker again.
-        if let Some(pid) = super::pg_session::stop_supervisor(spec, d) {
-            out.push(format!(
-                "pg_rotation {}: stopped the session supervisor (pid {pid})",
-                d.role
-            ));
+        let supervisor = super::pg_session::stop_supervisor(spec, d);
+        let broker = kill_broker(spec, d);
+        let mut gone = true;
+        for (what, pid) in [("session supervisor", supervisor), ("broker", broker)] {
+            match pid {
+                Some(pid) if runs(pid) => {
+                    gone = false;
+                    left.push(format!(
+                        "pg_rotation {}: the {what} (pid {pid}) still runs after SIGKILL",
+                        d.role
+                    ));
+                }
+                Some(pid) => out.push(format!(
+                    "pg_rotation {}: stopped the {what} (pid {pid})",
+                    d.role
+                )),
+                None => {}
+            }
         }
-        if let Some(pid) = kill_broker(spec, d) {
-            out.push(format!(
-                "pg_rotation {}: stopped the broker (pid {pid})",
-                d.role
-            ));
+        if gone {
+            super::pg_session::forget(spec, d);
         }
-        super::pg_session::forget(spec, d);
     }
-    Ok(out)
+    if left.is_empty() {
+        Ok(out)
+    } else {
+        Err(left.join(". "))
+    }
 }
 
 #[cfg(test)]
