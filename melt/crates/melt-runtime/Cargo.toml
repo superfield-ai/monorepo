@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# `tests/containers_only.rs` walks every `.rs` file under these as data (a source scan).
+[package.metadata.ci]
+scans = ["melt/crates", "melt/examples"]
+
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }

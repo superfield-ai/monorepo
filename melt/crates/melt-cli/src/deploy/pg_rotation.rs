@@ -1036,7 +1036,7 @@ mod tests {
         )
     }
 
-    const ENTRY: &str = "pg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {endpoint: /nonexistent/pgrot-app, socket: 6571}\n    admin: {role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:5432'\n";
+    const ENTRY: &str = "pg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {endpoint: /nonexistent/pgrot-app, socket: 6571}\n    admin: {role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:6570'\n";
 
     #[test]
     fn a_declaration_parses_with_names_derived_from_the_role() {
@@ -1131,7 +1131,7 @@ mod tests {
 
     /// The test's own declaration: a role and database no other test uses.
     fn shadow_entry(tag: &str) -> String {
-        format!("pg_rotation:\n  - role: {tag}\n    database: pgrot_{tag}\n    broker: {{endpoint: /nonexistent/pgrot-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:5432'\n    grant_tables: {{except_tables: [], except_sequences: []}}\n")
+        format!("pg_rotation:\n  - role: {tag}\n    database: pgrot_{tag}\n    broker: {{endpoint: /nonexistent/pgrot-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:6570'\n    grant_tables: {{except_tables: [], except_sequences: []}}\n")
     }
 
     /// The database's own search path names a schema ahead of `pg_catalog` that holds a `pg_roles` claiming every
