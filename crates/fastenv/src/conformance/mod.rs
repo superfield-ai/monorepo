@@ -1057,7 +1057,7 @@ fn run_selected(h: &dyn Harness, profile: &str, pick: impl Fn(&str) -> bool) -> 
                     missing: format!("profile:{profile}"),
                 }
             }
-            (Ok(_), Some(run)) => outcome_of(&ctx, spec.kind, run),
+            (Ok(_), Some(run)) => outcome_of(&ctx, spec.id, spec.kind, run),
         };
         results.push(CaseResult {
             id: spec.id.to_owned(),
@@ -1086,10 +1086,10 @@ pub fn run_case_body(h: &dyn Harness, profile: &str, id: &str) -> Option<Outcome
         });
     }
     let ctx = ctx_of(h, &caps, profile);
-    Some(outcome_of(&ctx, spec.kind, run))
+    Some(outcome_of(&ctx, spec.id, spec.kind, run))
 }
 
-fn outcome_of(ctx: &Ctx, kind: CaseKind, run: CaseResultFn) -> Outcome {
+fn outcome_of(ctx: &Ctx, id: &str, kind: CaseKind, run: CaseResultFn) -> Outcome {
     match run(ctx) {
         Ok(()) if kind == CaseKind::Refusal => Outcome::RefusalVerified {
             assertions: ctx.assertions(),
@@ -1097,11 +1097,22 @@ fn outcome_of(ctx: &Ctx, kind: CaseKind, run: CaseResultFn) -> Outcome {
         Ok(()) => Outcome::Asserted {
             assertions: ctx.assertions(),
         },
-        Err(CaseError::Refused(r)) => Outcome::RefusedUnsupported {
-            missing: r
-                .missing_capability
-                .unwrap_or_else(|| format!("{}: {}", r.field, r.reason)),
-        },
+        Err(CaseError::Refused(r)) => {
+            // The outcome keeps only the capability's name, so the refusal's own field and reason
+            // are logged here: they are what says why the profile is unsupported on this run.
+            tracing::warn!(
+                case = id,
+                field = %r.field,
+                reason = %r.reason,
+                missing_capability = r.missing_capability.as_deref().unwrap_or(""),
+                "conformance case refused"
+            );
+            Outcome::RefusedUnsupported {
+                missing: r
+                    .missing_capability
+                    .unwrap_or_else(|| format!("{}: {}", r.field, r.reason)),
+            }
+        }
         Err(CaseError::Skip(reason)) => Outcome::Skipped { reason },
         Err(CaseError::NotObservable(reason)) => Outcome::NotCovered {
             reason,
