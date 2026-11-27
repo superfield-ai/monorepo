@@ -26,7 +26,7 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use super::args::*;
 
-fn refusal_name(r: &Refusal) -> String {
+pub(super) fn refusal_name(r: &Refusal) -> String {
     match r {
         Refusal::WrongStore => "--store-id does not name the store in --store".into(),
         Refusal::Unavailable | Refusal::JournalFault => {

@@ -191,7 +191,12 @@ fn revoke_confirmed(cfg: &Config) -> bool {
 impl Inner {
     /// Records an erase that did not finish, or the retry that finished it.
     /// A clock set back writes none: the refusal is what the caller sees.
-    fn audit_erase(&mut self, uid: u32, outcome: u16, digest: [u8; 32]) -> Result<(), Refusal> {
+    pub(super) fn audit_erase(
+        &mut self,
+        uid: u32,
+        outcome: u16,
+        digest: [u8; 32],
+    ) -> Result<(), Refusal> {
         let Ok(now) = self.now() else { return Ok(()) };
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, AuditAction::MigrationErase, [0; 16], epoch, outcome)

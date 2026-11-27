@@ -25,6 +25,7 @@ const ADMIN: u32 = 2;
 const SHIPPER: u32 = 3;
 const RESPONDER: u32 = 4;
 const MONITOR: u32 = 5;
+const BROKER: u32 = 6;
 const KEY_ID: [u8; 16] = [4; 16];
 const SOURCE: &str = "logs";
 const FAULT: (u8, u16) = (AuditAction::JournalFault as u8, 125);
@@ -57,6 +58,7 @@ impl Env {
         c.mandatory_sources = BTreeSet::from([SOURCE.to_string()]);
         c.clock = Arc::new(move || time.load(Ordering::SeqCst));
         c.defeat_fail_closed = self.defeat;
+        c.brokers = [(BROKER, "prov".to_string())].into_iter().collect();
         c.receipts = self.receipts.then(|| ReceiptSetup {
             pinned: vec![PinnedKey {
                 key_id: KEY_ID,
@@ -542,3 +544,6 @@ fn defeat_run_after_a_failed_fsync_the_audit_gate_answers_with_no_record() {
     let rt = e.rt();
     assert_eq!(gate_after_a_failed_fsync(&e, &rt), Ok(()));
 }
+
+#[path = "journal_fault_path_tests.rs"]
+mod paths;
