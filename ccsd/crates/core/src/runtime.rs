@@ -1074,7 +1074,7 @@ struct Inner {
     cursors: BTreeMap<String, CursorRecord>,
     /// Recorded losses in raw sources, in journal order.
     gaps: Vec<GapRecord>,
-    /// Sources an unattributed incident froze. Never lifted here.
+    /// Sources a stored unattributed incident froze. Never lifted here.
     frozen_sources: BTreeSet<String>,
     /// Manual rotation jobs (ADR 0007), one in flight per secret path.
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,

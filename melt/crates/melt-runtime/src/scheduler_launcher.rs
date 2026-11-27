@@ -634,6 +634,17 @@ impl NativeLauncher {
     /// Find processes under bound replicas' names that the authority does not bind. Never silent: every
     /// finding is returned, kept in [`NativeLauncher::last_findings`], and an unobserved name is a finding too.
     pub fn reconcile_orphans(&self) -> Vec<OrphanFinding> {
+        self.orphans_under(self.cfg.orphans)
+    }
+
+    /// [`NativeLauncher::reconcile_orphans`] that stops every unbound process under a bound replica's name by its
+    /// exact incarnation, whatever the configured policy: the pass `melt deploy stop` asks for, which leaves no
+    /// process of the worker type.
+    pub fn stop_orphans(&self) -> Vec<OrphanFinding> {
+        self.orphans_under(OrphanPolicy::Stop)
+    }
+
+    fn orphans_under(&self, policy: OrphanPolicy) -> Vec<OrphanFinding> {
         let mut out = Vec::new();
         match self.authority.replicas() {
             Err(why) => out.push(OrphanFinding::Unobserved {
@@ -680,7 +691,7 @@ impl NativeLauncher {
                                     ),
                                 })
                             }
-                            Some(bound) => match self.cfg.orphans {
+                            Some(bound) => match policy {
                                 OrphanPolicy::Report => out.push(OrphanFinding::Reported {
                                     replica: r.id.clone(),
                                     bound: bound.clone(),

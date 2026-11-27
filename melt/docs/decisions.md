@@ -1521,3 +1521,13 @@ Choice: a job's writable volume mount carries `before_service`, and `fastenv` ma
 - The grant is temporary by construction. It is an ordinary exclusive attachment, so it ends when the job's exit is recorded, and the existing fence keeps the service out until then.
 Alternatives: a second writer scope on the registry record (refused: it outlives the job, and the operator must name every setup job); registering the volume to the job (refused: the service is then refused); `melt deploy` filling the volume itself (refused: it needs a host path and an identity the native provider owns).
 Not proven: no protected runner. A job killed part way can leave partial data in the volume, which no deploy rolls back.
+
+## 2026-11-27: `melt deploy stop` ends what the spec started, and the scheduler ends its own replicas
+
+Status: engineering choice inside the strategy, for feature `melt-deploy-stop-ends-every-native-workload`. It changes no direction.
+Choice: on the native provider `melt deploy stop` ends the scheduler process, every replica, job and service of the spec, the backup worker and the `pg_rotation` processes, as `docs/design/deploy.md`, "Stopping a deployment" describes. It leaves the provider and registry servers, `ccsd` and the operator's database brokers. The replicas are drained, stopped and released by the scheduler process on the stop request.
+- Reason: the operator started those servers, and the spec only names their sockets. Melt ends only what it started.
+- Reason: a replica belongs to the provider principal of the scheduler, and a principal has one enrolled process. The stop command's own token does not see it.
+- Nothing is removed at the provider. A removed name cannot be created again, and the next deploy must start every name again.
+Alternatives: the stop command stopping replicas with its own token (refused: it does not see them); running the scheduler and the deploy as one principal (refused: a principal has one enrolled process); removing each incarnation at the provider (refused: a redeploy is then refused `already-exists`).
+Not proven: no protected runner. Evidence tier: advisory.

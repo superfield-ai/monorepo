@@ -66,6 +66,7 @@ Added 27 November 2026 (`ccsd-incident-block-clear-and-remaining-owed-records`).
 - The journal takes the clear and its audit record (action 117) in one record before anything is lifted. Under a journal fault it is `JournalFault` and lifts nothing. A refused clear is audited too.
 - It lifts no ordinary denial, no `emergency_stop`, no torn-slot store denial and no freeze of a stored incident. It revives no session: a session a block ended stays closed, also when its close was never written.
 - A cleared record keeps its latch slot. The 256 slots bound how many blocks a store can ever take, and a full latch stops core as before. The incident store does not compact, so after a clear the next new report is refused and blocked again.
+- A build older than this one reads a block's latch slot as torn, which is a store-wide denial, and a journal that holds a clear as corrupt. There is no downgrade.
 - A restore reads the old latch only, so a block that was cleared comes back in the restored store as a block, and is cleared there again.
 
 ### Store incarnation

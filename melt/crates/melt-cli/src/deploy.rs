@@ -3437,17 +3437,18 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// `melt deploy stop <spec>`: stop every service the spec names. Volumes, secrets, and records stay.
-pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
-    let mut lines = stop_workloads(spec)?;
-    lines.extend(pg_rotation::stop(spec)?);
-    Ok(lines)
-}
-
-fn stop_workloads(spec: &Spec) -> Result<Vec<String>, String> {
+/// `melt deploy stop <spec>`: end what the spec started. Volumes, secrets, and records stay. The code is 1 when a
+/// process could not be ended. The native provider's stop is [`crate::native_deploy::stop`].
+pub fn stop(spec: &Spec) -> Result<Report, String> {
     if spec.provider.is_some() {
         return crate::native_deploy::stop(spec);
     }
+    let mut lines = stop_workloads(spec)?;
+    lines.extend(pg_rotation::stop(spec)?);
+    Ok(Report { code: 0, lines })
+}
+
+fn stop_workloads(spec: &Spec) -> Result<Vec<String>, String> {
     let hold = open_runtime(spec, true)?;
     let rt = hold.rt();
     let mut lines = Vec::new();
@@ -3511,7 +3512,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
             lines.extend(pg_rotation::status(&spec));
             Ok((0, join(lines)))
         }
-        "stop" => Ok((0, join(stop(&spec)?))),
+        "stop" => {
+            let r = stop(&spec)?;
+            Ok((r.code, join(r.lines)))
+        }
         "resume" => {
             let disabled = std::env::var_os(pg_rotation::NO_RESUME).is_some_and(|v| v == "1");
             let (code, lines) = pg_rotation::resume(&spec, disabled);

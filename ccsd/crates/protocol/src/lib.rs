@@ -1096,8 +1096,6 @@ pub enum Message {
     SigningKeyPublic {
         name: String,
     },
-    /// An administrator crypto-erases a code-signing key; answered by
-    /// `ControlOk`.
     /// An administrator clears the saved blocks of refused `TooManyIncidents`
     /// reports; answered by `IncidentBlocksCleared` or `RuntimeRefused`.
     IncidentBlocksClear,
@@ -1105,6 +1103,8 @@ pub enum Message {
         leases: Vec<[u8; 16]>,
         sources: Vec<String>,
     },
+    /// An administrator crypto-erases a code-signing key; answered by
+    /// `ControlOk`.
     SigningKeyDelete {
         name: String,
     },

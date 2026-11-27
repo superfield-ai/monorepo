@@ -1,0 +1,359 @@
+//! `melt deploy stop` on the native provider: end every process the deployment of one spec started.
+//!
+//! Canonical: `melt/docs/design/deploy.md`, "Stopping a deployment". Feature
+//! `melt-deploy-stop-ends-every-native-workload`.
+//!
+//! The order is the reverse of how the processes depend on each other. The scheduler goes first, while the API
+//! service its replicas drain through still runs. Then every job and service of the spec, in the reverse of the run
+//! order. Then the `pg_rotation` brokers those services dialed. Every stop names an exact incarnation, and the
+//! report says by name whatever could not be proven stopped.
+
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fastenv::backend::{Backend, DeploymentId, Lifecycle, Scope};
+use fastenv::journal::SystemClock;
+use melt_runtime::native::{Deployer, Options, State};
+use melt_runtime::scheduler_launcher::service_for;
+
+use super::{connect, scale_config, stop_request, wire_configs};
+use crate::deploy::{Report, Spec, Step};
+use crate::scheduler_wiring::{
+    open_authority, replica_stop_bound, ProviderRecord, SeenIncarnations,
+};
+
+/// The lock each `melt deploy scheduler` process of a deployment holds, shared, for as long as it runs.
+pub(crate) const SCHEDULER_LOCK: &str = "scheduler.lock";
+/// The lock each `melt deploy backup-worker` process of a deployment holds, shared, for as long as it runs.
+pub(crate) const BACKUP_WORKER_LOCK: &str = "backup-worker.lock";
+
+/// How long a backup worker may take to exit once its tool job is stopped.
+const BACKUP_WORKER_BOUND: Duration = Duration::from_secs(60);
+/// What `melt deploy stop` allows past the scheduler's own bound before it reports the process as still running.
+const SCHEDULER_MARGIN: Duration = Duration::from_secs(30);
+/// How long past its stop grace a provider stop may take to report the process gone.
+const STOP_MARGIN_SECS: u64 = 30;
+
+fn open_lock(spec: &Spec, name: &str) -> Result<fs::File, String> {
+    let path = stop_request(spec).with_file_name(name);
+    let fail = |e: std::io::Error| format!("cannot open the lock {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(fail)?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(fail)
+}
+
+/// `flock` on `f`. `Ok(false)` when `LOCK_NB` was asked and another holder conflicts.
+fn flock(f: &fs::File, how: libc::c_int) -> Result<bool, String> {
+    loop {
+        // SAFETY: flock on a descriptor the caller owns.
+        if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(format!("cannot lock: {e}")),
+        }
+    }
+}
+
+/// Mark this process as a running `name` of the deployment until the file is dropped. It waits while a
+/// `melt deploy stop` holds the lock. The descriptor is close-on-exec, so no child inherits it.
+pub(crate) fn running(spec: &Spec, name: &str) -> Result<fs::File, String> {
+    let f = open_lock(spec, name)?;
+    flock(&f, libc::LOCK_SH)?;
+    Ok(f)
+}
+
+/// Wait up to `bound` until no process holds `name`. The returned file keeps a new one from starting while the
+/// caller holds it. `None` when a holder remains at the bound.
+fn wait_gone(spec: &Spec, name: &str, bound: Duration) -> Result<Option<fs::File>, String> {
+    let f = open_lock(spec, name)?;
+    let until = Instant::now() + bound;
+    loop {
+        if flock(&f, libc::LOCK_EX | libc::LOCK_NB)? {
+            return Ok(Some(f));
+        }
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a stop has done so far, and what it could not prove stopped.
+#[derive(Default)]
+struct Outcome {
+    lines: Vec<String>,
+    left: Vec<String>,
+}
+
+/// Every provider name the spec itself starts, with its stop grace: the snapshot's tool job, then the jobs and
+/// services in the reverse of the run order. A scaled service's own name is among them, and holds no process unless
+/// an earlier release ran it unscaled.
+fn names(spec: &Spec) -> Vec<(String, u64)> {
+    let order = spec.order().unwrap_or_else(|_| {
+        (0..spec.jobs.len())
+            .map(Step::Job)
+            .chain((0..spec.services.len()).map(Step::Service))
+            .collect()
+    });
+    let tool = spec
+        .snapshot
+        .as_ref()
+        .filter(|s| s.native.is_some())
+        .map(|s| (s.tool_name(), 10));
+    tool.into_iter()
+        .chain(order.iter().rev().map(|step| {
+            let w = match step {
+                Step::Job(i) => &spec.jobs[*i],
+                Step::Service(i) => &spec.services[*i],
+            };
+            (w.name.clone(), w.stop_grace_secs)
+        }))
+        .collect()
+}
+
+/// Stop every live incarnation under one name.
+fn stop_name(
+    backend: &dyn Backend,
+    record: &Path,
+    deployment: &DeploymentId,
+    tier: &str,
+    name: &str,
+    grace_secs: u64,
+) -> Result<Vec<String>, String> {
+    let options = Options {
+        stop_grace_secs: grace_secs,
+        health_deadline: Duration::from_secs(grace_secs.saturating_add(STOP_MARGIN_SECS)),
+        ..Options::default()
+    };
+    Deployer::new(backend, record.to_owned(), options)
+        .stop_service(deployment, tier, name)
+        .map(|stopped| stopped.iter().map(ToString::to_string).collect())
+}
+
+/// The replicas the scheduler's record still holds, after no scheduler runs. A clean stop leaves none. One that is
+/// left is stopped by its exact incarnation when this job token sees it. One it does not see is reported: a replica
+/// belongs to the principal the scheduler ran as, so an empty answer proves nothing.
+fn sweep_replicas(
+    spec: &Spec,
+    backend: &Arc<dyn Backend>,
+    record: &Path,
+    tier: &str,
+    out: &mut Outcome,
+) {
+    let held_state = spec.services.iter().any(|w| {
+        w.native.scale.is_some()
+            && super::scheduler_dir(spec, &w.name)
+                .join("controllers")
+                .exists()
+    });
+    if !held_state {
+        return;
+    }
+    let configs = match wire_configs(spec) {
+        Ok(c) => c,
+        Err(rs) => {
+            out.left.push(format!(
+                "replicas: the scheduler's record cannot be read: {}",
+                rs.join("; ")
+            ));
+            return;
+        }
+    };
+    let seen = match SeenIncarnations::open(&stop_request(spec).with_file_name("incarnations.json"))
+    {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            out.left.push(format!("replicas: {e}"));
+            return;
+        }
+    };
+    for c in &configs {
+        if !c.state_dir.join("controllers").exists() {
+            continue;
+        }
+        let held = DeploymentId::parse(&c.deployment)
+            .map_err(|e| e.to_string())
+            .and_then(|d| {
+                let provider = Arc::new(ProviderRecord {
+                    backend: Arc::clone(backend),
+                    seen: Arc::clone(&seen),
+                });
+                let authority = open_authority(c, provider, Arc::new(SystemClock))?;
+                Ok((authority.replicas_of(&c.principal, &d), d))
+            });
+        let (held, deployment) = match held {
+            Ok(h) => h,
+            Err(e) => {
+                out.left.push(format!(
+                    "{}: the scheduler's record cannot be read: {e}",
+                    c.service
+                ));
+                continue;
+            }
+        };
+        for replica in held
+            .iter()
+            .filter(|r| r.scope.service_id.as_str() == c.service)
+        {
+            let id = &replica.id;
+            let observed = service_for(replica).and_then(|service_id| {
+                let scope = Scope {
+                    deployment_id: deployment.clone(),
+                    service_id,
+                };
+                backend
+                    .snapshot(&scope)
+                    .map(|s| {
+                        let views: Vec<Lifecycle> = s
+                            .services
+                            .iter()
+                            .filter(|v| v.scope == scope)
+                            .map(|v| v.lifecycle)
+                            .collect();
+                        (scope.service_id.to_string(), views)
+                    })
+                    .map_err(|e| format!("snapshot of {}: {e}", scope.service_id))
+            });
+            let (name, views) = match observed {
+                Ok(o) => o,
+                Err(e) => {
+                    out.left.push(format!("{id}: {e}"));
+                    continue;
+                }
+            };
+            if views.is_empty() {
+                out.left.push(format!(
+                    "{id}: the scheduler's record holds it and this job token sees no service {name}, so it is not proven stopped. Run melt deploy scheduler <spec.yaml>, then melt deploy stop <spec.yaml> again"
+                ));
+                continue;
+            }
+            let grace = crate::scheduler_wiring::launcher_stop_grace_secs(&c.scale);
+            match stop_name(backend.as_ref(), record, &deployment, tier, &name, grace) {
+                Ok(stopped) => {
+                    let did = if stopped.is_empty() {
+                        "no process runs".to_string()
+                    } else {
+                        format!("stopped {}", stopped.join(", "))
+                    };
+                    out.lines.push(format!(
+                        "{id}: {did}. The next melt deploy scheduler run revokes its certificate and releases it"
+                    ));
+                }
+                Err(e) => out.left.push(format!("{id}: {e}")),
+            }
+        }
+    }
+}
+
+/// `melt deploy stop` on a native spec. The code is 0 when nothing the spec started runs, and 1 when a process
+/// could not be proven stopped, with one `could not stop:` line for each.
+pub fn stop(spec: &Spec) -> Result<Report, String> {
+    let deployment = spec
+        .fastenv
+        .as_ref()
+        .ok_or("fastenv: section missing")?
+        .deployment
+        .clone();
+    let deployment = DeploymentId::parse(&deployment).map_err(|e| e.to_string())?;
+    let tier = spec.tier.clone().unwrap_or_default();
+    let record = State::path_for(&spec.root, &deployment);
+    let mut out = Outcome::default();
+
+    let path = stop_request(spec);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    fs::write(&path, b"stop\n").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut bound = Duration::ZERO;
+    for w in &spec.services {
+        if let Some(scale) = scale_config(w) {
+            out.lines.push(format!(
+                "{}: the scheduler loop was asked to stop its replicas and exit",
+                w.name
+            ));
+            bound = bound.max(replica_stop_bound(&scale));
+        }
+    }
+    // Held to the end, so no scheduler starts replicas while the rest of the spec stops.
+    let scheduler = wait_gone(spec, SCHEDULER_LOCK, bound + SCHEDULER_MARGIN)?;
+    if scheduler.is_none() {
+        out.left.push(format!(
+            "melt deploy scheduler: the process still runs {} s after the stop request, so it and its replicas are not proven stopped",
+            (bound + SCHEDULER_MARGIN).as_secs()
+        ));
+    }
+
+    let backend: Option<Arc<dyn Backend>> = match connect(spec) {
+        Ok(b) => Some(Arc::new(b)),
+        Err(e) => {
+            out.left
+                .push(format!("every job, service and replica of the spec: {e}"));
+            None
+        }
+    };
+    let names = names(spec);
+    if let Some(backend) = &backend {
+        if scheduler.is_some() {
+            sweep_replicas(spec, backend, &record, &tier, &mut out);
+        }
+        for (name, grace) in &names {
+            match stop_name(backend.as_ref(), &record, &deployment, &tier, name, *grace) {
+                Ok(stopped) if stopped.is_empty() => {}
+                Ok(stopped) => out
+                    .lines
+                    .push(format!("{name}: stopped {}", stopped.join(", "))),
+                Err(e) => out.left.push(format!("{name}: {e}")),
+            }
+        }
+    }
+
+    match wait_gone(spec, BACKUP_WORKER_LOCK, BACKUP_WORKER_BOUND)? {
+        None => out.left.push(format!(
+            "melt deploy backup-worker: the process still runs {} s after the stop request",
+            BACKUP_WORKER_BOUND.as_secs()
+        )),
+        // A backup that was in progress may have started one more tool job before the worker exited.
+        Some(_held) => {
+            if let (Some(backend), Some(snap)) = (&backend, &spec.snapshot) {
+                let tool = snap.tool_name();
+                if let Err(e) = stop_name(backend.as_ref(), &record, &deployment, &tier, &tool, 10)
+                {
+                    out.left.push(format!("{tool}: {e}"));
+                }
+            }
+        }
+    }
+
+    // Last: the services above dial these brokers until they are gone.
+    match crate::deploy::pg_rotation::stop(spec) {
+        Ok(l) => out.lines.extend(l),
+        Err(e) => out.left.push(e),
+    }
+
+    let code = if out.left.is_empty() { 0 } else { 1 };
+    if out.left.is_empty() {
+        out.lines
+            .push("no process of the spec runs. Volumes, secrets and records stay".into());
+    }
+    out.lines
+        .extend(out.left.iter().map(|l| format!("could not stop: {l}")));
+    Ok(Report {
+        code,
+        lines: out.lines,
+    })
+}
