@@ -178,6 +178,13 @@ pub enum Action {
     /// journal writes again, before anything is answered. Principal 0, outcome
     /// 100 + refusal code 25. `detail` is zeros.
     JournalFault = 116,
+    /// An administrator cleared the blocks of refused `TooManyIncidents`
+    /// reports (outcome 0), or was refused (outcome 141 for a caller that is
+    /// no administrator, 126 when no block is saved, otherwise 100 plus the
+    /// audit refusal code). An allowed record's `detail` is the SHA-256 of
+    /// a fixed domain and each cleared latch sequence, scope kind and scope
+    /// ID; a refusal has zeros.
+    IncidentBlockClear = 117,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

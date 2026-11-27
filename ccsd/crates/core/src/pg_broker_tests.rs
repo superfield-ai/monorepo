@@ -2500,3 +2500,26 @@ fn a_journal_fault_is_a_transient_reauthorization_miss() {
     let code = crate::runtime::Refusal::JournalFault.code();
     assert!(transient(Declined::Refused(code)));
 }
+
+#[test]
+fn authorize_db_connection_owes_the_record_of_a_replaced_seal_service() {
+    let e = env();
+    let (rt, session) = granting(&e, false);
+    let c = DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [1; 16],
+    };
+    let live = Liveness {
+        incarnation_id: [101; 16],
+        observed_at: e.now(),
+    };
+    // The use-intent is written, and the refusal's record is not.
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, BROKER, 1, || {
+        rt.authorize_db_connection(BROKER, session, c, live).err()
+    });
+}

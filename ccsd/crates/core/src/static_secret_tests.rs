@@ -469,3 +469,13 @@ fn defeat_run_without_the_policy_check_strong_mode_silently_falls_back() {
     // The same request that the strong-mode test refuses.
     assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
 }
+
+#[test]
+fn release_static_secret_owes_the_record_of_a_replaced_seal_service() {
+    let e = env();
+    let rt = e.stocked(e.cfg(), app_may_release());
+    // The release's own record is written, and the refusal's is not.
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, APP, 1, || {
+        rt.release_static_secret(APP, ROLE).err()
+    });
+}

@@ -39,6 +39,8 @@ use crate::latch::Scope;
 pub const MAX_RECORDS: u64 = 1 << 20;
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PAYLOAD: usize = 1 << 17;
+/// The record kind of [`Event::IncidentBlocksCleared`].
+const KIND_BLOCKS_CLEARED: u64 = 30;
 /// The longest a group commit waits for more records before its fsync.
 pub const GROUP_WAIT: Duration = Duration::from_millis(2);
 /// A group commit stops waiting once this many written bytes are not durable.
@@ -147,6 +149,13 @@ pub enum Event {
     /// A refusal or observation that changes no state but must be audited.
     AuditOnly {
         time: u64,
+    },
+    /// An administrator cleared the blocks of refused `TooManyIncidents`
+    /// reports: the latch sequence and the scope of each (ADR 0010).
+    IncidentBlocksCleared {
+        time: u64,
+        uid: u32,
+        blocks: Vec<(u64, Scope)>,
     },
     /// The vault file at `counter` has manifest hash `manifest_hash`. Journaled
     /// before the file is installed. `kind` is one of the `VAULT_*` constants.
@@ -427,6 +436,7 @@ impl Event {
             | Event::Denial { time, .. }
             | Event::ReconcileConfirmed { time, .. }
             | Event::AuditOnly { time }
+            | Event::IncidentBlocksCleared { time, .. }
             | Event::VaultCommit { time, .. }
             | Event::SecretReleased { time, .. }
             | Event::VaultBackedUp { time, .. }
@@ -524,6 +534,20 @@ impl Event {
                 uint(*torn),
             ]),
             Event::AuditOnly { time } => array(vec![uint(10), uint(*time)]),
+            Event::IncidentBlocksCleared { time, uid, blocks } => {
+                let mut v = vec![
+                    uint(KIND_BLOCKS_CLEARED),
+                    uint(*time),
+                    uint(u64::from(*uid)),
+                ];
+                v.push(uint(blocks.len() as u64));
+                for (seq, scope) in blocks {
+                    v.push(uint(*seq));
+                    v.push(uint(u64::from(scope.kind())));
+                    v.push(bytes(&scope.id_bytes()));
+                }
+                array(v)
+            }
             Event::VaultCommit {
                 time,
                 kind,
@@ -891,6 +915,23 @@ impl Event {
                 torn: f.u64()?,
             },
             10 => Event::AuditOnly { time: f.u64()? },
+            k if k == KIND_BLOCKS_CLEARED => {
+                let time = f.u64()?;
+                let uid = f.u32()?;
+                let n = f.u64()?;
+                if n == 0 || n > crate::latch::SLOTS as u64 {
+                    return Err(CodecError::Shape);
+                }
+                let mut blocks = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let seq = f.u64()?;
+                    let kind = f.u8()?;
+                    let id: [u8; 16] = f.fixed()?;
+                    let scope = Scope::from_parts(kind, id).ok_or(CodecError::Shape)?;
+                    blocks.push((seq, scope));
+                }
+                Event::IncidentBlocksCleared { time, uid, blocks }
+            }
             11 => Event::VaultCommit {
                 time: f.u64()?,
                 kind: f.u8()?,
@@ -1922,6 +1963,11 @@ mod tests {
                 torn: 0,
             },
             Event::AuditOnly { time: 13 },
+            Event::IncidentBlocksCleared {
+                time: 13,
+                uid: 2,
+                blocks: vec![(4, Scope::Lease([1; 16])), (5, Scope::Source([2; 16]))],
+            },
             Event::TeamRequested {
                 time: 14,
                 actor_uid: 2,
