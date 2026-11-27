@@ -212,9 +212,9 @@ impl Drop for Proc {
 
 // ---- the evidence of a failure ------------------------------------------------------------------------------
 
-/// Hard link every capture file under `from` to the same relative path under `to`. A job's output goes with its
-/// incarnation: the rollback of a failed deploy removes the job, and fastenv removes its spool. A link made while the
-/// incarnation exists keeps the bytes.
+/// Hard link every capture file under `from` to the same relative path under `to`. A workload's output goes with its
+/// incarnation: a failed deploy's rollback removes a service the release added, `melt deploy stop` removes every
+/// workload, and fastenv then removes the capture. A link made while the incarnation exists keeps the bytes.
 fn link_captures(from: &Path, to: &Path) {
     for e in fs::read_dir(from).into_iter().flatten().flatten() {
         let (src, dst) = (e.path(), to.join(e.file_name()));
@@ -1963,8 +1963,8 @@ fn assert_log_order(log: &[String]) {
     );
 }
 
-/// The defeat run's check: the forced exit stopped the deploy, and what was kept still holds the job's output, the
-/// server logs and the record-profile report after the rollback removed the job.
+/// The defeat run's check: the forced exit stopped the deploy, and what was kept holds the job's output, the server
+/// logs and the record-profile report.
 fn assert_forced_exit_evidence(run: &Run, s: &Stopped) {
     assert_eq!(s.step, "deploy", "{}\n{:#?}", s.why, run.log);
     assert!(
