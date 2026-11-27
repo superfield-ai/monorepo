@@ -1,6 +1,6 @@
 //! `melt deploy stop` on the native provider: end every process the deployment of one spec started.
 //!
-//! Canonical: `melt/docs/design/deploy.md`, "Stopping a native deployment". Feature
+//! Canonical: `melt/docs/design/deploy.md`, "Stopping a deployment". Feature
 //! `melt-deploy-stop-ends-every-native-workload`.
 //!
 //! The order is the reverse of how the processes depend on each other. The scheduler goes first, while the API

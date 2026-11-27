@@ -898,11 +898,12 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
         self.keeping_lease(|s| s.reconcile(now, r))
     }
 
-    /// One pass that ends the worker type, for `melt deploy stop` (`docs/design/deploy.md`, "Stopping a native
+    /// One pass that ends the worker type, for `melt deploy stop` (`docs/design/deploy.md`, "Stopping a
     /// deployment"). It reconciles as [`Scheduler::tick`] does, then drains every replica it holds, stops each by
     /// its exact incarnation and releases it. It starts none. A drain with a live claim waits up to `drain_grace`
-    /// and is then forced. Past the grace a replica whose drain the queue API cannot answer is stopped too, because
-    /// the caller asked for the processes to end. Call it until the authority holds no replica.
+    /// and is then forced. A replica the registry holds no running worker for is stopped at once. Past the grace
+    /// every replica is stopped whatever the queue API answers, because the caller asked for the processes to end.
+    /// Call it until the authority holds no replica.
     pub fn retire_tick(&mut self) -> TickReport {
         self.retiring = true;
         self.tick()
@@ -1163,52 +1164,79 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             }
         }
 
-        // Retiring: every replica that may run a process begins its drain. It is finished from the next pass on,
-        // exactly as an idle drain is.
+        // Retiring replaces the drain pass: every replica that may run a process is drained and then stopped, in
+        // this pass or a later one, whatever the queue API answers once `drain_grace` has passed.
         if self.retiring {
             for rep in &replicas {
-                if self.store.state.cleanup.contains_key(&rep.id)
-                    || matches!(rep.state, ReplicaState::Draining | ReplicaState::Prepared)
-                {
+                if self.store.state.cleanup.contains_key(&rep.id) {
                     continue;
                 }
                 let Some(inc) = rep.incarnation.as_ref() else {
                     continue;
                 };
+                let started = *self
+                    .store
+                    .state
+                    .drain_started_ms
+                    .entry(rep.id.clone())
+                    .or_insert(now);
+                let expired = now.saturating_sub(started) >= self.cfg.drain_grace_ms;
+                // Closing the claim gate is asked on every pass: repeating it is safe, and a call the queue API did
+                // not answer is not taken as closed.
                 match self.queue.begin_drain(&rep.id, inc.as_str()) {
-                    // It never registered, so it holds no claim.
-                    Err(QueueRefusal::UnknownWorker) => {
+                    Ok(_) => {}
+                    // The registry holds no worker that may claim under this incarnation: it never registered, or it
+                    // is stopped. There is nothing to wait for.
+                    Err(QueueRefusal::UnknownWorker | QueueRefusal::NotAccepting) => {
                         self.store.state.cleanup.insert(rep.id.clone(), false);
                         continue;
                     }
-                    Ok(_) => {}
-                    Err(e) => r.observations.push(format!(
-                        "begin_drain {} refused while stopping: {e:?}",
-                        rep.id
-                    )),
-                }
-                match self
-                    .ctl
-                    .set_state(epoch, &rep.id, ReplicaState::Draining, Some(inc))
-                {
-                    Ok(_) => {
-                        self.store
-                            .state
-                            .drain_started_ms
-                            .entry(rep.id.clone())
-                            .or_insert(now);
-                        r.draining.push(rep.id.clone());
-                    }
-                    Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
-                        self.lose(&mut r, e);
-                        return r;
-                    }
-                    // A replica that cannot be marked draining is stopped by its exact incarnation.
                     Err(e) => {
-                        r.observations
-                            .push(format!("mark {} draining refused: {e:?}", rep.id));
+                        r.observations.push(format!(
+                            "begin_drain {} not answered while stopping: {e:?}",
+                            rep.id
+                        ));
+                        if expired {
+                            self.store.state.cleanup.insert(rep.id.clone(), false);
+                        }
+                        continue;
+                    }
+                }
+                // Recorded as draining only once the registry's gate is closed, so a successor can finish it.
+                if rep.state != ReplicaState::Draining {
+                    match self
+                        .ctl
+                        .set_state(epoch, &rep.id, ReplicaState::Draining, Some(inc))
+                    {
+                        Ok(_) => r.draining.push(rep.id.clone()),
+                        Err(e @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                            self.lose(&mut r, e);
+                            return r;
+                        }
+                        Err(e) => r
+                            .observations
+                            .push(format!("mark {} draining refused: {e:?}", rep.id)),
+                    }
+                }
+                match self.queue.finish_drain(&rep.id, inc.as_str(), false) {
+                    Ok(_) | Err(QueueRefusal::UnknownWorker) => {
                         self.store.state.cleanup.insert(rep.id.clone(), false);
                     }
+                    Err(_) if expired => {
+                        match self.queue.finish_drain(&rep.id, inc.as_str(), true) {
+                            Ok(abandoned) => r.forced.push((rep.id.clone(), abandoned)),
+                            Err(e) => r.observations.push(format!(
+                                "{} is stopped after drain_grace without a recorded drain: {e:?}",
+                                rep.id
+                            )),
+                        }
+                        self.store.state.cleanup.insert(rep.id.clone(), false);
+                    }
+                    // Live claims remain and the grace has not expired: wait.
+                    Err(QueueRefusal::NotAccepting) => {}
+                    Err(e) => r
+                        .observations
+                        .push(format!("drain of {} not finished: {e:?}", rep.id)),
                 }
             }
         }
@@ -1216,7 +1244,7 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
         // 2. Drain pass: finish what is draining, stop only the exact incarnation.
         let draining: Vec<Replica> = replicas
             .iter()
-            .filter(|x| x.state == ReplicaState::Draining)
+            .filter(|x| !self.retiring && x.state == ReplicaState::Draining)
             .cloned()
             .collect();
         for rep in draining {
@@ -1261,17 +1289,9 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
                 Err(QueueRefusal::NotAccepting) => {
                     // Live claims remain and the grace has not expired: wait. Never stop under a claim.
                 }
-                Err(e) => {
-                    r.observations
-                        .push(format!("drain of {} not finished: {e:?}", rep.id));
-                    if self.retiring && expired {
-                        r.observations.push(format!(
-                            "{} is stopped after drain_grace without a recorded drain",
-                            rep.id
-                        ));
-                        self.store.state.cleanup.insert(rep.id.clone(), false);
-                    }
-                }
+                Err(e) => r
+                    .observations
+                    .push(format!("drain of {} not finished: {e:?}", rep.id)),
             }
         }
 

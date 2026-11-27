@@ -1580,6 +1580,13 @@ fn step_scheduler_renewal(run: &mut Run) -> Step {
 
 fn step_stop(run: &mut Run) -> Step {
     let spec = run.root().join("deploy.yaml");
+    // A replica is working when the stop arrives, so the stop has a replica and a live claim to end.
+    let busy = enqueue(run, "at-stop", 6000, false)?;
+    wait_for("a replica to claim the task before the stop", 120, || {
+        task(run, &busy)
+            .filter(|t| t["status"] != "pending" && t["status"] != "completed")
+            .map(|t| t.to_string())
+    })?;
     let (code, text) = run.melt_deploy(&["deploy", "stop", spec.to_str().unwrap()], "stop");
     if code != Some(0) {
         return Err(format!("`melt deploy stop` exited {code:?}: {text}"));
@@ -1600,6 +1607,13 @@ fn step_stop(run: &mut Run) -> Step {
     }
     for line in text.lines() {
         run.say(format!("stop: {line}"));
+    }
+    let log = scheduler_log(run);
+    for line in log.lines().rev().take(8).collect::<Vec<_>>().iter().rev() {
+        run.say(format!("scheduler: {line}"));
+    }
+    if !log.contains("worker: every replica is stopped and released") {
+        return Err(format!("the scheduler did not end every replica:\n{log}"));
     }
     Ok(())
 }

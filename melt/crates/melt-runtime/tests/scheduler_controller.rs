@@ -56,6 +56,11 @@ struct Inner {
     lookup_unknown: bool,
     launch_cost_ms: u64,
     drained: Vec<String>,
+    /// Answer a drain as `melt-queue`'s registry does: only a registered, running worker drains, and only a
+    /// draining one finishes.
+    registry_rules: bool,
+    /// How many of the next `begin_drain` calls the queue API does not answer.
+    begin_unanswered: u32,
     /// Run once while the next `start` or `stop` blocks the pass.
     during_start: Option<Hook>,
     during_stop: Option<Hook>,
@@ -203,6 +208,18 @@ impl QueueApi for Cl {
     }
     fn begin_drain(&self, worker: &str, _inc: &str) -> Result<Vec<String>, QueueRefusal> {
         let mut g = self.g();
+        if g.begin_unanswered > 0 {
+            g.begin_unanswered -= 1;
+            return Err(QueueRefusal::Unavailable("no answer".into()));
+        }
+        if g.registry_rules
+            && !g.workers.as_ref().is_some_and(|ws| {
+                ws.iter()
+                    .any(|w| w.worker_id == worker && w.state != WorkerReg::Stopped)
+            })
+        {
+            return Err(QueueRefusal::NotAccepting);
+        }
         g.drained.push(worker.to_owned());
         if let Some(ws) = g.workers.as_mut() {
             for w in ws.iter_mut().filter(|w| w.worker_id == worker) {
@@ -218,6 +235,14 @@ impl QueueApi for Cl {
         forced: bool,
     ) -> Result<Vec<String>, QueueRefusal> {
         let mut g = self.g();
+        if g.registry_rules
+            && !g.workers.as_ref().is_some_and(|ws| {
+                ws.iter()
+                    .any(|w| w.worker_id == worker && w.state == WorkerReg::Draining)
+            })
+        {
+            return Err(QueueRefusal::NotAccepting);
+        }
         let held = g.claims.get(worker).cloned().unwrap_or_default();
         if held.is_empty() {
             return Ok(vec![]);
@@ -830,10 +855,13 @@ fn a_retiring_pass_waits_the_drain_grace_for_a_live_claim_then_stops_every_repli
     env.clock.advance(300);
     let first = s.retire_tick();
     assert_eq!(first.draining.len(), 2, "{first:?}");
+    assert_eq!(first.stopped.len(), 1, "only the idle one: {first:?}");
     env.clock.advance(300);
     let second = s.retire_tick();
-    assert_eq!(second.stopped.len(), 1, "only the idle one: {second:?}");
-    assert!(second.started.is_empty(), "{second:?}");
+    assert!(
+        second.stopped.is_empty() && second.started.is_empty(),
+        "{second:?}"
+    );
     assert_eq!(replicas(&auth).len(), 1, "the claim holds its replica");
     env.clock.advance(4_500);
     let last = s.retire_tick();
@@ -845,6 +873,65 @@ fn a_retiring_pass_waits_the_drain_grace_for_a_live_claim_then_stops_every_repli
     assert!(last.started.is_empty(), "{last:?}");
     assert!(replicas(&auth).is_empty());
     assert!(s.held_replicas().unwrap().is_empty());
+}
+
+/// No replica is held and no process runs.
+fn assert_all_ended(env: &Env, auth: &Reservations) {
+    assert!(replicas(auth).is_empty(), "{:?}", replicas(auth));
+    assert!(
+        env.cl.g().incs.values().all(|(_, alive)| !alive),
+        "{:?}",
+        env.cl.g().incs
+    );
+}
+
+#[test]
+fn a_retiring_pass_stops_a_replica_that_never_registered() {
+    let env = Env::new();
+    let auth = env.authority(2);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 2), "a");
+    env.cl.g().registry_rules = true;
+    env.cl.set_pending(2);
+    s.tick();
+    assert_eq!(replicas(&auth).len(), 2);
+    // Both are younger than the ready budget and neither has registered.
+    env.clock.advance(300);
+    for _ in 0..3 {
+        s.retire_tick();
+        env.clock.advance(300);
+    }
+    assert_all_ended(&env, &auth);
+}
+
+#[test]
+fn a_retiring_pass_asks_again_after_the_queue_did_not_answer_a_drain() {
+    let env = Env::new();
+    let auth = env.authority(2);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 2), "a");
+    env.cl.g().registry_rules = true;
+    running_pair(&env, &auth, &mut s);
+    env.cl.g().begin_unanswered = 2;
+    env.clock.advance(300);
+    let first = s.retire_tick();
+    assert!(first.stopped.is_empty(), "{first:?}");
+    assert_eq!(replicas(&auth).len(), 2);
+    env.clock.advance(300);
+    s.retire_tick();
+    assert_all_ended(&env, &auth);
+}
+
+#[test]
+fn a_retiring_pass_stops_every_replica_after_the_grace_when_the_queue_never_answers() {
+    let env = Env::new();
+    let auth = env.authority(2);
+    let mut s = env.sched(&auth, 1, env.cfg(0, 2), "a");
+    running_pair(&env, &auth, &mut s);
+    env.cl.g().begin_unanswered = u32::MAX;
+    env.clock.advance(300);
+    assert!(s.retire_tick().stopped.is_empty());
+    env.clock.advance(4_500);
+    s.retire_tick();
+    assert_all_ended(&env, &auth);
 }
 
 #[test]

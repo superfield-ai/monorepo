@@ -1432,7 +1432,7 @@ impl<'a> Deployer<'a> {
     // -- stop -------------------------------------------------------------------------------------------------
 
     /// End every process the provider holds under one service name, each by its exact incarnation, and wait for
-    /// each to be gone (`docs/design/deploy.md`, "Stopping a native deployment"). Returns the incarnations it
+    /// each to be gone (`docs/design/deploy.md`, "Stopping a deployment"). Returns the incarnations it
     /// stopped. The record of a service this stopped says `stopped`, and every record stays: a job that ran to
     /// exit 0 keeps that note. Nothing is removed at the provider, so the next deploy starts the name again. The
     /// error says why the name could not be proven free of a live process.
