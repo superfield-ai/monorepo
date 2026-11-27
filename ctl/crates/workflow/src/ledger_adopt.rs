@@ -119,6 +119,8 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
     let project = ledger_project(db);
     let workflow_hash = db.config().ci_cost_workflow_hash();
     let short = &sha[..sha.len().min(8)];
+    // A flowd that idle-exited since the run was recorded is started again.
+    let spawned = forge_ci::lazy_spawn::ensure_flowd_reachable(socket);
     let answer = match forge_core::bound::ledger_verdict(
         socket,
         &project,
@@ -137,7 +139,14 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
                 ),
             )
         }
-        Err(e) => return Adoption::not(feature_id, format!("could not ask flowd: {e}")),
+        Err(e) => {
+            let why = forge_ci::lazy_spawn::with_spawn_note(
+                format!("could not ask flowd: {e}"),
+                &spawned,
+                socket,
+            );
+            return Adoption::not(feature_id, why);
+        }
     };
     let Some(line) = answer.matched else {
         return match answer.newest_for_sha {

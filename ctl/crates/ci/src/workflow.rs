@@ -49,7 +49,6 @@
 
 use std::path::Path;
 
-use forge_core::bound;
 use forge_core::config::CiStep;
 use forge_core::{FlowStep, SandboxConfig, StepConclusion};
 
@@ -143,7 +142,8 @@ pub fn run_ci_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, Str
     // Socket-unreachable is a refusal by the client, before any request is
     // sent — checked here, zero-cost, before a slot or a worktree exists,
     // same as `ci_exec`.
-    bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
+    // A stopped flowd is started here (`lazy_spawn`).
+    crate::lazy_spawn::ensure_flowd_or_refuse(request.flowd_socket, "forgectl ci-exec")?;
     // `flowd-stale-executor-refused`: the daemon that will run this is asked
     // for its build commit here, before a worktree or a log exists, and a
     // daemon older than this client is a refusal naming both and the

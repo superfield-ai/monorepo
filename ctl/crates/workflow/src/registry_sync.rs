@@ -16,6 +16,7 @@ pub fn sync_registry(db: &Database) -> Result<(Vec<String>, bool), String> {
         );
     }
     let socket = config.flowd_socket.value.clone();
+    let spawned = forge_ci::lazy_spawn::ensure_flowd_reachable(&socket);
     match forge_core::bound::registry_sync(&socket, "forgectl registry sync") {
         Ok(Some(RegistrySyncResponse::Synced { lines, unstocked })) => Ok((lines, unstocked == 0)),
         Ok(Some(RegistrySyncResponse::Refused { reason })) => {
@@ -26,6 +27,10 @@ pub fn sync_registry(db: &Database) -> Result<(Vec<String>, bool), String> {
              not know the registry_sync request); restart it onto a current build",
             socket.display()
         )),
-        Err(e) => Err(format!("registry sync: {e}")),
+        Err(e) => Err(forge_ci::lazy_spawn::with_spawn_note(
+            format!("registry sync: {e}"),
+            &spawned,
+            &socket,
+        )),
     }
 }
