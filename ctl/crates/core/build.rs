@@ -11,6 +11,8 @@ use std::process::Command;
 
 #[path = "build/flowd_inputs.rs"]
 mod flowd_inputs;
+#[path = "build/git_watch.rs"]
+mod git_watch;
 
 /// Set by a caller that already knows the real commit from *outside* this
 /// build — a confined CI container, whose bind-mounted worktree carries a
@@ -31,9 +33,12 @@ const OVERRIDE_VAR: &str = "FORGE_GIT_COMMIT_OVERRIDE";
 fn main() {
     // Without this, the recorded commit is whatever it was when the crate was
     // last compiled for some other reason — which is worse than no commit at
-    // all, because it looks authoritative.
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs");
+    // all, because it looks authoritative. The `-dirty` suffix is as of the
+    // last run: an uncommitted edit alone does not rerun this script.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for path in git_watch::watched_paths(manifest_dir) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     println!("cargo:rerun-if-env-changed={}", OVERRIDE_VAR);
 
     println!("cargo:rustc-env=FORGE_GIT_COMMIT={}", describe_commit());
@@ -41,8 +46,7 @@ fn main() {
     // `flowd-stale-check-by-input-hash`: empty when it cannot be stated
     // (not a checkout, uncommitted flowd inputs), which the stale check reads
     // as "compare commits instead".
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = manifest_dir.join("../..");
     println!(
         "cargo:rustc-env=FORGE_FLOWD_INPUTS={}",
         flowd_inputs::flowd_inputs(&repo).unwrap_or_default()
