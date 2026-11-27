@@ -761,8 +761,18 @@ impl PrivateClone {
     /// Give back what the run wrote at a path the caller named under its
     /// live working directory (the CI report above all): copy each such file
     /// from the clone to the path the caller will read it at.
+    ///
+    /// `forgectl-sync-all-survives-caller-timeout`: a caller that sets
+    /// [`forge_git::CI_REPORT_DELIVERY_ENV`] reads the report from the live
+    /// checkout's git directory, so it goes there and the live worktree never
+    /// holds it, even when that caller is gone. Only a git directory that
+    /// cannot be written falls back to the named path, which the caller
+    /// reads and removes too.
     pub fn copy_back(&self, live: &Path, env: &[(String, String)]) {
-        for (_, value) in env {
+        let to_git_dir = env.iter().any(|(k, v)| {
+            k == forge_git::CI_REPORT_DELIVERY_ENV && v == forge_git::CI_REPORT_DELIVERY_GIT_DIR
+        });
+        for (key, value) in env {
             let Ok(rest) = Path::new(value).strip_prefix(live) else {
                 continue;
             };
@@ -770,9 +780,21 @@ impl PrivateClone {
                 continue;
             }
             let from = self.dir.join(rest);
-            if from.is_file() {
-                let _ = std::fs::copy(&from, value);
+            if !from.is_file() {
+                continue;
             }
+            if to_git_dir && key == CI_REPORT_ENV {
+                let delivered =
+                    forge_git::ci_report_delivery_path(Path::new(value)).is_some_and(|to| {
+                        to.parent()
+                            .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                            && std::fs::copy(&from, &to).is_ok()
+                    });
+                if delivered {
+                    continue;
+                }
+            }
+            let _ = std::fs::copy(&from, value);
         }
     }
 }
@@ -1537,6 +1559,31 @@ mod tests {
             std::fs::read_to_string(wt.join(".forgectl-ci-report-1.json")).unwrap(),
             "{}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `forgectl-sync-all-survives-caller-timeout`: a client that reads the
+    /// report from the git directory gets it there, and the live worktree
+    /// never holds it, so a client that is gone leaves it clean.
+    #[test]
+    fn a_report_delivered_to_the_git_dir_never_enters_the_live_worktree() {
+        let (root, wt, sha) = linked_worktree("deliver");
+        let clone = PrivateClone::create(&wt, &sha, &root.join("c")).expect("clone");
+        std::fs::write(clone.path().join(".forgectl-ci-report-1.json"), "{}").unwrap();
+        let live = wt.join(".forgectl-ci-report-1.json");
+        let env = vec![
+            ("FORGECTL_CI_REPORT".to_string(), live.display().to_string()),
+            (
+                forge_git::CI_REPORT_DELIVERY_ENV.to_string(),
+                forge_git::CI_REPORT_DELIVERY_GIT_DIR.to_string(),
+            ),
+        ];
+        clone.copy_back(&wt, &env);
+        assert!(!live.exists(), "the report entered the live worktree");
+        let delivered = forge_git::ci_report_delivery_path(&live).expect("a git checkout");
+        assert!(!delivered.starts_with(&wt), "{}", delivered.display());
+        assert_eq!(std::fs::read_to_string(delivered).unwrap(), "{}");
+        assert_eq!(git_in(&wt, "git status --porcelain --ignored"), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 

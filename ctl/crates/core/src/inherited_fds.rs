@@ -47,6 +47,32 @@ pub fn mark_inherited_fds_cloexec() {
     }
 }
 
+/// Close every descriptor above 2 except `keep`, which must be 3 or higher.
+/// For a freshly forked process that holds nothing of its own above 2 but
+/// `keep`. Async-signal-safe.
+pub fn close_inherited_fds_except(keep: libc::c_int) {
+    let keep_fd = keep as libc::c_uint;
+    // SAFETY: plain syscalls with integer arguments.
+    let ranged = unsafe {
+        (keep_fd == 3
+            || libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, keep_fd - 1, 0u32) == 0)
+            && libc::syscall(libc::SYS_close_range, keep_fd + 1, libc::c_uint::MAX, 0u32) == 0
+    };
+    if ranged {
+        return;
+    }
+    let mut fd = 3;
+    while fd < FALLBACK_LIMIT {
+        if fd != keep {
+            // SAFETY: closing an fd this process does not use; EBADF is ignored.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        fd += 1;
+    }
+}
+
 /// Close every descriptor above 2. Call it first thing in `main`, before the
 /// process opens a descriptor of its own.
 pub fn close_inherited_fds() {
