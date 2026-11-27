@@ -297,6 +297,18 @@ fn refused_image(step: &str, holder: &str, name: &str, detail: &dyn std::fmt::Di
     name.to_owned()
 }
 
+/// No pin is held for the incarnation: logged like every refusal of admission, and named in full.
+fn pin_lost(step: &str, holder: &str) -> String {
+    let name = "pin-lost: no image pin is held for this incarnation";
+    tracing::warn!(
+        step,
+        incarnation = holder,
+        reason = name,
+        "image admission refused"
+    );
+    name.to_owned()
+}
+
 /// Image admission over the authorized layer cache and the live registry source: the one
 /// `ImageAdmission` the server uses. A pin is held for the incarnation from `prepare` until it ends.
 pub struct LiveImageAdmission<S: DescriptorSource<Grant = RegistryGrant>> {
@@ -371,7 +383,7 @@ impl<S: DescriptorSource<Grant = RegistryGrant> + Send + Sync> ImageAdmission
         match g.get(holder) {
             // An incarnation prepared by an earlier daemon has no pin here: it was never admitted by
             // this one, and nothing is assumed.
-            None => Err("pin-lost: no image pin is held for this incarnation".to_owned()),
+            None => Err(pin_lost("recheck", holder)),
             Some(p) => self
                 .cache
                 .recheck(p)
@@ -382,7 +394,7 @@ impl<S: DescriptorSource<Grant = RegistryGrant> + Send + Sync> ImageAdmission
     fn job_root(&self, holder: &str, verify: bool) -> Result<Option<std::path::PathBuf>, String> {
         let g = self.pins.lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = g.get(holder) else {
-            return Err("pin-lost: no image pin is held for this incarnation".to_owned());
+            return Err(pin_lost("job-root", holder));
         };
         if verify {
             self.cache

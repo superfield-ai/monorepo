@@ -2215,6 +2215,48 @@ fn an_activated_process_is_adopted_through_its_pidfd() {
     assert!(w.kills.lock().unwrap().is_empty());
 }
 
+/// A job that ends with its server and is still exiting when the next server reconciles is never adopted: it is
+/// killed and its end recorded, or, while its cgroup holds a member, it is held uncertain.
+#[test]
+fn a_job_that_ends_with_its_server_is_never_adopted_while_it_exits() {
+    let d = tmp();
+    let clk = clock();
+    let w = World::default();
+    let (id, _) = adoptable(d.path(), &clk, &w);
+    {
+        let (j, _) = open(d.path(), &clk);
+        activate(&j, &id);
+    }
+    let (j, _) = open(d.path(), &clk);
+    let rep = reconcile_as(&j, &FakeProbe::new(&w), JobsAtRestart::EndWithTheirServer).unwrap();
+    assert!(rep.adopted.is_empty());
+    assert_eq!(rep.exited_unobserved, vec![id.clone()]);
+    let v = j.incarnation(&id).unwrap();
+    assert_eq!(v.lifecycle, Lifecycle::Exited);
+    assert_eq!(v.exit, Some(ExitView::Unobserved));
+}
+
+#[test]
+fn a_job_that_ends_with_its_server_and_outlives_the_kill_is_held_uncertain() {
+    let d = tmp();
+    let clk = clock();
+    let w = World::default();
+    let (id, _) = adoptable(d.path(), &clk, &w);
+    {
+        let (j, _) = open(d.path(), &clk);
+        activate(&j, &id);
+    }
+    let probe = Stubborn {
+        inner: FakeProbe::new(&w),
+        mode: KillMode::Succeeds,
+    };
+    let (j, _) = open(d.path(), &clk);
+    let rep = reconcile_as(&j, &probe, JobsAtRestart::EndWithTheirServer).unwrap();
+    assert!(rep.adopted.is_empty());
+    assert_eq!(rep.cleanup_pending.len(), 1, "{:?}", rep.cleanup_pending);
+    assert_eq!(j.incarnation(&id).unwrap().lifecycle, Lifecycle::Uncertain);
+}
+
 #[test]
 fn a_reused_or_foreign_pid_is_never_signalled() {
     // The PID is live and has another start time: the original died, the number was reused.

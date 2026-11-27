@@ -299,9 +299,28 @@ fn is_activated(l: Lifecycle) -> bool {
     )
 }
 
-/// Reconcile every live incarnation and every reserved cgroup. Run it once,
-/// after `Journal::open`, before the service accepts a request.
+/// Whether the jobs of the server's launcher outlive the server that launched them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobsAtRestart {
+    /// An activated process the next server proves is running is adopted.
+    MayRunOn,
+    /// Every job ends with its server (`HoldLauncher::jobs_end_with_server`). A process proven at
+    /// restart is one that is still exiting: it is killed and finished, never adopted.
+    EndWithTheirServer,
+}
+
+/// Reconcile every live incarnation and every reserved cgroup, adopting what is proven running. Run it
+/// once, after `Journal::open`, before the service accepts a request.
 pub fn reconcile(journal: &Journal, probe: &dyn ProcessProbe) -> Result<Report, RecoveryError> {
+    reconcile_as(journal, probe, JobsAtRestart::MayRunOn)
+}
+
+/// [`reconcile`], for a launcher whose jobs do what `jobs` says when their server ends.
+pub fn reconcile_as(
+    journal: &Journal,
+    probe: &dyn ProcessProbe,
+    jobs: JobsAtRestart,
+) -> Result<Report, RecoveryError> {
     let host = probe.boot_id()?;
     if host != journal.boot_id() {
         return Err(RecoveryError::BootMismatch {
@@ -311,7 +330,7 @@ pub fn reconcile(journal: &Journal, probe: &dyn ProcessProbe) -> Result<Report, 
     }
     let mut report = Report::default();
     for inc in journal.live_incarnations() {
-        if let Err(e) = reconcile_one(journal, probe, &inc, &mut report) {
+        if let Err(e) = reconcile_one(journal, probe, jobs, &inc, &mut report) {
             // A doubt is never resolved by acting. Leave it uncertain.
             let why = format!("recovery could not decide: {e}");
             hold_uncertain(journal, &inc, &why, &mut report)?;
@@ -381,6 +400,7 @@ fn finish_gone(
 fn reconcile_one(
     journal: &Journal,
     probe: &dyn ProcessProbe,
+    jobs: JobsAtRestart,
     inc: &IncarnationView,
     report: &mut Report,
 ) -> Result<(), RecoveryError> {
@@ -432,6 +452,19 @@ fn reconcile_one(
                 report.killed_unactivated.push(inc.id.clone());
                 report.failed.push(inc.id.clone());
                 Ok(())
+            }
+            // The kill of a dead server's job is asynchronous, so its process can still be here. Adopting
+            // it would leave an incarnation that reads running, with no image pin and nothing that ever
+            // records its end. A cgroup that does not empty in the grace holds it uncertain.
+            _ if jobs == JobsAtRestart::EndWithTheirServer => {
+                pin.kill()?;
+                finish_gone(
+                    journal,
+                    probe,
+                    inc,
+                    "the job ended with its server",
+                    report,
+                )
             }
             Lifecycle::Activating => {
                 journal.transition(
