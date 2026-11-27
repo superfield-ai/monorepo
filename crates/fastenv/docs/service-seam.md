@@ -1327,8 +1327,9 @@ fixed 60 seconds. The cause is inferred to be the busy disk, as for the limits c
 The 10 and 30 second bounds are implementer defaults, not owner decisions.
 
 The second failure was "the incarnation that died with its server reads Running, not ended". That change named the
-pressure in it and did not remove it. Its cause, reproduced on 27 November 2026, was a restarted server that adopted
-the old job's process while it was still exiting. Fixed: see "A job ends with its server".
+pressure in it and did not remove it. The same state was reproduced on 27 November 2026 from a restarted server that
+adopted the old job's process while it was still exiting, so that is the inferred cause of this failure. That path is
+fixed: see "A job ends with its server".
 
 Tests: at grant tier, `tests/native_limits.rs` runs two inventory defeat runs, a leftover process and a job that never
 ends, and `tests/native_faults.rs` one, a process left behind by a dead server. Each fails the case naming the
@@ -2300,14 +2301,18 @@ so (`HoldLauncher::jobs_end_with_server`, true for `NsHold`). For it, recovery n
 second cleanup grace holds the incarnation `uncertain`, which refuses a new exec, until a later restart finds it empty.
 Nothing else resolves it.
 
-The cause this fixes. A server that adopted the exiting process read it `running`. A new exec on it passed the
+The failure this fixes. A server that adopted the exiting process read it `running`. A new exec on it passed the
 incarnation check, found no image pin, because the pin belonged to the dead server, and was refused as
-`image: pin-lost` with the missing capability `image-admission`. In the death-boundary case that refusal reads
-`REFUSED, unsupported: image-admission`, which failed `record-profile` in all three grant-host reference cases on
-27 November 2026 at main `b086369ae`. That run logged no reason, so it is not read from that run. The same refusal
-was reproduced on the developer host with the installed launcher by holding the old job in its exit with `ptrace`
-across a restart. Tests: `a_job_still_exiting_at_restart_ends_with_its_server_and_is_never_adopted` (`tests/native_faults.rs`,
-grant tier) and two cases in `tests/runtime_journal.rs`.
+`image: pin-lost` with the missing capability `image-admission`. The same refusal was reproduced on the developer host
+with the installed launcher, on the server code before this change, by holding the old job in its exit with `ptrace`
+across a restart. In the death-boundary case, which retries its exec across a restart, that refusal reads
+`REFUSED, unsupported: image-admission`.
+
+That refusal failed `record-profile` in all three grant-host reference cases on 27 November 2026 at main `b086369ae`.
+That this path caused it is inferred from the code and the reproduction. That run logged no reason, so another image
+admission refusal is not ruled out. The next one is logged with its step and reason. Tests:
+`a_job_still_exiting_at_restart_ends_with_its_server_and_is_never_adopted` (`tests/native_faults.rs`, grant tier) and
+two cases in `tests/runtime_journal.rs`.
 
 What a provider declares. `FaultControl::adoption` has no default. Every
 provider says whether it adopts. `Ok` declares adoption, and the cases run every
