@@ -140,6 +140,15 @@ impl Fixture {
         find_key(&json, "ci_run_pid")
     }
 
+    /// Whether `pid` runs on this fixture's own plan, so that signalling it
+    /// reaches only a process this test started.
+    fn is_our_process(&self, pid: i32) -> bool {
+        let plan = self.repo.join("proj.plan");
+        pid > 1
+            && std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|line| String::from_utf8_lossy(&line).contains(&*plan.to_string_lossy()))
+    }
+
     fn assert_no_report_in_worktree(&self) {
         let left: Vec<String> = std::fs::read_dir(&self.worktree)
             .unwrap()
@@ -307,6 +316,10 @@ fn a_cut_off_sync_all_still_records_its_verdict_and_leaves_no_report() {
 fn a_killed_recorder_leaves_no_report_and_the_next_command_records_the_verdict() {
     let fixture = Fixture::new();
     let mut running = fixture.start_sync_all();
+    assert!(
+        fixture.is_our_process(running.worker),
+        "the plan must name a process of this test"
+    );
     assert_eq!(unsafe { libc::kill(running.worker, libc::SIGKILL) }, 0);
     let client = running.client.take().unwrap();
     let out = client.wait_with_output().unwrap();
