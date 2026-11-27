@@ -178,18 +178,20 @@ impl Inner {
             let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
             let t = (self.cfg.clock)().max(self.high_water);
             let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
-            // `fence.log` holds the step already: its record is kept until written.
+            // `fence.log` holds the event already, unless its own append
+            // failed: the record is kept until written.
             wrote = wrote.and(self.audit_effect(Event::AuditOnly { time: t }, meta));
         }
         wrote
     }
 
-    /// At start: writes the record of every step `fence.log` holds that the
-    /// journal lacks (ADR 0025 decision 7), as principal 0. `journaled` is the
-    /// action and detail of each fence step record of the journal.
+    /// At start: writes the record of every step, refused piece of evidence and
+    /// rejected old incarnation `fence.log` holds that the journal lacks (ADR
+    /// 0025 decision 7), as principal 0. `journaled` is the action, outcome and
+    /// detail of each fence record of the journal.
     pub(super) fn record_logged_fence_steps(
         &mut self,
-        mut journaled: Vec<(u8, [u8; 32])>,
+        mut journaled: Vec<(u8, u16, [u8; 32])>,
     ) -> Result<(), Refusal> {
         let Some(f) = self.fence.as_ref() else {
             return Ok(());
@@ -200,7 +202,7 @@ impl Inner {
         }
         for e in f.logged_events().to_vec() {
             let (action, outcome, detail) = e.audit_parts();
-            let wanted = (action as u8, detail);
+            let wanted = (action as u8, outcome, detail);
             if let Some(i) = journaled.iter().position(|r| *r == wanted) {
                 journaled.swap_remove(i);
                 continue;

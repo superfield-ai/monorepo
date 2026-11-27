@@ -304,8 +304,10 @@ impl Inner {
     }
 
     /// Writes every pending summary, as a clean stop does. A failure leaves the
-    /// count unwritten: the stop goes on.
-    pub(super) fn flush_refusal_summaries(&mut self) {
+    /// count unwritten and is returned, after every summary was tried: the
+    /// stop is refused.
+    pub(super) fn flush_refusal_summaries(&mut self) -> Result<(), Refusal> {
+        let mut wrote = Ok(());
         let pending: Vec<(u32, u64, u64)> = self
             .signing_audit
             .uids
@@ -314,12 +316,16 @@ impl Inner {
             .map(|(uid, w)| (*uid, w.suppressed, w.start))
             .collect();
         for (uid, count, start) in pending {
-            if self.release_summary(uid, count, start).is_ok() {
-                if let Some(w) = self.signing_audit.uids.get_mut(&uid) {
-                    w.suppressed = 0;
+            match self.release_summary(uid, count, start) {
+                Ok(()) => {
+                    if let Some(w) = self.signing_audit.uids.get_mut(&uid) {
+                        w.suppressed = 0;
+                    }
                 }
+                Err(r) => wrote = wrote.and(Err(r)),
             }
         }
+        wrote
     }
 
     /// Gives back the slot of a refusal record that was not written.

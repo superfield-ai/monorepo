@@ -13,6 +13,11 @@
 //! journal holds the record of each step `fence.log` holds before any request.
 //! Its defeat run restarts with the replay of `fence.log` off.
 //!
+//! Two more kill tests do the same for refused fence evidence and for a
+//! rejected old incarnation (feature
+//! `ccsd-incident-block-clear-and-remaining-owed-records`), each with the same
+//! defeat run.
+//!
 //! The run: restore into incarnation 2, start `ccsd`, show a secret release, a
 //! policy and an approval refused while fenced, submit each kind of evidence
 //! and show serving resume, then show an approval of the old incarnation
@@ -35,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ccsd_core::approval::{ApprovalAction, ApprovalRequest, Bundle};
-use ccsd_core::audit::AuditRecord;
+use ccsd_core::audit::{Action as AuditAction, AuditRecord};
 use ccsd_core::fencing::{
     Attestation, Exception, FenceConfig, FenceEvent, FenceSigner, FencingMode, LocalItem1, Roster,
     SignedAttestation, SignedException, Subject, Termination,
@@ -58,6 +63,7 @@ const ROLE: &str = "/db/app/role";
 /// `Refusal::Fence(Fenced)` and `Refusal::Fence(OldIncarnation)` on the wire.
 const CODE_FENCED: u16 = 130;
 const CODE_OLD: u16 = 131;
+const CODE_JOURNAL_FAULT: u16 = 25;
 
 fn me() -> u32 {
     // SAFETY: getuid cannot fail.
@@ -897,4 +903,143 @@ fn defeat_a_restart_that_does_not_replay_the_fence_log_leaves_the_record_missing
         Message::ControlOk
     );
     assert_eq!(step_records(&h.b_dir, &item1), [0; 4]);
+}
+
+/// The outcomes of the journal's records of `action`, in order.
+fn outcomes(store: &Path, action: AuditAction) -> Vec<u16> {
+    let mut out = Vec::new();
+    replay_readonly(&store.join("journal.log"), |_, a| {
+        if let Some(a) = a {
+            let r = AuditRecord::decode(&a.bytes).unwrap();
+            if r.action == action as u8 {
+                out.push(r.outcome);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+/// Restarts the daemon of `h` with the journal fault hook armed by the file it
+/// returns, which does not exist yet.
+fn with_fault_hook(w: &World, h: &mut Host, tag: u8) -> PathBuf {
+    let socket = h.ccsd.socket.clone();
+    let fail = w.root.join(format!("fail{tag}"));
+    h.ccsd.kill();
+    h.ccsd = Ccsd::start_with(
+        &socket,
+        &h.b_dir,
+        h.store,
+        &h.fence_cfg,
+        false,
+        &[("CCSD_TEST_JOURNAL_FAIL_FILE", &fail)],
+    );
+    assert_eq!(call(&socket, Message::ConfirmReconcile), Message::ControlOk);
+    fail
+}
+
+fn kill_and_restart(h: &mut Host, restart_env: &[(&str, &Path)]) {
+    let socket = h.ccsd.socket.clone();
+    h.ccsd.kill();
+    h.ccsd = Ccsd::start_with(&socket, &h.b_dir, h.store, &h.fence_cfg, false, restart_env);
+}
+
+/// Evidence refused twice, once on a healthy journal and once while no journal
+/// write succeeds, then a kill and a restart.
+fn evidence_refused_before_a_kill(w: &World, tag: u8, restart_env: &[(&str, &Path)]) -> Host {
+    let mut h = restored_host(w, tag, FencingMode::Infrastructure, 900, false);
+    let fail = with_fault_hook(w, &mut h, tag);
+    // Before item 1, the expiry wait is refused.
+    let (ok, text) = h.ccsd.ctl(&["fence", "expiry-wait"]);
+    assert!(!ok && field(&text, "item2") == "none", "{text}");
+    assert_eq!(outcomes(&h.b_dir, AuditAction::FenceRefused).len(), 1);
+    std::fs::write(&fail, b"").unwrap();
+    let (ok, text) = h.ccsd.ctl(&["fence", "expiry-wait"]);
+    assert!(!ok && text.contains("JournalFault"), "{text}");
+    assert_eq!(
+        outcomes(&h.b_dir, AuditAction::FenceRefused).len(),
+        1,
+        "owed, not written"
+    );
+    std::fs::remove_file(&fail).unwrap();
+    kill_and_restart(&mut h, restart_env);
+    h
+}
+
+#[test]
+fn refused_evidence_owed_at_a_kill_is_recorded_before_any_answer() {
+    let w = world();
+    let mut h = evidence_refused_before_a_kill(&w, 8, &[]);
+    // Nothing has been sent to this daemon: both records are there, alike.
+    let records = outcomes(&h.b_dir, AuditAction::FenceRefused);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0], records[1]);
+    // A further start writes neither twice.
+    kill_and_restart(&mut h, &[]);
+    assert_eq!(outcomes(&h.b_dir, AuditAction::FenceRefused), records);
+}
+
+#[test]
+fn defeat_a_restart_without_the_replay_loses_the_refused_evidence() {
+    let w = world();
+    let off = Path::new("1");
+    let h = evidence_refused_before_a_kill(&w, 9, &[("CCSD_TEST_NO_FENCE_REPLAY", off)]);
+    assert_eq!(outcomes(&h.b_dir, AuditAction::FenceRefused).len(), 1);
+}
+
+/// An activated store rejects an old incarnation while no journal write
+/// succeeds, then a kill and a restart.
+fn old_incarnation_rejected_before_a_kill(
+    w: &World,
+    tag: u8,
+    restart_env: &[(&str, &Path)],
+) -> Host {
+    let mut h = restored_host(w, tag, FencingMode::Infrastructure, 2, false);
+    until_item1(&h);
+    std::thread::sleep(Duration::from_secs(3));
+    for step in ["expiry-wait", "activate"] {
+        let (ok, text) = h.ccsd.ctl(&["fence", step]);
+        assert!(ok, "{text}");
+    }
+    let fail = with_fault_hook(w, &mut h, tag);
+    assert_eq!(
+        outcomes(&h.b_dir, AuditAction::OldIncarnationRejected),
+        [0u16; 0]
+    );
+    std::fs::write(&fail, b"").unwrap();
+    let m = call(&h.ccsd.socket, approval_bundle(h.store, 1));
+    assert!(refused_with(&m, CODE_JOURNAL_FAULT), "{m:?}");
+    assert_eq!(
+        outcomes(&h.b_dir, AuditAction::OldIncarnationRejected),
+        [0u16; 0],
+        "owed, not written"
+    );
+    std::fs::remove_file(&fail).unwrap();
+    kill_and_restart(&mut h, restart_env);
+    h
+}
+
+#[test]
+fn a_rejected_old_incarnation_owed_at_a_kill_is_recorded_before_any_answer() {
+    let w = world();
+    let mut h = old_incarnation_rejected_before_a_kill(&w, 10, &[]);
+    let records = outcomes(&h.b_dir, AuditAction::OldIncarnationRejected);
+    assert_eq!(records.len(), 1);
+    kill_and_restart(&mut h, &[]);
+    assert_eq!(
+        outcomes(&h.b_dir, AuditAction::OldIncarnationRejected),
+        records
+    );
+}
+
+#[test]
+fn defeat_a_restart_without_the_replay_loses_the_rejected_old_incarnation() {
+    let w = world();
+    let off = Path::new("1");
+    let h = old_incarnation_rejected_before_a_kill(&w, 11, &[("CCSD_TEST_NO_FENCE_REPLAY", off)]);
+    assert_eq!(
+        outcomes(&h.b_dir, AuditAction::OldIncarnationRejected),
+        [0u16; 0]
+    );
 }

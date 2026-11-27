@@ -84,6 +84,7 @@ pub fn is_monitor_request(m: &Message) -> bool {
             | Message::MonitorRecordIncidents { .. }
             | Message::MonitorRecordGap { .. }
             | Message::MonitorAckCursor { .. }
+            | Message::IncidentBlocksClear
     )
 }
 
@@ -107,6 +108,13 @@ pub fn serve_with(
             };
             Ok(Message::IncidentReport {
                 incidents: rt.incident_report(reader)?.into_iter().map(view).collect(),
+            })
+        }
+        Message::IncidentBlocksClear => {
+            let c = rt.clear_incident_blocks(uid)?;
+            Ok(Message::IncidentBlocksCleared {
+                leases: c.leases,
+                sources: c.sources,
             })
         }
         Message::RotationWorkRequest => Ok(Message::RotationWork {

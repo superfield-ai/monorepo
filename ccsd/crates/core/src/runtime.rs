@@ -129,8 +129,8 @@ pub use migration::{
     BeginReceipt, MigrationStanding, ReceiveReport, TargetSession, ENROLLMENT_TOKEN_TTL_SECS,
 };
 pub use monitor_ops::{
-    CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
-    MAX_INCIDENTS,
+    ClearedBlocks, CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault,
+    RotationItem, MAX_INCIDENTS,
 };
 pub use password_hash::{
     ReleasedHash, HASH_LANES, HASH_MEMORY_KIB, HASH_PASSES, PASSWORD_HASH_PROVIDER,
@@ -702,6 +702,11 @@ pub enum Refusal {
     Approval(ApprovalFault),
     /// The writer fence refused a call. See [`FenceFault`].
     Fence(FenceFault),
+    /// `incidents clear` found no saved `TooManyIncidents` block. Code 26.
+    NoIncidentBlock,
+    /// A clean stop could not write a pending signing refusal summary, so it
+    /// wrote no clean-shutdown marker. Code 27.
+    SigningSummaryUnwritten,
     /// A development-only weak path (ADR 0008: environment delivery or a
     /// socket release of a static secret's plaintext) asked for under a
     /// policy whose mode is not `Development`: a production profile never
@@ -780,6 +785,11 @@ pub(crate) mod code_map {
     /// The audit journal failed and the failure is not yet recorded
     /// (ADR 0010). In the fixed range 24 to 29.
     pub const JOURNAL_FAULT: u16 = 25;
+    /// No saved `TooManyIncidents` block to clear. In the fixed range 24 to 29.
+    pub const NO_INCIDENT_BLOCK: u16 = 26;
+    /// A clean stop could not write a signing refusal summary. In the fixed
+    /// range 24 to 29.
+    pub const SIGNING_SUMMARY_UNWRITTEN: u16 = 27;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
@@ -805,6 +815,9 @@ pub(crate) mod code_map {
         assert!(21 < PROXY_BASE);
         assert!(SEAL_SERVICE_NOT_AUTHENTICATED < PROXY_BASE && SEAL_SERVICE_NOT_AUTHENTICATED > 23);
         assert!(JOURNAL_FAULT > SEAL_SERVICE_NOT_AUTHENTICATED && JOURNAL_FAULT < PROXY_BASE);
+        assert!(NO_INCIDENT_BLOCK > JOURNAL_FAULT);
+        assert!(SIGNING_SUMMARY_UNWRITTEN > NO_INCIDENT_BLOCK);
+        assert!(SIGNING_SUMMARY_UNWRITTEN < PROXY_BASE);
     };
 }
 
@@ -854,6 +867,8 @@ impl Refusal {
             Self::SigningKey(_) => code_map::SIGNING_KEY,
             Self::Unavailable => code_map::UNAVAILABLE,
             Self::JournalFault => code_map::JOURNAL_FAULT,
+            Self::NoIncidentBlock => code_map::NO_INCIDENT_BLOCK,
+            Self::SigningSummaryUnwritten => code_map::SIGNING_SUMMARY_UNWRITTEN,
         }
     }
 }
@@ -1019,6 +1034,10 @@ struct Inner {
     sessions: HashMap<[u8; 16], Session>,
     nonces: HashSet<[u8; 16]>,
     denied: HashSet<Scope>,
+    /// Scopes an `emergency_stop` holds in memory. No clear lifts them.
+    stopped: HashSet<Scope>,
+    /// Latch sequences of the cleared `TooManyIncidents` blocks.
+    cleared_blocks: HashSet<u64>,
     high_water: u64,
     audit: AuditState,
     /// Every stream epoch of this incarnation, oldest first, kept as records
@@ -1055,7 +1074,7 @@ struct Inner {
     cursors: BTreeMap<String, CursorRecord>,
     /// Recorded losses in raw sources, in journal order.
     gaps: Vec<GapRecord>,
-    /// Sources an unattributed incident froze. Never lifted here.
+    /// Sources a stored unattributed incident froze. Never lifted here.
     frozen_sources: BTreeSet<String>,
     /// Manual rotation jobs (ADR 0007), one in flight per secret path.
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
@@ -1162,7 +1181,10 @@ struct Replay {
     policy: Option<Policy>,
     sessions: HashMap<[u8; 16], Session>,
     nonces: HashSet<[u8; 16]>,
-    denied: HashSet<Scope>,
+    /// Journaled denials not cleared since, by latch sequence.
+    denials: Vec<(u64, Scope)>,
+    /// Latch sequences of the cleared `TooManyIncidents` blocks.
+    cleared_blocks: HashSet<u64>,
     confirmed_latch_seq: u64,
     confirmed_torn: u64,
     high_water: u64,
@@ -1173,7 +1195,7 @@ struct Replay {
     /// Newest journaled vault commit: counter and manifest hash.
     vault: Option<(u64, [u8; 32])>,
     /// The action and detail of every fence step record (ADR 0025).
-    fence_records: Vec<(u8, [u8; 32])>,
+    fence_records: Vec<(u8, u16, [u8; 32])>,
     leases: HashMap<[u8; 16], provider_ops::Lease>,
     incidents: BTreeMap<monitor_ops::IncidentKey, monitor_ops::StoredIncident>,
     cursors: BTreeMap<String, CursorRecord>,
@@ -1198,7 +1220,8 @@ impl Replay {
             policy: None,
             sessions: HashMap::new(),
             nonces: HashSet::new(),
-            denied: HashSet::new(),
+            denials: Vec::new(),
+            cleared_blocks: HashSet::new(),
             confirmed_latch_seq: 0,
             confirmed_torn: 0,
             high_water: 0,
@@ -1232,10 +1255,17 @@ impl Replay {
             if let (Ok(rec), Some(cur)) = (AuditRecord::decode(&a.bytes), self.epochs.last_mut()) {
                 cur.records = rec.sequence;
                 cur.head_hash = a.hash();
-                if rec.action == AuditAction::FenceStep as u8
-                    || rec.action == AuditAction::UnfencedActivation as u8
+                if [
+                    AuditAction::FenceStep,
+                    AuditAction::FenceRefused,
+                    AuditAction::UnfencedActivation,
+                    AuditAction::OldIncarnationRejected,
+                ]
+                .iter()
+                .any(|a| rec.action == *a as u8)
                 {
-                    self.fence_records.push((rec.action, rec.detail));
+                    self.fence_records
+                        .push((rec.action, rec.outcome, rec.detail));
                 }
             }
         }
@@ -1387,8 +1417,23 @@ impl Replay {
             Event::Denial {
                 latch_seq, scope, ..
             } => {
-                self.denied.insert(*scope);
+                self.denials.push((*latch_seq, *scope));
                 self.confirmed_latch_seq = self.confirmed_latch_seq.max(*latch_seq);
+            }
+            Event::IncidentBlocksCleared { blocks, .. } => {
+                for (seq, scope) in blocks {
+                    self.cleared_blocks.insert(*seq);
+                    self.denials.retain(|(s, _)| s != seq);
+                    // The block ended the session, whether or not its close
+                    // was written. A clear revives nothing.
+                    if let Scope::Lease(id) = scope {
+                        if let Some(s) = self.sessions.get_mut(id) {
+                            if !matches!(s.status, Status::Closed(_)) {
+                                s.status = Status::Closed(CloseReason::Denied);
+                            }
+                        }
+                    }
+                }
             }
             Event::ReconcileConfirmed {
                 latch_seq, torn, ..
@@ -1469,6 +1514,8 @@ impl Runtime {
             sessions: HashMap::new(),
             nonces: HashSet::new(),
             denied: HashSet::new(),
+            stopped: HashSet::new(),
+            cleared_blocks: HashSet::new(),
             high_water: now,
             epoch_log: vec![AuditEpoch {
                 store_id: cfg_store_id,
@@ -1541,11 +1588,13 @@ impl Runtime {
             None => (None, None),
         };
 
-        let mut denied = replay.denied.clone();
+        let mut denied: HashSet<Scope> = replay.denials.iter().map(|(_, s)| *s).collect();
         let (latch_newer, torn) = match &contents {
             Some(c) => {
                 for r in &c.records {
-                    denied.insert(r.scope);
+                    if !(r.block && replay.cleared_blocks.contains(&r.seq)) {
+                        denied.insert(r.scope);
+                    }
                 }
                 if c.torn > 0 {
                     // A torn slot is a present denial of unknown scope.
@@ -1632,6 +1681,8 @@ impl Runtime {
             sessions: replay.sessions,
             nonces: replay.nonces,
             denied,
+            stopped: HashSet::new(),
+            cleared_blocks: replay.cleared_blocks,
             high_water: now,
             epoch_log,
             audit: AuditState {
@@ -2299,6 +2350,7 @@ impl Runtime {
             return Err(g.denial_refusal(Refusal::Unauthorized));
         }
         g.denied.insert(scope);
+        g.stopped.insert(scope);
         Ok(())
     }
 
@@ -2380,13 +2432,16 @@ impl Runtime {
 
     /// Writes the clean-shutdown marker and releases the journal. Refused
     /// unless the runtime is `Normal`, so a pending reconcile is never
-    /// forgotten. A refusal hands the runtime back.
+    /// forgotten, and while a signing refusal summary cannot be written. A
+    /// refusal hands the runtime back.
     pub fn shutdown_clean(self) -> Result<(), Box<ShutdownRefused>> {
         let outcome = (|| {
             let mut g = self.guard()?;
             g.require_normal()?;
-            g.flush_refusal_summaries();
+            let summaries = g.flush_refusal_summaries();
             g.unfaulted()?;
+            // A count only the memory holds would be lost with the process.
+            summaries.map_err(|_| Refusal::SigningSummaryUnwritten)?;
             let now = (g.cfg.clock)().max(g.high_water);
             g.append_unsigned(&Event::CleanShutdown { time: now })
         })();
@@ -2410,6 +2465,9 @@ fn scope_covers(scope: &Scope, id: &[u8; 16], uid: u32) -> bool {
         Scope::Lease(l) | Scope::Session(l) => l == id,
         Scope::Principal(p) => *p == uid,
         Scope::Store => true,
+        // A source block gates new use ([`Inner::source_gate`]) and ends no
+        // session, as a freeze does.
+        Scope::Source(_) => false,
     }
 }
 
@@ -2476,6 +2534,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Proxy(f) => 70 + *f as u16,
             Refusal::AuditDeadline => 22,
             Refusal::JournalFault => code_map::JOURNAL_FAULT,
+            Refusal::NoIncidentBlock => code_map::NO_INCIDENT_BLOCK,
             Refusal::SigningKey(_) => 150,
             _ => 0,
         }
@@ -2771,10 +2830,16 @@ impl Inner {
     /// `Stopped` with the in-memory denial in force and acknowledges
     /// `NotDurable`.
     fn deny_scope(&mut self, uid: u32, scope: Scope) -> DenialAck {
+        self.deny_scope_as(uid, scope, false)
+    }
+
+    /// [`Inner::deny_scope`]. `block` marks the block of a refused
+    /// `TooManyIncidents` report, which an administrator may clear.
+    fn deny_scope_as(&mut self, uid: u32, scope: Scope, block: bool) -> DenialAck {
         self.denied.insert(scope);
         // Denial must not depend on a sane clock.
         let now = (self.cfg.clock)().max(self.high_water);
-        let Some(latch_seq) = self.latch_scope(uid, scope, now) else {
+        let Some(latch_seq) = self.latch_scope(uid, scope, now, block) else {
             self.state = State::Stopped;
             return DenialAck::NotDurable;
         };
@@ -2899,20 +2964,26 @@ impl Inner {
 
     /// Writes `scope` to the latch. Returns its sequence, or `None` if the
     /// latch is missing, full, unreadable or unwritable. An already latched
-    /// scope is reported as latched.
-    fn latch_scope(&mut self, uid: u32, scope: Scope, now: u64) -> Option<u64> {
+    /// scope is reported as latched. A clearable block does not stand for any
+    /// other denial, and a cleared block stands for nothing.
+    fn latch_scope(&mut self, uid: u32, scope: Scope, now: u64, block: bool) -> Option<u64> {
         let latch = self.latch.as_ref()?;
         let contents = latch.read().ok()?;
-        if let Some(r) = contents.records.iter().find(|r| r.scope == scope) {
+        if let Some(r) = contents.records.iter().find(|r| {
+            r.scope == scope && (!r.block || (block && !self.cleared_blocks.contains(&r.seq)))
+        }) {
             return Some(r.seq);
         }
-        let seq = contents.max_seq() + 1;
+        // Past every cleared sequence, so a replaced latch cannot reuse one.
+        let cleared = self.cleared_blocks.iter().max().copied().unwrap_or(0);
+        let seq = contents.max_seq().max(cleared) + 1;
         let rec = LatchRecord {
             seq,
             time: now,
             incarnation: self.incarnation,
             scope,
             denier_uid: uid,
+            block,
         };
         latch.write(contents.next_free, &rec).ok()?;
         Some(seq)
@@ -3070,6 +3141,10 @@ mod audit_gate_tests;
 #[cfg(test)]
 #[path = "journal_group_tests.rs"]
 mod journal_group_tests;
+
+#[cfg(test)]
+#[path = "seal_refusal_fault_tests.rs"]
+pub(crate) mod seal_refusal_fault;
 
 #[cfg(test)]
 #[path = "journal_fault_tests.rs"]

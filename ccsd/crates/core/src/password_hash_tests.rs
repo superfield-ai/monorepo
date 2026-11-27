@@ -330,3 +330,12 @@ fn every_release_is_audited_by_name_digest_and_nothing_holds_the_password_or_has
         assert!(!contains(&bytes, hash_part.as_bytes()));
     }
 }
+
+#[test]
+fn release_password_hash_owes_the_record_of_a_replaced_seal_service() {
+    let e = env();
+    let rt = e.stocked(e.cfg(), app_may_bootstrap());
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, APP, 1, || {
+        rt.release_password_hash(APP, ADMIN_PATH).err()
+    });
+}

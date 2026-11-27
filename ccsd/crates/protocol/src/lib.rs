@@ -110,6 +110,7 @@
 //! | 215 | `SigningKeyImport` (array `[name, owner_uid, tier, pkcs8_der]`, the key in a [`SecretBytes`] field; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
 //! | 216 | `SigningKeyPublic` (array `[name]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | owner or administrator → daemon |
 //! | 217 | `SigningKeyDelete` (array `[name]`; crypto-erases the key; answered by `ControlOk` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
+//! | 218, 219 | `IncidentBlocksClear` (an administrator clears the saved blocks of refused `TooManyIncidents` reports; ADR 0010), `IncidentBlocksCleared` (array `[leases, sources]`: the 16-byte lease IDs and the source IDs lifted; or `RuntimeRefused`) | administrator → daemon, daemon → administrator |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -487,6 +488,9 @@ pub mod message_type {
     pub const SIGNING_KEY_IMPORT: u64 = 215;
     pub const SIGNING_KEY_PUBLIC: u64 = 216;
     pub const SIGNING_KEY_DELETE: u64 = 217;
+    // 218 and 219: the clear of `TooManyIncidents` blocks (ADR 0010).
+    pub const INCIDENT_BLOCKS_CLEAR: u64 = 218;
+    pub const INCIDENT_BLOCKS_CLEARED: u64 = 219;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
@@ -1092,6 +1096,13 @@ pub enum Message {
     SigningKeyPublic {
         name: String,
     },
+    /// An administrator clears the saved blocks of refused `TooManyIncidents`
+    /// reports; answered by `IncidentBlocksCleared` or `RuntimeRefused`.
+    IncidentBlocksClear,
+    IncidentBlocksCleared {
+        leases: Vec<[u8; 16]>,
+        sources: Vec<String>,
+    },
     /// An administrator crypto-erases a code-signing key; answered by
     /// `ControlOk`.
     SigningKeyDelete {
@@ -1383,6 +1394,8 @@ impl Message {
             Self::SigningKeyImport { .. } => message_type::SIGNING_KEY_IMPORT,
             Self::SigningKeyPublic { .. } => message_type::SIGNING_KEY_PUBLIC,
             Self::SigningKeyDelete { .. } => message_type::SIGNING_KEY_DELETE,
+            Self::IncidentBlocksClear => message_type::INCIDENT_BLOCKS_CLEAR,
+            Self::IncidentBlocksCleared { .. } => message_type::INCIDENT_BLOCKS_CLEARED,
             Self::AuditEpochs { .. } => message_type::AUDIT_EPOCHS,
             Self::AuditHistoryPull { .. } => message_type::AUDIT_HISTORY_PULL,
             Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
@@ -1525,6 +1538,8 @@ pub const MAX_APP_JWT_SIGNATURE: usize = 1024;
 
 /// Most provider leases or revocation orders one reply carries.
 pub const MAX_PROVIDER_LEASES: usize = 256;
+/// Most blocks one clear answers: the denial latch holds no more.
+pub const MAX_CLEARED_BLOCKS: usize = 256;
 
 /// `ProviderMintComplete.outcome`.
 pub const PROVIDER_OUTCOME_MINTED: u8 = 0;
@@ -2176,7 +2191,12 @@ impl Frame {
             | Message::ProviderLeasesRequest
             | Message::IncidentReportRequest
             | Message::RotationWorkRequest
-            | Message::FrozenSourcesRequest => Value::Bytes(Vec::new()),
+            | Message::FrozenSourcesRequest
+            | Message::IncidentBlocksClear => Value::Bytes(Vec::new()),
+            Message::IncidentBlocksCleared { leases, sources } => Value::Array(vec![
+                Value::Array(leases.iter().map(|l| Value::Bytes(l.to_vec())).collect()),
+                text_array(sources),
+            ]),
             Message::IncidentReport { incidents } => monitor_wire::incident_views_value(incidents),
             Message::RotationWork { items } => monitor_wire::rotation_value(items),
             Message::FrozenSources { sources } => text_array(sources),
@@ -3183,6 +3203,31 @@ impl Frame {
             message_type::FROZEN_SOURCES => Message::FrozenSources {
                 sources: monitor_wire::sources_of(body)?,
             },
+            message_type::INCIDENT_BLOCKS_CLEAR => match body {
+                Value::Bytes(b) if b.is_empty() => Message::IncidentBlocksClear,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::INCIDENT_BLOCKS_CLEARED => {
+                let [leases, sources] = array_n(body)?;
+                let Value::Array(leases) = leases else {
+                    return Err(DecodeError::Shape("leases must be an array"));
+                };
+                if leases.len() > MAX_CLEARED_BLOCKS {
+                    return Err(DecodeError::Shape("too many cleared blocks"));
+                }
+                Message::IncidentBlocksCleared {
+                    leases: leases
+                        .into_iter()
+                        .map(|l| match l {
+                            Value::Bytes(b) => b
+                                .try_into()
+                                .map_err(|_| DecodeError::Shape("a lease ID is 16 bytes")),
+                            _ => Err(DecodeError::Shape("a lease ID is a byte string")),
+                        })
+                        .collect::<Result<_, _>>()?,
+                    sources: monitor_wire::sources_of(sources)?,
+                }
+            }
             message_type::MONITOR_CURSOR_REQUEST => {
                 let [s] = array_n(body)?;
                 Message::MonitorCursorRequest {

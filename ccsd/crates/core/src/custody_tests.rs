@@ -1173,3 +1173,13 @@ fn a_failed_vault_install_after_the_journal_commit_keeps_the_kek() {
 
 #[path = "checkpoint_tests.rs"]
 mod checkpoint;
+
+#[test]
+fn release_to_broker_owes_the_record_of_a_replaced_seal_service() {
+    let e = env();
+    let rt = stocked(&e);
+    let id = active(&e, &rt, 1);
+    crate::runtime::seal_refusal_fault::owes_its_refusal(&rt, BROKER, 1, || {
+        release(&e, &rt, id, 1).err()
+    });
+}

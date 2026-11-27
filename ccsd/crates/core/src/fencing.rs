@@ -205,6 +205,28 @@ pub enum EvidenceRefusal {
     EndConditionInvalid,
 }
 
+/// Every [`EvidenceRefusal`], in the order of its number in the log and the
+/// audit outcome.
+const REFUSALS: [EvidenceRefusal; 14] = {
+    use EvidenceRefusal::*;
+    [
+        UnpinnedKey,
+        BadSignature,
+        WrongStore,
+        WrongInstance,
+        WrongIncarnation,
+        WrongRequest,
+        Expired,
+        NotYetValid,
+        ValidityTooLong,
+        BelowThreshold,
+        NotManual,
+        Item1Incomplete,
+        WaitNotElapsed,
+        EndConditionInvalid,
+    ]
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FenceError {
     Io,
@@ -552,17 +574,29 @@ pub enum FenceEvent {
     EvidenceAccepted {
         kind: EvidenceKind,
     },
+    /// `record` is the sequence of its record in `fence.log`, so that two
+    /// refusals alike have two audit details. 0 when the log did not take it.
     EvidenceRefused {
         kind: EvidenceKind,
         why: EvidenceRefusal,
+        record: u64,
     },
     /// A residual dual-writer window opened. `end` is the digest of the end condition.
     UnfencedActivation {
         end: [u8; 32],
     },
+    /// `record` as in [`FenceEvent::EvidenceRefused`].
     OldIncarnationRejected {
         carrier: Carrier,
+        record: u64,
     },
+}
+
+/// The audit detail bytes that name one record of the log.
+fn log_record(seq: u64) -> [u8; 32] {
+    let mut out = [0; 32];
+    out[..8].copy_from_slice(&seq.to_be_bytes());
+    out
 }
 
 impl FenceEvent {
@@ -572,11 +606,11 @@ impl FenceEvent {
             FenceEvent::EvidenceAccepted { kind } => {
                 (Action::FenceStep, OUTCOME_ALLOWED, 16 + kind as u8, [0; 32])
             }
-            FenceEvent::EvidenceRefused { kind, why } => (
+            FenceEvent::EvidenceRefused { kind, why, record } => (
                 Action::FenceRefused,
                 OUTCOME_DENIED_BASE + 80 + why as u16,
                 kind as u8,
-                [0; 32],
+                log_record(record),
             ),
             FenceEvent::UnfencedActivation { end } => (
                 Action::UnfencedActivation,
@@ -584,11 +618,11 @@ impl FenceEvent {
                 1,
                 end,
             ),
-            FenceEvent::OldIncarnationRejected { carrier } => (
+            FenceEvent::OldIncarnationRejected { carrier, record } => (
                 Action::OldIncarnationRejected,
                 OUTCOME_DENIED_BASE + 80,
                 carrier as u8,
-                [0; 32],
+                log_record(record),
             ),
         };
         let mut h = Sha256::new();
@@ -622,6 +656,8 @@ const K_ITEM2: u8 = 4; // payload: kind only (review finding L4)
 const K_VERIFIED: u8 = 5;
 const K_ACTIVATED: u8 = 6; // payload: unfenced flag
 const K_EXCEPTION: u8 = 7; // payload: end condition text
+const K_REFUSED: u8 = 8; // payload: evidence kind, reason
+const K_REJECTED: u8 = 9; // payload: carrier
 
 #[derive(Debug, Clone, Default)]
 struct View {
@@ -633,7 +669,7 @@ struct View {
     seq: u64,
     prev: [u8; 32],
     last_time: u64,
-    /// The audit events of every step the log holds, in order.
+    /// The audit events of every record the log holds, in order.
     logged: Vec<FenceEvent>,
 }
 
@@ -678,6 +714,36 @@ impl View {
                 let kind = kind_of(f.u8().map_err(corrupt)?)?;
                 self.item2 = Some((kind, time));
                 self.logged.push(FenceEvent::EvidenceAccepted { kind });
+            }
+            // A refusal and a rejection change no state. They are logged so
+            // that a start can record one the journal lacks.
+            (K_REFUSED, Some(Fenced)) => {
+                let kind = kind_of(f.u8().map_err(corrupt)?)?;
+                let why = *REFUSALS
+                    .get(usize::from(f.u8().map_err(corrupt)?))
+                    .ok_or(FenceError::Corrupt)?;
+                self.logged.push(FenceEvent::EvidenceRefused {
+                    kind,
+                    why,
+                    record: self.seq + 1,
+                });
+            }
+            (K_REJECTED, Some(Activated)) => {
+                let n = f.u8().map_err(corrupt)?;
+                let carrier = [
+                    Carrier::Connection,
+                    Carrier::Approval,
+                    Carrier::ShareEnvelope,
+                    Carrier::Lease,
+                    Carrier::AuditRecord,
+                ]
+                .into_iter()
+                .find(|c| *c as u8 == n)
+                .ok_or(FenceError::Corrupt)?;
+                self.logged.push(FenceEvent::OldIncarnationRejected {
+                    carrier,
+                    record: self.seq + 1,
+                });
             }
             (K_VERIFIED, Some(Fenced)) if self.complete() && self.item2.is_some() => {
                 self.state = Some(Verified);
@@ -867,8 +933,9 @@ impl Fence {
         std::mem::take(&mut self.events)
     }
 
-    /// The events of every step the log holds, in order, as the calls that
-    /// took them raised them. A refused or rejected carrier is not in the log.
+    /// The events of every record the log holds, in order, as the calls that
+    /// took them raised them: steps, accepted and refused evidence, and
+    /// rejected old incarnations.
     pub fn logged_events(&self) -> &[FenceEvent] {
         &self.view.logged
     }
@@ -907,11 +974,21 @@ impl Fence {
         next.prev = tag.into();
         next.last_time = now;
         use std::io::Seek;
-        self.file
+        let end = self
+            .file
             .seek(std::io::SeekFrom::End(0))
-            .and_then(|_| self.file.write_all(&rec))
-            .and_then(|_| self.file.sync_all())
             .map_err(|_| FenceError::Io)?;
+        if self
+            .file
+            .write_all(&rec)
+            .and_then(|_| self.file.sync_all())
+            .is_err()
+        {
+            // A part record left here would damage the log once another
+            // followed it. Best effort, as the disk is failing.
+            let _ = self.file.set_len(end);
+            return Err(FenceError::Io);
+        }
         self.view = next;
         Ok(())
     }
@@ -968,8 +1045,24 @@ impl Fence {
         Ok(())
     }
 
+    /// Logs a record that changes no state and returns its sequence, or 0 when
+    /// the log did not take it. The refusal or rejection stands either way, and
+    /// its event still reaches the journal. The record carries the time of the
+    /// record before it, so it never moves the machine's clock.
+    fn note(&mut self, kind: u8, payload: Vec<ciborium::Value>) -> u64 {
+        match self.append(kind, self.view.last_time, payload) {
+            Ok(()) => self.view.seq,
+            Err(_) => 0,
+        }
+    }
+
     fn refuse(&mut self, kind: EvidenceKind, why: EvidenceRefusal) -> FenceError {
-        self.events.push(FenceEvent::EvidenceRefused { kind, why });
+        let record = self.note(
+            K_REFUSED,
+            vec![codec::uint(kind as u64), codec::uint(why as u64)],
+        );
+        self.events
+            .push(FenceEvent::EvidenceRefused { kind, why, record });
         FenceError::Evidence(why)
     }
 
@@ -1165,8 +1258,9 @@ impl Fence {
             return Err(Admit::StillFenced);
         }
         if incarnation != self.request_info().new_incarnation {
+            let record = self.note(K_REJECTED, vec![codec::uint(carrier as u64)]);
             self.events
-                .push(FenceEvent::OldIncarnationRejected { carrier });
+                .push(FenceEvent::OldIncarnationRejected { carrier, record });
             return Err(Admit::OldIncarnation);
         }
         Ok(())
