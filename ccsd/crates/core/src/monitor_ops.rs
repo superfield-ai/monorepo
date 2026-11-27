@@ -362,6 +362,9 @@ impl Runtime {
         }
         let mut out = IncidentOutcome::default();
         let mut attributed: Vec<[u8; 16]> = Vec::new();
+        // Every attributed lease stops before anything is written.
+        let named: BTreeSet<[u8; 16]> = incidents.iter().filter_map(|i| i.lease).collect();
+        g.denied.extend(named.iter().map(|l| Scope::Lease(*l)));
         for i in incidents {
             let key = i.key();
             if g.incidents.contains_key(&key) {
@@ -378,10 +381,7 @@ impl Runtime {
             if g.incidents.len() >= MAX_INCIDENTS {
                 return Err(g.denial_refusal(mf(MonitorFault::TooManyIncidents)));
             }
-            // The in-memory stop comes first: it takes effect before anything
-            // is written, which is the point of an `emergency_stop`.
             if let Some(l) = i.lease {
-                g.denied.insert(Scope::Lease(l));
                 if !attributed.contains(&l) {
                     attributed.push(l);
                 }
@@ -396,7 +396,7 @@ impl Runtime {
                 OUTCOME_ALLOWED,
             )
             .with_detail(i.fingerprint);
-            g.commit(
+            let wrote = g.commit(
                 Event::LeakIncident {
                     time: now,
                     source: i.source.clone(),
@@ -414,7 +414,14 @@ impl Runtime {
                     },
                 },
                 Some(meta),
-            )?;
+            );
+            if let Err(r) = wrote {
+                // The latch takes every denial the journal cannot (ADR 0010).
+                for lease in &named {
+                    g.deny_scope(monitor_uid, Scope::Lease(*lease));
+                }
+                return Err(r);
+            }
             g.incidents.insert(
                 key,
                 StoredIncident {

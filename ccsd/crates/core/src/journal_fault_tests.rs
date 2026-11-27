@@ -12,6 +12,7 @@ use ccsd_protocol::Message;
 use super::*;
 use crate::daemon::{Config as DaemonConfig, Daemon};
 use crate::journal::replay_readonly;
+use crate::log_source::Position;
 use crate::platform::Profile;
 use crate::policy::tests::{policy, request, rule};
 use crate::policy::{Constraints, DeliveryMode, RuleKind};
@@ -360,6 +361,39 @@ fn a_workload_key_call_and_a_stranger_s_denial_are_refused_by_name() {
     assert_eq!(rt.emergency_stop(APP, Scope::Store).err(), f);
     assert_eq!(rt.report_source_health(APP, SOURCE, false).err(), f);
     assert_eq!(rt.record_incidents(APP, &[]).err(), f);
+}
+
+/// ADR 0010: a leak denial the journal cannot record is latched for every
+/// lease the report names, and survives a restart.
+#[test]
+fn every_leak_denial_of_a_report_is_latched_when_the_journal_fails() {
+    let e = env(false, false);
+    let rt = e.rt();
+    let incident = |n: u8| Incident {
+        source: SOURCE.to_string(),
+        generation: 1,
+        at: Position {
+            segment: 0,
+            offset: u64::from(n),
+        },
+        length: 1,
+        fingerprint: [n; 32],
+        lease: Some([n; 16]),
+        detector_version: 1,
+    };
+    write_fault(&rt).store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.record_incidents(MONITOR, &[incident(1), incident(2)])
+            .err(),
+        Some(Refusal::JournalFault)
+    );
+    drop(rt);
+    let (rt, report) = Runtime::open(e.cfg()).unwrap();
+    assert!(report.latch_newer_than_journal);
+    let g = rt.inner.lock().unwrap();
+    for n in [1, 2] {
+        assert!(g.denied.contains(&Scope::Lease([n; 16])), "lease {n}");
+    }
 }
 
 // ---- the fail-closed state -------------------------------------------------

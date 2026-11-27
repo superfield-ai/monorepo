@@ -2569,6 +2569,8 @@ impl Inner {
         let wrote = self.audit(event.clone(), meta.clone());
         if wrote.is_err() {
             self.owed.push_back((event, meta));
+            // Whatever failed, the next call writes what is owed.
+            self.fail_closed();
         }
         wrote
     }
