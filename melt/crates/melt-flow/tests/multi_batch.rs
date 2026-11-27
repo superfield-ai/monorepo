@@ -1,6 +1,5 @@
 //! A many-item batch step through the real `InferencePromptPort`, the real `melt-inference` client over real HTTP,
-//! and the model-service double (`melt_test::model`). No Postgres and no `api-server` feature, so the `ci` lane's
-//! plain `cargo test -p melt-flow` builds and runs this file (`tests/host_flow.rs` is not built there).
+//! and the model-service double (`melt_test::model`). No Postgres.
 //!
 //! Each check is a function that returns `Err` when the behaviour is wrong. The real port must pass it. A
 //! deliberately broken port (`Broken`) must fail the matching check, which shows the check detects the defect (the

@@ -28,19 +28,23 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
 # The API server half: the flow.log.append and flow.log.replay app ops over the product's Postgres.
 melt-pg = { version = "0.1.0", path = "../melt-pg", optional = true }
 melt-queue = { version = "0.1.0", path = "../melt-queue", optional = true }
+# The request id of an op's error answer, chosen as the queue API chooses its own.
+melt-quic = { version = "0.1.0", path = "../melt-quic", optional = true }
 # The API server seals step replies with melt-data's key service (`reply_protection`). A worker never links it.
 melt-cred = { version = "0.1.0", path = "../melt-cred", optional = true }
 
 [features]
 # Off by default. The API server (never a worker) turns it on to register the log app ops.
-api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred"]
+api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred", "dep:melt-quic"]
 # Compiles the host's defeat switches (`defeat_adopt_for_test`, `defeat_run_check_for_test`) and the port's
 # `without_adopt_for_test`, which turn a production check off for a defeat run. No release build enables it. The
 # crate's own tests turn it on through the self dev-dependency below.
 defeat = []
 
 [dev-dependencies]
-melt-flow = { version = "0.1.0", path = ".", features = ["defeat"] }
+# The crate's own tests build the API server half too, so plain `cargo test -p melt-flow`, which CI runs, runs
+# `tests/error_answers.rs` and `tests/host_flow.rs`.
+melt-flow = { version = "0.1.0", path = ".", features = ["api-server", "defeat"] }
 # `tests/contextctl_link.rs`: a Melt crate links contextctl's library without the `harness` feature (no clap, no
 # libc, no ctl crate, no process) and assembles a bundle from an app-supplied store (owner decision, 10 November 2026,
 # melt/docs/decisions.md; feature contextctl-library-for-products).
@@ -59,7 +63,3 @@ melt-quic = { version = "0.1.0", path = "../melt-quic" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-test = { version = "=0.1.0", path = "../melt-test" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
-
-[[test]]
-name = "host_flow"
-required-features = ["api-server"]
