@@ -129,7 +129,7 @@ impl Runtime {
             self.guard_for_denial()?
         };
         if !g.cfg.monitors.contains(&monitor_uid) {
-            return Err(Refusal::Unauthorized);
+            return Err(g.denial_refusal(Refusal::Unauthorized));
         }
         let is_mandatory = g.cfg.mandatory_sources.contains(source)
             || g.policy.as_ref().is_some_and(|p| {
@@ -140,10 +140,10 @@ impl Runtime {
             .as_ref()
             .is_some_and(|p| p.sources.get(source) == Some(&crate::policy::SourceMode::Optional));
         if !is_mandatory && !is_optional {
-            return Err(px(ProxyFault::UnknownSource));
+            return Err(g.denial_refusal(px(ProxyFault::UnknownSource)));
         }
         if !healthy {
-            g.source_health.remove(source);
+            let paused = g.source_health.remove(source).is_some();
             // The pause already holds in memory. The answer needs the record.
             let t = (g.cfg.clock)().max(g.high_water);
             let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
@@ -154,7 +154,13 @@ impl Runtime {
                 epoch,
                 OUTCOME_ALLOWED + 1,
             );
-            return g.audit(Event::AuditOnly { time: t }, meta);
+            let event = Event::AuditOnly { time: t };
+            // Only a pause that began here is owed: repeats change nothing.
+            return if paused {
+                g.audit_effect(event, meta)
+            } else {
+                g.audit(event, meta)
+            };
         }
         g.require_normal()?;
         let now = g.now()?;

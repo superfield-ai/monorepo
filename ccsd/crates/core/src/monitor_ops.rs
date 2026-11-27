@@ -353,13 +353,11 @@ impl Runtime {
         // A leak denies its lease even under a journal fault: the commit
         // below then refuses by name, with the stop in force.
         let mut g = self.guard_for_denial()?;
-        g.monitor_only(monitor_uid)?;
+        g.monitor_only(monitor_uid)
+            .map_err(|r| g.denial_refusal(r))?;
         for i in incidents {
-            if !g.source_registered(&i.source) {
-                return Err(mf(MonitorFault::UnknownSource));
-            }
-            if i.source.len() > crate::journal::MAX_SOURCE_ID {
-                return Err(mf(MonitorFault::UnknownSource));
+            if !g.source_registered(&i.source) || i.source.len() > crate::journal::MAX_SOURCE_ID {
+                return Err(g.denial_refusal(mf(MonitorFault::UnknownSource)));
             }
         }
         let mut out = IncidentOutcome::default();
@@ -378,7 +376,7 @@ impl Runtime {
                 continue;
             }
             if g.incidents.len() >= MAX_INCIDENTS {
-                return Err(mf(MonitorFault::TooManyIncidents));
+                return Err(g.denial_refusal(mf(MonitorFault::TooManyIncidents)));
             }
             // The in-memory stop comes first: it takes effect before anything
             // is written, which is the point of an `emergency_stop`.

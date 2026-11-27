@@ -240,11 +240,13 @@ impl Inner {
             }
         }
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let mut wrote = Ok(());
         for (action, outcome, detail) in journal {
             let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
-            self.audit(Event::AuditOnly { time: now }, meta)?;
+            // The tracker has moved: every event is kept until it is written.
+            wrote = wrote.and(self.audit_effect(Event::AuditOnly { time: now }, meta));
         }
-        Ok(())
+        wrote
     }
 
     /// Refuses new grants and proxy use once the deadline has passed.

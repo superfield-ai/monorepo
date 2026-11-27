@@ -196,7 +196,7 @@ impl Inner {
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, AuditAction::MigrationErase, [0; 16], epoch, outcome)
             .with_detail(digest);
-        self.audit(Event::AuditOnly { time: now }, meta)
+        self.audit_effect(Event::AuditOnly { time: now }, meta)
     }
 }
 

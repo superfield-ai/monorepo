@@ -5,12 +5,17 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use ccsd_protocol::Message;
 
 use super::*;
+use crate::daemon::{Config as DaemonConfig, Daemon};
 use crate::journal::replay_readonly;
 use crate::platform::Profile;
 use crate::policy::tests::{policy, request, rule};
 use crate::policy::{Constraints, DeliveryMode, RuleKind};
+use crate::provider_client::WireError;
 use crate::receipt::{PinnedKey, Receipt, ReceiptIssuer, SignedReceipt, Trust};
 
 const STORE: [u8; 16] = [9; 16];
@@ -271,6 +276,90 @@ fn a_session_close_that_cannot_be_recorded_is_journal_fault() {
 #[test]
 fn defeat_run_a_session_close_is_answered_with_no_record() {
     assert_eq!(expiry_answers(true), (Ok(1), Err(Refusal::Expired)));
+}
+
+// ---- what took effect before its record ------------------------------------
+
+/// A receipt moves the acknowledged sequence before its event is written, and a
+/// session closes before its record is.
+#[test]
+fn records_of_what_took_effect_are_written_before_anything_shows_it() {
+    let e = env(true, false);
+    let rt = e.rt();
+    e.active(&rt);
+    let batch = rt.audit_pull(SHIPPER, 0, 256).unwrap();
+    let signed = e.receipt(&batch);
+    let fail = write_fault(&rt);
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.submit_receipt(SHIPPER, &signed.bytes, signed.signature),
+        Err(Refusal::JournalFault)
+    );
+    let before = e.records().len();
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(rt.audit_status(ADMIN).unwrap().acknowledged, batch.head);
+    assert_eq!(
+        e.records()[before..],
+        [FAULT, (AuditAction::ReceiptAdvanced as u8, OUTCOME_ALLOWED)]
+    );
+
+    e.time.fetch_add(61, Ordering::SeqCst);
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(rt.expire_due(), Err(Refusal::JournalFault));
+    let before = e.records().len();
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(rt.expire_due(), Ok(Vec::new()));
+    assert_eq!(
+        e.records()[before..],
+        [FAULT, (AuditAction::Invalidate as u8, OUTCOME_ALLOWED)]
+    );
+    rt.verify_audit().unwrap();
+}
+
+#[test]
+fn a_workload_key_call_and_a_stranger_s_denial_are_refused_by_name() {
+    let e = env(false, false);
+    let rt = Arc::new(e.rt());
+    let socket = e.dir.path().join("s");
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    let (sock, served) = (socket.clone(), Arc::clone(&rt));
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let daemon = Daemon::bind(DaemonConfig {
+                    socket_path: sock,
+                    allowed_uids: BTreeSet::from([me]),
+                    frame_deadline: Duration::from_secs(5),
+                })
+                .unwrap()
+                .with_runtime(served);
+                let _ = daemon.run().await;
+            });
+    });
+    let started = Instant::now();
+    while !socket.exists() {
+        assert!(started.elapsed().as_secs() < 5, "daemon did not bind");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The client turns a refusal into an error that names it.
+    let create = || {
+        crate::provider_client::ProviderClient::new(&socket)
+            .call(Message::KeyCreate)
+            .map(|reply| matches!(reply, Message::KeyInfo { .. }))
+    };
+    assert_eq!(create(), Ok(true));
+    write_fault(&rt).store(true, Ordering::SeqCst);
+    assert_eq!(refused_prepare(&rt), Err(Refusal::JournalFault));
+    assert_eq!(create(), Err(WireError::Refused("JournalFault".into())));
+    let f = Some(Refusal::JournalFault);
+    assert_eq!(rt.deny(APP, Scope::Store).err(), f);
+    assert_eq!(rt.emergency_stop(APP, Scope::Store).err(), f);
+    assert_eq!(rt.report_source_health(APP, SOURCE, false).err(), f);
+    assert_eq!(rt.record_incidents(APP, &[]).err(), f);
 }
 
 // ---- the fail-closed state -------------------------------------------------

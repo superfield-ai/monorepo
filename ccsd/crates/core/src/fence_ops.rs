@@ -172,14 +172,16 @@ impl Inner {
             return Ok(());
         };
         let events: Vec<FenceEvent> = f.take_events();
+        let mut wrote = Ok(());
         for e in events {
             let (action, outcome, detail) = e.audit_parts();
             let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
             let t = (self.cfg.clock)().max(self.high_water);
             let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
-            self.audit(Event::AuditOnly { time: t }, meta)?;
+            // `fence.log` holds the step already: its record is kept until written.
+            wrote = wrote.and(self.audit_effect(Event::AuditOnly { time: t }, meta));
         }
-        Ok(())
+        wrote
     }
 
     /// Whether the store may take something that carries `incarnation`.
