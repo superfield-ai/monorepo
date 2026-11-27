@@ -17,6 +17,12 @@
 //! because an observed bound is never a hard one, and is reported over it. A control job inside the
 //! same bound is reported not over. A server that reports no disk use leaves the case not covered.
 //!
+//! The case does not wait on the host's other disk work. A disk job flushes only the file it wrote
+//! (`sync FILE`): a bare `sync` flushes every filesystem of the host and took longer than the whole
+//! deadline on a busy one. Each service's deadline grows with the io pressure seen while waiting, up to
+//! a stated bound, and every failure of the case ends with the io pressure it saw ("The limits case on
+//! a busy disk" in `crates/fastenv/docs/service-seam.md`).
+//!
 //! `recovery-process-mount-pin-and-credential-inventories` takes the four inventories of a live run:
 //! processes and cgroups (read from the host, not from the server), stored operations (read back from
 //! the server), mounts (the host's own mount table) and credentials (the modes the server grants). It
@@ -33,6 +39,40 @@ use crate::run_cgroup::LIMIT_NOTE_PREFIX;
 
 /// How long a service is given to end on its own.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest a service of the limits case is given, however stalled the host's io is.
+const EXIT_WAIT_MAX: Duration = Duration::from_secs(180);
+
+/// The `full` io pressure of the host over the last ten seconds, in percent: the share of that time in
+/// which every task that had work to do was waiting for io. `None` where the kernel reports none.
+fn io_full_avg10(proc_root: &Path) -> Option<f64> {
+    let text = std::fs::read_to_string(proc_root.join("pressure/io")).ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("full "))?;
+    let value = line
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("avg10="))?;
+    value.parse().ok().filter(|v: &f64| v.is_finite())
+}
+
+/// The deadline of a limits service when the highest `full` io pressure seen is `full` percent:
+/// [`EXIT_WAIT`] stretched by the share of time the host lost to io, `EXIT_WAIT / (1 - full/100)`, and
+/// never past [`EXIT_WAIT_MAX`].
+fn exit_deadline(full: f64) -> Duration {
+    let left = 1.0 - full.clamp(0.0, 100.0) / 100.0;
+    let secs = EXIT_WAIT.as_secs_f64() / left;
+    Duration::from_secs_f64(secs.min(EXIT_WAIT_MAX.as_secs_f64()))
+}
+
+/// The host's io pressure, as a failure of the limits case names it.
+fn io_pressure_report(proc_root: &Path) -> String {
+    match std::fs::read_to_string(proc_root.join("pressure/io")) {
+        Ok(text) => format!(
+            "host io pressure at the failure: {}",
+            text.lines().collect::<Vec<_>>().join("; ")
+        ),
+        Err(e) => format!("host io pressure at the failure: not read ({e})"),
+    }
+}
 
 /// The bounds every service here declares. The server admits no workload that leaves memory, CPU,
 /// pids or disk unbounded, so each run tightens only the one limit it drives. A disk bound is declared
@@ -132,6 +172,42 @@ fn remove(ctx: &Ctx, r: &Running) {
     ));
 }
 
+/// [`ended`] for a service of the limits case: its deadline follows the host's io pressure
+/// ([`exit_deadline`]), and a service that outlives it is reported with the pressure seen.
+fn ended_under_io(ctx: &Ctx, r: &Running) -> Result<ServiceView, CaseError> {
+    let started = Instant::now();
+    let mut peak: Option<f64> = None;
+    loop {
+        let v = view(ctx, &r.scope)?;
+        if v.incarnation.as_ref() == Some(&r.inc)
+            && matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed)
+        {
+            return Ok(v);
+        }
+        if let Some(full) = io_full_avg10(&ctx.proc_root) {
+            peak = Some(peak.map_or(full, |p| p.max(full)));
+        }
+        let deadline = exit_deadline(peak.unwrap_or(0.0));
+        if started.elapsed() >= deadline {
+            let seen = match peak {
+                Some(p) => {
+                    format!("the highest full io pressure while waiting was {p:.2}% (avg10)")
+                }
+                None => "the host reported no io pressure while waiting".into(),
+            };
+            return Err(CaseError::Fail(format!(
+                "{:?} did not end within {}s: it is {:?}; {seen}; the deadline is {}s, stretched by that pressure up to {}s",
+                r.scope.service_id,
+                deadline.as_secs(),
+                v.lifecycle,
+                EXIT_WAIT.as_secs(),
+                EXIT_WAIT_MAX.as_secs(),
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The limit events the server reported with an exit, by name.
 fn reported(v: &ServiceView) -> Vec<String> {
     v.note
@@ -149,15 +225,18 @@ fn reported(v: &ServiceView) -> Vec<String> {
 /// Run `script` under `limits` until it ends on its own, then remove it. Returns the exit view.
 fn drive(ctx: &Ctx, tag: &str, script: &str, limits: Limits) -> Result<ServiceView, CaseError> {
     let started = launch(ctx, tag, shell(ctx, tag, script, limits))?;
-    let v = ended(ctx, &started.run);
+    let v = ended_under_io(ctx, &started.run);
     remove(ctx, &started.run);
     v
 }
 
+/// How a case waits for a service to end: [`ended`] or [`ended_under_io`].
+type Wait = fn(&Ctx, &Running) -> Result<ServiceView, CaseError>;
+
 /// The control every body starts with: `/bin/sh -c "exit 0"` runs and exits 0. A provider whose job root
 /// holds no shell (a server with no admitted image and no read-only host binds gives a job an empty
 /// scratch root) cannot run these workloads, and the case says that by name instead of failing.
-fn shell_runs(ctx: &Ctx, tag: &str) -> Result<ServiceView, CaseError> {
+fn shell_runs(ctx: &Ctx, tag: &str, wait: Wait) -> Result<ServiceView, CaseError> {
     let started = launch(ctx, tag, shell(ctx, tag, "exit 0", bounded(ctx)))?;
     if host_pid(&started.result).is_none() {
         remove(ctx, &started.run);
@@ -166,7 +245,7 @@ fn shell_runs(ctx: &Ctx, tag: &str) -> Result<ServiceView, CaseError> {
             started.result
         )));
     }
-    let v = ended(ctx, &started.run);
+    let v = wait(ctx, &started.run);
     remove(ctx, &started.run);
     let v = v?;
     match v.exit {
@@ -184,11 +263,20 @@ fn shell_runs(ctx: &Ctx, tag: &str) -> Result<ServiceView, CaseError> {
 // ---- limits-oom-cpu-pids-and-observed-disk ---------------------------------------------------------
 
 pub(super) fn limits(ctx: &Ctx) -> R {
+    limits_checks(ctx).map_err(|e| match e {
+        CaseError::Fail(reason) => {
+            CaseError::Fail(format!("{reason}; {}", io_pressure_report(&ctx.proc_root)))
+        }
+        other => other,
+    })
+}
+
+fn limits_checks(ctx: &Ctx) -> R {
     ctx.require_exec()?;
     let mut verified = Vec::new();
 
     // Control: a service that ends at once, well inside its bounds, reports no limit event.
-    let v = shell_runs(ctx, "lim-control")?;
+    let v = shell_runs(ctx, "lim-control", ended_under_io)?;
     ctx.check(reported(&v).is_empty(), || {
         format!("a service inside its bounds reported {:?}", v.note)
     })?;
@@ -280,6 +368,12 @@ pub(super) fn limits(ctx: &Ctx) -> R {
 const DISK_LIMIT: u64 = 1 << 20;
 const DISK_WRITE: u64 = 4 << 20;
 
+/// The disk job: write `bytes` into the volume, flush that file and exit 0. The flush names the file,
+/// so the job waits for its own writes and not for the host's.
+fn disk_script(bytes: u64) -> String {
+    format!("head -c {bytes} /dev/zero > /data/fill && sync /data/fill && exit 0")
+}
+
 /// Run `script` in a fresh operator volume mounted at `/data`, under `disk_bytes`, until it ends. Returns
 /// the exit view, which carries the server's disk report.
 fn drive_in_volume(
@@ -308,7 +402,7 @@ fn drive_in_volume(
         before_service: None,
     }];
     let started = launch_in(ctx, scope, sp)?;
-    let v = ended(ctx, &started.run);
+    let v = ended_under_io(ctx, &started.run);
     remove(ctx, &started.run);
     v
 }
@@ -349,7 +443,7 @@ fn observed_disk(ctx: &Ctx, verified: &mut Vec<&str>) -> R {
 
     // Over: the job writes four times its declared bound. An observed bound refuses nothing, so the write
     // succeeds and the job exits 0; the server reports the bytes and that they are over the bound.
-    let script = format!("head -c {DISK_WRITE} /dev/zero > /data/fill && sync && exit 0");
+    let script = disk_script(DISK_WRITE);
     let v = drive_in_volume(ctx, vc, "lim-disk", &script)?;
     ctx.check(v.exit == Some(ExitView::Code(0)), || {
         format!(
@@ -387,10 +481,7 @@ fn observed_disk(ctx: &Ctx, verified: &mut Vec<&str>) -> R {
 
     // Under: the same bound, a sixteenth of it written. The report is not over, so `over` is read and not
     // constant.
-    let script = format!(
-        "head -c {} /dev/zero > /data/fill && sync && exit 0",
-        DISK_LIMIT / 16
-    );
+    let script = disk_script(DISK_LIMIT / 16);
     let v = drive_in_volume(ctx, vc, "lim-disk-under", &script)?;
     ctx.check(v.exit == Some(ExitView::Code(0)), || {
         format!(
@@ -436,7 +527,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
     let cgroup_fs = Path::new("/sys/fs/cgroup");
     let mut ops: Vec<(Envelope, Operation)> = Vec::new();
-    shell_runs(ctx, "inv-control")?;
+    shell_runs(ctx, "inv-control", ended)?;
 
     // A: a long-lived service. B: an entrypoint that leaves a detached process behind and exits.
     let a = launch(
@@ -751,4 +842,44 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     );
     submit(ctx, &e)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_deadline_follows_the_io_pressure_up_to_its_bound() {
+        assert_eq!(exit_deadline(0.0), EXIT_WAIT);
+        assert_eq!(exit_deadline(50.0), Duration::from_secs(120));
+        assert_eq!(exit_deadline(75.0), EXIT_WAIT_MAX);
+        assert_eq!(exit_deadline(100.0), EXIT_WAIT_MAX);
+        assert_eq!(exit_deadline(-1.0), EXIT_WAIT);
+        assert_eq!(exit_deadline(250.0), EXIT_WAIT_MAX);
+    }
+
+    #[test]
+    fn the_io_pressure_is_the_full_line_and_a_failure_names_both() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(io_full_avg10(root.path()), None);
+        assert!(io_pressure_report(root.path()).contains("not read"));
+        std::fs::create_dir(root.path().join("pressure")).unwrap();
+        std::fs::write(
+            root.path().join("pressure/io"),
+            "some avg10=72.00 avg60=60.00 avg300=30.00 total=2\nfull avg10=56.50 avg60=40.00 avg300=20.00 total=1\n",
+        )
+        .unwrap();
+        assert_eq!(io_full_avg10(root.path()), Some(56.5));
+        let said = io_pressure_report(root.path());
+        assert!(
+            said.contains("some avg10=72.00") && said.contains("full avg10=56.50"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_disk_job_flushes_only_its_own_file() {
+        let script = disk_script(7);
+        assert!(script.contains("&& sync /data/fill &&"), "{script}");
+    }
 }

@@ -6,10 +6,19 @@
 //! non-zero exit and no run written. At grant tier (`grant_host_*`, `FASTENV_HOST_GRANT=1`, named in
 //! `ci/not-run-in-ci.tsv`): a copy of the binary outside the checkout records a run that passes the
 //! gate `fastenv serve` applies. Advisory developer-host evidence, never protected-runner proof.
+//!
+//! Under io load (feature `fastenv-record-profile-disk-check-under-load`, "The limits case on a busy
+//! disk" in `service-seam.md`). With `FASTENV_IO_LOAD=1` as well, `scripts/io-pressure-load.sh` holds
+//! the host's io pressure at a median of 50 percent `full` or more while `record-profile` runs, five
+//! times (`FASTENV_IO_LOAD_RUNS`). In each run the limits case passes, or its failure names the io
+//! pressure. It writes about 12 GiB at a time under `$HOME/tmp` and removes it.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use fastenv::conformance::Outcome;
 use fastenv::grant::GRANT_PATH;
 
 /// A short private directory under `$HOME/tmp`, outside the checkout.
@@ -101,4 +110,131 @@ fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serv
     let proven =
         fastenv::wire_serve::proven_profile_evidence(&printed, Path::new(GRANT_PATH)).unwrap();
     assert_eq!(proven, "native-service");
+}
+
+const LIMITS: &str = "limits-oom-cpu-pids-and-observed-disk";
+
+/// The `full` io pressure the load must reach, in percent.
+const LOADED: f64 = 50.0;
+
+/// The host's `full` io pressure over the last ten seconds, in percent.
+fn io_full_avg10() -> f64 {
+    let text = std::fs::read_to_string("/proc/pressure/io").expect("/proc/pressure/io");
+    text.lines()
+        .find_map(|l| l.strip_prefix("full "))
+        .and_then(|l| l.split_whitespace().find_map(|f| f.strip_prefix("avg10=")))
+        .and_then(|v| v.parse().ok())
+        .expect("a full avg10 in /proc/pressure/io")
+}
+
+/// The load generator, stopped when dropped.
+struct Load(Child);
+
+impl Load {
+    fn start(dir: &Path) -> Load {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/io-pressure-load.sh");
+        Load(
+            Command::new("bash")
+                .arg(script)
+                .arg("3600")
+                .arg(dir)
+                .spawn()
+                .expect("start io-pressure-load.sh"),
+        )
+    }
+
+    fn running(&mut self) -> bool {
+        self.0.try_wait().expect("the load generator").is_none()
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        // SIGTERM, so the script stops fio and removes its files.
+        let _ = Command::new("kill").arg(self.0.id().to_string()).status();
+        let _ = self.0.wait();
+    }
+}
+
+/// The recorded run's limits case, and whether it meets the criterion: a pass, or a failure that names
+/// the io pressure.
+fn limits_outcome(evidence: &Path) -> (String, bool) {
+    let run: fastenv::conformance::native::NativeRun =
+        serde_json::from_slice(&std::fs::read(evidence).expect("the recorded run")).unwrap();
+    match &run.report.result(LIMITS).expect("the limits case").outcome {
+        o @ Outcome::Asserted { .. } => (format!("{o:?}"), true),
+        o @ Outcome::Failed { reason } => (format!("{o:?}"), reason.contains("io pressure")),
+        o => (format!("{o:?}"), false),
+    }
+}
+
+#[test]
+fn grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_io_pressure() {
+    let name =
+        "grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_io_pressure";
+    let set = |k: &str| std::env::var(k).as_deref() == Ok("1");
+    if !set("FASTENV_HOST_GRANT") || !set("FASTENV_IO_LOAD") {
+        eprintln!(
+            "not run: {name}: loads the host's disk and needs the installed fastenv-ns with its \
+             AppArmor userns grant, set FASTENV_HOST_GRANT=1 and FASTENV_IO_LOAD=1 on a grant host"
+        );
+        return;
+    }
+    let runs: u32 = std::env::var("FASTENV_IO_LOAD_RUNS")
+        .map(|v| v.parse().expect("FASTENV_IO_LOAD_RUNS"))
+        .unwrap_or(5);
+    assert!(runs > 0);
+    for run in 1..=runs {
+        let dir = home_dir("load");
+        let mut load = Load::start(&dir.path().join("io-load"));
+        let began = Instant::now();
+        while io_full_avg10() < LOADED {
+            assert!(load.running(), "the load generator ended");
+            assert!(
+                began.elapsed() < Duration::from_secs(600),
+                "run {run}: the load did not raise the full io pressure to {LOADED}%: {}",
+                io_full_avg10()
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let done = AtomicBool::new(false);
+        let (o, mut seen) = std::thread::scope(|s| {
+            let sampler = s.spawn(|| {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    seen.push(io_full_avg10());
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                seen
+            });
+            let o = record(Path::new(env!("CARGO_BIN_EXE_fastenv")), dir.path(), &[]);
+            done.store(true, Ordering::SeqCst);
+            (o, sampler.join().unwrap())
+        });
+        assert!(load.running(), "run {run}: the load ended before the run");
+        seen.sort_by(f64::total_cmp);
+        let (low, median, high) = (seen[0], seen[seen.len() / 2], seen[seen.len() - 1]);
+        let evidence = std::fs::read_dir(dir.path().join("evidence"))
+            .ok()
+            .and_then(|mut d| d.next())
+            .map(|e| e.unwrap().path());
+        let Some(evidence) = evidence else {
+            panic!(
+                "run {run}: no run was written: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let (outcome, met) = limits_outcome(&evidence);
+        println!(
+            "run {run} of {runs}: {} s, full io pressure avg10 min {low} median {median} max {high}, \
+             record-profile {}, {LIMITS}: {outcome}",
+            began.elapsed().as_secs(),
+            o.status
+        );
+        assert!(
+            median >= LOADED,
+            "run {run}: the median full io pressure was {median}%, under {LOADED}%"
+        );
+        assert!(met, "run {run}: {outcome}");
+    }
 }
