@@ -1063,7 +1063,10 @@ impl Runtime {
             let mut torn = false;
             if let Some(c) = &prior {
                 for r in &c.records {
-                    let Some(seq) = g.latch_scope(r.denier_uid, r.scope, now) else {
+                    // A block stays one the operator may clear. A block
+                    // cleared before the backup comes back as a block: the
+                    // old latch cannot say it was cleared.
+                    let Some(seq) = g.latch_scope(r.denier_uid, r.scope, now, r.block) else {
                         return Err(Refusal::Unavailable);
                     };
                     let meta = Meta::new(
@@ -1087,7 +1090,7 @@ impl Runtime {
                 }
                 if c.torn > 0 {
                     // An unknown-scope denial stays a standing store denial.
-                    let Some(seq) = g.latch_scope(req.uid, Scope::Store, now) else {
+                    let Some(seq) = g.latch_scope(req.uid, Scope::Store, now, false) else {
                         return Err(Refusal::Unavailable);
                     };
                     let meta = Meta::new(

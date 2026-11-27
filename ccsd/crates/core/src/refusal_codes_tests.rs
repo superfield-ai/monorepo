@@ -254,6 +254,8 @@ fn every_refusal() -> Vec<Refusal> {
         Refusal::SigningKey(crate::signing_keys::SigningKeyFault::BadName),
         Refusal::Unavailable,
         Refusal::JournalFault,
+        Refusal::NoIncidentBlock,
+        Refusal::SigningSummaryUnwritten,
     ];
     v.extend(proxy_faults().into_iter().map(Refusal::Proxy));
     v.extend(monitor_faults().into_iter().map(Refusal::Monitor));
@@ -308,7 +310,9 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::Receipt(_)
             | Refusal::SigningKey(_)
             | Refusal::Unavailable
-            | Refusal::JournalFault => {}
+            | Refusal::JournalFault
+            | Refusal::NoIncidentBlock
+            | Refusal::SigningSummaryUnwritten => {}
         }
     }
     v
@@ -449,7 +453,7 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 32] = [
+    let pins: [(Refusal, u16); 34] = [
         (
             Refusal::SigningKey(crate::signing_keys::SigningKeyFault::NoSuchKey),
             126,
@@ -486,6 +490,8 @@ fn the_published_codes_are_pinned() {
         (Refusal::Rotation(RotationFault::OverlapCapMissing), 70),
         (Refusal::Rotation(RotationFault::OverlapCapTooLarge), 71),
         (Refusal::Unavailable, 99),
+        (Refusal::NoIncidentBlock, 26),
+        (Refusal::SigningSummaryUnwritten, 27),
         (Refusal::Schedule(ScheduleFault::UnsupportedAdapter), 140),
         (Refusal::Schedule(ScheduleFault::NoSuchSecret), 144),
     ];

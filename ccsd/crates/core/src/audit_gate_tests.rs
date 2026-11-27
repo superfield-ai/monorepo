@@ -112,6 +112,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("incident_report", "view"),
     ("rotation_work", "view"),
     ("frozen_sources", "view"),
+    ("clear_incident_blocks", "admin"),
     ("complete_mint", "delegate"),
     ("record_inspect", "defense"),
     ("pending_revocations", "view"),

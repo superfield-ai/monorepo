@@ -29,14 +29,18 @@
 //!
 //! Not implemented here, and not claimed: a wire message for any of this
 //! (the proposed shapes are in `ccsd-protocol::log_monitor`), signed
-//! source registration, lifting a freeze (ADR 0004 unfreeze), journal
+//! source registration, lifting the freeze of a stored incident (ADR 0004
+//! unfreeze; only the block of a refused report is cleared), journal
 //! compaction for the incident store, and any notifier that would turn a
 //! rotation work item into an external ticket.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sha2::{Digest, Sha256};
+
 use super::*;
 use crate::journal::{INCIDENT_ATTRIBUTED, INCIDENT_UNATTRIBUTED};
+use crate::latch::source_scope;
 use crate::log_source::{GapKind, Position};
 
 /// Most incidents the store holds. The journal does not compact, so the
@@ -137,6 +141,15 @@ pub struct GapRecord {
     pub at: Position,
     pub bytes_lost: u64,
     pub kind: GapKind,
+}
+
+/// What one clear lifted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClearedBlocks {
+    /// Leases no longer blocked. Their sessions stay closed.
+    pub leases: Vec<[u8; 16]>,
+    /// Sources whose block is gone.
+    pub sources: Vec<String>,
 }
 
 /// One row of the incident report. Local denial and provider revocation are
@@ -308,7 +321,7 @@ impl Inner {
         if self
             .mandatory_sources()
             .iter()
-            .any(|s| self.frozen_sources.contains(s))
+            .any(|s| self.source_frozen(s))
         {
             return Err(Refusal::SourceFrozen);
         }
@@ -316,6 +329,71 @@ impl Inner {
             return Err(Refusal::SourcePaused);
         }
         Ok(())
+    }
+
+    /// Latches what a report refused as `TooManyIncidents` names. A lease with
+    /// a stored incident is denied for good, as every leak is. A lease the
+    /// store has no incident of, and the source of an unattributed hit, take
+    /// a block an administrator may clear. An unattributed hit revokes nothing
+    /// (ADR 0006): its block freezes its source.
+    fn block_refused_report(&mut self, monitor_uid: u32, report: &[Incident]) {
+        let stored: BTreeSet<[u8; 16]> = self.incidents.values().filter_map(|v| v.lease).collect();
+        let leases: BTreeSet<[u8; 16]> = report.iter().filter_map(|i| i.lease).collect();
+        let sources: BTreeSet<&str> = report
+            .iter()
+            .filter(|i| i.lease.is_none() && !self.incidents.contains_key(&i.key()))
+            .map(|i| i.source.as_str())
+            .collect();
+        for lease in leases {
+            let block = !stored.contains(&lease);
+            self.deny_scope_as(monitor_uid, Scope::Lease(lease), block);
+        }
+        for source in sources {
+            self.deny_scope_as(monitor_uid, source_scope(source), true);
+        }
+    }
+
+    /// The saved blocks an administrator may clear now, by latch sequence.
+    fn clearable_blocks(&self, uid: u32) -> Result<Vec<(u64, Scope)>, Refusal> {
+        if !self.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        self.require_normal()?;
+        // Unfreeze in team mode takes a quorum (ADR 0004), which no call here
+        // carries.
+        if self.policy.as_ref().is_some_and(|p| p.mode == Mode::Team) {
+            return Err(Refusal::QuorumRequired);
+        }
+        let contents = self
+            .latch
+            .as_ref()
+            .and_then(|l| l.read().ok())
+            .ok_or(Refusal::Unavailable)?;
+        let blocks: Vec<(u64, Scope)> = contents
+            .records
+            .iter()
+            .filter(|r| r.block && !self.cleared_blocks.contains(&r.seq))
+            .map(|r| (r.seq, r.scope))
+            .collect();
+        if blocks.is_empty() {
+            return Err(Refusal::NoIncidentBlock);
+        }
+        Ok(blocks)
+    }
+
+    /// Every source id configuration or policy registered.
+    fn registered_sources(&self) -> BTreeSet<String> {
+        let mut out = self.cfg.mandatory_sources.clone();
+        if let Some(p) = &self.policy {
+            out.extend(p.sources.keys().cloned());
+        }
+        out
+    }
+
+    /// An unattributed incident froze the source, or the block of a refused
+    /// report holds it.
+    fn source_frozen(&self, source: &str) -> bool {
+        self.frozen_sources.contains(source) || self.is_denied(&source_scope(source))
     }
 
     fn monitor_only(&self, uid: u32) -> Result<(), Refusal> {
@@ -381,9 +459,7 @@ impl Runtime {
             if g.incidents.len() >= MAX_INCIDENTS {
                 // The stop of a refused report is latched, so a restart keeps
                 // it (ADR 0010). An unwritable latch stops the runtime.
-                for lease in &named {
-                    g.deny_scope(monitor_uid, Scope::Lease(*lease));
-                }
+                g.block_refused_report(monitor_uid, incidents);
                 return Err(g.denial_refusal(mf(MonitorFault::TooManyIncidents)));
             }
             if let Some(l) = i.lease {
@@ -650,10 +726,95 @@ impl Runtime {
         Ok(by_lease.into_values().collect())
     }
 
-    /// Sources an unattributed incident froze. Automatic unfreeze is
-    /// prohibited (ADR 0006) and no procedure to lift one exists.
+    /// Sources an unattributed incident froze, and sources the block of a
+    /// refused report holds. Automatic unfreeze is prohibited (ADR 0006). Only
+    /// a block is ever lifted, by [`Runtime::clear_incident_blocks`]: the
+    /// freeze of a stored incident has no procedure.
     pub fn frozen_sources(&self) -> Result<BTreeSet<String>, Refusal> {
-        Ok(self.guard()?.frozen_sources.clone())
+        let g = self.guard()?;
+        let mut out = g.frozen_sources.clone();
+        out.extend(
+            g.registered_sources()
+                .into_iter()
+                .filter(|s| g.source_frozen(s)),
+        );
+        Ok(out)
+    }
+
+    /// Clears every saved `TooManyIncidents` block, after the operator checked
+    /// what the refused reports named (ADR 0010). Administrators only, in a
+    /// development policy. The clear is journaled with its audit record before
+    /// anything is lifted. It lifts no other denial, no stored freeze and no
+    /// `emergency_stop`, and revives no session. Both an accepted and a
+    /// refused clear are audited.
+    pub fn clear_incident_blocks(&self, uid: u32) -> Result<ClearedBlocks, Refusal> {
+        let mut g = self.guard()?;
+        let checked = g
+            .clearable_blocks(uid)
+            .and_then(|b| g.now().map(|now| (b, now)));
+        let (blocks, now) = match checked {
+            Ok(v) => v,
+            Err(r) => return g.refuse(uid, AuditAction::IncidentBlockClear, [0; 16], r),
+        };
+        let mut h = Sha256::new();
+        h.update(b"ccsd-incident-block-clear-v1\0");
+        for (seq, scope) in &blocks {
+            h.update(seq.to_le_bytes());
+            h.update([scope.kind()]);
+            h.update(scope.id_bytes());
+        }
+        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::IncidentBlockClear,
+            [0; 16],
+            epoch,
+            OUTCOME_ALLOWED,
+        )
+        .with_detail(h.finalize().into());
+        g.commit(
+            Event::IncidentBlocksCleared {
+                time: now,
+                uid,
+                blocks: blocks.clone(),
+            },
+            Some(meta),
+        )?;
+        g.cleared_blocks.extend(blocks.iter().map(|(seq, _)| *seq));
+        // A scope another record or a stop still holds stays denied.
+        let held: BTreeSet<Scope> = g
+            .latch
+            .as_ref()
+            .and_then(|l| l.read().ok())
+            .ok_or(Refusal::Unavailable)?
+            .records
+            .iter()
+            .filter(|r| !(r.block && g.cleared_blocks.contains(&r.seq)))
+            .map(|r| r.scope)
+            .collect();
+        let names = g.registered_sources();
+        let mut out = ClearedBlocks::default();
+        for (_, scope) in blocks {
+            if !held.contains(&scope) && !g.stopped.contains(&scope) {
+                g.denied.remove(&scope);
+            }
+            match scope {
+                Scope::Source(_) => {
+                    // A source configuration no longer names is shown by digest.
+                    let name = names
+                        .iter()
+                        .find(|s| source_scope(s) == scope)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let id = scope.id_bytes();
+                            id.iter().map(|b| format!("{b:02x}")).collect()
+                        });
+                    out.sources.push(name);
+                }
+                _ => out.leases.push(scope.id_bytes()),
+            }
+        }
+        Ok(out)
     }
 }
 
