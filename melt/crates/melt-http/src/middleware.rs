@@ -11,9 +11,13 @@ use melt_auth::authenticator::AuthError;
 #[cfg(feature = "auth")]
 use melt_auth::authenticator::Authenticator;
 #[cfg(feature = "auth")]
+use melt_auth::authenticator::Denial;
+#[cfg(feature = "auth")]
 use melt_auth::ratelimit::{Decision, RateLimiter};
 #[cfg(feature = "auth")]
 use melt_auth::session::{RestrictedAction, SessionCheck, Sessions};
+#[cfg(feature = "auth")]
+use melt_auth::token::TokenFault;
 
 use crate::{header, own, BoxFuture, Ctx, Handler, Request, Response, TraceContext};
 #[cfg(feature = "auth")]
@@ -392,7 +396,7 @@ fn too_many_requests(retry_after: std::time::Duration) -> Response {
 /// reached the request gets 503: it is denied, never allowed. On success `ctx.claims` holds the session's
 /// claims, so a handler sees the subject and scopes. A restricted session (`melt_auth::session::RESTRICTED_SCOPE`)
 /// gets 401 on every route, like no session. [`session_auth_with`] can name the routes a restricted session may
-/// reach and answer it 403 elsewhere.
+/// reach and answer it 403 elsewhere. Each refusal carries a [`SessionRefusal`] response extension.
 ///
 /// `public` lists exact paths that pass without a session, such as the sign-in routes. Health endpoints
 /// never reach a layer.
@@ -444,7 +448,8 @@ impl SessionAuthOptions {
 /// [`session_auth`] with [`SessionAuthOptions`]. Each request checks its cookie once (`Sessions::check`). A full
 /// session reaches every route. A restricted session reaches only the routes named with
 /// [`SessionAuthOptions::restricted_route`]. Anywhere else it gets 401, or 403 with
-/// [`SessionAuthOptions::forbid_restricted`], and never reaches the handler.
+/// [`SessionAuthOptions::forbid_restricted`], and never reaches the handler. Each refusal carries a
+/// [`SessionRefusal`] response extension.
 #[cfg(feature = "auth")]
 pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -> Middleware {
     let options = Arc::new(options);
@@ -455,12 +460,13 @@ pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -
             return next.run(req);
         }
         let Some(token) = req.cookie(sessions.cookie_name()) else {
-            return Box::pin(async { own(session_unauthorized()) });
+            return Box::pin(async { refused(session_unauthorized(), SessionRefusal::Missing) });
         };
         let sessions = sessions.clone();
         let options = options.clone();
         Box::pin(async move {
-            let checked = tokio::task::spawn_blocking(move || sessions.check(&token)).await;
+            let checked =
+                tokio::task::spawn_blocking(move || sessions.check_explained(&token)).await;
             let claims = match checked {
                 Ok(Ok(SessionCheck::Full(claims))) => claims,
                 Ok(Ok(SessionCheck::Restricted(claims))) => {
@@ -468,18 +474,16 @@ pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -
                     if named {
                         claims
                     } else if options.forbid_restricted {
-                        return own(restricted_forbidden());
+                        return refused(restricted_forbidden(), SessionRefusal::Restricted);
                     } else {
-                        return own(session_unauthorized());
+                        return refused(session_unauthorized(), SessionRefusal::Restricted);
                     }
                 }
-                Ok(Err(AuthError::StoreUnavailable(_))) | Err(_) => {
-                    return own(text(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "authentication unavailable",
-                    ))
-                }
-                Ok(Err(_)) => return own(session_unauthorized()),
+                Ok(Err(denial)) => match SessionRefusal::from_denial(&denial) {
+                    SessionRefusal::Unavailable => return unavailable(),
+                    why => return refused(session_unauthorized(), why),
+                },
+                Err(_) => return unavailable(),
             };
             let sub = claims.sub.clone();
             req.ctx.claims = Some(claims);
@@ -488,6 +492,88 @@ pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -
             res
         })
     })
+}
+
+/// Why [`session_auth`] or [`session_auth_with`] refused a request. It rides on the refusal as a response
+/// extension, so an outer layer can log the reason without checking the cookie again. The client never sees it: the
+/// status and body do not say which cause it was (AUTH-C-032). No variant holds the token or any secret.
+#[cfg(feature = "auth")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionRefusal {
+    /// No session cookie. 401.
+    Missing,
+    /// The cookie's value is not a readable token, or its signed claims break the token rules, such as an issue
+    /// time too far ahead of this server's clock (`melt_auth::token::TokenFault::Malformed`). 401.
+    Malformed,
+    /// The signature does not verify. 401.
+    BadSignature,
+    /// The token names a key id this server does not hold. 401.
+    UnknownKey,
+    /// The token is past its expiry. 401.
+    Expired,
+    /// The token was revoked, for example by a sign-out. 401.
+    Revoked,
+    /// A genuine token that is not a session here: not a `User` token, or for another environment. 401.
+    NotASession,
+    /// A valid restricted session on a route it may not reach. 401, or 403 with
+    /// [`SessionAuthOptions::forbid_restricted`].
+    Restricted,
+    /// The revocation store could not be reached, or the check did not finish. 503: the request is denied, never
+    /// allowed (AUTH-D-009).
+    Unavailable,
+}
+
+#[cfg(feature = "auth")]
+impl SessionRefusal {
+    fn from_denial(denial: &Denial) -> SessionRefusal {
+        match (&denial.error, denial.fault) {
+            (AuthError::StoreUnavailable(_), _) => SessionRefusal::Unavailable,
+            (_, Some(TokenFault::Malformed)) => SessionRefusal::Malformed,
+            (_, Some(TokenFault::BadSignature)) => SessionRefusal::BadSignature,
+            (_, Some(TokenFault::UnknownKey)) => SessionRefusal::UnknownKey,
+            (_, Some(TokenFault::Expired)) | (AuthError::Expired, None) => SessionRefusal::Expired,
+            (AuthError::Revoked, None) => SessionRefusal::Revoked,
+            (AuthError::Unauthenticated | AuthError::Replayed | AuthError::Forbidden(_), None) => {
+                SessionRefusal::NotASession
+            }
+        }
+    }
+}
+
+/// A fixed phrase per cause, fit for a log line.
+#[cfg(feature = "auth")]
+impl std::fmt::Display for SessionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SessionRefusal::Missing => "no session cookie",
+            SessionRefusal::Malformed => "malformed session token",
+            SessionRefusal::BadSignature => "bad session token signature",
+            SessionRefusal::UnknownKey => "unknown session signing key",
+            SessionRefusal::Expired => "session expired",
+            SessionRefusal::Revoked => "session revoked",
+            SessionRefusal::NotASession => "token is not a session here",
+            SessionRefusal::Restricted => "restricted session on this route",
+            SessionRefusal::Unavailable => "session check unavailable",
+        })
+    }
+}
+
+#[cfg(feature = "auth")]
+fn refused(mut res: Response, why: SessionRefusal) -> Response {
+    res.extensions_mut().insert(why);
+    own(res)
+}
+
+#[cfg(feature = "auth")]
+fn unavailable() -> Response {
+    refused(
+        text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authentication unavailable",
+        ),
+        SessionRefusal::Unavailable,
+    )
 }
 
 #[cfg(feature = "auth")]
