@@ -552,6 +552,11 @@ pub fn run_ci_script_in_with_grants_env(
     // of its private-clone run into this checkout's git directory, never into
     // the worktree.
     let delivered_path = forge_git::ci_report_delivery_path(&report_path);
+    // A run whose reader was killed leaves its report there. A reused process
+    // id gives the same name, and an old report is no evidence for this run.
+    if let Some(path) = &delivered_path {
+        let _ = std::fs::remove_file(path);
+    }
     let mut extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
     if delivered_path.is_some() {
         extra_env.push((
@@ -724,6 +729,39 @@ mod tests {
 
     /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
     /// no report, is a lost outcome — not green, not a failure.
+    /// `forgectl-sync-all-survives-caller-timeout`: a report a killed reader
+    /// left in the git directory under this run's name is not this run's
+    /// evidence.
+    #[test]
+    fn a_stale_delivered_report_is_not_read_as_this_runs_evidence() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-stale-report-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(forge_git::run_in("git", &["init", "-q"], dir.to_str()).exit_ok);
+        // The next name this process mints is one past this one.
+        let probe = unique_report_path(&dir);
+        let name = probe.file_name().unwrap().to_str().unwrap();
+        let (stem, n) = name.trim_end_matches(".json").rsplit_once('-').unwrap();
+        let first: u64 = n.parse().unwrap();
+        // Other tests mint names from the same counter, so cover a range.
+        for n in first + 1..first + 200 {
+            let live = dir.join(format!("{stem}-{n}.json"));
+            let path = forge_git::ci_report_delivery_path(&live).expect("a git checkout");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, r#"{"collected":7,"executed":7}"#).unwrap();
+        }
+        let result = run_ci_script_in("true", Some(dir.to_str().unwrap()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.green, "{}", result.stderr);
+        assert_eq!(result.tests_collected, 0);
+    }
+
     #[test]
     fn a_command_killed_by_a_signal_with_no_report_is_interrupted_not_failed() {
         let dir = std::env::temp_dir().join(format!(

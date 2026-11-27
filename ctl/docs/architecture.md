@@ -1418,7 +1418,7 @@ Two of these were previously unsatisfiable, so **no feature could ever merge**:
 
 The report never enters the worktree. The command still writes `FORGECTL_CI_REPORT` inside flowd's private clone. forgectl also sets `FORGECTL_CI_REPORT_DELIVERY=git-dir`, and flowd then copies the report to `forgectl-ci-reports/` in the checkout's git directory (`forge_git::ci_report_delivery_path`), where forgectl reads and removes it. Only if flowd cannot write there does it copy to the named worktree path, which forgectl reads and removes too. A flowd older than this does the latter always, so the guarantee needs both binaries from one release.
 
-What the recorder does not survive is its own death: a kill aimed at every forgectl process, a kill of the whole cgroup, or a reboot. flowd still finishes the step and writes its run-ledger line, and `sync-branch`, `check-merge-ready` and `merge-feature` adopt a passing line (`ci-run-outlives-submitter`). Such an adoption has the limits that path always had: no test counts (so `ci.require_test_evidence` refuses the merge), no failing line, and nothing for a project that scopes CI by group.
+What the recorder does not survive is its own death: a kill aimed at every forgectl process, a kill of the whole cgroup, or a reboot. flowd still finishes the step and writes its run-ledger line, and `sync-branch`, `check-merge-ready` and `merge-feature` adopt a passing line (`ci-run-outlives-submitter`). Such an adoption has the limits that path always had: no test counts (so `ci.require_test_evidence` refuses the merge), no failing line (a red run goes unrecorded, and the next `sync-all` runs CI again), and nothing for a project that scopes CI by group.
 
 ### Flake audits
 
