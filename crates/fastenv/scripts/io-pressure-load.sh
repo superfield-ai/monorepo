@@ -6,8 +6,9 @@
 #
 # Needs fio. Buffered writers build a backlog of dirty pages and synchronous writers stall on the disk.
 # Every file is written under DIR, which must be absent or empty, and DIR is removed on exit. The files
-# take about 12 GiB. The run ends by itself after SECONDS, or at once on SIGTERM or SIGINT.
-# IO_LOAD_BUFFERED_JOBS (default 4) and IO_LOAD_SYNC_JOBS (default 32) set the writer counts.
+# take about 16 GiB. The run ends by itself after SECONDS, or at once on SIGTERM or SIGINT.
+# IO_LOAD_BUFFERED_JOBS (default 8, 1 GiB each) and IO_LOAD_SYNC_JOBS (default 64, 128 MiB each) set the
+# writer counts.
 set -euo pipefail
 secs=${1:?usage: io-pressure-load.sh SECONDS DIR}
 dir=${2:?usage: io-pressure-load.sh SECONDS DIR}
@@ -25,8 +26,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' TERM INT
 timeout --kill-after=10 "$((secs + 30))" fio --directory="$dir" --time_based --runtime="$secs" --minimal \
-    --name=buffered --rw=write --bs=1M --size=1G --numjobs="${IO_LOAD_BUFFERED_JOBS:-4}" --ioengine=psync \
-    --name=syncw --rw=randwrite --bs=4k --size=256M --numjobs="${IO_LOAD_SYNC_JOBS:-32}" --ioengine=psync \
+    --name=buffered --rw=write --bs=1M --size=1G --numjobs="${IO_LOAD_BUFFERED_JOBS:-8}" --ioengine=psync \
+    --name=syncw --rw=randwrite --bs=4k --size=128M --numjobs="${IO_LOAD_SYNC_JOBS:-64}" --ioengine=psync \
     --fdatasync=1 >/dev/null &
 fio_pid=$!
 wait "$fio_pid"

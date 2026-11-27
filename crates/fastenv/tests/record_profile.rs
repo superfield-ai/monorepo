@@ -11,13 +11,15 @@
 //! disk" in `service-seam.md`). With `FASTENV_IO_LOAD=1` as well, `scripts/io-pressure-load.sh` holds
 //! the host's io pressure at a median of 50 percent `full` or more while `record-profile` runs, five
 //! times (`FASTENV_IO_LOAD_RUNS`). In each run the limits case passes, or its failure names the io
-//! pressure. It writes about 12 GiB at a time under `$HOME/tmp` and removes it.
+//! pressure. Every run is made and printed before any is judged. It writes about 16 GiB at a time under
+//! `$HOME/tmp` and removes it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use fastenv::conformance::native::NativeRun;
 use fastenv::conformance::Outcome;
 use fastenv::grant::GRANT_PATH;
 
@@ -158,9 +160,7 @@ impl Drop for Load {
 
 /// The recorded run's limits case, and whether it meets the criterion: a pass, or a failure that names
 /// the io pressure.
-fn limits_outcome(evidence: &Path) -> (String, bool) {
-    let run: fastenv::conformance::native::NativeRun =
-        serde_json::from_slice(&std::fs::read(evidence).expect("the recorded run")).unwrap();
+fn limits_outcome(run: &NativeRun) -> (String, bool) {
     match &run.report.result(LIMITS).expect("the limits case").outcome {
         o @ Outcome::Asserted { .. } => (format!("{o:?}"), true),
         o @ Outcome::Failed { reason } => (format!("{o:?}"), reason.contains("io pressure")),
@@ -184,6 +184,7 @@ fn grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_i
         .map(|v| v.parse().expect("FASTENV_IO_LOAD_RUNS"))
         .unwrap_or(5);
     assert!(runs > 0);
+    let mut unmet = Vec::new();
     for run in 1..=runs {
         let dir = home_dir("load");
         let mut load = Load::start(&dir.path().join("io-load"));
@@ -224,17 +225,31 @@ fn grant_host_record_profile_under_io_load_passes_the_limits_case_or_names_the_i
                 String::from_utf8_lossy(&o.stderr)
             );
         };
-        let (outcome, met) = limits_outcome(&evidence);
+        let recorded: NativeRun =
+            serde_json::from_slice(&std::fs::read(evidence).expect("the recorded run")).unwrap();
+        let (outcome, met) = limits_outcome(&recorded);
+        // The other cases are not judged here. One that failed under the load is named.
+        for c in &recorded.report.results {
+            if let Outcome::Failed { reason } = &c.outcome {
+                if c.id != LIMITS {
+                    println!("run {run}: another case failed, {}: {reason}", c.id);
+                }
+            }
+        }
         println!(
             "run {run} of {runs}: {} s, full io pressure avg10 min {low} median {median} max {high}, \
              record-profile {}, {LIMITS}: {outcome}",
             began.elapsed().as_secs(),
             o.status
         );
-        assert!(
-            median >= LOADED,
-            "run {run}: the median full io pressure was {median}%, under {LOADED}%"
-        );
-        assert!(met, "run {run}: {outcome}");
+        if median < LOADED {
+            unmet.push(format!(
+                "run {run}: the median full io pressure was {median}%, under {LOADED}%"
+            ));
+        }
+        if !met {
+            unmet.push(format!("run {run}: {outcome}"));
+        }
     }
+    assert!(unmet.is_empty(), "{}", unmet.join("\n"));
 }
