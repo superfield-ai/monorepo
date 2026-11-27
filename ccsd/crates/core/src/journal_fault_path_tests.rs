@@ -294,15 +294,21 @@ fn an_audit_key_rotation_whose_new_epoch_cannot_be_written_is_journal_fault() {
 
 #[test]
 fn a_clean_stop_whose_marker_cannot_be_written_is_refused() {
-    let e = env(false, false);
-    let rt = e.rt();
-    write_fault(&rt).store(true, Ordering::SeqCst);
-    let Err(refused) = rt.shutdown_clean() else {
-        panic!("a clean stop with no marker written")
-    };
-    assert_eq!(refused.why, Refusal::JournalFault);
-    drop(refused);
-    assert!(e.marker());
+    // With a refusal summary pending, which fails first, and without one.
+    for refusals in [0, 33] {
+        let e = env(false, false);
+        let rt = e.rt();
+        for _ in 0..refusals {
+            signing_refusal(&rt).unwrap();
+        }
+        write_fault(&rt).store(true, Ordering::SeqCst);
+        let Err(refused) = rt.shutdown_clean() else {
+            panic!("a clean stop with no marker written")
+        };
+        assert_eq!(refused.why, Refusal::JournalFault, "{refusals}");
+        drop(refused);
+        assert!(e.marker());
+    }
 }
 
 #[test]
