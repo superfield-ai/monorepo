@@ -1291,7 +1291,7 @@ more than 80 seconds. `stat` counted the file's 4 MiB of blocks on ext4 before a
   deadline never passes 180 seconds. With no pressure, or no pressure file, it is 60 seconds.
 - A service that outlives its deadline fails the case, which names the pressure seen and the deadline. Every failure of
   this case ends with `/proc/pressure/io` as it read at the failure.
-- Other cases keep their fixed 60 seconds.
+- Cases other than this one and the inventory case below keep their fixed 60 seconds.
 
 The 60 and 180 second bounds and the formula are implementer defaults, not owner decisions.
 
@@ -1302,12 +1302,33 @@ naming the pressure: the memory-bound service had not ended after 180 seconds wi
 `recovery-process-mount-pin-and-credential-inventories` also failed, on its fixed 60 second wait. In one run of an earlier series
 that case failed because a service that died with its server still read `Running`.
 
-Tests: the unit tests in `cases_limits.rs` (the deadline, the pressure reading, the script). At grant tier,
-`tests/native_limits.rs` runs two defeat runs, a job that writes past the bound it was to stay inside and a job that
-writes past its bound and never ends, and both fail the case. `tests/record_profile.rs` runs `record-profile` under
-`scripts/io-pressure-load.sh` with `FASTENV_IO_LOAD=1`. All of it is advisory developer-host evidence. Not covered: the
-other cases of the profile under io load, and a filesystem that counts a file's blocks only after a flush of the whole
-filesystem.
+Tests: the unit tests in `cases_limits.rs` (the deadlines, the pressure reading, the script). At grant tier,
+`tests/native_limits.rs` runs two disk defeat runs, a job that writes past the bound it was to stay inside and a job
+that writes past its bound and never ends, and both fail the case. `tests/record_profile.rs` runs `record-profile`
+under `scripts/io-pressure-load.sh` with `FASTENV_IO_LOAD=1`. All of it is advisory developer-host evidence. Not
+covered: the profile's other cases under io load, and a filesystem that counts a file's blocks only after a flush of
+the whole filesystem.
+
+**The inventory case on a busy disk** (feature `fastenv-record-profile-io-load-followups`, 27 November 2026). Code:
+`conformance/cases_limits.rs`. In the load runs above,
+`recovery-process-mount-pin-and-credential-inventories` failed twice. Once its control service had not ended after a
+fixed 60 seconds. The cause is inferred to be the busy disk, as for the limits case.
+
+- Its waits for a service to end use the limits case's deadline, 60 seconds stretched by io pressure up to 180.
+- Its waits for a cgroup to empty are 10 seconds stretched the same way, up to 30.
+- Every failure of the case ends with `/proc/pressure/io` as it read at the failure.
+
+The 10 and 30 second bounds are implementer defaults, not owner decisions.
+
+Open: the second failure was "the incarnation that died with its server reads Running, not ended". This change names the
+pressure in it and does not remove it. The inferred cause, from the code and not reproduced: a restarted server whose
+recovery finds the old job's process still exiting holds it as adopted, and nothing later records its end
+(`recovery::reconcile_one`). That contradicts "A job ends with its server".
+
+Tests: at grant tier, `tests/native_limits.rs` runs two inventory defeat runs, a leftover process and a job that never
+ends, and `tests/native_faults.rs` one, a process left behind by a dead server. Each fails the case naming the
+pressure. Without the grant these and the disk defeat runs print `not run:` with their name and the missing
+prerequisite, and the CI lane does not start them (`ci/not-run-in-ci.tsv`).
 
 **The job output capture** (feature `fastenv-ns-job-output-capture`, 15 November 2026). `NsHold::prepare_mounted`
 makes one close-on-exec pipe per held job and hands the write end to the installed `fastenv-ns` as the descriptors 1
