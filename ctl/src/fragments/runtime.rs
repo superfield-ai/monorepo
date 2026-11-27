@@ -408,6 +408,17 @@ fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
 ///
 /// `src/main.rs` is a thin wrapper around this, so the CLI has a single
 /// implementation and its tests build once.
+/// The name of a command that runs CI and so runs in the detached recorder
+/// (`forgectl-sync-all-survives-caller-timeout`).
+fn recorded_command(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::RunCi { .. } => Some("run-ci"),
+        Commands::SyncAll { .. } => Some("sync-all"),
+        Commands::SyncAllFeatures => Some("sync-all-features"),
+        _ => None,
+    }
+}
+
 pub fn run() {
     // Before anything else, and on stderr: several consumers parse this
     // binary's stdout (the plugin's Stop hook, `export` redirected to a file,
@@ -490,6 +501,16 @@ pub fn run() {
     // literal, so an unnamed caller cannot reach its own earlier claim either.
     let caller = forge_core::node::caller_identity(&config);
     let agent = Some(caller.id.clone());
+    // `forgectl-sync-all-survives-caller-timeout`: a command that runs CI
+    // goes on in a detached recorder, so a caller that is cut off never takes
+    // the verdict with it. Here, before the plan is loaded or a thread
+    // exists: this forks, and only the recorder's worker returns.
+    if let Some(name) = recorded_command(&cli.command) {
+        if let Err(why) = recorder::detach(name, &config.state_dir.value) {
+            eprintln!("Error: {name}: refused: could not start the detached CI recorder: {why}");
+            std::process::exit(1);
+        }
+    }
     // Checked before the database is loaded: a refused command must not create
     // or touch the plan store, so that a refused caller leaves no trace — no
     // bootstrap, no commit, no store where there was none.

@@ -25,6 +25,8 @@ mod binary_version_stamp;
 mod bootstrap_ci;
 #[path = "capability_removed.rs"]
 mod capability_removed;
+#[path = "ci_caller_cutoff.rs"]
+mod ci_caller_cutoff;
 #[path = "ci_cancel_command.rs"]
 mod ci_cancel_command;
 #[path = "ci_capacity_reservations.rs"]

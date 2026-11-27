@@ -548,7 +548,17 @@ pub fn run_ci_script_in_with_grants_env(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(std::env::temp_dir);
     let report_path = unique_report_path(&base_dir);
+    // `forgectl-sync-all-survives-caller-timeout`: flowd delivers the report
+    // of its private-clone run into this checkout's git directory, never into
+    // the worktree.
+    let delivered_path = forge_git::ci_report_delivery_path(&report_path);
     let mut extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
+    if delivered_path.is_some() {
+        extra_env.push((
+            forge_git::CI_REPORT_DELIVERY_ENV.to_string(),
+            forge_git::CI_REPORT_DELIVERY_GIT_DIR.to_string(),
+        ));
+    }
     extra_env.extend(env.iter().cloned());
 
     let step = exec::ci_command_step(command, capabilities, cache);
@@ -562,10 +572,17 @@ pub fn run_ci_script_in_with_grants_env(
         ledger_ctx.unwrap_or(&exec::RunLedgerContext::default()),
     );
 
-    let report = read_ci_report(&report_path);
+    // The named path still answers for a command that ran on this checkout
+    // itself, and for a flowd that does not deliver to the git directory.
+    let report = delivered_path
+        .as_deref()
+        .and_then(read_ci_report)
+        .or_else(|| read_ci_report(&report_path));
     let report_missing = report.is_none();
     let evidence = report.unwrap_or_default();
-    let _ = std::fs::remove_file(&report_path);
+    for path in delivered_path.iter().chain([&report_path]) {
+        let _ = std::fs::remove_file(path);
+    }
 
     let (interrupted, class) = classify_run(&output, evidence.collected);
     let mut stderr = output.stderr;
@@ -611,7 +628,8 @@ pub fn run_ci_script_in_with_grants_env(
 /// evidence: [`CI_REPORT_ENV`] names a path (inside `dir`, so it survives a
 /// confined run the same bind mount that isolates everything else already
 /// crosses — see `exec::run_confined`), and whatever the command leaves there
-/// is read back as [`CiEvidence`] once it exits. A command that writes
+/// (or what flowd delivers to [`forge_git::ci_report_delivery_path`]) is read
+/// back as [`CiEvidence`] once it exits. A command that writes
 /// nothing — every `ci_command` today — leaves `tests_collected`/
 /// `tests_executed` at `0`, exactly the "unknown" reading
 /// `check_merge_ready` already gives that value.
