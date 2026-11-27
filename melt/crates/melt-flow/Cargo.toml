@@ -42,7 +42,9 @@ api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred", "dep:melt-quic"]
 defeat = []
 
 [dev-dependencies]
-melt-flow = { version = "0.1.0", path = ".", features = ["defeat"] }
+# The crate's own tests build the API server half too, so plain `cargo test -p melt-flow`, which CI runs, runs
+# `tests/error_answers.rs` and `tests/host_flow.rs`.
+melt-flow = { version = "0.1.0", path = ".", features = ["api-server", "defeat"] }
 # `tests/contextctl_link.rs`: a Melt crate links contextctl's library without the `harness` feature (no clap, no
 # libc, no ctl crate, no process) and assembles a bundle from an app-supplied store (owner decision, 10 November 2026,
 # melt/docs/decisions.md; feature contextctl-library-for-products).
@@ -61,11 +63,3 @@ melt-quic = { version = "0.1.0", path = "../melt-quic" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-test = { version = "=0.1.0", path = "../melt-test" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
-
-[[test]]
-name = "host_flow"
-required-features = ["api-server"]
-
-[[test]]
-name = "error_answers"
-required-features = ["api-server"]
