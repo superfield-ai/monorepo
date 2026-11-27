@@ -4,6 +4,19 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-27: large content is stored in encrypted chunks and read as a stream
+
+Status: engineering choice inside the strategy, for feature `melt-chunked-encrypted-content-store`. It changes no direction. The design is [design/data.md](design/data.md), "Large content in chunks".
+Reason: a consumer could not store a 97 MiB document, and every read held the whole file. Reproduced on 27 November 2026: a sensitive property of 97 MiB as hexadecimal text is refused with `ERROR 54000: string too long to represent as jsonb string`, and `get` and `create` hold the whole value.
+Choice:
+- Two framework tables, a manifest and one row per 1 MiB chunk. Each chunk is an ordinary `melt-cred` envelope, with the content, entity, name, total size, index, and chunk count as authenticated context. No new cipher, format, or dependency (buy versus build: the primitive is already imported, and the layer that carries encryption and audit is built here).
+- The writer declares the size. Every chunk then authenticates the total, so a cut or reordered content fails with no separate final record, and chunk 0 proves the manifest before the first byte.
+- One transaction holds the entity, the manifest, and every chunk.
+- A content's name is one of the type's sensitive properties. The same read serves a value stored whole.
+- `reencrypt_stale` rewrites old-version chunks too, so rotation keeps its meaning.
+Alternatives: Postgres large objects (refused: `melt-pg` has no call for them, their access control is apart from the tables', and each chunk would still need its own envelope); `bytea` rows (a quarter smaller on disk than base64 text, but a second envelope encoding, and `melt-pg` binds text only); a STREAM construction with a final-chunk flag, which needs no declared size (refused: a new construction, and the feature binds the total count); files on disk beside the database (refused: a second store); raising or avoiding the jsonb limit (no fix: the read would still hold the whole value).
+Consequence: an application bumps its seed version and runs the seed before it runs this version. Not built: a write on a caller's transaction, replacing content, and moving content stored whole into chunks.
+
 ## 2026-11-27: melt-flow's own tests build the API server half
 
 Status: engineering choice inside the strategy, for feature `melt-flow-log-ops-carry-no-internal-text`. It changes no direction.
