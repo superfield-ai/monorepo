@@ -344,15 +344,10 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
 /// End a running supervisor and wait for it to go. `Some(pid)` when one ran.
 pub(super) fn stop_supervisor(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
     let pid = supervisor_pid(spec, d)?;
-    // SAFETY: kill on a pid whose command line names `pg-supervise`, read just above.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(20));
+    // The command line of this pid names `pg-supervise`, read just above.
+    if super::pg_rotation::end_process(pid) {
+        let _ = fs::remove_file(supervisor_pid_file(spec, d));
     }
-    let _ = fs::remove_file(supervisor_pid_file(spec, d));
     Some(pid)
 }
 

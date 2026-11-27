@@ -246,6 +246,12 @@ pub struct State {
 /// A step run right before a job that runs: the job's name and the report's lines. See [`Deployer::reconcile_with`].
 pub type BeforeJob<'a> = dyn FnMut(&str, &mut Vec<String>) -> Result<(), String> + 'a;
 
+/// The note a record carries once `melt deploy stop` ended its process.
+pub const NOTE_STOPPED: &str = "stopped by melt deploy stop";
+
+/// How many stops [`Deployer::stop_service`] sends to one name before it reports the name as still live.
+const STOP_ROUNDS: usize = 3;
+
 /// The note a job's record carries once it ran to exit 0.
 pub const JOB_EXITED_0: &str = "exited 0";
 
@@ -1420,6 +1426,74 @@ impl<'a> Deployer<'a> {
                 }
                 Some(_) => sleep(self.opts.poll),
             }
+        }
+    }
+
+    // -- stop -------------------------------------------------------------------------------------------------
+
+    /// End every process the provider holds under one service name, each by its exact incarnation, and wait for
+    /// each to be gone (`docs/design/deploy.md`, "Stopping a native deployment"). Returns the incarnations it
+    /// stopped. The record of a service this stopped says `stopped`, and every record stays: a job that ran to
+    /// exit 0 keeps that note. Nothing is removed at the provider, so the next deploy starts the name again. The
+    /// error says why the name could not be proven free of a live process.
+    pub fn stop_service(
+        &self,
+        deployment: &DeploymentId,
+        tier: &str,
+        name: &str,
+    ) -> Result<Vec<IncarnationId>, String> {
+        let scope = Self::scope(deployment, name).map_err(|r| r.to_string())?;
+        let live = |v: &ServiceView| {
+            v.incarnation.is_some()
+                && !matches!(
+                    v.lifecycle,
+                    Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                )
+        };
+        let desired = Desired {
+            release: String::new(),
+            provider: ProviderKind::Fastenv,
+            tier: tier.to_owned(),
+            deployment: deployment.clone(),
+            services: Vec::new(),
+            jobs: Vec::new(),
+            order: Vec::new(),
+        };
+        let mut stopped = Vec::new();
+        let mut why = String::new();
+        // A name may hold more than one live incarnation, and the provider lists one at a time.
+        for _ in 0..STOP_ROUNDS {
+            let seen = self.observe(&scope).map_err(|e| e.to_string())?;
+            let Some(inc) = seen.filter(|v| live(v)).and_then(|v| v.incarnation) else {
+                return Ok(stopped);
+            };
+            let mut st = match State::load(&self.state_path)? {
+                Some(s) => s,
+                None => State::fresh(&self.state_path, &desired)?,
+            };
+            match self.stop_exact(&mut st, &desired, name, &inc) {
+                Ok(()) => {
+                    if let Some(rec) = st.services.get_mut(name) {
+                        rec.phase = Phase::Stopped;
+                        rec.note = Some(NOTE_STOPPED.into());
+                        rec.rollback_incarnation = None;
+                        st.save()?;
+                    }
+                    stopped.push(inc);
+                }
+                // The last observation decides: a process that ended anyway is not left over.
+                Err(e) => {
+                    why = format!(": {e}");
+                    break;
+                }
+            }
+        }
+        match self.observe(&scope).map_err(|e| e.to_string())? {
+            Some(v) if live(&v) => Err(format!(
+                "{name} still holds a {:?} incarnation after the stop{why}",
+                v.lifecycle
+            )),
+            _ => Ok(stopped),
         }
     }
 

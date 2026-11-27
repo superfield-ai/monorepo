@@ -813,6 +813,41 @@ fn an_expired_drain_grace_forces_the_drain_and_reports_the_abandoned_claims() {
 }
 
 #[test]
+fn a_retiring_pass_waits_the_drain_grace_for_a_live_claim_then_stops_every_replica_and_starts_none()
+{
+    let env = Env::new();
+    let auth = env.authority(2);
+    // A floor of two: retiring ends the replicas whatever `min` and the queue ask for.
+    let mut s = env.sched(&auth, 1, env.cfg(2, 2), "a");
+    s.tick();
+    register_all(&env, &auth);
+    env.clock.advance(300);
+    s.tick();
+    let reps = replicas(&auth);
+    assert_eq!(reps.len(), 2);
+    let busy = reps[0].clone();
+    env.cl.g().claims.insert(busy.id.clone(), vec!["c1".into()]);
+    env.clock.advance(300);
+    let first = s.retire_tick();
+    assert_eq!(first.draining.len(), 2, "{first:?}");
+    env.clock.advance(300);
+    let second = s.retire_tick();
+    assert_eq!(second.stopped.len(), 1, "only the idle one: {second:?}");
+    assert!(second.started.is_empty(), "{second:?}");
+    assert_eq!(replicas(&auth).len(), 1, "the claim holds its replica");
+    env.clock.advance(4_500);
+    let last = s.retire_tick();
+    assert_eq!(
+        last.forced,
+        vec![(busy.id.clone(), vec!["c1".to_owned()])],
+        "{last:?}"
+    );
+    assert!(last.started.is_empty(), "{last:?}");
+    assert!(replicas(&auth).is_empty());
+    assert!(s.held_replicas().unwrap().is_empty());
+}
+
+#[test]
 fn a_stale_worker_report_is_unknown_and_is_never_drained() {
     let env = Env::new();
     let auth = env.authority(2);

@@ -545,17 +545,85 @@ pub fn event_lines(service: &str, r: &TickReport) -> Vec<String> {
     out
 }
 
+/// How long ending the replicas of one scaled service may take: the drain grace, one start still in flight, one
+/// stop grace for each replica it may hold, and a minute for the provider.
+pub fn replica_stop_bound(scale: &ScaleConfig) -> Duration {
+    Duration::from_millis(
+        scale
+            .drain_grace_ms
+            .saturating_add(scale.budgets.ready_ms.max(1_000)),
+    ) + Duration::from_secs(
+        scale
+            .max
+            .saturating_add(1)
+            .saturating_mul(launcher_stop_grace_secs(scale))
+            .saturating_add(60),
+    )
+}
+
+/// Drain, stop and release every replica the authority holds, for the stop request of `melt deploy stop`
+/// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` the error names each replica still held
+/// and what the last pass observed.
+pub fn retire(
+    w: &mut Wired,
+    bound: Duration,
+    mut observe: impl FnMut(&TickReport, &[OrphanFinding]),
+) -> Result<(), Vec<String>> {
+    let until = std::time::Instant::now() + bound;
+    let mut why: Vec<String> = Vec::new();
+    loop {
+        let held = w.scheduler.held_replicas();
+        if held.as_ref().is_ok_and(|h| h.is_empty()) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= until {
+            let mut left = match held {
+                Ok(h) => h
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{} is still held, {}, incarnation {}",
+                            r.id,
+                            r.state.name(),
+                            r.incarnation
+                                .as_ref()
+                                .map_or_else(|| "none".into(), ToString::to_string)
+                        )
+                    })
+                    .collect(),
+                Err(e) => vec![format!("the held replicas cannot be read: {e:?}")],
+            };
+            left.append(&mut why);
+            return Err(left);
+        }
+        let launcher = Arc::clone(&w.launcher);
+        let findings = w.scheduler.keeping_lease(|_| launcher.stop_orphans());
+        let report = w.scheduler.retire_tick();
+        if report.standby {
+            why = vec!["another controller holds the lease".into()];
+        } else if !report.observations.is_empty() {
+            why = report.observations.clone();
+        }
+        observe(&report, &findings);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Wire every scaled service, then run one loop per service until `stop`. Every service is wired before any loop
-/// runs, so a refusal of one starts none. Returns one summary line per service.
+/// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_replicas` set when a
+/// loop stops, its replicas are drained, stopped and released before the call returns ([`retire`]), and a replica
+/// that could not be is the error. Without it they are left as they are, for a successor to adopt.
 pub fn run_scaled(
     configs: Vec<WireConfig>,
     deps: &dyn ScaleDeps,
     stop: &AtomicBool,
+    retire_replicas: &AtomicBool,
     observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
 ) -> Result<Vec<String>, String> {
     let mut wired = Vec::new();
     for cfg in configs {
         let service = cfg.service.clone();
+        let bound = replica_stop_bound(&cfg.scale);
         let authority = deps.authority(&cfg)?;
         let credentials = deps
             .credentials(&cfg)
@@ -597,30 +665,52 @@ pub fn run_scaled(
             }
             w
         };
-        wired.push((service, w));
+        wired.push((service, bound, w));
     }
     let lines = Mutex::new(Vec::new());
+    let left = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for (service, w) in wired.iter_mut() {
-            let lines = &lines;
-            let service: &str = service;
+        for (service, bound, w) in wired.iter_mut() {
+            let (lines, left) = (&lines, &left);
+            let (service, bound): (&str, Duration) = (service, *bound);
             s.spawn(move || {
                 let launcher = Arc::clone(&w.launcher);
-                let ticks = run_loop(w, stop, |r, f| {
+                let see = |r: &TickReport, f: &[OrphanFinding]| {
                     for l in initial_task_lines(service, &launcher, r) {
                         deps.report(&l);
                     }
                     observe(service, r, f)
-                });
+                };
+                let ticks = run_loop(w, stop, see);
                 lines
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(format!(
                         "{service}: scheduler loop stopped after {ticks} reconcile passes"
                     ));
+                if !retire_replicas.load(Ordering::SeqCst) {
+                    return;
+                }
+                match retire(w, bound, see) {
+                    Ok(()) => lines
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(format!("{service}: every replica is stopped and released")),
+                    Err(why) => left
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend(why.into_iter().map(|w| format!("{service}: {w}"))),
+                }
             });
         }
     });
+    let left = left.into_inner().unwrap_or_else(|p| p.into_inner());
+    if !left.is_empty() {
+        return Err(format!(
+            "the scheduler did not end every replica: {}",
+            left.join(". ")
+        ));
+    }
     let mut lines = lines.into_inner().unwrap_or_else(|p| p.into_inner());
     lines.sort();
     lines.push(format!("queue operations read: {}", SUPPORTED.join(", ")));
@@ -677,10 +767,11 @@ pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, Str
 }
 
 /// `melt deploy scheduler <spec.yaml>`: the long-lived scheduler process of a native spec's scaled services. It runs
-/// one loop per scaled service and prints each loop event, until `melt deploy stop` writes the stop request. A stop
-/// request written before this process started belongs to an earlier run and is ignored, as the backup worker
-/// ignores it. It exits 0 when it stopped on request, 1 when a loop could not be wired, and 2 when the spec was
-/// refused before any loop started.
+/// one loop per scaled service and prints each loop event, until `melt deploy stop` writes the stop request. It then
+/// drains, stops and releases every replica and exits. A stop request written before this process started belongs to
+/// an earlier run and is ignored, as the backup worker ignores it. It exits 0 when it stopped on request and ended
+/// every replica, 1 when a loop could not be wired or a replica could not be ended, and 2 when the spec was refused
+/// before any loop started.
 pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, String> {
     if let Some(r) = scheduler_refusal(spec) {
         return Ok(r);
@@ -710,8 +801,16 @@ pub fn scheduler_with(
     }
     let stop_file = crate::native_deploy::stop_request(spec);
     let started = std::time::SystemTime::now();
+    // `melt deploy stop` waits until this lock is free.
+    let _running = crate::native_deploy::running(spec, crate::native_deploy::SCHEDULER_LOCK)?;
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
+    let retire_replicas = AtomicBool::new(false);
+    // DEFEAT HOOK (tests only): the scheduler stops on request and leaves its replicas, as it once did.
+    #[cfg(test)]
+    let end = !tests::TEST_KEEP_REPLICAS.with(|d| d.get());
+    #[cfg(not(test))]
+    let end = true;
     let out = std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
@@ -719,12 +818,19 @@ pub fn scheduler_with(
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| t >= started);
                 if asked {
+                    // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
+                    retire_replicas.store(end, Ordering::SeqCst);
                     stop.store(true, Ordering::SeqCst);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
-        let out = crate::native_deploy::run_scaled(spec, deps, &stop, observe, tune);
+        let out = crate::native_deploy::wire_configs(spec)
+            .map_err(|rs| rs.join("\n"))
+            .and_then(|mut configs| {
+                configs.iter_mut().for_each(&tune);
+                run_scaled(configs, deps, &stop, &retire_replicas, observe)
+            });
         done.store(true, Ordering::SeqCst);
         out
     });
@@ -1131,6 +1237,11 @@ pub(crate) mod tests {
     }
 
     static N: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// Defeat run only: [`scheduler_with`] on this thread leaves the replicas at the stop request.
+        pub(super) static TEST_KEEP_REPLICAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     pub(crate) fn tmp(prefix: &str) -> Dir {
         let p = std::env::temp_dir().join(format!(
@@ -3729,6 +3840,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// Write the stop request `melt deploy stop` writes, and do nothing else of what it does.
+    fn ask_to_stop(spec: &crate::deploy::Spec) {
+        let stop_file = crate::native_deploy::stop_request(spec);
+        std::fs::create_dir_all(stop_file.parent().unwrap()).unwrap();
+        std::fs::write(stop_file, "stop\n").unwrap();
+    }
+
     /// Run `melt deploy <spec.yaml>` on a thread. `Some` with the exit code and output when it returned within
     /// `secs`, `None` when it did not.
     fn deploy_within(spec_path: &Path, secs: u64) -> Option<(i32, String)> {
@@ -3754,7 +3872,7 @@ pub(crate) mod tests {
         );
 
         // A stop request from an earlier run is not this process's: the scheduler must still keep the replicas.
-        crate::native_deploy::stop(&r.spec).unwrap();
+        ask_to_stop(&r.spec);
         std::thread::sleep(Duration::from_millis(50));
 
         let dbl = Dbl::default();
@@ -3788,7 +3906,7 @@ pub(crate) mod tests {
             if (at_target.load(Ordering::SeqCst) >= 30 || n >= 5_000)
                 && !asked.swap(true, Ordering::SeqCst)
             {
-                crate::native_deploy::stop(&r.spec).unwrap();
+                ask_to_stop(&r.spec);
             }
             deps.clock.pass();
         };
@@ -3815,11 +3933,181 @@ pub(crate) mod tests {
             2,
             "no backlog, so never above min"
         );
-        assert_eq!(
-            dbl.running().len(),
-            2,
-            "stopping the loop leaves the replicas as they are"
+        assert!(
+            dbl.running().is_empty(),
+            "the stop request ends the replicas: {:?}",
+            dbl.running()
         );
+    }
+
+    /// `melt deploy` of the scaled spec, then its scheduler on a thread until two replicas run, then `then` on this
+    /// thread while it still runs. Returns what `then` returned, the scheduler's report and the double.
+    fn with_a_running_scheduler<T>(
+        r: &mut Returns,
+        defeat_keep_replicas: bool,
+        then: impl FnOnce(&crate::deploy::Spec) -> T,
+    ) -> (T, crate::deploy::Report, Dbl) {
+        let (code, out) =
+            deploy_within(&r.spec_path, 120).expect("melt deploy of a scaled spec returned");
+        assert_eq!(code, 0, "{out}");
+        let dbl = Dbl::default();
+        let deps = test_deps(
+            &dbl,
+            r.stb.server.local_addr(),
+            r.client_id.take().unwrap(),
+            &r.pki,
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&r.stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&done),
+        );
+        let ready = Mutex::new(BTreeSet::new());
+        let spec = &r.spec;
+        let out = std::thread::scope(|s| {
+            let process = s.spawn(|| {
+                TEST_KEEP_REPLICAS.with(|d| d.set(defeat_keep_replicas));
+                let observe = |_: &str, t: &TickReport, _: &[OrphanFinding]| {
+                    ready.lock().unwrap().extend(t.ready.iter().cloned());
+                    deps.clock.pass();
+                };
+                scheduler_with(spec, &deps, &observe, fast)
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while (ready.lock().unwrap().len() < 2 || dbl.running().len() < 2)
+                && std::time::Instant::now() < until
+                && !process.is_finished()
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let at_target = dbl.running().len();
+            let out = then(spec);
+            // A `then` that asked for no stop must not leave the thread running.
+            let stop_file = crate::native_deploy::stop_request(spec);
+            std::fs::create_dir_all(stop_file.parent().unwrap()).unwrap();
+            if !process.is_finished() {
+                std::fs::write(&stop_file, "stop\n").unwrap();
+            }
+            let report = process.join().unwrap().unwrap();
+            (out, report, at_target)
+        });
+        done.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let (out, report, at_target) = out;
+        assert_eq!(
+            at_target, 2,
+            "two replicas ran before the stop: {:?}",
+            report.lines
+        );
+        (out, report, dbl)
+    }
+
+    #[test]
+    fn melt_deploy_stop_ends_the_replicas_through_the_scheduler_and_leaves_none_held() {
+        let mut r = Returns::new("stop-replicas");
+        let (stop, scheduler, dbl) = with_a_running_scheduler(&mut r, false, |spec| {
+            crate::native_deploy::stop(spec).unwrap()
+        });
+        assert_eq!(stop.code, 0, "{:?}", stop.lines);
+        assert!(dbl.running().is_empty(), "{:?}", dbl.running());
+        assert!(r.provider.live().is_empty(), "{:?}", r.provider.live());
+        assert_eq!(scheduler.code, 0, "{:?}", scheduler.lines);
+        assert!(
+            scheduler
+                .lines
+                .iter()
+                .any(|l| l == "render: every replica is stopped and released"),
+            "{:?}",
+            scheduler.lines
+        );
+        assert!(
+            stop.lines
+                .iter()
+                .any(|l| l.starts_with("no process of the spec runs")),
+            "{:?}",
+            stop.lines
+        );
+    }
+
+    #[test]
+    fn defeat_a_scheduler_that_keeps_its_replicas_makes_the_stop_name_each_and_exit_1() {
+        let mut r = Returns::new("stop-keep");
+        let (stop, scheduler, dbl) = with_a_running_scheduler(&mut r, true, |spec| {
+            crate::native_deploy::stop(spec).unwrap()
+        });
+        assert_eq!(scheduler.code, 0, "{:?}", scheduler.lines);
+        assert_eq!(dbl.running().len(), 2, "the defeat left the replicas");
+        // This job token sees no replica service (the double is not the socket's provider), so none is proven gone.
+        assert_eq!(stop.code, 1, "{:?}", stop.lines);
+        for seq in [1, 2] {
+            let id = format!("could not stop: replica/scaled/render/{seq}: ");
+            assert!(
+                stop.lines
+                    .iter()
+                    .any(|l| l.starts_with(&id)
+                        && l.contains(&format!("sees no service render-r{seq}"))),
+                "{:?}",
+                stop.lines
+            );
+        }
+        // With no scheduler running and a replica the token does see, the stop ends it by its incarnation.
+        for seq in [1, 2] {
+            run_replica_at(&r.provider, &format!("render-r{seq}"));
+        }
+        assert_eq!(r.provider.live().len(), 2);
+        let again = crate::native_deploy::stop(&r.spec).unwrap();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+        assert!(r.provider.live().is_empty(), "{:?}", r.provider.live());
+        assert!(
+            again
+                .lines
+                .iter()
+                .any(|l| l.starts_with("replica/scaled/render/1: stopped ")),
+            "{:?}",
+            again.lines
+        );
+    }
+
+    /// A running process under `name` at the socket's provider.
+    fn run_replica_at(provider: &FixtureProvider, name: &str) {
+        let submit = |n: u32, incarnation: Option<IncarnationId>, body: Mutation| {
+            let seq: u32 = name.bytes().map(u32::from).sum();
+            let op = provider
+                .submit(&Envelope {
+                    protocol: PROTOCOL_VERSION,
+                    session: SessionId::parse("00000000-0000-4000-8000-000000000001").unwrap(),
+                    request: RequestId::parse(&format!("00000000-0000-4000-8000-{seq:08x}{n:04x}"))
+                        .unwrap(),
+                    scope: Scope {
+                        deployment_id: DeploymentId::parse("scaled").unwrap(),
+                        service_id: ServiceId::parse(name).unwrap(),
+                    },
+                    expected_generation: None,
+                    incarnation,
+                    body,
+                })
+                .unwrap();
+            match op.state {
+                OperationState::Succeeded { result } => result,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        let spec: ServiceSpec =
+            serde_json::from_value(provider.spec_json("api").expect("the api was created"))
+                .unwrap();
+        let spec = ServiceSpec {
+            command: vec!["/worker".into()],
+            volumes: Vec::new(),
+            ..spec
+        };
+        submit(1, None, Mutation::Create { spec });
+        let inc = submit(2, None, Mutation::Prepare)["incarnation"]
+            .as_str()
+            .and_then(|i| IncarnationId::parse(i).ok())
+            .expect("prepared");
+        submit(3, Some(inc), Mutation::Activate);
     }
 
     #[test]
@@ -4209,7 +4497,7 @@ pub(crate) mod tests {
             }
         }
         // A deploy that kept its loop running is asked to stop, so no process outlives the test.
-        crate::native_deploy::stop(&r.spec).unwrap();
+        ask_to_stop(&r.spec);
         // The deploy step was the real `melt deploy` process: the provider received the unscaled service, and never
         // a scaled one.
         if out.is_ok() {

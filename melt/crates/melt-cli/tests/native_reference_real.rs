@@ -1598,25 +1598,9 @@ fn step_stop(run: &mut Run) -> Step {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // `melt deploy stop` leaves workloads running. The log says what it leaves for the cleanup.
-    let cfg = run.cfg.clone().ok_or("no server config")?;
-    let placement =
-        placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    run.say(format!(
-        "stop: the scheduler exited 0, and {} job processes and these processes of the run still run: {:?}",
-        cgroup_processes(&placement.root),
-        processes_naming(&run.root().display().to_string())
-            .iter()
-            // Short paths first, so the cut keeps what names each process.
-            .map(|p| p
-                .replace(&run.root().display().to_string(), "<root>")
-                .replace(&target_dir().display().to_string(), "<target>")
-                .chars()
-                .take(200)
-                .collect::<String>())
-            .collect::<Vec<_>>()
-    ));
+    for line in text.lines() {
+        run.say(format!("stop: {line}"));
+    }
     Ok(())
 }
 
@@ -1651,41 +1635,62 @@ fn processes_naming(needle: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a broker answers on a PostgreSQL socket in the provider volume `volume`.
+fn broker_answers(run: &Run, volume: &str) -> bool {
+    fs::read_dir(run.root().join("volumes/data").join(volume))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".s.PGSQL"))
+        .any(|e| std::os::unix::net::UnixStream::connect(e.path()).is_ok())
+}
+
+/// A check, and no cleanup: after `melt deploy stop` no process of the spec remains. What still runs is what this
+/// run started itself, as the operator: the registry, `fastenv serve`, `fastenv watchdog`, `ccsd` and the
+/// administrator's broker. [`Run`]'s drop ends those after the check.
 fn step_cleanup(run: &mut Run) -> Step {
     let root = run.root().display().to_string();
-    // The harness ends what the run started. The server's jobs are in its cgroup root.
     let cfg = run.cfg.clone().ok_or("no server config")?;
     let placement =
         placement_for(&OperatorConfig::parse(&cfg.to_string()).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    // End the processes the run started, clients first.
-    run.admin_broker.take();
-    run.ccsd.take();
-    for c in &mut run.serve {
-        c.kill();
-    }
-    drop_cgroup(&placement.root);
-    run.serve.clear();
-    run.registry.take();
-    let leftover: Vec<String> = processes_naming(&root);
-    if !leftover.is_empty() {
-        return Err(format!("processes of the run remain: {leftover:?}"));
-    }
-    if placement.root.exists() {
-        return Err(format!("{} remains", placement.root.display()));
-    }
-    let live: Vec<PathBuf> = ["pg-app", "pg-admin"]
+    // Every job, service and replica of the spec runs in the server's cgroup root.
+    let jobs = cgroup_processes(&placement.root);
+    let operator: BTreeSet<String> = run
+        .serve
         .iter()
-        .flat_map(|v| fs::read_dir(run.root().join("volumes/data").join(v)))
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".s.PGSQL"))
-        .map(|e| e.path())
-        .filter(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
+        .chain(&run.registry)
+        .chain(&run.ccsd)
+        .chain(&run.admin_broker)
+        .map(|p| p.child.id().to_string())
         .collect();
-    if !live.is_empty() {
-        return Err(format!("a broker still answers: {live:?}"));
+    if operator.len() != 5 {
+        return Err(format!("the run holds {} servers, not 5", operator.len()));
     }
+    let leftover: Vec<String> = processes_naming(&root)
+        .into_iter()
+        .filter(|p| {
+            p.split_once(':')
+                .is_none_or(|(pid, _)| !operator.contains(pid))
+        })
+        .collect();
+    if jobs != 0 || !leftover.is_empty() {
+        return Err(format!(
+            "{jobs} job processes and these processes of the spec remain: {leftover:?}"
+        ));
+    }
+    if broker_answers(run, "pg-app") {
+        return Err("the broker `melt deploy` started still answers".into());
+    }
+    if !broker_answers(run, "pg-admin") {
+        return Err(
+            "the administrator's broker, which is the operator's, no longer answers".into(),
+        );
+    }
+    run.say(format!(
+        "cleanup: no process of the spec remains, and the {} servers of the run still run",
+        operator.len()
+    ));
     Ok(())
 }
 
