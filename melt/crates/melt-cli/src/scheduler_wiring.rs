@@ -534,6 +534,11 @@ pub fn event_lines(service: &str, r: &TickReport) -> Vec<String> {
             claims.join(", ")
         ));
     }
+    if let Some(why) = &r.lapsed {
+        out.push(format!(
+            "{service}: controller lease lapsed with no successor: {why}"
+        ));
+    }
     if r.fenced {
         out.push(format!("{service}: fenced by another controller epoch"));
     }
@@ -1086,7 +1091,9 @@ pub fn run_loop(
     let mut ticks = 0;
     while !stop.load(Ordering::SeqCst) {
         if w.scheduler.due() {
-            let findings = w.launcher.reconcile_orphans();
+            // Provider reads outside the tick can be slow too: the lease is renewed while they run.
+            let launcher = &w.launcher;
+            let findings = w.scheduler.keeping_lease(|_| launcher.reconcile_orphans());
             let report = w.scheduler.tick();
             ticks += 1;
             observe(&report, &findings);
@@ -1879,6 +1886,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         Arc::new(r)
+    }
+
+    #[test]
+    fn a_lapsed_lease_is_not_reported_as_another_controller() {
+        let lapsed = TickReport {
+            lapsed: Some("LeaseExpired { epoch: 1 }".into()),
+            ..TickReport::default()
+        };
+        assert_eq!(
+            event_lines("worker", &lapsed),
+            ["worker: controller lease lapsed with no successor: LeaseExpired { epoch: 1 }"]
+        );
+        let fenced = TickReport {
+            fenced: true,
+            ..TickReport::default()
+        };
+        assert_eq!(
+            event_lines("worker", &fenced),
+            ["worker: fenced by another controller epoch"]
+        );
     }
 
     #[test]
