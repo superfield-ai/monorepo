@@ -9,8 +9,8 @@
 //! response, as git smart HTTP needs.
 //!
 //! The `auth` feature, on by default, brings melt-auth: `bearer_auth`, `rate_limit`, `rate_limit_paths`, `session_auth`,
-//! `session_logout`, the session cookie helpers, and `Ctx::claims`. melt-auth keeps its stores in Postgres, so
-//! with `default-features = false` the client, server, router, and request-id and span middleware build with no
+//! `SessionRefusal`, `session_logout`, the session cookie helpers, and `Ctx::claims`. melt-auth keeps its stores in
+//! Postgres, so with `default-features = false` the client, server, router, and request-id and span middleware build with no
 //! melt-pg in the tree. A database-free worker that only calls out takes it that way (melt/docs/design/http.md).
 //!
 //! An outbound caller gets its bearer token from a [`TokenProvider`]: [`StaticToken`] for one fixed token, or
@@ -54,7 +54,7 @@ pub use cookie::{parse_cookies, SetCookie};
 #[cfg(feature = "auth")]
 pub use middleware::{
     bearer_auth, rate_limit, rate_limit_paths, session_auth, session_auth_with, session_logout,
-    BearerRefusal, SessionAuthOptions,
+    BearerRefusal, SessionAuthOptions, SessionRefusal,
 };
 pub use middleware::{origin_check, InvalidOrigin, Span, SpanObserver};
 pub use multipart::{
