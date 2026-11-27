@@ -365,3 +365,11 @@ checksum = "5e5e"
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// `forge-core-build-script-watches-real-paths`: what `build.rs` watches.
+#[cfg(test)]
+#[path = "../build/git_watch.rs"]
+mod git_watch;
+#[cfg(test)]
+#[path = "../build/git_watch_tests.rs"]
+mod git_watch_tests;
