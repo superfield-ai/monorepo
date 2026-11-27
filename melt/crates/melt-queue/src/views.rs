@@ -32,6 +32,9 @@ pub fn view_name(agent_type: &str) -> Result<String, QueueError> {
     Ok(format!("task_queue_view_{agent_type}"))
 }
 
+/// How the refusal of an agent type with no view ends. The queue API answers it with its own fixed text.
+pub(crate) const NOT_REGISTERED: &str = "has no view, so it is not a registered type";
+
 /// Create, or refresh, the view for `agent_type` and let `app_role` read it. Run as the admin in the app database.
 pub fn create_type_view(
     admin: &mut Connection,
@@ -74,7 +77,7 @@ impl Queue {
             .query("select to_regclass($1)::text", &[Some(&quoted)])?;
         if r.rows.first().and_then(|row| row[0].as_ref()).is_none() {
             return Err(QueueError::Invalid(format!(
-                "agent type {agent_type:?} has no view, so it is not a registered type"
+                "agent type {agent_type:?} {NOT_REGISTERED}"
             )));
         }
         Ok(quoted)

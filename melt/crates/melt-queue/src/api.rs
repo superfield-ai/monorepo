@@ -38,13 +38,20 @@
 //! the body or the payload header. Controller and enrollment ops (`pending`, `workers`, `idle`, `enroll`, `revoke`,
 //! `drain`, `finish`) name a target in the body, which is not a copy of the caller.
 //!
+//! Every error answer of Melt's own is `{"error": code, "message": text, "request_id": id}` and nothing else. The code
+//! and the text are constants of this crate, so no database, audit, storage or parser error text can reach a caller:
+//! the builders take `&'static str`. An underlying error goes to the server log (standard error) only, on one line that
+//! starts `melt-queue: request <id>:` with the answer's request id. An app op handler's own reply is the app's and
+//! passes through unchanged.
+//!
 //! `worker.audit` records a worker's hash-only account of one task run in the durable audit log. It binds the caller
 //! like every worker op, refuses a task another worker holds (`403 claim_owner_mismatch`), and refuses a token that is
 //! not the live claim of the task (`409 invalid_token`) with [`crate::Queue::live_claim_task`]. A refused call writes
-//! nothing. The handler keeps no copy of an audit, except the bounded test list behind the `recorded-audits` feature
-//! ([`MAX_RECORDED_AUDITS`]).
+//! nothing. A record the durable audit log cannot store is `503 transient`. The handler keeps no copy of an audit,
+//! except the bounded test list behind the `recorded-audits` feature ([`MAX_RECORDED_AUDITS`]).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -55,7 +62,7 @@ use melt_data::audit::AuditLog;
 use melt_pg::{Connection, PgError};
 use melt_quic::{
     BlockingServer, BodyStream, Error as QuicError, Identity, Peer, ReplyStream, RequestHead,
-    Routes, Trust, STREAM_CHUNK,
+    Routes, TraceContext, Trust, STREAM_CHUNK,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -103,6 +110,9 @@ pub const OP_REVOKE: &str = "worker.revoke";
 /// bundle (`melt-deploy-manifest-initial-task-key`). It is [`WorkerApiHandler::preclaim_for_launch`] over the wire,
 /// for a scheduler process that holds no handler. See `docs/design/scheduler.md`, "Initial task payload at launch".
 pub const OP_PRECLAIM: &str = "scheduler.preclaim";
+
+/// The fixed text of a wake stream the API server cannot serve.
+const WAKE_UNAVAILABLE: &str = "wake stream unavailable";
 
 /// Every built-in op. An app op may not take one of these names.
 pub const BUILT_IN_OPS: &[&str] = &[
@@ -810,9 +820,21 @@ impl WorkerApiHandler {
             .remove(worker_id);
     }
 
-    fn reject(&self, status: u16, code: &str, message: &str) -> (u16, Vec<u8>) {
+    fn reject(&self, status: u16, code: &'static str, message: &'static str) -> (u16, Vec<u8>) {
         self.rejected_calls.fetch_add(1, Ordering::SeqCst);
-        json_response(status, json!({ "error": code, "message": message }))
+        error_response(status, code, message)
+    }
+
+    /// [`Self::reject`] for a telemetry refusal. Its detail names rows and fields and can quote a validator, so it
+    /// goes to the log and the answer holds the fixed text of its code.
+    fn reject_telemetry(&self, r: &crate::telemetry::Refusal) -> (u16, Vec<u8>) {
+        self.rejected_calls.fetch_add(1, Ordering::SeqCst);
+        let message = match r.code {
+            crate::telemetry::TOO_LARGE => "the telemetry batch is over its bound",
+            crate::telemetry::RATE_LIMITED => "the caller is over its telemetry rows per second",
+            _ => "a telemetry row is malformed or invalid",
+        };
+        failure_response(r.status, r.code, message, &r.message)
     }
 
     /// The caller's worker scope, taken from its enrolled certificate and never from the request. A body that
@@ -937,17 +959,12 @@ impl WorkerApiHandler {
         if head.op == OP_TELEMETRY {
             if let Err(r) = crate::telemetry::check_body_bytes(body.len(), &self.telemetry_limits())
             {
-                return self.reject(r.status, r.code, &r.message);
+                return self.reject_telemetry(&r);
             }
         }
         let req: Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
-            Err(_) => {
-                return json_response(
-                    400,
-                    json!({ "error": "bad_json", "message": "request body must be JSON" }),
-                )
-            }
+            Err(e) => return failure_response(400, "bad_json", "request body must be JSON", &e),
         };
         // The target of a controller or enrollment op. A worker op never reads it: its scope is the certificate's.
         let scope = body_scope(&req);
@@ -979,10 +996,9 @@ impl WorkerApiHandler {
             OP_ENROLL => self.handle_enroll(&peer, &scope, &req),
             OP_REVOKE => self.handle_revoke(&peer, &scope, &req),
             OP_PRECLAIM => self.handle_preclaim(&peer, &scope, &req),
-            OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
-                400,
-                json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
-            ),
+            OP_PAYLOAD | OP_PAYLOAD_READ => {
+                error_response(400, "streamed_op", "payload operations are streamed")
+            }
             op => self.handle_app_op(&peer, op, req),
         }
     }
@@ -1032,10 +1048,7 @@ impl WorkerApiHandler {
             .get(op)
             .map(|o| (o.agent_types.clone(), Arc::clone(&o.handler)))
         else {
-            return json_response(
-                404,
-                json!({ "error": "unsupported_op", "message": "unknown worker API operation" }),
-            );
+            return error_response(404, "unsupported_op", "unknown worker API operation");
         };
         let bound = match self.authorize_worker_call(peer, &req, false) {
             Ok(b) => b,
@@ -1086,10 +1099,7 @@ impl WorkerApiHandler {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
         else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "slots must be u32" }),
-            );
+            return error_response(400, "invalid", "slots must be u32");
         };
         match self.queue.register_worker(&Registration {
             agent_type: &bound.agent_type,
@@ -1108,31 +1118,20 @@ impl WorkerApiHandler {
             Err(resp) => return resp,
         };
         let Some(seq) = req.get("seq").and_then(Value::as_u64) else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "seq must be u64" }),
-            );
+            return error_response(400, "invalid", "seq must be u64");
         };
         let Some(free_slots) = req
             .get("free_slots")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
         else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "free_slots must be u32" }),
-            );
+            return error_response(400, "invalid", "free_slots must be u32");
         };
         let state = match req.get("state").and_then(Value::as_str) {
             Some("starting") => ReportedState::Starting,
             Some("accepting") => ReportedState::Accepting,
             Some("draining") => ReportedState::Draining,
-            _ => {
-                return json_response(
-                    400,
-                    json!({ "error": "invalid", "message": "unknown reported state" }),
-                )
-            }
+            _ => return error_response(400, "invalid", "unknown reported state"),
         };
         let Some(claim_ids) = req
             .get("claim_ids")
@@ -1143,10 +1142,7 @@ impl WorkerApiHandler {
                     .collect::<Option<Vec<String>>>()
             })
         else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "claim_ids must be string array" }),
-            );
+            return error_response(400, "invalid", "claim_ids must be string array");
         };
         match self.queue.report_activity(&ActivityReport {
             worker_id: &bound.worker_id,
@@ -1190,10 +1186,7 @@ impl WorkerApiHandler {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
         else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "claim_secs must be u32" }),
-            );
+            return error_response(400, "invalid", "claim_secs must be u32");
         };
         let inc = if bound.incarnation.is_empty() {
             None
@@ -1217,9 +1210,10 @@ impl WorkerApiHandler {
                 }
             }
             if request < memo.request {
-                return json_response(
+                return error_response(
                     409,
-                    json!({ "error": "stale_claim", "message": "a newer claim request was already answered" }),
+                    "stale_claim",
+                    "a newer claim request was already answered",
                 );
             }
         }
@@ -1379,9 +1373,10 @@ impl WorkerApiHandler {
                 .and_then(|v| u32::try_from(v).ok())
         };
         let (Some(idle), Some(stale)) = (secs("idle_after_secs"), secs("stale_after_secs")) else {
-            return json_response(
+            return error_response(
                 400,
-                json!({ "error": "invalid", "message": "idle_after_secs and stale_after_secs must be u32" }),
+                "invalid",
+                "idle_after_secs and stale_after_secs must be u32",
             );
         };
         match self.queue.idle_workers(&scope.agent_type, idle, stale) {
@@ -1554,10 +1549,7 @@ impl WorkerApiHandler {
         };
         if self.wake_outage_on() {
             self.drop_listener(&bound.worker_id);
-            return json_response(
-                503,
-                json!({ "error": "transient", "message": "wake stream unavailable" }),
-            );
+            return error_response(503, "transient", WAKE_UNAVAILABLE);
         }
         if let Err(e) =
             self.queue
@@ -1576,9 +1568,10 @@ impl WorkerApiHandler {
         let wait_budget = Duration::from_millis(requested_ms.clamp(10, max_wait));
 
         let Some(connect_fn) = &self.listen_connect else {
-            return json_response(
+            return error_response(
                 501,
-                json!({ "error": "unsupported", "message": "wake listener connection not configured" }),
+                "unsupported",
+                "wake listener connection not configured",
             );
         };
 
@@ -1647,10 +1640,7 @@ impl WorkerApiHandler {
             if self.wake_outage_on() {
                 drop(conn);
                 self.drop_listener(&bound.worker_id);
-                return json_response(
-                    503,
-                    json!({ "error": "transient", "message": "wake stream unavailable" }),
-                );
+                return error_response(503, "transient", WAKE_UNAVAILABLE);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1676,10 +1666,7 @@ impl WorkerApiHandler {
                 Err(e) => {
                     drop(conn);
                     self.drop_listener(&bound.worker_id);
-                    return json_response(
-                        503,
-                        json!({ "error": "transient", "message": e.to_string() }),
-                    );
+                    return failure_response(503, "transient", WAKE_UNAVAILABLE, &e);
                 }
             }
         }
@@ -1729,10 +1716,7 @@ impl WorkerApiHandler {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
         else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "extend_secs must be u32" }),
-            );
+            return error_response(400, "invalid", "extend_secs must be u32");
         };
         if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
@@ -1795,10 +1779,7 @@ impl WorkerApiHandler {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
         else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "wake_after_secs must be u32" }),
-            );
+            return error_response(400, "invalid", "wake_after_secs must be u32");
         };
         if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
@@ -1826,22 +1807,23 @@ impl WorkerApiHandler {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
         else {
-            return json_response(
+            return error_response(
                 501,
-                json!({ "error": "telemetry_unavailable", "message": "this API server has no telemetry sink" }),
+                "telemetry_unavailable",
+                "this API server has no telemetry sink",
             );
         };
         let limits = self.telemetry_limits();
         let mut rows = match crate::telemetry::parse_batch(req, &limits) {
             Ok(rows) => rows,
-            Err(r) => return self.reject(r.status, r.code, &r.message),
+            Err(r) => return self.reject_telemetry(&r),
         };
         if let Err(r) = self
             .telemetry
             .rate
             .take(&bound, rows.len(), &limits, Instant::now())
         {
-            return self.reject(r.status, r.code, &r.message);
+            return self.reject_telemetry(&r);
         }
         crate::telemetry::stamp(&mut rows, &bound);
         let (mut accepted, mut dropped) = (0u64, 0u64);
@@ -1896,10 +1878,26 @@ impl WorkerApiHandler {
             );
         }
         if !is_sha256_hex(&input_hash) || !is_sha256_hex(&output_hash) {
-            return json_response(
+            return error_response(
                 400,
-                json!({ "error": "invalid_hash", "message": "audit hashes must be 64 lowercase hex characters" }),
+                "invalid_hash",
+                "audit hashes must be 64 lowercase hex characters",
             );
+        }
+        let durable = self.audit.as_ref().map(|audit| {
+            audit.record(&AuditEntry {
+                action: format!("worker.{operation}.{status}"),
+                actor_id: bound.worker_id.clone(),
+                actor_kind: ActorKind::Agent,
+                resource_type: "task".into(),
+                resource_id: task_id.clone(),
+                result: AuditResult::Allowed,
+                justification: None,
+                on_behalf_of: None,
+            })
+        });
+        if let Some(Err(e)) = durable {
+            return failure_response(503, "transient", "the audit record could not be stored", &e);
         }
         #[cfg(any(test, feature = "recorded-audits"))]
         {
@@ -1919,18 +1917,6 @@ impl WorkerApiHandler {
                 status: status.clone(),
             });
         }
-        if let Some(audit) = &self.audit {
-            let _ = audit.record(&AuditEntry {
-                action: format!("worker.{operation}.{status}"),
-                actor_id: bound.worker_id,
-                actor_kind: ActorKind::Agent,
-                resource_type: "task".into(),
-                resource_id: task_id,
-                result: AuditResult::Allowed,
-                justification: None,
-                on_behalf_of: None,
-            });
-        }
         json_response(200, json!({ "ok": true }))
     }
 }
@@ -1945,15 +1931,17 @@ impl WorkerApiHandler {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
         else {
-            return json_response(
-                501,
-                json!({ "error": "unsupported", "message": "this API server has no payload sink" }),
-            );
+            return error_response(501, "unsupported", "this API server has no payload sink");
         };
         let header = match read_payload_header(body) {
             Ok(h) => h,
             Err(m) => {
-                return json_response(400, json!({ "error": "bad_payload_header", "message": m }))
+                return failure_response(
+                    400,
+                    "bad_payload_header",
+                    "the payload header could not be read",
+                    &m,
+                )
             }
         };
         // The caller is bound to its enrolled worker before any claim query runs. The header names no scope.
@@ -1977,21 +1965,20 @@ impl WorkerApiHandler {
         let name = str_field(&header, "name");
         let sha256 = str_field(&header, "sha256");
         let Some(length) = header.get("length").and_then(Value::as_u64) else {
-            return json_response(
-                400,
-                json!({ "error": "invalid", "message": "length must be u64" }),
-            );
+            return error_response(400, "invalid", "length must be u64");
         };
         if !valid_payload_name(&name) {
-            return json_response(
+            return error_response(
                 400,
-                json!({ "error": "invalid_payload_name", "message": "name must be [a-z0-9][a-z0-9_.-]{0,63}" }),
+                "invalid_payload_name",
+                "name must be [a-z0-9][a-z0-9_.-]{0,63}",
             );
         }
         if !is_sha256_hex(&sha256) {
-            return json_response(
+            return error_response(
                 400,
-                json!({ "error": "invalid_hash", "message": "sha256 must be 64 lowercase hex characters" }),
+                "invalid_hash",
+                "sha256 must be 64 lowercase hex characters",
             );
         }
         let bound_check = state.bound_check_on();
@@ -2044,9 +2031,11 @@ impl WorkerApiHandler {
                 Ok(n) => n,
                 Err(e) => {
                     // The client reset the stream or the connection was lost: `staged` aborts on drop.
-                    return json_response(
+                    return failure_response(
                         400,
-                        json!({ "error": "payload_incomplete", "message": e.to_string() }),
+                        "payload_incomplete",
+                        "the payload ended before it was complete",
+                        &e,
                     );
                 }
             };
@@ -2174,19 +2163,19 @@ impl WorkerApiHandler {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
         else {
-            return Err(json_response(
+            return Err(error_response(
                 501,
-                json!({ "error": "unsupported", "message": "this API server has no payload source" }),
+                "unsupported",
+                "this API server has no payload source",
             ));
+        };
+        let bad_body = |cause: &dyn Display| {
+            failure_response(400, "bad_json", "request body must be a JSON object", cause)
         };
         let req: Value = match serde_json::from_slice(body) {
             Ok(v @ Value::Object(_)) => v,
-            _ => {
-                return Err(json_response(
-                    400,
-                    json!({ "error": "bad_json", "message": "request body must be a JSON object" }),
-                ))
-            }
+            Ok(_) => return Err(bad_body(&"the body is not a JSON object")),
+            Err(e) => return Err(bad_body(&e)),
         };
         // The caller is bound to its enrolled worker before any claim query runs. The body names no scope.
         let bound = self.authorize_worker_call(&peer, &req, false)?;
@@ -2206,15 +2195,17 @@ impl WorkerApiHandler {
         let name = str_field(&req, "name");
         let expected = str_field(&req, "sha256");
         if !valid_payload_name(&name) {
-            return Err(json_response(
+            return Err(error_response(
                 400,
-                json!({ "error": "invalid_payload_name", "message": "name must be [a-z0-9][a-z0-9_.-]{0,63}" }),
+                "invalid_payload_name",
+                "name must be [a-z0-9][a-z0-9_.-]{0,63}",
             ));
         }
         if !expected.is_empty() && !is_sha256_hex(&expected) {
-            return Err(json_response(
+            return Err(error_response(
                 400,
-                json!({ "error": "invalid_hash", "message": "sha256 must be 64 lowercase hex characters" }),
+                "invalid_hash",
+                "sha256 must be 64 lowercase hex characters",
             ));
         }
         if state.read_claim_check_on() {
@@ -2351,16 +2342,22 @@ fn read_payload_header(body: &mut BodyStream) -> Result<Value, String> {
 }
 
 fn already_committed() -> (u16, Vec<u8>) {
-    json_response(
+    error_response(
         409,
-        json!({ "error": "payload_already_committed", "message": "this task's payload was already stored" }),
+        "payload_already_committed",
+        "this task's payload was already stored",
     )
 }
 
 fn sink_error(e: SinkError) -> (u16, Vec<u8>) {
-    match e {
+    match &e {
         SinkError::AlreadyCommitted => already_committed(),
-        SinkError::Io(m) => json_response(503, json!({ "error": "transient", "message": m })),
+        SinkError::Io(_) => failure_response(
+            503,
+            "transient",
+            "payload storage is unavailable, retry later",
+            &e,
+        ),
     }
 }
 
@@ -2482,12 +2479,8 @@ fn open_listener(
     connect_fn: &ListenConnectFn,
     agent_type: &str,
 ) -> Result<Connection, (u16, Vec<u8>)> {
-    let mut conn = connect_fn().map_err(|e| {
-        json_response(
-            503,
-            json!({ "error": "transient", "message": e.to_string() }),
-        )
-    })?;
+    let mut conn =
+        connect_fn().map_err(|e| failure_response(503, "transient", WAKE_UNAVAILABLE, &e))?;
     listen(&mut conn, agent_type).map_err(map_queue_error)?;
     Ok(conn)
 }
@@ -2725,22 +2718,83 @@ fn json_response(status: u16, body: Value) -> (u16, Vec<u8>) {
     (status, body.to_string().into_bytes())
 }
 
+/// The one shape of an error answer: a constant code and text, and the id this answer is logged under.
+fn error_response(status: u16, code: &'static str, message: &'static str) -> (u16, Vec<u8>) {
+    error_answer(&new_request_id(), status, code, message)
+}
+
+/// [`error_response`] for an underlying error: `cause` goes to the server log with the request id, never to the caller.
+fn failure_response(
+    status: u16,
+    code: &'static str,
+    message: &'static str,
+    cause: &dyn Display,
+) -> (u16, Vec<u8>) {
+    let request_id = new_request_id();
+    // The cause is escaped, so text it quotes from a caller cannot start a second log line.
+    eprintln!(
+        "melt-queue: request {request_id}: {status} {code}: {:?}",
+        cause.to_string()
+    );
+    error_answer(&request_id, status, code, message)
+}
+
+fn error_answer(
+    request_id: &str,
+    status: u16,
+    code: &'static str,
+    message: &'static str,
+) -> (u16, Vec<u8>) {
+    json_response(
+        status,
+        json!({ "error": code, "message": message, "request_id": request_id }),
+    )
+}
+
+/// 32 random hex characters, chosen by the server. A caller's trace id is not used: it is not unique.
+fn new_request_id() -> String {
+    TraceContext::new_root().trace_id
+}
+
 fn map_queue_error(err: QueueError) -> (u16, Vec<u8>) {
     match err {
-        QueueError::Invalid(m) => json_response(400, json!({ "error": "invalid", "message": m })),
-        QueueError::InvalidTransition(m) => {
-            json_response(409, json!({ "error": "invalid_token", "message": m }))
+        QueueError::Invalid(m) => {
+            // The scheduler shows an operator this one refusal, so it has a fixed text of its own.
+            let message = if m.ends_with(crate::views::NOT_REGISTERED) {
+                "the agent type has no view, so it is not a registered type"
+            } else {
+                "the request is invalid"
+            };
+            failure_response(400, "invalid", message, &m)
         }
-        QueueError::NotAccepting(m) => {
-            json_response(409, json!({ "error": "not_accepting", "message": m }))
-        }
-        QueueError::Pg(e) => json_response(
+        // These two carry constants of this crate, which a caller reads: the scheduler matches "unknown worker".
+        QueueError::InvalidTransition(m) => error_response(409, "invalid_token", m),
+        QueueError::NotAccepting(m) => error_response(409, "not_accepting", m),
+        QueueError::Pg(_) | QueueError::AuditUnavailable(_) => failure_response(
             503,
-            json!({ "error": "transient", "message": e.to_string() }),
+            "transient",
+            "the queue is unavailable, retry later",
+            &err,
         ),
-        QueueError::AuditUnavailable(e) => json_response(
-            503,
-            json!({ "error": "transient", "message": e.to_string() }),
-        ),
+    }
+}
+
+#[cfg(test)]
+mod error_answer_tests {
+    use super::*;
+    use melt_data::audit::AuditError;
+
+    /// No worker API op runs a sweep, so no call reaches this variant today. Its answer is fixed all the same.
+    #[test]
+    fn an_audit_unavailable_error_answers_with_no_text_of_the_audit_error() {
+        let marker = "MARKER-sweep-audit";
+        let (status, body) = map_queue_error(QueueError::AuditUnavailable(AuditError::Pg(
+            PgError::Protocol(marker.into()),
+        )));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, 503);
+        assert!(!body.to_string().contains(marker), "{body}");
+        assert_eq!(body["message"], "the queue is unavailable, retry later");
+        assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
     }
 }
