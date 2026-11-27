@@ -1507,7 +1507,7 @@ fn an_audit_write_failure_stops_new_proxy_requests_and_sends_nothing() {
     };
     assert_eq!(
         go(&mut fake).unwrap_err(),
-        ExecFault::Refused(Refusal::Unavailable)
+        ExecFault::Refused(Refusal::JournalFault)
     );
     assert_eq!(fake.count(), 0, "nothing was sent while the audit was down");
     assert_eq!(proxy_events(&e).len(), before, "no intent was recorded");
@@ -1539,7 +1539,7 @@ fn an_audit_write_failure_ends_an_open_stream_at_its_next_reauthorization() {
     audit_fault(&rt).store(true, Ordering::SeqCst);
     assert_eq!(
         rt.reauthorize_proxy_stream(BROKER, id, a.request_hash, live(&e, 1)),
-        Err(Refusal::Unavailable)
+        Err(Refusal::JournalFault)
     );
 }
 
@@ -1547,7 +1547,7 @@ fn an_audit_write_failure_ends_an_open_stream_at_its_next_reauthorization() {
 fn defeat_run_without_the_audit_requirement_a_request_is_authorized_unrecorded() {
     let e = env();
     let (r, events) = authorize_under_audit_fault(&e);
-    assert_eq!(r, Err(Refusal::Unavailable));
+    assert_eq!(r, Err(Refusal::JournalFault));
     assert_eq!(events, 0);
     let mut e = env();
     e.defeat_audit = true;

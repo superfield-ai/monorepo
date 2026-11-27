@@ -281,14 +281,11 @@ impl Names {
                 &format!("address: \"127.0.0.1:{}\"", self.quic),
             )
             .replace(
-                "upstream: '127.0.0.1:5432'",
-                &format!("upstream: '127.0.0.1:{}'", self.pg),
-            )
-            .replace(
                 "registry: 'http://127.0.0.1:5000'",
                 &format!("registry: 'http://{}'", self.registry),
             );
         let mut v: Value = serde_saphyr::from_str(&text).expect("the checked-in spec parses");
+        v["pg_rotation"][0]["upstream"] = json!(format!("127.0.0.1:{}", self.pg));
         for section in ["jobs", "services"] {
             for w in v[section].as_array_mut().into_iter().flatten() {
                 let image = w["image"].as_str().unwrap_or_default().to_owned();
@@ -474,7 +471,7 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
         root: root.clone(),
         registry: "127.0.0.1:5000".into(),
         quic: 7443,
-        pg: 5432,
+        pg: 6570,
         api: 8080,
         api_image: None,
         worker_image: None,

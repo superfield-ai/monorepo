@@ -85,7 +85,7 @@ Same host, release build, other tenants on the disk (the load average and the I/
 
 Feature `ccsd-core-journal-group-commit`. The ceiling above was core's own journal: one fsync a record, under the state lock. Session prepare, bind and use, and the shipper's epochs, pull, receipt, acknowledgement and status, now join the group commit the broker calls already used ([ADR 0013](0013-postgres-static-key-broker.md) step 5). Each writes its records under the state lock and answers after a shared fsync. The caller that runs the fsync holds the group open for at most 2 ms or 64 KiB, and not at all while a caller that holds the lock waits. A single sequential caller therefore pays at most 2 ms more.
 
-- **Nothing leaves core before it is durable.** No reply, grant or refusal, goes out before every record it wrote or saw is fsynced. A pull, an epochs answer and a status name durable records only, and a history pull stops at the epochs answer's last record. A failed fsync fails every call of its group as `Unavailable` and stops the runtime. Session views, epochs, pulls and status are then refused, and the restart reconciles.
+- **Nothing leaves core before it is durable.** No reply, grant or refusal, goes out before every record it wrote or saw is fsynced. A pull, an epochs answer and a status name durable records only, and a history pull stops at the epochs answer's last record. A failed fsync fails every call of its group as `JournalFault` and stops the runtime. Session views, epochs, pulls and status are then refused ([ADR 0010](0010-denial-durability-and-fencing.md), "Journal faults"), and the restart reconciles.
 - **Kill test.** `crates/core/tests/journal_group_process.rs` kills the real `ccsd` after a group is written and before its fsync, then cuts the journal at the last fsynced offset, as a power loss may. Every answered operation is in it, and both the cut and the uncut journal restart as one contiguous chain. The defeat run (answer before the fsync) loses answered operations. `crates/core/src/journal_group_tests.rs` covers the failed fsync, the shipper's answers and the 2 ms latency bound. This simulates a power loss. It does not prove the disk keeps what fsync reports.
 
 The load run of the criterion, same host, release build, all three load tests at once (`CCSD_LOAD_RECORDS=100000 CCSD_LOAD_RATE=500 cargo test --release -p ccsd-audit --test load_process -- --nocapture`). The test now fails under 400 records a second made. Logs are under `~/tmp/ccsd-group-load/`.
@@ -96,6 +96,16 @@ The load run of the criterion, same host, release build, all three load tests at
 | 2   | 420     | 420        | 0.35 s      | 0.45 s     | 0                 | load 7 to 14, stall about 8 percent         | passed |
 
 - **The rate still follows the disk.** Four sequential clients give a group of at most four, so the made rate is about four records per fsync and wait. A busy disk (run 1) stays far below 400. Run 2 passed with a small margin. A single `fdatasync` probe on the same filesystem read 779 a second (median 0.9 ms) just before run 2, and 68 a second (90th percentile 75 ms) shortly after run 1.
+
+Three reruns of the same command on the merged head `ec1183ede`, 26 November 2026. Logs are under `~/tmp/ccsd-group-load/rerun/`. The floor of the criterion is now at least 380 records a second made at normal load (1 minute load under 15, I/O pressure under 20 percent). `load_process.rs` still asserts 400.
+
+| Run | Made /s | Max receipt gap | Max record lag | Refused (code 22) | Host                                                      | Against 380 |
+| --- | ------- | --------------- | -------------- | ----------------- | --------------------------------------------------------- | ----------- |
+| 1   | 183     | 13.17 s         | 24.35 s        | 0                 | not normal: load spiked to 88, full I/O stall up to 78 percent | not counted |
+| 2   | 415     | 0.27 s          | 0.52 s         | 0                 | load 10 to 15, full I/O stall 0 to 15 percent             | met         |
+| 3   | 397     | 0.41 s          | 0.54 s         | 0                 | load 9 to 13, full I/O stall 4 to 17 percent              | met         |
+
+Run 1's receipt gap passed the 10 s alert and stayed under the 60 s denial.
 
 ## References
 

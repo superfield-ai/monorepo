@@ -128,6 +128,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("audit_status", "ship"),
     ("receipt_tick", "ship"),
     ("audit_gate_for", "ship"),
+    ("require_recorded", "view"),
     ("ships_audit", "view"),
     ("audit_epochs", "ship"),
     ("audit_history", "ship"),

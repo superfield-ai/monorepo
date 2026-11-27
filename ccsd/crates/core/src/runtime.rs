@@ -21,8 +21,13 @@
 //!   wrote or saw is durable. Every other call makes what it sees durable
 //!   before it reads, and fsyncs its own record under the lock. A failed fsync
 //!   stops the runtime (`Stopped`): every call of the failed group is
-//!   `Unavailable`, the records they applied are not durable, so nothing more
+//!   `JournalFault`, the records they applied are not durable, so nothing more
 //!   is granted and the restart is unclean.
+//! * After any journal write or fsync failure the runtime fails closed
+//!   (ADR 0010): every operation, a refusal included, is `JournalFault` until
+//!   the journal writes again and holds a record of the failure. A failed
+//!   fsync lasts for the life of the process, and the next start writes that
+//!   record. Denials stay possible through the latch (ADR 0010).
 //! * A denial begins as an in-memory `emergency_stop`, takes effect at once,
 //!   and is acknowledged durable only after the latch slot is fsynced. If the
 //!   latch cannot be written the runtime enters `Stopped`, refuses every grant,
@@ -54,7 +59,7 @@
 //! rate budgets, journal compaction, store-incarnation increment and writer
 //! fencing, remote receipts, quorum, and wire messages for any of this.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -440,6 +445,11 @@ pub struct Config {
     /// Test-only: a broker call answers without waiting for its fsync.
     #[cfg(test)]
     pub(crate) defeat_durable_ack: bool,
+    /// Test-only: no fail-closed state after a journal fault. A refusal, a
+    /// receipt event and a session close ignore a record that was not written,
+    /// and no later call is refused (the defeat runs of `journal_fault_tests`).
+    #[cfg(test)]
+    pub(crate) defeat_fail_closed: bool,
     /// Test-only: a reauthorization reports no phase times.
     #[cfg(test)]
     pub(crate) defeat_phase_stamps: bool,
@@ -590,6 +600,8 @@ impl Config {
             #[cfg(test)]
             defeat_durable_ack: false,
             #[cfg(test)]
+            defeat_fail_closed: false,
+            #[cfg(test)]
             defeat_phase_stamps: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
             defeat_db_broker_uid: false,
@@ -701,6 +713,10 @@ pub enum Refusal {
     SigningKey(crate::signing_keys::SigningKeyFault),
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
+    /// A journal write or fsync failed and no durable record of that failure
+    /// exists yet, so nothing is answered (ADR 0010). The call granted
+    /// nothing.
+    JournalFault,
 }
 
 /// The one table of `RuntimeRefused.code` values, in order. These are refusal
@@ -755,6 +771,9 @@ pub(crate) mod code_map {
     /// The seal service behind the socket is not the configured one (ADR 0038).
     /// The fixed range 24 to 29 was free.
     pub const SEAL_SERVICE_NOT_AUTHENTICATED: u16 = 24;
+    /// The audit journal failed and the failure is not yet recorded
+    /// (ADR 0010). In the fixed range 24 to 29.
+    pub const JOURNAL_FAULT: u16 = 25;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
@@ -779,6 +798,7 @@ pub(crate) mod code_map {
         // The fixed codes 1 to 21 stay below the proxy range.
         assert!(21 < PROXY_BASE);
         assert!(SEAL_SERVICE_NOT_AUTHENTICATED < PROXY_BASE && SEAL_SERVICE_NOT_AUTHENTICATED > 23);
+        assert!(JOURNAL_FAULT > SEAL_SERVICE_NOT_AUTHENTICATED && JOURNAL_FAULT < PROXY_BASE);
     };
 }
 
@@ -827,6 +847,7 @@ impl Refusal {
             Self::Fence(f) => code_map::FENCE_BASE + f.index(),
             Self::SigningKey(_) => code_map::SIGNING_KEY,
             Self::Unavailable => code_map::UNAVAILABLE,
+            Self::JournalFault => code_map::JOURNAL_FAULT,
         }
     }
 }
@@ -1000,6 +1021,12 @@ struct Inner {
     seal: Option<DynSeal>,
     vault: Option<Vault>,
     leases: HashMap<[u8; 16], provider_ops::Lease>,
+    /// A journal write or fsync failed and the journal holds no record of it
+    /// yet (ADR 0010). Nothing more is written or answered until it does.
+    journal_fault: bool,
+    /// Records of things that took effect and could not be written, oldest
+    /// first. Written after the record of the failure (ADR 0010).
+    owed: VecDeque<(Event, Meta)>,
     /// A vault write or authentication failed. All vault calls refuse until a
     /// restart verifies the files again.
     vault_poisoned: bool,
@@ -1360,6 +1387,9 @@ fn random16() -> Result<[u8; 16], Refusal> {
     Ok(b)
 }
 
+/// The marker of a journal fault not yet recorded, in the store directory.
+const JOURNAL_FAULT_FILE: &str = "journal.fault";
+
 fn journal_refusal(_: JournalError) -> Refusal {
     Refusal::Unavailable
 }
@@ -1438,6 +1468,8 @@ impl Runtime {
             seal: None,
             vault: None,
             leases: HashMap::new(),
+            journal_fault: false,
+            owed: VecDeque::new(),
             vault_poisoned: false,
             checkpoint_lag: false,
             source_health: HashMap::new(),
@@ -1454,7 +1486,7 @@ impl Runtime {
             signing_audit: Default::default(),
             receipts,
         };
-        inner.flush_receipt_events(0);
+        inner.flush_receipt_events(0)?;
         Ok(Runtime {
             history_cache: Mutex::new(None),
             mcp_peers: inner.cfg.mcp_peers.clone(),
@@ -1586,6 +1618,8 @@ impl Runtime {
             seal,
             vault,
             leases: replay.leases,
+            journal_fault: false,
+            owed: VecDeque::new(),
             vault_poisoned: false,
             checkpoint_lag: has_checkpoint,
             source_health: HashMap::new(),
@@ -1602,7 +1636,12 @@ impl Runtime {
             fence,
             signing_audit: Default::default(),
         };
-        inner.flush_receipt_events(0);
+        inner.flush_receipt_events(0)?;
+        // The earlier life failed to write or fsync its journal and could not
+        // record that. Recorded before anything is answered.
+        if inner.journal_fault_marker().exists() {
+            inner.audit_journal_fault()?;
+        }
         let mut invalidated = Vec::new();
         if reconcile {
             let ids: Vec<[u8; 16]> = inner
@@ -1612,7 +1651,7 @@ impl Runtime {
                 .map(|(id, _)| *id)
                 .collect();
             for id in ids {
-                inner.close_session(&id, CloseReason::Invalidated, 0);
+                inner.close_session(&id, CloseReason::Invalidated, 0)?;
                 invalidated.push(id);
             }
         }
@@ -1639,9 +1678,21 @@ impl Runtime {
 
     /// The state lock, with every record written so far durable, so the
     /// caller sees no state that is not. A failed fsync stops the runtime.
+    /// Refused while a journal fault is not recorded.
     fn guard(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
         let mut g = self.lock_state()?;
         g.settle();
+        g.require_journal()?;
+        Ok(g)
+    }
+
+    /// [`Runtime::guard`] for a denial, which stays possible under a journal
+    /// fault: it takes effect in memory and in the latch (ADR 0010). It records
+    /// the fault first when the journal writes again.
+    fn guard_for_denial(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
+        let mut g = self.lock_state()?;
+        g.settle();
+        let _ = g.require_journal();
         Ok(g)
     }
 
@@ -1664,7 +1715,8 @@ impl Runtime {
     /// until every record written by then is durable, the records `f` saw among
     /// them. Its answer, a grant or a refusal, is returned only after that.
     /// Callers that wait at the same time share one fsync. A failed fsync stops the
-    /// runtime and the call is `Unavailable`.
+    /// runtime and the call is `JournalFault`, as is a call whose own record
+    /// could not be written.
     fn deferred<T>(
         &self,
         g: MutexGuard<'_, Inner>,
@@ -1683,6 +1735,9 @@ impl Runtime {
         use std::time::Instant;
         let mut g = g;
         let checks_at = Instant::now();
+        if let Err(r) = g.require_journal() {
+            return (Err(r), checks_at.elapsed(), std::time::Duration::ZERO);
+        }
         #[cfg(test)]
         if g.cfg.defeat_group_commit {
             g.settle();
@@ -1690,8 +1745,11 @@ impl Runtime {
             return (out, checks_at.elapsed(), std::time::Duration::ZERO);
         }
         g.defer_sync = true;
-        let out = f(&mut g);
+        let mut out = f(&mut g);
         g.defer_sync = false;
+        if let Err(r) = g.unfaulted() {
+            out = Err(r);
+        }
         let checks = checks_at.elapsed();
         let end = g.journal.written();
         #[cfg(test)]
@@ -1713,7 +1771,7 @@ impl Runtime {
             if let Ok(mut g) = self.lock_state() {
                 g.settle();
             }
-            return (Err(Refusal::Unavailable), checks, sync_at.elapsed());
+            return (Err(Refusal::JournalFault), checks, sync_at.elapsed());
         }
         (out, checks, sync_at.elapsed())
     }
@@ -1779,6 +1837,12 @@ impl Runtime {
         Arc::clone(&self.durable.sync_delay_ms)
     }
 
+    /// Test-only: makes every journal write fail.
+    #[cfg(test)]
+    pub(crate) fn journal_fail_appends(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.inner.lock().unwrap().journal.fail_appends)
+    }
+
     /// Test-only: makes every journal fsync fail.
     #[cfg(test)]
     pub(crate) fn journal_fail_syncs(&self) -> Arc<std::sync::atomic::AtomicBool> {
@@ -1807,8 +1871,19 @@ impl Runtime {
         self.keep_alive.off
     }
 
+    /// The authority state. Answered under a journal fault too: it grants
+    /// nothing and says whether a failed fsync stopped the runtime.
     pub fn state(&self) -> Result<State, Refusal> {
-        Ok(self.guard()?.state)
+        let mut g = self.lock_state()?;
+        g.settle();
+        Ok(g.state)
+    }
+
+    /// Refuses while a journal failure is not recorded. The daemon asks it
+    /// before a call that never otherwise reaches the runtime, such as a
+    /// workload key's.
+    pub fn require_recorded(&self) -> Result<(), Refusal> {
+        self.guard().map(|_| ())
     }
 
     pub fn audit_public_key(&self) -> Result<[u8; 65], Refusal> {
@@ -2130,7 +2205,7 @@ impl Runtime {
             .collect();
         due.sort();
         for id in &due {
-            g.close_session(id, CloseReason::Expired, 0);
+            g.close_session(id, CloseReason::Expired, 0)?;
         }
         Ok(due)
     }
@@ -2140,10 +2215,6 @@ impl Runtime {
     /// provider, which is `Confirmed` only on a broker's confirmed revocation.
     pub fn session_view(&self, uid: u32, id: [u8; 16]) -> Result<SessionView, Refusal> {
         let g = self.guard()?;
-        // After a failed fsync the sessions in memory may not be durable.
-        if g.journal.durability().failed() {
-            return Err(Refusal::Unavailable);
-        }
         let s = match g.sessions.get(&id) {
             Some(s) if s.rec.uid == uid => s,
             _ => return Err(Refusal::UnknownSession),
@@ -2175,9 +2246,9 @@ impl Runtime {
 
     /// Stops honoring `scope` in memory at once. Nothing is promised durable.
     pub fn emergency_stop(&self, uid: u32, scope: Scope) -> Result<(), Refusal> {
-        let mut g = self.guard()?;
+        let mut g = self.guard_for_denial()?;
         if !g.cfg.responders.contains(&uid) {
-            return Err(Refusal::Unauthorized);
+            return Err(g.denial_refusal(Refusal::Unauthorized));
         }
         g.denied.insert(scope);
         Ok(())
@@ -2190,9 +2261,9 @@ impl Runtime {
     /// does not come through here: it is bound to the lease an attributable
     /// incident names, in [`Runtime::record_incidents`].
     pub fn deny(&self, uid: u32, scope: Scope) -> Result<DenialAck, Refusal> {
-        let mut g = self.guard()?;
+        let mut g = self.guard_for_denial()?;
         if !g.cfg.responders.contains(&uid) {
-            return Err(Refusal::Unauthorized);
+            return Err(g.denial_refusal(Refusal::Unauthorized));
         }
         Ok(g.deny_scope(uid, scope))
     }
@@ -2267,10 +2338,9 @@ impl Runtime {
             let mut g = self.guard()?;
             g.require_normal()?;
             g.flush_refusal_summaries();
+            g.unfaulted()?;
             let now = (g.cfg.clock)().max(g.high_water);
-            g.journal
-                .append(&Event::CleanShutdown { time: now }, None)
-                .map_err(journal_refusal)
+            g.append_unsigned(&Event::CleanShutdown { time: now })
         })();
         outcome.map_err(|why| Box::new(ShutdownRefused { runtime: self, why }))
     }
@@ -2295,6 +2365,7 @@ fn scope_covers(scope: &Scope, id: &[u8; 16], uid: u32) -> bool {
     }
 }
 
+#[derive(Clone)]
 struct Meta {
     uid: u32,
     action: AuditAction,
@@ -2356,6 +2427,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Fence(f) => 160 + f.index(),
             Refusal::Proxy(f) => 70 + *f as u16,
             Refusal::AuditDeadline => 22,
+            Refusal::JournalFault => code_map::JOURNAL_FAULT,
             Refusal::SigningKey(_) => 150,
             _ => 0,
         }
@@ -2373,7 +2445,134 @@ impl Inner {
         }
         if durable.wait(self.journal.written()).is_err() {
             self.state = State::Stopped;
+            self.fail_closed();
         }
+    }
+
+    /// Left in the store directory while a journal fault is not recorded, so
+    /// that the next start records it.
+    fn journal_fault_marker(&self) -> PathBuf {
+        self.cfg.dir.join(JOURNAL_FAULT_FILE)
+    }
+
+    /// Enters the fail-closed state of ADR 0010.
+    fn fail_closed(&mut self) {
+        #[cfg(test)]
+        if self.cfg.defeat_fail_closed {
+            return;
+        }
+        if self.journal_fault {
+            return;
+        }
+        self.journal_fault = true;
+        // Best effort, as the disk is failing. Without it the restart is still
+        // unclean and reconciles (ADR 0010).
+        let _ = std::fs::File::create(self.journal_fault_marker())
+            .and_then(|f| f.sync_all())
+            .and_then(|()| std::fs::File::open(&self.cfg.dir)?.sync_all());
+    }
+
+    /// `JournalFault` while a fault is not recorded. For a call that may have
+    /// failed to write on its own way to an answer.
+    pub(super) fn unfaulted(&self) -> Result<(), Refusal> {
+        if self.journal_fault {
+            Err(Refusal::JournalFault)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The refusal of a call that stays open to denials: `why`, unless a
+    /// journal fault refuses everything else.
+    pub(super) fn denial_refusal(&self, why: Refusal) -> Refusal {
+        self.unfaulted().err().unwrap_or(why)
+    }
+
+    /// Passes only with a journal that holds every failure it had: a journal
+    /// that writes again records the failure first.
+    fn require_journal(&mut self) -> Result<(), Refusal> {
+        #[cfg(test)]
+        if self.cfg.defeat_fail_closed {
+            return Ok(());
+        }
+        if self.journal.durability().failed() {
+            self.fail_closed();
+            return Err(Refusal::JournalFault);
+        }
+        if self.journal_fault {
+            self.audit_journal_fault()?;
+        }
+        Ok(())
+    }
+
+    /// Writes and fsyncs the record of a journal failure (action 116, outcome
+    /// 100 + refusal code 25, principal 0) and then every record still owed,
+    /// which ends the fail-closed state.
+    fn audit_journal_fault(&mut self) -> Result<(), Refusal> {
+        self.journal_fault = false;
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            0,
+            AuditAction::JournalFault,
+            [0; 16],
+            epoch,
+            OUTCOME_DENIED_BASE + code_map::JOURNAL_FAULT,
+        );
+        let t = (self.cfg.clock)().max(self.high_water);
+        if let Err(r) = self.commit(Event::AuditOnly { time: t }, Some(meta)) {
+            self.fail_closed();
+            return Err(r);
+        }
+        while let Some((event, meta)) = self.owed.front().cloned() {
+            if let Err(r) = self.commit(event, Some(meta)) {
+                self.fail_closed();
+                return Err(r);
+            }
+            self.owed.pop_front();
+        }
+        // A marker that stays only makes the next start record the fault again.
+        let _ = std::fs::remove_file(self.journal_fault_marker());
+        Ok(())
+    }
+
+    /// Appends and fsyncs one record that carries no audit record.
+    pub(super) fn append_unsigned(&mut self, event: &Event) -> Result<(), Refusal> {
+        self.unfaulted()?;
+        if self.journal.append(event, None).is_err() {
+            self.settle();
+            self.fail_closed();
+            return Err(Refusal::JournalFault);
+        }
+        Ok(())
+    }
+
+    /// The result of writing the record an answer rests on. The answer goes out
+    /// only if the record was written.
+    pub(super) fn recorded(&self, wrote: Result<(), Refusal>) -> Result<(), Refusal> {
+        #[cfg(test)]
+        if self.cfg.defeat_fail_closed {
+            return Ok(());
+        }
+        wrote
+    }
+
+    /// [`Inner::commit`] of the record an answer rests on.
+    fn audit(&mut self, event: Event, meta: Meta) -> Result<(), Refusal> {
+        let wrote = self.commit(event, Some(meta));
+        self.recorded(wrote)
+    }
+
+    /// [`Inner::audit`] for the record of something that already took effect:
+    /// one that cannot be written is kept, and written when the journal writes
+    /// again.
+    fn audit_effect(&mut self, event: Event, meta: Meta) -> Result<(), Refusal> {
+        let wrote = self.audit(event.clone(), meta.clone());
+        if wrote.is_err() {
+            self.owed.push_back((event, meta));
+            // Whatever failed, the next call writes what is owed.
+            self.fail_closed();
+        }
+        wrote
     }
 
     fn require_normal(&self) -> Result<(), Refusal> {
@@ -2399,10 +2598,10 @@ impl Inner {
         Ok(t)
     }
 
-    /// Journals a refusal's audit record where possible, then returns it.
     /// A vault open failed. The vault stays poisoned until a restart. A seal
-    /// service that did not authenticate is audited by name (ADR 0038).
-    pub(crate) fn poison_vault(&mut self, uid: u32, f: &VaultFault) {
+    /// service that did not authenticate is audited by name (ADR 0038). Returns
+    /// the refusal to answer.
+    pub(crate) fn poison_vault(&mut self, uid: u32, f: &VaultFault) -> Refusal {
         if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
             self.vault_poisoned = true;
         }
@@ -2420,10 +2619,15 @@ impl Inner {
                 refusal_code(&why),
             );
             let t = (self.cfg.clock)().max(self.high_water);
-            let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+            if let Err(r) = self.audit_effect(Event::AuditOnly { time: t }, meta) {
+                return r;
+            }
         }
+        why
     }
 
+    /// Journals a refusal's audit record, then returns the refusal. A refusal
+    /// that cannot be recorded is `JournalFault` instead.
     fn refuse<T>(
         &mut self,
         uid: u32,
@@ -2434,7 +2638,7 @@ impl Inner {
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, action, id, epoch, refusal_code(&why));
         let t = (self.cfg.clock)().max(self.high_water);
-        let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+        self.audit(Event::AuditOnly { time: t }, meta)?;
         Err(why)
     }
 
@@ -2487,7 +2691,7 @@ impl Inner {
         };
         if why == Some(Refusal::Expired) && !matches!(status, Status::Closed(_)) {
             // Persist the expiry, so no later event or clock reading revives it.
-            self.close_session(id, CloseReason::Expired, 0);
+            self.close_session(id, CloseReason::Expired, 0)?;
         }
         match why {
             Some(r) => self.refuse(actor, action, *id, r),
@@ -2536,7 +2740,8 @@ impl Inner {
             .map(|(id, _)| *id)
             .collect();
         for id in affected {
-            self.close_session(&id, CloseReason::Denied, uid);
+            // The latch holds the denial, whether or not the close is written.
+            let _ = self.close_session(&id, CloseReason::Denied, uid);
         }
         DenialAck::Durable {
             journal_recorded: journaled,
@@ -2544,8 +2749,9 @@ impl Inner {
     }
 
     /// Journals `event` with its signed audit record in one fsynced record.
-    /// Nothing is changed on failure.
+    /// Nothing is changed on failure, and the runtime fails closed.
     fn commit(&mut self, event: Event, meta: Option<Meta>) -> Result<(), Refusal> {
+        self.unfaulted()?;
         let time = event.time();
         let signed = match &meta {
             None => None,
@@ -2573,9 +2779,10 @@ impl Inner {
         } else {
             self.journal.append(&event, signed.as_ref())
         };
-        if let Err(e) = wrote {
+        if wrote.is_err() {
             self.settle();
-            return Err(journal_refusal(e));
+            self.fail_closed();
+            return Err(Refusal::JournalFault);
         }
         if let Some(s) = &signed {
             self.audit.seq += 1;
@@ -2592,23 +2799,33 @@ impl Inner {
         Ok(())
     }
 
-    /// Marks a session closed in memory first, then journals it if possible.
-    fn close_session(&mut self, id: &[u8; 16], reason: CloseReason, uid: u32) {
+    /// Marks a session closed in memory first, then journals it. The session
+    /// stays closed when the record cannot be written.
+    fn close_session(
+        &mut self,
+        id: &[u8; 16],
+        reason: CloseReason,
+        uid: u32,
+    ) -> Result<(), Refusal> {
         let Some(s) = self.sessions.get_mut(id) else {
-            return;
+            return Ok(());
         };
         s.status = Status::Closed(reason);
         let epoch = s.rec.policy_epoch;
         let t = (self.cfg.clock)().max(self.high_water);
         let meta = Meta::new(uid, AuditAction::Invalidate, *id, epoch, OUTCOME_ALLOWED);
-        let _ = self.commit(
-            Event::SessionClosed {
-                id: *id,
-                reason,
-                time: t,
-            },
-            Some(meta),
-        );
+        let event = Event::SessionClosed {
+            id: *id,
+            reason,
+            time: t,
+        };
+        // A denial's durable record is the latch (ADR 0010). A close written
+        // later would hide from the restart that this session was open.
+        if reason == CloseReason::Denied {
+            self.audit(event, meta)
+        } else {
+            self.audit_effect(event, meta)
+        }
     }
 
     /// Writes `scope` to the latch. Returns its sequence, or `None` if the
@@ -2784,3 +3001,7 @@ mod audit_gate_tests;
 #[cfg(test)]
 #[path = "journal_group_tests.rs"]
 mod journal_group_tests;
+
+#[cfg(test)]
+#[path = "journal_fault_tests.rs"]
+mod journal_fault_tests;

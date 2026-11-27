@@ -168,7 +168,10 @@ impl Inner {
         )
         .with_detail(Sha256::digest(path.as_bytes()).into());
         let time = (self.cfg.clock)().max(self.high_water);
-        let _ = self.commit(Event::AuditOnly { time }, Some(meta));
+        if self.commit(Event::AuditOnly { time }, Some(meta)).is_err() {
+            // Not recorded: named again once the journal writes.
+            self.signing_audit.unreadable.remove(path);
+        }
     }
 
     /// Commits the new key `key` under `name`, then loads it.
@@ -372,10 +375,10 @@ impl Runtime {
                 Err(r) => {
                     // The start refusal names the entry (ADR 0040).
                     eprintln!("ccsd: code-signing key {path} cannot be opened: {r:?}");
-                    if let Refusal::Vault(f) = &r {
-                        g.poison_vault(0, f);
-                    }
-                    return Err(r);
+                    return Err(match &r {
+                        Refusal::Vault(f) => g.poison_vault(0, f),
+                        _ => r,
+                    });
                 }
             };
             let name = &path[crate::vault::SIGNING_KEY_PREFIX.len()..];
@@ -553,18 +556,27 @@ impl ReleaseAudit for Runtime {
         Ok(())
     }
 
-    fn refused(&self, uid: u32, key: Option<KeyId>, code: u16, manifest: [u8; 32]) {
-        if let Ok(mut g) = self.guard() {
-            let now = (g.cfg.clock)().max(g.high_water);
-            g.roll_refusal_window(uid, now);
-            if g.refusal_slot(uid, now) {
-                let _ = g.release_record(
-                    uid,
-                    OUTCOME_DENIED_BASE + code,
-                    key.unwrap_or([0; 16]),
-                    manifest,
-                );
-            }
+    fn refused(
+        &self,
+        uid: u32,
+        key: Option<KeyId>,
+        code: u16,
+        manifest: [u8; 32],
+    ) -> Result<(), AuditRefused> {
+        let mut g = self.guard().map_err(|r| AuditRefused::Runtime(r.code()))?;
+        let now = (g.cfg.clock)().max(g.high_water);
+        g.roll_refusal_window(uid, now);
+        if g.refusal_slot(uid, now) {
+            let wrote = g.release_record(
+                uid,
+                OUTCOME_DENIED_BASE + code,
+                key.unwrap_or([0; 16]),
+                manifest,
+            );
+            g.recorded(wrote)
+                .map_err(|r| AuditRefused::Runtime(r.code()))?;
         }
+        // The window's summary may be what could not be written.
+        g.unfaulted().map_err(|r| AuditRefused::Runtime(r.code()))
     }
 }

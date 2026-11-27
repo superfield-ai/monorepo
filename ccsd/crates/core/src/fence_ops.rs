@@ -167,18 +167,21 @@ impl Inner {
     }
 
     /// Journals the events the machine raised as audit records.
-    fn flush_fence_events(&mut self, uid: u32) {
+    fn flush_fence_events(&mut self, uid: u32) -> Result<(), Refusal> {
         let Some(f) = self.fence.as_mut() else {
-            return;
+            return Ok(());
         };
         let events: Vec<FenceEvent> = f.take_events();
+        let mut wrote = Ok(());
         for e in events {
             let (action, outcome, detail) = e.audit_parts();
             let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
             let t = (self.cfg.clock)().max(self.high_water);
             let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
-            let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+            // `fence.log` holds the step already: its record is kept until written.
+            wrote = wrote.and(self.audit_effect(Event::AuditOnly { time: t }, meta));
         }
+        wrote
     }
 
     /// Whether the store may take something that carries `incarnation`.
@@ -197,7 +200,7 @@ impl Inner {
             Err(Admit::StillFenced) => Err(fault(FenceFault::Fenced)),
             Err(Admit::OldIncarnation) => Err(fault(FenceFault::OldIncarnation)),
         };
-        self.flush_fence_events(uid);
+        self.flush_fence_events(uid)?;
         r
     }
 
@@ -258,7 +261,7 @@ impl Runtime {
                 FenceStep::Activate => f.verify(now).and_then(|()| f.activate(now).map(|_| ())),
             }
         };
-        g.flush_fence_events(uid);
+        g.flush_fence_events(uid)?;
         result.map_err(from_fence_error)?;
         g.fence_view_now()
     }

@@ -734,3 +734,26 @@ fn the_timer_ticks_on_its_period_from_the_injected_clock_and_starts_one_job() {
     };
     rt.shutdown_clean().unwrap();
 }
+
+/// ADR 0010: a tick whose refusal cannot be recorded is `JournalFault`, and a
+/// later tick records it.
+#[test]
+fn a_tick_s_refusal_the_journal_cannot_record_is_not_reported() {
+    let e = env();
+    let rt = stocked_with(cfg_with(&e, vec![sched("/app/noadapter", 1)]), &e);
+    at(&e, ANCHOR);
+    let fail = rt.journal_fail_appends();
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.scheduled_rotation_tick().err(),
+        Some(Refusal::JournalFault)
+    );
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(views(&rt)[0].last, None);
+    assert!(schedule_audits(&e).is_empty());
+    assert_eq!(
+        tick(&rt),
+        Err(Refusal::Schedule(ScheduleFault::UnsupportedAdapter))
+    );
+    assert_eq!(schedule_audits(&e).len(), 1);
+}

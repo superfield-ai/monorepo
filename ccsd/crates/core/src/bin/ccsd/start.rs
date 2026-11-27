@@ -29,7 +29,7 @@ use super::args::*;
 fn refusal_name(r: &Refusal) -> String {
     match r {
         Refusal::WrongStore => "--store-id does not name the store in --store".into(),
-        Refusal::Unavailable => {
+        Refusal::Unavailable | Refusal::JournalFault => {
             "its journal, latch, vault or KEK could not be read or created".into()
         }
         other => format!("{other:?}"),

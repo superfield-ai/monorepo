@@ -215,7 +215,7 @@ impl Inner {
         )
         .with_detail(digest);
         let t = (self.cfg.clock)().max(self.high_water);
-        let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+        self.audit(Event::AuditOnly { time: t }, meta)?;
         Err(why)
     }
 }
@@ -284,8 +284,7 @@ impl Runtime {
         let value = match opened {
             Ok(value) => value,
             Err(f) => {
-                g.poison_vault(peer_uid, &f);
-                return Err(Refusal::Vault(f));
+                return Err(g.poison_vault(peer_uid, &f));
             }
         };
         let (app_id, key) = match decode_app_key(&value) {
