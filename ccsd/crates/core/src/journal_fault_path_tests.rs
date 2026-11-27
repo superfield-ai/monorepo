@@ -9,8 +9,7 @@ use crate::typed_sign::{AuditRefused, ReleaseAudit};
 use crate::vault::VaultFault;
 
 fn appends_left(rt: &Runtime, n: u64) {
-    let g = rt.inner.lock().unwrap();
-    g.journal.appends_left.store(n, Ordering::SeqCst);
+    rt.journal_appends_left(n);
 }
 
 /// The records written after `before`, once the journal writes again and one
@@ -89,6 +88,8 @@ fn a_source_pause_the_journal_cannot_record_is_owed() {
     let rt = e.rt();
     write_fault(&rt).store(true, Ordering::SeqCst);
     let f = Err(Refusal::JournalFault);
+    assert_eq!(rt.report_source_health(MONITOR, SOURCE, false), f);
+    // A repeat changes nothing, so it owes nothing: one record follows.
     assert_eq!(rt.report_source_health(MONITOR, SOURCE, false), f);
     // Refusals of the calls open to denials are by name too.
     assert_eq!(rt.report_source_health(MONITOR, "unknown", false), f);
@@ -372,4 +373,25 @@ fn a_signing_refusal_the_random_source_fails_takes_no_slot() {
         signing_refusal(&rt).unwrap();
     }
     assert_eq!(e.records().len(), before + 32);
+}
+
+/// ADR 0010: with the marker unwritable too, the call is still refused by name
+/// and the next start still reconciles. It writes no record of the fault.
+#[test]
+fn a_fault_whose_marker_cannot_be_written_still_refuses_and_reconciles() {
+    let e = env(false, false);
+    let rt = e.rt();
+    // A directory in the marker's place: it cannot be created as a file.
+    let marker = e.dir.path().join("journal.fault");
+    std::fs::create_dir(&marker).unwrap();
+    write_fault(&rt).store(true, Ordering::SeqCst);
+    assert_eq!(refused_prepare(&rt), Err(Refusal::JournalFault));
+    assert_eq!(refused_prepare(&rt), Err(Refusal::JournalFault));
+    drop(rt);
+    std::fs::remove_dir(&marker).unwrap();
+    let before = e.records().len();
+    let (rt, report) = Runtime::open(e.cfg()).unwrap();
+    assert!(report.unclean_shutdown);
+    assert_eq!(rt.state().unwrap(), State::ReconcileRequired);
+    assert!(!e.records()[before..].contains(&FAULT));
 }

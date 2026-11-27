@@ -1876,6 +1876,15 @@ impl Runtime {
         Arc::clone(&self.inner.lock().unwrap().journal.fail_appends)
     }
 
+    /// Test-only: `n` more journal writes succeed, then every one fails.
+    #[cfg(test)]
+    pub(crate) fn journal_appends_left(&self, n: u64) {
+        let g = self.inner.lock().unwrap();
+        g.journal
+            .appends_left
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Test-only: the random source of the audit record IDs fails.
     #[cfg(test)]
     pub(crate) fn fail_random(&self, on: bool) {

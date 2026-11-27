@@ -592,3 +592,39 @@ fn a_rejection_the_journal_cannot_record_is_journal_fault() {
     // The failure's record and the rejection's.
     assert_eq!(rt.verify_audit().unwrap(), before + 2);
 }
+
+/// ADR 0010: a start that cannot write the record of a logged step does not
+/// open, and a later start writes it.
+#[test]
+fn a_start_that_cannot_record_a_logged_fence_step_does_not_open() {
+    let cfg = || setup(Profile::Hardened, FencingMode::Infrastructure);
+    let (e, rt) = restored(Some(cfg()));
+    rt.journal_fail_appends().store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.fence_submit(ADMIN, FenceStep::Item1With(&Fake)).err(),
+        Some(Refusal::JournalFault)
+    );
+    drop(rt);
+    // Without the marker the start's first owed write is the replay.
+    std::fs::remove_file(e.dir.path().join("journal.fault")).unwrap();
+    let mut failing = e.cfg(Some(cfg()));
+    failing.fail_appends_after_start = true;
+    assert_eq!(Runtime::open(failing).err(), Some(Refusal::JournalFault));
+    let part = crate::fencing::FenceEvent::Step { tag: 8 };
+    let (action, _, detail) = part.audit_parts();
+    let recorded = || {
+        let mut found = 0;
+        crate::journal::replay_readonly(&e.dir.path().join("journal.log"), |_, a| {
+            if let Some(a) = a {
+                let r = AuditRecord::decode(&a.bytes).unwrap();
+                found += usize::from((r.action, r.detail) == (action as u8, detail));
+            }
+            Ok(())
+        })
+        .unwrap();
+        found
+    };
+    assert_eq!(recorded(), 0);
+    Runtime::open(e.cfg(Some(cfg()))).unwrap();
+    assert_eq!(recorded(), 1);
+}
