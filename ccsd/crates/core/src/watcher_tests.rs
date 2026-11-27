@@ -314,3 +314,12 @@ fn the_renewer_thread_ticks_and_stops() {
     }
     th.stop();
 }
+
+/// ADR 0010: a journal fault clears when the journal writes again, so a
+/// renewal it refused is retried and the session does not lapse.
+#[test]
+fn a_journal_fault_is_a_transient_renewal_refusal() {
+    assert!(crate::watcher::transient(&UseFault::Runtime(
+        Refusal::JournalFault
+    )));
+}

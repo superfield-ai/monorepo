@@ -8,6 +8,11 @@
 //! the fence and submits evidence. Host A is a library runtime that ran,
 //! released a secret and was backed up.
 //!
+//! The kill test (ADR 0025 decision 7) fails every journal write of `ccsd`
+//! with a test hook, takes item 1, kills the daemon and restarts it: the
+//! journal holds the record of each step `fence.log` holds before any request.
+//! Its defeat run restarts with the replay of `fence.log` off.
+//!
 //! The run: restore into incarnation 2, start `ccsd`, show a secret release, a
 //! policy and an approval refused while fenced, submit each kind of evidence
 //! and show serving resume, then show an approval of the old incarnation
@@ -30,11 +35,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ccsd_core::approval::{ApprovalAction, ApprovalRequest, Bundle};
+use ccsd_core::audit::AuditRecord;
 use ccsd_core::fencing::{
-    Attestation, Exception, FenceConfig, FenceSigner, FencingMode, LocalItem1, Roster,
+    Attestation, Exception, FenceConfig, FenceEvent, FenceSigner, FencingMode, LocalItem1, Roster,
     SignedAttestation, SignedException, Subject, Termination,
 };
 use ccsd_core::fencing_wire as ew;
+use ccsd_core::journal::replay_readonly;
 use ccsd_core::operator_seal::{load_instance, OperatorSeal};
 use ccsd_core::platform::Profile;
 use ccsd_core::policy::{
@@ -146,6 +153,18 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(socket: &Path, store: &Path, id: [u8; 16], fence_cfg: &Path, defeat: bool) -> Ccsd {
+        Self::start_with(socket, store, id, fence_cfg, defeat, &[])
+    }
+
+    /// [`Ccsd::start`] with the test hooks named in `env`.
+    fn start_with(
+        socket: &Path,
+        store: &Path,
+        id: [u8; 16],
+        fence_cfg: &Path,
+        defeat: bool,
+        env: &[(&str, &Path)],
+    ) -> Ccsd {
         let _ = std::fs::remove_file(socket);
         let uid = me().to_string();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
@@ -163,6 +182,7 @@ impl Ccsd {
         }
         let mut child = cmd
             .env_clear()
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -206,6 +226,14 @@ impl Ccsd {
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
         (out.status.success(), text)
+    }
+}
+
+impl Ccsd {
+    /// SIGKILL, as a crash.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -774,4 +802,99 @@ fn defeat_a_daemon_that_serves_before_activation_lets_a_grant_through() {
         "the defeated gate lets the grant through: {m:?}"
     );
     assert!(!refused_with(&m, CODE_FENCED));
+}
+
+/// How often the journal of `store` holds the record of each of `steps`.
+fn step_records(store: &Path, steps: &[FenceEvent]) -> Vec<usize> {
+    let mut records = Vec::new();
+    replay_readonly(&store.join("journal.log"), |_, a| {
+        if let Some(a) = a {
+            let r = AuditRecord::decode(&a.bytes).unwrap();
+            records.push((r.action, r.outcome, r.detail));
+        }
+        Ok(())
+    })
+    .unwrap();
+    steps
+        .iter()
+        .map(|e| {
+            let (action, outcome, detail) = e.audit_parts();
+            let want = (action as u8, outcome, detail);
+            records.iter().filter(|r| **r == want).count()
+        })
+        .collect()
+}
+
+/// Item 1 while no journal write succeeds, a kill, and a restart. Returns the
+/// host with the restarted daemon, before any request reaches it, and the
+/// four item 1 steps.
+fn killed_during_a_journal_fault(
+    w: &World,
+    tag: u8,
+    restart_env: &[(&str, &Path)],
+) -> (Host, [FenceEvent; 4]) {
+    let mut h = restored_host(w, tag, FencingMode::Infrastructure, 900, false);
+    // The restore wrote `requested` and `fenced` to `fence.log` alone: the
+    // first start records them.
+    let opening = [FenceEvent::Step { tag: 1 }, FenceEvent::Step { tag: 2 }];
+    assert_eq!(step_records(&h.b_dir, &opening), [1, 1]);
+    let socket = h.ccsd.socket.clone();
+    let fail = w.root.join(format!("fail{tag}"));
+    // Stop the first daemon, so that one with the hook takes the store.
+    h.ccsd.kill();
+    h.ccsd = Ccsd::start_with(
+        &socket,
+        &h.b_dir,
+        h.store,
+        &h.fence_cfg,
+        false,
+        &[("CCSD_TEST_JOURNAL_FAIL_FILE", &fail)],
+    );
+    assert_eq!(call(&socket, Message::ConfirmReconcile), Message::ControlOk);
+    std::fs::write(&fail, b"").unwrap();
+    let (ok, text) = h.ccsd.ctl(&["fence", "item1"]);
+    assert!(!ok && text.contains("JournalFault"), "{text}");
+    let item1 = [8, 9, 10, 11].map(|tag| FenceEvent::Step { tag });
+    assert_eq!(step_records(&h.b_dir, &item1), [0; 4], "owed, not written");
+    h.ccsd.kill();
+    std::fs::remove_file(&fail).unwrap();
+    h.ccsd = Ccsd::start_with(&socket, &h.b_dir, h.store, &h.fence_cfg, false, restart_env);
+    (h, item1)
+}
+
+#[test]
+fn a_fence_step_owed_at_a_kill_during_a_journal_fault_is_recorded_before_any_answer() {
+    let w = world();
+    let (mut h, item1) = killed_during_a_journal_fault(&w, 6, &[]);
+    // Nothing has been sent to this daemon: the records are there already.
+    assert_eq!(step_records(&h.b_dir, &item1), [1; 4]);
+    let (ok, status) = {
+        assert_eq!(
+            call(&h.ccsd.socket, Message::ConfirmReconcile),
+            Message::ControlOk
+        );
+        h.ccsd.ctl(&["fence", "status"])
+    };
+    assert!(
+        ok && field(&status, "missing") == "item2.evidence",
+        "{status}"
+    );
+    // A further start writes none of them twice.
+    let socket = h.ccsd.socket.clone();
+    h.ccsd.kill();
+    h.ccsd = Ccsd::start(&socket, &h.b_dir, h.store, &h.fence_cfg, false);
+    assert_eq!(step_records(&h.b_dir, &item1), [1; 4]);
+}
+
+#[test]
+fn defeat_a_restart_that_does_not_replay_the_fence_log_leaves_the_record_missing() {
+    let w = world();
+    let on = Path::new("1");
+    let (h, item1) = killed_during_a_journal_fault(&w, 7, &[("CCSD_TEST_NO_FENCE_REPLAY", on)]);
+    // The daemon serves, and the kill test's assertion fails against it.
+    assert_eq!(
+        call(&h.ccsd.socket, Message::ConfirmReconcile),
+        Message::ControlOk
+    );
+    assert_eq!(step_records(&h.b_dir, &item1), [0; 4]);
 }

@@ -379,6 +379,11 @@ impl Runtime {
                 continue;
             }
             if g.incidents.len() >= MAX_INCIDENTS {
+                // The stop of a refused report is latched, so a restart keeps
+                // it (ADR 0010). An unwritable latch stops the runtime.
+                for lease in &named {
+                    g.deny_scope(monitor_uid, Scope::Lease(*lease));
+                }
                 return Err(g.denial_refusal(mf(MonitorFault::TooManyIncidents)));
             }
             if let Some(l) = i.lease {
