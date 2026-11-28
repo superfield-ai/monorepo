@@ -92,11 +92,66 @@ pub const PLAN_FORMAT_VERSION: u32 = 6;
 
 /// The version of a feature file that carries `pending_merge`, and of no other
 /// file (`adopt-merged-respects-open-criteria`). Only such a file takes it, so
-/// a store with no feature in that state stays writable by an older build. An
-/// older build reads a 7 file without the key, so the feature is not done to
-/// it, and refuses every save while the file is there. Its plan merge driver is
-/// the exception: it rewrites such a file at 6 and drops the key.
+/// a store with no feature in that state stays writable by an older build.
 pub const PENDING_MERGE_FORMAT_VERSION: u32 = 7;
+
+/// What a version 7 feature file writes as its `format_version`, in place of
+/// the number (`forgectl-waiting-state-followups`).
+///
+/// A build up to 0.23.0 reads a higher *number* leniently: it loads the file
+/// without `pending_merge`, offers the feature as ready, and its plan merge
+/// driver drops the key. It reads this text as no number at all, so it takes
+/// the file for a damaged one of its own version: it refuses the whole load by
+/// the file's name, quotes this line, saves nothing, and its merge driver
+/// leaves a conflict. The text is short because that build's diagnostic cuts a
+/// long line off.
+pub const PENDING_MERGE_FORMAT_MARKER: &str =
+    "7 upgrade forgectl past 0.23.0: open criteria, not damaged";
+
+/// What every textual `format_version` carries after its number.
+const FORMAT_MARKER_PHRASE: &str = " upgrade forgectl ";
+
+/// `format_version` as a number, or as a marker that begins with one.
+mod format_version {
+    use serde::de::{Error, Unexpected, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(version: &u32, out: S) -> Result<S::Ok, S::Error> {
+        if *version == super::PENDING_MERGE_FORMAT_VERSION {
+            out.serialize_str(super::PENDING_MERGE_FORMAT_MARKER)
+        } else {
+            out.serialize_u32(*version)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+        input.deserialize_any(Version)
+    }
+
+    struct Version;
+
+    impl Visitor<'_> for Version {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a plan format version")
+        }
+
+        fn visit_u64<E: Error>(self, v: u64) -> Result<u32, E> {
+            u32::try_from(v).map_err(|_| E::invalid_value(Unexpected::Unsigned(v), &self))
+        }
+
+        fn visit_i64<E: Error>(self, v: i64) -> Result<u32, E> {
+            u32::try_from(v).map_err(|_| E::invalid_value(Unexpected::Signed(v), &self))
+        }
+
+        fn visit_str<E: Error>(self, v: &str) -> Result<u32, E> {
+            v.split_once(super::FORMAT_MARKER_PHRASE)
+                .and_then(|(number, _)| number.parse().ok())
+                .ok_or_else(|| E::invalid_value(Unexpected::Str(v), &self))
+        }
+    }
+}
 
 /// The version a feature file is written at.
 pub(super) fn feature_format_version(pending_merge: Option<&str>) -> u32 {
@@ -179,6 +234,8 @@ impl PlanFile {
 /// orphan every `dependencies` entry pointing at the old one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureFileV1 {
+    /// Written as [`PENDING_MERGE_FORMAT_MARKER`] at version 7.
+    #[serde(with = "format_version")]
     pub format_version: u32,
     pub id: String,
     #[serde(serialize_with = "yaml::prose")]
@@ -1231,7 +1288,7 @@ pub enum FileRead<T> {
 /// makes it the ancestor.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct VersionProbe {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "format_version::deserialize")]
     format_version: u32,
 }
 

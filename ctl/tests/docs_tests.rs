@@ -46,3 +46,5 @@ mod sparse_group_worktrees;
 mod test_cwd_hygiene;
 #[path = "trunk_arbiter.rs"]
 mod trunk_arbiter;
+#[path = "waiting_feature_doc.rs"]
+mod waiting_feature_doc;

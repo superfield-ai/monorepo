@@ -950,15 +950,22 @@ pub(super) fn execute(
                 .as_ref()
                 .and_then(|p| p.to_str())
                 .map(str::to_string);
+            let queued = db.merge_queue.len();
             let reconciled =
                 forge_workflow::speculative_queue::reconcile_queue(db, repo_dir.as_deref());
-            if reconciled.is_empty() {
-                println!("No queued features to reconcile");
-                CommandOutcome::ok()
-            } else {
-                println!("Reconciled: {}", reconciled.join(", "));
-                CommandOutcome::changed()
+            // An entry can leave the queue without admitting anything: that is
+            // a change to save too.
+            let stale = queued - db.merge_queue.len() - reconciled.len();
+            if stale > 0 {
+                println!("Removed {stale} stale queue entry(s)");
             }
+            if !reconciled.is_empty() {
+                println!("Reconciled: {}", reconciled.join(", "));
+            } else if stale == 0 {
+                println!("No queued features to reconcile");
+                return CommandOutcome::ok();
+            }
+            CommandOutcome::changed()
         }
 
         Commands::StatusSummary => {

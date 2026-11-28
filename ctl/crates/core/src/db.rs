@@ -525,6 +525,11 @@ impl Database {
     /// higher — a branch, a green CI run, a review — is stale by however long
     /// the feature spent in the archive, and `recompute_status` lifts it again
     /// as those facts come back.
+    ///
+    /// A feature dropped while it waited on its checklist
+    /// (`pending_merge`) comes back as it was, `merged-pending-criteria`: its
+    /// merge is a recorded fact, not a stale one. If no item is open any more
+    /// it comes back merged.
     pub fn reopen_feature(&mut self, id: &str) -> Result<(), String> {
         // The feature's own record first, and only that one. Reading every
         // archived group before knowing whether the id even exists would make
@@ -564,6 +569,14 @@ impl Database {
             .expect("the record was just thawed");
         feature.status = FeatureStatus::Proposed;
         feature.archived_at = None;
+        if feature.pending_merge.is_some() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            dag::recompute_status(feature, now);
+        }
+        // The wontfix date is not this feature's completion date any more.
+        self.store.borrow_mut().completed.features.remove(id);
 
         let archived_groups = crate::plan::dormant_group_ids(&self.store.borrow());
         for group_id in archived_groups {

@@ -127,6 +127,26 @@ fn capacity_zero_claims_nothing_and_records_nothing() {
 /// re-offer (it lost every slot to unrelated ready work), still gets its
 /// lease renewed — the fix for a caller's own in-flight work expiring out
 /// from under it while the wave fills up on other candidates.
+/// A merged feature waiting on its checklist has nothing to build: a claim on
+/// it by name is neither renewed nor reported.
+#[test]
+fn skips_a_waiting_feature_the_caller_claimed_by_name() {
+    let mut db = Database::new();
+    let mut waiting = make_feature("waiting");
+    waiting.pending_merge = Some("c28b560c28b560c28b560c28b560c28b560c28b5".to_string());
+    waiting.status = FeatureStatus::MergedPendingCriteria;
+    waiting.claimed_by = Some("me".to_string());
+    waiting.claimed_at = Some(1_000);
+    db.features.insert("waiting".to_string(), waiting);
+
+    let result = db.lease_batch("me", 2_000, 2);
+
+    assert!(result.renewed.is_empty(), "{result:?}");
+    assert!(result.merge_ready.is_empty(), "{result:?}");
+    assert!(result.assignments.is_empty(), "{result:?}");
+    assert_eq!(db.features["waiting"].claimed_at, Some(1_000));
+}
+
 #[test]
 fn renews_an_owned_lease_the_wave_does_not_reoffer() {
     let mut db = Database::new();

@@ -159,7 +159,7 @@ pub fn adopt_merged(
     f.merge_commit = (!hold).then(|| sha.to_string());
     f.pending_merge = hold.then(|| sha.to_string());
     if hold {
-        f.materialize_legacy_group();
+        f.cover_criteria();
     }
     if let Some(old) = previous.filter(|old| replacing && old != sha) {
         if !f.superseded_merge_commits.contains(&old) {
@@ -231,6 +231,49 @@ mod tests {
     fn snapshot(db: &Database) -> String {
         let sorted: std::collections::BTreeMap<_, _> = db.features.iter().collect();
         serde_json::to_string(&sorted).unwrap()
+    }
+
+    /// A recorded merge leaves the speculative queue, whether it completes the
+    /// feature or leaves it waiting on its checklist: the queue must not admit
+    /// it again.
+    #[test]
+    fn adoption_drops_the_features_queue_entry() {
+        for criteria in [vec![], vec!["three passes on main".to_string()]] {
+            let mut db = plan();
+            db.features.get_mut("ext").unwrap().acceptance_criteria = criteria;
+            db.queue_add("ext", "feature/ext", SHA, 1);
+            assert_eq!(
+                adopt(&mut db, "ext", SHA, true, None),
+                Ok(Adopted::Recorded)
+            );
+            assert_eq!(db.queue_position("ext"), None);
+        }
+    }
+
+    /// A feature dropped while it waited comes back waiting, and comes back
+    /// merged when nothing is open any more, dated by its last tick.
+    #[test]
+    fn reopening_a_dropped_waiting_feature_restores_the_recorded_merge() {
+        let mut db = plan();
+        db.features.get_mut("ext").unwrap().acceptance_criteria =
+            vec!["three passes on main".to_string()];
+        adopt(&mut db, "ext", SHA, true, None).unwrap();
+
+        db.features.get_mut("ext").unwrap().status = FeatureStatus::Wontfix;
+        db.reopen_feature("ext").unwrap();
+        let f = &db.features["ext"];
+        assert_eq!(f.status, FeatureStatus::MergedPendingCriteria);
+        assert_eq!(f.pending_merge.as_deref(), Some(SHA));
+
+        let f = db.features.get_mut("ext").unwrap();
+        f.status = FeatureStatus::Wontfix;
+        f.complete_checklist_item("legacy-acceptance-criteria", "legacy-1", "me", 77, None)
+            .unwrap();
+        db.reopen_feature("ext").unwrap();
+        let f = &db.features["ext"];
+        assert_eq!(f.status, FeatureStatus::Merged);
+        assert_eq!(f.merge_commit.as_deref(), Some(SHA));
+        assert_eq!(f.archived_at, Some(77));
     }
 
     #[test]

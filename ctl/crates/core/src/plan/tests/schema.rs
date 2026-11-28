@@ -1368,3 +1368,112 @@
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// The feature-file version dispatch of forgectl 0.23.0 (c67338048),
+    /// frozen: the probe, the two readings of it, and the rule that a file at
+    /// its own version that does not parse is corruption, which refuses the
+    /// whole load and every save with it.
+    mod forgectl_0_23_0 {
+        use crate::plan::yaml;
+
+        const ITS_VERSION: u32 = 6;
+
+        #[derive(Default, serde::Deserialize)]
+        struct VersionProbe {
+            #[serde(default)]
+            format_version: u32,
+        }
+
+        /// The one key of its strict reader that this test is about.
+        #[derive(serde::Deserialize)]
+        struct FeatureFile {
+            #[allow(dead_code)]
+            format_version: u32,
+        }
+
+        #[derive(Debug, PartialEq)]
+        pub enum Reading {
+            Current,
+            /// Loaded, or skipped, and the load goes on.
+            NotRefused,
+        }
+
+        /// `Err` is the corruption that refuses the load.
+        pub fn read(text: &str) -> Result<Reading, String> {
+            let declared = yaml::parse::<VersionProbe>(text)
+                .or_else(|_| yaml::parse_leniently::<VersionProbe>(text))
+                .map_or(ITS_VERSION, |probe| probe.format_version);
+            if declared != ITS_VERSION {
+                return Ok(Reading::NotRefused);
+            }
+            yaml::parse::<FeatureFile>(text).map(|_| Reading::Current)
+        }
+    }
+
+    /// A file as forgectl 0.23.0 wrote it.
+    const OLDER_FEATURE: &str = include_str!("../fixtures/feature-forgectl-0.23.0.yaml");
+
+    /// `forgectl-waiting-state-followups`: the file of a waiting feature is
+    /// one an older build refuses the load over, quoting why. The same feature
+    /// not waiting is written as the older build can read it.
+    #[test]
+    fn an_older_build_refuses_the_load_over_a_waiting_features_file() {
+        assert_eq!(
+            forgectl_0_23_0::read(OLDER_FEATURE),
+            Ok(forgectl_0_23_0::Reading::Current)
+        );
+        let read = |text: &str| match read_feature_file(text).unwrap() {
+            FileRead::Current(file) => file,
+            other => panic!("this build reads it as current, not {other:?}"),
+        };
+        let mut feature = read(OLDER_FEATURE).into_feature("other").unwrap();
+        feature.pending_merge = Some("c28b560c28b560c28b560c28b560c28b560c28b5".to_string());
+        feature.status = FeatureStatus::MergedPendingCriteria;
+        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
+        let text = crate::plan::yaml::emit(&file).unwrap();
+
+        let first = text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!("format_version: '{PENDING_MERGE_FORMAT_MARKER}'")
+        );
+        assert!(first.len() <= 80, "the older diagnostic cuts it: {first}");
+        let refusal = forgectl_0_23_0::read(&text).expect_err(&text);
+        assert!(
+            refusal.contains("upgrade forgectl past 0.23.0: open criteria, not damaged"),
+            "{refusal}"
+        );
+        let back = read(&text);
+        assert_eq!(back.format_version, PENDING_MERGE_FORMAT_VERSION);
+        assert_eq!(back.pending_merge, feature.pending_merge);
+
+        feature.pending_merge = None;
+        feature.status = FeatureStatus::Proposed;
+        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
+        let text = crate::plan::yaml::emit(&file).unwrap();
+        assert_eq!(
+            forgectl_0_23_0::read(&text),
+            Ok(forgectl_0_23_0::Reading::Current),
+            "{text}"
+        );
+    }
+
+    /// A later build's marker reads as a newer file. Any other text in the
+    /// version key is damage, as it was.
+    #[test]
+    fn a_textual_version_is_a_marker_or_damage() {
+        let with = |version: &str| {
+            OLDER_FEATURE.replacen("format_version: 6", &format!("format_version: {version}"), 1)
+        };
+        let later = with("'8 upgrade forgectl for something later'");
+        assert!(matches!(
+            read_feature_file(&later),
+            Ok(FileRead::Newer {
+                format_version: 8,
+                ..
+            })
+        ));
+        for damaged in ["'six'", "'6'", "'7 seven'"] {
+            assert!(read_feature_file(&with(damaged)).is_err(), "{damaged}");
+        }
+    }

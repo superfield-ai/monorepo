@@ -410,6 +410,15 @@ pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
             f.pending_merge = None;
             f.merge_commit = Some(sha);
             f.status = FeatureStatus::Merged;
+            // Completed now, not when its commit was merged: the date is the
+            // last tick's. Set here, it outranks the merge commit's date.
+            let ticked = f
+                .checklist
+                .iter()
+                .flat_map(|group| &group.items)
+                .filter_map(|item| item.completed_at)
+                .max();
+            f.archived_at = Some(ticked.unwrap_or(now));
             return true;
         }
         f.merge_commit = None;
