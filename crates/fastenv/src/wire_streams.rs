@@ -1461,7 +1461,7 @@ mod tests {
         p.close_capture(&inc).expect("close");
 
         let bounds = Bounds {
-            outbox_bytes: 64 * 1024,
+            outbox_bytes: 4096,
             ..Bounds::default()
         };
         let streams = Streams::new(l, NODE, bounds.clone());
@@ -1486,13 +1486,13 @@ mod tests {
                 Defeat::None,
             )
         });
-        // Longer than the source takes to run out, so frames are still queued then.
-        std::thread::sleep(Duration::from_millis(500));
+        // Slower than the source, so frames are still queued when it runs out.
         let mut text = String::new();
         let mut end = Value::Null;
         for line in std::io::BufReader::new(theirs).lines() {
             let v: Value = serde_json::from_str(&line.expect("a line")).expect("a whole frame");
             text.push_str(v["item"]["text"].as_str().unwrap_or(""));
+            std::thread::sleep(Duration::from_millis(5));
             if v.get("end").is_some() {
                 end = v["end"]["reason"].clone();
                 break;
