@@ -3647,6 +3647,99 @@ mod tests {
     }
 
     #[test]
+    fn a_deploy_started_during_a_stops_drain_is_refused_by_name_and_restarts_nothing() {
+        let s = Served::new("stop-deploy");
+        let d = deploy(&s.spec("")).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        let file = stop_spec_file(&s, &s.text(""));
+        let go = s.dir.join("drain");
+        let stopping = {
+            let (file, go) = (file.clone(), go.clone());
+            std::thread::spawn(move || {
+                super::stop::TEST_DRAIN_PAUSE.with(|p| *p.borrow_mut() = Some(go));
+                melt_deploy_stop(&file)
+            })
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !go.with_extension("paused").exists() {
+            assert!(std::time::Instant::now() < until && !stopping.is_finished());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A service the stop is ending has exited: a deploy that ran now would start it again.
+        s.provider.finish("api", 0);
+        let effects = s.provider.effects();
+        let deployed = crate::deploy::cli(&[file.display().to_string()]).expect("melt deploy");
+        let after = s.provider.effects();
+        fs::write(&go, "").unwrap();
+        let (code, out) = stopping.join().unwrap();
+        assert_eq!(deployed.0, 2, "{}", deployed.1);
+        assert!(
+            deployed
+                .1
+                .contains("refused: melt deploy stop is running on this runtime root")
+                && deployed.1.contains("nothing was changed"),
+            "{}",
+            deployed.1
+        );
+        assert_eq!(after, effects, "the refused deploy changed the provider");
+        assert_eq!(code, 0, "{out}");
+        assert!(s.provider.live().is_empty(), "{:?}", s.provider.live());
+        // Once the stop has returned, a deploy runs again.
+        let again = crate::deploy::deploy(&s.spec("")).unwrap();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+    }
+
+    #[test]
+    fn a_stop_waits_for_a_deploy_that_holds_the_deploy_lock() {
+        use std::os::fd::AsRawFd;
+        let s = Served::new("stop-waits");
+        let spec = s.spec("");
+        let d = deploy(&spec).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        let file = stop_spec_file(&s, &s.text(""));
+        // The hold a running deploy has.
+        let held = fs::File::create(spec.root.join("deploy.lock")).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let effects = s.provider.effects();
+        let stopping = std::thread::spawn(move || melt_deploy_stop(&file));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!stopping.is_finished(), "the stop did not wait");
+        assert_eq!(s.provider.effects(), effects);
+        assert!(!crate::native_deploy::stop_request(&spec).exists());
+        drop(held);
+        let (code, out) = stopping.join().unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(s.provider.live().is_empty(), "{:?}", s.provider.live());
+    }
+
+    #[test]
+    fn stop_ends_a_tool_job_a_killed_backup_worker_left_under_the_stops_own_principal() {
+        let n = Native::new("stop-leftover");
+        let spec = n.snapshot_spec();
+        // A killed backup worker holds no lock and recorded nothing. Its tool job still runs at the provider. The
+        // fixture has one principal, so this is a job the stop's token sees.
+        run_at_provider(&n.provider, "nr", "db-snapshot");
+        assert_eq!(n.provider.live(), ["db-snapshot"]);
+        assert!(State::load(&State::path_for(
+            &spec.root,
+            &DeploymentId::parse("nr").unwrap()
+        ))
+        .unwrap()
+        .is_none());
+        let r = crate::deploy::stop(&spec).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.starts_with("db-snapshot: stopped ")),
+            "{:?}",
+            r.lines
+        );
+        assert!(n.provider.live().is_empty(), "{:?}", n.provider.live());
+    }
+
+    #[test]
     fn a_stop_the_provider_ignores_exits_1_naming_the_process_left() {
         let s = Served::new("stop-ignored");
         let extra = "    stop_grace_secs: 1\n";

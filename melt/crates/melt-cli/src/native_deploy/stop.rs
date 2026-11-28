@@ -260,6 +260,26 @@ fn sweep_replicas(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The debug pause of the drain: a stop on this thread, once it has written the stop request, creates
+    /// `<path>.paused` and waits for `<path>`.
+    pub(super) static TEST_DRAIN_PAUSE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn drain_pause() {
+    let Some(go) = TEST_DRAIN_PAUSE.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    fs::write(go.with_extension("paused"), "").expect("the pause is marked");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !go.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// `melt deploy stop` on a native spec. The code is 0 when nothing the spec started runs, and 1 when a process
 /// could not be proven stopped, with one `could not stop:` line for each.
 pub fn stop(spec: &Spec) -> Result<Report, String> {
@@ -289,6 +309,8 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
             bound = bound.max(replica_stop_bound(&scale));
         }
     }
+    #[cfg(test)]
+    drain_pause();
     // Held to the end, so no scheduler starts replicas while the rest of the spec stops.
     let scheduler = wait_gone(spec, SCHEDULER_LOCK, bound + SCHEDULER_MARGIN)?;
     if scheduler.is_none() {

@@ -490,6 +490,27 @@ pub trait ScaleDeps: Sync {
     /// One line the loop prints as it happens (the launch outcome of an initial task). The binary prints it. The
     /// default drops it, so a double that does not care sees no change.
     fn report(&self, _line: &str) {}
+    /// How long ending the replicas of one scaled service may take. The tests shorten it.
+    fn stop_bound(&self, scale: &ScaleConfig) -> Duration {
+        replica_stop_bound(scale)
+    }
+}
+
+/// The reason no call of this process can end a replica any more: the provider refuses its job token as expired,
+/// and the renewal, reading the token file again ([`melt_runtime::native_job::RereadBackend`]), got no other one.
+/// `None` for every other answer.
+fn token_lapsed(provider: &dyn Backend, scope: &fastenv::backend::Scope) -> Option<String> {
+    match provider.snapshot(scope) {
+        Err(fastenv::backend::BackendError::Refused(r))
+            if r.reason == fastenv::socket_grant::GRANT_EXPIRED =>
+        {
+            Some(format!(
+                "the job token expired and its renewal was refused: the token file holds no token the provider accepts ({}). Run the scheduler under fastenv run-enrolled --renew, then melt deploy stop again",
+                r.reason
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// The launch outcome of each replica a pass started, as the lines the scheduler prints: `carried` with the task
@@ -566,10 +587,12 @@ pub fn replica_stop_bound(scale: &ScaleConfig) -> Duration {
 
 /// Drain, stop and release every replica the authority holds, for the stop request of `melt deploy stop`
 /// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` the error names each replica still held
-/// and what the last pass observed.
+/// and what the last pass observed. It returns at once, naming the reason, when `lapsed` says the job token can end
+/// nothing more.
 pub fn retire(
     w: &mut Wired,
     bound: Duration,
+    mut lapsed: impl FnMut() -> Option<String>,
     mut observe: impl FnMut(&TickReport, &[OrphanFinding]),
 ) -> Result<(), Vec<String>> {
     let until = std::time::Instant::now() + bound;
@@ -579,7 +602,8 @@ pub fn retire(
         if held.as_ref().is_ok_and(|h| h.is_empty()) {
             return Ok(());
         }
-        if std::time::Instant::now() >= until {
+        let expired = lapsed();
+        if expired.is_some() || std::time::Instant::now() >= until {
             let mut left = match held {
                 Ok(h) => h
                     .iter()
@@ -596,7 +620,10 @@ pub fn retire(
                     .collect(),
                 Err(e) => vec![format!("the held replicas cannot be read: {e:?}")],
             };
-            left.append(&mut why);
+            match expired {
+                Some(reason) => left.insert(0, reason),
+                None => left.append(&mut why),
+            }
             return Err(left);
         }
         let launcher = Arc::clone(&w.launcher);
@@ -626,7 +653,15 @@ pub fn run_scaled(
     let mut wired = Vec::new();
     for cfg in configs {
         let service = cfg.service.clone();
-        let bound = replica_stop_bound(&cfg.scale);
+        let bound = deps.stop_bound(&cfg.scale);
+        let scope = fastenv::backend::DeploymentId::parse(&cfg.deployment)
+            .and_then(|deployment_id| {
+                Ok(fastenv::backend::Scope {
+                    deployment_id,
+                    service_id: fastenv::backend::ServiceId::parse(&service)?,
+                })
+            })
+            .map_err(|e| format!("services.{service}.scale: {e}"))?;
         let authority = deps.authority(&cfg)?;
         let credentials = deps
             .credentials(&cfg)
@@ -668,12 +703,12 @@ pub fn run_scaled(
             }
             w
         };
-        wired.push((service, bound, w));
+        wired.push((service, bound, scope, w));
     }
     let lines = Mutex::new(Vec::new());
     let left = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for (service, bound, w) in wired.iter_mut() {
+        for (service, bound, scope, w) in wired.iter_mut() {
             let (lines, left) = (&lines, &left);
             let (service, bound): (&str, Duration) = (service, *bound);
             s.spawn(move || {
@@ -694,7 +729,9 @@ pub fn run_scaled(
                 if !retire_replicas.load(Ordering::SeqCst) {
                     return;
                 }
-                match retire(w, bound, see) {
+                let provider = deps.backend();
+                let lapsed = || token_lapsed(provider.as_ref(), scope);
+                match retire(w, bound, lapsed, see) {
                     Ok(()) => lines
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -2525,6 +2562,41 @@ pub(crate) mod tests {
         pub(super) no_launch_env: bool,
         /// The lines the loop reported through [`ScaleDeps::report`].
         pub(super) reported: Mutex<Vec<String>>,
+        /// The provider refuses every replica stop ([`RefusesStop`]).
+        pub(super) refuse_stop: bool,
+        /// When set, how long ending the replicas may take, in place of [`replica_stop_bound`].
+        pub(super) stop_bound: Option<Duration>,
+    }
+
+    /// The double with a provider that refuses every stop.
+    struct RefusesStop(Dbl);
+
+    impl Backend for RefusesStop {
+        fn capabilities(&self) -> Result<Capabilities, BackendError> {
+            self.0.capabilities()
+        }
+        fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+            if matches!(env.body, Mutation::Stop { .. }) {
+                return Err(BackendError::Refused(Refusal::new(
+                    "op",
+                    "provider-keeps-the-replica",
+                    None,
+                )));
+            }
+            self.0.submit(env)
+        }
+        fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+            self.0.operation(s, r)
+        }
+        fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+            self.0.snapshot(scope)
+        }
+        fn events(&self, scope: &Scope, c: Cursor) -> Result<EventStream, BackendError> {
+            self.0.events(scope, c)
+        }
+        fn logs(&self, i: &IncarnationId, c: LogCursor) -> Result<LogStream, BackendError> {
+            self.0.logs(i, c)
+        }
     }
 
     /// The provider's process binding for the double, whose replicas have no process of their own. By default every
@@ -2582,6 +2654,8 @@ pub(crate) mod tests {
             no_initial_source: false,
             no_launch_env: false,
             reported: Mutex::new(Vec::new()),
+            refuse_stop: false,
+            stop_bound: None,
         }
     }
 
@@ -2677,7 +2751,13 @@ pub(crate) mod tests {
             // The production authority, over the double's durable record.
             open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
         }
+        fn stop_bound(&self, scale: &ScaleConfig) -> Duration {
+            self.stop_bound.unwrap_or_else(|| replica_stop_bound(scale))
+        }
         fn backend(&self) -> Arc<dyn Backend> {
+            if self.refuse_stop {
+                return Arc::new(RefusesStop(self.dbl.clone()));
+            }
             if self.no_launch_env {
                 return Arc::new(NoLaunchEnv(self.dbl.clone()));
             }
@@ -4212,18 +4292,20 @@ pub(crate) mod tests {
     fn with_a_running_scheduler<T>(
         r: &mut Returns,
         defeat_keep_replicas: bool,
+        tune_deps: impl FnOnce(&mut TestDeps),
         then: impl FnOnce(&crate::deploy::Spec) -> T,
     ) -> (T, crate::deploy::Report, Dbl) {
         let (code, out) =
             deploy_within(&r.spec_path, 120).expect("melt deploy of a scaled spec returned");
         assert_eq!(code, 0, "{out}");
         let dbl = Dbl::default();
-        let deps = test_deps(
+        let mut deps = test_deps(
             &dbl,
             r.stb.server.local_addr(),
             r.client_id.take().unwrap(),
             &r.pki,
         );
+        tune_deps(&mut deps);
         let done = Arc::new(AtomicBool::new(false));
         let w = workers(
             Arc::clone(&r.stb.state),
@@ -4274,9 +4356,12 @@ pub(crate) mod tests {
     #[test]
     fn melt_deploy_stop_ends_the_replicas_through_the_scheduler_and_leaves_none_held() {
         let mut r = Returns::new("stop-replicas");
-        let (stop, scheduler, dbl) = with_a_running_scheduler(&mut r, false, |spec| {
-            crate::native_deploy::stop(spec).unwrap()
-        });
+        let (stop, scheduler, dbl) = with_a_running_scheduler(
+            &mut r,
+            false,
+            |_| {},
+            |spec| crate::native_deploy::stop(spec).unwrap(),
+        );
         assert_eq!(stop.code, 0, "{:?}", stop.lines);
         assert!(dbl.running().is_empty(), "{:?}", dbl.running());
         assert!(r.provider.live().is_empty(), "{:?}", r.provider.live());
@@ -4301,9 +4386,12 @@ pub(crate) mod tests {
     #[test]
     fn defeat_a_scheduler_that_keeps_its_replicas_makes_the_stop_name_each_and_exit_1() {
         let mut r = Returns::new("stop-keep");
-        let (stop, scheduler, dbl) = with_a_running_scheduler(&mut r, true, |spec| {
-            crate::native_deploy::stop(spec).unwrap()
-        });
+        let (stop, scheduler, dbl) = with_a_running_scheduler(
+            &mut r,
+            true,
+            |_| {},
+            |spec| crate::native_deploy::stop(spec).unwrap(),
+        );
         assert_eq!(scheduler.code, 0, "{:?}", scheduler.lines);
         assert_eq!(dbl.running().len(), 2, "the defeat left the replicas");
         // This job token sees no replica service (the double is not the socket's provider), so none is proven gone.
@@ -4378,6 +4466,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_refused_replica_stop_makes_the_scheduler_exit_1_naming_it() {
+        let mut r = Returns::new("stop-refused");
+        let ((), scheduler, dbl) = with_a_running_scheduler(
+            &mut r,
+            false,
+            |deps| {
+                deps.refuse_stop = true;
+                deps.stop_bound = Some(Duration::from_secs(5));
+            },
+            ask_to_stop,
+        );
+        assert_eq!(scheduler.code, 1, "{:?}", scheduler.lines);
+        let out = scheduler.lines.join("\n");
+        assert_eq!(
+            dbl.running().len(),
+            2,
+            "the refusal left the replicas: {out}"
+        );
+        for (_, incarnation) in dbl.running() {
+            assert!(
+                out.contains(&format!("stop of {incarnation} for replica/scaled/render/")),
+                "{out}"
+            );
+        }
+        assert!(out.contains("provider-keeps-the-replica"), "{out}");
+    }
+
+    #[test]
     fn melt_deploy_scheduler_refuses_a_spec_with_no_scaled_service_and_a_legacy_spec() {
         let r = Returns::new("refuse");
         let mut plain = r.spec.clone();
@@ -4405,6 +4521,10 @@ pub(crate) mod tests {
 
     const SCHEDULER_CHILD: &str = "MELT_SCHEDULER_CHILD_SPEC";
     const SCHEDULER_CHILD_KEEPS: &str = "MELT_SCHEDULER_CHILD_KEEPS_REPLICAS";
+    /// When set, the file the child writes its report lines to.
+    const SCHEDULER_CHILD_REPORT: &str = "MELT_SCHEDULER_CHILD_REPORT";
+    /// The renewal interval the lapsed-token run gives the scheduler: the default of a scale block.
+    const LAPSED_RENEW_MS: u64 = 5_000;
 
     /// Runs only when `run_enrolled` re-executes this binary with the spec to run: it is the `melt deploy scheduler`
     /// process, with the reconcile timings the other tests use. In an ordinary run it returns at once.
@@ -4416,10 +4536,22 @@ pub(crate) mod tests {
         let spec = crate::deploy::Spec::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         // A token that lapses can end no replica, so that run leaves them at the stop request.
         TEST_KEEP_REPLICAS.with(|d| d.set(std::env::var_os(SCHEDULER_CHILD_KEEPS).is_some()));
+        let report = std::env::var_os(SCHEDULER_CHILD_REPORT);
+        let tune = |c: &mut WireConfig| {
+            fast(c);
+            if report.is_some() {
+                c.scale.renew_every_ms = LAPSED_RENEW_MS;
+            }
+        };
         let run = production_deps(&spec)
-            .and_then(|deps| scheduler_with(&spec, &deps, &|_, _, _| {}, fast));
+            .and_then(|deps| scheduler_with(&spec, &deps, &|_, _, _| {}, tune));
         let code = match run {
-            Ok(r) => r.code,
+            Ok(r) => {
+                if let Some(path) = &report {
+                    std::fs::write(path, r.lines.join("\n")).unwrap();
+                }
+                r.code
+            }
             Err(e) => {
                 println!("{e}");
                 1
@@ -4452,14 +4584,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Run the scheduler process under a 6 second token, crash one replica after 15 seconds, and say whether a new
-    /// replica started within `within` of that.
-    fn replica_started_after_15s(tag: &str, renew: bool, within: Duration) -> bool {
+    /// A scaled spec whose provider double answers only through the real socket grant gate, and the real operator
+    /// socket that enrolls the scheduler principal. Returns the spec's fixture, the double and the operator socket.
+    fn behind_the_grant_gate(tag: &str) -> (Returns, Dbl, PathBuf) {
         use fastenv::socket_grant::{Admit, StreamPeer};
         use fastenv::watcher_token;
         use fastenv::wire_server::{self, fixture};
         use melt_runtime::native_job_fixture::{serve_checked, LineCheck};
-        use std::time::Instant;
 
         let r = Returns::new(tag);
         let d = r.dir.0.clone();
@@ -4506,6 +4637,18 @@ pub(crate) mod tests {
             check
         })
         .unwrap();
+
+        (r, dbl, operator)
+    }
+
+    /// Run the scheduler process under a 6 second token, crash one replica after 15 seconds, and say whether a new
+    /// replica started within `within` of that.
+    fn replica_started_after_15s(tag: &str, renew: bool, within: Duration) -> bool {
+        use fastenv::watcher_token;
+        use std::time::Instant;
+
+        let (r, dbl, operator) = behind_the_grant_gate(tag);
+        let d = r.dir.0.clone();
 
         let done = Arc::new(AtomicBool::new(false));
         let w = workers(
@@ -4583,6 +4726,70 @@ pub(crate) mod tests {
         assert_eq!(before.len(), 2, "both replicas ran until the crash");
         assert_eq!(code, Ok(0), "the scheduler stopped on request");
         replaced
+    }
+
+    #[test]
+    fn a_scheduler_whose_renewal_is_refused_for_an_expired_token_exits_within_one_renewal_interval()
+    {
+        use fastenv::watcher_token;
+        use std::time::Instant;
+
+        let (r, dbl, operator) = behind_the_grant_gate("lapsed-stop");
+        let d = r.dir.0.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&r.stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&done),
+        );
+        let report = d.join("report.txt");
+        // No renewal: once the 6 second token lapses, reading the token file again gets the same one.
+        let argv: Vec<String> = vec![
+            "env".into(),
+            format!("{SCHEDULER_CHILD}={}", r.spec_path.display()),
+            format!("{SCHEDULER_CHILD_REPORT}={}", report.display()),
+            std::env::current_exe().unwrap().display().to_string(),
+            "--exact".into(),
+            child_name("child_scheduler"),
+            "--nocapture".into(),
+        ];
+        let token_file = d.join("fastenv.token");
+        std::fs::remove_file(&token_file).unwrap();
+        let started = Instant::now();
+        let process = std::thread::spawn(move || {
+            watcher_token::run_enrolled(&operator, "scheduler", Some(6), &token_file, &argv, |_| {})
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while dbl.running().len() < 2 && Instant::now() < until && !process.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let at_min = dbl.running().len();
+        std::thread::sleep(Duration::from_secs(8).saturating_sub(started.elapsed()));
+        let asked = Instant::now();
+        ask_to_stop(&r.spec);
+        let code = process.join().unwrap();
+        let took = asked.elapsed();
+        done.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        assert_eq!(at_min, 2, "both replicas started under the token: {code:?}");
+        assert_eq!(code, Ok(1), "the scheduler could not end its replicas");
+        assert!(
+            took < Duration::from_millis(LAPSED_RENEW_MS),
+            "the scheduler took {took:?} to exit"
+        );
+        let out = std::fs::read_to_string(report).expect("the scheduler reported");
+        assert!(
+            out.contains("render: the job token expired and its renewal was refused")
+                && out.contains("(grant-expired)"),
+            "{out}"
+        );
+        for seq in [1, 2] {
+            assert!(
+                out.contains(&format!("replica/scaled/render/{seq} is still held")),
+                "{out}"
+            );
+        }
     }
 
     #[test]
