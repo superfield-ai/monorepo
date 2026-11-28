@@ -56,6 +56,10 @@ pub const BACKOFF_CAP_MS: u64 = 300_000;
 /// Three successive failures mark the type degraded.
 pub const DEGRADED_AFTER: u32 = 3;
 const STATE_VERSION: u32 = 1;
+/// A replica stop that has failed this many times in a row is reported by name ([`TickReport::stop_failing`]).
+/// A launcher asks the provider to try that many stops at once, and then one every [`STOP_RETRY_EVERY`].
+pub const STOP_TRIES: u32 = 3;
+pub const STOP_RETRY_EVERY: Duration = Duration::from_secs(30);
 
 // ---- configuration --------------------------------------------------------------------------------
 
@@ -593,6 +597,9 @@ pub struct TickReport {
     pub failed: Vec<String>,
     /// Replica and the claims a forced drain handed to the sweep. Their effects are not known undone.
     pub forced: Vec<(String, Vec<String>)>,
+    /// One line, once, for each replica whose stop has now failed [`STOP_TRIES`] times in a row. It names the
+    /// replica, the incarnation and the last answer. The capacity stays held and the stop is still retried.
+    pub stop_failing: Vec<String>,
     pub backed_off_until_ms: Option<u64>,
     pub degraded: bool,
     /// Every explicit degraded or unknown observation. Empty means nothing was unknown.
@@ -617,6 +624,8 @@ pub struct Scheduler<C, Q, L> {
     hint: bool,
     /// Set by [`Scheduler::retire_tick`] and never cleared: every replica is drained and stopped, none is started.
     retiring: bool,
+    /// Stops that failed in a row, by replica, since this process started. It is only counted to report.
+    stop_failures: BTreeMap<String, u32>,
     #[cfg(any(test, debug_assertions))]
     defeat: Defeat,
 }
@@ -704,6 +713,7 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             last_tick_ms: None,
             hint: false,
             retiring: false,
+            stop_failures: BTreeMap::new(),
             #[cfg(any(test, debug_assertions))]
             defeat: Defeat::None,
         })
@@ -971,6 +981,8 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
         self.store
             .state
             .cleanup
+            .retain(|k, _| held_ids.contains(k.as_str()));
+        self.stop_failures
             .retain(|k, _| held_ids.contains(k.as_str()));
 
         let find = |rep: &Replica| -> Option<WorkerView> {
@@ -1375,10 +1387,20 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
             };
             if let Some(inc) = rep.incarnation.as_ref() {
                 match self.launcher.stop(inc) {
-                    Ok(()) => r.stopped.push(id.clone()),
+                    Ok(()) => {
+                        self.stop_failures.remove(&id);
+                        r.stopped.push(id.clone());
+                    }
                     Err(e) => {
                         r.observations
                             .push(format!("stop of {inc} for {id} failed: {e}: capacity held"));
+                        let failures = self.stop_failures.entry(id.clone()).or_default();
+                        *failures = failures.saturating_add(1);
+                        if *failures == STOP_TRIES {
+                            r.stop_failing.push(format!(
+                                "stop of {id} (incarnation {inc}) failed {STOP_TRIES} times: {e}: capacity held until the replica is gone"
+                            ));
+                        }
                         continue;
                     }
                 }
