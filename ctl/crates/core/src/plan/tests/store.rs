@@ -825,6 +825,7 @@
             spec_quality: None,
             branch_sha: None,
             merge_commit: None,
+            pending_merge: None,
             draft: false,
             mergeable: false,
             branch_behind: false,

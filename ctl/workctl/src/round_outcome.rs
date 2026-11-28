@@ -84,7 +84,7 @@ fn short(sha: &str) -> &str {
 /// 23 October waste. A run in flight is not owed another.
 pub fn ci_owed(feature: &Feature) -> bool {
     if feature.draft
-        || feature.status.is_done()
+        || !feature.status.awaits_work()
         || feature.ci_checks_green
         || feature.ci_run_active()
     {
