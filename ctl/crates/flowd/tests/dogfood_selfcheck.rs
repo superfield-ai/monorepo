@@ -177,6 +177,10 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 /// through the real, unmodified `flowd` binary, not a harness.
 #[test]
 fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses to start without one"
+    );
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
     let install = build_scratch_install("pass");
     let mut child = std::process::Command::new(flowd_binary())

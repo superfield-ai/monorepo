@@ -8,6 +8,10 @@ use super::*;
 /// refused by name before anything runs.
 #[test]
 fn a_project_needing_registry_images_is_refused_on_a_node_without_a_registry() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses a run without one before it reaches the check under test"
+    );
     let request = base_request(
         "ci",
         vec![],
@@ -40,6 +44,10 @@ fn a_project_needing_registry_images_is_refused_on_a_node_without_a_registry() {
 /// layer it names, as a fill still fetching leaves it.
 #[test]
 fn a_project_needing_an_image_not_yet_stocked_is_refused_by_name() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses a run without one before it reaches the check under test"
+    );
     let roots = scratch_roots("unstocked");
     let store = forge_oci::Store::new(&crate::oci_registry::store_root(&roots.cache_root));
     let config = forge_oci::Digest::of(b"config");

@@ -9,6 +9,9 @@
 # so a bare function name would skip nothing there and the test would run.
 # Outside the lane (FORGE_DOCKER_API_CHILD unset) it prints nothing and an empty
 # array, because there those tests run.
+# A row whose third column is `hand` names a test that a hand run in the CI
+# image cannot run (ci/not-run-in-ci.tsv). The lane starts it, so it is never
+# printed, reported or skipped here.
 set -eu
 list="$(dirname "$0")/not-run-in-ci.tsv"
 mode=${1:-lines}
@@ -18,7 +21,7 @@ if [ -z "${FORGE_DOCKER_API_CHILD:-}" ]; then
 fi
 grep -v '^#' "$list" | awk -F '\t' -v mode="$mode" '
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
-    NF >= 2 {
+    NF >= 2 && $3 != "hand" {
         libtest = $1
         sub(/^.*\.rs::/, "", libtest)
         if (mode == "--json") { out = out sep "{\"test\":\"" esc($1) "\",\"reason\":\"" esc($2) "\"}"; sep = "," }

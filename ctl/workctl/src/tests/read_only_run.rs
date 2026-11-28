@@ -15,7 +15,7 @@
     /// worktree is the one mount that changes, and only in its mode.
     #[test]
     fn a_read_only_sandbox_mounts_the_worktree_read_only_and_the_authors_does_not() {
-        let (repo, wt) = repo_with_worktree("workctl-ro-mount-test");
+        let (repo, wt) = repo_without_containers("workctl-ro-mount-test");
         let config = docker_sandbox("agent:1");
         let author = docker_wrapper(&config, &wt).unwrap();
         let review = docker_wrapper_read_only(&config, &wt).unwrap();
@@ -81,7 +81,7 @@
     /// attempt, and discarded. It is never fetched into the real repository.
     #[test]
     fn a_commit_a_read_only_run_makes_in_its_scratch_tree_is_recorded_and_never_imported() {
-        let (repo, wt) = repo_with_worktree("workctl-ro-attempt-test");
+        let (repo, wt) = repo_without_containers("workctl-ro-attempt-test");
         let argv = docker_wrapper_read_only(&docker_sandbox("agent:1"), &wt).unwrap();
         begin_read_only_run(&wt).unwrap();
         let iso = prepared_isolation_in(&wt, true).expect("prepared by begin_read_only_run");
@@ -117,7 +117,7 @@
     /// A read-only run that attempted nothing records nothing.
     #[test]
     fn a_clean_run_records_no_write_attempt() {
-        let (repo, wt) = repo_with_worktree("workctl-ro-clean-test");
+        let (repo, wt) = repo_without_containers("workctl-ro-clean-test");
         let argv = docker_wrapper_read_only(&docker_sandbox("agent:1"), &wt).unwrap();
         begin_read_only_run(&wt).unwrap();
         import_after_sandboxed_run(&read_only_options(&wt, argv)).unwrap();
@@ -129,7 +129,7 @@
     /// That is an error that voids the run, not a line in a record.
     #[test]
     fn a_worktree_that_changed_during_a_run_voids_it() {
-        let (repo, wt) = repo_with_worktree("workctl-ro-breach-test");
+        let (repo, wt) = repo_without_containers("workctl-ro-breach-test");
         let argv = docker_wrapper_read_only(&docker_sandbox("agent:1"), &wt).unwrap();
         begin_read_only_run(&wt).unwrap();
         std::fs::write(wt.join("f.txt"), "changed under the read-only run\n").unwrap();
@@ -142,7 +142,7 @@
     /// rather than passed.
     #[test]
     fn a_read_only_run_with_no_prepared_layout_is_refused_by_name() {
-        let (repo, wt) = repo_with_worktree("workctl-ro-unprepared-test");
+        let (repo, wt) = repo_without_containers("workctl-ro-unprepared-test");
         let argv = docker_wrapper_read_only(&docker_sandbox("agent:1"), &wt).unwrap();
         let err = import_after_sandboxed_run(&read_only_options(&wt, argv)).unwrap_err();
         assert!(err.contains("cannot be audited"), "{err}");
@@ -261,7 +261,7 @@ test -f f.txt && echo "present=yes" || echo "present=no"
     #[test]
     fn a_read_only_flow_runs_under_the_read_only_wrapper() {
         let store = TempStore::new("ro-engine-record");
-        let (repo, wt) = repo_with_worktree("workctl-ro-engine-record");
+        let (repo, wt) = repo_without_containers("workctl-ro-engine-record");
         let mut db = ro_db(GOOD_VERDICT);
         let sandboxes = crate::vendor_policy::VendorSandboxes::from([(read_only_key("rev"), Some(stand_in_wrapper(&wt, true)))]);
 

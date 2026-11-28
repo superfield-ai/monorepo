@@ -7,23 +7,6 @@ fn docker_available() -> bool {
     forge_sandbox::docker_available()
 }
 
-/// The loud variant of this file's old `if !docker_available() { return; }`
-/// silent-skip convention — `flowd-v1-boundary-repairs` criterion 6's own
-/// tests prove the boundary repairs, so a host without docker must *fail* the
-/// test, never silently skip it (the repo's loud-skip rule,
-/// `skills/_shared/test-coverage-policy.md` invariant 1). Only the new
-/// criterion tests use this; the legacy tests above kept their legacy skip so
-/// this feature's diff does not touch every call site.
-fn require_docker() {
-    if !docker_available() {
-        panic!(
-            "docker is required for this behavioral test and is not available — \
-             standing up the flowd boundary-repair proof is not something a host \
-             without docker can silently skip"
-        );
-    }
-}
-
 /// `crate::reconcile::tests::a_labeled_orphan_container_is_removed_...` runs
 /// a real `reconcile_orphans` sweep that removes **every** `flowd.run`-labeled
 /// container — unscoped by design (`reconcile.rs` module doc: a real host runs
@@ -1617,7 +1600,10 @@ fn a_failed_peer_credential_read_refuses_the_connection_before_any_request() {
 /// in well under the sleep.
 #[test]
 fn a_slow_run_does_not_block_a_second_request() {
-    require_docker();
+    forge_test_skip::not_run_without!(
+        docker_available(),
+        "a Docker daemon: it runs real containers through flowd"
+    );
     // The slow peer's labeled container lives for its whole `sleep 8`; hold
     // the reconcile-sweep lock for the test's duration so the orphan sweep
     // cannot kill it mid-measurement (see `lock_against_concurrent_reconcile_sweeps`).
@@ -1703,7 +1689,10 @@ fn a_slow_run_does_not_block_a_second_request() {
 /// never goes onto the wire as a claim-anything frame.
 #[test]
 fn an_oversized_result_refuses_with_an_explicit_bounded_outcome_naming_the_limit() {
-    require_docker();
+    forge_test_skip::not_run_without!(
+        docker_available(),
+        "a Docker daemon: it runs real containers through flowd"
+    );
     // The run this test drives must stay alive past its own container's
     // output burst; a concurrent reconcile orphan sweep would kill it (see
     // `lock_against_concurrent_reconcile_sweeps`), so serialize against it.
@@ -1781,7 +1770,10 @@ fn an_oversized_result_refuses_with_an_explicit_bounded_outcome_naming_the_limit
 /// response write afterwards discovers the lost caller.
 #[test]
 fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
-    require_docker();
+    forge_test_skip::not_run_without!(
+        docker_available(),
+        "a Docker daemon: it runs real containers through flowd"
+    );
     // Serialize against the reconcile orphan sweep, which removes every
     // `flowd.run`-labeled container it finds — including this test's own
     // still-running one (see `lock_against_concurrent_reconcile_sweeps`).

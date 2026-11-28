@@ -2,14 +2,15 @@
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
 
+use forge_flowd::attempt_state::{RuntimeProbe, RuntimeSupervisor};
 use forge_flowd::execution::{AttemptEngine, AttemptStepRuntime, StepRun};
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient,
 };
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, GateAction, ManifestDefaults, OperationId, ProtocolError,
-    RegisteredProject,
+    AttemptRecord, BearerToken, Endpoint, ExecutionSpec, GateAction, ManifestDefaults, OperationId,
+    ProtocolError, RegisteredProject,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,21 @@ impl AttemptStepRuntime for TestRunner {
             },
             output_exhausted: false,
         })
+    }
+}
+
+/// The runtime answer to match [`TestRunner`], which starts no container:
+/// every attempt's runtime is gone. The engine's own supervisor asks a Docker
+/// daemon, and with none a cancel can confirm nothing.
+struct NoContainers;
+
+impl RuntimeSupervisor for NoContainers {
+    fn probe(&self, _record: &AttemptRecord) -> RuntimeProbe {
+        RuntimeProbe::Absent
+    }
+
+    fn terminate(&self, _record: &AttemptRecord) -> RuntimeProbe {
+        RuntimeProbe::Absent
     }
 }
 
@@ -227,7 +243,8 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
     let runner = Arc::new(TestRunner::default());
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-            .with_step_runner(runner as Arc<dyn AttemptStepRuntime>),
+            .with_step_runner(runner as Arc<dyn AttemptStepRuntime>)
+            .with_runtime_supervisor(Arc::new(NoContainers)),
     );
 
     let session_store = SessionStore::new("test-inst");
