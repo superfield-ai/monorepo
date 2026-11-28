@@ -528,6 +528,9 @@ pub fn event_lines(service: &str, r: &TickReport) -> Vec<String> {
             out.push(format!("{service}: {what} {id}"));
         }
     }
+    for why in &r.stop_failing {
+        out.push(format!("{service}: {why}"));
+    }
     for (id, claims) in &r.forced {
         out.push(format!(
             "{service}: drain of {id} forced after drain_grace, abandoned claims [{}]",
@@ -1222,6 +1225,7 @@ pub(crate) mod tests {
     use fastenv::quota::admission::{DomainConfig, Ledger, Resources, DOMAIN};
     use fastenv::reservations::{DurableRecord, Liveness, Settings};
     use melt_quic::{BlockingServer, Identity, Trust};
+    use melt_runtime::scheduler_controller::Launcher as _;
     use serde_json::{json, Value};
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -1646,7 +1650,21 @@ pub(crate) mod tests {
     pub(super) struct Dbl(
         pub(super) Arc<Mutex<Services>>,
         pub(super) Arc<Mutex<BTreeMap<String, PathBuf>>>,
+        pub(super) Arc<Mutex<Stops>>,
     );
+
+    /// The double's stop faults and its record of stop operations.
+    #[derive(Default)]
+    pub(super) struct Stops {
+        /// How many of the next stops fail busy, leaving the incarnation `uncertain`, as the real server does when
+        /// it cannot remove a killed cgroup.
+        pub(super) busy: u32,
+        /// As the real server's journal: the answer recorded for each request ID. A repeat of an ID is answered
+        /// from it and does nothing.
+        pub(super) answered: BTreeMap<String, OperationState>,
+        /// How many stops ended a process.
+        pub(super) ended: u32,
+    }
 
     impl Dbl {
         /// The operator registers `name` over the host directory `dir`.
@@ -1741,6 +1759,7 @@ pub(crate) mod tests {
                 .find(|i| i.id.as_ref() == Some(inc))
             {
                 Some(i) if i.lifecycle == Some(Lifecycle::Running) => Liveness::Live,
+                Some(i) if i.lifecycle == Some(Lifecycle::Uncertain) => Liveness::Live,
                 Some(_) => Liveness::Gone,
                 None => Liveness::Unknown,
             }
@@ -1843,7 +1862,41 @@ pub(crate) mod tests {
                     }
                     OperationState::Succeeded { result: json!({}) }
                 }
-                Mutation::Stop { .. } | Mutation::Remove => {
+                Mutation::Stop { .. } => {
+                    let mut stops = self.2.lock().unwrap();
+                    let request = env.request.to_string();
+                    if let Some(answer) = stops.answered.get(&request) {
+                        answer.clone()
+                    } else {
+                        let busy = stops.busy > 0;
+                        let want = env.incarnation.clone().unwrap();
+                        for i in g
+                            .get_mut(&name)
+                            .unwrap()
+                            .1
+                            .iter_mut()
+                            .filter(|i| i.id.as_ref() == Some(&want))
+                        {
+                            i.lifecycle = Some(if busy {
+                                Lifecycle::Uncertain
+                            } else {
+                                Lifecycle::Exited
+                            });
+                        }
+                        let answer = if busy {
+                            stops.busy -= 1;
+                            OperationState::Failed {
+                                reason: format!("cleanup-pending: inc-{want} could not be killed: Device or resource busy (os error 16)"),
+                            }
+                        } else {
+                            stops.ended += 1;
+                            OperationState::Succeeded { result: json!({}) }
+                        };
+                        stops.answered.insert(request, answer.clone());
+                        answer
+                    }
+                }
+                Mutation::Remove => {
                     let want = env.incarnation.clone().unwrap();
                     for i in g
                         .get_mut(&name)
@@ -2192,6 +2245,218 @@ pub(crate) mod tests {
             dbl.running().is_empty(),
             "the exact incarnation was stopped"
         );
+    }
+
+    // ---- a stop the provider cannot finish (feature melt-replica-stop-retry-uses-fresh-request) ------------
+
+    /// One wired scheduler with one running replica that the next passes drain for being idle.
+    struct OneIdleReplica {
+        dbl: Dbl,
+        clock: Arc<StepClock>,
+        wired: Wired,
+        incarnation: IncarnationId,
+        _dir: Dir,
+        _f: Fixture,
+    }
+
+    impl OneIdleReplica {
+        fn new() -> OneIdleReplica {
+            OneIdleReplica::with_stop_retry_every(
+                melt_runtime::scheduler_controller::STOP_RETRY_EVERY,
+            )
+        }
+
+        fn with_stop_retry_every(every: Duration) -> OneIdleReplica {
+            let f = fixture();
+            let dir = tmp("melt-sched-busy-stop");
+            let dbl = Dbl::default();
+            let clock = StepClock::new();
+            let client = QuicControllerClient::connect(
+                f.stub.server.local_addr(),
+                "localhost",
+                &f.client_id,
+                &f._pki.trust(),
+                "tenant_a",
+            )
+            .unwrap();
+            let mut wired = wire(
+                wire_config(native(), &dir.0),
+                authority(&dir.0, &dbl, Arc::clone(&clock) as Arc<dyn Clock>),
+                Arc::new(dbl.clone()),
+                client,
+                Arc::clone(&clock) as Arc<dyn Clock>,
+                None,
+            )
+            .unwrap();
+            wired.launcher.set_stop_retry_every(every);
+            f.stub.state.lock().unwrap().pending = 1;
+            let first = wired.scheduler.tick();
+            assert_eq!(first.started.len(), 1, "{first:?}");
+            let (replica, incarnation) = dbl.running().remove(0);
+            {
+                let mut g = f.stub.state.lock().unwrap();
+                g.workers = vec![worker_row(
+                    &replica,
+                    incarnation.as_str(),
+                    "accepting",
+                    Some(0),
+                )];
+                g.pending = 0;
+            }
+            clock.advance();
+            let ready = wired.scheduler.tick();
+            assert_eq!(ready.ready, std::slice::from_ref(&replica), "{ready:?}");
+            f.stub.state.lock().unwrap().idle = vec![replica];
+            OneIdleReplica {
+                dbl,
+                clock,
+                wired,
+                incarnation,
+                _dir: dir,
+                _f: f,
+            }
+        }
+
+        fn pass(&mut self) -> TickReport {
+            self.clock.advance();
+            self.wired.scheduler.tick()
+        }
+
+        fn held(&self) -> usize {
+            self.wired.scheduler.held_replicas().unwrap().len()
+        }
+    }
+
+    #[test]
+    fn a_stop_that_fails_busy_once_is_retried_with_success_and_the_slot_is_freed() {
+        let mut s = OneIdleReplica::new();
+        s.dbl.2.lock().unwrap().busy = 1;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            seen.push(s.pass());
+            if s.held() == 0 {
+                break;
+            }
+        }
+        assert!(
+            seen.iter().any(|r| r
+                .observations
+                .iter()
+                .any(|o| o.contains("Device or resource busy"))),
+            "the stop failed busy first: {seen:?}"
+        );
+        assert_eq!(s.held(), 0, "the slot is freed: {seen:?}");
+        let stops = s.dbl.2.lock().unwrap();
+        assert_eq!(stops.answered.len(), 2, "one busy stop, one new request");
+        assert_eq!(stops.ended, 1);
+        assert!(s.dbl.running().is_empty());
+    }
+
+    #[test]
+    fn defeat_run_a_stop_asked_under_one_request_id_stays_busy_and_holds_the_slot() {
+        let mut s = OneIdleReplica::new();
+        s.wired
+            .launcher
+            .set_defeat(melt_runtime::scheduler_launcher::LauncherDefeat::ReuseStopRequest);
+        s.dbl.2.lock().unwrap().busy = 1;
+        for _ in 0..10 {
+            s.pass();
+        }
+        assert_eq!(s.held(), 1, "the failed answer is read back for good");
+        assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 1);
+    }
+
+    #[test]
+    fn a_stop_that_is_busy_every_time_is_reported_by_name_after_three_tries_and_holds_the_slot() {
+        // The interval is out of reach, so only the first tries can ask the provider, however slow the host.
+        let mut s = OneIdleReplica::with_stop_retry_every(Duration::from_secs(86_400));
+        s.dbl.2.lock().unwrap().busy = u32::MAX;
+        let mut lines = Vec::new();
+        let mut asked_at_report = None;
+        for _ in 0..20 {
+            let r = s.pass();
+            let said = event_lines("render", &r);
+            if said.iter().any(|l| l.contains("failed 3 times")) {
+                asked_at_report = Some(s.dbl.2.lock().unwrap().answered.len());
+            }
+            lines.extend(said);
+        }
+        let reports: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("failed 3 times"))
+            .collect();
+        assert_eq!(reports.len(), 1, "reported once: {lines:?}");
+        let inc = s.incarnation.to_string();
+        for part in [
+            "render: stop of replica/shop/render/1 ",
+            inc.as_str(),
+            "Device or resource busy",
+            "capacity held",
+        ] {
+            assert!(reports[0].contains(part), "{part}: {}", reports[0]);
+        }
+        assert_eq!(
+            asked_at_report,
+            Some(3),
+            "three new requests, then the report"
+        );
+        assert_eq!(
+            s.dbl.2.lock().unwrap().answered.len(),
+            3,
+            "no further request before the retry interval"
+        );
+        assert_eq!(s.held(), 1, "the replica is not gone, so its slot is held");
+        // The replica goes by other means: the next pass sees it gone and frees the slot.
+        s.dbl.crash(&s.incarnation);
+        let r = s.pass();
+        assert_eq!(r.released, ["replica/shop/render/1"], "{r:?}");
+        assert_eq!(s.held(), 0);
+    }
+
+    #[test]
+    fn after_three_tries_a_stop_is_still_retried_once_the_interval_passes() {
+        let mut s = OneIdleReplica::with_stop_retry_every(Duration::from_millis(1));
+        s.dbl.2.lock().unwrap().busy = 5;
+        for _ in 0..40 {
+            s.pass();
+            if s.held() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(s.held(), 0, "the sixth request succeeds and frees the slot");
+        assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 6);
+    }
+
+    #[test]
+    fn a_repeated_stop_of_a_stopped_replica_is_idempotent() {
+        let mut s = OneIdleReplica::new();
+        // The replica is bound and running. Both calls go to the launcher, before any release.
+        let launcher = Arc::clone(&s.wired.launcher);
+        s.dbl.2.lock().unwrap().busy = 1;
+        launcher
+            .stop(&s.incarnation)
+            .expect_err("the first stop is busy");
+        launcher.stop(&s.incarnation).expect("the retry stops it");
+        launcher
+            .stop(&s.incarnation)
+            .expect("a repeat is a success");
+        launcher.stop(&s.incarnation).expect("and again");
+        {
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.ended, 1);
+            assert_eq!(
+                stops.answered.len(),
+                2,
+                "a stopped replica is asked nothing more"
+            );
+        }
+        // The scheduler then releases it with no further stop.
+        for _ in 0..5 {
+            s.pass();
+        }
+        assert_eq!(s.held(), 0);
+        assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 2);
     }
 
     // ---- melt deploy with scale: the loop over the double and the stub (feature melt-deploy-worker-scaling) ----
