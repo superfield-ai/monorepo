@@ -233,6 +233,7 @@ fn verify_app_fixture_on_real_engine(h: &DockerHarness) {
             mode: "file".into(),
         },
         incarnation_env: None,
+        user: None,
     };
 
     let env = |gen: Option<u64>, inc: Option<&fastenv::backend::IncarnationId>, body: Mutation| {

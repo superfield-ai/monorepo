@@ -285,6 +285,13 @@ pub trait HoldLauncher: Send + Sync {
         false
     }
 
+    /// True only for a launcher that runs the job as [`JobDelivery::user`]. The default is `false`: the
+    /// server then refuses a spec that sets `user` by name, before any side effect, and never starts the job
+    /// as another identity.
+    fn maps_user(&self) -> bool {
+        false
+    }
+
     /// True only for a launcher whose held job reads [`crate::ns::BARRIER_RELEASE_ENV`] and execs with the
     /// released variables (`ccsd-env-delivery-opt-in`). The default is `false`: the server then refuses a
     /// release environment when it is presented, before any activation, and never releases the job without it.
@@ -352,6 +359,9 @@ pub struct JobDelivery {
     pub env: Vec<(String, String)>,
     /// Each file the job sees at `path`, read-only, with `content` and the permission bits `mode`.
     pub files: Vec<DeliveredFile>,
+    /// The non-zero image identity `(uid, gid)` the job runs as, mapped to the daemon's own. `None` runs
+    /// it as the daemon's own.
+    pub user: Option<(u32, u32)>,
 }
 
 /// One file of a [`JobDelivery`].
@@ -366,7 +376,7 @@ pub struct DeliveredFile {
 
 impl JobDelivery {
     pub fn is_empty(&self) -> bool {
-        self.env.is_empty() && self.files.is_empty()
+        self.env.is_empty() && self.files.is_empty() && self.user.is_none()
     }
 }
 
@@ -621,6 +631,7 @@ pub mod conformance {
                 files: vec![],
                 readiness: None,
                 incarnation_env: None,
+                user: None,
             };
             let e = self.env(None, None, Mutation::Create { spec: spec.clone() });
             let t = self.begin(&e)?;

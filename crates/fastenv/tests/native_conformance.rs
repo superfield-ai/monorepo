@@ -400,6 +400,7 @@ fn workload_spec(h: &NativeHarness, caps: &Capabilities, tag: &str) -> ServiceSp
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        user: None,
     }
 }
 

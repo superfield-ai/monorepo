@@ -250,6 +250,7 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        user: None,
     }
 }
 

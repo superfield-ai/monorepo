@@ -269,6 +269,7 @@ impl Wire {
             files: vec![],
             readiness: None,
             incarnation_env: None,
+            user: None,
         }
     }
 

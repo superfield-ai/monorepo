@@ -23,10 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
-    Backend, Credentials, DeploymentId, Envelope, FileMount, HealthState, ImageRef as WireImage,
-    IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadinessProbe, RequestId, Scope,
-    ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport, VolumeMount, WireBackend,
-    PROTOCOL_VERSION,
+    Backend, Credentials, DeploymentId, Envelope, FileMount, HealthState, ImageIds,
+    ImageRef as WireImage, IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadinessProbe,
+    RequestId, Scope, ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport, VolumeMount,
+    WireBackend, PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
@@ -435,13 +435,23 @@ fn node_of(spec: &Spec) -> Option<&str> {
 
 /// Map one service to a version 1 spec, or name every field that has no mapping. `node` is the node registry
 /// (`fastenv.registry`) every image is imported into and pulled from.
-pub fn map_workload(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec, Vec<String>> {
-    map_as(w, tier, "services", node)
+pub fn map_workload(
+    w: &Workload,
+    tier: &str,
+    node: Option<&str>,
+    root: &Path,
+) -> Result<WireSpec, Vec<String>> {
+    map_as(w, tier, "services", node, root)
 }
 
 /// Map one job to a version 1 spec. A job is a provider service expected to exit 0 by itself within
 /// `timeout_secs`, which is also its provider deadline.
-pub fn map_job(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec, Vec<String>> {
+pub fn map_job(
+    w: &Workload,
+    tier: &str,
+    node: Option<&str>,
+    root: &Path,
+) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
     if w.skip_if_exists.is_some() {
         no.push(format!(
@@ -449,7 +459,7 @@ pub fn map_job(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec,
             w.name
         ));
     }
-    match map_as(w, tier, "jobs", node) {
+    match map_as(w, tier, "jobs", node, root) {
         Ok(mut spec) if no.is_empty() => {
             spec.limits.wall_clock_secs = Some(w.timeout_secs);
             // `volumes_of` names the service this job writes the volumes for (`hand_overs` checks it
@@ -502,6 +512,7 @@ fn map_as(
     tier: &str,
     section: &str,
     node: Option<&str>,
+    root: &Path,
 ) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
     let files = secret_files(w, section, &mut no);
@@ -513,12 +524,15 @@ fn map_as(
             "a native layout is imported into the node registry, and fastenv.registry names none",
         );
     }
-    if w.user.is_some() {
-        refuse(
-            "user",
-            "the native provider chooses the identity from the profile. Drop user and name the profile whose identity the workload needs (deploy.md, \"Native replacements\")",
-        );
-    }
+    // The identity the job runs as, when the spec names a user of its image. fastenv maps it to its own host
+    // identity (`ImageIds`), so it grants nothing on the host.
+    let user = match image_ids(w, node, root) {
+        Ok(found) => found,
+        Err(why) => {
+            refuse("user", &why);
+            None
+        }
+    };
     if !w.ports.is_empty() {
         refuse("ports", "port confinement is a legacy unprivileged-tier field; use ingress and egress endpoints");
     }
@@ -739,7 +753,91 @@ fn map_as(
         files,
         readiness,
         incarnation_env: None,
+        user,
     })
+}
+
+/// The uid and gid of the user `w` names, from its image's own `/etc/passwd`, or `None` when it names none. The
+/// image is read from its `layout`, else from the first that holds it of the image store `<root>/images`, the
+/// node registry and its own registry. Nothing is written, and every blob is checked against its digest.
+fn image_ids(w: &Workload, node: Option<&str>, root: &Path) -> Result<Option<ImageIds>, String> {
+    use melt_runtime::{image_passwd, passwd_user, ImageSource, Registry, Trust};
+    let Some(user) = &w.user else {
+        return Ok(None);
+    };
+    let image = melt_runtime::ImageRef::parse(&w.image).map_err(|e| e.to_string())?;
+    let digest = image.digest();
+    let read = || -> Result<_, String> {
+        if let Some(dir) = &w.layout {
+            return image_passwd(ImageSource::Layout(dir), digest).map_err(|e| e.to_string());
+        }
+        if let Ok(found) = image_passwd(ImageSource::Layout(&root.join("images")), digest) {
+            return Ok(found);
+        }
+        let (Some(host), Some(repository)) = (image.registry(), image.repository()) else {
+            return Err(format!(
+                "{} names no registry, and the spec gives no layout",
+                w.image
+            ));
+        };
+        let from = |registry: Result<Registry, melt_runtime::Error>| {
+            registry
+                .and_then(|r| image_passwd(ImageSource::Registry(&r, repository), digest))
+                .map_err(|e| e.to_string())
+        };
+        if let Some(n) = node.filter(|n| *n != host) {
+            if let Ok(found) = from(Registry::new(n, Trust::PlainHttp)) {
+                return Ok(found);
+            }
+        }
+        if node == Some(host) {
+            from(Registry::new(host, Trust::PlainHttp))
+        } else {
+            from(Registry::new(
+                host,
+                Trust::Authority(crate::deploy::system_roots()?),
+            ))
+        }
+    };
+    let passwd = read().map_err(|e| {
+        format!("cannot read the image's /etc/passwd to resolve user {user:?}: {e}")
+    })?;
+    let (uid, gid) = passwd_user(passwd.as_deref().map(Vec::as_slice), user)?;
+    Ok(Some(ImageIds { uid, gid }))
+}
+
+/// Pull each upstream image a `user` is resolved from into the image store, unless the node registry holds it,
+/// so the lookup and the import after it download it once. A failed pull is left to the lookup, which reports it.
+fn fetch_user_images(spec: &Spec) {
+    let node = node_of(spec);
+    for w in spec.jobs.iter().chain(&spec.services) {
+        if w.user.is_none() || w.layout.is_some() {
+            continue;
+        }
+        let Ok(image) = melt_runtime::ImageRef::parse(&w.image) else {
+            continue;
+        };
+        let (Some(host), Some(repository)) = (image.registry(), image.repository()) else {
+            continue;
+        };
+        let held = node.is_some_and(|n| {
+            n == host
+                || melt_runtime::Registry::new(n, melt_runtime::Trust::PlainHttp)
+                    .and_then(|r| r.has_manifest(repository, image.digest()))
+                    .unwrap_or(false)
+        });
+        if held {
+            continue;
+        }
+        let Ok(roots) = crate::deploy::system_roots() else {
+            continue;
+        };
+        let _ = melt_runtime::ImageStore::open(spec.root.join("images")).and_then(|store| {
+            let upstream =
+                melt_runtime::Registry::new(host, melt_runtime::Trust::Authority(roots))?;
+            store.pull(&upstream, &image)
+        });
+    }
 }
 
 /// A workload's broker database entries as read-only provider volume mounts (feature
@@ -1015,7 +1113,7 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     let mut jobs = Vec::new();
     let node = node_of(spec);
     for w in &spec.jobs {
-        match map_job(w, &tier, node) {
+        match map_job(w, &tier, node, &spec.root) {
             Ok(s) => jobs.push(DesiredJob {
                 name: w.name.clone(),
                 spec: s,
@@ -1038,7 +1136,7 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     };
     let mut services = Vec::new();
     for w in &spec.services {
-        match map_workload(w, &tier, node) {
+        match map_workload(w, &tier, node, &spec.root) {
             // A scaled service's replicas are started by the scheduler loop, never by the deployer.
             Ok(_) if w.native.scale.is_some() => {}
             Ok(s) => services.push(DesiredService {
@@ -1285,7 +1383,7 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
         }
         let mut leased = w.clone();
         leased.secrets.clear();
-        match map_workload(&leased, tier, node_of(spec)) {
+        match map_workload(&leased, tier, node_of(spec), &spec.root) {
             Ok(template) => {
                 let mut h = Sha256::new();
                 h.update(b"melt-scaled-service-fingerprint\n");
@@ -1706,7 +1804,7 @@ impl<'a> ProviderTools<'a> {
             .find(|w| w.name == snap.service)
             .ok_or_else(|| format!("snapshot: service {} is not in the spec", snap.service))?;
         let tier = spec.tier.clone().unwrap_or_default();
-        let mapped = map_workload(w, &tier, node_of(spec)).map_err(|e| e.join("; "))?;
+        let mapped = map_workload(w, &tier, node_of(spec), &spec.root).map_err(|e| e.join("; "))?;
         // The brokers must be there before a tool runs: a broker volume of sockets only, each one listening.
         let not_ready = snapshot::native_broker_refusals(spec);
         if !not_ready.is_empty() {
@@ -2016,6 +2114,7 @@ fn keep_upstream_names(spec: &Spec, want: &mut Desired) {
 
 #[doc(hidden)]
 pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> {
+    fetch_user_images(spec);
     let mut want = match desired(spec) {
         Ok(d) => d,
         Err(rs) => {
@@ -2605,21 +2704,7 @@ mod tests {
     }
 
     #[test]
-    fn the_user_and_skip_if_exists_refusals_point_at_their_native_replacements() {
-        let s = Spec::parse(&text(
-            NATIVE_TOP,
-            "    profile: native-service\n    user: '1000:1000'\n",
-        ))
-        .unwrap();
-        let r = desired(&s).unwrap_err();
-        let user = r
-            .iter()
-            .find(|x| x.starts_with("services.web.user"))
-            .expect("user refused");
-        assert!(
-            user.contains("profile") && user.contains("Native replacements"),
-            "{user}"
-        );
+    fn the_skip_if_exists_refusal_points_at_its_native_replacement() {
         let jobs = format!(
             "{NATIVE_TOP}jobs:\n  - name: initdb\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/init]\n    profile: native-service\n    volumes: {{pgdata: /data}}\n    skip_if_exists: /data/PG_VERSION\n"
         );
@@ -2808,7 +2893,7 @@ mod tests {
         let (s, dir) = typical_with(|t| {
             t.replace(
                 "    entrypoint: [/usr/local/bin/postgres",
-                "    user: '70:70'\n    ports: [5433]\n    entrypoint: [/usr/local/bin/postgres",
+                "    ports: [5433]\n    entrypoint: [/usr/local/bin/postgres",
             )
             .replace(
                 "    after: [postgres]\n",
@@ -2818,7 +2903,6 @@ mod tests {
         });
         let r = desired(&s).unwrap_err();
         for want in [
-            "services.postgres.user",
             "services.postgres.ports",
             "jobs.seed.skip_if_exists",
             "jobs.seed.volumes.pgdata",
@@ -3361,16 +3445,16 @@ mod tests {
         let names: Vec<&str> = d.services.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, vec!["web"]);
         // A scaled service with a field the native provider cannot map is still refused by name.
-        let s = scaled("    scale: {max: 2}\n    user: '1000'\n");
+        let s = scaled("    scale: {max: 2}\n    ports: [8081]\n");
         assert!(desired(&s)
             .unwrap_err()
             .iter()
-            .any(|r| r.starts_with("services.render.user")));
+            .any(|r| r.starts_with("services.render.ports")));
         assert!(wire_configs(&s)
             .err()
             .unwrap()
             .iter()
-            .any(|r| r.starts_with("services.render.user")));
+            .any(|r| r.starts_with("services.render.ports")));
     }
 
     // ---- melt deploy stop on the native provider (feature melt-deploy-stop-ends-every-native-workload) ---------
@@ -3394,7 +3478,7 @@ mod tests {
         use melt_runtime::native_job_fixture::FixtureProvider as P;
         let wire = {
             let s = Spec::parse(&text(NATIVE_TOP, "    profile: native-service\n")).unwrap();
-            let mut w = map_workload(&s.services[0], "grant", None).expect("mapped");
+            let mut w = map_workload(&s.services[0], "grant", None, &s.root).expect("mapped");
             w.command = vec!["/task".into(), "hang".into()];
             w.readiness = None;
             w
@@ -3816,7 +3900,7 @@ mod tests {
     fn an_invalid_native_spec_exits_nonzero_naming_each_refusal() {
         let s = Served::new("invalid");
         // Mapping refusals: every unmappable field at once.
-        let bad = s.spec("    user: '1000'\n    network: host\n");
+        let bad = s.spec("    ports: [8081]\n    network: host\n");
         let r = plan(&bad, Reach::ReadOnly).unwrap();
         assert_eq!(r.code, 2, "{:?}", r.lines);
         let refused: Vec<&String> = r
@@ -3825,7 +3909,7 @@ mod tests {
             .filter(|l| l.starts_with("refused: "))
             .collect();
         assert!(
-            refused.iter().any(|l| l.contains("services.api.user")),
+            refused.iter().any(|l| l.contains("services.api.ports")),
             "{refused:?}"
         );
         assert!(
@@ -5089,6 +5173,141 @@ mod tests {
                     "{:?}",
                     r.lines
                 );
+            },
+        );
+    }
+
+    // ---- the image user (feature melt-native-first-initdb-guide-and-image-user) -----------------------------
+
+    const IMAGE_PASSWD: &str =
+        "root:x:0:0:root:/root:/bin/sh\npostgres:x:999:998::/var/lib/postgresql:/bin/bash\n";
+
+    /// A two-platform image whose host layer holds `IMAGE_PASSWD`.
+    fn passwd_image() -> UpstreamImage {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_size(IMAGE_PASSWD.len() as u64);
+        b.append_data(&mut h, "etc/passwd", IMAGE_PASSWD.as_bytes())
+            .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &b.into_inner().unwrap()).unwrap();
+        two_platform_image(&[gz.finish().unwrap()])
+    }
+
+    /// `image` as an OCI layout directory, and a native spec of one initdb job and one service that run it from
+    /// there. No fastenv socket exists, so a deploy that gets as far as the provider says so.
+    fn user_spec(tag: &str, job_extra: &str, service_extra: &str) -> (Spec, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("melt-user-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let blobs = dir.join("layout/blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+        let image = passwd_image();
+        for (digest, bytes) in &image.blobs {
+            fs::write(blobs.join(digest.trim_start_matches("sha256:")), bytes).unwrap();
+        }
+        fs::write(dir.join("pw"), "x").unwrap();
+        let d = dir.display();
+        let workload = format!(
+            "    image: registry.example/db:1@{}\n    layout: {d}/layout\n    entrypoint: [/initdb]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 64}}\n",
+            image.index
+        );
+        let text = format!(
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fe.sock, token_file: {d}/fe.token, deployment: shop, registry: 'http://127.0.0.1:9'}}\nruntime:\n  root: {d}/root\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n{workload}    volumes_of: db\n    volumes: {{pgdata: /data}}\n    secrets: {{pw: {d}/pw}}\n{job_extra}services:\n  - name: db\n{workload}    after: [initdb]\n    volumes: {{pgdata: /data}}\n    health: {{kind: tcp, port: 5432}}\n{service_extra}"
+        );
+        (Spec::parse(&text).unwrap(), dir)
+    }
+
+    #[test]
+    fn a_native_user_is_resolved_in_the_image_and_sent_as_its_uid_and_gid() {
+        // By name and by uid, on a job and a service that own volumes and secrets: the legacy numeric rule is
+        // not the native one.
+        let (spec, dir) = user_spec("ok", "    user: postgres\n", "    user: '999'\n");
+        let d = desired(&spec).unwrap();
+        let want = Some(ImageIds { uid: 999, gid: 998 });
+        assert_eq!(d.jobs[0].spec.user, want);
+        assert_eq!(d.services[0].spec.user, want);
+        // A workload that names no user is sent none.
+        let (plain, other) = user_spec("none", "", "");
+        let d = desired(&plain).unwrap();
+        assert_eq!((d.jobs[0].spec.user, d.services[0].spec.user), (None, None));
+        let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(other));
+    }
+
+    #[test]
+    fn an_unknown_user_is_refused_at_preflight_by_name_with_nothing_changed() {
+        for (tag, user, why) in [
+            ("name", "nosuch", "unknown user \"nosuch\""),
+            ("uid", "'4242'", "unknown user \"4242\""),
+            ("root", "root", "user \"root\" is refused"),
+            ("group", "'999:998'", "without a group"),
+        ] {
+            let (spec, dir) = user_spec(tag, &format!("    user: {user}\n"), "");
+            // No fastenv socket exists: a refusal here is before the deploy reaches the provider.
+            for report in [
+                deploy(&spec).unwrap(),
+                plan(&spec, Reach::ReadOnly).unwrap(),
+            ] {
+                assert_eq!(report.code, 2, "{:?}", report.lines);
+                assert!(
+                    report
+                        .lines
+                        .iter()
+                        .any(|l| l.starts_with("refused: jobs.initdb.user: ") && l.contains(why)),
+                    "{why}: {:?}",
+                    report.lines
+                );
+                assert_eq!(report.lines.last().unwrap(), "nothing was changed");
+            }
+            assert!(!dir.join("root/native").exists(), "a record was written");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_user_of_an_upstream_image_is_resolved_from_one_download_and_none_on_a_redeploy() {
+        with_ssl_cert_file(
+            "a_user_of_an_upstream_image_is_resolved_from_one_download_and_none_on_a_redeploy",
+            |ca| {
+                let mut run = UpstreamRun::new("imageuser", ca);
+                let image = passwd_image();
+                run.upstream
+                    .blobs
+                    .lock()
+                    .unwrap()
+                    .extend(image.blobs.clone());
+                let db = run
+                    .spec
+                    .services
+                    .iter_mut()
+                    .find(|w| w.name == "db")
+                    .unwrap();
+                db.image = format!(
+                    "{}/library/postgres:16@{}",
+                    run.upstream.host(),
+                    image.index
+                );
+                db.user = Some("postgres".into());
+                // The plan reads the image from its registry and writes nothing.
+                let planned = plan(&run.spec, Reach::ReadOnly).unwrap();
+                assert_eq!(planned.code, 0, "{:?}", planned.lines);
+                assert!(!run.spec.root.join("images").exists(), "the plan wrote");
+                run.upstream.log.lock().unwrap().clear();
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 0, "{:?}", r.lines);
+                let wire = run.n.provider.spec_json("db").unwrap();
+                assert_eq!(wire["user"], serde_json::json!({"uid": 999, "gid": 998}));
+                // The lookup and the import share one download of each blob.
+                let asked = run.upstream.log.lock().unwrap().clone();
+                for d in &image.host {
+                    let n = asked.iter().filter(|l| l.contains(d.as_str())).count();
+                    assert_eq!(n, 1, "{d}: {asked:?}");
+                }
+                run.upstream.log.lock().unwrap().clear();
+                let r = deploy(&run.spec).unwrap();
+                assert_eq!(r.code, 0, "{:?}", r.lines);
+                let asked = run.upstream.log.lock().unwrap().clone();
+                assert!(asked.is_empty(), "{asked:?}");
             },
         );
     }

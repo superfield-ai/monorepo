@@ -1177,6 +1177,8 @@ impl Server {
             // The launch environment is delivered exactly where the job environment is
             // (`melt-initial-task-payload-at-launch`).
             launch_env: launcher.delivers_env(),
+            // An image identity is mapped exactly where the launcher says it maps one.
+            map_user: launcher.maps_user(),
         };
 
         let activation = match &cfg.activation {
@@ -4897,6 +4899,7 @@ fn job_delivery(
         env.extend(l.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     JobDelivery {
+        user: spec.user.map(|u| (u.uid, u.gid)),
         env,
         files: spec
             .files

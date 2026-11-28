@@ -161,6 +161,7 @@ fn spec(job_dir: &Path, mode: &str, wall_clock_secs: u64) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        user: None,
     }
 }
 

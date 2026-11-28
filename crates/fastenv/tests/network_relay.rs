@@ -950,6 +950,7 @@ fn spec(
             path: "/healthz".into(),
         })),
         incarnation_env: None,
+        user: None,
     }
 }
 

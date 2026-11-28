@@ -98,6 +98,7 @@ fn spec_of(name: &str) -> ServiceSpec {
         files: vec![],
         readiness: Some(probe),
         incarnation_env: None,
+        user: None,
     }
 }
 

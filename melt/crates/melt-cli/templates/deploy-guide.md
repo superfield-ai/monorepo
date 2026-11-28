@@ -49,7 +49,7 @@ Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt
 
    CCSD takes the import only from its administrator. It refuses anyone else and names their UID. A second import of the same path is refused by name and changes nothing. Add `--replace` only when you mean to replace the password, and then change it in Postgres too.
 
-3. Write the CCSD policy and apply it with `ccsd-ctl`. Put the store ID CCSD printed in place of `STORE_ID`, and your UID (`id -u`) in place of each `OPERATOR_UID`. The policy has three rules. `melt-db` lets the workloads' UID reach `/melt/db/postgres` and `/melt/db/app_rw` through a broker. `melt-admin` lets you reach `/melt/db/postgres` through a broker, for the health check and `melt init-host`. Both are at tier 1, to the upstream `127.0.0.1:5432`, for sessions of at most 60 seconds. `melt-db-bootstrap` lets you have a SCRAM-SHA-256 verifier of `/melt/db/postgres`, for `initdb`, and never the password. CCSD takes the policy only from its administrator.
+3. Write the CCSD policy and apply it with `ccsd-ctl`. Put the store ID CCSD printed in place of `STORE_ID`, and your UID (`id -u`) in place of each `OPERATOR_UID`. The policy has three rules. `melt-db` lets the workloads' UID reach `/melt/db/postgres` and `/melt/db/app_rw` through a broker. `melt-admin` lets you reach `/melt/db/postgres` through a broker, for the health check and `melt init-host`, and lets `melt deploy` prepare the session of `initdb`. Both are at tier 1, for sessions of at most 60 seconds. `melt-db` is limited to the upstream `127.0.0.1:5432`. `melt-admin` names no destination, because the session of `initdb` names none. CCSD applies every rule that matches a request, so a `destinations` list in any rule that matches your UID on `/melt/db/postgres` refuses `initdb` with `Policy(MissingValue)`. `melt-db-bootstrap` lets you have a SCRAM-SHA-256 verifier of `/melt/db/postgres`, for `initdb`, and never the password. CCSD takes the policy only from its administrator.
 
    ```sh
    cat > /var/lib/ccsd/__NAME__/policy.json <<'EOF'
@@ -79,7 +79,6 @@ Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt
          "tiers": [1],
          "max_local_lifetime_secs": 60,
          "scopes": ["connect"],
-         "destinations": ["127.0.0.1:5432"],
          "delivery_modes": ["ccsd-proxy"]
        },
        {

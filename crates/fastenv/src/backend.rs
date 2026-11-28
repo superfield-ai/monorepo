@@ -299,6 +299,20 @@ pub struct ServiceSpec {
     /// unset, so a spec that does not ask has the digest it always had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation_env: Option<String>,
+    /// The non-zero image identity the job runs as. The provider maps it to its own host identity, a range
+    /// of one (`fastenv-ns --map-user`), so the job holds no more on the host than any other job. Admitted
+    /// only when the provider declares `Capabilities::map_user`. Absent from the encoding when unset, so a
+    /// spec that names none has the digest it always had, and runs as the provider's host identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<ImageIds>,
+}
+
+/// The numeric identity of [`ServiceSpec::user`]. Neither part may be zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageIds {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// An environment variable name a job may be handed: `[A-Z_][A-Z0-9_]*`, at
@@ -783,6 +797,11 @@ pub struct Capabilities {
     /// when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_env: bool,
+    /// The provider runs a job as the non-root image identity a spec names in `user`. A provider that does
+    /// not say so is asked for nothing, and a spec that asks is refused by name (`map-user`). Omitted from
+    /// the encoding when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map_user: bool,
 }
 
 /// The most bytes one `launch_env` value may hold. Linux caps one environment string (`NAME=value`) at 128 KiB
@@ -955,6 +974,28 @@ impl Capabilities {
                         self.provider
                     ),
                     Some("incarnation-env"),
+                ));
+            }
+        }
+        if let Some(user) = spec.user {
+            if user.uid == 0 || user.gid == 0 {
+                return Err(Refusal::new(
+                    "user",
+                    &format!(
+                        "{}:{} names root, and no job runs as root inside its user namespace",
+                        user.uid, user.gid
+                    ),
+                    Some("user:root"),
+                ));
+            }
+            if !self.map_user {
+                return Err(Refusal::new(
+                    "user",
+                    &format!(
+                        "{} cannot run a job as an image identity, so user {}:{} cannot be applied",
+                        self.provider, user.uid, user.gid
+                    ),
+                    Some("map-user"),
                 ));
             }
         }
@@ -2284,6 +2325,7 @@ fn sample_spec(tier: &str, profile: &str, mode: &str, egress: &[&str]) -> Servic
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        user: None,
     }
 }
 

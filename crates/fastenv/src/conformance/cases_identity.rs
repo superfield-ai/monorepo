@@ -136,6 +136,7 @@ fn job_spec(ctx: &Ctx, image: ImageRef) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        user: None,
     }
 }
 

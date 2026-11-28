@@ -72,11 +72,17 @@ pub(crate) trait BlobSource {
     fn blob(&self, digest: &Digest) -> Result<Box<dyn Read + '_>>;
 }
 
-struct LayoutSource {
+pub(crate) struct LayoutSource {
     dir: PathBuf,
 }
 
 impl LayoutSource {
+    pub(crate) fn new(dir: &Path) -> LayoutSource {
+        LayoutSource {
+            dir: dir.to_path_buf(),
+        }
+    }
+
     fn open(&self, digest: &Digest) -> Result<Box<dyn Read + '_>> {
         let p = self.dir.join("blobs/sha256").join(digest.hex());
         match File::open(&p) {
@@ -371,7 +377,7 @@ pub(crate) fn descriptor_digest(d: &Descriptor) -> Result<Digest> {
     Ok(Digest::parse(d.digest().as_ref())?)
 }
 
-fn layers_of(manifest: &ImageManifest) -> Result<Vec<Layer>> {
+pub(crate) fn layers_of(manifest: &ImageManifest) -> Result<Vec<Layer>> {
     manifest
         .layers()
         .iter()

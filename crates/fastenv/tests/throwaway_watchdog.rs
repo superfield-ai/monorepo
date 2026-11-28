@@ -160,6 +160,7 @@ fn timed_spec(wall_clock_secs: u64) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        user: None,
     }
 }
 

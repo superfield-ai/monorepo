@@ -161,6 +161,7 @@ fn caps() -> Capabilities {
         incarnation_env: true,
         incarnation_root_pid: false,
         launch_env: false,
+        map_user: false,
     }
 }
 
@@ -486,6 +487,7 @@ impl Env {
                     files: vec![],
                     readiness: None,
                     incarnation_env: None,
+                    user: None,
                 },
                 orphans: policy,
                 stop_grace_secs: 1,
