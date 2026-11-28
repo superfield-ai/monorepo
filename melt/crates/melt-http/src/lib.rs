@@ -26,6 +26,7 @@ mod middleware;
 mod multipart;
 mod proxy;
 mod router;
+mod send;
 mod server;
 mod tls;
 mod token;
@@ -66,8 +67,9 @@ pub use router::{RouteListing, Router};
 #[doc(hidden)]
 pub use server::Defeat;
 pub use server::{
-    Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
-    DEFAULT_LINGER_BYTES, DEFAULT_LINGER_TIMEOUT, DEFAULT_MAX_PENDING_HANDSHAKES,
+    Server, ServerError, DEFAULT_H2_SEND_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_LINGER_BYTES, DEFAULT_LINGER_TIMEOUT,
+    DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_SEND_TIMEOUT,
 };
 pub use tls::{TlsConfig, TlsError};
 pub use token::{

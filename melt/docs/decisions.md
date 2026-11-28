@@ -1552,3 +1552,27 @@ Choice: on the native provider `melt deploy stop` ends the scheduler process, ev
 - Nothing is removed at the provider. A removed name cannot be created again, and the next deploy must start every name again.
 Alternatives: the stop command stopping replicas with its own token (refused: it does not see them); running the scheduler and the deploy as one principal (refused: a principal has one enrolled process); removing each incarnation at the provider (refused: a redeploy is then refused `already-exists`).
 Not proven: no protected runner. Evidence tier: advisory.
+
+## 2026-11-27: the send timeout buys the socket clock and keeps the stream clock
+
+Status: engineering choice inside the strategy, for feature `melt-http-send-timeout-and-zero-copy-body`. It changes no direction. The design is [design/http.md](design/http.md), "Stalled sends".
+Reason: a client that stops reading held its connection and its response body for good, so a few signed-in callers could hold every download slot. hyper has no write timeout. Separately, the wrapper that shares a connection with the linger hid vectored writes, so hyper copied every HTTP/1.1 body frame.
+Choice:
+- Buy `tokio-io-timeout` for the clock on a blocked write. Step 5 of "Buy versus build".
+- Wrap it where it is wrong for this use, as step 5 says. Under it, melt-http offers the bytes to the kernel before a write counts as blocked, through `socket2`. Without this, a slow reader that has not drained a third of the send buffer is cut off.
+- Build the HTTP/2 stream clock in melt-http: a body wrapper and the executor hyper runs each stream on. Step 5 finds no import: hyper and `h2` offer no timeout on a stream's send, and a clock on the socket never sees one stalled stream.
+- Defaults: 30 seconds on the socket, 180 seconds for an HTTP/2 stream. Zero turns each off.
+Alternatives: only a socket clock (refused: an HTTP/2 client stops one stream and no write blocks); closing the whole HTTP/2 connection for one stalled stream (refused: a proxy shares a connection between callers); a minimum send rate (not asked for, and it needs a policy per app); `TCP_NOTSENT_LOWAT` or a smaller send buffer (refused: it tunes the kernel for every connection to fix how one flag is read).
+Consequence: every server now has both timeouts. An app whose clients read more slowly than [design/http.md](design/http.md), "The slowest rate each protocol allows", raises them or turns them off.
+Not proven: no run on a real slow network, only loopback.
+
+## 2026-11-28: a slow reader keeps its download, and the HTTP/2 prefix copy is accepted
+
+Status: owner decisions for feature `melt-http-send-timeout-and-zero-copy-body`. They change no direction.
+Choice:
+- The `h2` copy of the first 247 bytes of each DATA frame is accepted. `h2` is not patched. No whole body frame is copied, and memory for a streamed body does not double.
+- A default that needs about 100 KiB each second is refused, because it cuts off real slow links. At the defaults, an HTTP/2 client that reads at 25 KiB each second with a 6 MiB window completes a 100 MiB download.
+- `tokio-io-timeout` and `socket2` are accepted.
+Engineering choice inside those decisions: a second timeout, `h2_send_timeout`, 180 seconds. A 6 MiB window is updated after 3 MiB, which takes 123 seconds at 25 KiB each second, so 120 seconds is too short. The socket timeout stays 30 seconds, so a client that stops reading its socket is still cut off quickly.
+Alternatives: one 180-second timeout for both clocks (refused: it holds an HTTP/1.1 slot six times longer for no gain); counting bytes sent in place of window updates (refused: when the window is spent the server sends nothing, so no byte count moves).
+Consequence: a caller that stops reading one HTTP/2 stream holds its slot for 180 seconds.

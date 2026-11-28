@@ -38,6 +38,10 @@ base64 = { version = "0.23.1", optional = true }
 zeroize = { version = "1.9.0", optional = true }
 rustls ={ version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
+# The send path: `tokio-io-timeout` times a blocked socket write, and `socket2` offers the bytes to the kernel before a
+# write counts as blocked (melt/docs/decisions.md, 2026-11-27, the send timeout).
+socket2 = "0.6"
+tokio-io-timeout = "1.2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "1.26.1", features = ["v4"] }
@@ -55,7 +59,9 @@ melt-pg = { version = "0.1.0", path = "../melt-pg" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs"] }
+# The HTTP/2 client of the 25 KiB each second test in src/server.rs, which chooses when it grants room.
+h2 = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs", "test-util"] }
 
 # These tests drive the bearer or session middleware, so they need `auth`.
 [[test]]
