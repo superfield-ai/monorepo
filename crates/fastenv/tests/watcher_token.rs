@@ -36,6 +36,9 @@ use fastenv::watcher_token::{self, IssueRequest};
 use fastenv::wire_server::{self, fixture};
 use serde_json::{json, Value};
 
+#[path = "support/not_run.rs"]
+mod not_run;
+
 const WATCHER: &str = "ccsd-watcher";
 const ISSUER: [u8; 16] = [7; 16];
 const AUDIENCE: &str = "fastenv-dom";
@@ -397,6 +400,11 @@ fn an_unrecorded_principal_or_a_daemon_with_no_receipt_issuer_issues_nothing() {
     assert!(why.contains("ttl-invalid"), "{why}");
 }
 
+/// What a test needs that puts the job cgroup root at its own cgroup: the root `/` names no job root.
+const NEEDS_OWN_CGROUP: &str =
+    "the test process in a cgroup below the root: /proc/self/cgroup reads \
+     `0::/` here, as in a container with its own cgroup namespace";
+
 fn my_cgroup() -> String {
     let text = std::fs::read_to_string("/proc/self/cgroup").unwrap();
     text.lines()
@@ -410,6 +418,7 @@ fn a_workload_of_the_job_cgroup_root_neither_asks_for_nor_receives_a_token() {
     // The server's job root is the cgroup this test process runs in, so this process stands where a
     // workload of the daemon would.
     let mine = my_cgroup();
+    crate::not_run_without!(mine != "/", NEEDS_OWN_CGROUP);
     let r = rig("job", true, |c| c.reported_cgroup_root = mine.clone());
     let why = r
         .issue(std::process::id(), watcher_ops())
