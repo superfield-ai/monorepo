@@ -46,7 +46,8 @@ jobs:
     profile: native-service
     volumes: {pgdata: /var/lib/postgresql/data}
     run_once: true
-    scram_verifier: {ccsd_socket: /native-reference-root/ccsd.sock, path: /melt/db/postgres}
+    # The server the verifier is for: the brokers' upstream. The CCSD policy limits the administrator's rule to it.
+    scram_verifier: {ccsd_socket: /native-reference-root/ccsd.sock, path: /melt/db/postgres, destination: '127.0.0.1:5432'}
     timeout_secs: 240
     limits: {memory_mb: 512, pids: 128, cpu_millis: 1000, disk_mb: 2048}
   # The queue schema and its grants, as the administrator, through the administrator's own broker.

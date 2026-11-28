@@ -1440,6 +1440,9 @@ mod tests {
                 v.ccsd_socket,
                 std::path::Path::new("/var/lib/ccsd/demo/core.sock")
             );
+            // The verifier's session names the server the guide's brokers reach, which the guide's policy limits both
+            // of its session rules to.
+            assert_eq!(v.destination.as_deref(), Some("127.0.0.1:5432"));
             assert!(initdb.secrets.is_empty(), "{:?}", initdb.secrets);
             let postgres = &spec.services[0];
             let probe = format!("{:?}", postgres.health.as_ref().unwrap().probe);
@@ -1454,6 +1457,13 @@ mod tests {
         let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
         assert!(!text.contains("MELT_DB_PASSWORD_FILE"), "{text}");
         let guide = fs::read_to_string(root.join("docs/deploy.md")).unwrap();
+        assert_eq!(
+            guide
+                .matches("\"destinations\": [\"127.0.0.1:5432\"]")
+                .count(),
+            2,
+            "{guide}"
+        );
         assert!(guide.contains("--ccsd-socket"), "{guide}");
         assert!(guide.contains("ccsd-env-lower-security"), "{guide}");
         // The operator steps are commands (feature `ccsd-operator-cli`): the guide applies the policy with

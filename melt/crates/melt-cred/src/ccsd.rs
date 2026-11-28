@@ -111,6 +111,10 @@ pub struct SessionRequest {
     pub path: String,
     pub tier: u8,
     pub local_lifetime_secs: u64,
+    /// The `HOST:PORT` the session names as the one it is for, which CCSD checks against the `destinations` of every
+    /// rule that matches. CCSD compares the text exactly. `None` names none, and a matching rule that lists
+    /// destinations then refuses the session (`MissingValue`).
+    pub destination: Option<String>,
 }
 
 /// One connection to `ccsd`.
@@ -367,7 +371,7 @@ impl CcsdClient {
             local_lifetime_secs: s.local_lifetime_secs,
             upstream_lifetime_secs: None,
             scopes: Vec::new(),
-            destination: None,
+            destination: s.destination.clone(),
             // The daemon maps every value but `file` to `ccsd-proxy`: the session is the activation binding.
             delivery_mode: 2,
         })? {
@@ -700,6 +704,7 @@ mod tests {
             path: "/p".into(),
             tier: 1,
             local_lifetime_secs: 60,
+            destination: None,
         }
     }
 

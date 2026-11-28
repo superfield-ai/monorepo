@@ -422,7 +422,11 @@ impl Names {
                 &format!("registry: 'http://{}'", self.registry),
             );
         let mut v: Value = serde_saphyr::from_str(&text).expect("the checked-in spec parses");
-        v["pg_rotation"][0]["upstream"] = json!(format!("127.0.0.1:{}", self.pg));
+        let upstream = json!(format!("127.0.0.1:{}", self.pg));
+        v["pg_rotation"][0]["upstream"] = upstream.clone();
+        let initdb = &mut v["jobs"][0];
+        assert_eq!(initdb["name"], "initdb", "the first job of the spec");
+        initdb["scram_verifier"]["destination"] = upstream;
         for section in ["jobs", "services"] {
             for w in v[section].as_array_mut().into_iter().flatten() {
                 let image = w["image"].as_str().unwrap_or_default().to_owned();
@@ -1315,8 +1319,8 @@ fn ccsd_bin(name: &str) -> PathBuf {
 }
 
 /// The policy of "Operator order for a new host" (`deploy.md`, step 3), with one UID as every operator. CCSD applies
-/// every rule that matches a request, so no rule on the admin's path names a destination: the session of `initdb` names
-/// none. The `release` rule lets `melt deploy` have a SCRAM verifier of that path for `initdb`, never the password.
+/// every rule that matches a request. Both session rules are limited to the brokers' upstream, which the session of
+/// `initdb` names too, as the spec's `scram_verifier` destination. The `release` rule lets `melt deploy` have a SCRAM verifier of that path for `initdb`, never the password.
 fn policy_json(id: &[u8; 16], upstream: &str) -> String {
     let session = |id: &str, paths: Value| {
         json!({"id": id, "kind": "allow", "actions": ["authorize"], "uids": [me()], "paths": paths,
@@ -1328,11 +1332,13 @@ fn policy_json(id: &[u8; 16], upstream: &str) -> String {
         json!(["/melt/db/app_rw", "/melt/db/app_rw-rotation-admin"]),
     );
     app["destinations"] = json!([upstream]);
+    let mut admin = session("admin", json!([PG_ADMIN_PATH]));
+    admin["destinations"] = json!([upstream]);
     json!({"store_id": hex(id), "policy_epoch": 1, "roster_epoch": 1, "rules": [
         {"id": "rot", "kind": "allow", "actions": ["rotate"], "uids": [me()], "paths": ["/melt/db/app_rw"],
          "tiers": [1]},
         app,
-        session("admin", json!([PG_ADMIN_PATH])),
+        admin,
         {"id": "bootstrap", "kind": "allow", "actions": ["release"], "uids": [me()], "paths": [PG_ADMIN_PATH],
          "tiers": [1], "delivery_modes": ["scram-verifier"]},
     ]})
