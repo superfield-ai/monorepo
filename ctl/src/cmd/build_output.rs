@@ -5,6 +5,7 @@
 
 use crate::{CommandOutcome, Database};
 use clap::Subcommand;
+use forge_core::build_logs::{self, LOG_CAP_BYTES};
 use forge_core::build_output::{self, FeatureState, Outcome, OwnerRecord};
 use std::path::{Path, PathBuf};
 
@@ -99,7 +100,20 @@ fn describe(l: &build_output::Line) -> String {
 
 /// Release one feature's dirs and print the result. Used by `adopt-merged`.
 /// A missing ledger is not an error: nothing was registered.
-pub(crate) fn release_feature(db: &Database, feature: &str) {
+///
+/// Each dir's logs move to the feature's log directory first
+/// (`forge_core::build_logs`). That directory is printed, and a dated note on
+/// the handoff records it. A rerun after a refused save finds the logs there
+/// and still records them.
+pub(crate) fn release_feature(db: &mut Database, feature: &str, now: u64) {
+    let logs_root = forge_ci::log::node_root(db.config())
+        .join("logs")
+        .join("adopted");
+    release_dirs(db, feature, &logs_root);
+    record_logs(db, feature, &logs_root, now);
+}
+
+fn release_dirs(db: &Database, feature: &str, logs_root: &Path) {
     let Some(ledger) = default_ledger() else {
         return;
     };
@@ -107,7 +121,7 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
         eprintln!("  build output release skipped: HOME is not set, so there is no build root");
         return;
     };
-    match build_output::release(
+    match build_output::release_keeping(
         &ledger,
         &root,
         Some(feature),
@@ -115,6 +129,30 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
         &|id| state_of(db, id),
         &build_output::dir_in_use,
         false,
+        &|record, dir| {
+            let kept = build_logs::keep(dir, logs_root, &record.feature, LOG_CAP_BYTES)?;
+            println!(
+                "  build logs of {}: moved {} files ({} bytes) to {}",
+                dir.display(),
+                kept.files,
+                kept.bytes,
+                kept.dir.display()
+            );
+            for file in &kept.too_large {
+                println!(
+                    "  build logs: {} is larger than the {LOG_CAP_BYTES} byte cap and is not kept",
+                    file.display()
+                );
+            }
+            if !kept.dropped.is_empty() {
+                println!(
+                    "  build logs: dropped the {} oldest files to stay under the {LOG_CAP_BYTES} \
+                     byte cap",
+                    kept.dropped.len()
+                );
+            }
+            Ok(kept.bytes)
+        },
     ) {
         Ok(lines) => {
             for l in lines {
@@ -123,6 +161,31 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
         }
         Err(e) => eprintln!("  build output release skipped: {e}"),
     }
+}
+
+/// Note the feature's log directory on its handoff, once.
+fn record_logs(db: &mut Database, feature: &str, logs_root: &Path, now: u64) {
+    let Ok(dir) = build_logs::feature_dir(logs_root, feature) else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    let path = dir.display().to_string();
+    let Some(f) = db.get_feature_mut(feature) else {
+        return;
+    };
+    let (year, month, day) = forge_core::plan::schema::utc_year_month_day(now);
+    let note = format!(
+        "[{year:04}-{month:02}-{day:02} adopt-merged] Build logs of this node are kept in {path}"
+    );
+    if !f.agent_handoff.lines().any(|l| l.ends_with(&path)) {
+        if !f.agent_handoff.is_empty() {
+            f.agent_handoff.push_str("\n\n");
+        }
+        f.agent_handoff.push_str(&note);
+    }
+    println!("  build logs of {feature} are in {path}, noted on its handoff");
 }
 
 fn ledger_or_refuse(given: Option<PathBuf>) -> Result<PathBuf, CommandOutcome> {

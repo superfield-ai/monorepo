@@ -249,7 +249,7 @@ pub(super) fn execute(
                         ),
                         None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
                     }
-                    super::build_output::release_feature(db, &id);
+                    super::build_output::release_feature(db, &id, now);
                     // Only a new record is an admission: a repeat is
                     // `Unchanged` below and touches no audit. A contested
                     // feature or audit refuses the whole save, and the merge
