@@ -1309,8 +1309,8 @@ impl Server {
 
     /// Wait for every `stop` that is beginning on a job that reads `running`, so no read
     /// answers `running` for one between that stop's intent and its `Stopping` record. The gate of
-    /// an incarnation that has ended is dropped here once nothing holds it: whoever records an end
-    /// gives back what the job held under the same gate, so a reader of that end waits for it.
+    /// an incarnation that has ended is dropped here once nothing holds it: a recheck that records
+    /// an end gives back what the job held under the same gate, so a reader of that end waits for it.
     fn wait_for_beginning_stops(&self) {
         let running: Vec<Arc<Gate>> = {
             let mut gates = self.gates.lock().unwrap_or_else(|p| p.into_inner());
