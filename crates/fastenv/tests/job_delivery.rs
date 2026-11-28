@@ -103,6 +103,7 @@ fn run_delivered(defeat: Option<fastenv::launcher::ns_hold::DeliveryDefeat>) -> 
         .collect();
 
     let delivery = JobDelivery {
+        user: None,
         env: vec![
             ("GREETING".into(), "hello from the spec".into()),
             (
@@ -234,6 +235,9 @@ impl HoldLauncher for Recording {
     fn delivers_files(&self) -> bool {
         true
     }
+    fn maps_user(&self) -> bool {
+        true
+    }
     fn prepare_delivered(
         &self,
         argv: &[String],
@@ -317,6 +321,7 @@ fn spec() -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        image_user: None,
     }
 }
 
@@ -382,10 +387,13 @@ fn refusals_of_an_undelivering_server(r: &Rig) -> Vec<(String, Option<String>)> 
     with_files.files.push(file("/srv/secrets/db", Some(0o400)));
     let mut with_inc = spec();
     with_inc.incarnation_env = Some("MELT_INCARNATION_ID".into());
+    let mut with_user = spec();
+    with_user.image_user = Some(ImageIds { uid: 999, gid: 999 });
     vec![
         r.refused("env", 1, &with_env),
         r.refused("files", 2, &with_files),
         r.refused("inc", 3, &with_inc),
+        r.refused("user", 5, &with_user),
     ]
 }
 
@@ -395,6 +403,7 @@ fn refusals_of_an_undelivering_server(r: &Rig) -> Vec<(String, Option<String>)> 
 fn a_spec_whose_env_or_files_the_launcher_cannot_deliver_is_refused_by_name_with_no_side_effect() {
     let r = rig("refuse", false, wire_server::Defeat::None);
     assert!(!r.server.capabilities().incarnation_env);
+    assert!(!r.server.capabilities().map_user);
     let got = refusals_of_an_undelivering_server(&r);
     assert_eq!(
         got,
@@ -405,6 +414,7 @@ fn a_spec_whose_env_or_files_the_launcher_cannot_deliver_is_refused_by_name_with
                 "incarnation_env".to_owned(),
                 Some("incarnation-env".to_owned())
             ),
+            ("image_user".to_owned(), Some("map-user".to_owned())),
         ]
     );
     // A spec that sets neither is the ordinary path.
@@ -445,6 +455,8 @@ fn the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files(
     s.incarnation_env = Some("MELT_INCARNATION_ID".into());
     s.files.push(file("/srv/secrets/db", Some(0o440)));
     s.files.push(file("/srv/secrets/key", None));
+    s.image_user = Some(ImageIds { uid: 999, gid: 998 });
+    assert!(r.server.capabilities().map_user);
     assert_eq!(r.create("svc", 1, &s)["ok"], json!(true));
     let prepared = r.call("svc", 2, Some(1), json!({"op": "prepare"}));
     assert_eq!(prepared["ok"], json!(true), "{prepared}");
@@ -455,6 +467,7 @@ fn the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files(
     let got = r.recording.as_ref().unwrap().got.lock().unwrap().clone();
     assert_eq!(got.len(), 1);
     let d = &got[0];
+    assert_eq!(d.user, Some((999, 998)));
     assert!(d.env.contains(&("APP_MODE".into(), "prod".into())), "{d:?}");
     assert!(
         d.env.contains(&("MELT_INCARNATION_ID".into(), inc.clone())),
@@ -475,6 +488,23 @@ fn the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files(
             },
         ]
     );
+}
+
+/// A root identity is refused by name even where the launcher maps users, and a spec that names no user has
+/// the encoding and the digest it always had.
+#[test]
+fn a_root_user_is_refused_by_name_and_no_user_changes_no_byte() {
+    let r = rig("rootuser", true, wire_server::Defeat::None);
+    for (i, (uid, gid)) in [(0, 999), (999, 0)].into_iter().enumerate() {
+        let mut s = spec();
+        s.image_user = Some(ImageIds { uid, gid });
+        assert_eq!(
+            r.refused(&format!("root{i}"), 30 + i as u64, &s),
+            ("image_user".to_owned(), Some("user:root".to_owned()))
+        );
+    }
+    let text = serde_json::to_string(&spec()).unwrap();
+    assert!(!text.contains("image_user"), "{text}");
 }
 
 /// An entry no launcher can deliver as asked is refused by field before any side effect, even where

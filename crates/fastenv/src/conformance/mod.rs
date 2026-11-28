@@ -1168,5 +1168,6 @@ fn empty_caps() -> Capabilities {
         incarnation_env: false,
         incarnation_root_pid: false,
         launch_env: false,
+        map_user: false,
     }
 }

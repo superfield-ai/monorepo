@@ -7,6 +7,11 @@
 //! `merge-feature` records — and lets [`crate::recompute_status`] read
 //! `Merged` back from it. It never assigns a status itself.
 //!
+//! A feature with an open checklist item is not complete
+//! (`adopt-merged-respects-open-criteria`). Its commit is recorded as
+//! `pending_merge` instead, which derives `MergedPendingCriteria` until no
+//! item is open.
+//!
 //! Whether the commit is on trunk is a git question the caller answers
 //! (`git merge-base --is-ancestor <sha> <trunk>`) and passes in, so this
 //! module stays free of git and every refusal is testable on its own.
@@ -54,6 +59,11 @@ pub struct Adoption<'a> {
 pub enum AdoptRefusal {
     UnknownFeature,
     Wontfix,
+    /// The merge is recorded and the checklist is still open; only
+    /// `--replace` changes the commit.
+    AlreadyRecorded {
+        merge_commit: String,
+    },
     AlreadyDone {
         merge_commit: Option<String>,
     },
@@ -76,6 +86,7 @@ impl AdoptRefusal {
             AdoptRefusal::UnknownFeature => "unknown-feature",
             AdoptRefusal::Wontfix => "wontfix",
             AdoptRefusal::AlreadyDone { .. } => "already-done",
+            AdoptRefusal::AlreadyRecorded { .. } => "merge-already-recorded",
             AdoptRefusal::NotOnTrunk => "not-on-trunk",
             AdoptRefusal::BranchNotContained { .. } => "branch-not-contained",
             AdoptRefusal::ReplaceMismatch { .. } => "replace-mismatch",
@@ -106,15 +117,16 @@ pub fn adopt_merged(
     if f.status == FeatureStatus::Wontfix {
         return Err(AdoptRefusal::Wontfix);
     }
-    if f.merge_commit.as_deref() == Some(sha) && f.status == FeatureStatus::Merged {
+    let pending = f.status == FeatureStatus::MergedPendingCriteria;
+    if f.landed_commit() == Some(sha) && (pending || f.status == FeatureStatus::Merged) {
         return Ok(Adopted::Unchanged);
     }
     let replacing = match adoption.replaces {
-        Some(old) if f.merge_commit.as_deref() == Some(old) => true,
+        Some(old) if f.landed_commit() == Some(old) => true,
         Some(old) => {
             return Err(AdoptRefusal::ReplaceMismatch {
                 replaces: old.to_string(),
-                recorded: f.merge_commit.clone(),
+                recorded: f.landed_commit().map(str::to_string),
             })
         }
         None => false,
@@ -122,6 +134,11 @@ pub fn adopt_merged(
     if f.status.is_done() && !replacing {
         return Err(AdoptRefusal::AlreadyDone {
             merge_commit: f.merge_commit.clone(),
+        });
+    }
+    if pending && !replacing {
+        return Err(AdoptRefusal::AlreadyRecorded {
+            merge_commit: f.landed_commit().unwrap_or_default().to_string(),
         });
     }
     if !adoption.on_trunk {
@@ -135,7 +152,15 @@ pub fn adopt_merged(
         });
     }
     let f = db.features.get_mut(id).expect("checked above");
-    let previous = f.merge_commit.replace(sha.to_string());
+    // A complete feature stays complete when its commit is corrected. Any
+    // other one is held open by an open checklist item.
+    let hold = f.status != FeatureStatus::Merged && !f.open_checklist_items().is_empty();
+    let previous = f.landed_commit().map(str::to_string);
+    f.merge_commit = (!hold).then(|| sha.to_string());
+    f.pending_merge = hold.then(|| sha.to_string());
+    if hold {
+        f.materialize_legacy_group();
+    }
     if let Some(old) = previous.filter(|old| replacing && old != sha) {
         if !f.superseded_merge_commits.contains(&old) {
             f.superseded_merge_commits.push(old);
@@ -149,6 +174,8 @@ pub fn adopt_merged(
     }
     release_claim(f);
     recompute_status(f, now);
+    // Its merge is recorded: a speculative queue entry must not admit it again.
+    db.queue_remove(id);
     Ok(Adopted::Recorded)
 }
 

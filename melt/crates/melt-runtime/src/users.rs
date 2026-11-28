@@ -29,10 +29,10 @@ pub(crate) struct ExecUser {
     pub home: String,
 }
 
-struct PasswdEntry {
-    name: String,
-    uid: u32,
-    gid: u32,
+pub(crate) struct PasswdEntry {
+    pub(crate) name: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
     home: String,
 }
 
@@ -111,7 +111,7 @@ pub(crate) fn resolve(user: &str, layers_top_first: &[PathBuf]) -> Result<ExecUs
     })
 }
 
-fn parse_passwd(bytes: &[u8]) -> Vec<PasswdEntry> {
+pub(crate) fn parse_passwd(bytes: &[u8]) -> Vec<PasswdEntry> {
     String::from_utf8_lossy(bytes)
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))

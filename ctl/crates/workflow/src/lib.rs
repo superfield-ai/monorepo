@@ -1,4 +1,4 @@
-use forge_core::{recompute_status, Database, FeatureStatus};
+use forge_core::{recompute_status, Database};
 
 mod ci_cancel;
 mod command_walk;
@@ -140,6 +140,7 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
             f.merge_commit = Some(sha.clone());
             let old_status = f.status;
             let changed = recompute_status(f, now_secs());
+            let status = f.status;
             return Ok(format!(
                 "{}: branch '{}' gone; found '{}' in {} at {}{}",
                 feature_id,
@@ -148,7 +149,7 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
                 trunk,
                 &sha[..8],
                 if changed {
-                    format!(" status: {} -> {}", old_status, FeatureStatus::Merged)
+                    format!(" status: {} -> {}", old_status, status)
                 } else {
                     String::new()
                 }
@@ -167,7 +168,7 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
         // historical.
         let f = db.features.get_mut(feature_id).unwrap();
         let mut cleared = false;
-        if f.merge_commit.is_none() && f.branch_sha.is_some() {
+        if f.landed_commit().is_none() && f.branch_sha.is_some() {
             f.branch_sha = None;
             f.draft = false;
             f.mergeable = false;

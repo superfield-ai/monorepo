@@ -8,7 +8,8 @@
 //! builds the queue from them.
 //!
 //! 1. Filter: dependencies closed (`deps_closed`: feature dependencies,
-//!    external dependencies, barriers and group gates), not done, and not
+//!    external dependencies, barriers and group gates), not done, not merged
+//!    with checklist items still open (listed as left out), and not
 //!    held by a live claim of anyone but the caller. A feature forgectl's
 //!    spin guard flags (handed out three times running with no branch
 //!    movement) is left out too, off the same select history every forgectl
@@ -30,7 +31,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use forge_core::barrier::Gates;
-use forge_core::{Feature, FeatureScore, SelectRecord};
+use forge_core::{Feature, FeatureScore, FeatureStatus, SelectRecord};
 use serde::Serialize;
 
 /// The order note `workctl queue --json` prints, naming the comparator.
@@ -122,6 +123,18 @@ pub fn build(
     let mut left_out = Vec::new();
     for s in forge_core::scores(features, gates, now) {
         if !s.deps_closed {
+            continue;
+        }
+        if features
+            .get(&s.id)
+            .is_some_and(|f| f.status == FeatureStatus::MergedPendingCriteria)
+        {
+            left_out.push(LeftOut {
+                id: s.id,
+                reason: "merged with checklist items open: tick them to complete it \
+                         (`forgectl show-checklist <id>`)"
+                    .to_string(),
+            });
             continue;
         }
         if features.get(&s.id).is_some_and(is_host_run) {

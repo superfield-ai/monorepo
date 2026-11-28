@@ -177,6 +177,11 @@ struct Core {
 /// A daemon with a runtime whose policy is [`rules`]; with `watch`, its
 /// verifier watcher is the fastenv double.
 fn core(release: bool, watch: bool) -> Core {
+    core_with(Some(release), watch)
+}
+
+/// As [`core`], with no policy applied when `release` is `None`.
+fn core_with(release: Option<bool>, watch: bool) -> Core {
     let me = own_uid();
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("store");
@@ -185,15 +190,17 @@ fn core(release: bool, watch: bool) -> Core {
     cfg.admins = BTreeSet::from([me]);
     cfg.pg_providers = BTreeSet::from([PROVIDER.to_string()]);
     let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
-    let policy = Policy {
-        store_id: STORE,
-        policy_epoch: 1,
-        roster_epoch: 1,
-        mode: Mode::Development,
-        rules: rules(me, release),
-        sources: Default::default(),
-    };
-    rt.apply_policy(me, &policy.encode()).unwrap();
+    if let Some(release) = release {
+        let policy = Policy {
+            store_id: STORE,
+            policy_epoch: 1,
+            roster_epoch: 1,
+            mode: Mode::Development,
+            rules: rules(me, release),
+            sources: Default::default(),
+        };
+        rt.apply_policy(me, &policy.encode()).unwrap();
+    }
     rt.init_vault(me).unwrap();
     rt.import_secret(
         me,
@@ -282,17 +289,10 @@ fn call(socket: &Path, message: Message) -> Message {
     read_frame(&mut s).unwrap().message
 }
 
-/// fastenv's double prepares incarnation `n`; the workload prepares its
-/// session over the wire, as melt-cred's `session_prepare` sends it, and then
-/// sends type 75. Blocking: call it off the async workers.
-fn prepare_and_bind(socket: &Path, source: &Source, n: u8) -> (Message, [u8; 16]) {
-    let rec = record(n, source.now.load(Ordering::SeqCst));
-    source
-        .records
-        .lock()
-        .unwrap()
-        .insert(rec.incarnation_id, rec.clone());
-    let session = match call(
+/// The session prepare `melt deploy` sends for a `scram_verifier` job, as melt-cred's `session_prepare` writes
+/// it: tier 1, 60 seconds, no scope, no destination, `ccsd-proxy`.
+fn prepare(socket: &Path, rec: &PreparedRecord) -> Message {
+    call(
         socket,
         Message::SessionPrepare {
             service_id: rec.service_id,
@@ -309,7 +309,20 @@ fn prepare_and_bind(socket: &Path, source: &Source, n: u8) -> (Message, [u8; 16]
             destination: None,
             delivery_mode: DeliveryMode::CcsdProxy as u8,
         },
-    ) {
+    )
+}
+
+/// fastenv's double prepares incarnation `n`; the workload prepares its
+/// session over the wire, as melt-cred's `session_prepare` sends it, and then
+/// sends type 75. Blocking: call it off the async workers.
+fn prepare_and_bind(socket: &Path, source: &Source, n: u8) -> (Message, [u8; 16]) {
+    let rec = record(n, source.now.load(Ordering::SeqCst));
+    source
+        .records
+        .lock()
+        .unwrap()
+        .insert(rec.incarnation_id, rec.clone());
+    let session = match prepare(socket, &rec) {
         Message::SessionPrepared { session_id } => session_id,
         other => panic!("prepare: {other:?}"),
     };
@@ -399,4 +412,84 @@ async fn a_refused_release_presents_nothing_and_no_watcher_is_unavailable() {
     // Without a watcher the daemon serves no type 75.
     let c = core(true, false);
     assert_eq!(c.bind(2).await.0, Message::Error(ErrorCode::Unavailable));
+}
+
+// ---- the deploy guide's policy -------------------------------------------
+
+const GUIDE: &str = include_str!("../../../../melt/crates/melt-cli/templates/deploy-guide.md");
+
+/// The policy file step 3 of the guide `melt new` writes, byte for byte, with the two placeholders filled in as
+/// the step says: the store ID, and the operator's UID.
+fn guide_policy(uid: u32) -> String {
+    let (_, rest) = GUIDE
+        .split_once("policy.json <<'EOF'\n")
+        .expect("step 3 writes the policy file");
+    let (json, _) = rest.split_once("\n   EOF\n").expect("the heredoc ends");
+    assert_eq!(json.matches("STORE_ID").count(), 1, "{json}");
+    assert!(json.contains("OPERATOR_UID"), "{json}");
+    let store: String = STORE.iter().map(|b| format!("{b:02x}")).collect();
+    json.replace("STORE_ID", &store)
+        .replace("OPERATOR_UID", &uid.to_string())
+}
+
+/// Apply `policy` with the shipped `ccsd-ctl policy apply`, as the guide does.
+fn apply_with_ctl(c: &Core, policy: &str) {
+    let file = c.dir.path().join("policy.json");
+    std::fs::write(&file, policy).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        .arg("--socket")
+        .arg(&c.socket)
+        .args(["policy", "apply"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deploy_guides_policy_lets_an_initdb_job_with_scram_verifier_start() {
+    let c = core_with(None, true);
+    let (socket, source) = (c.socket.clone(), c.source.clone());
+    let policy = guide_policy(own_uid());
+    let reply = tokio::task::spawn_blocking(move || {
+        apply_with_ctl(&c, &policy);
+        // The session prepare, then the verifier's release at activation. `prepare_and_bind` panics when the
+        // prepare is refused.
+        (prepare_and_bind(&socket, &source, 1).0, c)
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.0, Message::ControlOk);
+    assert_eq!(reply.1.presented.lock().unwrap().len(), 1);
+}
+
+/// Defeat run: the guide as it was, with a destination on the admin rule, refuses the same session prepare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn defeat_run_a_destination_on_the_admin_rule_refuses_the_initdb_session() {
+    let c = core_with(None, false);
+    let policy = guide_policy(own_uid());
+    let at = policy
+        .find("\"id\": \"melt-admin\"")
+        .expect("the admin rule");
+    let (head, rule) = policy.split_at(at);
+    let rule = rule.replacen(
+        "\"delivery_modes\"",
+        "\"destinations\": [\"127.0.0.1:5432\"],\n         \"delivery_modes\"",
+        1,
+    );
+    let defeated = format!("{head}{rule}");
+    let reply = tokio::task::spawn_blocking(move || {
+        apply_with_ctl(&c, &defeated);
+        let now = c.source.now.load(Ordering::SeqCst);
+        prepare(&c.socket, &record(1, now))
+    })
+    .await
+    .unwrap();
+    match reply {
+        Message::RuntimeRefused { code, reason } => {
+            assert_eq!(code, 4, "{reason}");
+            assert!(reason.contains("MissingValue"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }

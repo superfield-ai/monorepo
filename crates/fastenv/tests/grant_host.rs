@@ -2129,6 +2129,7 @@ fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        image_user: None,
     };
     let result = |op: &fastenv::backend::Operation| match &op.state {
         OperationState::Succeeded { result } => result.clone(),

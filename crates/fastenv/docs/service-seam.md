@@ -269,6 +269,7 @@ the profile is unsupported.
 | `limits.disk_bytes`        | With a declared `hard` or `observed` capability                                                      | `observed` never claims a hard bound                                                                                                                                                                                                                                                                   |
 | `volumes[].before_service` | A service id of the job's deployment, on a writable mount of a bounded job                           | The setup-job volume hand-over ("The setup-job volume hand-over"). Absent from the encoding when unset                                                                                                                                                                                                 |
 | `incarnation_env`          | An environment name, `[A-Z_][A-Z0-9_]*`, not also set in `env`                                       | The provider hands the job the incarnation it allocated at `prepare` under this name. Admitted only with `Capabilities::incarnation_env`, else refused as `incarnation-env`. Absent from the encoding when unset, so older specs keep their digest. Feature `melt-native-provider-typical-app-profile` |
+| `image_user`               | `{image_uid, image_gid}`, both non-zero                                                              | The job runs as this identity ("An image identity"). Admitted only with `Capabilities::map_user`, else refused as `map-user`. A zero is refused as `user:root`. Absent from the encoding when unset, so older specs keep their digest. Feature `melt-native-first-initdb-guide-and-image-user`         |
 
 A request for a tier, profile, mode, field or protocol the provider has not
 proven is refused before side effects, naming the field, the reason and the
@@ -1984,11 +1985,23 @@ here, so the job policy is neither widened nor narrowed by this feature.
 
 **Identity mapping.** `launcher::mapping::resolve` decides before launch whether an image runs under the one
 mapping the grant gives: the invoking host uid and gid, a range of one. It returns the image identity inside and
-the host identity outside. fastenv-ns writes it with `--map-user UID:GID`. Nothing records it at `create` yet:
-that wiring belongs to `fastenv-seam-services`. fastenv-ns
+the host identity outside. fastenv-ns writes it with `--map-user UID:GID`. The version 1 server does not call
+`resolve`: it takes the numbers a spec names ("An image identity" below). fastenv-ns
 refuses a zero uid or gid at parse and again before the user namespace exists, so no job holds root inside it.
 Without `--map-user` it maps the invoking identity to itself, as the version 0 `exec` seam always has. The image
 refusals are in the matrix below.
+
+**An image identity.** A version 1 spec may name `image_user: {image_uid, image_gid}`. The provider does not read the image to
+find it: the caller resolves a name in the image (`melt/docs/design/deploy.md`, "The image user"). The server
+hands the pair to its launcher as `JobDelivery::user`, and `NsHold` passes it as `--map-user`. The mapping is
+still the one the grant gives, a range of one: the named identity inside the user namespace is the server's own
+host uid and gid outside it. So the job holds nothing more on the host, and files the server's uid owns show as
+the named identity inside. `Capabilities::map_user` is `HoldLauncher::maps_user()`, which `NsHold` answers from
+the installed launcher's `map-user` feature. The image conditions of `launcher::mapping::resolve` are not applied
+on this path. A file an image layer gives another owner is, in the expanded tree, the server uid's, as every
+file of that tree is. The socket grant gate still refuses `user`, `uid`, `gid` and every other key that
+chooses a host account (`host-account-unauthorized`), anywhere in a request. The identity here is the image's
+side of the mapping, and its keys say so: no request chooses the host side.
 
 **Prepare barrier.** `fastenv-ns run --barrier` holds the job after every layer is installed: the namespaces, the
 read-only root, no_new_privs, the capability drop, Landlock and the seccomp filter. The job writes `prepared` on

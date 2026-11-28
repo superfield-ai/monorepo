@@ -147,6 +147,7 @@ fn feature(id: &str) -> crate::types::Feature {
         test_surfaces: Vec::new(),
         branch_sha: Some(SHA.to_string()),
         merge_commit: None,
+        pending_merge: None,
         draft: false,
         mergeable: false,
         branch_behind: false,

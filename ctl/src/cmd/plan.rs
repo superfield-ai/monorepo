@@ -105,6 +105,7 @@ fn state_mark(state: forge_core::ReadyState) -> &'static str {
         forge_core::ReadyState::Claimed => "=",
         forge_core::ReadyState::Spinning => "~",
         forge_core::ReadyState::Blocked => ".",
+        forge_core::ReadyState::PendingCriteria => "?",
     }
 }
 
@@ -125,6 +126,9 @@ fn show_row_line(row: &forge_core::FeatureRow) -> String {
     }
     if let Some(why) = &row.conflict {
         line.push_str(&format!("  conflict: {why}"));
+    }
+    if !row.open_items.is_empty() {
+        line.push_str(&format!("  open: {}", row.open_items.join(", ")));
     }
     line
 }
@@ -1124,6 +1128,7 @@ pub(super) fn execute(
                         "features_spinning": view.counts.spinning,
                         "features_blocked": view.counts.blocked,
                         "features_done": view.counts.done,
+                        "features_pending_criteria": view.counts.pending_criteria,
                         "features_total": db.features.len(),
                         "features_archived": archived,
                         "groups_total": db.groups.len(),
@@ -1160,8 +1165,18 @@ pub(super) fn execute(
 
             let c = &view.counts;
             println!(
-                "SHOW \u{2014} {} feature(s): {} ready, {} unblocked but claimed, {} blocked, {} spinning, {} done",
-                c.total, c.ready, c.claimed, c.blocked, c.spinning, c.done
+                "SHOW \u{2014} {} feature(s): {} ready, {} unblocked but claimed, {} blocked, {} spinning, {} done{}",
+                c.total,
+                c.ready,
+                c.claimed,
+                c.blocked,
+                c.spinning,
+                c.done,
+                if c.pending_criteria > 0 {
+                    format!(", {} merged with criteria open", c.pending_criteria)
+                } else {
+                    String::new()
+                }
             );
             let mut active: Vec<String> = Vec::new();
             for (on, name) in [
@@ -1230,6 +1245,21 @@ pub(super) fn execute(
                     held.len()
                 );
                 for r in held {
+                    println!("  {}", show_row_line(r));
+                }
+            }
+            let pending: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.state == forge_core::ReadyState::PendingCriteria)
+                .collect();
+            if !pending.is_empty() {
+                println!();
+                println!(
+                    "MERGED, CRITERIA OPEN ({}), tick the open items to complete",
+                    pending.len()
+                );
+                for r in pending {
                     println!("  {}", show_row_line(r));
                 }
             }

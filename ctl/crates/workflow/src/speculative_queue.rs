@@ -334,6 +334,16 @@ pub fn reconcile_queue(db: &mut Database, dir: Option<&str>) -> Vec<String> {
 
         if landed {
             let commit = entry.speculative_commit.unwrap();
+            // A merge recorded with criteria open completes only through its
+            // checklist: drop the stale entry and leave the feature as it is.
+            if db
+                .features
+                .get(&entry.feature_id)
+                .is_some_and(|f| f.pending_merge.is_some())
+            {
+                db.merge_queue.remove(i);
+                continue;
+            }
             if let Some(f) = db.features.get_mut(&entry.feature_id) {
                 f.status = FeatureStatus::Merged;
                 f.merge_commit = Some(commit);
@@ -359,6 +369,17 @@ pub fn promote_queued_feature(
         .queue_entry(feature_id)
         .ok_or_else(|| format!("{}: not in speculative merge queue", feature_id))?
         .clone();
+
+    if db
+        .features
+        .get(feature_id)
+        .is_some_and(|f| f.pending_merge.is_some())
+    {
+        return Err(format!(
+            "{}: NOT ready — merged-pending-criteria",
+            feature_id
+        ));
+    }
 
     let speculative_commit = entry.speculative_commit.as_ref().ok_or_else(|| {
         format!(

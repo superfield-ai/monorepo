@@ -16,6 +16,8 @@ The plan is not a single opaque database file. It lives in a **plan repo** — a
 
 Every plan file stamps a `format_version` — `PLAN_FORMAT_VERSION` (currently `6`, in `crates/core/src/plan/schema.rs`, whose doc comment keeps the history), a **per-file** version distinct from the old whole-database `SCHEMA_VERSION`. A file at the current version reads with the current reader; an older one (or one with the key absent) reads with the ancestor shape and upgrades forward; a newer one still loads with the current reader — unknown keys ignored, missing keys defaulted — but is not eligible to be rewritten by this build until it knows the new shape. A version bump therefore never refuses to load, which is the specific failure this replaces: `SCHEMA_VERSION` (`crates/core/src/db_header.rs`) still exists, but now names only the `export`/`import` JSON envelope version (see [Schema versioning](#schema-versioning) below) — nothing on disk carries it, and it gates nothing on the load path.
 
+A feature file that carries `pending_merge` is written at version 7 (`PENDING_MERGE_FORMAT_VERSION`), and no other file is. See [A merge with open criteria](#a-merge-with-open-criteria). So a store with no feature in that state stays writable by a build that predates it. While one is there, such a build reads the store, reads that feature as not done (it can list it as ready), and refuses every save, claims and syncs included (checked against the 0.23.0 build of 28 November 2026). Its plan merge driver is the one exception, read from the code: when both sides of a plan merge changed that file, it rewrites it at version 6 and drops `pending_merge`. The feature then reads as not merged, and `adopt-merged` records it again.
+
 Version 6 removed keys rather than adding one (`forgectl-same-group-parallel-by-default`, owner decisions of 12 November 2026 in [decisions.md](decisions.md)): feature files lose the parallel-safe flag and the parallel-group name, and group files lose the group's parallel flag, its serialization reason and its parallel groups. [decisions.md](decisions.md) names each key and quotes every stored value before it went. A v5 file upgrades on load through the ancestor readers, which no longer name those keys, and the next save writes it without them. The asymmetry runs the other way for an older build: forgectl 0.20.0 reads two of the removed keys as required, so it reads every v6 file as newer and unreadable and skips it. It refuses to save while such a file is present, so nothing is lost, but it sees an empty plan. Every node moves to a v6 build in one step.
 
 ## Write Lock
@@ -284,6 +286,7 @@ Where a Migrate or Contract step must wait for another, that is a `depends_on` e
 ```
 proposed -> specced -> in-progress -> coded -> qa -> merged
                                            \-> wontfix
+            adopt-merged with open items -> merged-pending-criteria -> merged
 ```
 
 `merged` and `wontfix` are terminal, reachable from any non-terminal state, and are the only statuses ever hand-set — `merged` by `merge-feature`, `wontfix` by `set-status <id> wontfix` (the *only* status `set-status` still accepts; every other target is rejected with a pointer at what to run instead). A feature is "done" when status is `merged` or `wontfix`.
@@ -294,6 +297,19 @@ in, in the same commit as the transition that caused it. The move is a pure
 move: the same id, the same schema, and the same bytes plus the two keys that
 record *that* it happened (`outcome` and `completed_at`). `reopen <id>` is the
 inverse for `wontfix`, and it gives back the file it started with.
+
+#### A merge with open criteria
+
+`adopt-merged-respects-open-criteria`. A criterion can be one that only runs after the merge, such as three passes on `main`. So `adopt-merged` on a feature with any pending item in its [checklist](#checklists), the acceptance criteria included, records the commit and does not complete the feature. It names the open items. Acceptance criteria count as open until their items are ticked, also when the feature added a group of its own and has no `legacy-acceptance-criteria` group. Adoption stores that group so the items show.
+
+- **The record.** The commit goes into the feature file as `pending_merge`, and `merge_commit` stays empty. It is in the plan file, not in `derived.json`, so losing the cache loses nothing.
+- **The state.** Status is `merged-pending-criteria`. It is not done. Dependents stay blocked, its group and barriers stay incomplete, and its file stays in `features/`.
+- **No selector offers it.** `next`, `show --ready`, the selection commands and `workctl queue` leave it out, because there is nothing to build. `show` lists it under `MERGED, CRITERIA OPEN` with its open items, and `show-feature` prints the recorded commit. `claim <id>` still takes it by name. `check-merge-ready` answers `merged-pending-criteria`.
+- **Completion.** `complete-checklist-item` on the last open item moves the commit to `merge_commit`, sets `merged`, releases the claim, archives the file and releases the build folders. `dag::recompute_status` applies the same rule on every load.
+- **No other way out.** `set-criteria` with no criterion is refused on such a feature. Adoption drops its speculative queue entry, and the queue neither promotes nor reconciles it.
+- **Correcting it.** The same commit again changes nothing. Another commit is refused as `merge-already-recorded` unless `--replace` names the recorded one. `set-status <id> wontfix` still applies.
+- **Flake audits** move at adoption, when the commit is on trunk: a repair's skip is lifted then, so its criteria can run the test.
+- **A feature already `merged`** stays merged, with or without open items.
 
 #### Completion facts on client surfaces
 
@@ -621,7 +637,7 @@ A group's own completion is derived, never a stored flag: `is_complete` holds wh
 
 **Migration from `acceptance_criteria`.** A feature whose `checklist` has never been touched — every plan written before this feature existed, and every feature nobody has run a checklist command against since — reads its `acceptance_criteria` as a single synthesized `unordered` group instead: one pending item per criterion, in order, with the criterion's full text preserved verbatim as the item's text, under the fixed id `legacy-acceptance-criteria`. This is computed on demand by `Feature::effective_checklist` (what `show-feature`, `show-checklist` and the dashboard export all read) and is **not** written back to the plan file merely by loading and re-saving it — an idle load-then-save of an old plan stays byte-identical, so upgrading to this feature does not rewrite every feature file that happens to have acceptance criteria. The synthesized group is materialized into the real, persisted `checklist` the first time a checklist command actually acts on it — e.g. `complete-checklist-item <id> legacy-acceptance-criteria legacy-1` — which is already a real, save-worthy mutation. No criterion text is ever lost or reworded by this migration, and no item is ever fabricated as already complete.
 
-**The boundary with merge-readiness.** Checklist completion is a record of an agent's or operator's own account of its progress. It is never consulted by `check-merge-ready`, `sync-*`, or `dag::recompute_status`: merge-readiness continues to come only from real git/CI/review facts (branch linked, CI green, review passed, not behind trunk) exactly as it always has. Completing every item in every checklist group does not make a feature merge-ready, and does not change its derived `status`. (`acceptance_criteria` being *non-empty* is still one of `check-merge-ready`'s existing reasons — `acceptance-criteria-empty` — because that is a fact about whether the spec says anything at all, not about checklist completion; this feature does not touch that check.)
+**The boundary with merge-readiness.** Checklist completion is a record of an agent's or operator's own account of its progress. It never makes a branch ready to merge: `check-merge-ready` does not consult it, and neither does anything `sync-*` or `dag::recompute_status` derives before a merge. The one use is after a merge: a merge recorded with items open completes when none is left (see [A merge with open criteria](#a-merge-with-open-criteria)). Merge-readiness continues to come only from real git/CI/review facts (branch linked, CI green, review passed, not behind trunk) exactly as it always has. Completing every item in every checklist group does not make a feature merge-ready, and does not change its derived `status`. (`acceptance_criteria` being *non-empty* is still one of `check-merge-ready`'s existing reasons — `acceptance-criteria-empty` — because that is a fact about whether the spec says anything at all, not about checklist completion; this feature does not touch that check.)
 
 **CLI.** `add-checklist-group`/`add-checklist-item` reshape the spec, like `set-criteria`. `complete-checklist-item`/`reopen-checklist-item`/`set-checklist-evidence` record progress against obligations that already exist. None of them is gated — see [Capabilities](#capabilities) above. `show-checklist` is a read-only query, ungated like `show-feature`.
 
@@ -696,7 +712,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 
 ### Build output folders and their logs
 
-A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build-output register <id> <dir>` and freed by `adopt-merged` or `build-output release`, only for a merged or wontfix feature, only when no process has a file open under it, and never by age. The path guards and the ledger are `crates/core/src/build_output.rs`.
+A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build-output register <id> <dir>` and freed by `adopt-merged`, by the `complete-checklist-item` that completes an adopted merge, or by `build-output release`, only for a merged or wontfix feature, only when no process has a file open under it, and never by age. The path guards and the ledger are `crates/core/src/build_output.rs`.
 
 **`adopt-merged` keeps the logs** (`adopt-merged-keeps-build-logs`, `crates/core/src/build_logs.rs`). Right before it deletes a folder, it moves the folder's logs to `<state_dir>/<repo>/logs/adopted/<feature>/<folder name>/`, keeping each relative path. `<state_dir>` is the `state_dir` key, by default `$XDG_STATE_HOME/forgectl`.
 
@@ -714,7 +730,7 @@ Owner decision, 31 October 2026 (`forgectl-unified-show-and-next`): "we should j
 
 The reason: ten read subcommands disagreed about what was ready. `status-summary` counted with `Database::ready_features`, which ignores claims, while `show-plan` and `show-ready` used claim-aware orderings. On 31 October 2026 one plan read three ready and zero ready in the same minute, and the dashboard's "up next" was empty while three unblocked features sat claimed.
 
-- **One definition of ready.** `forge_core::view` (`crates/core/src/view.rs`) owns it: not done, dependencies closed, group dependencies clear, barriers complete, no live claim held by another caller, not spinning (the spin guard). Every unblocked feature is in exactly one `ReadyState`: `ready`, `claimed` (unblocked, held by someone else), `spinning`, or `blocked`; or `done`. `show --ready --include-claimed` is the explicit wider variant, and it is a superset by construction.
+- **One definition of ready.** `forge_core::view` (`crates/core/src/view.rs`) owns it: not done, dependencies closed, group dependencies clear, barriers complete, no live claim held by another caller, not spinning (the spin guard). Every unblocked feature is in exactly one `ReadyState`: `ready`, `claimed` (unblocked, held by someone else), `spinning`, or `blocked`; or `done`; or `pending-criteria` ([a merge with open criteria](#a-merge-with-open-criteria)). `show --ready --include-claimed` is the explicit wider variant, and it is a superset by construction.
 - **`show` and `next` call the same functions.** `show` calls `view::show_view`, `next` calls `view::next_n`, and both draw their ready set from `view::ready_ids`. `next` is `dag::select_batch_with_skips` with `max_speculative = N - 1`, the rule `select-batch` always used. The header counts of `show` are computed from the rows it prints (`ViewCounts::of`). The coherence tests in `crates/core/src/dag_tests/view.rs` prove, over generated plans, that `next` is a subset of `show --ready`, that counts equal rows, and that the include-claimed set is a superset.
 - **Filters compose by intersection.** `--ready --unclaimed`, `--claimed --blocked`. With none set, `show` lists the incomplete work. `--completed`, `--all` or a done `--status` lift the done filter.
 - **`show --full` is the whole report, and `show-plan` is exactly that.** `show --full` (no filters, `--json` allowed) prints what `show-plan` always printed: counts, `NEXT`, `READY NOW` with the wave width, the new `UNBLOCKED BUT CLAIMED` list, `STACKABLE`, the tree with group paths and archive markers, open flake audits, scheduled and tag-triggered runs, `RELEASE DUE` and the command loop. `show-plan` prints the deprecation note on stderr and then calls the same function (`full_report` in `src/cmd/plan.rs`), so the two are byte-identical (`show_plan_is_show_full_plus_the_alias_note`). The shape of the `READY NOW`, `NEXT` and tree lines is kept because tests and older scripts parse it. Their content comes from `view::ready_ids` and `view::next_n`: `NEXT` is the first row of `next -n 1` (`the_next_line_of_show_plan_is_the_first_row_of_next`). JSON features and groups are now sorted by id so two runs print the same bytes.
@@ -769,6 +785,7 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | Reason code | Meaning |
 |-------------|---------|
 | `already-done` | Status is `merged` or `wontfix` (short-circuits) |
+| `merged-pending-criteria` | The merge is recorded and checklist items are open (short-circuits) |
 | `branch-has-no-commits` | `draft == true` (branch has no commits of its own yet) |
 | `acceptance-criteria-empty` | `acceptance_criteria` is empty |
 | `branch-behind` | `branch_behind == true` (feature branch is behind main) |

@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ci]
+# `tests/scram_verifier_activation.rs` embeds the deploy guide `melt new` writes and applies its policy.
+scans = ["melt/crates/melt-cli/templates/deploy-guide.md"]
+
 [[bin]]
 name = "ccsd"
 path = "src/bin/ccsd.rs"

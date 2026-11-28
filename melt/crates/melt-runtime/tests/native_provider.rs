@@ -115,6 +115,7 @@ impl Fake {
             incarnation_env: false,
             incarnation_root_pid: false,
             launch_env: false,
+            map_user: false,
         };
         if self.typical {
             c.profiles.push("native-worker".into());
@@ -461,6 +462,7 @@ fn wire_spec(digest_char: char, volume: bool) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        image_user: None,
     }
 }
 

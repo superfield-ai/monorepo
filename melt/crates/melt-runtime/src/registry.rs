@@ -182,9 +182,18 @@ fn parse_challenge(s: &str) -> Vec<(String, String)> {
     out
 }
 
-struct RegistrySource<'a> {
+pub(crate) struct RegistrySource<'a> {
     registry: &'a Registry,
     repository: &'a str,
+}
+
+impl<'a> RegistrySource<'a> {
+    pub(crate) fn new(registry: &'a Registry, repository: &'a str) -> RegistrySource<'a> {
+        RegistrySource {
+            registry,
+            repository,
+        }
+    }
 }
 
 impl BlobSource for RegistrySource<'_> {

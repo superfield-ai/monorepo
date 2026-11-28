@@ -610,7 +610,7 @@ fn typical_app_profile(
     Consumer {
         id: "melt-typical-app-profile".into(),
         what: "a backend-only Melt app on `provider: fastenv`: api, scheduled worker, Postgres, secrets, seed job".into(),
-        user: "the provider chooses the identity; `user` is refused".into(),
+        user: "the provider's host identity, shown in the job as the image user a spec names".into(),
         image: "digest-pinned, pulled by the provider".into(),
         mounts: "image root, a writable Postgres volume, secrets as files under /run/secrets".into(),
         network: "private; declared egress, ingress and health endpoints".into(),
@@ -778,6 +778,7 @@ mod tests {
         Capabilities {
             incarnation_root_pid: false,
             launch_env: false,
+            map_user: false,
             provider: "test".into(),
             backend_version: 1,
             protocol_versions: vec![fastenv::backend::PROTOCOL_VERSION],
