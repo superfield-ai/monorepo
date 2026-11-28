@@ -1,24 +1,33 @@
 //! The reference api (feature `melt-native-reference-app-grant-host-e2e`, `melt/docs/design/deploy.md`).
 //!
-//! `api migrate` is a job: as the admin role, through its own CCSD broker, it applies the queue schema and grants
-//! the application's group role. `api serve` is the service: HTTP on `REF_HTTP_ADDR` and the Melt queue API over
-//! mutual-TLS QUIC on `REF_QUIC_ADDR`, reaching Postgres through its broker. No password is read anywhere.
+//! `api migrate` is a job: as the admin role, through its own CCSD broker, it applies the queue schema and the audit
+//! log, and grants the application's group role. `api serve` is the service: HTTP on `REF_HTTP_ADDR` and the Melt
+//! queue API over mutual-TLS QUIC on `REF_QUIC_ADDR`, reaching Postgres through its broker. No password is read
+//! anywhere.
+//!
+//! The service also sweeps the queue every `REF_SWEEP_SECS` seconds (default 5), so a task whose replica died goes
+//! to another one once its claim expires. Each reset is audited first. `GET /healthz` asks the database on every
+//! call, so it answers 503 as soon as the database is out of reach.
 //!
 //! The queue API also serves the app op `reference.followup`: a worker that holds a live claim asks it, over QUIC,
 //! to enqueue one more task. `GET /tasks/<id>` of the first task then names the follow-up.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use melt_core::Config;
+use melt_cred::kms::Kms;
+use melt_data::audit::AuditLog;
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::api::{AppOpCall, ControllerBinding, WorkerApiHandler, WorkerApiServer};
-use melt_queue::{NewTask, Queue};
+use melt_queue::{NewTask, Queue, QueueError};
 use melt_quic::{Identity, Trust};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +38,9 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The app op a worker calls on a live claim to enqueue one more task.
 const FOLLOWUP_OP: &str = "reference.followup";
 
+/// The longest `/healthz` waits for the database: for a connection, and then for each read from it.
+const HEALTH_WAIT: Duration = Duration::from_secs(3);
+
 /// Each task whose worker asked for a follow-up, with the follow-up's id.
 type FollowUps = Arc<Mutex<HashMap<String, String>>>;
 
@@ -36,13 +48,17 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-/// The statements `migrate` runs after the queue schema, for the group role `group` (already quoted).
+/// The statements `migrate` runs after the schemas, for the group role `group` (already quoted). The application may
+/// only add to the audit log: it cannot read, change or remove a row.
 fn grant_sql(group: &str) -> Vec<String> {
     vec![
         format!("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {group}"),
         format!("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {group}"),
         format!("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {group}"),
         format!("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO {group}"),
+        // After the grant on all tables, which covered the audit log too.
+        format!("REVOKE ALL ON audit_log FROM {group}"),
+        format!("GRANT INSERT ON audit_log TO {group}"),
     ]
 }
 
@@ -60,15 +76,16 @@ fn migrate(env: &Config) -> Result<(), String> {
         .to_string();
     let quoted =
         melt_pg::escape::quote_ident(&group).map_err(|e| format!("REF_APP_GROUP: {e:?}"))?;
-    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let until = Instant::now() + Duration::from_secs(60);
     let mut conn: Connection = loop {
         match Connection::connect(&opts) {
             Ok(c) => break c,
-            Err(e) if std::time::Instant::now() >= until => return Err(format!("connect: {e}")),
+            Err(e) if Instant::now() >= until => return Err(format!("connect: {e}")),
             Err(_) => std::thread::sleep(Duration::from_secs(1)),
         }
     };
     melt_queue::apply(&mut conn).map_err(|e| format!("apply: {e}"))?;
+    melt_data::audit::apply_audit(&mut conn).map_err(|e| format!("apply the audit log: {e}"))?;
     for sql in grant_sql(&quoted) {
         conn.batch_execute(&sql)
             .map_err(|e| format!("{sql}: {e}"))?;
@@ -162,7 +179,7 @@ struct State {
     pool: Pool,
     queue: Arc<Queue>,
     agent_type: String,
-    ready: AtomicBool,
+    health: Pool,
     follow_ups: FollowUps,
 }
 
@@ -181,17 +198,34 @@ fn follow_up(queue: &Queue, agent_type: &str, seen: &FollowUps, call: &AppOpCall
             }
             (200, json!({"id": e.id}))
         }
-        Err(e) => (500, json!({"error": e.to_string()})),
+        Err(e) => (refusal_status(&e), json!({"error": e.to_string()})),
     }
+}
+
+/// The status an app op answers for a queue error. The worker asks again after a 503, the database's trouble, and
+/// gives up on a 400, which the same request would get again.
+fn refusal_status(e: &QueueError) -> u16 {
+    match e {
+        QueueError::Pg(_) => 503,
+        _ => 400,
+    }
+}
+
+/// Whether the database answers a query now. A pooled connection that lost its server fails the query and is
+/// dropped, so the next call connects again.
+fn database_answers(pool: &Pool) -> bool {
+    pool.get(HEALTH_WAIT)
+        .and_then(|mut c| c.query("select 1", &[]))
+        .is_ok()
 }
 
 fn route(s: &State, r: &Request) -> (u16, String) {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/healthz") => {
-            if s.ready.load(Ordering::SeqCst) {
+            if database_answers(&s.health) {
                 (200, "ok\n".into())
             } else {
-                (503, "not ready\n".into())
+                (503, "the database does not answer\n".into())
             }
         }
         ("POST", "/tasks") => {
@@ -276,8 +310,8 @@ fn serve_conn(s: &State, mut c: TcpStream) {
 
 // ---- serve ----------------------------------------------------------------------------------------------
 
-fn read(path: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The SHA-256 of the first certificate in a PEM, lowercase hex: the fingerprint melt-quic reports for a peer.
@@ -298,19 +332,75 @@ fn pem_fingerprint(pem: &[u8]) -> Result<String, String> {
         .collect())
 }
 
-fn serve(env: &Config) -> Result<(), String> {
-    let key = read("/run/secrets/session_key")?;
-    if key.iter().all(|b| b.is_ascii_whitespace()) {
-        return Err("/run/secrets/session_key is empty".into());
+/// The key of the audit log's sealed text, from the session key. The sweep's entries seal nothing. An app that
+/// records a justification keeps a key of its own and rotates it (`melt/docs/design/data.md`).
+fn audit_key(session_key: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"native-reference/audit/v1\0");
+    h.update(session_key);
+    h.finalize().into()
+}
+
+/// `REF_SWEEP_SECS`: how often the service returns expired claims to the queue. 5 seconds by default.
+fn sweep_every(env: &Config) -> Result<Duration, String> {
+    match env.require("REF_SWEEP_SECS") {
+        Err(_) => Ok(Duration::from_secs(5)),
+        Ok(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=3600).contains(&n) => Ok(Duration::from_secs(n)),
+            _ => Err("REF_SWEEP_SECS must be a whole number from 1 to 3600".into()),
+        },
     }
-    let identity = Identity::from_pem(
-        &read("/run/secrets/api_cert")?,
-        &read("/run/secrets/api_key")?,
-    )
-    .map_err(|e| format!("api identity: {e}"))?;
-    let trust =
-        Trust::from_ca_pem(&read("/run/secrets/ca_cert")?).map_err(|e| format!("ca_cert: {e}"))?;
-    let controller = pem_fingerprint(&read("/run/secrets/controller_cert")?)?;
+}
+
+/// Return expired claims to the queue every `every`, until `stop`. A sweep that fails, such as with the database out
+/// of reach, resets nothing it could not audit and is tried again at the next turn.
+fn sweep_loop(queue: &Queue, audit: &AuditLog, every: Duration, stop: &AtomicBool) {
+    let mut last: Option<Instant> = None;
+    while !stop.load(Ordering::SeqCst) {
+        if last.is_none_or(|t| t.elapsed() >= every) {
+            last = Some(Instant::now());
+            match queue.sweep(audit) {
+                Ok(r) if r.requeued + r.dead > 0 => println!(
+                    "api: sweep: {} expired claim(s) requeued, {} dead",
+                    r.requeued, r.dead
+                ),
+                Ok(_) => {}
+                Err(e) => eprintln!("api: sweep: {e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A started service: the HTTP and queue API addresses it listens on. Dropping it stops its threads.
+struct Running {
+    http: SocketAddr,
+    quic: SocketAddr,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    _server: WorkerApiServer,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Start the service with the mounted secrets in `secrets`.
+fn start(env: &Config, secrets: &Path) -> Result<Running, String> {
+    let secret = |name: &str| read(&secrets.join(name));
+    let key = secret("session_key")?;
+    if key.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(format!("{}/session_key is empty", secrets.display()));
+    }
+    let identity = Identity::from_pem(&secret("api_cert")?, &secret("api_key")?)
+        .map_err(|e| format!("api identity: {e}"))?;
+    let trust = Trust::from_ca_pem(&secret("ca_cert")?).map_err(|e| format!("ca_cert: {e}"))?;
+    let controller = pem_fingerprint(&secret("controller_cert")?)?;
     let tenant = env.require("REF_TENANT").unwrap_or("reference").to_string();
     let agent_type = env
         .require("REF_AGENT_TYPE")
@@ -326,7 +416,14 @@ fn serve(env: &Config) -> Result<(), String> {
         .unwrap_or("127.0.0.1:8080")
         .to_string();
 
+    let every = sweep_every(env)?;
     let pool = Pool::new(options(env)?, 4);
+    let audit = AuditLog::new(
+        Pool::new(options(env)?, 1),
+        Arc::new(Kms::new(vec![(1, audit_key(&key))]).map_err(|e| format!("audit key: {e}"))?),
+    );
+    let mut health = options(env)?;
+    health.timeout = Some(HEALTH_WAIT);
     let queue = Arc::new(Queue::new(pool.clone()));
     let handler = WorkerApiHandler::new(Arc::clone(&queue));
     handler.enroll_controller(controller, ControllerBinding { tenant });
@@ -347,40 +444,45 @@ fn serve(env: &Config) -> Result<(), String> {
         .map_err(|e| format!("bind the queue API: {e}"))?;
     let state = Arc::new(State {
         pool,
-        queue,
+        queue: Arc::clone(&queue),
         agent_type,
-        ready: AtomicBool::new(false),
+        health: Pool::new(health, 2),
         follow_ups,
     });
     let listener = TcpListener::bind(&http).map_err(|e| format!("bind {http}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    println!(
-        "api: listening http={} quic={}",
-        listener.local_addr().map_err(|e| e.to_string())?,
-        server.local_addr()
-    );
-    // Ready once one pooled connection has worked, so /healthz means the broker answers.
-    let probe = Arc::clone(&state);
-    std::thread::spawn(move || {
-        while !STOP.load(Ordering::SeqCst) {
-            if probe.pool.get(Duration::from_secs(5)).is_ok() {
-                probe.ready.store(true, Ordering::SeqCst);
-                return;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let sweeper = std::thread::spawn(move || sweep_loop(&queue, &audit, every, &stopped));
+    let stopped = Arc::clone(&stop);
+    let accept = std::thread::spawn(move || {
+        while !stopped.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((c, _)) => {
+                    let _ = c.set_nonblocking(false);
+                    let s = Arc::clone(&state);
+                    std::thread::spawn(move || serve_conn(&s, c));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
-            std::thread::sleep(Duration::from_secs(1));
         }
     });
+    Ok(Running {
+        http: address,
+        quic: server.local_addr(),
+        stop,
+        threads: vec![sweeper, accept],
+        _server: server,
+    })
+}
+
+fn serve(env: &Config) -> Result<(), String> {
+    let api = start(env, Path::new("/run/secrets"))?;
+    println!("api: listening http={} quic={}", api.http, api.quic);
     while !STOP.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((c, _)) => {
-                let _ = c.set_nonblocking(false);
-                let s = Arc::clone(&state);
-                std::thread::spawn(move || serve_conn(&s, c));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    drop(server);
     Ok(())
 }
 
@@ -403,8 +505,18 @@ fn main() {
 }
 
 #[cfg(test)]
+mod testkit;
+
+#[cfg(test)]
 mod tests {
+    use super::testkit::{until, Db, Pki};
     use super::*;
+    use melt_worker::{
+        ActivityReport, Api, Lifecycle, Outcome, QuicControllerClient, QuicWorkerApi, Shutdown,
+        Task, Worker, WorkerConfig, WorkerIdentity, WorkerScope,
+    };
+    use std::io::ErrorKind;
+    use std::sync::atomic::AtomicU8;
 
     #[test]
     fn a_complete_request_parses_and_a_partial_one_waits() {
@@ -453,10 +565,12 @@ mod tests {
     #[test]
     fn migrate_grants_the_group() {
         let sql = grant_sql("\"app_rw_grp\"");
-        assert_eq!(sql.len(), 4);
-        assert!(sql.iter().all(|s| s.ends_with("TO \"app_rw_grp\"")));
+        assert_eq!(sql.len(), 6);
+        assert!(sql.iter().all(|s| s.ends_with(" \"app_rw_grp\"")));
         assert!(sql[0].starts_with("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES"));
         assert!(sql[1].contains("ALL SEQUENCES"));
+        assert!(sql[4].starts_with("REVOKE ALL ON audit_log"));
+        assert!(sql[5].starts_with("GRANT INSERT ON audit_log"));
     }
 
     #[test]
@@ -474,5 +588,301 @@ mod tests {
     fn statuses_have_reasons() {
         assert_eq!(reason(200), "OK");
         assert_eq!(reason(503), "Service Unavailable");
+    }
+
+    #[test]
+    fn only_the_databases_trouble_is_answered_as_temporary() {
+        let gone = QueueError::Pg(melt_pg::PgError::Protocol("gone".into()));
+        assert_eq!(refusal_status(&gone), 503);
+        assert_eq!(refusal_status(&QueueError::Invalid("bad".into())), 400);
+        assert_eq!(reason(400), "Bad Request");
+    }
+
+    // ---- the running service, on a real Postgres --------------------------------------------------------
+
+    /// A directory of mounted secrets, removed on drop.
+    struct Secrets {
+        dir: std::path::PathBuf,
+        /// The controller whose certificate is mounted: `(certificate PEM, key PEM)`.
+        controller: (String, String),
+    }
+
+    impl Secrets {
+        fn new(pki: &Pki) -> Secrets {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("nr-api-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (api_cert, api_key) = pki.issue("api");
+            let controller = pki.issue("controller");
+            for (name, text) in [
+                ("session_key", "0123456789abcdef"),
+                ("api_cert", &api_cert),
+                ("api_key", &api_key),
+                ("ca_cert", &pki.ca_pem),
+                ("controller_cert", &controller.0),
+            ] {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+            Secrets { dir, controller }
+        }
+    }
+
+    impl Drop for Secrets {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const APP: &str = "app_rw";
+
+    /// A database `api migrate` has run on, with the application's login in the group it grants.
+    fn migrated() -> Db {
+        let db = Db::start();
+        db.pg
+            .psql(&format!(
+                "create role app_rw_grp nologin; create role {APP} login password 'pw' in role app_rw_grp"
+            ))
+            .unwrap();
+        migrate(&db.admin()).unwrap();
+        db
+    }
+
+    /// `api serve` as the application's login, reaching the database through loopback port `port`.
+    fn served(db: &Db, secrets: &Secrets, port: u16) -> Running {
+        let env = db.env(
+            APP,
+            "pw",
+            port,
+            &[
+                ("REF_HTTP_ADDR", "127.0.0.1:0"),
+                ("REF_QUIC_ADDR", "127.0.0.1:0"),
+                ("REF_SWEEP_SECS", "1"),
+            ],
+        );
+        start(&env, &secrets.dir).unwrap()
+    }
+
+    fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut text = String::new();
+        c.read_to_string(&mut text).unwrap();
+        let status = text.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, text.split_once("\r\n\r\n").unwrap().1.to_owned())
+    }
+
+    /// A replica the controller enrolled, connected over mutual-TLS QUIC.
+    fn replica(
+        api: &Running,
+        pki: &Pki,
+        controller: &QuicControllerClient,
+        id: &str,
+    ) -> Arc<QuicWorkerApi> {
+        let identity = pki.identity(id);
+        let scope = WorkerScope {
+            tenant: "reference".into(),
+            agent_type: "worker".into(),
+            worker_id: id.into(),
+            incarnation: format!("{id}-1"),
+        };
+        controller
+            .enroll_worker(&scope, &identity.fingerprint())
+            .unwrap();
+        Arc::new(
+            QuicWorkerApi::connect(api.quic, "api.internal", &identity, &pki.trust(), scope)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn an_expired_claim_is_requeued_by_the_api_and_completed_by_another_replica() {
+        let db = migrated();
+        let pki = Pki::new();
+        let secrets = Secrets::new(&pki);
+        let api = served(&db, &secrets, db.pg.port);
+        let (cert, key) = &secrets.controller;
+        let controller = QuicControllerClient::connect(
+            api.quic,
+            "api.internal",
+            &Identity::from_pem(cert.as_bytes(), key.as_bytes()).unwrap(),
+            &pki.trust(),
+            "reference",
+        )
+        .unwrap();
+        let (status, body) = http(api.http, "POST", "/tasks", r#"{"key":"requeue"}"#);
+        assert_eq!(status, 200, "{body}");
+        let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Replica a claims the task for 2 seconds and dies: no heartbeat and no report follows.
+        let a = replica(&api, &pki, &controller, "replica-a");
+        let incarnation = WorkerIdentity {
+            worker_id: "replica-a".into(),
+            incarnation: "replica-a-1".into(),
+        };
+        a.register("worker", &incarnation, 1).unwrap();
+        a.report_activity(&ActivityReport {
+            agent_type: "worker".into(),
+            identity: incarnation.clone(),
+            seq: 1,
+            state: Lifecycle::Accepting,
+            claim_ids: Vec::new(),
+            free_slots: 1,
+        })
+        .unwrap();
+        let held = a
+            .claim_registered("worker", &incarnation, 2)
+            .unwrap()
+            .expect("replica a claims the task");
+        assert_eq!((held.id.as_str(), held.attempt), (id.as_str(), 1));
+
+        let b = replica(&api, &pki, &controller, "replica-b");
+        let cfg = WorkerConfig::from_config(&Config::from_pairs([
+            ("MELT_AGENT_TYPE", "worker"),
+            ("MELT_WORKER_ID", "replica-b"),
+            ("MELT_INCARNATION_ID", "replica-b-1"),
+            ("MELT_POLL_MS", "100"),
+        ]))
+        .unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ran);
+        let handler = move |task: &Task| {
+            seen.lock().unwrap().push((task.id.clone(), task.attempt));
+            Outcome::Done(Vec::new())
+        };
+        let stop = Shutdown::new();
+        let stopped = stop.clone();
+        let worker =
+            std::thread::spawn(move || Worker::new(cfg, b, Arc::new(handler)).run(&stopped));
+        until("replica b to complete the task", 60, || {
+            http(api.http, "GET", &format!("/tasks/{id}"), "")
+                .1
+                .contains(r#""status":"completed""#)
+        });
+        stop.trigger();
+        assert_eq!(worker.join().unwrap().completed, 1);
+        assert_eq!(*ran.lock().unwrap(), [(id.clone(), 2)]);
+        // The dead replica's token is refused.
+        assert!(a.complete(&id, &held.token).is_err());
+        // The reset was audited, and the application can only add to that log.
+        assert_eq!(
+            db.pg
+                .psql(&format!(
+                    "select action from audit_log where resource_id = '{id}'"
+                ))
+                .unwrap(),
+            "task.sweep_requeue"
+        );
+        let mut app =
+            Connection::connect(&options(&db.env(APP, "pw", db.pg.port, &[])).unwrap()).unwrap();
+        for sql in [
+            "select count(*) from audit_log",
+            "update audit_log set action = 'x'",
+            "delete from audit_log",
+        ] {
+            let refused = app.batch_execute(sql).expect_err(sql).to_string();
+            assert!(refused.contains("permission denied"), "{sql}: {refused}");
+        }
+    }
+
+    /// A loopback TCP relay to the database, whose connection a test can cut or stall.
+    struct Link {
+        port: u16,
+        state: Arc<AtomicU8>,
+    }
+
+    const PASS: u8 = 0;
+    const CUT: u8 = 1;
+    const STALL: u8 = 2;
+
+    impl Link {
+        fn to(port: u16) -> Link {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let link = Link {
+                port: listener.local_addr().unwrap().port(),
+                state: Arc::new(AtomicU8::new(PASS)),
+            };
+            let state = Arc::clone(&link.state);
+            std::thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    if state.load(Ordering::SeqCst) == CUT {
+                        continue;
+                    }
+                    let server = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    for (from, to) in [
+                        (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                        (server, client),
+                    ] {
+                        let state = Arc::clone(&state);
+                        std::thread::spawn(move || pump(from, to, &state));
+                    }
+                }
+            });
+            link
+        }
+
+        fn set(&self, state: u8) {
+            self.state.store(state, Ordering::SeqCst);
+            // Long enough for every pump to see it.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn pump(mut from: TcpStream, mut to: TcpStream, state: &AtomicU8) {
+        from.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut buf = [0u8; 8192];
+        loop {
+            match state.load(Ordering::SeqCst) {
+                CUT => break,
+                STALL => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                _ => {}
+            }
+            match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) if to.write_all(&buf[..n]).is_ok() => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                _ => break,
+            }
+        }
+        let _ = from.shutdown(std::net::Shutdown::Both);
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    }
+
+    #[test]
+    fn healthz_answers_503_once_the_database_connection_is_cut() {
+        let db = migrated();
+        let pki = Pki::new();
+        let secrets = Secrets::new(&pki);
+        let link = Link::to(db.pg.port);
+        let api = served(&db, &secrets, link.port);
+        let healthz = || http(api.http, "GET", "/healthz", "").0;
+        until("/healthz to answer 200", 30, || healthz() == 200);
+
+        link.set(CUT);
+        for _ in 0..3 {
+            assert_eq!(healthz(), 503, "after the connection was cut");
+        }
+        link.set(PASS);
+        until("/healthz to recover", 30, || healthz() == 200);
+
+        // A connection that stays open and answers nothing is no healthier.
+        link.set(STALL);
+        let asked = Instant::now();
+        assert_eq!(healthz(), 503, "while the connection answers nothing");
+        assert!(asked.elapsed() < HEALTH_WAIT * 3, "{:?}", asked.elapsed());
+        link.set(PASS);
+        until("/healthz to recover", 30, || healthz() == 200);
     }
 }

@@ -6,32 +6,39 @@
 //! Postgres reached through CCSD brokers) and a `worker` the scheduler starts. Its spec is the checked-in
 //! `melt/examples/native-reference/deploy.yaml`, written out with this run's root and ports.
 //!
-//! Two cases run everywhere (the CI tier): `the_reference_images_build_reproducibly` and
-//! `the_reference_spec_plans_on_the_fixture_provider`. The `grant_host_*` cases need a grant host: the installed
-//! `fastenv-ns` with its AppArmor userns grant and a delegated cgroup v2 subtree. With `FASTENV_HOST_GRANT=1` a missing
-//! prerequisite fails the test. Without it each prints `not run:` and passes, which is no evidence. All three are in
-//! `ci/not-run-in-ci.tsv`. The evidence is advisory developer-host evidence, never protected-runner proof.
+//! Three cases run everywhere (the CI tier): `the_reference_images_build_reproducibly`,
+//! `the_reference_spec_plans_on_the_fixture_provider` and
+//! `a_quic_failure_is_the_missing_ingress_only_when_nothing_listens_and_the_connect_times_out`. The three
+//! `grant_host_*` cases need a grant host: the installed `fastenv-ns` with its AppArmor userns grant and a delegated
+//! cgroup v2 subtree. With `FASTENV_HOST_GRANT=1` a missing prerequisite fails the test. Without it each prints
+//! `not run:` and passes, which is no evidence, and all three are in `ci/not-run-in-ci.tsv`. The evidence is advisory
+//! developer-host evidence, never protected-runner proof.
 //!
 //! REAL in a grant-host run: `melt image build --points-from`, `melt registry serve`, the shipped `fastenv serve`,
 //! `fastenv watchdog`, `fastenv record-profile`, `fastenv register-volume` and `fastenv run-enrolled --renew` with the
 //! installed `fastenv-ns`, the shipped `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, `melt deploy`, `melt deploy
 //! scheduler` and `melt deploy stop`, the upstream Postgres image Melt's own tests pin, and a QUIC call from this
-//! process to the api's queue API through a `datagram_ingress` endpoint. The CCSD policy and the vault are real, and
-//! no step writes a password into a file, a spec or an argument.
+//! process to the api's queue API through a `datagram_ingress` endpoint. The CCSD policy and the vault are real.
+//! `initdb` gets only CCSD's SCRAM verifier of the admin password. The `lock-down` step requires that Postgres refuses
+//! a login without the password, and the `cleanup` step that no spec, record or log of the run holds the password or a
+//! verifier.
 //!
 //! Each step prints `step <name>: ok` or `step <name>: refused: <the first refusal>`, in the order build, registry,
-//! serve, volumes, ccsd, deploy, http, quic-task, scheduler-renewal, stop, cleanup, and the log of the run holds them.
+//! serve, volumes, ccsd, database, lock-down, deploy, http, quic-task, scheduler-renewal, stop, cleanup, and the log of
+//! the run holds them.
 //!
 //! A refused step, or a panic, keeps the run's evidence under `~/tmp/melt-reference-evidence/<run>` before the run
 //! directory goes, and prints that path: the server logs, the specs, the deployment record, the `fastenv
 //! record-profile` output and report, the server's journal and every job's captured output. With
 //! `MELT_REFERENCE_DEFEAT_FAIL_MIGRATE=1` the full case forces the `migrate` job to exit 1, checks the kept evidence,
-//! and fails: a defeat run is never a pass.
+//! and fails: a defeat run is never a pass. `MELT_REFERENCE_DEFEAT_TRUST_AUTH=1` makes `initdb` trust every login, and
+//! the full case must then stop at `lock-down` and fail. `MELT_REFERENCE_DEFEAT_QUIC_OTHER_FAILURE=1` keeps the QUIC
+//! ingress in the QUIC defeat case and makes its client expect another server name, and that case must then fail.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -71,6 +78,10 @@ const SCHEDULER_TOKEN_SECS: u64 = 60;
 /// The group role the forced job exit of the defeat run grants to. No cluster has it, so `api migrate` exits 1 and
 /// names it in its output.
 const FORCED_EXIT_GROUP: &str = "forced_job_exit_no_such_group";
+/// The server name of the api's certificate.
+const QUIC_NAME: &str = "api.internal";
+/// How a `quic-task` refusal starts when the queue API has no QUIC ingress: [`quic_refusal`].
+const NO_QUIC_INGRESS: &str = "no QUIC ingress: nothing listens on UDP";
 /// The installed launcher this evidence names, as its sha256 prefix.
 const LAUNCHER: &str = "/usr/local/libexec/fastenv/fastenv-ns";
 
@@ -590,6 +601,8 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
     // The two brokers' sockets, which `melt deploy plan` checks for a listener.
     let _app = UnixListener::bind(data.join("pg-app/.s.PGSQL.6571")).unwrap();
     let _admin = UnixListener::bind(data.join("pg-admin/.s.PGSQL.6572")).unwrap();
+    // CCSD's socket, which `melt deploy plan` requires for the `scram_verifier` of `initdb`.
+    let _ccsd = UnixListener::bind(root.join("ccsd.sock")).unwrap();
     fs::write(root.join("token"), "token\n").unwrap();
     let (api, worker) = static_bins();
     let layouts = root.join("layouts");
@@ -617,6 +630,8 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
 
     let provider = FixtureProvider::new();
     provider.set_profiles(&["native-service", "native-worker"]);
+    // The mode of a `scram_verifier` job, which the provider holds until CCSD releases it.
+    provider.set_credential_modes(&["none", "ccsd-proxy"]);
     provider.set_relay(
         &["pg", "api", "queue-in"],
         &[
@@ -672,6 +687,22 @@ struct Opts {
     renew: bool,
     /// The `migrate` job grants to a role that does not exist, so it exits 1.
     fail_migrate: bool,
+    /// `initdb` trusts every login in place of requiring SCRAM.
+    trust_auth: bool,
+    /// The server name this process expects of the queue API. Any other than [`QUIC_NAME`] is a connection failure
+    /// that has nothing to do with the ingress.
+    quic_name: &'static str,
+}
+
+impl Opts {
+    /// The full run, of which each defeat run changes one thing.
+    const FULL: Opts = Opts {
+        drop_quic_ingress: false,
+        renew: true,
+        fail_migrate: false,
+        trust_auth: false,
+        quic_name: QUIC_NAME,
+    };
 }
 
 /// The first refusal of a run: the step it stopped at and why.
@@ -923,7 +954,7 @@ fn grant_for(spec: &Value, quic_in: bool) -> Value {
         endpoints.remove("queue-in");
     }
     json!({
-        "ops": ["capabilities", "status", "operation", "pull", "create", "prepare", "activate", "replace", "stop",
+        "ops": ["capabilities", "status", "operation", "attest", "pull", "create", "prepare", "activate", "replace", "stop",
                 "signal", "exec", "remove", "snapshot", "events", "logs", "acquire_controller", "renew_controller",
                 "reserve_replica", "release_replica"],
         "deployments": [DEPLOYMENT],
@@ -1062,6 +1093,8 @@ fn steps(run: &mut Run) -> Result<(), Stopped> {
     run.step("serve", step_serve)?;
     run.step("volumes", step_volumes)?;
     run.step("ccsd", step_ccsd)?;
+    run.step("database", step_database)?;
+    run.step("lock-down", step_lock_down)?;
     run.step("deploy", step_deploy)?;
     run.step("http", step_http)?;
     run.step("quic-task", step_quic_task)?;
@@ -1281,12 +1314,29 @@ fn ccsd_bin(name: &str) -> PathBuf {
     target_dir().join("debug").join(name)
 }
 
+/// The policy of "Operator order for a new host" (`deploy.md`, step 3), with one UID as every operator. CCSD applies
+/// every rule that matches a request, so no rule on the admin's path names a destination: the session of `initdb` names
+/// none. The `release` rule lets `melt deploy` have a SCRAM verifier of that path for `initdb`, never the password.
 fn policy_json(id: &[u8; 16], upstream: &str) -> String {
-    format!(
-        r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"rot","kind":"allow","actions":["rotate"],"uids":[{u}],"paths":["/melt/db/app_rw"],"tiers":[1]}},{{"id":"db","kind":"allow","actions":["authorize"],"uids":[{u}],"paths":["/melt/**"],"tiers":[1],"max_local_lifetime_secs":3600,"scopes":["{SCOPE}"],"destinations":["{upstream}"],"delivery_modes":["ccsd-proxy"]}}]}}"#,
-        hex(id),
-        u = me()
-    )
+    let session = |id: &str, paths: Value| {
+        json!({"id": id, "kind": "allow", "actions": ["authorize"], "uids": [me()], "paths": paths,
+               "tiers": [1], "max_local_lifetime_secs": 3600, "scopes": [SCOPE],
+               "delivery_modes": ["ccsd-proxy"]})
+    };
+    let mut app = session(
+        "db",
+        json!(["/melt/db/app_rw", "/melt/db/app_rw-rotation-admin"]),
+    );
+    app["destinations"] = json!([upstream]);
+    json!({"store_id": hex(id), "policy_epoch": 1, "roster_epoch": 1, "rules": [
+        {"id": "rot", "kind": "allow", "actions": ["rotate"], "uids": [me()], "paths": ["/melt/db/app_rw"],
+         "tiers": [1]},
+        app,
+        session("admin", json!([PG_ADMIN_PATH])),
+        {"id": "bootstrap", "kind": "allow", "actions": ["release"], "uids": [me()], "paths": [PG_ADMIN_PATH],
+         "tiers": [1], "delivery_modes": ["scram-verifier"]},
+    ]})
+    .to_string()
 }
 
 fn step_ccsd(run: &mut Run) -> Step {
@@ -1334,7 +1384,7 @@ fn step_ccsd(run: &mut Run) -> Step {
         b"",
     )?;
     // The Postgres administrator's password goes in on standard input, never as an argument, a file or the
-    // environment of any process. The cluster's own authentication is trust: no password is checked.
+    // environment of any process. `initdb` gets only CCSD's verifier of it.
     let mut pw = [0u8; 24];
     getrandom::fill(&mut pw).unwrap();
     run.admin_pw = hex(&pw);
@@ -1525,11 +1575,9 @@ fn start_admin_broker(run: &mut Run) -> Step {
     Ok(())
 }
 
-/// The operator's step between the two deploys: the cluster `initdb` made trusts every login, so give the
-/// administrator the verifier of the password CCSD holds, and require SCRAM from then on. Only a verifier is sent.
-/// A trust-auth login on the Postgres wire (melt-pg insists on a SCRAM exchange, which a trust cluster never
-/// offers), the simple query `sql`, and the first error text if the server answers one.
-fn trust_query(port: u16, sql: &str) -> Result<(), String> {
+/// What Postgres answers a login on its wire that sends no password: the first message after the startup message.
+/// `Ok(None)` is a login it accepted. `Ok(Some(mechanisms))` is a demand for SASL authentication.
+fn login_without_password(port: u16) -> Result<Option<String>, String> {
     let mut s = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_secs(10),
@@ -1546,67 +1594,138 @@ fn trust_query(port: u16, sql: &str) -> Result<(), String> {
     let mut msg = ((body.len() + 4) as u32).to_be_bytes().to_vec();
     msg.extend(body);
     s.write_all(&msg).map_err(|e| e.to_string())?;
-    let mut sent = false;
-    loop {
-        let mut head = [0u8; 5];
-        s.read_exact(&mut head).map_err(|e| format!("read: {e}"))?;
-        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
-        let mut payload = vec![0u8; len];
-        s.read_exact(&mut payload)
-            .map_err(|e| format!("read: {e}"))?;
-        match head[0] {
-            b'R' if payload != [0, 0, 0, 0] => {
-                return Err(format!("the server asked for authentication {payload:?}"))
-            }
-            b'E' => return Err(String::from_utf8_lossy(&payload).replace('\0', " ")),
-            b'Z' if !sent => {
-                let q = format!("{sql}\0");
-                let mut m = vec![b'Q'];
-                m.extend(((q.len() + 4) as u32).to_be_bytes());
-                m.extend(q.as_bytes());
-                s.write_all(&m).map_err(|e| e.to_string())?;
-                sent = true;
-            }
-            b'Z' => return Ok(()),
-            _ => {}
-        }
+    let mut head = [0u8; 5];
+    s.read_exact(&mut head).map_err(|e| format!("read: {e}"))?;
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut payload = vec![0u8; len.saturating_sub(4).min(4096)];
+    s.read_exact(&mut payload)
+        .map_err(|e| format!("read: {e}"))?;
+    let text = |from: usize| {
+        String::from_utf8_lossy(payload.get(from..).unwrap_or_default())
+            .replace('\0', " ")
+            .trim()
+            .to_owned()
+    };
+    match (head[0], payload.get(..4)) {
+        (b'R', Some([0, 0, 0, 0])) => Ok(None),
+        (b'R', Some([0, 0, 0, 10])) => Ok(Some(text(4))),
+        (kind, _) => Err(format!(
+            "the server answered {:?}: {:?}",
+            char::from(kind),
+            text(0)
+        )),
     }
 }
 
-fn harden_postgres(run: &mut Run) -> Step {
-    let verifier = melt_pg::scram_verifier(&run.admin_pw);
+/// A login as the administrator with `password`, over the Postgres ingress.
+fn admin_login(run: &Run, password: &str) -> Result<(), String> {
+    melt_pg::Connection::connect(&melt_pg::ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: run.names.pg,
+        user: "app_admin".into(),
+        password: melt_core::Redacted::new(password.to_owned()),
+        database: "postgres".into(),
+        timeout: Some(Duration::from_secs(20)),
+        statement_timeout: None,
+    })
+    .and_then(|mut c| c.batch_execute("select 1").map(|_| ()))
+    .map_err(|e| e.to_string())
+}
+
+/// The sample Postgres is locked down: it demands SCRAM-SHA-256 of a login, refuses one with an empty password and one
+/// with another password, takes the password CCSD holds, and its `pg_hba.conf` names no other method.
+fn step_lock_down(run: &mut Run) -> Step {
     let port = run.names.pg;
-    wait_for("Postgres to take a login through its ingress", 60, || {
-        trust_query(port, "select 1").ok().map(|_| "ok".to_owned())
-    })?;
-    trust_query(port, &format!("alter role app_admin password '{verifier}'"))
-        .map_err(|e| format!("alter role: {e}"))?;
+    let mut asked = Err("not asked".to_owned());
+    wait_for("Postgres to answer a login through its ingress", 60, || {
+        asked = login_without_password(port);
+        asked.is_ok().then(String::new)
+    })
+    .map_err(|e| format!("{e}: {asked:?}"))?;
+    match asked? {
+        None => return Err("Postgres accepted a login without a password".into()),
+        Some(m) if m.starts_with("SCRAM-SHA-256") => run.say(format!(
+            "lock-down: a login without a password is asked for {m}"
+        )),
+        Some(m) => return Err(format!("Postgres offers {m:?}, not SCRAM-SHA-256")),
+    }
+    for (what, password) in [("an empty", ""), ("a wrong", "not-the-password")] {
+        match admin_login(run, password) {
+            Ok(()) => return Err(format!("Postgres accepted a login with {what} password")),
+            // 28P01 is `invalid_password`.
+            Err(e) if e.contains("28P01") || e.contains("password authentication failed") => run
+                .say(format!(
+                    "lock-down: a login with {what} password is refused: {e}"
+                )),
+            Err(e) => {
+                return Err(format!(
+                    "a login with {what} password failed another way: {e}"
+                ))
+            }
+        }
+    }
+    admin_login(run, &run.admin_pw)
+        .map_err(|e| format!("the password CCSD holds does not log in: {e}"))?;
     let hba = run.root().join("volumes/data/pgdata/pg_hba.conf");
-    fs::write(
-        &hba,
-        "local all all trust\nhost all all 127.0.0.1/32 scram-sha-256\n",
-    )
-    .map_err(|e| format!("{}: {e}", hba.display()))?;
-    trust_query(port, "select pg_reload_conf()").map_err(|e| format!("reload: {e}"))?;
-    run.say("deploy: the cluster now requires SCRAM".into());
+    let text = fs::read_to_string(&hba).map_err(|e| format!("{}: {e}", hba.display()))?;
+    let rules: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if rules.is_empty() || !rules.iter().all(|l| l.ends_with("scram-sha-256")) {
+        return Err(format!("pg_hba.conf allows another method: {rules:?}"));
+    }
+    run.say(format!(
+        "lock-down: the password CCSD holds logs in, and all {} pg_hba rules are scram-sha-256",
+        rules.len()
+    ));
     Ok(())
 }
 
-fn step_deploy(run: &mut Run) -> Step {
-    let root = run.root();
-    let melt = ccsd_bin("ccsd-pg-broker");
-    // `melt deploy` looks for ccsd-pg-broker beside itself.
-    assert!(melt.is_file());
-    let db = root.join("database.yaml");
-    write_spec(&db, &run.names.database_spec());
-    run.say("deploy: phase one, Postgres alone".into());
+/// A spec of the run as it is deployed: with the change a defeat run makes to `initdb`.
+fn deployed(run: &Run, mut spec: Value) -> Result<Value, String> {
+    if run.opts.trust_auth {
+        let initdb = spec["jobs"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|w| w["name"] == "initdb")
+            .ok_or("no initdb job")?;
+        let script = initdb["entrypoint"][2]
+            .as_str()
+            .ok_or("initdb has no script")?;
+        if !script.contains("--auth=scram-sha-256") {
+            return Err(format!("initdb names no --auth=scram-sha-256: {script}"));
+        }
+        let trusting = script.replace("--auth=scram-sha-256", "--auth=trust");
+        initdb["entrypoint"][2] = trusting.into();
+    }
+    Ok(spec)
+}
+
+/// Phase one: Postgres alone ("Operator order for a new host", step 5). `initdb` gets CCSD's verifier of the admin
+/// password at its activation.
+fn step_database(run: &mut Run) -> Step {
+    let db = run.root().join("database.yaml");
+    write_spec(&db, &deployed(run, run.names.database_spec())?);
     let (code, text) = run.melt_deploy(&["deploy", db.to_str().unwrap()], "deploy-db");
     if code != Some(0) {
         return Err(format!("phase one `melt deploy` exited {code:?}: {text}"));
     }
-    harden_postgres(run)?;
+    if !text.contains("job initdb: ran to exit 0") {
+        return Err(format!("phase one ran no initdb: {text}"));
+    }
+    Ok(())
+}
+
+/// The administrator's broker, then phase two: the whole spec.
+fn step_deploy(run: &mut Run) -> Step {
+    let root = run.root();
+    // `melt deploy` looks for ccsd-pg-broker beside itself.
+    assert!(ccsd_bin("ccsd-pg-broker").is_file());
     start_admin_broker(run).map_err(|e| format!("the administrator's broker: {e}"))?;
-    let mut spec = run.names.spec();
+    let mut spec = deployed(run, run.names.spec())?;
     if run.opts.drop_quic_ingress {
         let api = spec["services"]
             .as_array_mut()
@@ -1663,11 +1782,47 @@ fn pending(run: &Run) -> Result<u64, String> {
         .map_err(|e| e.to_string())?;
     let trust = melt_quic::Trust::from_ca_pem(&read("ca.pem")?).map_err(|e| e.to_string())?;
     let addr: SocketAddr = format!("127.0.0.1:{}", run.names.quic).parse().unwrap();
-    let c =
-        melt_worker::QuicControllerClient::connect(addr, "api.internal", &id, &trust, "reference")
-            .map_err(|e| format!("QUIC connect to the queue API at {addr}: {e}"))?;
+    let c = melt_worker::QuicControllerClient::connect(
+        addr,
+        run.opts.quic_name,
+        &id,
+        &trust,
+        "reference",
+    )
+    .map_err(|e| format!("QUIC connect to the queue API at {addr}: {e}"))?;
     c.pending("worker")
         .map_err(|e| format!("the queue API at {addr} over QUIC answered nothing: {e:?}"))
+}
+
+/// What it means that the queue API on UDP loopback port `port` did not answer, for the `error` of the last call.
+/// Only a connect that timed out on a port nothing holds is the missing QUIC ingress. Every other failure, such as a
+/// certificate refused or a relay that holds the port and carries nothing, is named as another one.
+fn quic_refusal(port: u16, error: &str) -> String {
+    let free = UdpSocket::bind(("127.0.0.1", port)).is_ok();
+    if free && error.contains("quic connect error: timed out") {
+        format!("{NO_QUIC_INGRESS} 127.0.0.1:{port}: {error}")
+    } else {
+        let held = if free { "free" } else { "held" };
+        format!("the QUIC call failed another way, with UDP 127.0.0.1:{port} {held}: {error}")
+    }
+}
+
+#[test]
+fn a_quic_failure_is_the_missing_ingress_only_when_nothing_listens_and_the_connect_times_out() {
+    let timed_out = "Transient(\"quic connect error: timed out\")";
+    let held = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    assert!(!quic_refusal(port, timed_out).starts_with(NO_QUIC_INGRESS));
+    drop(held);
+    assert!(quic_refusal(port, timed_out).starts_with(NO_QUIC_INGRESS));
+    for other in [
+        "Transient(\"quic connect error: invalid peer certificate: NotValidForName\")",
+        "Transient(\"quic stream closed: connection lost\")",
+        "Rejected(\"forbidden_caller\")",
+    ] {
+        let named = quic_refusal(port, other);
+        assert!(!named.starts_with(NO_QUIC_INGRESS), "{named}");
+    }
 }
 
 fn enqueue(run: &Run, key: &str, hold_ms: u64, follow_up: bool) -> Result<String, String> {
@@ -1707,13 +1862,21 @@ fn step_quic_task(run: &mut Run) -> Step {
     // The task asks its worker for a follow-up, which the worker asks the api to enqueue over QUIC.
     let id = enqueue(run, "first", 0, true)?;
     // The queue API answers a controller over QUIC through the relay, from outside the host's jobs.
+    // The first failure is the one reported: the relay keeps a flow for each attempt, so a later one may fail only
+    // because the relay has no flow left.
+    let mut first = None;
     let n = wait_for("the queue API to answer over QUIC", 120, || {
-        pending(run).ok().map(|n| n.to_string())
+        pending(run)
+            .map_err(|e| {
+                first.get_or_insert(e);
+            })
+            .ok()
+            .map(|n| n.to_string())
     })
     .map_err(|e| {
         let state = task(run, &id).map(|t| t["status"].to_string());
-        let why = pending(run).err().unwrap_or_default();
-        format!("{e}: task {id} is {state:?}, never claimed: {why}")
+        let why = quic_refusal(run.names.quic, first.as_deref().unwrap_or_default());
+        format!("{why}; {e}: task {id} is {state:?}, never claimed")
     })?;
     run.say(format!(
         "quic-task: the queue API answered over QUIC, {n} pending"
@@ -1968,11 +2131,50 @@ fn step_cleanup(run: &mut Run) -> Step {
             "the administrator's broker, which is the operator's, no longer answers".into(),
         );
     }
+    if let Some(f) = secret_in_the_run(run)? {
+        return Err(format!(
+            "{} holds the admin password or a verifier",
+            f.display()
+        ));
+    }
+    run.say("cleanup: no spec, record or log holds the admin password or a verifier".into());
     run.say(format!(
         "cleanup: no process of the spec remains, and the {} servers of the run still run",
         operator.len()
     ));
     Ok(())
+}
+
+/// The first file of the run that holds the admin password or a SCRAM verifier, over everything the run wrote but the
+/// database's own files, the images and CCSD's encrypted store.
+fn secret_in_the_run(run: &Run) -> Result<Option<PathBuf>, String> {
+    let skip = ["volumes", "cache", "registry", "ccsd-store", "layouts"];
+    let entries = fs::read_dir(run.root()).map_err(|e| e.to_string())?;
+    let mut looked = 0;
+    for e in entries.flatten() {
+        if skip.iter().any(|d| e.file_name() == *d) {
+            continue;
+        }
+        looked += 1;
+        for needle in [run.admin_pw.as_str(), "SCRAM-SHA-256$4096:"] {
+            let path = e.path();
+            let found = if path.is_dir() {
+                file_holding(&path, needle)
+            } else {
+                fs::read(&path)
+                    .ok()
+                    .filter(|b| String::from_utf8_lossy(b).contains(needle))
+                    .map(|_| path)
+            };
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+    }
+    if looked == 0 || run.admin_pw.is_empty() {
+        return Err("the secret scan looked at nothing".into());
+    }
+    Ok(None)
 }
 
 fn assert_log_order(log: &[String]) {
@@ -1989,6 +2191,8 @@ fn assert_log_order(log: &[String]) {
             "serve",
             "volumes",
             "ccsd",
+            "database",
+            "lock-down",
             "deploy",
             "http",
             "quic-task",
@@ -2062,19 +2266,26 @@ fn grant_host_the_reference_app_deploys_serves_scales_and_stops() {
     if !host_ready(name) {
         return;
     }
-    let fail_migrate = std::env::var("MELT_REFERENCE_DEFEAT_FAIL_MIGRATE").as_deref() == Ok("1");
+    let on = |name: &str| std::env::var(name).as_deref() == Ok("1");
+    let fail_migrate = on("MELT_REFERENCE_DEFEAT_FAIL_MIGRATE");
+    let trust_auth = on("MELT_REFERENCE_DEFEAT_TRUST_AUTH");
     let (run, result) = run_reference(
         "ok",
         Opts {
-            drop_quic_ingress: false,
-            renew: true,
             fail_migrate,
+            trust_auth,
+            ..Opts::FULL
         },
     );
     if fail_migrate {
         let s = result.expect_err("a run whose migrate job exits 1 must stop");
         assert_forced_exit_evidence(&run, &s);
         panic!("defeat run: the forced migrate exit stopped the run and its evidence is kept");
+    }
+    if trust_auth {
+        let s = result.expect_err("a run whose Postgres trusts every login must stop");
+        assert_eq!(s.step, "lock-down", "{}\n{:#?}", s.why, run.log);
+        panic!("defeat run: the lock-down step refused: {}", s.why);
     }
     if let Err(s) = result {
         panic!(
@@ -2094,19 +2305,23 @@ fn grant_host_defeat_without_the_quic_ingress_the_task_is_never_claimed() {
         return;
     }
     // DEFEAT: no `datagram_ingress` endpoint in the relay table, and the api names none.
+    // `MELT_REFERENCE_DEFEAT_QUIC_OTHER_FAILURE=1` keeps the ingress and makes this process expect another server
+    // name, so the QUIC call fails another way, and this case must then fail.
+    let other = std::env::var("MELT_REFERENCE_DEFEAT_QUIC_OTHER_FAILURE").as_deref() == Ok("1");
     let (run, result) = run_reference(
         "q",
         Opts {
-            drop_quic_ingress: true,
-            renew: true,
-            fail_migrate: false,
+            drop_quic_ingress: !other,
+            quic_name: if other { "wrong.internal" } else { QUIC_NAME },
+            ..Opts::FULL
         },
     );
-    let s = result.expect_err("a run without the QUIC ingress must stop");
+    let s = result.expect_err("a run whose QUIC call fails must stop");
     assert_eq!(s.step, "quic-task", "{}\n{:#?}", s.why, run.log);
+    let want = format!("{NO_QUIC_INGRESS} 127.0.0.1:{}:", run.names.quic);
     assert!(
-        s.why.contains("QUIC") || s.why.contains("quic"),
-        "the refusal does not name QUIC: {}",
+        s.why.starts_with(&want),
+        "not the refusal of a missing QUIC ingress: {}",
         s.why
     );
     assert!(run
@@ -2128,9 +2343,8 @@ fn grant_host_defeat_without_renewal_the_scheduler_is_refused_grant_expired() {
     let (run, result) = run_reference(
         "r",
         Opts {
-            drop_quic_ingress: false,
             renew: keep,
-            fail_migrate: false,
+            ..Opts::FULL
         },
     );
     let s = result.expect_err("a scheduler whose token lapsed must be refused");
