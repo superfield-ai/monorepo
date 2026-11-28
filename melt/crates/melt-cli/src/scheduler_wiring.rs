@@ -1773,6 +1773,7 @@ pub(crate) mod tests {
                 incarnation_root_pid: true,
                 // As the real version 1 server on a delivering launcher: a prepare's `launch_env` reaches the job.
                 launch_env: true,
+                map_user: false,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -1957,6 +1958,7 @@ pub(crate) mod tests {
                 files: vec![],
                 readiness: None,
                 incarnation_env: None,
+                image_user: None,
             },
             orphans: OrphanPolicy::Report,
             state_dir: dir.join("state"),
