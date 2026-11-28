@@ -834,6 +834,9 @@ impl HoldLauncher for CountingLauncher {
     fn mounts_job_root_and_volumes(&self) -> bool {
         self.inner.mounts_job_root_and_volumes()
     }
+    fn jobs_end_with_server(&self) -> bool {
+        self.inner.jobs_end_with_server()
+    }
     fn prepare_mounted(
         &self,
         argv: &[String],
