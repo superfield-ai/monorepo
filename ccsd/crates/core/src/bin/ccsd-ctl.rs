@@ -34,6 +34,7 @@
 //! ccsd-ctl --socket PATH fence item1|expiry-wait|activate
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
 //! ccsd-ctl --socket PATH audit rotate-key
+//! ccsd-ctl --socket PATH reconcile confirm
 //! ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
 //! ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
@@ -166,6 +167,14 @@
 //!   team mode a plain clear is refused `QuorumRequired`: `incidents request`
 //!   (wire types 220 and 221) writes the request the approvers sign with
 //!   `ccsd-approver`, and `--bundle FILE` runs the clear their bundle names.
+//! * `reconcile confirm` ends a pending reconcile: a store left unclean, as by a
+//!   power loss, opens in `ReconcileRequired` and grants nothing until a
+//!   responder confirms (ADR 0010, wire type 48). Run it after you checked why
+//!   the restart was unclean. It revives no session and lifts no denial. Core
+//!   takes it only from a `--responder` UID, which need not be an `--admin`.
+//!   With no reconcile pending it is refused by name. Core audits the confirm,
+//!   and a refusal of a caller it accepted a connection from. This is not
+//!   `rotation reconcile`, which resolves one rotation job.
 //! * `audit rotate-key` starts a new audit stream epoch under a new signing
 //!   key while core runs (ADR 0036, wire type 213). It prints each epoch and
 //!   its key. Core takes it only from an `--admin` UID.
@@ -275,6 +284,8 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH fence item1|expiry-wait|activate
   ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
   ccsd-ctl --socket PATH audit rotate-key
+  ccsd-ctl --socket PATH reconcile confirm
+      (as a --responder UID, after a power loss or crash left the store ReconcileRequired)
   ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
   ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
@@ -1260,6 +1271,33 @@ fn incidents(socket: &Path, verb: &str, args: Vec<String>) -> Result<(), Failure
     }
 }
 
+/// `reconcile confirm` (ADR 0010, wire type 48).
+fn reconcile_confirm(socket: &Path) -> Result<(), Failure> {
+    let reply = call(socket, Message::ConfirmReconcile)?;
+    let at = socket.display();
+    let who = caller();
+    Err(Failure::Core(match reply {
+        Message::ControlOk => {
+            println!("reconcile confirmed. No session was revived and no denial was lifted.");
+            return Ok(());
+        }
+        Message::Error(ErrorCode::Unauthorized) => format!(
+            "refused: {who} is not an --allow-uid of the ccsd at {at}; \
+             only an --allow-uid that is also a --responder may confirm a reconcile"
+        ),
+        Message::RuntimeRefused { reason, .. } if reason == "Unauthorized" => format!(
+            "refused: {who} is not a responder of the ccsd at {at}; \
+             start it with --responder {}",
+            me()
+        ),
+        Message::RuntimeRefused { reason, .. } if reason == "State(Normal)" => format!(
+            "refused by the ccsd at {at}: State(Normal): no reconcile is pending, \
+             so nothing was confirmed"
+        ),
+        other => return Err(refused(socket, other)),
+    }))
+}
+
 /// The release commands. They open no socket and read no daemon state.
 fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
     use ccsd_core::artifacts as art;
@@ -1480,6 +1518,13 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 );
             }
             Ok(())
+        }
+        (Some("reconcile"), Some("confirm")) => {
+            let socket = need_socket(socket)?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            reconcile_confirm(&socket)
         }
         (Some("seal"), Some(verb)) => {
             let socket = need_socket(socket)?;

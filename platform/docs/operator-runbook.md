@@ -1,6 +1,6 @@
 # Operator runbook
 
-This runbook is for the person who runs Platform on a host. It names deploy, rollback, backup, restore, and secret rotation. Each step has its exact command and the evidence that it worked.
+This runbook is for the person who runs Platform on a host. It names deploy, rollback, backup, restore, secret rotation, recovery, upgrade, and a hung deploy lock. Each step has its exact command and the evidence that it worked.
 
 No production host is chosen, and by owner decision of 15 November 2026 it is an optional, swappable choice. The host, its DNS name, and its certificate authority are named parameters (see "Parameters"). The runbook fits any host that runs `melt-runtime`. `platform/tests/hosted_host_target.rs` runs these steps on a host target that is not the runner's default loopback address.
 
@@ -21,6 +21,8 @@ Set these once for the host. Nothing below names a real host.
 | `$RUNTIME_ROOT`     | `runtime.root` in the spec. The data volume is `$RUNTIME_ROOT/volumes/platform/data`.                      |
 | `$BACKUP_DIR`       | An empty directory that receives one Platform backup.                                                     |
 | `$BACKUP_KEY`       | The operator's backup key, a P-256 private key in PEM. It is kept outside the backup.                     |
+| `$CCSD_SOCKET`      | The socket `ccsd` listens on.                                                                             |
+| `$HOLDER_PID`       | The process that holds the deploy lock (see "Clear a hung deploy lock holder").                           |
 
 ## TLS certificate
 
@@ -311,21 +313,107 @@ A rotation that fails leaves the old password active. A refused stage (the admin
 
 **Session renewal:** `melt deploy` starts a session supervisor beside the broker. It renews the broker's 60 second CCSD session every 20 seconds, rebinds it and restarts the broker when core refuses the renewal (a crash restart), and ends the broker and records the failure when it cannot. `melt deploy status` prints one `pg_rotation` line that says `broker serving`, `DEGRADED` or `FAILED` with the reason (CCSD ADR 0035).
 
-**After a host restart or a power loss:** a restart ends the supervisor and the broker. Recover CCSD first, then Melt, in this order.
+**After a host restart or a power loss:** follow "Recover after a host restart or a power loss" below.
+
+**Not built:** two gaps remain. First, `melt deploy` writes no rotation schedule. The CCSD daemon can run a scheduled rotation, so the operator passes `--rotation-schedule`, `--rotation-adapter` and `--rotation-tick-ms` to `ccsd`. Second, the broker has no UID of its own. It runs as the deploying UID.
+
+## Recover, upgrade, and unlock
+
+These three procedures are for a host that runs the `pg_rotation:` deploy of "Secret rotation", step 5. `ccsd` and the Postgres administrator's broker are processes you start. `melt deploy stop` never ends them.
+
+### Recover after a host restart or a power loss
+
+A restart ends the session supervisor and the broker. Recover CCSD first, then Melt, in this order.
 
 1. Start `ccsd` again with the flags it had. A power loss or a crash leaves its store unclean, so it opens in `ReconcileRequired` (CCSD ADR 0010) and grants nothing. It then needs `--responder <responder-uid>`, and that UID must also be an `--allow-uid`. Without a responder it exits with status 2 and names `--responder`. It does not bind over an old socket file, so remove `$CCSD_SOCKET` first if the file is still there and no `ccsd` runs. After a clean stop `ccsd` normally needs neither `--responder` nor step 2.
-2. As the responder UID, confirm the reconcile: send the `ConfirmReconcile` message (wire type 48) on `$CCSD_SOCKET`. `ccsd` answers `ControlOk`. **`ccsd-ctl` has no command for this, and this tree ships no other tool that sends it.** The only senders are tests, such as `start_ccsd_again` in `melt/crates/melt-cli/tests/deploy_pg_rotation.rs`, which writes the frame with the `ccsd-protocol` crate. Confirming revives no old session and lifts no denial.
-3. Run Melt's startup path, with the same spec, as the UID that deployed:
+
+Evidence: `ccsd` prints `a responder must run ccsd-ctl reconcile confirm` and the reasons: `unclean shutdown`, `latch newer`, `latch unreadable`.
+
+2. Check why the restart was unclean before you confirm. Read those reasons and the host's own log. An unclean shutdown that no restart or power loss explains is an incident. `latch unreadable: true` cannot be confirmed: the command is refused `Unavailable`. Stop here in that case.
+
+**Not built:** no command repairs an unreadable denial latch, and no plan feature covers this gap. Keep the store as it is and treat it as an incident.
+
+3. As the responder UID, confirm the reconcile.
 
 ```sh
-melt deploy resume deploy.yaml
+ccsd-ctl --socket $CCSD_SOCKET reconcile confirm
 ```
 
-It reads the deploy state under the runtime root and starts the supervisor again. The supervisor binds a new session and starts the broker. It provisions nothing, deploys nothing, and does not need the Postgres administrator's broker. It starts nothing when a supervisor already runs, or after `melt deploy stop`. `melt deploy`, `melt deploy stop` and `melt deploy resume` take one lock per runtime root before they change the rotation broker's state, so each waits for the other there. The lock does not cover the spec's workloads. Evidence: it prints `pg_rotation <role>: started the session supervisor`, and `melt deploy status` then prints `broker serving`. While the restart is in progress the status says `DEGRADED: restart in progress`. A supervisor that cannot start makes the command exit 1, and the status says `FAILED: the session supervisor restart failed` with the reason. A supervisor with no serving broker after 60 seconds, for example while `ccsd` is down, makes the status say `FAILED: the restart failed` with the reason. It keeps trying, so the broker serves once `ccsd` answers. `resume` restores the broker only. It starts no workload of the spec. Melt installs no boot unit, so you or the host's own start-up script must run the command after each restart (CCSD ADR 0035).
+Evidence: it exits 0 and prints `reconcile confirmed. No session was revived and no denial was lifted.` With no reconcile pending it exits 1 and says `State(Normal): no reconcile is pending, so nothing was confirmed`. A UID that is not a responder is refused by name, with the `--responder` flag that admits it. The audit holds a `ReconcileConfirm` record (action 7) for the confirm, with the responder's UID, and one with a denied outcome for each refusal of a caller `ccsd` accepted. `ccsd/crates/core/tests/reconcile_confirm_process.rs` runs this against the real `ccsd` and `ccsd-ctl`.
+
+4. Run Melt's startup path, with the same spec, as the UID that deployed.
+
+```sh
+melt deploy resume $SPEC
+```
+
+It reads the deploy state under the runtime root and starts the supervisor again. The supervisor binds a new session and starts the broker. It provisions nothing, deploys nothing, and does not need the Postgres administrator's broker. It starts nothing when a supervisor already runs, or after `melt deploy stop`. `melt deploy`, `melt deploy stop` and `melt deploy resume` take one lock per runtime root before they change the rotation broker's state, so each waits for the other there. The lock does not cover the spec's workloads.
+
+Evidence: it prints `pg_rotation <role>: started the session supervisor`, and `melt deploy status $SPEC` then prints `broker serving`. While the restart is in progress the status says `DEGRADED: restart in progress`. A supervisor that cannot start makes the command exit 1, and the status says `FAILED: the session supervisor restart failed` with the reason. A supervisor with no serving broker after 60 seconds, for example while `ccsd` is down, makes the status say `FAILED: the restart failed` with the reason. It keeps trying, so the broker serves once `ccsd` answers.
+
+`resume` restores the broker only. It starts no workload of the spec. Melt installs no boot unit, so you or the host's own start-up script must run the command after each restart (CCSD ADR 0035).
 
 `melt/crates/melt-cli/tests/deploy_pg_rotation.rs` simulates the restart by killing the deploy's processes and `ccsd`. No real host was rebooted. Evidence tier: advisory.
 
-**Not built:** two gaps remain. First, `melt deploy` writes no rotation schedule. The CCSD daemon can run a scheduled rotation, so the operator passes `--rotation-schedule`, `--rotation-adapter` and `--rotation-tick-ms` to `ccsd`. Second, the broker has no UID of its own. It runs as the deploying UID.
+### Redeploy after an upgrade
+
+Use this after you build a newer `melt` or CCSD. A plain `melt deploy` is not enough. It keeps a broker that already listens, so the old broker program keeps running. It also leaves an unchanged workload alone. This procedure stops the platform, so plan the downtime.
+
+1. Stop your own process supervisor of `melt deploy scheduler` and `melt deploy backup-worker`, if the spec uses them. Then stop the deployment, before you replace any program.
+
+```sh
+melt deploy stop $SPEC
+```
+
+Evidence: exit 0. For each `pg_rotation` entry it prints that it stopped the session supervisor and the broker. Exit 1 names each process it could not stop: fix the cause and run it again (`melt/docs/design/deploy.md`, "Stopping a deployment").
+
+2. Stop the Postgres administrator's broker. Then stop `ccsd` with `SIGTERM`.
+
+Evidence: `ccsd` exits 0. Exit status 1 means the clean stop was refused, so the next start needs a reconcile.
+
+3. Replace `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` together. Do not downgrade CCSD past its store format version (see "Rollback").
+
+4. Start `ccsd` with the flags it had. If it asks for a reconcile, follow steps 2 and 3 of "Recover after a host restart or a power loss". Do not run `melt deploy resume`: `stop` removed the session record.
+
+5. Start the Postgres administrator's broker again. A deploy reaches Postgres through it. Do not import its password again. Bind a new session with `ccsd-ctl --socket $CCSD_SOCKET session bind`, giving `--workload`, `--uid`, `--path $PATH_PG_ADMIN`, `--destination` and `--digest`, and `--scope connect`. It prints the `--session-id` and `--incarnation-id` flags. Start `ccsd-pg-broker` as you did before, with those two flags replaced, on the endpoint of the spec's `admin:` entry. The session lasts at most 60 seconds and nothing renews it, so go on to step 6 at once.
+
+6. Deploy, check, and start your scheduler and backup worker supervisor again.
+
+```sh
+melt deploy $SPEC
+melt deploy status $SPEC
+```
+
+Evidence: `melt deploy` prints `so nothing was provisioned`, `started ccsd-pg-broker in rotation mode` and `release <label> is running`. `status` prints `broker serving`.
+
+**Not proven:** no test runs this sequence with two builds. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
+
+### Clear a hung deploy lock holder
+
+`melt deploy`, `melt deploy stop`, `melt deploy resume` and the session supervisor take `$RUNTIME_ROOT/pg-rotation.lock`. A command waits for the holder with no time limit and prints nothing while it waits. `melt deploy status` takes no lock, so it still answers.
+
+The commands in steps 1 to 3 are the host's own tools, not commands of this tree, so they are not in `sh` blocks.
+
+1. As the UID that deployed, find who holds the lock and who waits: `lslocks --notruncate -o PID,COMMAND,MODE,PATH | grep pg-rotation.lock`
+
+Evidence: the row whose `MODE` is `WRITE` is the holder. A row marked `WRITE*` is waiting. No row means nothing holds the lock. Check the `PATH` is under this `$RUNTIME_ROOT`.
+
+2. Look at the holder: `ps -o pid,stat,etime,args -p $HOLDER_PID`
+
+Evidence: the arguments say which command it is. `pg-supervise` is the session supervisor. A holder is normally done within a few minutes, because it holds the lock while it provisions, binds a session and waits for a broker. Treat it as hung when the same PID still holds the lock after five minutes, or its `stat` starts with `T` (stopped). A deploy of several `pg_rotation` entries can need longer. Check first that `ccsd` and the administrator's broker answer, because a holder can be waiting on either.
+
+3. End the holder: `kill $HOLDER_PID`. If step 1 still shows it after 15 seconds, run `kill -KILL $HOLDER_PID`. A stopped process ends only with the second.
+
+Never delete `pg-rotation.lock`. The kernel frees the lock when the holder ends. A deleted file lets a second command lock a new file while the old holder still runs.
+
+4. Finish what the holder was doing. Run step 1 again: a waiting command may now hold the lock and go on. If you ended `melt deploy` or `melt deploy stop`, run that command again. If you ended `pg-supervise` or `melt deploy resume`, run `resume`.
+
+```sh
+melt deploy resume $SPEC
+melt deploy status $SPEC
+```
+
+Evidence: `status` prints `broker serving`. The session supervisor reads the session record again once it holds the lock. It keeps a newer broker that runs, and it ends if `melt deploy stop` removed the record. No test hangs a holder and runs these commands. Evidence tier: advisory.
 
 ## Probe the edge from outside
 

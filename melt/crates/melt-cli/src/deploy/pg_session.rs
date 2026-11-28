@@ -16,6 +16,10 @@
 //! The supervisor holds no secret. It sends the session id and the binding the deploy derived, and the broker
 //! still gets every password from core.
 //!
+//! It starts a broker only under the deploy lock, and it reads the session record again once it holds the lock
+//! (feature `ccsd-power-loss-recovery-completes`). A newer session whose broker runs is kept and renewed. A record
+//! that is gone ends the supervisor.
+//!
 //! A host restart ends it with every other deploy process. `melt deploy resume <spec>` is melt's startup path
 //! (feature `melt-pg-supervisor-survives-reboot`): for each declaration whose session record the deploy state still
 //! holds, it starts the supervisor again, and the supervisor starts the broker on a new session when the old one
@@ -156,7 +160,10 @@ fn write_status(spec: &Spec, d: &PgRotationSpec, state: &str, renewed: u64, deta
     }
 }
 
-fn read_session(spec: &Spec, d: &PgRotationSpec) -> Result<([u8; 16], [u8; 16]), String> {
+/// A session id and its incarnation, as the session record holds them.
+type Session = ([u8; 16], [u8; 16]);
+
+fn read_session(spec: &Spec, d: &PgRotationSpec) -> Result<Session, String> {
     let f = session_file(spec, d);
     let t = fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
     let mut it = t.split_whitespace().map(unhex16);
@@ -220,7 +227,37 @@ fn resume_test_pause() {
     }
 }
 
-/// The supervisor loop. Returns only when its own state cannot be read.
+/// What [`rebind`] did once it held the deploy lock.
+enum Rebound {
+    /// A new session is bound and this process started the broker on it.
+    Started(std::process::Child, Session),
+    /// Another command recorded a newer session and its broker runs. It is kept, and renewed from now on.
+    Adopted(Session),
+    /// The record is gone, as `melt deploy stop` leaves it. Nothing was bound or started.
+    Stopped,
+}
+
+/// Bind a new session and start the broker again, under the deploy lock. The wait for that lock has no bound, so the
+/// session record is read again once it is held: `held` is what the supervisor read before, and another command may
+/// have changed the record since. The lock lasts until the new broker and its record are in place, so a stop sees
+/// both or neither.
+fn rebind(spec: &Spec, d: &PgRotationSpec, held: Session) -> Result<Rebound, String> {
+    let _lock = lock_state(spec)?;
+    if matches!(session_file(spec, d).try_exists(), Ok(false)) {
+        return Ok(Rebound::Stopped);
+    }
+    // A record that cannot be read is written again by the launch.
+    if let Ok(now) = read_session(spec, d) {
+        if now != held && broker_pid(spec, d).is_some() {
+            return Ok(Rebound::Adopted(now));
+        }
+    }
+    let child = launch(spec, d, true)?;
+    Ok(Rebound::Started(child, read_session(spec, d)?))
+}
+
+/// The supervisor loop. Returns when its own state cannot be read, and when it finds the session record gone after
+/// it took the deploy lock.
 pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
     let d = spec
         .pg_rotation
@@ -286,11 +323,30 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                 }
             }
             if need_rebind {
-                // The lock lasts until the new broker and its record are in place, so a stop sees both or neither.
-                match lock_state(spec).and_then(|lock| Ok((launch(spec, d, true)?, lock))) {
-                    Ok((c, _lock)) => {
+                match rebind(spec, d, (session, incarnation)) {
+                    Ok(Rebound::Stopped) => {
+                        eprintln!(
+                            "pg_rotation {role}: the session record is gone, so the supervisor ends and starts nothing"
+                        );
+                        return Ok(());
+                    }
+                    Ok(Rebound::Adopted(now)) => {
+                        (session, incarnation) = now;
+                        // Renewed on the next tick, which also confirms core knows it.
+                        last_renew = None;
+                        expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
+                        need_rebind = false;
+                        write_status(
+                            spec,
+                            d,
+                            "degraded",
+                            last_renewed,
+                            "another command recorded a newer session and its broker runs: it is kept and not renewed yet",
+                        );
+                    }
+                    Ok(Rebound::Started(c, now)) => {
                         child = Some(c);
-                        (session, incarnation) = read_session(spec, d)?;
+                        (session, incarnation) = now;
                         last_renew = Some(Instant::now());
                         expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
                         last_renewed = now_unix();
@@ -533,6 +589,7 @@ pub(super) fn status_line(spec: &Spec, d: &PgRotationSpec) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pg_rotation::{hex, pid_file};
     use super::*;
 
     #[test]
@@ -554,12 +611,7 @@ mod tests {
     #[test]
     fn without_a_supervisor_a_fresh_restart_is_degraded_and_an_old_or_failed_one_is_failed() {
         let root = std::env::temp_dir().join(format!("pgrot-status-{}", std::process::id()));
-        let text = format!(
-            "release: r1\nruntime: {{root: {root}, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    database: {{role: app_rw, name: appdb, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: /nonexistent/pgrot-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:6570'\n",
-            root = root.display(),
-            d = "0".repeat(64)
-        );
-        let spec = Spec::parse(&text).unwrap();
+        let spec = test_spec(&root);
         let d = &spec.pg_rotation[0];
         fs::create_dir_all(state_dir(&spec)).unwrap();
         // This test process is alive and is no supervisor, as a reused pid after a reboot is not.
@@ -594,6 +646,132 @@ mod tests {
             l.contains("FAILED: the session supervisor is not running"),
             "{l}"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A spec whose only paths that exist are under `root`. No CCSD daemon listens at its socket.
+    fn test_spec(root: &std::path::Path) -> Spec {
+        let text = format!(
+            "release: r1\nruntime: {{root: {root}, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    database: {{role: app_rw, name: appdb, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: /nonexistent/pgrot-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:6570'\n",
+            root = root.display(),
+            d = "0".repeat(64)
+        );
+        Spec::parse(&text).unwrap()
+    }
+
+    fn write_session(spec: &Spec, d: &PgRotationSpec, s: Session) {
+        let text = format!("{} {}\n", hex(&s.0), hex(&s.1));
+        fs::write(session_file(spec, d), text).unwrap();
+    }
+
+    /// A thread of this process waits for the `flock` on `file`: `/proc/locks` lists a blocked request with `->`.
+    fn waits_for(file: &std::path::Path) -> bool {
+        let inode = format!(":{} ", fs::metadata(file).unwrap().ino());
+        let pid = std::process::id().to_string();
+        fs::read_to_string("/proc/locks").unwrap().lines().any(|l| {
+            l.contains("-> FLOCK") && l.contains(&inode) && l.split_whitespace().any(|w| w == pid)
+        })
+    }
+
+    /// Holds the deploy lock, starts a rebind that read `held` before, waits until it blocks on the lock, applies
+    /// `change`, releases the lock and returns what the rebind did.
+    fn rebind_after(
+        spec: &Spec,
+        held: Session,
+        change: impl FnOnce(&PgRotationSpec),
+    ) -> Result<Rebound, String> {
+        let d = &spec.pg_rotation[0];
+        let lock = lock_state(spec).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| rebind(spec, d, held));
+            let file = spec.root.join("pg-rotation.lock");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !waits_for(&file) {
+                assert!(
+                    !waiter.is_finished(),
+                    "the rebind did not wait for the lock"
+                );
+                assert!(Instant::now() < deadline, "the rebind never blocked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            change(d);
+            drop(lock);
+            waiter.join().unwrap()
+        })
+    }
+
+    /// A process that passes for the broker started on `session`: its first argument ends in `ccsd-pg-broker` and
+    /// it names the session. It only sleeps. Killed and reaped on drop.
+    struct StandIn(std::process::Child);
+
+    impl StandIn {
+        fn start(spec: &Spec, d: &PgRotationSpec, session: Session) -> StandIn {
+            let child = Command::new("/bin/sh")
+                .arg0("ccsd-pg-broker")
+                // The second command keeps the shell from replacing itself with `sleep`.
+                .args(["-c", "sleep 60; :", "stand-in", "--session-id"])
+                .arg(hex(&session.0))
+                .stdin(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            fs::write(pid_file(spec, d), format!("{pid}\n")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while broker_pid(spec, d) != Some(pid as i32) {
+                assert!(Instant::now() < deadline, "the stand-in never ran");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            StandIn(child)
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            // SAFETY: kill on the process group this test started, whose leader is not reaped yet.
+            unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_session_record_changed_while_waiting_for_the_lock_is_seen_after_it_is_taken() {
+        let root = std::env::temp_dir().join(format!("pgrot-reread-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let spec = test_spec(&root);
+        let d = &spec.pg_rotation[0];
+        fs::create_dir_all(state_dir(&spec)).unwrap();
+        let old: Session = ([0x11; 16], [0x22; 16]);
+        let new: Session = ([0x33; 16], [0x44; 16]);
+
+        // Unchanged record: the rebind goes on to bind, and fails here because no core listens.
+        write_session(&spec, d, old);
+        let Err(e) = rebind_after(&spec, old, |_| {}) else {
+            panic!("an unchanged record did not lead to a bind");
+        };
+        assert!(e.contains("cannot reach the CCSD daemon"), "{e}");
+
+        // Another command binds a new session and starts its broker while the rebind waits.
+        let mut stand_in = None;
+        let seen = rebind_after(&spec, old, |d| {
+            write_session(&spec, d, new);
+            stand_in = Some(StandIn::start(&spec, d, new));
+        })
+        .unwrap();
+        assert!(matches!(seen, Rebound::Adopted(s) if s == new));
+        assert!(broker_pid(&spec, d).is_some(), "the newer broker was ended");
+        drop(stand_in);
+
+        // A newer record with no broker running is no reason to keep it: the rebind binds.
+        write_session(&spec, d, old);
+        let changed = rebind_after(&spec, old, |d| write_session(&spec, d, new));
+        assert!(changed.is_err_and(|e| e.contains("cannot reach the CCSD daemon")));
+
+        // `melt deploy stop` removes the record while the rebind waits: nothing is bound or started.
+        write_session(&spec, d, old);
+        let stopped = rebind_after(&spec, old, |d| forget(&spec, d)).unwrap();
+        assert!(matches!(stopped, Rebound::Stopped));
+        assert!(!session_file(&spec, d).exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
