@@ -2318,9 +2318,11 @@ two cases in `tests/runtime_journal.rs`.
 
 **A job never reads running after its process is gone** (feature `fastenv-job-state-after-server-death`). The cause:
 recovery decided once, when the server opened, and nothing watched what it left live. The thread that records a job's
-own exit is started only by the daemon that launched the job. So an adopted job whose process exited later read
-`running` with no end, and so did a job adopted while it was still exiting (`recovery::reconcile_one`). An
-`uncertain` one waited for the next restart.
+own exit is started only by the daemon that launched the job. So, for a launcher whose jobs can outlive their server,
+an adopted job whose process exited later read `running` with no end, and so did a job adopted while it was still
+exiting (`recovery::reconcile_one`). For every launcher an `uncertain` one waited for the next restart. The Native
+provider had already stopped adopting an exiting job ("A job still exiting at restart" above), so this does not claim
+a new fix for the `record-profile` failure of "reads Running, not ended".
 
 The version 1 server now decides again about every incarnation its restart left live, with the same rule
 (`recovery::reconcile_incarnation`).
@@ -2335,7 +2337,8 @@ The version 1 server now decides again about every incarnation its restart left 
 - A `stop` of such an incarnation records its end itself. The check and the timer leave it alone until the stop's
   result is stored.
 
-An open event stream learns of an end from the timer, so up to one interval late. The 1 second interval is an
+An open event stream learns of an end from the timer or from another request, so it can learn late: one interval, plus
+the 2 second grace of each `uncertain` cleanup the timer waits out before it. The 1 second interval is an
 implementer default, not an owner decision. Adoption applies only to a launcher whose jobs can outlive their server.
 On the Native provider every job still ends with its server.
 

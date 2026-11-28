@@ -210,7 +210,7 @@ pub fn remove_if_empty(probe: &dyn ProcessProbe, name: &str) -> bool {
 #[derive(Default)]
 pub struct Report {
     /// Incarnations held `Uncertain` because their cgroup is not proven empty.
-    /// Their charge stays, and the next restart's sweep retries.
+    /// Their charge stays. The server's recheck timer, or the next restart, retries.
     pub cleanup_pending: Vec<(IncarnationId, String)>,
     /// `inc-<uuid>` cgroups with no live owner that could not be proven empty.
     /// The ledger inventory must count them as holders.
