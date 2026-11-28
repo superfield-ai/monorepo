@@ -1,6 +1,6 @@
 # HTTP: the melt-http server and client
 
-Status: built in four features: `melt-http-hyper`, `melt-http-client-bought`, `melt-http-tls-handshake-timeout`, and `melt-http-multipart`. Crate: `melt-http`.
+Status: built in four features: `melt-http-hyper`, `melt-http-client-bought`, `melt-http-tls-handshake-timeout`, and `melt-http-multipart`. The send timeout and the copy-free send came with `melt-http-send-timeout-and-zero-copy-body`. Crate: `melt-http`.
 
 This is melt-http's design note. One agent should be able to rewrite the crate from it in one day.
 
@@ -16,6 +16,7 @@ Melt writes no HTTP and no TLS. It buys `hyper`, `hyper-util`, `rustls`, `tokio-
 - `hyper-util`'s automatic builder then serves HTTP/1.1 or HTTP/2 on the connection.
 - `GET /healthz` and `GET /readyz` answer before any middleware, so probes need no credentials.
 - An app may register a deep check with `Server::deep_check`. `GET /healthz/deep` then answers 200 when the check resolves to true and 503 when it resolves to false. The check is async, so it can ping a dependency such as Postgres. It also answers before any middleware. Without a registered check, `/healthz/deep` falls through to the router.
+- A send that makes no progress is ended ("Stalled sends" below).
 - On shutdown the loop stops accepting. Open connections get the drain timeout to finish. Then they are aborted.
 
 ## One path reading
@@ -80,6 +81,57 @@ The HTTP/1.1 connection also sets hyper's `half_close(true)`. Without it, hyper 
 HTTP/2 needs no connection-level linger for a refusal. Hyper answers the stream and resets it with no error, and the connection stays open for other streams. This was reasoned from hyper's behavior and has not been tested. The linger still runs when an HTTP/2 connection ends, and it ends at once on a client that has closed.
 
 Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 413, a client that never stops sending is cut off at the byte bound, a client that trickles is cut off at the deadline, normal requests close without delay, and 60 uploads that half-close each get the 413. Defeat runs, 14 October 2026: with the linger removed, the 100-send test fails with 100 broken pipes. With `half_close(true)` removed, the half-close test fails on its first upload. Three TLS tests run the same paths over rustls: 20 uploads that send close_notify each get the 413, a client that keeps sending past the refusal reads the 413 and is cut off at the bound, and ten slow 16 MiB sends get the 413. With the linger removed, the slow TLS test fails with Broken pipe. With `half_close` removed, the TLS half-close test fails on its first upload. HTTP/2 is not covered by a test.
+
+## Stalled sends
+
+A client that stops taking a response would hold the connection, the response body, and whatever the body holds, such as a download slot. So the server bounds how long a send may make no progress.
+
+| Limit | Builder method | Default | What it bounds |
+| --- | --- | --- | --- |
+| Send timeout | `send_timeout` | 30 seconds | The time a write to the socket makes no progress, on HTTP/1.1 and HTTP/2. |
+| HTTP/2 send timeout | `h2_send_timeout` | 180 seconds | The time an HTTP/2 stream waits for the client to make room in its window. |
+
+The defaults are the public constants `DEFAULT_SEND_TIMEOUT` and `DEFAULT_H2_SEND_TIMEOUT`. Zero turns that one timeout off.
+
+Two clocks cover a stall.
+
+- **The socket clock** covers HTTP/1.1 and HTTP/2. It runs while a write on the accepted socket is blocked. It sits under TLS, so it times the bytes the socket really takes. It is the bought `tokio-io-timeout` (`docs/decisions.md`, 2026-11-27, the send timeout). When it fires, the connection is closed. A connection dropped with a blocked write is reset, so the kernel keeps no unsent bytes for it.
+- **The stream clock** covers HTTP/2 only. A client can stop taking one stream while it still reads the connection, so no write blocks. The server hands hyper the body in slices of at most 64 KiB. The clock runs from each slice until hyper asks for the next one, which it does only when the client has made room. When it fires, that stream is reset and its body is dropped. The connection and its other streams carry on.
+
+The clocks never run while the handler or the body is producing. A slow query or a quiet event stream is not cut off.
+
+The send timeout is not a minimum rate that the server measures. A client that makes progress within each timeout is never cut off. A send is ended between one and about two timeouts after the client's last progress on the socket, because the kernel may take a few more bytes while the client's receive buffer fills.
+
+### The slowest rate each protocol allows
+
+What the server can see as progress differs by protocol, so the slowest rate does too. These are the rates at the defaults.
+
+| Protocol | Progress the server sees | Slowest rate at the defaults |
+| --- | --- | --- |
+| HTTP/1.1 | Any byte the kernel takes. | About 20 KiB each second for a client that holds a full 6 MiB receive buffer, the Linux default maximum. About 7 KiB each second for one that has not grown its buffer. |
+| HTTP/2 | A window update, after the client has read part of its window. | For a client that sends one after half its window, as browsers do: half the window in 180 seconds. That is 17.1 KiB each second at a 6 MiB window and 5.7 KiB each second at 2 MiB. A client that sends them sooner may be slower. |
+
+- **HTTP/1.1.** The runtime calls a full socket writable again only after about a third of its send buffer has drained, which can be megabytes. So before a write counts as blocked, melt-http offers the bytes to the kernel itself. The limit that is left is the client's own kernel: it makes no room until its application has read a good part of the receive buffer. Measured on Linux over loopback on 28 November 2026, with a 6 MiB buffer: a client that read at least 600 KiB in each timeout stayed connected, and one that read 450 KiB or less was cut off. Another network or another client system can differ.
+- **HTTP/2.** A client with a larger window must read faster: a 16 MiB window needs about 46 KiB each second. Raise `h2_send_timeout` for such clients. A client that shares one connection window among many streams must let each stream take a slice within the timeout. The HTTP/1.1 rule holds too for a client that stops reading its socket.
+
+A server that raises `h2_send_timeout` holds a stalled stream's slot that much longer. A server that lowers it cuts off slower clients.
+
+What a stalled client can still hold:
+
+- A body is dropped when hyper has taken its last frame, even if the client has not read it. On HTTP/2 hyper then holds at most the last slice.
+- After a stream reset, an HTTP/2 connection with nothing left to write stays open and idle, like any other idle HTTP/2 connection.
+
+## Frames are sent without a copy
+
+A streamed body's frames go to the socket from their own memory. This needs vectored writes on every layer between hyper and the socket. Without them hyper copies each HTTP/1.1 frame into its own buffer, which doubles the memory a streamed file takes. The wrapper that shares the connection between hyper and the linger passes them through.
+
+| Transport | What is copied |
+| --- | --- |
+| HTTP/1.1 | No body byte. hyper writes the head and the chunk framing from its own buffers. |
+| HTTP/2 | The first 247 bytes of each DATA frame, at most 16 KiB unless the client asks for more, so about 1.5 percent. The bought `h2` crate copies them beside the frame header, into a buffer it already has, and offers no setting to stop it. No whole frame is copied, and memory does not double (owner decision, 28 November 2026). |
+| TLS | rustls encrypts from the frame's memory into its own bounded record buffer. Encryption always writes new bytes. |
+
+The test `a_streamed_bodys_frames_reach_the_socket_without_a_copy` in `src/server.rs` downloads through the server path over a real socket and checks the address of every byte written. It covers both HTTP/1.1 framings and HTTP/2. TLS is not covered by it.
 
 ## Cookies and route permissions
 
@@ -303,6 +355,20 @@ The tests live in `crates/melt-http/tests`. They run on real loopback sockets wi
 - `client.rs`: the client against melt-http's own server.
 - `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, a delimiter line longer than the boundary, and the body, part, header block (8 KiB read, 9 KiB refused at chunk sizes 1 to 100000, an endless block, a second part), and count limits. Defeat run, 14 November 2026 (header block cap): with the scanner disabled, the 9 KiB case is read and `a_header_block_over_the_cap_is_refused_at_every_chunk_size` fails. Defeat run, 14 November 2026 (parser): with the hand-written parser restored, `a_delimiter_line_longer_than_the_boundary_is_refused_as_incomplete` fails. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.
+
+- `send.rs`: stalled sends, "Stalled sends" above. A client that stops reading is cut off and the slot its body holds is freed: HTTP/1.1 plain and over TLS, one HTTP/2 stream plain and over TLS, and an HTTP/2 client that stops reading its socket. A slow HTTP/1.1 client and a slow HTTP/2 client that keep reading get the whole file. A body slower than the timeout is not cut off. A zero timeout leaves a stalled client alone, and so does the longest one. Two tests in `src/server.rs` run the default settings on an in-memory connection with tokio's paused clock: an HTTP/2 client with a 6 MiB window that reads 100 MiB at 25 KiB each second, and grants room only once half the window is read, gets it all, and a stalled HTTP/2 stream is cut off after 180 seconds.
+
+Defeat runs, 27 November 2026, each by one change to the source:
+
+- With the shared connection wrapper reporting no vectored writes, the copy test fails: 0 body bytes come from the frames' own memory on HTTP/1.1.
+- With both clocks off, the five stalled-client tests fail.
+- With the stream clock off, the two stalled HTTP/2 stream tests fail.
+- With the socket clock off, the plain and TLS HTTP/1.1 tests fail.
+- With the kernel offer removed, the slow HTTP/1.1 client is reset.
+- With the slices removed, the slow HTTP/2 client's stream is reset.
+- With the stream clock left running while the body is producing, the slow body test fails.
+
+Defeat runs, 28 November 2026: with `DEFAULT_H2_SEND_TIMEOUT` at 30 or at 120 seconds, the 25 KiB each second HTTP/2 download is reset.
 
 Defeat runs, 10 October 2026:
 
