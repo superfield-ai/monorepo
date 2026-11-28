@@ -18,8 +18,8 @@ fn the_root_agents_file_states_that_the_build_dir_waits_for_the_last_tick() {
         .expect("the build dir step");
     assert!(
         rule.contains(
-            "For a feature with open criteria the dir stays until the last item is ticked, \
-             so do not remove it by hand before that."
+            "For a feature with open criteria `adopt-merged` keeps the dir until the last \
+             item is ticked, so do not release it before that."
         ),
         "{rule}"
     );

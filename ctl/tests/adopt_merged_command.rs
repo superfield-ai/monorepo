@@ -1740,6 +1740,34 @@ fn reopen_returns_a_dropped_waiting_feature_to_waiting_and_says_so() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A dropped waiting feature whose items were all ticked meanwhile comes back
+/// complete: `reopen` says so, and its file is archived as merged.
+#[test]
+fn reopen_completes_a_dropped_waiting_feature_with_nothing_left_open() {
+    let (root, repo, store, merged) = setup_with_criteria("reopen-ticked");
+    ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    ok(&repo, &store, &["set-status", "ext", "wontfix"]);
+    tick(&repo, &store, "legacy-1");
+    tick(&repo, &store, "legacy-2");
+
+    let said = ok(&repo, &store, &["reopen", "ext"]);
+    assert!(
+        said.contains(&format!(
+            "Every checklist item is complete: ext is merged at {merged}."
+        )),
+        "{said}"
+    );
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged\n"), "{shown}");
+    let archived = git(&store, &["ls-files", "archive"]);
+    let text = std::fs::read_to_string(store.join(archived.lines().next().unwrap())).unwrap();
+    assert!(text.contains("outcome: 'merged'"), "{text}");
+    assert!(!text.contains("pending_merge"), "{text}");
+    let ready = ok(&repo, &store, &["show", "--ready"]);
+    assert!(ready.contains("dependent ["), "{ready}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A feature completed by a tick long after its merge is dated by the tick,
 /// not by the merge commit.
 #[test]
