@@ -9,6 +9,9 @@
 //! file open under it. A dir with no record is never touched: it is reported
 //! as unowned. A feature missing from the plan is not "merged", so it is kept.
 //!
+//! `forgectl adopt-merged` passes [`release_keeping`] a keeper that moves the
+//! dir's logs out first (`build_logs`).
+//!
 //! Every path is guarded by [`checked_dir`] (CTL-N-9): it must canonicalise to
 //! an existing directory, not a symlink, strictly under the one build root the
 //! caller passes. [`register`] refuses anything else and stores the canonical
@@ -292,12 +295,7 @@ fn unsafe_path(dir: &Path, build_root: &Path) -> Option<String> {
     checked_dir(dir, build_root).err()
 }
 
-/// Release the outputs of `feature` (or of every feature, when `None`), and
-/// report each of `also_check` that has no record as unowned.
-///
-/// `state` answers the plan's view of a feature. `in_use` answers whether a
-/// process has a file open under a dir ([`dir_in_use`] in production).
-/// `dry_run` reports what would be freed and changes nothing.
+/// [`release_keeping`] with nothing to keep: `forgectl build-output release`.
 pub fn release(
     ledger: &Path,
     build_root: &Path,
@@ -306,6 +304,40 @@ pub fn release(
     state: &dyn Fn(&str) -> FeatureState,
     in_use: &dyn Fn(&Path) -> bool,
     dry_run: bool,
+) -> Result<Vec<Line>, String> {
+    release_keeping(
+        ledger,
+        build_root,
+        feature,
+        also_check,
+        state,
+        in_use,
+        dry_run,
+        &|_, _| Ok(0),
+    )
+}
+
+/// Release the outputs of `feature` (or of every feature, when `None`), and
+/// report each of `also_check` that has no record as unowned.
+///
+/// `state` answers the plan's view of a feature. `in_use` answers whether a
+/// process has a file open under a dir ([`dir_in_use`] in production).
+/// `dry_run` reports what would be freed and changes nothing.
+///
+/// `keep` runs right before a dir is deleted, after every guard has passed,
+/// with the canonical path the delete will use. It moves out what must outlive
+/// the dir and returns the bytes it moved. When it fails the dir stays and so
+/// does its record. A dry run never calls it.
+#[allow(clippy::too_many_arguments)]
+pub fn release_keeping(
+    ledger: &Path,
+    build_root: &Path,
+    feature: Option<&str>,
+    also_check: &[PathBuf],
+    state: &dyn Fn(&str) -> FeatureState,
+    in_use: &dyn Fn(&Path) -> bool,
+    dry_run: bool,
+    keep_first: &dyn Fn(&OwnerRecord, &Path) -> Result<u64, String>,
 ) -> Result<Vec<Line>, String> {
     let _lock = lock_ledger(ledger)?;
     let records = read_ledger(ledger)?;
@@ -389,6 +421,26 @@ pub fn release(
             }
         };
         let bytes = open_up_and_measure(&target, true);
+        let moved = match keep_first(&r, &target) {
+            Ok(m) => m,
+            Err(why) => {
+                line(Outcome::Refused(format!(
+                    "the logs could not be kept, so the dir stays: {why}"
+                )));
+                keep.push(r.clone());
+                continue;
+            }
+        };
+        // The keeper takes time: nothing may replace the dir meanwhile.
+        if checked_dir(&target, build_root).as_ref() != Ok(&target) {
+            line(Outcome::Refused(format!(
+                "{} changed while its logs were kept",
+                target.display()
+            )));
+            keep.push(r.clone());
+            continue;
+        }
+        let bytes = bytes.saturating_sub(moved);
         match std::fs::remove_dir_all(&target) {
             Ok(()) => lines.push(Line {
                 dir: r.dir.clone(),

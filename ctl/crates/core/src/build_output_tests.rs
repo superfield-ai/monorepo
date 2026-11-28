@@ -261,3 +261,26 @@ fn a_read_only_tree_is_freed_and_the_bytes_are_reported() {
     assert_eq!(l.outcome, Outcome::Freed);
     assert_eq!(l.bytes, 4097);
 }
+
+/// A dir whose logs could not be kept is not deleted, and the keeper runs only
+/// for a dir every guard has passed.
+#[test]
+fn a_failed_keeper_leaves_the_dir_and_its_record() {
+    let root = scratch("keeper");
+    let ledger = root.join(LEDGER_FILE);
+    let merged = make_dir(&root, "merged");
+    let active = make_dir(&root, "active");
+    register(&ledger, &root, rec("merged-f", &merged)).unwrap();
+    register(&ledger, &root, rec("active-f", &active)).unwrap();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let lines = release_keeping(&ledger, &root, None, &[], &state, &|_| false, false, &|_, d| {
+        seen.borrow_mut().push(d.to_path_buf());
+        Err("disk full".to_string())
+    })
+    .unwrap();
+    assert_eq!(*seen.borrow(), vec![merged.clone()]);
+    assert!(merged.join("debug/artifact").exists(), "the dir must stay");
+    let l = lines.iter().find(|l| l.dir == merged).unwrap();
+    assert!(matches!(&l.outcome, Outcome::Refused(why) if why.contains("disk full")), "{l:?}");
+    assert_eq!(read_ledger(&ledger).unwrap().len(), 2);
+}
