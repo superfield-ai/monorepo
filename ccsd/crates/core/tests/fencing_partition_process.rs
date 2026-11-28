@@ -889,13 +889,33 @@ fn manual_attestation_fences_the_partitioned_writer() {
     after_activation(p, first, v, false);
 }
 
+/// The credential lifetime of the expiry wait case. The "too soon" call must
+/// reach core inside it on a loaded host: with 2 s it did not, and core rightly
+/// took the wait.
+const EXPIRY_LIFETIME_SECS: u64 = 60;
+
+/// Returns once the lifetime has passed since `item1_answered`. Core counts
+/// whole seconds, so one more is waited.
+fn wait_out_the_lifetime(item1_answered: Instant) {
+    let all = Duration::from_secs(EXPIRY_LIFETIME_SECS + 1);
+    std::thread::sleep(all.saturating_sub(item1_answered.elapsed()));
+}
+
 #[test]
 fn the_expiry_wait_fences_the_partitioned_writer() {
-    let p = pair(0x63, FencingMode::Infrastructure, 2, false);
+    let p = pair(
+        0x63,
+        FencingMode::Infrastructure,
+        EXPIRY_LIFETIME_SECS,
+        false,
+    );
     let (_, first, v) = until_item1(&p);
+    // Item 1 is done by now, so the lifetime has passed at the latest this
+    // long from here.
+    let item1_answered = Instant::now();
     let (ok, text) = p.b.ctl(&["fence", "expiry-wait"]);
     assert!(!ok && field(&text, "item2") == "none", "too soon: {text}");
-    std::thread::sleep(Duration::from_secs(3));
+    wait_out_the_lifetime(item1_answered);
     let (ok, text) = p.b.ctl(&["fence", "expiry-wait"]);
     assert!(ok && field(&text, "item2") == "expiry_wait", "{text}");
     let (ok, text) = p.b.ctl(&["fence", "activate"]);
