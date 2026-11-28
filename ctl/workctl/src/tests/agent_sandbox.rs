@@ -182,7 +182,7 @@
     /// never asked.
     #[test]
     fn docker_stays_the_default_until_the_operator_switch_is_set() {
-        let (_repo, wt) = repo_with_worktree("workctl-native-turn-default");
+        let (_repo, wt) = repo_without_containers("workctl-native-turn-default");
         let home = native_home("default");
         let mut db = Database::new();
         db.sandbox = docker_sandbox("agent:1");
@@ -267,7 +267,7 @@
     /// wrapper come back for a config that selected fastenv, which is the silent fallback it exists to refuse.
     #[test]
     fn defeat_run_falling_back_to_docker_on_a_native_failure_is_caught() {
-        let (_repo, wt) = repo_with_worktree("workctl-native-turn-defeat");
+        let (_repo, wt) = repo_without_containers("workctl-native-turn-defeat");
         let home = native_home("defeat");
         let env = env_of(&home, &[]);
         let mut db = Database::new();
@@ -357,6 +357,23 @@
             "got: {}",
             err
         );
+    }
+
+    /// [`repo_with_worktree`] for a test that starts no container: see
+    /// [`starts_no_container`].
+    fn repo_without_containers(name: &str) -> (PathBuf, PathBuf) {
+        let (repo, wt) = repo_with_worktree(name);
+        starts_no_container(&wt);
+        (repo, wt)
+    }
+
+    /// Answer "no such container" for this worktree's agent container. The
+    /// sandbox asks Docker that before it prepares or imports, and a test
+    /// that starts no container needs no daemon to hear it.
+    fn starts_no_container(wt: &Path) {
+        let mut absent = ABSENT_AGENT_CONTAINERS.lock().unwrap();
+        absent.push(agent_container_name(wt));
+        absent.push(agent_container_name(&wt.canonicalize().unwrap()));
     }
 
     /// Build a git repo with a worktree, and return (repo, worktree).
@@ -824,7 +841,7 @@
     /// real repository.
     #[test]
     fn a_commit_made_in_the_scratch_store_is_imported() {
-        let (repo, wt) = repo_with_worktree("workctl-sandbox-import-test");
+        let (repo, wt) = repo_without_containers("workctl-sandbox-import-test");
         let iso = GitIsolation::plan(&wt).unwrap();
         iso.materialise().unwrap();
         let before = git_rev(&iso.worktree, "refs/heads/feature/x").unwrap();
@@ -872,7 +889,7 @@
     /// holding the pre-run value would refuse everything after step one.
     #[test]
     fn every_step_of_a_flow_imports_not_just_the_first() {
-        let (repo, wt) = repo_with_worktree("workctl-sandbox-steps-test");
+        let (repo, wt) = repo_without_containers("workctl-sandbox-steps-test");
         let iso = GitIsolation::plan(&wt).unwrap();
         iso.materialise().unwrap();
         let shadow = iso.shadow().display().to_string();
@@ -905,7 +922,7 @@
     /// it is a thing to look at, not a thing to apply.
     #[test]
     fn a_rewritten_history_is_refused_and_kept_for_inspection() {
-        let (repo, wt) = repo_with_worktree("workctl-sandbox-rewrite-test");
+        let (repo, wt) = repo_without_containers("workctl-sandbox-rewrite-test");
         let iso = GitIsolation::plan(&wt).unwrap();
         iso.materialise().unwrap();
         let before = git_rev(&iso.worktree, "refs/heads/feature/x").unwrap();
@@ -971,7 +988,7 @@
     /// git command through it.
     #[test]
     fn a_changed_gitfile_is_restored_before_the_import_trusts_it() {
-        let (repo, wt) = repo_with_worktree("workctl-sandbox-gitfile2-test");
+        let (repo, wt) = repo_without_containers("workctl-sandbox-gitfile2-test");
         let iso = GitIsolation::plan(&wt).unwrap();
         iso.materialise().unwrap();
         let gitfile = Path::new(&iso.worktree).join(".git");
@@ -990,7 +1007,7 @@
     /// runs after every invocation, so its no-op has to be a real no-op.
     #[test]
     fn an_import_with_nothing_new_leaves_the_repository_alone() {
-        let (repo, wt) = repo_with_worktree("workctl-sandbox-noop-test");
+        let (repo, wt) = repo_without_containers("workctl-sandbox-noop-test");
         let iso = GitIsolation::plan(&wt).unwrap();
         iso.materialise().unwrap();
         let before = git_ok(
@@ -1765,6 +1782,27 @@ fn failed_docker_removal_blocks_recovery() {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     let error = reconcile_agent_container_with("workctl-agent-fixture", docker.to_str().unwrap()).unwrap_err();
     assert!(error.contains("injected stop failure"), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Docker saying the container does not exist, in either of its wordings,
+/// leaves nothing to recover. Any other failed inspect refuses. The tests that
+/// start no container skip this question, so it is asked here with a stand-in.
+#[test]
+fn only_an_absent_agent_container_needs_no_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("workctl-absent-container-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let inspect = |tag: &str, said: &str| {
+        let docker = dir.join(tag);
+        std::fs::write(&docker, format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        reconcile_agent_container_with("workctl-agent-fixture", docker.to_str().unwrap())
+    };
+    inspect("container", "Error: No such container: workctl-agent-fixture").unwrap();
+    inspect("object", "Error: No such object: workctl-agent-fixture").unwrap();
+    let error = inspect("daemon", "Cannot connect to the Docker daemon").unwrap_err();
+    assert!(error.contains("Cannot connect"), "{error}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

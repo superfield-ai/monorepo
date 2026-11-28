@@ -1728,6 +1728,11 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
     let engine2 = Arc::new(AttemptEngine::new(projects, Arc::clone(&durable), root.join("repos"), root.join("runs"))
         .with_clock(Arc::clone(&clock) as Arc<dyn Fn() -> u64 + Send + Sync>)
         .with_reaper_interval(std::time::Duration::from_millis(100))
+        // The fixture starts no container, so the supervisor and the daemon
+        // probe answer for it: the real ones ask a Docker daemon this test
+        // does not need.
+        .with_runtime_supervisor(Arc::new(FakeSupervisor::new()))
+        .with_docker_probe(Arc::new(|| true))
         .with_step_runner(Arc::new(ScriptStepRunner::new())));
         
     engine2.reconcile().unwrap();

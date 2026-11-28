@@ -159,6 +159,7 @@
             }
         }
         let (_scratch, wt, home) = vendor_scratch("defeat");
+        starts_no_container(&wt);
         for vendor in ["claude", "opencode", "codex"] {
             assert_eq!(no_silent_fallback(vendor, &wt, &home), Ok(()), "{vendor}");
             NATIVE_FALLS_BACK_TO_DOCKER.with(|d| d.set(true));
@@ -174,6 +175,7 @@
     #[test]
     fn opencode_and_codex_run_natively_with_the_switch_and_on_docker_without_it() {
         let (_scratch, wt, home) = vendor_scratch("route");
+        starts_no_container(&wt);
         // An EMPTY home: no login file of any vendor exists, and none is needed.
         let empty = std::env::temp_dir().join(format!("workctl-vendor-empty-{}", std::process::id()));
         let _guard = VendorScratch(vec![empty.clone()]);

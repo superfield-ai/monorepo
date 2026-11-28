@@ -10,12 +10,58 @@
 //! `ci/write-test-report.py` carries them as `skipped` in the CI report
 //! (`ctl-import-ci-lane`; both files are at the repository root, not under
 //! `ctl/`).
+//!
+//! [`not_run_without!`] is the other case: a test a hand run in the CI image
+//! cannot run at all, listed by name in `ci/not-run-in-ci.tsv` with its
+//! prerequisite (`ctl-tests-in-ci-image-fixed-or-declared`). Without the
+//! prerequisite it prints `not run:` on the process's own stderr, which
+//! libtest does not capture, and returns. That line is the whole result: the
+//! `ok` libtest prints beside it is no evidence. In the CI lane, or with
+//! [`REQUIRE_ENV`] set to 1, a missing prerequisite fails the test instead.
 
 use std::io::Write;
 use std::path::Path;
 
 /// The file a CI run collects skips in. Unset: skips are printed only.
 pub const SKIP_LOG_ENV: &str = "FORGE_TEST_SKIP_LOG";
+
+/// Set by forgectl's docker_api CI lane, which starts every test that calls
+/// [`not_run_without!`], so a missing prerequisite fails there.
+pub const LANE_ENV: &str = "FORGE_DOCKER_API_CHILD";
+
+/// Set to 1 on a host that has the prerequisites: a missing one fails.
+pub const REQUIRE_ENV: &str = "FORGE_TEST_REQUIRE_PREREQS";
+
+/// Return from the calling test unless `met`, after saying that it did not
+/// run: `forge_test_skip::not_run_without!(docker_ok(), "a Docker daemon");`.
+/// The test needs a row in `ci/not-run-in-ci.tsv`
+/// (`ci/not-run-in-ci-selftest.sh` checks both directions).
+#[macro_export]
+macro_rules! not_run_without {
+    ($met:expr, $needs:expr) => {
+        if !$met {
+            $crate::not_run(env!("CARGO_CRATE_NAME"), $needs);
+            return;
+        }
+    };
+}
+
+/// What [`not_run_without!`] expands to when the prerequisite is missing.
+///
+/// # Panics
+///
+/// In the CI lane and under [`REQUIRE_ENV`], with the same line.
+pub fn not_run(krate: &str, needs: &str) {
+    let line = not_run_line(&test_name(krate), needs);
+    let required = std::env::var_os(LANE_ENV).is_some_and(|v| !v.is_empty())
+        || std::env::var(REQUIRE_ENV).as_deref() == Ok("1");
+    assert!(!required, "{line}");
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+fn not_run_line(test: &str, needs: &str) -> String {
+    format!("not run: {test}: needs {needs}")
+}
 
 /// Record that the calling test is skipping, then let it return:
 /// `forge_test_skip::skipping!("no docker on this host"); return;`. Takes
@@ -74,6 +120,48 @@ mod tests {
             test_name("forge_test_skip"),
             "forge_test_skip::tests::a_skip_is_named_after_the_test_that_took_it"
         );
+    }
+
+    /// This binary again, running [`a_not_run_fixture`] alone, with the two
+    /// variables that make a missing prerequisite fatal set as given.
+    fn run_fixture(env: &[(&str, &str)]) -> std::process::Output {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "tests::a_not_run_fixture", "--ignored"])
+            .env_remove(LANE_ENV)
+            .env_remove(REQUIRE_ENV)
+            .envs(env.iter().copied());
+        command.output().unwrap()
+    }
+
+    #[test]
+    #[ignore = "spawned by a_missing_prerequisite_says_not_run_and_fails_where_required"]
+    fn a_not_run_fixture() {
+        crate::not_run_without!(false, "a thing this fixture never has");
+        panic!("not_run_without! did not return");
+    }
+
+    #[test]
+    fn a_missing_prerequisite_says_not_run_and_fails_where_required() {
+        let line = "not run: forge_test_skip::tests::a_not_run_fixture: \
+                    needs a thing this fixture never has";
+        // Said on the real stderr, without --nocapture, and the test returns.
+        let out = run_fixture(&[]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{out:?}");
+        assert!(said.lines().any(|l| l == line), "{said}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        for env in [(LANE_ENV, "1000:1000"), (REQUIRE_ENV, "1")] {
+            let out = run_fixture(&[env]);
+            assert!(!out.status.success(), "{env:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(line),
+                "{env:?}: {out:?}"
+            );
+        }
     }
 
     #[test]
