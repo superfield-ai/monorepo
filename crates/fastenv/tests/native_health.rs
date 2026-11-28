@@ -162,6 +162,7 @@ fn spec(h: &NativeHarness, command: Vec<String>, readiness: Option<ReadinessProb
         files: vec![],
         readiness,
         incarnation_env: None,
+        image_user: None,
     }
 }
 

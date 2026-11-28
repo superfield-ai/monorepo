@@ -184,6 +184,7 @@ fn spec(lines: usize, per_line_ms: u64) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        image_user: None,
     }
 }
 

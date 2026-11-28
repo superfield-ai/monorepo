@@ -1223,13 +1223,6 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             ));
         }
     }
-    if (!secrets.is_empty() || !volumes.is_empty())
-        && user.as_deref().is_some_and(|u| numeric_user(u).is_none())
-    {
-        return Err(format!(
-            "{what}: a service that owns secrets or volumes needs a numeric user (uid or uid:gid), so the host files can be given to it"
-        ));
-    }
     Ok(Workload {
         name,
         image,
@@ -1820,6 +1813,24 @@ impl Spec {
         };
         let jobs = list(f.get("jobs"), true)?;
         let services = list(f.get("services"), false)?;
+        // The legacy launcher gives host files to the workload's user, so it needs the numbers. The native
+        // provider owns no host file by this name: it resolves the name in the image (`native_deploy`).
+        if !matches!(selection, melt_runtime::native::Selection::Native { .. }) {
+            for (kind, w) in jobs
+                .iter()
+                .map(|w| ("job", w))
+                .chain(services.iter().map(|w| ("service", w)))
+            {
+                if (!w.secrets.is_empty() || !w.volumes.is_empty())
+                    && w.user.as_deref().is_some_and(|u| numeric_user(u).is_none())
+                {
+                    return Err(format!(
+                        "{kind} {}: a service that owns secrets or volumes needs a numeric user (uid or uid:gid), so the host files can be given to it",
+                        w.name
+                    ));
+                }
+            }
+        }
         let snapshot = f.get("snapshot").map(parse_snapshot).transpose()?;
         let pg_rotation = match f.get("pg_rotation") {
             None => Vec::new(),

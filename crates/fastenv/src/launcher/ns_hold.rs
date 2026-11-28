@@ -248,6 +248,12 @@ impl NsHold {
             .check_shape()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let missing = self.missing_features();
+        if delivery.user.is_some() && !self.maps_user() {
+            return Err(io::Error::other(format!(
+                "the launcher at {} does not list map-user: reinstall it from this commit",
+                self.launcher.display()
+            )));
+        }
         let needs_relay = !agent.is_empty() || !job_ends.is_empty();
         if !mounts.is_empty() && !self.mounts_job_root_and_volumes() {
             return Err(io::Error::other(format!(
@@ -311,6 +317,9 @@ impl NsHold {
                 }
             }
         }
+        // The server admitted the identity against `maps_user`. A launcher built without it never starts the
+        // job as another one.
+        spec.map_user = delivery.user;
         let env = self.job_env(delivery);
         match self.spawn(spec, barrier, job_ends, &env) {
             Ok(mut held) => {
@@ -531,6 +540,13 @@ impl HoldLauncher for NsHold {
         true
     }
 
+    /// True only when the installed fastenv-ns printed `map-user`, observed as every feature is.
+    fn maps_user(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_ok_and(|f| f.iter().any(|x| x == "map-user"))
+    }
+
     /// True only when the installed fastenv-ns printed `release-env` from `fastenv-ns features`. A
     /// launcher installed before it reads the release environment as a protocol error, so it is never
     /// claimed from a build constant.
@@ -648,6 +664,12 @@ mod tests {
     }
 
     #[test]
+    fn a_user_is_mapped_only_by_a_launcher_that_lists_map_user() {
+        assert!(HoldLauncher::maps_user(&hold("barrier map-user")));
+        assert!(!HoldLauncher::maps_user(&hold("barrier relay pinned-root")));
+    }
+
+    #[test]
     fn this_build_of_the_launcher_lists_what_the_production_launcher_requires() {
         for f in REQUIRED_FEATURES {
             assert!(
@@ -714,6 +736,7 @@ mod tests {
     fn delivered_env_replaces_path_and_home_by_name_and_inherits_nothing_else() {
         let h = hold("barrier");
         let d = JobDelivery {
+            user: None,
             env: vec![
                 ("APP_MODE".into(), "prod".into()),
                 ("HOME".into(), "/home/app".into()),
@@ -737,6 +760,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let d = JobDelivery {
+            user: None,
             env: vec![],
             files: vec![DeliveredFile {
                 path: "/srv/secrets/db".into(),
