@@ -1465,7 +1465,7 @@
         let with = |version: &str| {
             OLDER_FEATURE.replacen("format_version: 6", &format!("format_version: {version}"), 1)
         };
-        let later = with("'8 upgrade forgectl: something later'");
+        let later = with("'8 upgrade forgectl for something later'");
         assert!(matches!(
             read_feature_file(&later),
             Ok(FileRead::Newer {
