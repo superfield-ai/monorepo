@@ -215,7 +215,7 @@ impl Run {
             "volumes": {"dir": r.join("v")},
             "capture": {"max_raw_bytes": 1u64 << 20},
             "relay": [{"name": "pg-health", "class": "health",
-                       "to": {"kind": "job_port", "port": 5432}, "slots": 8,
+                       "to": {"kind": "job_port", "port": 6543}, "slots": 8,
                        "max_buffer_bytes": 65536, "health_paths": []}],
             "controllers": {PRINCIPAL: {
                 "ops": ["capabilities", "status", "operation", "pull", "create", "prepare",
@@ -266,7 +266,7 @@ impl Run {
         std::fs::write(
             &spec,
             format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {r}/v1.sock, token_file: {r}/token, deployment: {DEPLOYMENT}, registry: 'http://{node}'}}\nruntime:\n  root: {r}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n    image: {pg}\n{user_line}    entrypoint: [/usr/lib/postgresql/16/bin/initdb]\n    args: [-D, {PG_DATA}, -U, postgres, -A, trust, -E, UTF8, --locale=C]\n    volumes_of: postgres\n    volumes: {{pgdata: {PG_DATA}}}\n    timeout_secs: 180\n{limits}services:\n  - name: postgres\n    after: [initdb]\n    image: {pg}\n{user_line}    entrypoint: [/usr/lib/postgresql/16/bin/postgres]\n    args: [-D, {PG_DATA}, -c, listen_addresses=127.0.0.1, -p, '5432', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap]\n    volumes: {{pgdata: {PG_DATA}}}\n    health: {{kind: tcp, port: 5432, deadline_secs: 120}}\n{limits}",
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {r}/v1.sock, token_file: {r}/token, deployment: {DEPLOYMENT}, registry: 'http://{node}'}}\nruntime:\n  root: {r}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n    image: {pg}\n{user_line}    entrypoint: [/usr/lib/postgresql/16/bin/initdb]\n    args: [-D, {PG_DATA}, -U, postgres, -A, trust, -E, UTF8, --locale=C]\n    volumes_of: postgres\n    volumes: {{pgdata: {PG_DATA}}}\n    timeout_secs: 180\n{limits}services:\n  - name: postgres\n    after: [initdb]\n    image: {pg}\n{user_line}    entrypoint: [/usr/lib/postgresql/16/bin/postgres]\n    args: [-D, {PG_DATA}, -c, listen_addresses=127.0.0.1, -p, '6543', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap]\n    volumes: {{pgdata: {PG_DATA}}}\n    health: {{kind: tcp, port: 6543, deadline_secs: 120}}\n{limits}",
                 r = r.display(),
                 pg = testpg::IMAGE,
             ),

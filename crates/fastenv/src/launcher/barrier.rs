@@ -286,7 +286,7 @@ pub trait HoldLauncher: Send + Sync {
     }
 
     /// True only for a launcher that runs the job as [`JobDelivery::user`]. The default is `false`: the
-    /// server then refuses a spec that sets `user` by name, before any side effect, and never starts the job
+    /// server then refuses a spec that sets `image_user` by name, before any side effect, and never starts the job
     /// as another identity.
     fn maps_user(&self) -> bool {
         false

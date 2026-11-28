@@ -4,7 +4,8 @@
 //! The native provider unpacks images itself, so melt has only the image's blobs. This reads the image's
 //! `/etc/passwd` straight out of its layers, top layer first, as the merged image would show it, and writes
 //! no file. Every blob is checked against its digest before anything it says is believed. The image is
-//! untrusted data: only the passwd file is held, at most 1 MiB of it, and a link is never followed.
+//! untrusted data: at most 1 MiB of its passwd file is kept, a link is never followed, and an entry whose path
+//! climbs or is not UTF-8 is no entry. The tar reader's own headers are not bounded here, as in the import.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -196,13 +197,19 @@ fn scan(layer: impl Read) -> Result<Seen> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
-        let parts: Vec<&str> = path
+        // A part that climbs or is not UTF-8 is never dropped to make another path: the entry names neither
+        // `etc` nor `etc/passwd`.
+        let parts: Option<Vec<&str>> = path
             .components()
-            .filter_map(|c| match c {
+            .filter(|c| !matches!(c, Component::CurDir | Component::RootDir))
+            .map(|c| match c {
                 Component::Normal(n) => n.to_str(),
                 _ => None,
             })
             .collect();
+        let Some(parts) = parts else {
+            continue;
+        };
         let kind = entry.header().entry_type();
         match parts[..] {
             ["etc", "passwd"] => match kind {

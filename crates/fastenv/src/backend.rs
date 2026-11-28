@@ -802,7 +802,7 @@ pub struct Capabilities {
     /// when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_env: bool,
-    /// The provider runs a job as the non-root image identity a spec names in `user`. A provider that does
+    /// The provider runs a job as the non-root identity a spec names in `image_user`. A provider that does
     /// not say so is asked for nothing, and a spec that asks is refused by name (`map-user`). Omitted from
     /// the encoding when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
