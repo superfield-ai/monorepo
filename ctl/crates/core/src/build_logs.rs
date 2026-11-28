@@ -12,7 +12,9 @@
 //!
 //! Nothing else is read: build artefacts, compile stores and the databases a
 //! test run leaves behind are deleted with the dir. Symlinks are never
-//! followed, moved or deleted here.
+//! followed, moved or deleted here. A symlink at the logs root or below it, on
+//! a path a log would be moved to, is an error: the file would land where the
+//! cap does not count it.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -156,14 +158,17 @@ pub fn keep(build_dir: &Path, logs_root: &Path, feature: &str, cap: u64) -> Resu
         dir: dir.clone(),
         ..Kept::default()
     };
+    if std::fs::symlink_metadata(logs_root).is_ok_and(|m| m.is_symlink()) {
+        return Err(format!("{} is a symlink", logs_root.display()));
+    }
     let logs = logs_of(build_dir)?;
     if !logs.is_empty() {
         let name = build_dir
             .file_name()
             .ok_or_else(|| format!("{} has no name", build_dir.display()))?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let real = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if real.starts_with(build_dir) {
+        let root = real_path(logs_root)?;
+        if real_path(&dir)?.starts_with(build_dir) {
             return Err(format!(
                 "the log directory {} is inside the build dir",
                 dir.display()
@@ -179,6 +184,10 @@ pub fn keep(build_dir: &Path, logs_root: &Path, feature: &str, cap: u64) -> Resu
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
+                let below = parent.strip_prefix(logs_root).map_err(|e| e.to_string())?;
+                if real_path(parent)? != root.join(below) {
+                    return Err(format!("{} goes through a symlink", parent.display()));
+                }
             }
             let to = unused(to);
             if std::fs::rename(&from, &to).is_err() {
@@ -193,6 +202,10 @@ pub fn keep(build_dir: &Path, logs_root: &Path, feature: &str, cap: u64) -> Resu
         kept.dropped = enforce_cap(logs_root, cap)?;
     }
     Ok(kept)
+}
+
+fn real_path(path: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Delete the oldest files under `logs_root` until what is left is at most

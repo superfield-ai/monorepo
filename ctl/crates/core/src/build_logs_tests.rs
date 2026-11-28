@@ -79,6 +79,29 @@ fn symlinks_are_never_followed() {
 }
 
 #[test]
+fn a_symlink_in_the_destination_is_an_error_and_nothing_lands_behind_it() {
+    let s = scratch("dest-link");
+    let build = s.join("wt");
+    file(&build.join("logs/run.log"), 3, 1);
+    let outside = s.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let linked_root = s.join("linked-root");
+    std::os::unix::fs::symlink(&outside, &linked_root).unwrap();
+    assert!(keep(&build, &linked_root, "feat", 100).is_err());
+
+    for (n, link) in ["feat", "feat/wt", "feat/wt/logs"].iter().enumerate() {
+        let logs = s.join(format!("adopted{n}"));
+        let at = logs.join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        assert!(keep(&build, &logs, "feat", 100).is_err(), "{link}");
+    }
+    assert!(build.join("logs/run.log").is_file());
+    assert!(files_under(&outside).unwrap().is_empty(), "no file left the root");
+}
+
+#[test]
 fn the_cap_holds_and_the_oldest_go_first_across_features() {
     let s = scratch("cap");
     let logs = s.join("adopted");

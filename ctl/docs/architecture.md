@@ -704,8 +704,8 @@ A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build
 - Everything else is deleted with the folder. A log written anywhere else, inside or outside the folder, is not collected. Symlinks are never followed.
 - `logs/adopted` has one size cap of 512 MiB over all features together, so each feature's directory is under it too. Over the cap, the files with the oldest modification time are deleted first. A single file larger than the cap is not kept, and the command says so.
 - The command prints the path and appends a dated note naming it to the feature's handoff. The path is on this node only.
-- A folder whose logs cannot be moved is not deleted. Its ledger record stays and the reason is printed.
-- `build-output release` run by hand moves nothing.
+- A folder whose logs cannot be moved is not deleted. Its ledger record stays and the reason is printed. A symlink at `logs/adopted`, or below it on the way to a log's new place, is such a reason.
+- `build-output release` run by hand moves nothing. A second `adopt-merged` of the same commit releases nothing either. So after a failed move, copy the logs out before you run `build-output release`.
 - `logs.retention_days` and `ci prune` do not touch `logs/adopted`: they walk `logs/ci`.
 
 ### The unified read commands: `show` and `next`
