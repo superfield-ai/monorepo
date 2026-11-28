@@ -911,8 +911,9 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
     /// One pass that ends the worker type, for `melt deploy stop` (`docs/design/deploy.md`, "Stopping a
     /// deployment"). It reconciles as [`Scheduler::tick`] does, then drains every replica it holds, stops each by
     /// its exact incarnation and releases it. It starts none. A drain with a live claim waits up to `drain_grace`
-    /// and is then forced. A replica the registry holds no running worker for is stopped at once. Past the grace
-    /// every replica is stopped whatever the queue API answers, because the caller asked for the processes to end.
+    /// and is then forced. A replica the registry holds no running worker for is stopped at once. Past the grace a
+    /// stop is asked for every replica with a process, whatever the queue API answers, because the caller asked for
+    /// the processes to end. A replica the provider refuses to stop, or does not stop, stays held.
     /// Call it until the authority holds no replica.
     pub fn retire_tick(&mut self) -> TickReport {
         self.retiring = true;
