@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 RUNBOOK = "platform/docs/operator-runbook.md"
-EXTERNAL = {"openssl", "git"}
+EXTERNAL = {"openssl", "git", "lslocks", "ps", "kill"}
 # binary -> (Cargo.toml naming it, source files holding its subcommand literals, binaries with a second level)
 BINS = {
     "melt": ("melt/crates/melt-cli/Cargo.toml", ["melt/crates/melt-cli/src/main.rs"], {"deploy": ["melt/crates/melt-cli/src/deploy.rs", "melt/crates/melt-cli/src/native_deploy.rs"], "image": ["melt/crates/melt-cli/src/image.rs"]}),

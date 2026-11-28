@@ -33,6 +33,17 @@ On startup core compares the journal's last clean-shutdown marker, the latch, an
 
 Provider revocation status survives the same failure by being derived, not stored first: every invalidated lease with revocation capability is re-queued on reconciliation, and the report distinguishes `local_denied` from `provider_confirmed`, `provider_pending`, `provider_unsupported` and `provider_failed`. CCSD never reports provider invalidation it has not observed. Monitor-triggered denials from [ADR 0006](0006-monitoring.md) use the same two outcomes; the resumable health pause for degraded sources is a separate state named `source_paused` that lifts automatically, while incident freezes never do.
 
+### Confirming a reconcile
+
+Added 28 November 2026 (`ccsd-power-loss-recovery-completes`). `ccsd-ctl reconcile confirm` sends `ConfirmReconcile` (wire type 48) as the operator's own kernel UID, after the operator checked why the restart was unclean.
+
+- It takes a responder (`--responder` UID). Administrator authority alone is not enough. It needs no quorum in team mode either, because it only confirms denials (the restart rule above).
+- With no reconcile pending it is refused by the state's name, `State(Normal)`, and changes nothing. A stopped core refuses `State(Stopped)`. An unreadable latch refuses `Unavailable`.
+- The confirm and each refusal are audited as action 7 under the caller's UID. A caller that is not an `--allow-uid` is refused at the socket, before core.
+- It revives no session and lifts no denial.
+
+Evidence: `ccsd/crates/core/tests/reconcile_confirm_process.rs`, with the real `ccsd` and `ccsd-ctl`, a simulated power loss (`SIGKILL`) and one real UID. Advisory.
+
 ### Journal faults
 
 Added 26 November 2026 (`ccsd-audit-durability-after-journal-fault`). Core never answers with a grant, or an audited refusal, receipt event or session close, whose record it could not write. After any journal write or fsync failure it fails closed:
