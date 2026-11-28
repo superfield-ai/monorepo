@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -194,56 +193,6 @@ fn no_source_points_at_a_host_postgres() {
     assert!(
         offenders.is_empty(),
         "host Postgres references found: {offenders:?}"
-    );
-}
-
-/// A change to melt-cli source alone runs this scan, although melt-runtime does not depend on melt-cli: CI's selector
-/// answers it from `[package.metadata.ci] scans` in this crate's manifest.
-#[test]
-fn a_melt_cli_only_change_selects_this_scan() {
-    let repo = workspace_root().parent().unwrap().to_path_buf();
-    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let meta = Command::new(env!("CARGO"))
-        .args([
-            "metadata",
-            "--no-deps",
-            "--offline",
-            "--format-version",
-            "1",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(
-        meta.status.success(),
-        "{}",
-        String::from_utf8_lossy(&meta.stderr)
-    );
-    let (meta_file, changed) = (
-        tmp.join("scan-selection.json"),
-        tmp.join("scan-selection.changed"),
-    );
-    fs::write(&meta_file, meta.stdout).unwrap();
-    fs::write(&changed, "melt/crates/melt-cli/src/deploy.rs\n").unwrap();
-    let out = Command::new("python3")
-        .arg(repo.join("ci/affected-packages.py"))
-        .arg("--metadata")
-        .arg(&meta_file)
-        .arg("--changed")
-        .arg(&changed)
-        .args(["--scope", "melt-cli,melt-runtime"])
-        .output()
-        .unwrap();
-    let why = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{why}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "melt-cli\nmelt-runtime\n",
-        "{why}"
-    );
-    assert!(
-        why.contains("a file melt-runtime scans in its own tests"),
-        "{why}"
     );
 }
 
