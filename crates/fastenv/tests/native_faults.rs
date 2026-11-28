@@ -29,7 +29,7 @@ mod launcher_rule;
 mod native_start;
 
 use fastenv::backend::*;
-use fastenv::conformance::native::{NativeHarness, NativeOptions, NO_ADOPTION};
+use fastenv::conformance::native::{Integrated, NativeHarness, NativeOptions, NO_ADOPTION};
 use fastenv::conformance::{run_profile, FaultControl, Harness, Outcome, Subject, Workload};
 use fastenv::journal::{fresh_uuid, Fault, Point};
 use fastenv::throwaway::{Integrations, Launcher, Options};
@@ -47,7 +47,28 @@ fn launcher() -> Launcher {
 }
 
 fn start(what: &str) -> Option<NativeHarness> {
-    let opts = NativeOptions {
+    native_start::started(
+        NativeHarness::start_with_faults(&options()).map_err(|e| format!("{what}: {e}")),
+    )
+}
+
+/// [`start`], with the server's own image admission against the local registry stand-in.
+fn start_with_images(what: &str) -> Option<NativeHarness> {
+    native_start::started(
+        NativeHarness::start_integrated(
+            &options(),
+            Integrated {
+                faults: true,
+                registry: true,
+                ..Integrated::default()
+            },
+        )
+        .map_err(|e| format!("{what}: {e}")),
+    )
+}
+
+fn options() -> NativeOptions {
+    NativeOptions {
         server: Options {
             launcher: launcher(),
             parent: parent(),
@@ -66,10 +87,7 @@ fn start(what: &str) -> Option<NativeHarness> {
         workload: Workload::default(),
         client: None,
         authorized_image: None,
-    };
-    native_start::started(
-        NativeHarness::start_with_faults(&opts).map_err(|e| format!("{what}: {e}")),
-    )
+    }
 }
 
 fn uuid() -> String {
@@ -132,6 +150,15 @@ fn service(b: &dyn Backend) -> ServiceSpec {
 
 /// A created service and the `prepare` that launches its held job.
 fn created(b: &dyn Backend, prefix: &str) -> Result<(Scope, Envelope), String> {
+    created_as(b, prefix, Workload::default())
+}
+
+/// [`created`], of `workload`'s image.
+fn created_as(
+    b: &dyn Backend,
+    prefix: &str,
+    workload: Workload,
+) -> Result<(Scope, Envelope), String> {
     let s = session();
     let scope = new_scope(prefix);
     let op = b
@@ -139,7 +166,12 @@ fn created(b: &dyn Backend, prefix: &str) -> Result<(Scope, Envelope), String> {
             &s,
             &scope,
             None,
-            Mutation::Create { spec: service(b) },
+            Mutation::Create {
+                spec: ServiceSpec {
+                    image: workload.image,
+                    ..service(b)
+                },
+            },
         ))
         .map_err(|e| format!("create: {e:?}"))?;
     if !op.is_succeeded() {
@@ -236,6 +268,123 @@ fn death_boundaries(b: &dyn Backend, f: &dyn FaultControl) -> Result<(), String>
         })?;
     }
     Ok(())
+}
+
+/// The pid of the job's own process, found by its incarnation's cgroup and its command.
+fn job_pid(inc: &IncarnationId) -> Option<i32> {
+    let name = format!("inc-{inc}");
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+        .find(|pid| {
+            let read = |f: &str| std::fs::read(format!("/proc/{pid}/{f}")).unwrap_or_default();
+            String::from_utf8_lossy(&read("cgroup")).contains(&name)
+                && read("cmdline").starts_with(b"sleep\0")
+        })
+}
+
+/// A process this thread traces, with a stop at its exit. Killed, it stops on its way out: not yet a zombie, still in
+/// `/proc` with its start time and its cgroup, until this thread lets it go. That is a job that is still exiting,
+/// held for as long as the test needs.
+struct Traced(i32);
+
+impl Traced {
+    fn seize(pid: i32) -> std::io::Result<Traced> {
+        // SAFETY: PTRACE_SEIZE takes the options by value and no memory.
+        let r = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SEIZE,
+                pid,
+                0usize,
+                libc::PTRACE_O_TRACEEXIT as usize,
+            )
+        };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Traced(pid))
+    }
+}
+
+impl Drop for Traced {
+    /// Let the process finish its exit, and reap it.
+    fn drop(&mut self) {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < until {
+            let mut status = 0;
+            // SAFETY: waitpid on the pid this thread traces, into a local int.
+            let r = unsafe { libc::waitpid(self.0, &mut status, libc::__WALL | libc::WNOHANG) };
+            if r == -1 || (r == self.0 && !libc::WIFSTOPPED(status)) {
+                return;
+            }
+            if r == self.0 {
+                // SAFETY: continue our own stopped tracee, with no signal.
+                unsafe { libc::ptrace(libc::PTRACE_CONT, self.0, 0usize, 0usize) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A job that is still exiting when the next server reconciles ends with its server: it is never adopted, a new
+/// exec on it is refused on `incarnation`, and a later restart records its end. A server that adopts it holds no
+/// image pin for it, so the exec is refused as unsupported `image-admission` (feature
+/// `grant-host-reference-run-diagnosable-and-stable`).
+#[test]
+fn a_job_still_exiting_at_restart_ends_with_its_server_and_is_never_adopted() {
+    let what = "native job still exiting at restart";
+    let Some(h) = start_with_images(what) else {
+        return;
+    };
+    let (scope, prepare) = created_as(&h, "exiting", h.workload()).unwrap();
+    assert!(h.submit(&prepare).unwrap().is_succeeded());
+    let inc = view(&h, &scope).unwrap().incarnation.unwrap();
+    let on = |body: Mutation| Envelope {
+        incarnation: Some(inc.clone()),
+        ..env(&prepare.session, &scope, Some(1), body)
+    };
+    assert!(h.submit(&on(Mutation::Activate)).unwrap().is_succeeded());
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let pid = loop {
+        if let Some(p) = job_pid(&inc) {
+            break p;
+        }
+        assert!(std::time::Instant::now() < until, "the job never ran sleep");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let exiting = Traced::seize(pid).expect("trace the job");
+
+    h.restart().expect("restart");
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = state
+        .rsplit_once(')')
+        .and_then(|(_, r)| r.split_whitespace().next());
+    assert!(
+        !matches!(state, None | Some("Z" | "X")),
+        "the old job's process is not held in its exit: {state:?}"
+    );
+    let recovered = h.server().server().recovery().clone();
+    assert_eq!(recovered.adopted, vec![], "{recovered:?}");
+    let v = view(&h, &scope).unwrap();
+    assert_ne!(v.lifecycle, Lifecycle::Running, "{v:?}");
+    let exec = h.submit(&on(Mutation::Exec {
+        command: vec!["/bin/true".into()],
+        limits: Limits::default(),
+    }));
+    match &exec {
+        Err(BackendError::Refused(r)) => assert_eq!(r.field, "incarnation", "{r:?}"),
+        other => panic!("an exec on the ended incarnation: {other:?}"),
+    }
+
+    drop(exiting);
+    h.restart().expect("second restart");
+    let v = view(&h, &scope).unwrap();
+    assert!(
+        matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed),
+        "{v:?}"
+    );
+    println!("ran: a job still exiting at restart ended with its server");
 }
 
 #[test]
