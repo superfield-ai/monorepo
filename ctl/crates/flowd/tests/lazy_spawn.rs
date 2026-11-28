@@ -505,6 +505,10 @@ fn every_spawn_failure_reason_is_reported_and_the_refusal_wording_is_unchanged()
 /// lock is free once the holder lets go.
 #[test]
 fn startup_closes_inherited_fds() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses to start without one"
+    );
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
     let _lock = real_flowd_support::lock_against_concurrent_reconcile_orphans_tests();

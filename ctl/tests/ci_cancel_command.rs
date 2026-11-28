@@ -217,10 +217,9 @@ fn ci_cancel_refuses_other_uids_and_projects_and_names_unknown_and_finished_runs
 /// container is gone, and the ledger records it as cancelled.
 #[test]
 fn a_stopped_run_ci_keeps_going_until_cancelled_and_is_recorded_cancelled() {
-    let docker = Command::new("docker").arg("info").output();
-    assert!(
-        docker.is_ok_and(|o| o.status.success()),
-        "docker is required for this behavioral test and is not available"
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: it runs a real CI container"
     );
     forge_ci::prefetch::ensure_pinned_image(ALPINE).unwrap_or_else(|why| panic!("{why}"));
     let (socket, log_root) = start_scratch_flowd_granting(&[], None);

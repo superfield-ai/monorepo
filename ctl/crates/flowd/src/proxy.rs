@@ -897,6 +897,20 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Whether this host can open a TCP connection to example.com:443, the
+    /// destination of the one test that reaches the real internet.
+    fn reaches_example_com() -> bool {
+        use std::net::ToSocketAddrs;
+        ("example.com", 443)
+            .to_socket_addrs()
+            .is_ok_and(|mut addrs| {
+                addrs.any(|a| {
+                    std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5))
+                        .is_ok()
+                })
+            })
+    }
+
     /// The `CONNECT`/SNI-peek path, end to end, against a *real* TLS client
     /// (`curl`, a real handshake to a real internet destination — not a
     /// hand-built `ClientHello` and not a mocked TLS stack): `curl --proxy
@@ -910,6 +924,10 @@ mod tests {
     #[test]
     fn connect_https_to_an_allowed_host_reaches_the_real_destination_through_a_real_tls_handshake()
     {
+        forge_test_skip::not_run_without!(
+            reaches_example_com(),
+            "network egress to https://example.com"
+        );
         if !curl_available() {
             forge_test_skip::skipping!("no curl on this host");
             return;

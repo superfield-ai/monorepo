@@ -59,6 +59,10 @@ impl Drop for DaemonReaper<'_> {
 /// holder lets go, with flowd still serving B.
 #[test]
 fn second_repo_merges_while_first_holds_its_lock() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses to start without one"
+    );
     use forge_ci::lazy_spawn::{ensure_flowd_reachable_with, SpawnInputs, SpawnOutcome};
     let _lock = real_flowd_support::lock_against_concurrent_reconcile_orphans_tests();
     let install = real_flowd_support::build_scratch_install("tenants");

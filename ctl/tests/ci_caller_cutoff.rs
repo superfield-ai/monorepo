@@ -64,11 +64,6 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let docker = Command::new("docker").arg("info").output();
-        assert!(
-            docker.is_ok_and(|o| o.status.success()),
-            "docker is required for this behavioral test and is not available"
-        );
         forge_ci::prefetch::ensure_pinned_image(ALPINE).unwrap_or_else(|why| panic!("{why}"));
         let (socket, log_root) = start_scratch_flowd_granting(&[], None);
         let base = socket.parent().unwrap().to_path_buf();
@@ -268,6 +263,10 @@ impl Drop for Running {
 /// verdict and leaves neither a report nor a recorder file.
 #[test]
 fn an_uninterrupted_sync_all_relays_its_output_and_status_and_leaves_nothing() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: it runs a real CI container"
+    );
     let fixture = Fixture::new();
     let out = fixture.forgectl(&["sync-all", "auth"]);
     assert!(out.status.success(), "{}", both(&out));
@@ -285,6 +284,10 @@ fn an_uninterrupted_sync_all_relays_its_output_and_status_and_leaves_nothing() {
 /// gone, and the worktree never holds the report.
 #[test]
 fn a_cut_off_sync_all_still_records_its_verdict_and_leaves_no_report() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: it runs a real CI container"
+    );
     for signal in [libc::SIGTERM, libc::SIGKILL] {
         let fixture = Fixture::new();
         let mut running = fixture.start_sync_all();
@@ -314,6 +317,10 @@ fn a_cut_off_sync_all_still_records_its_verdict_and_leaves_no_report() {
 /// from flowd's ledger.
 #[test]
 fn a_killed_recorder_leaves_no_report_and_the_next_command_records_the_verdict() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: it runs a real CI container"
+    );
     let fixture = Fixture::new();
     let mut running = fixture.start_sync_all();
     assert!(
