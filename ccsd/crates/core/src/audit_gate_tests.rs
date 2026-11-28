@@ -116,6 +116,8 @@ const EXEMPT: &[(&str, &str)] = &[
     ("incident_clear_request", "admin"),
     ("clear_incident_blocks_approved", "admin"),
     ("keep_pending_refusals", "defense"),
+    // Test builds only (`test-hold-state-lock`): holds the lock, grants nothing.
+    ("hold_state_lock", "view"),
     ("complete_mint", "delegate"),
     ("record_inspect", "defense"),
     ("pending_revocations", "view"),
