@@ -686,11 +686,6 @@ struct IncState {
     gaps: Vec<GapRecord>,
     next_gap: u64,
     published_gaps: BTreeSet<u64>,
-    /// Public bytes that are not captured output: loss markers, and what redaction
-    /// added. The public bound does not count them, so they never push the first
-    /// output of a capture that filled its bound out of the public stream.
-    #[serde(default)]
-    public_overhead: u64,
     incidents: Vec<IncidentRecord>,
     closed: bool,
     /// Set when capture cannot continue for a reason that is monitoring loss.
@@ -1548,7 +1543,6 @@ impl Pipeline {
             gaps: Vec::new(),
             next_gap: 1,
             published_gaps: BTreeSet::new(),
-            public_overhead: 0,
             incidents: Vec::new(),
             closed: false,
             capture_lost: None,
@@ -1618,7 +1612,8 @@ impl Pipeline {
             keep = if dropping && held > 0 {
                 0
             } else {
-                self.fitting(bytes, room as usize, held)
+                let fits = self.fitting(bytes, room as usize, held);
+                self.before_a_secret(bytes, fits)
             };
         }
         let lost = (bytes.len() - keep) as u64;
@@ -1707,6 +1702,19 @@ impl Pipeline {
                 bytes: keep as u64,
             },
         })
+    }
+
+    /// `keep`, moved back so the cut splits no secret the redactor finds in the
+    /// whole chunk: publication sees only the kept part, and could not match half.
+    fn before_a_secret(&self, bytes: &[u8], mut keep: usize) -> usize {
+        if keep == 0 || keep >= bytes.len() {
+            return keep;
+        }
+        let found = self.redactor.scan(bytes).matches;
+        while let Some(m) = found.iter().find(|m| m.start < keep && keep < m.end) {
+            keep = m.start;
+        }
+        keep
     }
 
     /// How much of a chunk that is over the bound is kept: what fits, cut back to
@@ -2492,10 +2500,27 @@ impl Pipeline {
         let mut payload = redacted.text.into_bytes();
         let mut markers = 0usize;
         let mut new_gaps = Vec::new();
+        // Spool-full losses at one position share one marker that counts them all,
+        // so a job that keeps printing into a full spool cannot fill the public
+        // stream with markers.
+        let mut losses: Vec<GapRecord> = Vec::new();
         for gap in st.gaps_in(marked, through_raw) {
             if st.published_gaps.contains(&gap.seq) {
                 continue;
             }
+            new_gaps.push(gap.seq);
+            match losses.last_mut() {
+                Some(last)
+                    if last.kind == CaptureGap::SpoolFull
+                        && gap.kind == CaptureGap::SpoolFull
+                        && last.at == gap.at =>
+                {
+                    last.bytes_lost += gap.bytes_lost;
+                }
+                _ => losses.push(gap),
+            }
+        }
+        for gap in losses {
             // A marker, never the bytes. It names the raw position so a reader
             // can order it exactly.
             payload.extend_from_slice(
@@ -2509,7 +2534,6 @@ impl Pipeline {
                 .as_bytes(),
             );
             markers += 1;
-            new_gaps.push(gap.seq);
         }
         if payload.is_empty() {
             return Ok(Published {
@@ -2576,7 +2600,6 @@ impl Pipeline {
             let st = next.incarnations.get_mut(&id).expect("checked above");
             st.published_raw = through_raw;
             st.public_at = public_to;
-            st.public_overhead += payload.len().saturating_sub(cut) as u64;
             for seq in new_gaps {
                 st.published_gaps.insert(seq);
             }
@@ -2597,11 +2620,7 @@ impl Pipeline {
             // The public stream is bounded too. Pruning the oldest segment is
             // explicit: a reader behind it is refused by name, never served
             // other bytes.
-            let bound = self
-                .settings
-                .max_public_bytes
-                .saturating_add(st.public_overhead);
-            while st.retained_public_bytes() > bound {
+            while st.retained_public_bytes() > self.settings.max_public_bytes {
                 let Some(i) = st.public.iter().position(|s| !s.pruned) else {
                     break;
                 };
@@ -3854,14 +3873,14 @@ mod tests {
         p.append(&id, b"after the loss\n").expect("append");
         p.close_capture(&id).expect("close");
         let out = p.publish(&id).expect("publish");
-        assert_eq!(out.gap_markers, 2);
+        assert_eq!(out.gap_markers, 1);
         let text = public_text(&p, &id);
         assert!(
             text.contains("[fastenv: gap spool-full at segment"),
             "{text:?}"
         );
-        assert!(text.contains("192 bytes not captured"), "{text:?}");
-        assert!(text.contains("15 bytes not captured"), "{text:?}");
+        // Both losses are at one position, so one marker counts them.
+        assert!(text.contains("207 bytes not captured"), "{text:?}");
         assert_eq!(
             text.matches('z').count(),
             1008,
@@ -3990,20 +4009,69 @@ mod tests {
     }
 
     #[test]
-    fn loss_markers_never_push_the_first_output_out_of_the_public_stream() {
+    fn many_dropped_reads_share_one_marker_and_the_first_output_stays() {
         let f = Fx::new();
         let mut s = settings();
-        s.max_public_bytes = s.max_raw_bytes;
+        s.max_public_bytes = s.max_raw_bytes + s.max_segment_bytes;
+        let bound = s.max_public_bytes;
         let (p, _) = f.open_with(s);
         let id = inc(1);
         p.open_capture(&id, Monitoring::Declared).expect("open");
-        let out: String = (0..200).map(|i| format!("line {i:04}\n")).collect();
-        p.pump(&id, &mut out.as_bytes()).expect("pump");
-        p.publish(&id).expect("publish");
+        let out: String = (0..2000).map(|i| format!("line {i:04}\n")).collect();
+        // Many small reads, so many losses, all before a reader comes.
+        for chunk in out.as_bytes().chunks(100) {
+            p.append(&id, chunk).expect("append");
+        }
+        p.close_capture(&id).expect("close");
+        assert_eq!(p.publish(&id).expect("publish").gap_markers, 1);
         let text = public_text(&p, &id);
         assert!(text.starts_with("line 0000\n"), "{text:?}");
         let (kept, lost) = kept_and_lost(&text);
         assert_eq!(kept.len() as u64 + lost, out.len() as u64);
+        let c = p.capture(&id).expect("a capture");
+        assert!(c.retained_public_bytes <= bound, "{c:?}");
+    }
+
+    /// A job that keeps printing into a full spool while a reader publishes after
+    /// every read: the public stream stays inside its bound.
+    #[test]
+    fn markers_published_one_by_one_stay_inside_the_public_bound() {
+        let f = Fx::new();
+        let mut s = settings();
+        s.max_public_bytes = s.max_raw_bytes + s.max_segment_bytes;
+        let bound = s.max_public_bytes + s.max_segment_bytes;
+        let (p, _) = f.open_with(s);
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        p.append(&id, &[b'a'; 1024]).expect("fill");
+        for _ in 0..200 {
+            p.record_gap(&id, CaptureGap::SpoolFull, 1).expect("a loss");
+            p.publish(&id).expect("publish");
+            let c = p.capture(&id).expect("a capture");
+            assert!(c.retained_public_bytes <= bound, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_spool_bound_never_cuts_a_registered_secret_in_half() {
+        // On one line, and wrapped over two.
+        let (head, tail) = SECRET.split_at(12);
+        for secret in [SECRET.to_owned(), format!("{head}\n{tail}")] {
+            let f = Fx::new();
+            let mut s = settings();
+            s.overlap_bytes = 8;
+            let (p, _) = f.open_with(s);
+            let id = inc(1);
+            p.open_capture(&id, Monitoring::Declared).expect("open");
+            // The bound falls 16 bytes into the secret.
+            let chunk = format!("{}{secret} and more\n", "p".repeat(1024 - 16));
+            p.append(&id, chunk.as_bytes()).expect("append");
+            p.close_capture(&id).expect("close");
+            p.publish(&id).expect("publish");
+            let (kept, lost) = kept_and_lost(&public_text(&p, &id));
+            assert_eq!(kept, "p".repeat(1024 - 16), "{secret:?}");
+            assert_eq!(kept.len() as u64 + lost, chunk.len() as u64);
+        }
     }
 
     #[test]

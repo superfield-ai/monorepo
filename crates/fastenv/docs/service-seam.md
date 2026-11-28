@@ -1199,7 +1199,7 @@ two servers running at once on one host (parallel tests) each need their own nam
   mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
-- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes`) and
+- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes` plus 64 KiB) and
   optional absolute `spool_dir` (default `<state_dir>/state/logs`). It sets `wire_server::LogCapture` on the
   declared-gap profile with a per-start redaction key, so the daemon advertises `logs` and captures every job's
   output. Absent: output is drained and discarded and `logs` is not advertised ("The job output capture").
@@ -1362,12 +1362,16 @@ launcher itself writes to stdout or stderr is in the same stream.
   `logs` stream of such a job stays open until the capture closes.
 - A `logs` stream ends `closed` only when the capture is closed, every captured byte and loss marker is published
   and read, and every queued frame has been handed to the reader's socket. Its deadline still bounds the stream.
-- Loss markers, and bytes redaction adds, do not count against `max_public_bytes`.
+- The cut also moves back to the start of any registered secret it would split within one read.
+- `spool-full` losses at one position that are published together share one marker with their summed count. The
+  default `max_public_bytes` is `max_raw_bytes` plus one 64 KiB segment, which leaves room for markers and for
+  what redaction adds. A smaller `max_public_bytes` set by the operator prunes the oldest output.
 
-Not claimed: a credential that straddles the spool bound with no line end near the cut leaves its first part in the
-output, where no registered fingerprint matches it. Output past the bound that a reader's own publications made room
-for is captured, and the public stream's bound then prunes the oldest published segment. A reader that names a
-pruned position gets a `public-pruned` gap. A reader that names none starts at the earliest retained position.
+Not claimed: a secret split across two reads at the spool bound can leave its first part in the output, where no
+registered fingerprint matches it. Output past the bound that a reader's own publications made room for is captured,
+and the public stream's bound then prunes the oldest published segment. The same holds for the markers of a job that
+stays at its bound while a reader publishes many times. A reader that names a pruned position gets a `public-pruned`
+gap. A reader that names none starts at the earliest retained position.
 
 What ran, on this host with the installed launcher (`FASTENV_HOST_GRANT=1`, real `fastenv serve`, a pinned
 one-layer `/bin/sh` image from the registry stand-in), in `tests/ns_job_output_capture.rs`:

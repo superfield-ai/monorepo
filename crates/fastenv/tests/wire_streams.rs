@@ -1354,16 +1354,41 @@ fn a_reader_resumes_its_durable_cursors_on_the_daemon_that_replaces_a_killed_one
 /// hold keeps the pipe and prints after the entrypoint exits.
 #[test]
 fn a_job_reported_ended_has_its_last_output_in_the_spool() {
-    let f = Fixture::new("flush");
+    last_output_survives_the_end("flush", "exit 0", false);
+}
+
+/// The same for a job a `stop` ends.
+#[test]
+fn a_stopped_job_has_its_last_output_in_the_spool() {
+    last_output_survives_the_end("flush-stop", "exec sleep 300", true);
+}
+
+fn last_output_survives_the_end(tag: &str, then: &str, stop: bool) {
+    let f = Fixture::new(tag);
     let d = f.daemon(&[]);
     let mut last_words = spec(0, 0);
     last_words.command = vec![
         "/bin/sh".into(),
         "-c".into(),
-        "echo first; (sleep 2; echo the-last-words) & exit 0".into(),
+        format!("echo first; (sleep 2; echo the-last-words) & {then}"),
     ];
-    let (_s, inc, _pid) = run_spec(&d, CALLER, SERVICE, 1, last_words);
+    let (session, inc, _pid) = run_spec(&d, CALLER, SERVICE, 1, last_words);
     let c = d.client(CALLER);
+    if stop {
+        // The shell has started its child once it is the `sleep`.
+        std::thread::sleep(Duration::from_millis(300));
+        let stopped = c
+            .submit(&envelope(
+                &session,
+                9,
+                Some(1),
+                Some(&inc),
+                SERVICE,
+                Mutation::Stop { grace_secs: 0 },
+            ))
+            .expect("stop");
+        succeeded(&stopped);
+    }
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let snapshot = c.snapshot(&scope_of(SERVICE)).expect("a snapshot");
