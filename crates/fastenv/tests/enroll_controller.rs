@@ -61,6 +61,9 @@ use fastenv::watcher_token::{self, EnrollRequest, Record};
 use fastenv::wire_server::{self, fixture};
 use serde_json::{json, Value};
 
+#[path = "support/not_run.rs"]
+mod not_run;
+
 #[path = "support/agent_rig.rs"]
 mod agent_rig;
 use agent_rig::{digest, uuid, CapturingHold};
@@ -294,6 +297,11 @@ fn gone_pid() -> u32 {
     pid
 }
 
+/// What a test needs that puts the job cgroup root at its own cgroup: the root `/` names no job root.
+const NEEDS_OWN_CGROUP: &str =
+    "the test process in a cgroup below the root: /proc/self/cgroup reads \
+     `0::/` here, as in a container with its own cgroup namespace";
+
 fn my_cgroup() -> String {
     let text = std::fs::read_to_string("/proc/self/cgroup").unwrap();
     text.lines()
@@ -409,6 +417,7 @@ fn a_pid_inside_the_job_cgroup_root_is_refused_by_name() {
     // The server's job root is the cgroup this test process runs in, so this process stands where a
     // workload of the daemon would. In process, past the operator-peer check.
     let mine = my_cgroup();
+    crate::not_run_without!(mine != "/", NEEDS_OWN_CGROUP);
     let r = rig("job", |c| c.reported_cgroup_root = mine.clone());
     let req = EnrollRequest {
         verb: watcher_token::ENROLL_CONTROLLER.into(),
@@ -426,6 +435,7 @@ fn a_pid_inside_the_job_cgroup_root_is_refused_by_name() {
 #[test]
 fn defeat_run_without_the_cgroup_check_a_workload_is_enrolled() {
     let mine = my_cgroup();
+    crate::not_run_without!(mine != "/", NEEDS_OWN_CGROUP);
     let r = rig("defeat", |c| c.reported_cgroup_root = mine.clone());
     let req = EnrollRequest {
         verb: watcher_token::ENROLL_CONTROLLER.into(),

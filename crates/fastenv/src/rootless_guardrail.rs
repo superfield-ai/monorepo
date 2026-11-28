@@ -27,6 +27,10 @@
 // unshare.
 
 #[cfg(test)]
+#[path = "../tests/support/not_run.rs"]
+mod not_run;
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Output};
@@ -34,6 +38,16 @@ mod tests {
     use std::sync::Arc;
 
     use crate::ns::seccomp;
+
+    /// What the three defeat runs below need from the host.
+    const NEEDS: &str = "a host whose namespace calls reach this filter's listener: an outer \
+         seccomp filter, such as a container engine's, answers them with EPERM first";
+
+    /// `unshare(0)` changes nothing, so it fails only where a filter answers it.
+    fn namespace_calls_reach_the_kernel() -> bool {
+        // SAFETY: no flag, so no namespace changes.
+        unsafe { libc::unshare(0) == 0 }
+    }
 
     /// Set in the filtered child, so the probes act and the parent tests stop.
     const CHILD_ENV: &str = "FASTENV_SECCOMP_SUITE";
@@ -299,6 +313,7 @@ mod tests {
         if in_child() {
             return;
         }
+        crate::not_run_without!(namespace_calls_reach_the_kernel(), NEEDS);
         assert_probe_killed("probe_setns", libc::SYS_setns);
     }
 
@@ -307,6 +322,7 @@ mod tests {
         if in_child() {
             return;
         }
+        crate::not_run_without!(namespace_calls_reach_the_kernel(), NEEDS);
         assert_probe_killed("probe_mount", libc::SYS_mount);
     }
 
@@ -317,6 +333,7 @@ mod tests {
         if in_child() {
             return;
         }
+        crate::not_run_without!(namespace_calls_reach_the_kernel(), NEEDS);
         let run = run_probe("probe_descendant_unshare");
         assert!(
             run.out.status.success(),
