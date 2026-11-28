@@ -5433,9 +5433,9 @@ mod tests {
             ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, password: x}\n", "unknown field password"),
             ("    env: {MELT_PG_ADMIN_VERIFIER: x}\n", "MELT_PG_ADMIN_VERIFIER is set by melt deploy from CCSD"),
             ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 127.0.0.1}\n", "scram_verifier destination must be HOST:PORT"),
-            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: ':5432'}\n", "scram_verifier destination must be HOST:PORT"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: ':6543'}\n", "scram_verifier destination must be HOST:PORT"),
             ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 'db:70000'}\n", "scram_verifier destination must be HOST:PORT"),
-            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 5432}\n", "destination must be text"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 6543}\n", "destination must be text"),
         ] {
             let e = Spec::parse(&job(extra)).unwrap_err();
             assert!(e.contains(want), "{extra}: {e}");
