@@ -1308,8 +1308,9 @@ impl Server {
     }
 
     /// Wait for every `stop` that is beginning on a job that reads `running`, so no read
-    /// answers `running` for one between that stop's intent and its `Stopping` record. The gates of
-    /// incarnations that have ended are dropped here.
+    /// answers `running` for one between that stop's intent and its `Stopping` record. The gate of
+    /// an incarnation that has ended is dropped here once nothing holds it: whoever records an end
+    /// gives back what the job held under the same gate, so a reader of that end waits for it.
     fn wait_for_beginning_stops(&self) {
         let running: Vec<Arc<Gate>> = {
             let mut gates = self.gates.lock().unwrap_or_else(|p| p.into_inner());
@@ -1319,8 +1320,9 @@ impl Server {
                     .ok()
                     .and_then(|i| self.journal.incarnation(&i));
                 match view.map(|v| v.lifecycle) {
+                    // Every holder of a gate has its own reference, taken under this map's lock.
                     Some(Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Removed) | None => {
-                        false
+                        Arc::strong_count(gate) > 1
                     }
                     Some(l) => {
                         if l == Lifecycle::Running {
