@@ -230,8 +230,12 @@ fn serve(mut s: TcpStream, wire: Wire, mode: Mode, edit: &str, sh: &Shared) {
     }
     let answered_tool =
         body.contains("\"role\":\"tool\"") || body.contains("\"type\":\"function_call_output\"");
+    // opencode calls its shell tool `bash` up to 1.x and `shell` from 2.0.
+    let chat_tool = ["bash", "shell"]
+        .into_iter()
+        .find(|t| body.contains(&format!("\"name\":\"{t}\"")));
     let can_call = match wire {
-        Wire::ChatCompletions => body.contains("\"name\":\"bash\""),
+        Wire::ChatCompletions => chat_tool.is_some(),
         Wire::Responses => body.contains("\"exec_command\""),
     };
     let text = if mode == Mode::Wrong {
@@ -245,7 +249,7 @@ fn serve(mut s: TcpStream, wire: Wire, mode: Mode, edit: &str, sh: &Shared) {
             let args = json!({"command": edit, "description": "edit"}).to_string();
             sse_chat(
                 json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function",
-                    "function":{"name":"bash","arguments":args}}]}),
+                    "function":{"name":chat_tool,"arguments":args}}]}),
                 Value::Null,
             ) + &sse_chat(json!({}), json!("tool_calls"))
                 + "data: [DONE]\n\n"
