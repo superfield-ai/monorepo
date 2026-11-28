@@ -2361,9 +2361,9 @@ The version 1 server now decides again about every incarnation its restart left 
   record it has, and the stop is refused on `incarnation-state`.
 - **A recovery write the journal refuses.** When neither the end nor `uncertain` can be recorded, the daemon shows
   the incarnation as `uncertain` in the snapshot and in every other read of its state, with a note in the snapshot
-  that says the write was refused and is retried. Nothing is written for that hold, so it is not an event. The charge, the volumes and the deadline stay. The timer retries every second, and the
-  first move the journal takes ends the hold. A restart decides again from the record. A terminal record that only
-  fails to reach the disk is not a refusal: it is kept in memory and reported as not durable ("Journal and recovery,
+  that says the write was refused and is retried. Nothing is written for that hold, so it is not an event.
+  The charge, the volumes and the deadline stay. The timer retries every second, and the first move the journal takes
+  ends the hold. A restart decides again from the record. A terminal record that only fails to reach the disk is not a refusal: it is kept in memory and reported as not durable ("Journal and recovery,
   as implemented").
 - **A stream open.** It runs the same check as a request before it answers.
 
