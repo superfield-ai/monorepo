@@ -117,6 +117,9 @@ pub enum Fault {
     Torn,
     /// The write fails with no space left.
     NoSpace,
+    /// The journal refuses the record: nothing is written, not even in memory, and the instance
+    /// lives on.
+    Refuse,
 }
 
 /// `(record kind, point, attempt)` to the fault to inject. A test hook.
@@ -1038,8 +1041,11 @@ fn enospc() -> std::io::Error {
 
 enum AppendFail {
     Crashed,
+    Refused,
     Io(std::io::Error),
 }
+
+const REFUSED: &str = "the journal refused the record";
 
 impl Log {
     fn encode(&self, rec: &Record) -> Vec<u8> {
@@ -1072,6 +1078,7 @@ impl Log {
                 return Err(AppendFail::Crashed);
             }
             Fault::NoSpace => return Err(AppendFail::Io(enospc())),
+            Fault::Refuse => return Err(AppendFail::Refused),
             Fault::None => {}
         }
         let before = self.len;
@@ -1293,6 +1300,9 @@ struct Inner {
     crashed: bool,
     degraded: Option<String>,
     undurable: Vec<Record>,
+    /// Incarnations whose end could not be recorded, with the reason. See
+    /// [`Journal::hold_unrecorded`]. Never written to disk.
+    unrecorded: BTreeMap<String, String>,
     denials_written: BTreeMap<String, usize>,
     denials_suppressed: u64,
 }
@@ -1395,6 +1405,7 @@ impl Journal {
             crashed: false,
             degraded: None,
             undurable: vec![],
+            unrecorded: BTreeMap::new(),
             denials_written: BTreeMap::new(),
             denials_suppressed: 0,
         };
@@ -1714,7 +1725,28 @@ impl Journal {
             },
             at_ms: g.opts.clock.now_ms(),
         };
-        g.append(&rec, class)
+        g.append(&rec, class)?;
+        g.unrecorded.remove(incarnation.as_str());
+        Ok(())
+    }
+
+    /// Show a live incarnation as `Uncertain`, with `why`, because the move that would end it could
+    /// not be recorded. Nothing is written: the recorded state stays what it was, a restart decides
+    /// again from it, and the next move the journal takes for the incarnation ends the hold. Every
+    /// view but [`Journal::recorded`] shows it.
+    pub fn hold_unrecorded(&self, incarnation: &IncarnationId, why: &str) {
+        self.lock()
+            .unrecorded
+            .insert(incarnation.to_string(), why.to_owned());
+    }
+
+    /// One incarnation as the records have it, without any [`Journal::hold_unrecorded`].
+    pub fn recorded(&self, id: &IncarnationId) -> Option<IncarnationView> {
+        self.lock()
+            .state
+            .incarnations
+            .get(id.as_str())
+            .map(|i| inc_view(id.as_str(), i))
     }
 
     /// Record what an incarnation's declared readiness probe measured. Only a
@@ -1750,6 +1782,17 @@ impl Journal {
         outcome: Outcome,
         lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
     ) -> Result<Completed, JournalError> {
+        self.complete_noted(ticket, outcome, lifecycle, None)
+    }
+
+    /// [`Journal::complete`], with the reason the incarnation's move is recorded with.
+    pub fn complete_noted(
+        &self,
+        ticket: &Ticket,
+        outcome: Outcome,
+        lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+        note: Option<String>,
+    ) -> Result<Completed, JournalError> {
         let mut g = self.lock();
         if g.crashed {
             return Err(JournalError::Crashed);
@@ -1772,7 +1815,7 @@ impl Journal {
                     incarnation: id.to_string(),
                     to,
                     exit,
-                    note: None,
+                    note,
                 })
             }
             None => None,
@@ -1781,6 +1824,7 @@ impl Journal {
             Outcome::Succeeded(result) => OperationState::Succeeded { result },
             Outcome::Failed(reason) => OperationState::Failed { reason },
         };
+        let moved = mv.as_ref().map(|m| m.incarnation.clone());
         let rec = Record::Result {
             request: ticket.request.to_string(),
             state,
@@ -1788,6 +1832,9 @@ impl Journal {
             at_ms: g.opts.clock.now_ms(),
         };
         let durable = g.append_terminal(&rec)?;
+        if let Some(id) = moved {
+            g.unrecorded.remove(&id);
+        }
         let operation = op_view(&g.state.ops[ticket.request.as_str()]);
         Ok(Completed { operation, durable })
     }
@@ -1975,30 +2022,30 @@ impl Journal {
     // ---- queries -----------------------------------------------------------
 
     pub fn incarnation(&self, id: &IncarnationId) -> Option<IncarnationView> {
-        self.lock()
-            .state
+        let g = self.lock();
+        g.state
             .incarnations
             .get(id.as_str())
-            .map(|i| inc_view(id.as_str(), i))
+            .map(|i| g.shown(id.as_str(), i))
     }
 
     /// Incarnations that may still own a process.
     pub fn live_incarnations(&self) -> Vec<IncarnationView> {
-        self.lock()
-            .state
+        let g = self.lock();
+        g.state
             .incarnations
             .iter()
             .filter(|(_, i)| is_live(i.lifecycle))
-            .map(|(id, i)| inc_view(id, i))
+            .map(|(id, i)| g.shown(id, i))
             .collect()
     }
 
     pub fn all_incarnations(&self) -> Vec<IncarnationView> {
-        self.lock()
-            .state
+        let g = self.lock();
+        g.state
             .incarnations
             .iter()
-            .map(|(id, i)| inc_view(id, i))
+            .map(|(id, i)| g.shown(id, i))
             .collect()
     }
 
@@ -2039,14 +2086,22 @@ impl Journal {
                 .iter()
                 .filter(|(_, i)| &i.scope_key == key)
                 .max_by_key(|(_, i)| (is_live(i.lifecycle), i.generation, i.seq));
+            let held = latest
+                .filter(|(_, i)| is_live(i.lifecycle))
+                .and_then(|(id, _)| g.unrecorded.get(id));
             services.push(ServiceView {
                 scope: svc.scope.clone(),
                 generation: Generation::new(svc.current),
                 incarnation: latest.and_then(|(id, _)| IncarnationId::parse(id).ok()),
-                lifecycle: latest.map_or(Lifecycle::Created, |(_, i)| i.lifecycle),
+                lifecycle: match held {
+                    Some(_) => Lifecycle::Uncertain,
+                    None => latest.map_or(Lifecycle::Created, |(_, i)| i.lifecycle),
+                },
                 health: latest.map_or(HealthState::Unobserved, |(_, i)| health_of(i)),
                 exit: latest.and_then(|(_, i)| i.exit),
-                note: latest.and_then(|(_, i)| i.note.clone()),
+                note: held
+                    .cloned()
+                    .or_else(|| latest.and_then(|(_, i)| i.note.clone())),
                 disk: None,
                 root_pid: None,
             });
@@ -2279,6 +2334,16 @@ fn inc_view(id: &str, i: &IncRec) -> IncarnationView {
 }
 
 impl Inner {
+    /// An incarnation as a reader is shown it: a live one whose end could not be recorded is
+    /// `Uncertain` ([`Journal::hold_unrecorded`]).
+    fn shown(&self, id: &str, i: &IncRec) -> IncarnationView {
+        let mut v = inc_view(id, i);
+        if is_live(i.lifecycle) && self.unrecorded.contains_key(id) {
+            v.lifecycle = Lifecycle::Uncertain;
+        }
+        v
+    }
+
     /// Refuse a crashed instance. A degraded one first tries to heal. It still
     /// refuses admission work until a write goes through, and it lets terminal
     /// work (cleanup, revocation, denials) try.
@@ -2317,6 +2382,10 @@ impl Inner {
             }
             Err(AppendFail::Io(e)) => {
                 self.degraded = Some(e.to_string());
+                Ok(())
+            }
+            Err(AppendFail::Refused) => {
+                self.degraded = Some(REFUSED.into());
                 Ok(())
             }
         }
@@ -2535,6 +2604,7 @@ impl Inner {
                     self.crashed = true;
                     return Err(JournalError::Crashed);
                 }
+                Err(AppendFail::Refused) => return Err(JournalError::Degraded(REFUSED.into())),
                 Err(AppendFail::Io(e)) => {
                     let space = e.raw_os_error() == Some(libc::ENOSPC);
                     if space && class == Class::Terminal && attempt == 0 && self.release_reserve() {
@@ -2588,6 +2658,12 @@ impl Inner {
                     self.undurable.push(rec);
                     self.undurable.extend(it);
                     self.degraded = Some(e.to_string());
+                    return Ok(());
+                }
+                Err(AppendFail::Refused) => {
+                    self.undurable.push(rec);
+                    self.undurable.extend(it);
+                    self.degraded = Some(REFUSED.into());
                     return Ok(());
                 }
             }

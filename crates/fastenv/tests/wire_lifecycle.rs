@@ -46,10 +46,11 @@ use std::time::{Duration, Instant};
 
 use fastenv::backend::{
     Backend, BackendError, Credentials, DeploymentId, Envelope, ExitView, Generation, ImageRef,
-    IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, Operation, OperationState, RequestId,
-    Scope, ServiceId, ServiceSpec, ServiceView, SessionId, UnixTransport, WireBackend,
+    IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, Next, Operation, OperationState,
+    RequestId, Scope, ServiceId, ServiceSpec, ServiceView, SessionId, StreamItem, StreamRequest,
+    UnixStreamDialer, UnixTransport, WireBackend,
 };
-use fastenv::journal::{IncarnationView, Journal, Options};
+use fastenv::journal::{Fault, FaultHook, IncarnationView, Journal, Options, Point};
 use fastenv::launcher::barrier::conformance::PlainHold;
 use fastenv::launcher::barrier::host_boot_id;
 use fastenv::socket_grant::{Enrollment, Grant, Peer};
@@ -91,6 +92,7 @@ fn grant() -> Grant {
             "operation",
             "stop",
             "remove",
+            "events",
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[SERVICE]),
@@ -460,8 +462,26 @@ fn wire_lifecycle_daemon_helper() {
             Ok("no-durable-request") => wire_server::Defeat::NoDurableRequest,
             Ok("no-incarnation-verification") => wire_server::Defeat::NoIncarnationVerification,
             Ok("no-recheck-after-restart") => wire_server::Defeat::NoRecheckAfterRestart,
+            Ok("no-stop-hold") => wire_server::Defeat::NoStopHold,
+            Ok("no-stream-open-check") => wire_server::Defeat::NoStreamOpenCheck,
+            Ok("no-unrecorded-hold") => wire_server::Defeat::NoUnrecordedHold,
             _ => wire_server::Defeat::None,
         };
+        cfg.stop_pause = std::env::var_os("FASTENV_WIRE_STOP_PAUSE").map(PathBuf::from);
+        cfg.recheck_interval = std::env::var("FASTENV_WIRE_RECHECK_SECS")
+            .ok()
+            .map(|s| Duration::from_secs(s.parse().expect("FASTENV_WIRE_RECHECK_SECS")));
+    }
+    // While the named file exists, the journal refuses every lifecycle record.
+    if let Some(refuse) = std::env::var_os("FASTENV_WIRE_REFUSE_LIFECYCLE").map(PathBuf::from) {
+        let hook: FaultHook = Arc::new(move |kind, point, _| {
+            if kind == "lifecycle" && point == Point::BeforeWrite && refuse.exists() {
+                Fault::Refuse
+            } else {
+                Fault::None
+            }
+        });
+        cfg.journal_fault = Some(hook);
     }
     let launcher = Arc::new(PlainHold {
         dir: job.clone(),
@@ -1790,6 +1810,279 @@ fn a_stop_of_an_adopted_job_is_not_overtaken_by_a_read_or_the_timer() {
     assert!(!charged(&f, &inc), "an ended job kept its charge");
     drop((c, reader));
     d.kill();
+}
+
+// ---- the edges of a job's end -----------------------------------------------
+//
+// Feature `fastenv-job-state-edge-cases`.
+
+const GONE_AT_STOP: &str = "the process was already gone when the stop reached it";
+
+/// What was seen when a payload was killed while its `stop` was paused before its `Stopping` record.
+struct KilledUnderStop {
+    /// A read made after the kill was answered while the stop was still paused.
+    answered_while_paused: bool,
+    read: ServiceView,
+    stopped: Result<Operation, BackendError>,
+    last: ServiceView,
+    charged: bool,
+}
+
+/// Stop a job, kill its payload while the stop is paused as it begins, read it, and let the stop go
+/// on. With `adopted`, the job's server was replaced first, so no thread records its own exit.
+fn kill_payload_as_its_stop_begins(
+    tag: &str,
+    adopted: bool,
+    defeat: Option<&str>,
+) -> KilledUnderStop {
+    let f = Fixture::new(tag);
+    let pid_of_caller = caller_pid();
+    let pause = f.dir.display().to_string();
+    let mut env = vec![
+        ("FASTENV_WIRE_CLIENT_PID", pid_of_caller.as_str()),
+        ("FASTENV_WIRE_STOP_PAUSE", pause.as_str()),
+    ];
+    if let Some(defeat) = defeat {
+        env.push(("FASTENV_WIRE_DEFEAT", defeat));
+    }
+    let d = f.daemon(&env);
+    let (session, inc, pid) = run_service(&d, &f, tag, 10);
+    let d = if adopted {
+        d.kill();
+        f.daemon_token("token2", &env)
+    } else {
+        d
+    };
+    let c = d.client();
+    let reader = d.client();
+    assert_eq!(service_now(&d).lifecycle, Lifecycle::Running);
+    let stop = envelope(
+        &session,
+        20,
+        Some(1),
+        Some(&inc),
+        Mutation::Stop { grace_secs: 2 },
+    );
+    let (answered_while_paused, read, stopped) = std::thread::scope(|s| {
+        let stopping = s.spawn(|| c.submit(&stop));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f.dir.join("paused").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the stop never reached its pause"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_payload(pid);
+        let reading = s.spawn(|| reader.snapshot(&scope()).expect("a snapshot"));
+        std::thread::sleep(Duration::from_millis(1_500));
+        let answered_while_paused = reading.is_finished();
+        std::fs::write(f.dir.join("resume"), b"1").unwrap();
+        let read = reading.join().expect("the read thread").services.remove(0);
+        let stopped = stopping.join().expect("the stop thread");
+        (answered_while_paused, read, stopped)
+    });
+    let last = service_now(&d);
+    let charged = charged(&f, &inc);
+    drop((c, reader));
+    d.kill();
+    KilledUnderStop {
+        answered_while_paused,
+        read,
+        stopped,
+        last,
+        charged,
+    }
+}
+
+fn assert_stop_ended_it(seen: KilledUnderStop) {
+    assert_ne!(seen.read.lifecycle, Lifecycle::Running, "{:?}", seen.read);
+    assert!(
+        !seen.answered_while_paused,
+        "a read was answered before the stop recorded anything: {:?}",
+        seen.read
+    );
+    let stopped = seen.stopped.expect("the stop is answered");
+    assert!(stopped.is_succeeded(), "{stopped:?}");
+    assert_eq!(seen.last.lifecycle, Lifecycle::Exited, "{:?}", seen.last);
+    assert_eq!(
+        seen.last.exit,
+        Some(ExitView::Unobserved),
+        "{:?}",
+        seen.last
+    );
+    assert_eq!(
+        seen.last.note.as_deref(),
+        Some(GONE_AT_STOP),
+        "{:?}",
+        seen.last
+    );
+    assert!(!seen.charged, "an ended job kept its charge");
+}
+
+/// The daemon launched the job, so a thread of it also watches the job's own exit. The stop that has
+/// begun records the end, with the reason, and no read says `running` meanwhile.
+#[test]
+#[cfg(debug_assertions)]
+fn a_payload_killed_as_its_stop_begins_ends_with_a_reason() {
+    assert_stop_ended_it(kill_payload_as_its_stop_begins("begin", false, None));
+}
+
+/// The same for an adopted job, which the recheck after a restart would otherwise leave to the stop.
+#[test]
+#[cfg(debug_assertions)]
+fn an_adopted_payload_killed_as_its_stop_begins_ends_with_a_reason() {
+    assert_stop_ended_it(kill_payload_as_its_stop_begins("beginad", true, None));
+}
+
+/// Defeat run. When the stop holds nobody off while it begins, the dead job reads `running`.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_without_the_stop_hold_a_dead_job_reads_running_as_its_stop_begins() {
+    let seen = kill_payload_as_its_stop_begins("nohold", true, Some("no-stop-hold"));
+    assert!(seen.answered_while_paused);
+    assert_eq!(seen.read.lifecycle, Lifecycle::Running, "{:?}", seen.read);
+}
+
+/// An adopted job dies while the journal refuses every lifecycle record. `defeat` turns the hold off.
+/// Returns the first read after the death, and checks the retry when the hold is on.
+fn die_while_the_journal_refuses(tag: &str, defeat: Option<&str>) {
+    let f = Fixture::new(tag);
+    let pid_of_caller = caller_pid();
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &pid_of_caller)]);
+    let (_, inc, pid) = run_service(&d, &f, tag, 10);
+    d.kill();
+    let refuse = f.dir.join("refuse");
+    let refuse_env = refuse.display().to_string();
+    let mut env = vec![
+        ("FASTENV_WIRE_CLIENT_PID", pid_of_caller.as_str()),
+        ("FASTENV_WIRE_REFUSE_LIFECYCLE", refuse_env.as_str()),
+    ];
+    if let Some(defeat) = defeat {
+        env.push(("FASTENV_WIRE_DEFEAT", defeat));
+    }
+    let d = f.daemon_token("token2", &env);
+    assert_eq!(service_now(&d).lifecycle, Lifecycle::Running);
+    std::fs::write(&refuse, b"1").unwrap();
+    let c = d.client();
+    kill_payload(pid);
+    let first = c.snapshot(&scope()).expect("a snapshot").services.remove(0);
+    if defeat.is_some() {
+        assert_eq!(first.lifecycle, Lifecycle::Running, "{first:?}");
+        drop(c);
+        d.kill();
+        return;
+    }
+    let held = |v: &ServiceView| {
+        assert_eq!(v.incarnation.as_ref(), Some(&inc), "{v:?}");
+        assert_eq!(v.lifecycle, Lifecycle::Uncertain, "{v:?}");
+        assert_eq!(v.exit, None, "{v:?}");
+        let note = v.note.as_deref().unwrap_or_default();
+        assert!(note.contains("the journal refused the record"), "{v:?}");
+        assert!(note.contains("retried"), "{v:?}");
+    };
+    held(&first);
+    std::thread::sleep(PAST_THE_TIMER);
+    held(&service_now(&d));
+    assert!(charged(&f, &inc), "an unrecorded end gave the charge back");
+
+    // The journal takes records again. The same daemon's retry records the end.
+    std::fs::remove_file(&refuse).unwrap();
+    assert!(
+        wait_lifecycle(&d, &inc, Lifecycle::Exited, Duration::from_secs(15)),
+        "{:?}",
+        service_now(&d)
+    );
+    assert_ended_with_a_reason(&service_now(&d), &inc);
+    assert!(!charged(&f, &inc), "an ended job kept its charge");
+    drop(c);
+    d.kill();
+    // The end is on disk, not only in the daemon that retried.
+    let recorded = f.incarnations();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].lifecycle, Lifecycle::Exited, "{recorded:?}");
+}
+
+#[test]
+fn a_refused_recovery_write_leaves_the_job_uncertain_and_is_retried() {
+    die_while_the_journal_refuses("refuse", None);
+}
+
+/// Defeat run. Without the hold a dead job whose end cannot be recorded reads `running`.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_without_the_unrecorded_hold_a_refused_recovery_write_reads_running() {
+    die_while_the_journal_refuses("nounrec", Some("no-unrecorded-hold"));
+}
+
+/// Open an event stream just after an adopted job's payload died, with no other request in between
+/// and the recheck timer an hour away. Returns whether the stream carries the job's end.
+#[cfg(debug_assertions)]
+fn stream_opened_after_a_death_carries_the_end(tag: &str, defeat: Option<&str>) -> bool {
+    let f = Fixture::new(tag);
+    let pid_of_caller = caller_pid();
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &pid_of_caller)]);
+    let (_, inc, pid) = run_service(&d, &f, tag, 10);
+    d.kill();
+    let mut env = vec![
+        ("FASTENV_WIRE_CLIENT_PID", pid_of_caller.as_str()),
+        ("FASTENV_WIRE_RECHECK_SECS", "3600"),
+    ];
+    if let Some(defeat) = defeat {
+        env.push(("FASTENV_WIRE_DEFEAT", defeat));
+    }
+    let d = f.daemon_token("token2", &env);
+    let c = d
+        .client()
+        .with_stream_dialer(Arc::new(UnixStreamDialer::new(&d.sock)));
+    let before = c.snapshot(&scope()).expect("a snapshot");
+    assert_eq!(before.services[0].lifecycle, Lifecycle::Running);
+
+    kill_payload(pid);
+    let (events, _) = c
+        .event_stream(
+            &scope(),
+            before.cursor,
+            StreamRequest {
+                buffer: 16,
+                deadline: Duration::from_secs(10),
+            },
+        )
+        .expect("open the event stream");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut ended = false;
+    while !ended && Instant::now() < deadline {
+        match events.next(Duration::from_millis(100)) {
+            Next::Item(StreamItem::Item(e)) => {
+                ended = e.incarnation.as_ref() == Some(&inc)
+                    && e.kind == "lifecycle"
+                    && e.data["to"] == json!("exited")
+                    && e.data["note"] == json!("the process is gone");
+            }
+            Next::Item(other) => panic!("a gap: {other:?}"),
+            Next::Idle => {}
+            Next::End(end) => panic!("the stream ended: {end:?}"),
+        }
+    }
+    drop((events, c));
+    d.kill();
+    ended
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn opening_an_event_stream_records_the_end_of_a_dead_adopted_job() {
+    assert!(stream_opened_after_a_death_carries_the_end("stream", None));
+}
+
+/// Defeat run. Without the check at the open, the stream does not carry the end.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_without_the_stream_open_check_the_stream_misses_the_end() {
+    assert!(!stream_opened_after_a_death_carries_the_end(
+        "nostream",
+        Some("no-stream-open-check")
+    ));
 }
 
 // ---- defeat runs ------------------------------------------------------------

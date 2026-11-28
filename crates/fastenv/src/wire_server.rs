@@ -107,12 +107,12 @@
 // and `Capabilities::admit` is not what gates them: the socket grant's own op
 // table is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -266,6 +266,15 @@ pub enum Defeat {
     /// Decide about a job at restart and never again: an adopted job whose process exits afterwards
     /// stays `running`, and an `uncertain` one waits for the next restart.
     NoRecheckAfterRestart,
+    /// A `stop` takes its job only after its intent is journaled and holds nobody off while it
+    /// begins, so a read made before its `Stopping` record can read a dead job `running`.
+    NoStopHold,
+    /// A stream is opened without first deciding about the adopted jobs whose process exited, so
+    /// its reader learns of such an end only from the timer or another request.
+    NoStreamOpenCheck,
+    /// A recovery write the journal refuses leaves the job as recorded, so a dead one reads
+    /// `running`.
+    NoUnrecordedHold,
     /// Mount the pinned image tree as the job's root without verifying it against its manifest
     /// (`ImageAdmission::job_root(.., verify = false)`), so a tree edited after the pin becomes the
     /// root of a job that is then launched. The writer-fence half of the defeat run is
@@ -468,6 +477,14 @@ pub struct Config {
     pub journal_fault: Option<crate::journal::FaultHook>,
     #[cfg(debug_assertions)]
     pub defeat: Defeat,
+    /// A test hook: each `stop` writes `<dir>/paused` before it records `Stopping`, then waits
+    /// for `<dir>/resume`, at most 30 seconds. `None` in every served configuration.
+    #[cfg(debug_assertions)]
+    pub stop_pause: Option<PathBuf>,
+    /// A test hook: how often the recheck timer runs. `None`, in every served configuration, is
+    /// [`RECHECK_INTERVAL`].
+    #[cfg(debug_assertions)]
+    pub recheck_interval: Option<Duration>,
 }
 
 /// The log capture one daemon runs: the bounded spool its jobs' output is
@@ -560,6 +577,10 @@ impl Config {
             journal_fault: None,
             #[cfg(debug_assertions)]
             defeat: Defeat::None,
+            #[cfg(debug_assertions)]
+            stop_pause: None,
+            #[cfg(debug_assertions)]
+            recheck_interval: None,
         }
     }
 }
@@ -578,8 +599,10 @@ fn jobs_at_restart(launcher: &dyn HoldLauncher) -> recovery::JobsAtRestart {
 /// default, not an owner decision.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The lock one incarnation a restart left live is decided under. It holds the number of requests of
-/// this daemon that are ending the incarnation: while there is one, that request records the end.
+/// The lock one incarnation is ended under: by a `stop`, by the record of a job's own exit, or by
+/// a recheck after a restart. It holds the number of requests of this daemon that are ending the
+/// incarnation: while there is one, that request records the end. A `stop` holds the lock itself
+/// from before its intent is journaled until `Stopping` is recorded.
 type Gate = Mutex<u32>;
 
 /// A request's hold on a [`Gate`], from before its intent is journaled until its result is.
@@ -587,8 +610,12 @@ struct Claim(Arc<Gate>);
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        *lock_gate(&self.0) -= 1;
     }
+}
+
+fn lock_gate(gate: &Gate) -> MutexGuard<'_, u32> {
+    gate.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Which of the incarnations a restart left live one pass decides.
@@ -685,7 +712,9 @@ pub struct Server {
     adopted: Mutex<Vec<Adopted>>,
     /// Every incarnation the restart left live, which no thread of this daemon watches: it launched
     /// none of them. Each is decided again until it ends ([`Server::settle_recovered`]).
-    recovered: Mutex<BTreeMap<String, Arc<Gate>>>,
+    recovered: Mutex<BTreeSet<String>>,
+    /// The [`Gate`] of each incarnation something is ending or has ended.
+    gates: Mutex<BTreeMap<String, Arc<Gate>>>,
     /// The one thread every job's launcher process is started from. It lives exactly as long as this
     /// server, so a job's parent-death signal is tied to the server and never to the connection that
     /// prepared it (`fastenv-job-outlives-preparing-connection`).
@@ -927,7 +956,10 @@ impl Server {
                 | Defeat::RelayRefusedProbeSpendsPair
                 | Defeat::JournalKeepsFileBytes
                 | Defeat::SharedLogOffsets
-                | Defeat::NoRecheckAfterRestart => crate::journal::Defeat::None,
+                | Defeat::NoRecheckAfterRestart
+                | Defeat::NoStopHold
+                | Defeat::NoStreamOpenCheck
+                | Defeat::NoUnrecordedHold => crate::journal::Defeat::None,
             };
         }
         let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -1194,10 +1226,10 @@ impl Server {
             .as_ref()
             .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
         let launch = LaunchThread::start().map_err(OpenError::Io)?;
-        let recovered: BTreeMap<String, Arc<Gate>> = journal
+        let recovered: BTreeSet<String> = journal
             .live_incarnations()
             .iter()
-            .map(|i| (i.id.to_string(), Arc::default()))
+            .map(|i| i.id.to_string())
             .collect();
         let server = Arc::new_cyclic(|me| Server {
             me: me.clone(),
@@ -1222,6 +1254,7 @@ impl Server {
             recovery: view,
             adopted: Mutex::new(report.adopted),
             recovered: Mutex::new(recovered),
+            gates: Mutex::new(BTreeMap::new()),
             launch,
         });
         server.start_recheck().map_err(OpenError::Io)?;
@@ -1237,10 +1270,13 @@ impl Server {
             return Ok(());
         }
         let me = self.me.clone();
+        let every = RECHECK_INTERVAL;
+        #[cfg(debug_assertions)]
+        let every = self.cfg.recheck_interval.unwrap_or(every);
         std::thread::Builder::new()
             .name("fastenv-recheck".to_owned())
             .spawn(move || loop {
-                std::thread::sleep(RECHECK_INTERVAL);
+                std::thread::sleep(every);
                 let Some(server) = me.upgrade() else {
                     return;
                 };
@@ -1252,77 +1288,124 @@ impl Server {
         Ok(())
     }
 
-    fn recovered_ids(&self) -> Vec<(String, Arc<Gate>)> {
+    fn recovered_ids(&self) -> Vec<String> {
         self.recovered
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .map(|(id, gate)| (id.clone(), Arc::clone(gate)))
+            .cloned()
             .collect()
     }
 
-    /// Hold `inc` for a request that ends it, after any pass that is deciding it now. `None` when
-    /// the restart did not leave it live.
-    fn claim_recovered(&self, inc: &IncarnationId) -> Option<Claim> {
-        let gate = self
-            .recovered
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(inc.as_str())
-            .cloned()?;
-        *gate.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-        Some(Claim(gate))
+    fn gate(&self, inc: &IncarnationId) -> Arc<Gate> {
+        Arc::clone(
+            self.gates
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(inc.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Wait for every `stop` that is beginning on a job that reads `running`, so no read
+    /// answers `running` for one between that stop's intent and its `Stopping` record. The gate of
+    /// an incarnation that has ended is dropped here once nothing holds it: a recheck that records
+    /// an end gives back what the job held under the same gate, so a reader of that end waits for it.
+    fn wait_for_beginning_stops(&self) {
+        let running: Vec<Arc<Gate>> = {
+            let mut gates = self.gates.lock().unwrap_or_else(|p| p.into_inner());
+            let mut running = Vec::new();
+            gates.retain(|id, gate| {
+                let view = IncarnationId::parse(id)
+                    .ok()
+                    .and_then(|i| self.journal.incarnation(&i));
+                match view.map(|v| v.lifecycle) {
+                    // Every holder of a gate has its own reference, taken under this map's lock.
+                    Some(Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Removed) | None => {
+                        Arc::strong_count(gate) > 1
+                    }
+                    Some(l) => {
+                        if l == Lifecycle::Running {
+                            running.push(Arc::clone(gate));
+                        }
+                        true
+                    }
+                }
+            });
+            running
+        };
+        for gate in running {
+            // A recheck that holds the gate of an `Uncertain` job waits out a cleanup; such a job
+            // does not read `running`, so no read waits for it.
+            drop(lock_gate(&gate));
+        }
     }
 
     /// Decide again about the incarnations the restart left live (`recovery::reconcile_incarnation`).
-    /// One whose end is recorded here gives back what it held, as a job's own exit does.
+    /// One whose end is recorded here gives back what it held, as a job's own exit does. One whose
+    /// end the journal refuses to record is shown `Uncertain` and decided again.
     fn settle_recovered(&self, which: Settle) {
+        if which == Settle::Exited {
+            self.wait_for_beginning_stops();
+        }
         #[cfg(debug_assertions)]
         if self.cfg.defeat == Defeat::NoRecheckAfterRestart {
             return;
         }
-        for (id, gate) in self.recovered_ids() {
+        for id in self.recovered_ids() {
             let Ok(inc) = IncarnationId::parse(&id) else {
                 continue;
             };
             // Read before the gate, so a request never waits behind the cleanup of an `Uncertain` one.
-            let uncertain =
-                |v: &crate::journal::IncarnationView| v.lifecycle == Lifecycle::Uncertain;
-            if which == Settle::Exited
-                && self
-                    .journal
+            let uncertain = || {
+                self.journal
                     .incarnation(&inc)
-                    .as_ref()
-                    .is_some_and(uncertain)
-            {
+                    .is_some_and(|v| v.lifecycle == Lifecycle::Uncertain)
+            };
+            if which == Settle::Exited && uncertain() {
                 continue;
             }
-            let claims = gate.lock().unwrap_or_else(|p| p.into_inner());
+            let gate = self.gate(&inc);
+            let claims = lock_gate(&gate);
             if *claims > 0 {
                 continue;
             }
-            let live = self.journal.live_incarnations();
-            let Some(view) = live.into_iter().find(|v| v.id == inc) else {
+            let ended = |v: &crate::journal::IncarnationView| {
+                matches!(
+                    v.lifecycle,
+                    Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Removed
+                )
+            };
+            let Some(view) = self.journal.recorded(&inc).filter(|v| !ended(v)) else {
                 // Another path recorded its end and gave back what it held.
                 self.forget_recovered(&inc);
                 continue;
             };
-            if !uncertain(&view) && !self.adopted_process_exited(&inc) {
+            if !uncertain() && !self.adopted_process_exited(&inc) {
                 continue;
             }
             let jobs = jobs_at_restart(self.launcher.as_ref());
             let mut report = recovery::Report::default();
-            if let Err(e) = recovery::reconcile_incarnation(
+            let decided = recovery::reconcile_incarnation(
                 &self.journal,
                 self.probe.as_ref(),
                 jobs,
                 &view,
                 &mut report,
-            ) {
-                tracing::warn!(incarnation = %inc, error = %e, "a recovered incarnation is not decided");
-                continue;
-            }
-            if report.exited_unobserved.is_empty() && report.failed.is_empty() {
+            );
+            // The record says what happened, whatever the call returned.
+            if !self.journal.recorded(&inc).is_some_and(|v| ended(&v)) {
+                if let Err(e) = decided {
+                    tracing::warn!(incarnation = %inc, error = %e, "a recovered incarnation is not decided");
+                    #[cfg(debug_assertions)]
+                    if self.cfg.defeat == Defeat::NoUnrecordedHold {
+                        continue;
+                    }
+                    self.journal.hold_unrecorded(
+                        &inc,
+                        &format!("the recovery write was refused and is retried: {e}"),
+                    );
+                }
                 continue;
             }
             let name = cgroup_name(&inc);
@@ -1652,7 +1735,13 @@ impl Server {
         };
 
         // A new reader never reads an exited recovered job as running.
-        self.settle_recovered(Settle::Exited);
+        #[cfg(debug_assertions)]
+        let check = self.cfg.defeat != Defeat::NoStreamOpenCheck;
+        #[cfg(not(debug_assertions))]
+        let check = true;
+        if check {
+            self.settle_recovered(Settle::Exited);
+        }
         let mut events = None;
         let mut logs = None;
         let resume = match kind {
@@ -2217,16 +2306,34 @@ impl Server {
             .flatten();
         #[cfg(debug_assertions)]
         let env = defeated.as_ref().unwrap_or(env);
+        // A stop holds its job's gate from before its intent is journaled until `Stopping` is
+        // recorded, so nothing else records the job in between and no read answers it `running`.
+        let gate = match (&env.body, &env.incarnation) {
+            (Mutation::Stop { .. }, Some(inc)) if self.journal.recorded(inc).is_some() => {
+                Some(self.gate(inc))
+            }
+            _ => None,
+        };
+        #[cfg(debug_assertions)]
+        let hold = self.cfg.defeat != Defeat::NoStopHold;
+        #[cfg(not(debug_assertions))]
+        let hold = true;
+        let mut held = gate.as_deref().filter(|_| hold).map(lock_gate);
         let ticket = match self.journal.begin(principal, env) {
             Ok(Begin::Fresh(t)) => t,
             Ok(Begin::Replay(op)) => return json!({"ok": true, "result": op}),
             Err(e) => return journal_error_reply(&e),
         };
         self.crash_if(CrashPoint::AfterIntent, env.body.op());
-        let _claim = match (&env.body, &env.incarnation) {
-            (Mutation::Stop { .. }, Some(inc)) => self.claim_recovered(inc),
-            _ => None,
-        };
+        // Dropping the claim locks the gate. `do_stop` takes the guard and drops it before it
+        // returns, so the guard is always gone by then.
+        let _claim = gate.as_ref().map(|g| {
+            match held.as_mut() {
+                Some(claims) => **claims += 1,
+                None => *lock_gate(g) += 1,
+            }
+            Claim(Arc::clone(g))
+        });
         let done = match &env.body {
             Mutation::Create { spec } | Mutation::Replace { spec } => {
                 self.do_generation(&ticket, env, spec)
@@ -2236,7 +2343,7 @@ impl Server {
                 self.do_prepare(&ticket, env, admitted, Some(launch_env))
             }
             Mutation::Activate => self.do_activate(&ticket, env),
-            Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
+            Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs, held.take()),
             Mutation::Exec { command, .. } => self.do_exec(&ticket, env, command),
             Mutation::Remove => self.do_remove(&ticket, env),
             // `Capabilities::admit` refused every other operation above.
@@ -2254,8 +2361,12 @@ impl Server {
     /// request ID is spent either way.
     fn finish(&self, ticket: &Ticket, done: Result<Step, StepError>) -> Value {
         self.crash_if(CrashPoint::BeforeResult, &ticket.op);
+        let mut note = None;
         let (outcome, lifecycle, refusal) = match done {
-            Ok(step) => (Outcome::Succeeded(step.result), step.lifecycle, None),
+            Ok(step) => {
+                note = step.note;
+                (Outcome::Succeeded(step.result), step.lifecycle, None)
+            }
             Err(StepError::Refused(r)) => (Outcome::Failed(r.reason.clone()), None, Some(r)),
             Err(StepError::RefusedWithLifecycle { refusal, lifecycle }) => (
                 Outcome::Failed(refusal.reason.clone()),
@@ -2272,7 +2383,10 @@ impl Server {
                 }
             }
         };
-        match self.journal.complete(ticket, outcome, lifecycle) {
+        match self
+            .journal
+            .complete_noted(ticket, outcome, lifecycle, note)
+        {
             Ok(Completed { operation, durable }) => {
                 if let Some(r) = refusal {
                     return json!({"ok": false, "error": {
@@ -2325,6 +2439,7 @@ impl Server {
         Ok(Step {
             result: json!({"generation": generation.get()}),
             lifecycle: None,
+            note: None,
         })
     }
 
@@ -2515,6 +2630,7 @@ impl Server {
                 "pid": pid,
             }),
             lifecycle: None,
+            note: None,
         })
     }
 
@@ -3310,6 +3426,7 @@ impl Server {
         Ok(Step {
             result,
             lifecycle: Some((inc, Lifecycle::Running, None)),
+            note: None,
         })
     }
 
@@ -3366,6 +3483,14 @@ impl Server {
         if lifecycle != Lifecycle::Running {
             return;
         }
+        // Every move below is made under the job's gate, and only while it still reads `Running`: a
+        // `stop` that has begun records the end itself.
+        let gate = self.gate(inc);
+        let still_running = || {
+            self.journal
+                .incarnation(inc)
+                .is_some_and(|v| v.lifecycle == Lifecycle::Running)
+        };
         // The kernel's limit counters are read before the cgroup is touched, so a group OOM kill, CPU
         // throttling or a refused fork is reported with the exit and never left for the client to guess
         // from an exit code (`limits-oom-cpu-pids-and-observed-disk`).
@@ -3380,24 +3505,29 @@ impl Server {
                 // Unresolved: the charge, the volumes and the deadline stay, and a later stop or
                 // sweep retries. The exit code is kept in the reason.
                 let why = format!("the job exited with code {code}; {why}");
-                if self
-                    .journal
-                    .transition(inc, Lifecycle::Uncertain, None, Some(why))
-                    .is_ok()
+                let _held = lock_gate(&gate);
+                if still_running()
+                    && self
+                        .journal
+                        .transition(inc, Lifecycle::Uncertain, None, Some(why))
+                        .is_ok()
                 {
                     self.close_relay(inc);
                 }
                 return;
             }
         };
-        if self
-            .journal
-            .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
-            .is_err()
+        let held = lock_gate(&gate);
+        if !still_running()
+            || self
+                .journal
+                .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
+                .is_err()
         {
             // Another path moved the incarnation first. It records the exit.
             return;
         }
+        drop(held);
         self.close_relay(inc);
         let _ = self.ledger.release(inc.as_str(), &proof);
         // The process was reaped and its cgroup read empty, so the writer is proven over and its
@@ -3412,13 +3542,19 @@ impl Server {
         _ticket: &Ticket,
         env: &Envelope,
         grace_secs: u64,
+        beginning: Option<MutexGuard<'_, u32>>,
     ) -> Result<Step, StepError> {
         let named = env
             .incarnation
             .clone()
             .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
         let target = self.stop_target(env, &named)?;
-        let view = self.journal.incarnation(&target).ok_or_else(|| {
+        #[cfg(debug_assertions)]
+        if let Some(dir) = &self.cfg.stop_pause {
+            pause_at(dir);
+        }
+        // The recorded state: a move is decided from it, never from an unrecorded hold.
+        let view = self.journal.recorded(&target).ok_or_else(|| {
             StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
         })?;
         let identity = view.identity.clone().ok_or_else(|| {
@@ -3445,6 +3581,8 @@ impl Server {
                 .map_err(journal_step_error)?;
             let _ = self.ledger.set_phase(target.as_str(), Phase::Stopping);
         }
+        // `Stopping` is recorded: reads may go on.
+        drop(beginning);
 
         let exit = if held {
             // The barrier closes, the job reads EOF and exits 125 with
@@ -3455,6 +3593,9 @@ impl Server {
         } else {
             self.signal_proven(&target, &identity, grace_secs)?
         };
+        // `signal_proven` reports `Unobserved` only for a process that was already gone.
+        let note = (exit == ExitView::Unobserved)
+            .then(|| "the process was already gone when the stop reached it".to_owned());
         // The cgroup takes whatever the entrypoint left behind. A member is
         // killed by cgroup, never by a PID the daemon read from a file.
         let name = cgroup_name(&target);
@@ -3491,6 +3632,7 @@ impl Server {
         Ok(Step {
             result: json!({"incarnation": target.to_string(), "exit": exit}),
             lifecycle: Some((target, Lifecycle::Exited, Some(exit))),
+            note,
         })
     }
 
@@ -3735,6 +3877,7 @@ impl Server {
         Ok(Step {
             result: json!({"incarnation": inc.to_string(), "exit": code}),
             lifecycle: None,
+            note: None,
         })
     }
 
@@ -3786,6 +3929,7 @@ impl Server {
         Ok(Step {
             result: json!({"incarnation": inc.to_string()}),
             lifecycle: Some((inc, Lifecycle::Removed, None)),
+            note: None,
         })
     }
 
@@ -5161,6 +5305,20 @@ fn receipt_refusal(f: activation::ReceiptFault) -> Refusal {
 struct Step {
     result: Value,
     lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+    /// The reason recorded with the incarnation's move.
+    note: Option<String>,
+}
+
+/// The `stop` pause of a test ([`Config::stop_pause`]).
+#[cfg(debug_assertions)]
+fn pause_at(dir: &std::path::Path) {
+    if std::fs::write(dir.join("paused"), b"1").is_err() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !dir.join("resume").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Why one operation's effect did not produce a result.
