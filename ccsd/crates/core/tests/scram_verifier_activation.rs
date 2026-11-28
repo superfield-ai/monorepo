@@ -4,8 +4,9 @@
 //!
 //! REAL: the daemon on its real Unix socket with a real store and a runtime,
 //! the peer identified by the kernel's peer credentials, session prepare over
-//! the wire (type 39) as melt-cred sends it, and core's watcher bind and
-//! verifier release.
+//! the wire (type 39) sent by melt-cred's own client
+//! (`CcsdClient::session_prepare`), and core's watcher bind and verifier
+//! release.
 //!
 //! DOUBLE: the enrolled fastenv. The daemon's verifier watcher is a closure
 //! over a core `Watcher` with a fixture lifecycle source, and it records the
@@ -15,7 +16,9 @@
 //! Proves: the caller gets `ControlOk` and only the double receives the type
 //! 71 frame holding the verifier; a refusal presents nothing; without a
 //! watcher the daemon answers `Unavailable`; no log line, reply or store file
-//! holds the password or the verifier.
+//! holds the password or the verifier. And the policy of the deploy guide
+//! `melt new` writes, applied as written, allows the session of `initdb` that
+//! names the guide's destination, and refuses one naming another or none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -35,6 +38,7 @@ use ccsd_core::policy::{
 };
 use ccsd_core::runtime::{Config as RuntimeConfig, Runtime};
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
+use melt_cred::ccsd::{CcsdClient, CcsdError, SessionRequest};
 
 const STORE: [u8; 16] = [9; 16];
 const PROVIDER: &str = "melt-pg";
@@ -289,43 +293,46 @@ fn call(socket: &Path, message: Message) -> Message {
     read_frame(&mut s).unwrap().message
 }
 
-/// The session prepare `melt deploy` sends for a `scram_verifier` job, as melt-cred's `session_prepare` writes
-/// it: tier 1, 60 seconds, no scope, no destination, `ccsd-proxy`.
-fn prepare(socket: &Path, rec: &PreparedRecord) -> Message {
-    call(
-        socket,
-        Message::SessionPrepare {
+/// The session prepare of a `scram_verifier` job, sent by melt-cred's client as `melt deploy` uses it: the
+/// administrator's entry at tier 1 for 60 seconds, naming `destination`.
+fn prepare(
+    socket: &Path,
+    rec: &PreparedRecord,
+    destination: Option<&str>,
+) -> Result<[u8; 16], CcsdError> {
+    CcsdClient::connect(socket, Duration::from_secs(30))
+        .unwrap()
+        .session_prepare(&SessionRequest {
+            domain: rec.domain.clone(),
+            deployment: rec.deployment.clone(),
             service_id: rec.service_id,
+            generation: rec.generation,
             incarnation_id: rec.incarnation_id,
-            nonce: rec.nonce,
             digest: rec.digest,
-            job_deadline: None,
+            nonce: rec.nonce,
             path: ADMIN_PATH.into(),
             tier: 1,
-            assurance: 0,
             local_lifetime_secs: 60,
-            upstream_lifetime_secs: None,
-            scopes: vec![],
-            destination: None,
-            delivery_mode: DeliveryMode::CcsdProxy as u8,
-        },
-    )
+            destination: destination.map(str::to_owned),
+        })
 }
 
 /// fastenv's double prepares incarnation `n`; the workload prepares its
-/// session over the wire, as melt-cred's `session_prepare` sends it, and then
-/// sends type 75. Blocking: call it off the async workers.
-fn prepare_and_bind(socket: &Path, source: &Source, n: u8) -> (Message, [u8; 16]) {
+/// session, naming `destination`, with melt-cred's client, and then sends type
+/// 75. Blocking: call it off the async workers.
+fn prepare_and_bind(
+    socket: &Path,
+    source: &Source,
+    n: u8,
+    destination: Option<&str>,
+) -> (Message, [u8; 16]) {
     let rec = record(n, source.now.load(Ordering::SeqCst));
     source
         .records
         .lock()
         .unwrap()
         .insert(rec.incarnation_id, rec.clone());
-    let session = match prepare(socket, &rec) {
-        Message::SessionPrepared { session_id } => session_id,
-        other => panic!("prepare: {other:?}"),
-    };
+    let session = prepare(socket, &rec, destination).expect("prepare");
     let reply = call(
         socket,
         Message::WatcherSessionBindScramVerifier {
@@ -348,7 +355,7 @@ impl Core {
     /// Type 75 for incarnation `n`, off the async workers.
     async fn bind(&self, n: u8) -> (Message, [u8; 16]) {
         let (socket, source) = (self.socket.clone(), self.source.clone());
-        tokio::task::spawn_blocking(move || prepare_and_bind(&socket, &source, n))
+        tokio::task::spawn_blocking(move || prepare_and_bind(&socket, &source, n, None))
             .await
             .unwrap()
     }
@@ -446,6 +453,32 @@ fn apply_with_ctl(c: &Core, policy: &str) {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// The destination the guide's specs name for `initdb`, which its policy limits both session rules to. melt-cli's
+/// `new` tests hold the scaffold's specs and guide to it.
+const GUIDE_DESTINATION: &str = "127.0.0.1:5432";
+/// Same host, another port: a server the guide's policy does not name.
+const OTHER_DESTINATION: &str = "127.0.0.1:5433";
+
+/// Apply `policy` with `ccsd-ctl`, then prepare the session of `initdb` naming `destination`. The refusal's reason,
+/// or `None` when the session was prepared.
+async fn guide_session(policy: String, destination: Option<&'static str>) -> Option<String> {
+    let c = core_with(None, false);
+    tokio::task::spawn_blocking(move || {
+        apply_with_ctl(&c, &policy);
+        let now = c.source.now.load(Ordering::SeqCst);
+        match prepare(&c.socket, &record(1, now), destination) {
+            Ok(_) => None,
+            Err(CcsdError::RuntimeRefused { code, reason }) => {
+                assert_eq!(code, 4, "{reason}");
+                Some(reason)
+            }
+            Err(other) => panic!("expected a session or a refusal, got {other}"),
+        }
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_deploy_guides_policy_lets_an_initdb_job_with_scram_verifier_start() {
     let c = core_with(None, true);
@@ -455,7 +488,8 @@ async fn the_deploy_guides_policy_lets_an_initdb_job_with_scram_verifier_start()
         apply_with_ctl(&c, &policy);
         // The session prepare, then the verifier's release at activation. `prepare_and_bind` panics when the
         // prepare is refused.
-        (prepare_and_bind(&socket, &source, 1).0, c)
+        let destination = Some(GUIDE_DESTINATION);
+        (prepare_and_bind(&socket, &source, 1, destination).0, c)
     })
     .await
     .unwrap();
@@ -463,33 +497,37 @@ async fn the_deploy_guides_policy_lets_an_initdb_job_with_scram_verifier_start()
     assert_eq!(reply.1.presented.lock().unwrap().len(), 1);
 }
 
-/// Defeat run: the guide as it was, with a destination on the admin rule, refuses the same session prepare.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn defeat_run_a_destination_on_the_admin_rule_refuses_the_initdb_session() {
-    let c = core_with(None, false);
+async fn the_deploy_guides_policy_refuses_an_initdb_session_naming_another_destination() {
+    let reason = guide_session(guide_policy(own_uid()), Some(OTHER_DESTINATION)).await;
+    assert_eq!(reason.as_deref(), Some("Policy(Destination)"));
+}
+
+/// Defeat run: a client that drops the destination, as melt-cred's did, is refused by the guide's policy, so the
+/// allowing test above fails on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn defeat_run_an_initdb_session_naming_no_destination_is_refused_by_the_guides_policy() {
+    let reason = guide_session(guide_policy(own_uid()), None).await;
+    assert_eq!(reason.as_deref(), Some("Policy(MissingValue)"));
+}
+
+/// Defeat run: with the admin rule's destination taken out, the other destination is allowed. So the refusal above
+/// comes from that rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn defeat_run_without_the_admin_rules_destination_another_destination_is_allowed() {
     let policy = guide_policy(own_uid());
     let at = policy
         .find("\"id\": \"melt-admin\"")
         .expect("the admin rule");
     let (head, rule) = policy.split_at(at);
-    let rule = rule.replacen(
-        "\"delivery_modes\"",
-        "\"destinations\": [\"127.0.0.1:5432\"],\n         \"delivery_modes\"",
-        1,
+    let limit = "\"destinations\": [\"127.0.0.1:5432\"],";
+    assert!(
+        rule.split_once("\"id\": \"melt-db-bootstrap\"")
+            .expect("the rule after it")
+            .0
+            .contains(limit),
+        "the admin rule names its destination"
     );
-    let defeated = format!("{head}{rule}");
-    let reply = tokio::task::spawn_blocking(move || {
-        apply_with_ctl(&c, &defeated);
-        let now = c.source.now.load(Ordering::SeqCst);
-        prepare(&c.socket, &record(1, now))
-    })
-    .await
-    .unwrap();
-    match reply {
-        Message::RuntimeRefused { code, reason } => {
-            assert_eq!(code, 4, "{reason}");
-            assert!(reason.contains("MissingValue"), "{reason}");
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let defeated = format!("{head}{}", rule.replacen(limit, "", 1));
+    assert_eq!(guide_session(defeated, Some(OTHER_DESTINATION)).await, None);
 }
