@@ -629,7 +629,10 @@ fn a_kill_at_each_service_step_recovers_to_one_valid_state() {
                 }
             }
         }
-        assert!(died, "{step}: the service never reached its kill point");
+        assert!(
+            died,
+            "{step}: the service never reached its kill point: {fired_at}"
+        );
         eprintln!("{step}: killed during {fired_at}");
         // A restart of the service recovers. A daemon that was in the middle
         // of a rewrap is poisoned until it restarts (its journal is ahead).

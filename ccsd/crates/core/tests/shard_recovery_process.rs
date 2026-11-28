@@ -1367,7 +1367,9 @@ fn receipt_head(c: &Audited, seed: u8, key: [u8; 16]) {
     ) else {
         panic!("pull");
     };
-    if batch.head == 0 {
+    // Nothing unacknowledged: the sink retains all that core holds. A second
+    // receipt of one head has no record to name.
+    if batch.records.is_empty() {
         return;
     }
     let m = call(
@@ -1404,12 +1406,14 @@ fn d09_an_audit_sink_that_stops_receipting_denies_new_grants_on_that_shard() {
         let t = first(c);
         assert!(!t.starts_with("22 "), "denied for audit at the start: {t}");
     }
+    // Taken before A's last receipt, from which core counts the 60 seconds.
+    let start = Instant::now();
     receipt_head(&a, 5, KEY_A);
     receipt_head(&b, 6, KEY_B);
-    // A's sink stops. B's keeps receipting every few seconds for 65 seconds.
-    let start = Instant::now();
+    // A's sink stops. B's keeps receipting every few seconds until A is
+    // denied. The bound only stops a run in which the denial never comes.
     let mut a_denied = None;
-    while start.elapsed() < Duration::from_secs(66) {
+    while start.elapsed() < Duration::from_secs(180) {
         std::thread::sleep(Duration::from_secs(4));
         receipt_head(&b, 6, KEY_B);
         let t = first(&a);

@@ -562,6 +562,26 @@ impl Node {
         let m = self.call(self.head_receipt(seed, key));
         assert_eq!(m, Message::ControlOk, "{m:?}");
     }
+
+    /// The test is this shard's sink: it returns receipts until core holds no
+    /// unacknowledged record. Core's audit timers run only while one is
+    /// unacknowledged (ADR 0011: an alert record after 10 s, denial after
+    /// 60 s), so after this the shard's epochs stay as they are, and its next
+    /// operation is not denied for audit, however long the test takes.
+    fn settle_audit(&self, seed: u8, key: [u8; 16]) {
+        // A receipt can add its own audit record, so one may not be enough.
+        for _ in 0..8 {
+            let (acknowledged, head) = self.status();
+            if acknowledged == head {
+                return;
+            }
+            self.receipt_head(seed, key);
+        }
+        panic!(
+            "core still holds unacknowledged records: {:?}",
+            self.status()
+        );
+    }
 }
 
 impl Drop for Node {
@@ -812,9 +832,13 @@ fn audit_signing_key_rotates_with_each_epoch_and_a_stale_epoch_is_refused() {
     let b_pid = b.pid();
     a.grant_code();
     let e1_batch = a.pull();
+    // Both epoch lists are compared whole later, record counts included, so
+    // neither shard may still owe a receipt when its list is read.
+    a.settle_audit(SEED_A1, KEY_A1);
     let e1 = a.epochs();
     assert_eq!(e1.len(), 1);
     let before = others(&a);
+    b.settle_audit(SEED_B, KEY_B);
     let b_epochs = b.epochs();
 
     // Rotation by a clean start: the pins stay fixed.
@@ -986,6 +1010,7 @@ fn the_audit_key_rotates_while_core_runs_and_a_kill_leaves_a_verifiable_journal(
     a.grant_code();
     let e1_batch = a.pull();
     let before = others(&a);
+    b.settle_audit(SEED_B, KEY_B);
     let b_epochs = b.epochs();
     let (key_a, _) = key_create(&a);
 
@@ -1073,6 +1098,8 @@ fn the_audit_key_rotates_while_core_runs_and_a_kill_leaves_a_verifiable_journal(
         // A rotation can be run again and finishes.
         let (okay, text) = rotate_audit_key(&a);
         assert!(okay, "round {i}: {text}");
+        // B's sink keeps receipting: the rounds together outlast 60 s.
+        b.settle_audit(SEED_B, KEY_B);
         assert!(
             b.alive() && b.pid() == b_pid && b.serves(PW_B),
             "round {i}: B"
