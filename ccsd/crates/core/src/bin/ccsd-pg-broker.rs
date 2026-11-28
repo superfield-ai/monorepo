@@ -56,6 +56,8 @@ const USAGE: &str = "usage: ccsd-pg-broker --core-socket PATH --broker-uid UID \
 [--rotation-poll-ms MS] [--rotation-timeout-ms MS]]";
 
 struct Args {
+    #[cfg(feature = "test-defeat-connect-retry")]
+    defeat_connect_retry: bool,
     broker_uid: u32,
     core: WireCore,
     broker: PgBrokerConfig,
@@ -143,6 +145,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut rotation_timeout = Duration::from_secs(10);
     #[cfg(feature = "test-defeat-pg-rotation")]
     let mut defeat = ccsd_core::pg_rotation::Defeat::None;
+    #[cfg(feature = "test-defeat-connect-retry")]
+    let mut defeat_connect_retry = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -210,6 +214,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-defeat-pg-stage-reuse" => {
                 defeat = ccsd_core::pg_rotation::Defeat::StageReusesOldPassword
             }
+            #[cfg(feature = "test-defeat-connect-retry")]
+            "--test-defeat-connect-retry" => defeat_connect_retry = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -250,6 +256,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         None
     };
     Ok(Args {
+        #[cfg(feature = "test-defeat-connect-retry")]
+        defeat_connect_retry,
         rotation,
         broker_uid: broker_uid.ok_or_else(|| need("--broker-uid"))?,
         core: WireCore {
@@ -328,6 +336,12 @@ async fn main() -> ExitCode {
             eprintln!("ccsd-pg-broker: cannot bind {}: {e}", socket.display());
             return ExitCode::FAILURE;
         }
+    };
+    #[cfg(feature = "test-defeat-connect-retry")]
+    let broker = if args.defeat_connect_retry {
+        broker.defeat_connect_retry()
+    } else {
+        broker
     };
     let (mut sigint, mut sigterm) = match (
         signal(SignalKind::interrupt()),
