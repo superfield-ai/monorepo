@@ -158,6 +158,9 @@ pub fn adopt_merged(
     let previous = f.landed_commit().map(str::to_string);
     f.merge_commit = (!hold).then(|| sha.to_string());
     f.pending_merge = hold.then(|| sha.to_string());
+    if hold {
+        f.materialize_legacy_group();
+    }
     if let Some(old) = previous.filter(|old| replacing && old != sha) {
         if !f.superseded_merge_commits.contains(&old) {
             f.superseded_merge_commits.push(old);
@@ -171,6 +174,8 @@ pub fn adopt_merged(
     }
     release_claim(f);
     recompute_status(f, now);
+    // Its merge is recorded: a speculative queue entry must not admit it again.
+    db.queue_remove(id);
     Ok(Adopted::Recorded)
 }
 

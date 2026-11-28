@@ -94,8 +94,8 @@ pub const PLAN_FORMAT_VERSION: u32 = 6;
 /// file (`adopt-merged-respects-open-criteria`). Only such a file takes it, so
 /// a store with no feature in that state stays writable by an older build. An
 /// older build reads a 7 file without the key, so the feature is not done to
-/// it, and refuses every save while the file is there rather than dropping the
-/// record.
+/// it, and refuses every save while the file is there. Its plan merge driver is
+/// the exception: it rewrites such a file at 6 and drops the key.
 pub const PENDING_MERGE_FORMAT_VERSION: u32 = 7;
 
 /// The version a feature file is written at.

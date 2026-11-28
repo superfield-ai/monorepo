@@ -1517,3 +1517,75 @@ fn adopt_merged_keeps_the_build_folder_until_the_last_criterion_is_ticked() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `ext` is still held open after a reload, and its dependent still waits.
+fn assert_still_pending(repo: &Path, store: &Path) {
+    let shown = ok(repo, store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+    assert!(
+        shown.contains("legacy-acceptance-criteria/legacy-1"),
+        "{shown}"
+    );
+    let plan = ok(repo, store, &["show"]);
+    assert!(plan.contains("waits on: ext"), "{plan}");
+}
+
+/// A group of the feature's own never hides unticked criteria: not one added
+/// before adoption with all its items done, and not an empty one added after.
+#[test]
+fn adopt_merged_keeps_criteria_open_beside_a_group_added_before_or_after() {
+    for before in [true, false] {
+        let name = if before {
+            "group-before"
+        } else {
+            "group-after"
+        };
+        let (root, repo, store, merged) = setup_with_criteria(name);
+        let add = ["add-checklist-group", "ext", "extra", "--title", "Extra"];
+        if before {
+            ok(&repo, &store, &add);
+            ok(
+                &repo,
+                &store,
+                &["add-checklist-item", "ext", "extra", "one", "done"],
+            );
+            ok(
+                &repo,
+                &store,
+                &["complete-checklist-item", "ext", "extra", "one"],
+            );
+        }
+        let said = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+        assert!(said.contains("ext is not complete"), "{said}");
+        if !before {
+            ok(&repo, &store, &add);
+        }
+        // A write after the reload, so a false completion would be archived.
+        ok(
+            &repo,
+            &store,
+            &["add-checklist-group", "ext", "more", "--title", "More"],
+        );
+        assert_still_pending(&repo, &store);
+        tick(&repo, &store, "legacy-1");
+        let last = tick(&repo, &store, "legacy-2");
+        assert!(last.contains("ext is merged at"), "{last}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Removing every criterion is not a way to complete the feature.
+#[test]
+fn adopt_merged_pending_refuses_set_criteria_with_no_criterion() {
+    let (root, repo, store, merged) = setup_with_criteria("empty-criteria");
+    ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    let refused = forgectl(&repo, &store, None, &["set-criteria", "ext"]);
+    assert!(!refused.status.success(), "{}", out(&refused));
+    assert!(
+        out(&refused).contains("with nothing ticked"),
+        "{}",
+        out(&refused)
+    );
+    assert_still_pending(&repo, &store);
+    let _ = std::fs::remove_dir_all(root);
+}

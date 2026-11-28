@@ -524,12 +524,19 @@ impl Feature {
     /// - a legacy group with any item already complete: refused, naming the
     ///   completed items and the command that reopens them, and neither field
     ///   is touched — progress is never discarded silently;
-    /// - any group that is not the legacy one is left exactly as it was.
+    /// - any group that is not the legacy one is left exactly as it was;
+    /// - no criteria at all on a feature with a pending merge: refused, because
+    ///   removing them would complete it with nothing ticked.
     ///
     /// The lossless migration-on-load rule in
     /// [`checklist_with_legacy_migration`] is unchanged by this: a load never
     /// rebuilds anything.
     pub fn set_acceptance_criteria(&mut self, criteria: Vec<String>) -> Result<(), ChecklistError> {
+        if self.pending_merge.is_some() && criteria.is_empty() {
+            return Err(ChecklistError::PendingMergeNeedsCriteria {
+                feature: self.id.clone(),
+            });
+        }
         if let Some(legacy) = self.checklist_group(LEGACY_CHECKLIST_GROUP_ID) {
             let completed: Vec<String> = legacy
                 .items
@@ -558,9 +565,17 @@ impl Feature {
     }
 
     /// Every pending item of [`Self::effective_checklist`], with its group id,
-    /// in list order. What `adopt-merged` holds a feature open on.
+    /// in list order. What `adopt-merged` holds a feature open on. Acceptance
+    /// criteria with no legacy group count as pending too: a feature that added
+    /// a group of its own first has ticked none of them.
     pub fn open_checklist_items(&self) -> Vec<(String, ChecklistItem)> {
-        self.effective_checklist()
+        let mut groups = self.effective_checklist();
+        if !self.acceptance_criteria.is_empty()
+            && !groups.iter().any(|g| g.id == LEGACY_CHECKLIST_GROUP_ID)
+        {
+            groups.push(legacy_checklist_group(&self.acceptance_criteria));
+        }
+        groups
             .into_iter()
             .flat_map(|group| {
                 let id = group.id;
@@ -571,6 +586,17 @@ impl Feature {
                     .map(move |item| (id.clone(), item))
             })
             .collect()
+    }
+
+    /// Store the legacy criteria group if the criteria have none, so that
+    /// `show-feature` lists what a pending merge waits on.
+    pub(crate) fn materialize_legacy_group(&mut self) {
+        if !self.acceptance_criteria.is_empty()
+            && self.checklist_group(LEGACY_CHECKLIST_GROUP_ID).is_none()
+        {
+            self.checklist
+                .push(legacy_checklist_group(&self.acceptance_criteria));
+        }
     }
 
     /// The commit this feature's work merged at: the merge commit of a merged
@@ -776,6 +802,9 @@ pub enum ChecklistError {
     /// progress and leaving it would keep a checklist that no longer matches
     /// the criteria, so the rewrite is refused until the caller reopens them.
     LegacyItemsComplete { feature: String, items: Vec<String> },
+    /// `set-criteria` with no criterion on a feature whose merge is recorded
+    /// and waiting on its checklist.
+    PendingMergeNeedsCriteria { feature: String },
 }
 
 impl std::fmt::Display for ChecklistError {
@@ -831,6 +860,12 @@ impl std::fmt::Display for ChecklistError {
                 known_list(items),
                 feature,
                 LEGACY_CHECKLIST_GROUP_ID
+            ),
+            ChecklistError::PendingMergeNeedsCriteria { feature } => write!(
+                f,
+                "{} is merged with criteria open; removing every criterion would complete it \
+                 with nothing ticked. Tick the open items, or pass the criteria that replace them",
+                feature
             ),
         }
     }

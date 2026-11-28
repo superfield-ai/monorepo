@@ -386,6 +386,26 @@ fn test_crash_injection_and_reconciliation() {
     assert_eq!(reconciled_after, vec!["x"]);
     assert_eq!(db_crash2.features.get("x").unwrap().status, FeatureStatus::Merged);
     assert_eq!(db_crash2.queue_position("x"), None);
+
+    // 3. A merge recorded with criteria open: the queue neither promotes the
+    // feature nor reconciles it to merged.
+    let mut pending = feature("x", "feature/x");
+    pending.pending_merge = Some(comp_x.commit_sha.clone());
+    pending.status = FeatureStatus::MergedPendingCriteria;
+    db_crash2.add_feature(pending);
+    db_crash2.queue_add("x", "feature/x", &x1, 100);
+    if let Some(entry) = db_crash2.queue_entry_mut("x") {
+        entry.speculative_commit = Some(comp_x.commit_sha.clone());
+        entry.expected_trunk_parent = Some(comp_x.expected_trunk_parent.clone());
+    }
+    let refused = speculative_queue::promote_queued_feature(&mut db_crash2, "x", Some(repo_str));
+    assert!(refused.unwrap_err().contains("merged-pending-criteria"));
+    assert!(speculative_queue::reconcile_queue(&mut db_crash2, Some(repo_str)).is_empty());
+    assert_eq!(
+        db_crash2.features.get("x").unwrap().status,
+        FeatureStatus::MergedPendingCriteria
+    );
+    assert_eq!(db_crash2.queue_position("x"), None);
 }
 
 #[test]
