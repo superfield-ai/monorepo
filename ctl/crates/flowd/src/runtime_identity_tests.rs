@@ -214,8 +214,8 @@ fn a_create_error_after_the_name_was_persisted_is_decided_by_inspection() {
 /// other entry goes.
 #[test]
 fn the_sweep_keeps_the_workspace_of_a_live_attempt_and_removes_the_rest() {
-    // The sweep below asks real docker (when present) and would remove the
-    // docker test's fixture containers: serialize behind the same lock.
+    // The sweep below also clears dead test runs' containers where docker
+    // answers: serialize behind the same lock as the docker test.
     let _lock = lock_real_flowd_starts();
     let root = scratch_root("rn-sweep-dirs");
     let (durable, id, workspace, _oid, _projects) = crashed_running_attempt(&root);
@@ -230,13 +230,9 @@ fn the_sweep_keeps_the_workspace_of_a_live_attempt_and_removes_the_rest() {
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(run_root.join("leftover"), b"x").unwrap();
     let keep = HashSet::from([id.to_string()]);
-    // A private instance label (`flowd-docker-tests-race-reconciler`): this
-    // test sweeps its own run root, never the containers other tests in this
-    // process are running under the process label.
-    let instance = test_instance_label("rn-sweep-root");
-    let report =
-        crate::reconcile::reconcile_orphans_in_instance(&run_root, None, &keep, &instance)
-            .expect("sweep; docker ps may be skipped");
+    // No container listed: this test is about the run root.
+    let report = crate::reconcile::reconcile_listed(&run_root, None, &keep, Vec::new())
+        .expect("sweep");
     assert!(Path::new(&workspace).exists(), "{report:?}");
     assert!(!stale.exists(), "{report:?}");
     assert!(!run_root.join("leftover").exists(), "{report:?}");

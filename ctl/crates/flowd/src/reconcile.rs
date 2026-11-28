@@ -345,9 +345,20 @@ pub fn reconcile_orphans_in_instance(
     keep: &HashSet<String>,
     instance: &str,
 ) -> Result<ReconcileReport, String> {
+    let ids = crate::spawn::containers_with_labels(&[RUN_LABEL_KEY, instance])?;
+    reconcile_listed(run_root, own, keep, ids)
+}
+
+/// The pass over `ids`, the containers the listing matched. A test of the
+/// `run_root` sweep hands in an empty list, so it needs no Docker daemon.
+pub(crate) fn reconcile_listed(
+    run_root: &Path,
+    own: Option<&str>,
+    keep: &HashSet<String>,
+    ids: Vec<String>,
+) -> Result<ReconcileReport, String> {
     let mut report = ReconcileReport::default();
 
-    let ids = crate::spawn::containers_with_labels(&[RUN_LABEL_KEY, instance])?;
     for id in ids {
         if let Some(own) = own {
             if is_own_container(&id, own) {
@@ -594,11 +605,8 @@ mod tests {
         let dir = scratch_dir("missing-root");
         let run_root = dir.join("runs");
         assert!(!run_root.exists());
-        // A private instance label: this test is about the run root, and
-        // must not sweep containers other tests in this process are running.
-        let instance = test_instance_label("missing-root");
-        let report =
-            reconcile_orphans_in_instance(&run_root, None, &HashSet::new(), &instance).unwrap();
+        // No container listed: this test is about the run root.
+        let report = reconcile_listed(&run_root, None, &HashSet::new(), Vec::new()).unwrap();
         assert!(run_root.exists());
         assert!(report.removed_run_entries.is_empty());
         std::fs::remove_dir_all(&dir).ok();
@@ -618,13 +626,7 @@ mod tests {
         std::fs::write(run_root.join("orphan-run-1").join("marker"), b"x").unwrap();
         assert!(run_root.join("orphan-run-1").exists());
 
-        let report = reconcile_orphans_in_instance(
-            &run_root,
-            None,
-            &HashSet::new(),
-            &test_instance_label("leftover-rundir"),
-        )
-        .unwrap();
+        let report = reconcile_listed(&run_root, None, &HashSet::new(), Vec::new()).unwrap();
 
         assert!(
             !run_root.join("orphan-run-1").exists(),

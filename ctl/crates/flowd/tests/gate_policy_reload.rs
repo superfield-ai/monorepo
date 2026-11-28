@@ -190,6 +190,10 @@ fn send_gate(socket_path: &Path, command: &str, feature_id: &str) -> wire::GateR
 /// appearing) takes effect on the very next request, with no restart.
 #[test]
 fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses to start without one"
+    );
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
     let install = build_scratch_install("reload");
     let mut child = std::process::Command::new(flowd_binary())
@@ -267,6 +271,10 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
 /// is refused: flowd cannot load that file, so the gate treats it as no policy.
 #[test]
 fn a_reload_with_the_new_project_shape_succeeds_and_one_with_the_old_shape_is_refused() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses to start without one"
+    );
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
     let install = build_scratch_install("shape");
     let mut child = std::process::Command::new(flowd_binary())
@@ -328,6 +336,10 @@ fn a_reload_with_the_new_project_shape_succeeds_and_one_with_the_old_shape_is_re
 /// secret values never appear in either rendering.
 #[test]
 fn flowd_grants_list_against_a_live_daemon_matches_the_configured_grants() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses to start without one"
+    );
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
     let install = build_scratch_install("grants");
     let secret_file = install.dir.join("etc/flowd/secrets/registry-token");

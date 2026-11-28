@@ -182,6 +182,10 @@ fn an_order_applied_by_the_production_authority_refuses_the_next_run_for_that_se
 #[cfg(unix)]
 #[test]
 fn a_run_is_registered_while_it_waits_for_its_secret_and_a_revocation_stops_it_before_spawn() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: flowd refuses a run without one before it reaches the check under test"
+    );
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let roots = roots("registry");

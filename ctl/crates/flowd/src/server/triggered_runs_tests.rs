@@ -92,9 +92,9 @@ fn lock_against_concurrent_reconcile_sweeps() -> std::fs::File {
 /// value. A broken command is recorded failed.
 #[test]
 fn a_fired_schedule_runs_confined_with_a_flowd_secret_that_never_reaches_the_log() {
-    assert!(
+    forge_test_skip::not_run_without!(
         forge_sandbox::docker_available(),
-        "docker is required for this behavioral test and is not available"
+        "a Docker daemon: it runs a real container"
     );
     let _lock = lock_against_concurrent_reconcile_sweeps();
     let roots = scratch_roots("triggered-confined");

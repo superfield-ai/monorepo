@@ -138,6 +138,11 @@ fi
 
 log() { echo "install-flowd.sh: $*"; }
 
+# The invoking user's name and group, or the number for one that has no passwd
+# or group entry (a container run as `--user uid:gid`): `id -un` fails there.
+invoking_user() { local n; n="$(id -un 2>/dev/null)" || n="$(id -u)"; echo "$n"; }
+invoking_group() { local n; n="$(id -gn 2>/dev/null)" || n="$(id -g)"; echo "$n"; }
+
 # --- the default: same-user install under HOME and XDG (§5.0) ---
 #
 # The paths mirror forge_core::config::FlowdLayout::user, which flowd itself
@@ -168,7 +173,7 @@ if [[ "$PROFILE" == "user" ]]; then
         U_RUN="${U_STATE}/run"
     fi
     U_UNIT_DIR="${CONFIG_HOME}/systemd/user"
-    OWNER="$(id -un):$(id -gn)"
+    OWNER="$(invoking_user):$(invoking_group)"
     BIN_SRC="$(dirname "$BINARY")"
 
     # kind mode path (path last, so it may hold spaces) — one table drives both the dry run and the install.
@@ -197,7 +202,7 @@ if [[ "$PROFILE" == "user" ]]; then
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "plan: profile user"
-        echo "plan: user $(id -un) (same-user; no account created, no root)"
+        echo "plan: user $(invoking_user) (same-user; no account created, no root)"
         for entry in "${PLAN[@]}"; do
             read -r kind mode path <<<"$entry"
             echo "plan: ${kind} ${path} ${OWNER} ${mode}"
@@ -306,7 +311,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "plan: user flowd system nologin groups=docker,flowd-clients"
         echo "plan: binary ${BIN_DIR}/flowd root:root 0755"
     else
-        OWNER="$(id -un)"; GROUP="$(id -gn)"; CLIENTS="$GROUP"
+        OWNER="$(invoking_user)"; GROUP="$(invoking_group)"; CLIENTS="$GROUP"
         echo "plan: user ${OWNER} (same-user; no account created)"
         echo "plan: binary ${BIN_DIR}/flowd ${OWNER}:${GROUP} 0755"
     fi

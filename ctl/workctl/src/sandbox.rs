@@ -571,8 +571,16 @@ fn agent_container_name(workdir: &Path) -> String {
 }
 
 fn reconcile_agent_container(name: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if ABSENT_AGENT_CONTAINERS.lock().unwrap().iter().any(|n| n == name) {
+        return Ok(());
+    }
     reconcile_agent_container_with(name, "docker")
 }
+
+/// The agent containers a test declares it never starts.
+#[cfg(test)]
+static ABSENT_AGENT_CONTAINERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Stop and remove the agent container this worktree's runs are named for,
 /// if its owner is gone. Startup recovery calls this before a dead worker's
