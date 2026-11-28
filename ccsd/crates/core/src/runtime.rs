@@ -1988,6 +1988,15 @@ impl Runtime {
         }
     }
 
+    /// Test-only: holds the state lock while `held` runs, as a call whose
+    /// journal write stalls on a loaded host does. `held` must not call back
+    /// into this runtime.
+    #[cfg(feature = "test-hold-state-lock")]
+    pub fn hold_state_lock<T>(&self, held: impl FnOnce() -> T) -> T {
+        let _g = self.inner.lock().expect("the state lock");
+        held()
+    }
+
     /// Test-only: the delay each journal append waits, as a slow disk's.
     #[cfg(test)]
     pub(crate) fn journal_append_delay(&self) -> Arc<std::sync::atomic::AtomicU64> {
