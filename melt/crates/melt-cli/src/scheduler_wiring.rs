@@ -2305,7 +2305,7 @@ pub(crate) mod tests {
             }
             clock.advance();
             let ready = wired.scheduler.tick();
-            assert_eq!(ready.ready, [replica.clone()], "{ready:?}");
+            assert_eq!(ready.ready, std::slice::from_ref(&replica), "{ready:?}");
             f.stub.state.lock().unwrap().idle = vec![replica];
             OneIdleReplica {
                 dbl,
