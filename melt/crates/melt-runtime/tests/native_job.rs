@@ -621,7 +621,7 @@ fn seed_then_web(
         files: vec![],
         readiness: None,
         incarnation_env: None,
-        user: None,
+        image_user: None,
     };
     let want = Desired {
         release: "r1".into(),

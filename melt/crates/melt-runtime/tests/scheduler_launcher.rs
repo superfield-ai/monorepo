@@ -487,7 +487,7 @@ impl Env {
                     files: vec![],
                     readiness: None,
                     incarnation_env: None,
-                    user: None,
+                    image_user: None,
                 },
                 orphans: policy,
                 stop_grace_secs: 1,

@@ -304,7 +304,7 @@ impl Fastenv {
             files: vec![],
             readiness: None,
             incarnation_env: None,
-            user: None,
+            image_user: None,
         };
         let r = self.call(service, base, None, json!({"op": "create", "spec": spec}));
         assert_eq!(r["ok"], json!(true), "create: {r}");

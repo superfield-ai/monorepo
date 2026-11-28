@@ -930,7 +930,7 @@ impl NativeJobs {
             files: Vec::new(),
             readiness: None,
             incarnation_env: None,
-            user: None,
+            image_user: None,
         }
     }
 }

@@ -321,7 +321,7 @@ fn spec() -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
-        user: None,
+        image_user: None,
     }
 }
 
@@ -388,7 +388,7 @@ fn refusals_of_an_undelivering_server(r: &Rig) -> Vec<(String, Option<String>)> 
     let mut with_inc = spec();
     with_inc.incarnation_env = Some("MELT_INCARNATION_ID".into());
     let mut with_user = spec();
-    with_user.user = Some(ImageIds { uid: 999, gid: 999 });
+    with_user.image_user = Some(ImageIds { uid: 999, gid: 999 });
     vec![
         r.refused("env", 1, &with_env),
         r.refused("files", 2, &with_files),
@@ -414,7 +414,7 @@ fn a_spec_whose_env_or_files_the_launcher_cannot_deliver_is_refused_by_name_with
                 "incarnation_env".to_owned(),
                 Some("incarnation-env".to_owned())
             ),
-            ("user".to_owned(), Some("map-user".to_owned())),
+            ("image_user".to_owned(), Some("map-user".to_owned())),
         ]
     );
     // A spec that sets neither is the ordinary path.
@@ -455,7 +455,7 @@ fn the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files(
     s.incarnation_env = Some("MELT_INCARNATION_ID".into());
     s.files.push(file("/srv/secrets/db", Some(0o440)));
     s.files.push(file("/srv/secrets/key", None));
-    s.user = Some(ImageIds { uid: 999, gid: 998 });
+    s.image_user = Some(ImageIds { uid: 999, gid: 998 });
     assert!(r.server.capabilities().map_user);
     assert_eq!(r.create("svc", 1, &s)["ok"], json!(true));
     let prepared = r.call("svc", 2, Some(1), json!({"op": "prepare"}));
@@ -497,14 +497,14 @@ fn a_root_user_is_refused_by_name_and_no_user_changes_no_byte() {
     let r = rig("rootuser", true, wire_server::Defeat::None);
     for (i, (uid, gid)) in [(0, 999), (999, 0)].into_iter().enumerate() {
         let mut s = spec();
-        s.user = Some(ImageIds { uid, gid });
+        s.image_user = Some(ImageIds { uid, gid });
         assert_eq!(
             r.refused(&format!("root{i}"), 30 + i as u64, &s),
-            ("user".to_owned(), Some("user:root".to_owned()))
+            ("image_user".to_owned(), Some("user:root".to_owned()))
         );
     }
     let text = serde_json::to_string(&spec()).unwrap();
-    assert!(!text.contains("\"user\""), "{text}");
+    assert!(!text.contains("image_user"), "{text}");
 }
 
 /// An entry no launcher can deliver as asked is refused by field before any side effect, even where

@@ -753,7 +753,7 @@ fn map_as(
         files,
         readiness,
         incarnation_env: None,
-        user,
+        image_user: user,
     })
 }
 
@@ -5225,12 +5225,15 @@ mod tests {
         let (spec, dir) = user_spec("ok", "    user: postgres\n", "    user: '999'\n");
         let d = desired(&spec).unwrap();
         let want = Some(ImageIds { uid: 999, gid: 998 });
-        assert_eq!(d.jobs[0].spec.user, want);
-        assert_eq!(d.services[0].spec.user, want);
+        assert_eq!(d.jobs[0].spec.image_user, want);
+        assert_eq!(d.services[0].spec.image_user, want);
         // A workload that names no user is sent none.
         let (plain, other) = user_spec("none", "", "");
         let d = desired(&plain).unwrap();
-        assert_eq!((d.jobs[0].spec.user, d.services[0].spec.user), (None, None));
+        assert_eq!(
+            (d.jobs[0].spec.image_user, d.services[0].spec.image_user),
+            (None, None)
+        );
         let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(other));
     }
 
@@ -5296,7 +5299,10 @@ mod tests {
                 let r = deploy(&run.spec).unwrap();
                 assert_eq!(r.code, 0, "{:?}", r.lines);
                 let wire = run.n.provider.spec_json("db").unwrap();
-                assert_eq!(wire["user"], serde_json::json!({"uid": 999, "gid": 998}));
+                assert_eq!(
+                    wire["image_user"],
+                    serde_json::json!({"image_uid": 999, "image_gid": 998})
+                );
                 // The lookup and the import share one download of each blob.
                 let asked = run.upstream.log.lock().unwrap().clone();
                 for d in &image.host {

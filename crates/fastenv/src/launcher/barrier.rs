@@ -631,7 +631,7 @@ pub mod conformance {
                 files: vec![],
                 readiness: None,
                 incarnation_env: None,
-                user: None,
+                image_user: None,
             };
             let e = self.env(None, None, Mutation::Create { spec: spec.clone() });
             let t = self.begin(&e)?;

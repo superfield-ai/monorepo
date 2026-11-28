@@ -4899,7 +4899,7 @@ fn job_delivery(
         env.extend(l.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     JobDelivery {
-        user: spec.user.map(|u| (u.uid, u.gid)),
+        user: spec.image_user.map(|u| (u.uid, u.gid)),
         env,
         files: spec
             .files

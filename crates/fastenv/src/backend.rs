@@ -303,15 +303,20 @@ pub struct ServiceSpec {
     /// of one (`fastenv-ns --map-user`), so the job holds no more on the host than any other job. Admitted
     /// only when the provider declares `Capabilities::map_user`. Absent from the encoding when unset, so a
     /// spec that names none has the digest it always had, and runs as the provider's host identity.
+    ///
+    /// It names an identity of the image, never a host account: the socket grant gate refuses `user`,
+    /// `uid` and `gid` in any request, so the keys here say which side of the mapping they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<ImageIds>,
+    pub image_user: Option<ImageIds>,
 }
 
-/// The numeric identity of [`ServiceSpec::user`]. Neither part may be zero.
+/// The numeric identity of [`ServiceSpec::image_user`]. Neither part may be zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageIds {
+    #[serde(rename = "image_uid")]
     pub uid: u32,
+    #[serde(rename = "image_gid")]
     pub gid: u32,
 }
 
@@ -977,10 +982,10 @@ impl Capabilities {
                 ));
             }
         }
-        if let Some(user) = spec.user {
+        if let Some(user) = spec.image_user {
             if user.uid == 0 || user.gid == 0 {
                 return Err(Refusal::new(
-                    "user",
+                    "image_user",
                     &format!(
                         "{}:{} names root, and no job runs as root inside its user namespace",
                         user.uid, user.gid
@@ -990,9 +995,9 @@ impl Capabilities {
             }
             if !self.map_user {
                 return Err(Refusal::new(
-                    "user",
+                    "image_user",
                     &format!(
-                        "{} cannot run a job as an image identity, so user {}:{} cannot be applied",
+                        "{} cannot run a job as an image identity, so image_user {}:{} cannot be applied",
                         self.provider, user.uid, user.gid
                     ),
                     Some("map-user"),
@@ -2325,7 +2330,7 @@ fn sample_spec(tier: &str, profile: &str, mode: &str, egress: &[&str]) -> Servic
         files: vec![],
         readiness: None,
         incarnation_env: None,
-        user: None,
+        image_user: None,
     }
 }
 

@@ -145,7 +145,7 @@ fn service(b: &dyn Backend) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
-        user: None,
+        image_user: None,
     }
 }
 
