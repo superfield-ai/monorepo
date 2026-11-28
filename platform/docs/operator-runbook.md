@@ -390,28 +390,17 @@ Evidence: `melt deploy` prints `so nothing was provisioned`, `started ccsd-pg-br
 
 `melt deploy`, `melt deploy stop`, `melt deploy resume` and the session supervisor take `$RUNTIME_ROOT/pg-rotation.lock`. A command waits for the holder with no time limit and prints nothing while it waits. `melt deploy status` takes no lock, so it still answers.
 
-1. As the UID that deployed, find who holds the lock and who waits.
+The commands in steps 1 to 3 are the host's own tools, not commands of this tree, so they are not in `sh` blocks.
 
-```sh
-lslocks --notruncate -o PID,COMMAND,MODE,PATH | grep pg-rotation.lock
-```
+1. As the UID that deployed, find who holds the lock and who waits: `lslocks --notruncate -o PID,COMMAND,MODE,PATH | grep pg-rotation.lock`
 
 Evidence: the row whose `MODE` is `WRITE` is the holder. A row marked `WRITE*` is waiting. No row means nothing holds the lock. Check the `PATH` is under this `$RUNTIME_ROOT`.
 
-2. Look at the holder.
-
-```sh
-ps -o pid,stat,etime,args -p $HOLDER_PID
-```
+2. Look at the holder: `ps -o pid,stat,etime,args -p $HOLDER_PID`
 
 Evidence: the arguments say which command it is. `pg-supervise` is the session supervisor. A holder is normally done within a few minutes, because it holds the lock while it provisions, binds a session and waits for a broker. Treat it as hung when the same PID still holds the lock after five minutes, or its `stat` starts with `T` (stopped). A deploy of several `pg_rotation` entries can need longer. Check first that `ccsd` and the administrator's broker answer, because a holder can be waiting on either.
 
-3. End the holder. Use the second command only if the first did not end it. A stopped process ends only with the second.
-
-```sh
-kill $HOLDER_PID
-kill -KILL $HOLDER_PID
-```
+3. End the holder: `kill $HOLDER_PID`. If step 1 still shows it after 15 seconds, run `kill -KILL $HOLDER_PID`. A stopped process ends only with the second.
 
 Never delete `pg-rotation.lock`. The kernel frees the lock when the holder ends. A deleted file lets a second command lock a new file while the old holder still runs.
 
