@@ -45,9 +45,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastenv::backend::{
-    Backend, BackendError, Credentials, DeploymentId, Envelope, Generation, ImageRef,
+    Backend, BackendError, Credentials, DeploymentId, Envelope, ExitView, Generation, ImageRef,
     IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, Operation, OperationState, RequestId,
-    Scope, ServiceId, ServiceSpec, SessionId, UnixTransport, WireBackend,
+    Scope, ServiceId, ServiceSpec, ServiceView, SessionId, UnixTransport, WireBackend,
 };
 use fastenv::journal::{IncarnationView, Journal, Options};
 use fastenv::launcher::barrier::conformance::PlainHold;
@@ -458,6 +458,7 @@ fn wire_lifecycle_daemon_helper() {
         cfg.defeat = match std::env::var("FASTENV_WIRE_DEFEAT").as_deref() {
             Ok("no-durable-request") => wire_server::Defeat::NoDurableRequest,
             Ok("no-incarnation-verification") => wire_server::Defeat::NoIncarnationVerification,
+            Ok("no-recheck-after-restart") => wire_server::Defeat::NoRecheckAfterRestart,
             _ => wire_server::Defeat::None,
         };
     }
@@ -1590,7 +1591,234 @@ fn a_journalled_pid_that_now_names_another_process_is_never_signalled() {
     assert!(wait_gone(pid, Duration::from_secs(10)));
 }
 
+// ---- a job whose server died ------------------------------------------------
+//
+// Feature `fastenv-job-state-after-server-death`. A restart decides about each job once, and then the
+// daemon decides again about every job the restart left live: before a request is answered for one
+// whose adopted process has exited, and on a timer for an `uncertain` one. The fixture launcher's
+// jobs outlive their daemon, so these are the jobs a daemon adopts.
+
+/// Longer than two passes of the daemon's recheck timer.
+const PAST_THE_TIMER: Duration = Duration::from_millis(2_500);
+
+/// The one service of the scope, read once.
+fn service_now(d: &Daemon) -> ServiceView {
+    let mut snap = d.client().snapshot(&scope()).expect("a snapshot");
+    assert_eq!(snap.services.len(), 1, "{snap:?}");
+    snap.services.remove(0)
+}
+
+fn assert_ended_with_a_reason(v: &ServiceView, inc: &IncarnationId) {
+    assert_eq!(v.incarnation.as_ref(), Some(inc), "{v:?}");
+    assert_eq!(v.lifecycle, Lifecycle::Exited, "{v:?}");
+    assert_eq!(v.exit, Some(ExitView::Unobserved), "{v:?}");
+    assert_eq!(v.note.as_deref(), Some("the process is gone"), "{v:?}");
+}
+
+fn kill_payload(pid: u32) {
+    // SAFETY: the service process this test started through the daemon.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    assert!(
+        wait_gone(pid, Duration::from_secs(10)),
+        "the service process lives"
+    );
+}
+
+/// The payload died while no server ran. The next server's first answer already says it ended.
+#[test]
+fn a_job_whose_payload_died_with_its_server_reads_ended_with_a_reason() {
+    let f = Fixture::new("died");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (_, inc, pid) = run_service(&d, &f, "died", 10);
+    d.kill();
+    kill_payload(pid);
+
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    assert_ended_with_a_reason(&service_now(&d), &inc);
+    assert!(!charged(&f, &inc), "an ended job kept its charge");
+    d.kill();
+}
+
+/// A job alive across the restart is adopted and reads `Running`, for as long as it runs. When its
+/// payload then dies, the very next read says it ended, whatever the timer has done.
+#[test]
+fn a_job_alive_across_a_restart_is_adopted_and_reads_running_until_its_payload_dies() {
+    let f = Fixture::new("adopt");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (_, inc, pid) = run_service(&d, &f, "adopt", 10);
+    d.kill();
+
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let v = service_now(&d);
+    assert_eq!(v.incarnation.as_ref(), Some(&inc), "{v:?}");
+    assert_eq!(v.lifecycle, Lifecycle::Running, "{v:?}");
+    std::thread::sleep(PAST_THE_TIMER);
+    assert_eq!(service_now(&d).lifecycle, Lifecycle::Running);
+    assert!(alive(pid), "the daemon ended a job it adopted");
+    assert!(charged(&f, &inc), "a running job is not charged");
+    // The client connects first, so no time passes between the death and the read.
+    let c = d.client();
+
+    kill_payload(pid);
+    let snap = c.snapshot(&scope()).expect("a snapshot");
+    assert_ended_with_a_reason(&snap.services[0], &inc);
+    assert!(!charged(&f, &inc), "an ended job kept its charge");
+    drop(c);
+    d.kill();
+}
+
+/// Activation was in flight when the server died, so the job is `uncertain` and left running. Once
+/// its payload dies there is nothing left to resolve, and the timer records the end.
+#[test]
+fn an_uncertain_recovered_job_whose_payload_dies_is_ended_without_another_restart() {
+    let f = Fixture::new("late");
+    let d = f.daemon(&[
+        ("FASTENV_WIRE_CLIENT_PID", &caller_pid()),
+        ("FASTENV_WIRE_CRASH_AT", "before-result"),
+        ("FASTENV_WIRE_CRASH_OP", "activate"),
+    ]);
+    // The reply to `activate` is lost with the daemon.
+    std::fs::create_dir_all(f.job.join("late")).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let c = d.client();
+    let create = Mutation::Create {
+        spec: spec(&f.job, "late", "none", "grant"),
+    };
+    c.submit(&envelope(&session, 10, None, None, create))
+        .expect("create");
+    let prepared = c
+        .submit(&envelope(&session, 11, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    let pid = succeeded(&prepared)["pid"].as_u64().expect("the held pid") as u32;
+    let activate = envelope(&session, 12, Some(1), Some(&inc), Mutation::Activate);
+    assert!(c.submit(&activate).expect("a lost reply").is_unknown());
+    drop(c);
+    assert_eq!(d.wait_for_crash(), wire_server::CRASH_EXIT);
+
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    std::thread::sleep(PAST_THE_TIMER);
+    assert_eq!(service_now(&d).lifecycle, Lifecycle::Uncertain);
+    assert!(alive(pid), "the daemon ended a job it cannot decide about");
+
+    kill_payload(pid);
+    assert!(
+        wait_lifecycle(&d, &inc, Lifecycle::Exited, Duration::from_secs(15)),
+        "{:?}",
+        service_now(&d)
+    );
+    assert!(!charged(&f, &inc), "an ended job kept its charge");
+    d.kill();
+}
+
+/// A restart that cannot prove the dead job's cgroup empty holds it `uncertain` and charged. The
+/// timer finishes it once the cgroup reads empty, with no further restart.
+#[test]
+fn a_recovered_job_whose_cgroup_empties_late_is_ended_by_the_timer() {
+    let f = Fixture::new("slow");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (_, inc, pid) = run_service(&d, &f, "slow", 10);
+    d.kill();
+    set_fault(&f, Some(fixture::CleanupFault::KeepMembers));
+    kill_payload(pid);
+
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let v = service_now(&d);
+    assert_eq!(v.lifecycle, Lifecycle::Uncertain, "{v:?}");
+    std::thread::sleep(PAST_THE_TIMER);
+    assert_eq!(service_now(&d).lifecycle, Lifecycle::Uncertain);
+    assert!(
+        charged(&f, &inc),
+        "an unproven cleanup gave the charge back"
+    );
+
+    set_fault(&f, None);
+    assert!(
+        wait_lifecycle(&d, &inc, Lifecycle::Exited, Duration::from_secs(15)),
+        "{:?}",
+        service_now(&d)
+    );
+    assert!(!charged(&f, &inc), "an ended job kept its charge");
+    d.kill();
+}
+
+/// A `stop` of an adopted job records the job's end itself. Reads and the timer that run while it
+/// waits out its cleanup leave the incarnation to it, so its result is the one stored.
+#[test]
+fn a_stop_of_an_adopted_job_is_not_overtaken_by_a_read_or_the_timer() {
+    let f = Fixture::new("claim");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (session, inc, pid) = run_service(&d, &f, "claim", 10);
+    d.kill();
+
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    set_fault(&f, Some(fixture::CleanupFault::KeepMembers));
+    let c = d.client();
+    let reader = d.client();
+    let stop = envelope(
+        &session,
+        20,
+        Some(1),
+        Some(&inc),
+        Mutation::Stop { grace_secs: 2 },
+    );
+    let stopped = std::thread::scope(|s| {
+        let stopping = s.spawn(|| c.submit(&stop));
+        while !stopping.is_finished() {
+            let snap = reader.snapshot(&scope()).expect("a snapshot");
+            assert_ne!(snap.services[0].lifecycle, Lifecycle::Exited, "{snap:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stopping.join().expect("the stop thread")
+    })
+    .expect("the stop is answered");
+    match &stopped.state {
+        OperationState::Failed { reason } => {
+            assert!(reason.contains("cleanup-pending"), "{reason}")
+        }
+        other => panic!("a stop with members unproven: {other:?}"),
+    }
+    assert!(!alive(pid), "the stop left the process running");
+
+    set_fault(&f, None);
+    assert!(
+        wait_lifecycle(&d, &inc, Lifecycle::Exited, Duration::from_secs(15)),
+        "{:?}",
+        service_now(&d)
+    );
+    assert!(!charged(&f, &inc), "an ended job kept its charge");
+    drop((c, reader));
+    d.kill();
+}
+
 // ---- defeat runs ------------------------------------------------------------
+
+/// Defeat run. With the later decision removed, a job adopted at restart whose payload then dies
+/// still reads `Running`, so the check is load-bearing.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_without_the_recheck_an_adopted_job_reads_running_after_its_payload_died() {
+    let f = Fixture::new("norecheck");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (_, _, pid) = run_service(&d, &f, "norecheck", 10);
+    d.kill();
+    let d = f.daemon_token(
+        "token2",
+        &[
+            ("FASTENV_WIRE_CLIENT_PID", &caller_pid()),
+            ("FASTENV_WIRE_DEFEAT", "no-recheck-after-restart"),
+        ],
+    );
+    assert_eq!(service_now(&d).lifecycle, Lifecycle::Running);
+    kill_payload(pid);
+    std::thread::sleep(PAST_THE_TIMER);
+    assert_eq!(
+        service_now(&d).lifecycle,
+        Lifecycle::Running,
+        "the defeat run: without the recheck nothing records the end"
+    );
+    d.kill();
+}
 
 /// How many times one request ID launched a job, with durable request
 /// verification on and off. The sequence is the one the contract is about: a

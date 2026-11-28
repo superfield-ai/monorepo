@@ -328,7 +328,8 @@ impl Drop for Traced {
 }
 
 /// A job that is still exiting when the next server reconciles ends with its server: it is never adopted, a new
-/// exec on it is refused on `incarnation`, and a later restart records its end. A server that adopts it holds no
+/// exec on it is refused on `incarnation`, and that server records its end once it has gone. A server that
+/// adopts it holds no
 /// image pin for it, so the exec is refused as unsupported `image-admission` (feature
 /// `grant-host-reference-run-diagnosable-and-stable`).
 #[test]
@@ -377,13 +378,22 @@ fn a_job_still_exiting_at_restart_ends_with_its_server_and_is_never_adopted() {
         other => panic!("an exec on the ended incarnation: {other:?}"),
     }
 
-    drop(exiting);
-    h.restart().expect("second restart");
+    // The held process keeps its cgroup occupied past the cleanup grace.
     let v = view(&h, &scope).unwrap();
-    assert!(
-        matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed),
-        "{v:?}"
-    );
+    assert_eq!(v.lifecycle, Lifecycle::Uncertain, "{v:?}");
+
+    // Once it has gone, the same server records the end: no further restart.
+    drop(exiting);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let v = loop {
+        let v = view(&h, &scope).unwrap();
+        if v.lifecycle != Lifecycle::Uncertain || std::time::Instant::now() >= until {
+            break v;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(v.lifecycle, Lifecycle::Exited, "{v:?}");
+    assert!(v.note.is_some(), "{v:?}");
     println!("ran: a job still exiting at restart ended with its server");
 }
 
