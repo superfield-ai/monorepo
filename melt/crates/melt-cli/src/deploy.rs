@@ -132,6 +132,10 @@ pub struct Workload {
 pub struct ScramVerifierSpec {
     pub ccsd_socket: PathBuf,
     pub path: String,
+    /// The database server the verifier is for, `HOST:PORT`. On the native provider the session `melt deploy` prepares
+    /// for the job names it, so CCSD's policy can limit it. The legacy launcher prepares no session and sends it
+    /// nowhere.
+    pub destination: Option<String>,
 }
 
 fn parse_scram_verifier(what: &str, v: &Value) -> Result<ScramVerifierSpec, String> {
@@ -148,8 +152,21 @@ fn parse_scram_verifier(what: &str, v: &Value) -> Result<ScramVerifierSpec, Stri
             "{what}: scram_verifier path must be the CCSD path of the admin role's broker entry, such as /melt/db/postgres"
         ));
     }
+    let destination = f.string("destination")?;
+    if let Some(d) = destination
+        .as_deref()
+        .filter(|d| !pg_rotation::is_host_port(d))
+    {
+        return Err(format!(
+            "{what}: scram_verifier destination must be HOST:PORT, not {d:?}"
+        ));
+    }
     f.done()?;
-    Ok(ScramVerifierSpec { ccsd_socket, path })
+    Ok(ScramVerifierSpec {
+        ccsd_socket,
+        path,
+        destination,
+    })
 }
 
 /// A workload's `database` block (feature `melt-deploy-db-password-via-lease`). A database password always comes from
@@ -5391,7 +5408,19 @@ mod tests {
             Some(ScramVerifierSpec {
                 ccsd_socket: PathBuf::from("/srv/ccsd/core.sock"),
                 path: "/melt/db/postgres".into(),
+                destination: None,
             })
+        );
+        let named = Spec::parse(&job(
+            "    scram_verifier: {ccsd_socket: /srv/ccsd/core.sock, path: /melt/db/postgres, destination: 'db.internal:6543'}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            named.jobs[0]
+                .scram_verifier
+                .as_ref()
+                .and_then(|v| v.destination.as_deref()),
+            Some("db.internal:6543")
         );
         assert!(
             !ok.jobs[0].env.contains_key(SCRAM_VERIFIER_ENV),
@@ -5403,6 +5432,10 @@ mod tests {
             ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: melt}\n", "scram_verifier path must be the CCSD path"),
             ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, password: x}\n", "unknown field password"),
             ("    env: {MELT_PG_ADMIN_VERIFIER: x}\n", "MELT_PG_ADMIN_VERIFIER is set by melt deploy from CCSD"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 127.0.0.1}\n", "scram_verifier destination must be HOST:PORT"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: ':5432'}\n", "scram_verifier destination must be HOST:PORT"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 'db:70000'}\n", "scram_verifier destination must be HOST:PORT"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, destination: 5432}\n", "destination must be text"),
         ] {
             let e = Spec::parse(&job(extra)).unwrap_err();
             assert!(e.contains(want), "{extra}: {e}");

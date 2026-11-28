@@ -881,6 +881,7 @@ dependencies = [
  "httparse",
  "k256",
  "libc",
+ "melt-cred",
  "melt-runtime",
  "p256 0.14.0",
  "postgres-protocol",

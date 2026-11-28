@@ -578,7 +578,9 @@ melt/crates/melt-cli/src/new.rs"
   # ccsd-core applies the CCSD policy of the deploy guide `melt new` writes (scram_verifier_activation.rs).
   guide_tests=(
     the_deploy_guides_policy_lets_an_initdb_job_with_scram_verifier_start
-    defeat_run_a_destination_on_the_admin_rule_refuses_the_initdb_session
+    the_deploy_guides_policy_refuses_an_initdb_session_naming_another_destination
+    defeat_run_an_initdb_session_naming_no_destination_is_refused_by_the_guides_policy
+    defeat_run_without_the_admin_rules_destination_another_destination_is_allowed
   )
   cargo test --no-fail-fast -p ccsd-core --test scram_verifier_activation -- --exact "${guide_tests[@]}" 2>&1 |
     tee -a "$test_log"

@@ -19,6 +19,8 @@
 //! store. The job's own workspace, where the test job writes what it saw, is not scanned.
 //!
 //! - `a_native_job_with_scram_verifier_maps_as_ccsd_proxy_and_its_spec_holds_no_verifier`
+//! - `the_scram_verifier_session_request_names_the_destination_from_the_spec` (CCSD here is a double that records
+//!   each request)
 //! - `a_native_scram_verifier_job_the_provider_cannot_bind_is_refused_by_field`
 //! - `a_native_scram_verifier_job_whose_ccsd_socket_is_missing_is_refused_before_any_change`
 //! - `a_native_initdb_sees_the_verifier_only_after_activation_and_no_record_file_or_line_holds_it`
@@ -38,6 +40,7 @@ use ccsd_core::policy::{
     Action as PolicyAction, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
 use ccsd_core::runtime::{system_clock, Config as RuntimeConfig, Runtime};
+use ccsd_protocol::{read_frame, write_frame, Frame, Message};
 
 use super::env_opt_in_tests::{
     contains, fastenv_for, files_under, grant_host, me, Checked, Dir, Fastenv, CHECK, CHECKED,
@@ -85,6 +88,7 @@ fn a_native_job_with_scram_verifier_maps_as_ccsd_proxy_and_its_spec_holds_no_ver
         Some(&ScramVerifierSpec {
             ccsd_socket: PathBuf::from("/run/ccsd/core.sock"),
             path: ADMIN_PATH.into(),
+            destination: None,
         })
     );
     // The service names no verifier, and is bound by nothing.
@@ -96,6 +100,66 @@ fn a_native_job_with_scram_verifier_maps_as_ccsd_proxy_and_its_spec_holds_no_ver
         desired(&explicit).unwrap().jobs[0].spec.credentials.mode,
         "ccsd-proxy"
     );
+}
+
+/// A CCSD double on `socket`, for one connection: it records each request, answers the session prepare with a session
+/// and the verifier bind with `ControlOk`.
+fn recording_ccsd(socket: &Path) -> std::thread::JoinHandle<Vec<Message>> {
+    let l = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut got = Vec::new();
+        while let Ok(frame) = read_frame(&mut s) {
+            let reply = match frame.message {
+                Message::SessionPrepare { .. } => Message::SessionPrepared {
+                    session_id: [7; 16],
+                },
+                _ => Message::ControlOk,
+            };
+            got.push(frame.message);
+            let reply = Frame {
+                request_id: frame.request_id,
+                message: reply,
+            };
+            write_frame(&mut s, &reply).unwrap();
+        }
+        got
+    })
+}
+
+/// The session `melt deploy` prepares for a `scram_verifier` job, as CCSD receives it: made by the deploy's own step
+/// after fastenv's `attest`, from a parsed spec. Only the `attest` record is made here.
+#[test]
+fn the_scram_verifier_session_request_names_the_destination_from_the_spec() {
+    let record = serde_json::json!({
+        "domain": "d", "deployment": "shop", "service_id": "01".repeat(16), "generation": 2,
+        "incarnation": "02".repeat(16), "digest": "04".repeat(32), "nonce": "03".repeat(16),
+    });
+    for destination in [Some("127.0.0.1:5432"), Some("db.internal:6543"), None] {
+        let dir = Dir::new("svn");
+        let socket = dir.0.join("core.sock");
+        let mut text = job_spec("").replace("/run/ccsd/core.sock", &socket.display().to_string());
+        if let Some(d) = destination {
+            text = text.replace(
+                "path: /melt/db/postgres}",
+                &format!("path: /melt/db/postgres, destination: '{d}'}}"),
+            );
+        }
+        let jobs = scram_verifier_jobs(&Spec::parse(&text).unwrap());
+        let ccsd = recording_ccsd(&socket);
+        bind_verifier_session(JOB, &jobs[JOB], &record).unwrap();
+        let got = ccsd.join().unwrap();
+        let [Message::SessionPrepare {
+            path,
+            destination: named,
+            ..
+        }, Message::WatcherSessionBindScramVerifier { .. }] = got.as_slice()
+        else {
+            panic!("a session prepare and a verifier bind, not {got:?}");
+        };
+        assert_eq!(path, ADMIN_PATH);
+        assert_eq!(named.as_deref(), destination);
+    }
 }
 
 #[test]

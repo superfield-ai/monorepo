@@ -114,6 +114,12 @@ fn valid_role(n: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// `HOST:PORT`, as a broker's upstream and a session's destination are written.
+pub(super) fn is_host_port(v: &str) -> bool {
+    v.rsplit_once(':')
+        .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+}
+
 fn valid_vault_path(p: &str) -> bool {
     p.starts_with('/')
         && p.len() > 1
@@ -206,10 +212,7 @@ fn parse_entry(i: usize, v: &Value) -> Result<PgRotationSpec, String> {
         ));
     }
     let upstream = f.required("upstream")?;
-    if upstream
-        .rsplit_once(':')
-        .is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err())
-    {
+    if !is_host_port(&upstream) {
         return Err(format!(
             "{what}: upstream must be HOST:PORT, not {upstream:?}"
         ));
