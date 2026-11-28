@@ -226,11 +226,9 @@ pub enum Commands {
     },
     /// Record a feature merged outside forgectl (a PR elsewhere, say). Refuses
     /// unless `--commit` is on trunk and contains the feature's local branch
-    /// tip, if any. `--ci-exit` is advisory evidence, never a block. `--replace
-    /// <old>` swaps the recorded merge commit for `--commit`, keeping `<old>`.
-    /// A new record moves flake audits as `merge-feature` does; a repeat none.
-    /// With checklist items open the feature is not complete: it reads
-    /// `merged-pending-criteria` until the last one is ticked.
+    /// tip. `--ci-exit` is advisory, never a block. `--replace <old>` swaps the
+    /// recorded commit for `--commit`. Open checklist items hold it incomplete
+    /// until ticked. A new record moves flake audits as `merge-feature` does.
     AdoptMerged {
         id: String,
         #[arg(long)]

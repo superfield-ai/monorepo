@@ -1316,7 +1316,10 @@ fn adopt_merged_with_an_open_criterion_records_the_merge_and_leaves_it_not_compl
 
     // Recorded in the plan file, which stays active at the pending version.
     let yaml = feature_yaml(&store, "ext");
-    assert!(yaml.contains(&format!("pending_merge: {merged}")), "{yaml}");
+    assert!(
+        yaml.contains(&format!("pending_merge: '{merged}'")),
+        "{yaml}"
+    );
     assert!(yaml.contains("format_version: 7"), "{yaml}");
     assert!(!yaml.contains("outcome:"), "{yaml}");
     // No other file takes the newer version.
@@ -1417,7 +1420,10 @@ fn adopt_merged_with_an_open_criterion_records_the_merge_and_leaves_it_not_compl
     );
     assert!(replaced.contains("ext is not complete"), "{replaced}");
     let yaml = feature_yaml(&store, "ext");
-    assert!(yaml.contains(&format!("pending_merge: {later}")), "{yaml}");
+    assert!(
+        yaml.contains(&format!("pending_merge: '{later}'")),
+        "{yaml}"
+    );
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1451,7 +1457,7 @@ fn adopt_merged_completes_the_feature_when_the_last_criterion_is_ticked() {
     let archived = git(&store, &["ls-files", "archive"]);
     assert!(archived.contains("ext.yaml"), "{archived}");
     let text = std::fs::read_to_string(store.join(archived.lines().next().unwrap())).unwrap();
-    assert!(text.contains("outcome: merged"), "{text}");
+    assert!(text.contains("outcome: 'merged'"), "{text}");
     assert!(!text.contains("pending_merge"), "{text}");
     assert!(text.contains("format_version: 6"), "{text}");
 
