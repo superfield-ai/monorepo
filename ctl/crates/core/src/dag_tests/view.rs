@@ -220,7 +220,7 @@
                     assert_eq!(c.total, view.rows.len(), "seed {seed} {filter:?}");
                     assert_eq!(
                         c.total,
-                        c.done + c.ready + c.claimed + c.spinning + c.blocked,
+                        c.done + c.ready + c.claimed + c.spinning + c.blocked + c.pending_criteria,
                         "seed {seed} {filter:?}: every row is in exactly one state"
                     );
                     let by = |s| view.rows.iter().filter(|r| r.state == s).count();

@@ -90,6 +90,22 @@ fn is_false(value: &bool) -> bool {
 /// parallel safe, and `depends_on` is the only thing that orders work.
 pub const PLAN_FORMAT_VERSION: u32 = 6;
 
+/// The version of a feature file that carries `pending_merge`, and of no other
+/// file (`adopt-merged-respects-open-criteria`). Only such a file takes it, so
+/// a store with no feature in that state stays writable by an older build. An
+/// older build reads a 7 file without the key, so the feature is not done to
+/// it, and refuses every save while the file is there rather than dropping the
+/// record.
+pub const PENDING_MERGE_FORMAT_VERSION: u32 = 7;
+
+/// The version a feature file is written at.
+pub(super) fn feature_format_version(pending_merge: Option<&str>) -> u32 {
+    match pending_merge {
+        Some(_) => PENDING_MERGE_FORMAT_VERSION,
+        None => PLAN_FORMAT_VERSION,
+    }
+}
+
 // --- plan.yaml ---
 
 /// `plan.yaml`: the settings that belong to the project rather than to a node.
@@ -218,6 +234,10 @@ pub struct FeatureFileV1 {
     /// what shipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// The trunk commit of a merge recorded with checklist items still open.
+    /// Absent otherwise. See [`PENDING_MERGE_FORMAT_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_merge: Option<String>,
     /// Unix seconds, and the source of the `<YYYY>/<MM>` in the path, so the
     /// two can never disagree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +335,8 @@ impl FeatureFileV0 {
             outcome: self.outcome,
             completed_at: self.completed_at,
             completion_guessed: self.completion_guessed,
+            // No file older than version 7 holds one.
+            pending_merge: None,
         }
     }
 }
@@ -358,7 +380,8 @@ impl FeatureFileV1 {
             })?),
         };
         Ok(FeatureFileV1 {
-            format_version: PLAN_FORMAT_VERSION,
+            format_version: feature_format_version(feature.pending_merge.as_deref()),
+            pending_merge: feature.pending_merge.clone(),
             id: feature.id.clone(),
             problem: feature.problem.clone(),
             branch_name: feature.branch_name.clone(),
@@ -467,6 +490,7 @@ impl FeatureFileV1 {
             // Derived, and therefore never read from a plan file.
             branch_sha: None,
             merge_commit: None,
+            pending_merge: self.pending_merge,
             draft: false,
             mergeable: false,
             branch_behind: false,
@@ -1223,8 +1247,18 @@ where
     V1: DeserializeOwned,
     V0: DeserializeOwned + Into<V1>,
 {
+    read_versioned_up_to::<V1, V0>(text, PLAN_FORMAT_VERSION)
+}
+
+/// [`read_versioned`] for a file family whose newest version this build reads
+/// is `newest`.
+fn read_versioned_up_to<V1, V0>(text: &str, newest: u32) -> Result<FileRead<V1>, String>
+where
+    V1: DeserializeOwned,
+    V0: DeserializeOwned + Into<V1>,
+{
     let declared = declared_version(text);
-    if declared > PLAN_FORMAT_VERSION {
+    if declared > newest {
         return Ok(match yaml::parse::<V1>(text) {
             Ok(file) => FileRead::Newer {
                 file,
@@ -1278,7 +1312,7 @@ pub fn read_plan_file(text: &str) -> Result<FileRead<PlanFile>, String> {
 }
 
 pub fn read_feature_file(text: &str) -> Result<FileRead<FeatureFileV1>, String> {
-    read_versioned::<FeatureFileV1, FeatureFileV0>(text)
+    read_versioned_up_to::<FeatureFileV1, FeatureFileV0>(text, PENDING_MERGE_FORMAT_VERSION)
 }
 
 pub fn read_group_file(text: &str) -> Result<FileRead<GroupFileV1>, String> {

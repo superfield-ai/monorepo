@@ -229,6 +229,8 @@ pub enum Commands {
     /// tip, if any. `--ci-exit` is advisory evidence, never a block. `--replace
     /// <old>` swaps the recorded merge commit for `--commit`, keeping `<old>`.
     /// A new record moves flake audits as `merge-feature` does; a repeat none.
+    /// With checklist items open the feature is not complete: it reads
+    /// `merged-pending-criteria` until the last one is ticked.
     AdoptMerged {
         id: String,
         #[arg(long)]

@@ -148,6 +148,14 @@ pub struct Feature {
     /// that subject format.
     #[serde(default)]
     pub merge_commit: Option<String>,
+    /// `adopt-merged-respects-open-criteria`: the trunk commit this feature
+    /// merged at, recorded while checklist items were still open. While it is
+    /// set `merge_commit` is empty and the feature is not done. Authored
+    /// state: it is written to the plan file, so it survives losing every
+    /// cache. `dag::recompute_status` moves it to `merge_commit` once no item
+    /// is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_merge: Option<String>,
     pub draft: bool,
     pub mergeable: bool,
     pub branch_behind: bool,
@@ -473,6 +481,7 @@ impl Feature {
             test_surfaces: Vec::new(),
             branch_sha: None,
             merge_commit: None,
+            pending_merge: None,
             draft: false,
             mergeable: false,
             branch_behind: false,
@@ -546,6 +555,30 @@ impl Feature {
             );
         }
         Ok(())
+    }
+
+    /// Every pending item of [`Self::effective_checklist`], with its group id,
+    /// in list order. What `adopt-merged` holds a feature open on.
+    pub fn open_checklist_items(&self) -> Vec<(String, ChecklistItem)> {
+        self.effective_checklist()
+            .into_iter()
+            .flat_map(|group| {
+                let id = group.id;
+                group
+                    .items
+                    .into_iter()
+                    .filter(|item| !item.is_complete())
+                    .map(move |item| (id.clone(), item))
+            })
+            .collect()
+    }
+
+    /// The commit this feature's work merged at: the merge commit of a merged
+    /// feature, or the one recorded while its checklist is still open.
+    pub fn landed_commit(&self) -> Option<&str> {
+        self.merge_commit
+            .as_deref()
+            .or(self.pending_merge.as_deref())
     }
 
     /// The checklist this feature should be read as holding: `checklist`
@@ -702,11 +735,12 @@ impl Group {
 //
 // The one rule every mutation here upholds, and the one
 // `defeat_checklist_completion_does_not_grant_merge_readiness` exists to
-// catch a regression of: nothing in this module is consulted by
-// `dag::check_merge_ready` or `dag::recompute_status`. A checklist records an
-// agent's or operator's own account of what it has done; merge-readiness
-// stays exactly what it always was — CI, review, branch and merge facts read
-// back from git and CI, never a claim recorded here.
+// catch a regression of: nothing in this module makes a branch ready to merge.
+// A checklist records an agent's or operator's own account of what it has
+// done; merge-readiness stays exactly what it always was — CI, branch and
+// merge facts read back from git and CI, never a claim recorded here. The one
+// place `dag::recompute_status` reads it is after the merge: a merge recorded
+// with items open (`Feature::pending_merge`) completes when none is left.
 
 /// Reasons a checklist mutation is refused, each carrying enough of the
 /// group/item shape to print an actionable diagnostic without a second

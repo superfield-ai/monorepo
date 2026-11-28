@@ -6,7 +6,7 @@ const setText = (el, text) => { if (el.textContent !== text) el.textContent = te
 
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const DONE = (s) => s === "Merged" || s === "Wontfix";
-const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
+const LABEL = { MergedPendingCriteria: "merged, criteria open", Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
 
 function getClaimState(f) {
   if (!f) return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };

@@ -1245,3 +1245,269 @@ fn a_rerun_after_a_failed_save_records_the_kept_logs() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `setup`, with two acceptance criteria on `ext` and its branch merged into
+/// `main`. Returns the merge commit.
+fn setup_with_criteria(name: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+    let (root, repo, store, _, _) = setup(name);
+    ok(
+        &repo,
+        &store,
+        &[
+            "set-criteria",
+            "ext",
+            "--criterion",
+            "the build passes",
+            "--criterion",
+            "three passes on main",
+        ],
+    );
+    git(&repo, &["checkout", "-q", "-b", "ext"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "ext work"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(
+        &repo,
+        &["merge", "-q", "--no-ff", "-m", "merge: ext", "ext"],
+    );
+    let merged = git(&repo, &["rev-parse", "HEAD"]);
+    (root, repo, store, merged)
+}
+
+fn ok(repo: &Path, store: &Path, args: &[&str]) -> String {
+    let o = forgectl(repo, store, None, args);
+    assert!(o.status.success(), "{args:?}: {}", out(&o));
+    out(&o)
+}
+
+fn tick(repo: &Path, store: &Path, item: &str) -> String {
+    ok(
+        repo,
+        store,
+        &[
+            "complete-checklist-item",
+            "ext",
+            "legacy-acceptance-criteria",
+            item,
+            "--evidence",
+            "seen",
+        ],
+    )
+}
+
+/// `adopt-merged-respects-open-criteria`, criterion 1: the merge is recorded,
+/// the feature is not complete, the open item is named, and nothing that reads
+/// "done" treats it as done.
+#[test]
+fn adopt_merged_with_an_open_criterion_records_the_merge_and_leaves_it_not_complete() {
+    let (root, repo, store, merged) = setup_with_criteria("open-criterion");
+    tick(&repo, &store, "legacy-1");
+
+    let said = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    assert!(said.contains(&merged), "{said}");
+    assert!(said.contains("ext is not complete"), "{said}");
+    assert!(
+        said.contains("[ ] legacy-acceptance-criteria/legacy-2 \u{2014} three passes on main"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("legacy-acceptance-criteria/legacy-1"),
+        "{said}"
+    );
+
+    // Recorded in the plan file, which stays active at the pending version.
+    let yaml = feature_yaml(&store, "ext");
+    assert!(yaml.contains(&format!("pending_merge: {merged}")), "{yaml}");
+    assert!(yaml.contains("format_version: 7"), "{yaml}");
+    assert!(!yaml.contains("outcome:"), "{yaml}");
+    // No other file takes the newer version.
+    assert!(feature_yaml(&store, "dependent").contains("format_version: 6"));
+
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "Merge recorded: {merged} (not complete; open: legacy-acceptance-criteria/legacy-2)"
+        )),
+        "{shown}"
+    );
+
+    // `show` lists it as merged with criteria open, not ready and not done,
+    // and its dependent still waits on it.
+    let plan = ok(&repo, &store, &["show"]);
+    assert!(plan.contains("1 merged with criteria open"), "{plan}");
+    assert!(plan.contains("MERGED, CRITERIA OPEN (1)"), "{plan}");
+    assert!(plan.contains("? ext [merged-pending-criteria]"), "{plan}");
+    assert!(plan.contains("waits on: ext"), "{plan}");
+    assert!(plan.contains("0 done"), "{plan}");
+    let ready = ok(&repo, &store, &["show", "--ready"]);
+    assert!(!ready.contains("ext ["), "{ready}");
+    let next = ok(&repo, &store, &["next", "-n", "5"]);
+    assert!(
+        !next.contains("ext [") && !next.contains("dependent ["),
+        "{next}"
+    );
+    let done = ok(&repo, &store, &["show", "--completed"]);
+    assert!(!done.contains("ext ["), "{done}");
+
+    let ready_to_merge = out(&forgectl(
+        &repo,
+        &store,
+        None,
+        &["check-merge-ready", "ext"],
+    ));
+    assert!(
+        ready_to_merge.contains("merged-pending-criteria"),
+        "{ready_to_merge}"
+    );
+
+    // A sync that finds the branch gone and the `merge: ext` marker on trunk
+    // must not complete it.
+    git(&repo, &["branch", "-q", "-D", "ext"]);
+    ok(&repo, &store, &["sync-branch", "ext"]);
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+
+    // The record is not in the cache: losing it loses nothing.
+    let sidecar = {
+        let mut p = store.as_os_str().to_os_string();
+        p.push(".git/forgectl/derived.json");
+        PathBuf::from(p)
+    };
+    std::fs::remove_file(&sidecar).unwrap();
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(
+        shown.contains("Status: merged-pending-criteria") && shown.contains(&merged),
+        "{shown}"
+    );
+
+    // A repeat changes nothing; another commit needs --replace.
+    let again = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    assert!(again.contains("Nothing changed"), "{again}");
+    assert!(again.contains("legacy-2"), "{again}");
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    let later = git(&repo, &["rev-parse", "HEAD"]);
+    let refused = forgectl(
+        &repo,
+        &store,
+        None,
+        &["adopt-merged", "ext", "--commit", &later],
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(EXIT_REFUSED),
+        "{}",
+        out(&refused)
+    );
+    assert!(
+        out(&refused).contains("merge-already-recorded"),
+        "{}",
+        out(&refused)
+    );
+    let replaced = ok(
+        &repo,
+        &store,
+        &[
+            "adopt-merged",
+            "ext",
+            "--commit",
+            &later,
+            "--replace",
+            &merged,
+        ],
+    );
+    assert!(replaced.contains("ext is not complete"), "{replaced}");
+    let yaml = feature_yaml(&store, "ext");
+    assert!(yaml.contains(&format!("pending_merge: {later}")), "{yaml}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Criterion 2: ticking the last open criterion completes the feature at the
+/// recorded commit, archives it and unblocks its dependent. An earlier tick
+/// does not.
+#[test]
+fn adopt_merged_completes_the_feature_when_the_last_criterion_is_ticked() {
+    let (root, repo, store, merged) = setup_with_criteria("last-tick");
+    let said = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    assert!(
+        said.contains("legacy-1") && said.contains("legacy-2"),
+        "{said}"
+    );
+
+    let first = tick(&repo, &store, "legacy-1");
+    assert!(first.contains("ext is not complete"), "{first}");
+    assert!(first.contains("legacy-2"), "{first}");
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+
+    let last = tick(&repo, &store, "legacy-2");
+    assert!(
+        last.contains(&format!(
+            "Every checklist item is complete: ext is merged at {merged}."
+        )),
+        "{last}"
+    );
+    assert_eq!(feature_yaml(&store, "ext"), "", "the active file is gone");
+    let archived = git(&store, &["ls-files", "archive"]);
+    assert!(archived.contains("ext.yaml"), "{archived}");
+    let text = std::fs::read_to_string(store.join(archived.lines().next().unwrap())).unwrap();
+    assert!(text.contains("outcome: merged"), "{text}");
+    assert!(!text.contains("pending_merge"), "{text}");
+    assert!(text.contains("format_version: 6"), "{text}");
+
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged\n"), "{shown}");
+    let ready = ok(&repo, &store, &["show", "--ready"]);
+    assert!(ready.contains("dependent ["), "{ready}");
+    // The recorded commit is now the merge commit.
+    let again = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    assert!(again.contains("already adopted"), "{again}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The build folder of a feature with an open criterion is kept: it is not
+/// complete. The last tick releases it and keeps its logs, as adoption of a
+/// complete feature does.
+#[test]
+fn adopt_merged_keeps_the_build_folder_until_the_last_criterion_is_ticked() {
+    let (root, repo, store, on_trunk, _) = setup("pending-build");
+    ok(
+        &repo,
+        &store,
+        &["set-criteria", "ext", "--criterion", "three passes on main"],
+    );
+    let build = registered_build_dir(&root, &repo, &store, &["logs/ci.log"]);
+
+    let said = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    ));
+    assert!(said.contains("ext is not complete"), "{said}");
+    assert!(build.join("logs/ci.log").exists(), "{said}");
+
+    let ticked = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &[
+            "complete-checklist-item",
+            "ext",
+            "legacy-acceptance-criteria",
+            "legacy-1",
+        ],
+    );
+    let said = out(&ticked);
+    assert!(ticked.status.success(), "{said}");
+    assert!(!build.exists(), "the build folder is gone: {said}");
+    let kept = root.join("state/forgectl/proj/logs/adopted/ext");
+    assert!(kept.join("wt-ext/logs/ci.log").exists(), "{said}");
+    assert!(
+        git(&store, &["grep", "-c", "adopt-merged] Build logs", "HEAD"]).contains("ext.yaml"),
+        "the plan records the note: {said}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

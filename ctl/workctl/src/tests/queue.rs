@@ -121,6 +121,21 @@
             assert!(other.contains(&"theirs".to_string()));
         }
 
+        /// A feature merged with checklist items open is not queued: it is
+        /// listed as left out, with the reason, and its dependent still waits.
+        #[test]
+        fn queue_leaves_out_a_merge_waiting_on_its_checklist() {
+            let mut pending = feat("pending", 0, &[]);
+            pending.status = forge_core::FeatureStatus::MergedPendingCriteria;
+            let features = plan(vec![pending, feat("dependent", 0, &["pending"])]);
+            let groups: HashMap<String, forge_core::Group> = HashMap::new();
+            let q = queue::build(&features, &groups, &[], Some(ME), NOW);
+            assert!(q.ids().is_empty(), "{:?}", q.ids());
+            assert_eq!(q.left_out.len(), 1, "{:?}", q.left_out);
+            assert_eq!(q.left_out[0].id, "pending");
+            assert!(q.left_out[0].reason.contains("checklist items open"));
+        }
+
         /// The queue's value for each entry is the number forgectl reports,
         /// read back from the JSON `forgectl scores --json` prints, over the
         /// same saved plan commit.
