@@ -1560,7 +1560,8 @@ impl Driver {
                     let ok = match f {
                         Fault::Crash => true,
                         Fault::Torn | Fault::NoSpace => p == Point::BeforeWrite,
-                        Fault::None => false,
+                        // The matrix targets no refusal.
+                        Fault::None | Fault::Refuse => false,
                     };
                     if ok {
                         fired.fetch_add(1, Ordering::SeqCst);
