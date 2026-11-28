@@ -2350,6 +2350,23 @@ The version 1 server now decides again about every incarnation its restart left 
 - A `stop` of such an incarnation records its end itself. The check and the timer leave it alone until the stop's
   result is stored.
 
+**The edges of that rule** (feature `fastenv-job-state-edge-cases`).
+
+- **A job that dies as its stop begins.** For every job, adopted or launched by this daemon, a `stop` holds that
+  job's gate from before its intent is journaled until `stopping` is recorded. A request that arrives meanwhile, and
+  a stream open, wait for that record, so neither answers `running`. The record of the job's own exit and the recheck
+  move the job only under the same gate. A job's own exit is recorded only while the job still reads `running`. A
+  `stop` that finds the process already gone records `exited` with `unobserved` and the note
+  `the process was already gone when the stop reached it`. A job that ended before the stop took the gate keeps the
+  record it has, and the stop is refused on `incarnation-state`.
+- **A recovery write the journal refuses.** When neither the end nor `uncertain` can be recorded, the daemon shows
+  the incarnation as `uncertain` in every view, with a note that says the write was refused and is retried. Nothing
+  is written for that hold. The charge, the volumes and the deadline stay. The timer retries every second, and the
+  first move the journal takes ends the hold. A restart decides again from the record. A terminal record that only
+  fails to reach the disk is not a refusal: it is kept in memory and reported as not durable ("Journal and recovery,
+  as implemented").
+- **A stream open.** It runs the same check as a request before it answers.
+
 An open event stream learns of an end from the timer or from another request, so it can learn late: one interval, plus
 the 2 second grace of each `uncertain` cleanup the timer waits out before it. The 1 second interval is an
 implementer default, not an owner decision. Adoption applies only to a launcher whose jobs can outlive their server.
@@ -2363,6 +2380,13 @@ On the Native provider every job still ends with its server.
 | `a_recovered_job_whose_cgroup_empties_late_is_ended_by_the_timer`                             | Held `uncertain` and charged, then finished once the cgroup reads empty |
 | `a_stop_of_an_adopted_job_is_not_overtaken_by_a_read_or_the_timer`                            | The stop's own result is stored                                         |
 | `defeat_run_without_the_recheck_an_adopted_job_reads_running_after_its_payload_died` (defeat) | Without the recheck the job reads `running` after its payload died      |
+| `a_payload_killed_as_its_stop_begins_ends_with_a_reason`                                      | A paused stop, a killed payload: no `running` read, ended with a reason |
+| `an_adopted_payload_killed_as_its_stop_begins_ends_with_a_reason`                             | The same for an adopted job                                             |
+| `defeat_run_without_the_stop_hold_a_dead_job_reads_running_as_its_stop_begins` (defeat)       | Without the hold the dead job reads `running` during the pause          |
+| `a_refused_recovery_write_leaves_the_job_uncertain_and_is_retried`                            | Refused writes: `uncertain` and charged, then recorded on disk          |
+| `defeat_run_without_the_unrecorded_hold_a_refused_recovery_write_reads_running` (defeat)      | Without the hold the dead job reads `running`                           |
+| `opening_an_event_stream_records_the_end_of_a_dead_adopted_job`                               | With the timer an hour away, a stream opened after the death has it     |
+| `defeat_run_without_the_stream_open_check_the_stream_misses_the_end` (defeat)                 | Without the check at the open the stream does not carry the end         |
 
 At grant tier, the job still exiting at restart in `tests/native_faults.rs` is finished by the same daemon once it has
 gone. These are developer-host and fixture runs, advisory.
@@ -4252,7 +4276,7 @@ Feature `fastenv-agent-job-mounts-and-exit`. Code: `crates/fastenv/src/wire_serv
 - **Agent volumes mount into a job.** A spec volume whose name starts with `ctl-agent-` is routed to the agent store only, never to the operator's `Config::volumes`. `plan_mounts` finds it under the presenting principal's own store (`tree_dir`) and binds its `tree/` at the spec's path, read-only exactly when the spec says so. The grant names the volume first: the gate refuses a `create` whose `volumes[].name` is not in the grant's `mounts`. A volume of another principal, a volume nobody made, a name under a daemon without `Config::agent_volumes` and a `tree` that is a symlink are each refused at `prepare` as `mount-refused: <name>: unknown-volume`. Nothing is charged and no code runs.
 - **Not enforced.** Two live jobs of one principal that name the same writable agent volume are not fenced against each other. ctl creates each turn's volumes under names it never reuses. Operator volumes keep their exclusive-writer fence.
 
-- **A job's own exit is recorded.** After `activate` a thread takes the job's reaper and blocks until the launcher's process ends. When the incarnation is still `running` it kills what the entrypoint left by cgroup and waits, bounded, for the cgroup to read empty (`recovery::confirm_members_gone`). Confirmed, it moves the incarnation to `exited` with `exit: {code: N}` (a signal death is code 128 plus the signal), closes the relay, releases the charge, detaches volumes and gives back the deadline. The data stays. Not confirmed (a kill error, or members that outlive the grace), it moves the incarnation to `uncertain` with the exit code and the reason, and keeps the charge, the volumes and the deadline. The empty cgroup directory stays for `remove`, so `agent_inventory` answers `exited` and `agent_output` answers the ended stream without a `stop`. A job `stop` is ending is recorded by `stop`. A stop after a self exit is refused by the journal as an incarnation state, and `remove` follows an exited job directly.
+- **A job's own exit is recorded.** After `activate` a thread takes the job's reaper and blocks until the launcher's process ends. When the incarnation is still `running` it kills what the entrypoint left by cgroup and waits, bounded, for the cgroup to read empty (`recovery::confirm_members_gone`). Confirmed, it moves the incarnation to `exited` with `exit: {code: N}` (a signal death is code 128 plus the signal), closes the relay, releases the charge, detaches volumes and gives back the deadline. The data stays. Not confirmed (a kill error, or members that outlive the grace), it moves the incarnation to `uncertain` with the exit code and the reason, and keeps the charge, the volumes and the deadline. The empty cgroup directory stays for `remove`, so `agent_inventory` answers `exited` and `agent_output` answers the ended stream without a `stop`. A job `stop` is ending is recorded by `stop`, under the job's gate (see "The edges of that rule" under "A job ends with its server"). A stop after a self exit is refused by the journal as an incarnation state, and `remove` follows an exited job directly.
 
 **What ran.** `wire_agent_job.rs`: a job that writes into the worktree copy and the login home and exits 3, with the principal's trees bound read-write, the files on disk, the exit recorded and both frames answering; a read-only bind; a volume the grant does not name; a volume of another principal and an absent one; a daemon without the volume frames; the earlier three-frame test now ending by itself and removed without a stop. Defeat run `defeat_run_recording_the_exit_only_through_stop_leaves_a_self_exit_running`: with the supervisor off the job stays `running` with no exit.
 
