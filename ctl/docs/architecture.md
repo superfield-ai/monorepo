@@ -300,7 +300,7 @@ inverse for `wontfix`, and it gives back the file it started with.
 
 #### A merge with open criteria
 
-`adopt-merged-respects-open-criteria`. A criterion can be one that only runs after the merge, such as three passes on `main`. So `adopt-merged` on a feature with any pending item in its [checklist](#checklists) (the acceptance criteria, until a feature adds groups of its own) records the commit and does not complete the feature. It names the open items. Acceptance criteria count as open until their items are ticked, also when the feature added a group of its own and has no `legacy-acceptance-criteria` group. Adoption stores that group so the items show.
+`adopt-merged-respects-open-criteria`. A criterion can be one that only runs after the merge, such as three passes on `main`. So `adopt-merged` on a feature with any pending item in its [checklist](#checklists), the acceptance criteria included, records the commit and does not complete the feature. It names the open items. Acceptance criteria count as open until their items are ticked, also when the feature added a group of its own and has no `legacy-acceptance-criteria` group. Adoption stores that group so the items show.
 
 - **The record.** The commit goes into the feature file as `pending_merge`, and `merge_commit` stays empty. It is in the plan file, not in `derived.json`, so losing the cache loses nothing.
 - **The state.** Status is `merged-pending-criteria`. It is not done. Dependents stay blocked, its group and barriers stay incomplete, and its file stays in `features/`.
