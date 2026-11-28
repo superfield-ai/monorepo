@@ -14,7 +14,12 @@
 //!    for, and every replication connection,
 //! 3. asks core to authorize the connection ([`Authority::connect`]). Core
 //!    checks the session, denial, liveness, the peer UID and typed policy, and
-//!    journals the use-intent before it opens the password,
+//!    journals the use-intent before it opens the password. An answer of
+//!    `StaleLiveness` means the call reached core's checks too late, as when
+//!    it waited for core's state lock. The broker asks again, with a new
+//!    observation, up to [`CONNECT_LATE_RETRIES`] times, and starts no new
+//!    try once the handshake deadline is reached. Every other refusal is
+//!    final,
 //! 4. connects to the upstream, over verified TLS when [`UpstreamTls`] is
 //!    configured, runs SCRAM-SHA-256 (or SCRAM-SHA-256-PLUS over TLS) through
 //!    the bought `postgres-protocol` codec, requires the server's SCRAM proof,
@@ -816,6 +821,9 @@ struct Shared {
     /// Test-only defeats of the relay's reauthorization.
     #[cfg(test)]
     relay_defeat: RelayDefeat,
+    /// Test-only defeat: refuse a new connection on its first late answer.
+    #[cfg(feature = "test-defeat-connect-retry")]
+    defeat_connect_retry: bool,
 }
 
 /// Test-only defeats of the relay's reauthorization, each restoring the
@@ -887,6 +895,8 @@ impl PgBroker {
                 defeat_end_off_worker: false,
                 #[cfg(test)]
                 relay_defeat: RelayDefeat::default(),
+                #[cfg(feature = "test-defeat-connect-retry")]
+                defeat_connect_retry: false,
             },
         })
     }
@@ -934,6 +944,14 @@ impl PgBroker {
     #[cfg(test)]
     pub(crate) fn defeat_reauthorize_inline(mut self) -> PgBroker {
         self.shared.relay_defeat.reauthorize_inline = true;
+        self
+    }
+
+    /// Test-only defeat: refuse a new connection on its first
+    /// `StaleLiveness` answer, as before it was asked again.
+    #[cfg(feature = "test-defeat-connect-retry")]
+    pub fn defeat_connect_retry(mut self) -> PgBroker {
+        self.shared.defeat_connect_retry = true;
         self
     }
 
@@ -1452,31 +1470,9 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
             return;
         }
     };
-    let mut connection_id = [0u8; 16];
-    if getrandom::fill(&mut connection_id).is_err() {
-        return;
-    }
-    let s2 = Arc::clone(&shared);
-    let uid = cred.uid();
-    let asked = Instant::now();
-    let decided = tokio::task::spawn_blocking(move || {
-        let c2 = &s2.cfg;
-        let destination = c2.destination();
-        let c = DbConnect {
-            path: &c2.path,
-            destination: &destination,
-            database: &c2.database,
-            role: &c2.role,
-            scopes: c2.scopes.clone(),
-            client_uid: uid,
-            connection_id,
-        };
-        let hash = db_connect_hash(&c);
-        (hash, s2.authority.connect(c))
-    })
-    .await;
-    let Ok((hash, decided)) = decided else {
-        return;
+    let (hash, asked, decided) = match authorize(&shared, cred.uid(), deadline).await {
+        Some(v) => v,
+        None => return,
     };
     let grant = match decided {
         Ok(g) => g,
@@ -1566,6 +1562,79 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
     )
     .await;
 }
+
+/// Asks core to authorize one new workload connection of `uid`. Returns the
+/// connection's hash, when the deciding call was asked, and core's answer, or
+/// `None` when there is no connection ID or the call was lost.
+///
+/// Core compares the observation this broker sends with its clock after the
+/// call got the state lock. A call that waited longer than the liveness bound
+/// is answered `StaleLiveness`, whatever the session's state, so the broker
+/// asks again ([`late`]). Each try has its own connection ID and core runs
+/// every check on it again against current state: a session that was denied,
+/// expired or replaced meanwhile gets that refusal, which is final. No bound
+/// is widened. There are at most [`CONNECT_LATE_RETRIES`] more tries, and none
+/// starts at or after `deadline`.
+async fn authorize(
+    shared: &Arc<Shared>,
+    uid: u32,
+    deadline: Instant,
+) -> Option<([u8; 32], Instant, Result<DbGrant, Declined>)> {
+    let mut retries = 0;
+    loop {
+        let mut connection_id = [0u8; 16];
+        getrandom::fill(&mut connection_id).ok()?;
+        let s2 = Arc::clone(shared);
+        let asked = Instant::now();
+        let (hash, decided) = tokio::task::spawn_blocking(move || {
+            let c2 = &s2.cfg;
+            let destination = c2.destination();
+            let c = DbConnect {
+                path: &c2.path,
+                destination: &destination,
+                database: &c2.database,
+                role: &c2.role,
+                scopes: c2.scopes.clone(),
+                client_uid: uid,
+                connection_id,
+            };
+            let hash = db_connect_hash(&c);
+            (hash, s2.authority.connect(c))
+        })
+        .await
+        .ok()?;
+        #[cfg(feature = "test-defeat-connect-retry")]
+        if shared.defeat_connect_retry {
+            return Some((hash, asked, decided));
+        }
+        match decided {
+            Err(why)
+                if late(why)
+                    && retries < CONNECT_LATE_RETRIES
+                    && Instant::now() + REAUTH_RETRY < deadline =>
+            {
+                retries += 1;
+                (shared.log)(format_args!(
+                    "new connection {}: authorization {why}, call took {} ms; asking again ({retries} of {CONNECT_LATE_RETRIES})",
+                    short(&hash),
+                    asked.elapsed().as_millis(),
+                ));
+                tokio::time::sleep(REAUTH_RETRY).await;
+            }
+            decided => return Some((hash, asked, decided)),
+        }
+    }
+}
+
+/// Whether core refused only because the observation reached it late.
+fn late(d: Declined) -> bool {
+    d == Declined::Refused(crate::runtime::Refusal::StaleLiveness.code())
+}
+
+/// The most times a new connection is asked again after a late answer. It
+/// bounds the audit records one connection can cause when every observation
+/// is late, as with a broker clock ahead of core's.
+pub const CONNECT_LATE_RETRIES: u32 = 3;
 
 /// How long after a transient miss the broker asks core again, while the
 /// current authorization window lasts.
