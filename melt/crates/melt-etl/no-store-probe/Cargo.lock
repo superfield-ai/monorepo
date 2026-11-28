@@ -630,7 +630,9 @@ dependencies = [
  "multer",
  "rustls",
  "serde_json",
+ "socket2",
  "tokio",
+ "tokio-io-timeout",
  "tokio-rustls",
  "uuid",
  "webpki-roots 1.0.10",
@@ -1013,6 +1015,16 @@ dependencies = [
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-io-timeout"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30b74022ada614a1b4834de765f9bb43877f910cc8ce4be40e89042c9223a8bf"
+dependencies = [
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
