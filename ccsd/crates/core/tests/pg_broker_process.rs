@@ -759,7 +759,10 @@ fn after_a_ten_second_lock_wait_the_same_broker_serves_again_within_the_bound() 
     );
     let after = wait.ended.elapsed();
     println!("asked after the wait: served {after:?} after it ended");
-    assert!(after < SERVED_AGAIN, "served {after:?} after the wait ended");
+    assert!(
+        after < SERVED_AGAIN,
+        "served {after:?} after the wait ended"
+    );
 
     // The wait did reach core's liveness check: core refused the late
     // observation once, and granted only the fresh one.
