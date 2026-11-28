@@ -686,6 +686,11 @@ struct IncState {
     gaps: Vec<GapRecord>,
     next_gap: u64,
     published_gaps: BTreeSet<u64>,
+    /// Public bytes that are not captured output: loss markers, and what redaction
+    /// added. The public bound does not count them, so they never push the first
+    /// output of a capture that filled its bound out of the public stream.
+    #[serde(default)]
+    public_overhead: u64,
     incidents: Vec<IncidentRecord>,
     closed: bool,
     /// Set when capture cannot continue for a reason that is monitoring loss.
@@ -853,6 +858,15 @@ impl IncState {
             .cloned()
             .collect()
     }
+    /// True when a publication has nothing left to do: every captured byte and every loss marker that a
+    /// publication can still reach is in the public stream. A closed capture ends its public stream only then.
+    fn fully_published(&self) -> bool {
+        self.norm(self.published_raw) >= self.norm(self.frontier())
+            && !self
+                .gaps
+                .iter()
+                .any(|g| g.at >= self.published_raw && !self.published_gaps.contains(&g.seq))
+    }
     /// Every loss inside the half-open range `[from, to)`, which is what a
     /// monitor scanning that range has reached. A loss at `to` is not in it:
     /// the monitor has not got there, and requiring it would make an
@@ -883,8 +897,9 @@ pub enum CaptureOutcome {
     /// bytes. Nothing was written and nothing was lost; the caller must stop
     /// the workload or wait for the monitor.
     Backpressure { held_bytes: u64, limit: u64 },
-    /// The spool bound had no room and the profile declares the gap. The bytes
-    /// were dropped and the gap recorded.
+    /// The spool bound had no room for the whole chunk and the profile declares
+    /// the gap. The part that fits may have been written. The `gap.bytes_lost`
+    /// bytes after it were dropped and the gap recorded.
     Dropped { gap: GapRecord },
 }
 
@@ -1533,6 +1548,7 @@ impl Pipeline {
             gaps: Vec::new(),
             next_gap: 1,
             published_gaps: BTreeSet::new(),
+            public_overhead: 0,
             incidents: Vec::new(),
             closed: false,
             capture_lost: None,
@@ -1581,6 +1597,7 @@ impl Pipeline {
         }
         let held = st.retained_raw_bytes();
         let room = self.settings.max_raw_bytes.saturating_sub(held);
+        let mut keep = bytes.len();
         if (bytes.len() as u64) > room {
             if !st.monitoring.may_discard() {
                 // Nothing is written and nothing is lost. The caller stops the
@@ -1592,35 +1609,24 @@ impl Pipeline {
                     limit: self.settings.max_raw_bytes,
                 });
             }
-            let lost = bytes.len() as u64;
-            let mut next = g.clone();
-            let st = next.incarnations.get_mut(&id).expect("checked above");
-            // The loss is recorded at the exact frontier position, so a reader
-            // and the monitor both order it against the bytes around it.
-            // Capture continues in the same segment: a gap is a recorded
-            // discontinuity in the stream, not a hole in a file.
-            let seq = st.next_gap;
-            st.next_gap += 1;
-            let gap = GapRecord {
-                seq,
-                kind: CaptureGap::SpoolFull,
-                at: st.frontier(),
-                bytes_lost: lost,
+            // A capture that is already dropping at this position takes no
+            // fragment of a later chunk. An empty spool always takes one.
+            let dropping = st
+                .gaps
+                .last()
+                .is_some_and(|g| g.kind == CaptureGap::SpoolFull && g.at == st.frontier());
+            keep = if dropping && held > 0 {
+                0
+            } else {
+                self.fitting(bytes, room as usize, held)
             };
-            st.gaps.push(gap.clone());
-            st.dropped_bytes += lost;
-            st.incomplete.push(format!(
-                "spool-full: {lost} bytes were never captured at segment {} offset {}",
-                gap.at.segment, gap.at.offset
-            ));
-            self.commit(&mut g, next)?;
-            return Ok(CaptureOutcome::Dropped { gap });
         }
+        let lost = (bytes.len() - keep) as u64;
 
         let from = st.norm(st.frontier());
         let mut next = g.clone();
         let generation = next.capture_generation;
-        let mut remaining = bytes;
+        let mut remaining = &bytes[..keep];
         let mut to = from;
         while !remaining.is_empty() {
             let st = next.incarnations.get_mut(&id).expect("checked above");
@@ -1669,12 +1675,53 @@ impl Pipeline {
             };
             remaining = &remaining[n..];
         }
+        let mut dropped = None;
+        if lost > 0 {
+            let st = next.incarnations.get_mut(&id).expect("checked above");
+            // The loss is recorded at the exact frontier position, so a reader
+            // and the monitor both order it against the bytes around it.
+            // Capture continues in the same segment: a gap is a recorded
+            // discontinuity in the stream, not a hole in a file.
+            let seq = st.next_gap;
+            st.next_gap += 1;
+            let gap = GapRecord {
+                seq,
+                kind: CaptureGap::SpoolFull,
+                at: st.frontier(),
+                bytes_lost: lost,
+            };
+            st.gaps.push(gap.clone());
+            st.dropped_bytes += lost;
+            st.incomplete.push(format!(
+                "spool-full: {lost} bytes were never captured at segment {} offset {}",
+                gap.at.segment, gap.at.offset
+            ));
+            dropped = Some(gap);
+        }
         self.commit(&mut g, next)?;
-        Ok(CaptureOutcome::Written {
-            from,
-            to,
-            bytes: bytes.len() as u64,
+        Ok(match dropped {
+            Some(gap) => CaptureOutcome::Dropped { gap },
+            None => CaptureOutcome::Written {
+                from,
+                to,
+                bytes: keep as u64,
+            },
         })
+    }
+
+    /// How much of a chunk that is over the bound is kept: what fits, cut back to
+    /// its last line end when one lies within the declared match length of the
+    /// cut, so a line is not left half published. Without one, the exact prefix
+    /// is kept when the spool is empty or has more than that length of room.
+    fn fitting(&self, bytes: &[u8], room: usize, held: u64) -> usize {
+        let room = room.min(bytes.len());
+        let window = usize::try_from(self.settings.overlap_bytes).unwrap_or(usize::MAX);
+        let from = room.saturating_sub(window);
+        match bytes[from..room].iter().rposition(|b| *b == b'\n') {
+            Some(p) => from + p + 1,
+            None if held == 0 || room > window => room,
+            None => 0,
+        }
     }
 
     /// Read the workload's output until EOF, the spool bound, or a read error.
@@ -1739,6 +1786,9 @@ impl Pipeline {
                     return Ok(out);
                 }
                 CaptureOutcome::Dropped { gap } => {
+                    let kept = (n as u64).saturating_sub(gap.bytes_lost);
+                    out.bytes += kept;
+                    out.chunks += u64::from(kept > 0);
                     out.dropped_bytes += gap.bytes_lost;
                     out.gaps.push(gap);
                 }
@@ -2381,7 +2431,11 @@ impl Pipeline {
         }
         let from_raw = st.norm(st.published_raw);
         let to_raw = self.publishable(st);
-        if to_raw <= from_raw && st.gaps_in(from_raw, to_raw).is_empty() {
+        // Markers are looked for from the stored cursor, not its canonical form: a
+        // loss recorded at the end of a segment after publication reached it must
+        // still be published once a later segment exists.
+        let marked = st.published_raw;
+        if to_raw <= from_raw && st.gaps_in(marked, to_raw).is_empty() {
             return Ok(Published {
                 from_raw,
                 through_raw: from_raw,
@@ -2438,7 +2492,7 @@ impl Pipeline {
         let mut payload = redacted.text.into_bytes();
         let mut markers = 0usize;
         let mut new_gaps = Vec::new();
-        for gap in st.gaps_in(from_raw, through_raw) {
+        for gap in st.gaps_in(marked, through_raw) {
             if st.published_gaps.contains(&gap.seq) {
                 continue;
             }
@@ -2522,6 +2576,7 @@ impl Pipeline {
             let st = next.incarnations.get_mut(&id).expect("checked above");
             st.published_raw = through_raw;
             st.public_at = public_to;
+            st.public_overhead += payload.len().saturating_sub(cut) as u64;
             for seq in new_gaps {
                 st.published_gaps.insert(seq);
             }
@@ -2542,7 +2597,11 @@ impl Pipeline {
             // The public stream is bounded too. Pruning the oldest segment is
             // explicit: a reader behind it is refused by name, never served
             // other bytes.
-            while st.retained_public_bytes() > self.settings.max_public_bytes {
+            let bound = self
+                .settings
+                .max_public_bytes
+                .saturating_add(st.public_overhead);
+            while st.retained_public_bytes() > bound {
                 let Some(i) = st.public.iter().position(|s| !s.pruned) else {
                     break;
                 };
@@ -2726,7 +2785,10 @@ impl Pipeline {
             through,
             text: String::from_utf8_lossy(&bytes).into_owned(),
             redaction_version: st.redaction_version.clone(),
-            end_of_stream: st.closed && through == st.public_at,
+            // Reading to the end of what is published is not the end while
+            // captured output still waits to be published: a capture can close
+            // between a reader's publication and its read.
+            end_of_stream: st.closed && through == st.public_at && st.fully_published(),
         })
     }
 
@@ -3784,23 +3846,164 @@ mod tests {
         let id = inc(1);
         p.open_capture(&id, Monitoring::Declared).expect("open");
         p.append(&id, b"before the loss\n").expect("append");
+        // 16 bytes are held, so 1008 of the 1200 fit and 192 are lost.
         let big = vec![b'z'; 1200];
         let out = p.append(&id, &big).expect("append");
         assert!(matches!(out, CaptureOutcome::Dropped { .. }), "{out:?}");
+        // The spool is full now, so the next chunk is lost whole.
         p.append(&id, b"after the loss\n").expect("append");
         p.close_capture(&id).expect("close");
         let out = p.publish(&id).expect("publish");
-        assert_eq!(out.gap_markers, 1);
+        assert_eq!(out.gap_markers, 2);
         let text = public_text(&p, &id);
         assert!(
             text.contains("[fastenv: gap spool-full at segment"),
             "{text:?}"
         );
-        assert!(text.contains("1200 bytes not captured"), "{text:?}");
-        assert!(
-            !text.contains("zzzz"),
-            "no dropped byte is in there: {text:?}"
+        assert!(text.contains("192 bytes not captured"), "{text:?}");
+        assert!(text.contains("15 bytes not captured"), "{text:?}");
+        assert_eq!(
+            text.matches('z').count(),
+            1008,
+            "the kept part and no dropped byte is in there: {text:?}"
         );
+    }
+
+    /// The output a public stream carries, with every loss marker taken out, and
+    /// the bytes the markers count.
+    fn kept_and_lost(text: &str) -> (String, u64) {
+        let (mut kept, mut lost) = (String::new(), 0);
+        for line in text.split_inclusive('\n') {
+            match line.find("[fastenv: gap ") {
+                Some(at) => {
+                    kept.push_str(&line[..at]);
+                    let tail = line.rsplit(", ").next().expect("a count");
+                    lost += tail
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .expect("a count");
+                }
+                None => kept.push_str(line),
+            }
+        }
+        (kept, lost)
+    }
+
+    #[test]
+    fn one_read_larger_than_the_bound_keeps_the_output_up_to_the_bound() {
+        let f = Fx::new();
+        let mut s = settings();
+        s.max_record_bytes = 4096;
+        let (p, _) = f.open_with(s);
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        // The whole output is waiting in the pipe when it is first read.
+        let out: String = (0..200).map(|i| format!("line {i:04}\n")).collect();
+        let pumped = p.pump(&id, &mut out.as_bytes()).expect("pump");
+        // 102 whole lines of 10 bytes are the most that fit 1024 bytes.
+        assert_eq!(pumped.bytes, 1020);
+        assert_eq!(pumped.dropped_bytes, 980);
+        p.publish(&id).expect("publish");
+        let (kept, lost) = kept_and_lost(&public_text(&p, &id));
+        assert_eq!(kept, out[..1020]);
+        assert_eq!(lost, 980);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_bound_keeps_the_exact_prefix() {
+        let f = Fx::new();
+        let (p, _) = f.open();
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        p.append(&id, &[b'q'; 1500]).expect("append");
+        // A capture already dropping takes no fragment of a later chunk.
+        p.append(&id, &[b'r'; 40]).expect("append");
+        p.close_capture(&id).expect("close");
+        p.publish(&id).expect("publish");
+        let (kept, lost) = kept_and_lost(&public_text(&p, &id));
+        assert_eq!(kept, "q".repeat(1024));
+        assert_eq!(lost, 1500 - 1024 + 40);
+    }
+
+    /// A reader publishes and then reads. The capture can take its last bytes and
+    /// close between the two, and that read must not end the stream.
+    #[test]
+    fn the_public_stream_does_not_end_while_captured_output_waits_to_be_published() {
+        let f = Fx::new();
+        let (p, _) = f.open();
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        let read = || {
+            p.read_public(&p.public_start(&id).expect("a cursor"), 1 << 20)
+                .expect("read public")
+        };
+        p.publish(&id).expect("publish an empty capture");
+        p.append(&id, b"the last words\n").expect("append");
+        p.close_capture(&id).expect("close");
+        let batch = read();
+        assert_eq!(batch.text, "");
+        assert!(!batch.end_of_stream, "ended with output unpublished");
+        p.publish(&id).expect("publish");
+        let batch = read();
+        assert_eq!(batch.text, "the last words\n");
+        assert!(batch.end_of_stream);
+
+        // A loss alone is output too: its count must reach the reader.
+        let id = inc(2);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        p.append(&id, b"all published\n").expect("append");
+        p.close_capture(&id).expect("close");
+        p.publish(&id).expect("publish");
+        p.record_gap(&id, CaptureGap::SpoolFull, 5).expect("a loss");
+        assert!(
+            !p.read_public(&p.public_start(&id).expect("a cursor"), 1 << 20)
+                .expect("read public")
+                .end_of_stream,
+            "ended with a loss count unpublished"
+        );
+        p.publish(&id).expect("publish the marker");
+        let (_, lost) = kept_and_lost(&public_text(&p, &id));
+        assert_eq!(lost, 5);
+    }
+
+    #[test]
+    fn a_loss_at_the_end_of_a_published_segment_is_still_marked() {
+        let f = Fx::new();
+        let mut s = settings();
+        s.overlap_bytes = 0;
+        let (p, _) = f.open_with(s);
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        // One whole 256 byte segment, published, then a loss at its end.
+        let mut first = vec![b'a'; 255];
+        first.push(b'\n');
+        p.append(&id, &first).expect("append");
+        p.publish(&id).expect("publish");
+        p.record_gap(&id, CaptureGap::SpoolFull, 77)
+            .expect("a loss");
+        p.append(&id, b"next segment\n").expect("append");
+        p.close_capture(&id).expect("close");
+        p.publish(&id).expect("publish");
+        let (_, lost) = kept_and_lost(&public_text(&p, &id));
+        assert_eq!(lost, 77);
+    }
+
+    #[test]
+    fn loss_markers_never_push_the_first_output_out_of_the_public_stream() {
+        let f = Fx::new();
+        let mut s = settings();
+        s.max_public_bytes = s.max_raw_bytes;
+        let (p, _) = f.open_with(s);
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        let out: String = (0..200).map(|i| format!("line {i:04}\n")).collect();
+        p.pump(&id, &mut out.as_bytes()).expect("pump");
+        p.publish(&id).expect("publish");
+        let text = public_text(&p, &id);
+        assert!(text.starts_with("line 0000\n"), "{text:?}");
+        let (kept, lost) = kept_and_lost(&text);
+        assert_eq!(kept.len() as u64 + lost, out.len() as u64);
     }
 
     #[test]
