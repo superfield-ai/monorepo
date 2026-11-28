@@ -1785,6 +1785,27 @@ fn failed_docker_removal_blocks_recovery() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Docker saying the container does not exist, in either of its wordings,
+/// leaves nothing to recover. Any other failed inspect refuses. The tests that
+/// start no container skip this question, so it is asked here with a stand-in.
+#[test]
+fn only_an_absent_agent_container_needs_no_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("workctl-absent-container-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let inspect = |tag: &str, said: &str| {
+        let docker = dir.join(tag);
+        std::fs::write(&docker, format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        reconcile_agent_container_with("workctl-agent-fixture", docker.to_str().unwrap())
+    };
+    inspect("container", "Error: No such container: workctl-agent-fixture").unwrap();
+    inspect("object", "Error: No such object: workctl-agent-fixture").unwrap();
+    let error = inspect("daemon", "Cannot connect to the Docker daemon").unwrap_err();
+    assert!(error.contains("Cannot connect"), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_50b80272() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
