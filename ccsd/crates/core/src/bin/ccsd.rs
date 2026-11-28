@@ -172,7 +172,9 @@
 //! refusal to start names the flag it is about and exits with status 2.
 //!
 //! On SIGINT or SIGTERM the daemon stops accepting, ends its connections and
-//! writes the store's clean-shutdown marker. A store left unclean starts in
+//! writes the store's clean-shutdown marker. A refused clean stop exits with
+//! status 1, names the refusal and keeps the pending signing refusal counts for
+//! the next start (ADR 0010, ADR 0040). A store left unclean starts in
 //! `ReconcileRequired` next time, and a responder must confirm it.
 
 use std::collections::{BTreeMap, BTreeSet};

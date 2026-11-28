@@ -106,6 +106,7 @@ pub mod signing_keys;
 pub mod ssh_cert;
 pub mod ssh_issue;
 pub mod ssh_session;
+pub mod store_format;
 pub mod team_client;
 pub mod team_wire;
 pub mod typed_sign;

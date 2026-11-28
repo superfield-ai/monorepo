@@ -104,13 +104,14 @@
 //! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
 //! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
 //! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
-//! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 219 are taken) | shipper or verifier → daemon, daemon → reader |
+//! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 221 are taken) | shipper or verifier → daemon, daemon → reader |
 //! | 213 | `AuditKeyRotate` (an administrator starts a new audit epoch under a new key while core runs, answered by `AuditEpochs`; ADR 0036) | administrator → daemon |
 //! | 214 | `SigningKeyCreate` (a durable code-signing key made inside core; array `[name, owner_uid, tier]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
 //! | 215 | `SigningKeyImport` (array `[name, owner_uid, tier, pkcs8_der]`, the key in a [`SecretBytes`] field; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
 //! | 216 | `SigningKeyPublic` (array `[name]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | owner or administrator → daemon |
 //! | 217 | `SigningKeyDelete` (array `[name]`; crypto-erases the key; answered by `ControlOk` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
-//! | 218, 219 | `IncidentBlocksClear` (an administrator clears the saved blocks of refused `TooManyIncidents` reports; ADR 0010), `IncidentBlocksCleared` (array `[leases, sources]`: the 16-byte lease IDs and the source IDs lifted; or `RuntimeRefused`) | administrator → daemon, daemon → administrator |
+//! | 218, 219 | `IncidentBlocksClear` (an administrator clears the saved blocks of refused `TooManyIncidents` reports; the body is the quorum bundle, empty outside team mode; ADR 0010), `IncidentBlocksCleared` (array `[leases, sources]`: the 16-byte lease IDs and the source IDs lifted; or `RuntimeRefused`) | administrator → daemon, daemon → administrator |
+//! | 220, 221 | `IncidentClearRequest` (array `[validity_secs]`), `IncidentClearReply` (array `[request, payload]`: what the approvers sign for a team-mode clear; ADR 0010) | administrator → daemon, daemon → administrator |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -491,6 +492,9 @@ pub mod message_type {
     // 218 and 219: the clear of `TooManyIncidents` blocks (ADR 0010).
     pub const INCIDENT_BLOCKS_CLEAR: u64 = 218;
     pub const INCIDENT_BLOCKS_CLEARED: u64 = 219;
+    // 220 and 221: the request approvers sign for a team-mode clear (ADR 0010).
+    pub const INCIDENT_CLEAR_REQUEST: u64 = 220;
+    pub const INCIDENT_CLEAR_REPLY: u64 = 221;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
@@ -1098,7 +1102,19 @@ pub enum Message {
     },
     /// An administrator clears the saved blocks of refused `TooManyIncidents`
     /// reports; answered by `IncidentBlocksCleared` or `RuntimeRefused`.
-    IncidentBlocksClear,
+    /// `bundle` is the approvers' quorum bundle in team mode, else empty.
+    IncidentBlocksClear {
+        bundle: Vec<u8>,
+    },
+    /// An administrator asks for the request the approvers sign to clear the
+    /// blocks; answered by `IncidentClearReply` or `RuntimeRefused`.
+    IncidentClearRequest {
+        validity_secs: u64,
+    },
+    IncidentClearReply {
+        request: Vec<u8>,
+        payload: Vec<u8>,
+    },
     IncidentBlocksCleared {
         leases: Vec<[u8; 16]>,
         sources: Vec<String>,
@@ -1394,7 +1410,9 @@ impl Message {
             Self::SigningKeyImport { .. } => message_type::SIGNING_KEY_IMPORT,
             Self::SigningKeyPublic { .. } => message_type::SIGNING_KEY_PUBLIC,
             Self::SigningKeyDelete { .. } => message_type::SIGNING_KEY_DELETE,
-            Self::IncidentBlocksClear => message_type::INCIDENT_BLOCKS_CLEAR,
+            Self::IncidentBlocksClear { .. } => message_type::INCIDENT_BLOCKS_CLEAR,
+            Self::IncidentClearRequest { .. } => message_type::INCIDENT_CLEAR_REQUEST,
+            Self::IncidentClearReply { .. } => message_type::INCIDENT_CLEAR_REPLY,
             Self::IncidentBlocksCleared { .. } => message_type::INCIDENT_BLOCKS_CLEARED,
             Self::AuditEpochs { .. } => message_type::AUDIT_EPOCHS,
             Self::AuditHistoryPull { .. } => message_type::AUDIT_HISTORY_PULL,
@@ -2191,8 +2209,14 @@ impl Frame {
             | Message::ProviderLeasesRequest
             | Message::IncidentReportRequest
             | Message::RotationWorkRequest
-            | Message::FrozenSourcesRequest
-            | Message::IncidentBlocksClear => Value::Bytes(Vec::new()),
+            | Message::FrozenSourcesRequest => Value::Bytes(Vec::new()),
+            Message::IncidentBlocksClear { bundle } => Value::Bytes(bundle.clone()),
+            Message::IncidentClearRequest { validity_secs } => {
+                Value::Array(vec![Value::Integer((*validity_secs).into())])
+            }
+            Message::IncidentClearReply { request, payload } => {
+                seal_wire::quorum_reply_value(request, payload)
+            }
             Message::IncidentBlocksCleared { leases, sources } => Value::Array(vec![
                 Value::Array(leases.iter().map(|l| Value::Bytes(l.to_vec())).collect()),
                 text_array(sources),
@@ -3204,9 +3228,25 @@ impl Frame {
                 sources: monitor_wire::sources_of(body)?,
             },
             message_type::INCIDENT_BLOCKS_CLEAR => match body {
-                Value::Bytes(b) if b.is_empty() => Message::IncidentBlocksClear,
-                _ => return Err(DecodeError::Shape("request body must be empty")),
+                Value::Bytes(bundle) if bundle.len() <= seal_wire::MAX_SEAL_BLOB => {
+                    Message::IncidentBlocksClear { bundle }
+                }
+                _ => return Err(DecodeError::Shape("a bundle is a bounded byte string")),
             },
+            message_type::INCIDENT_CLEAR_REQUEST => {
+                let [secs] = array_n(body)?;
+                let Value::Integer(secs) = secs else {
+                    return Err(DecodeError::Shape("validity must be an integer"));
+                };
+                Message::IncidentClearRequest {
+                    validity_secs: u64::try_from(secs)
+                        .map_err(|_| DecodeError::Shape("validity must be unsigned"))?,
+                }
+            }
+            message_type::INCIDENT_CLEAR_REPLY => {
+                let (request, payload) = seal_wire::quorum_reply_of(body)?;
+                Message::IncidentClearReply { request, payload }
+            }
             message_type::INCIDENT_BLOCKS_CLEARED => {
                 let [leases, sources] = array_n(body)?;
                 let Value::Array(leases) = leases else {

@@ -74,6 +74,9 @@ pub enum ApprovalAction {
     /// Erase the retired seal material after a migration (ADR 0029). Executes
     /// through `seal_migration.rs`.
     SealRetire = 11,
+    /// Clear the saved blocks of refused `TooManyIncidents` reports
+    /// (ADR 0010). Executes through `incident_quorum.rs`.
+    IncidentClear = 12,
 }
 
 impl ApprovalAction {
@@ -90,6 +93,7 @@ impl ApprovalAction {
             9 => Self::RotationStart,
             10 => Self::SealMigrate,
             11 => Self::SealRetire,
+            12 => Self::IncidentClear,
             _ => return None,
         })
     }
