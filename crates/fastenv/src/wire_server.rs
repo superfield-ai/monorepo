@@ -894,7 +894,12 @@ impl Server {
         // Reconcile the host before anything is served. A restart turns every
         // operation with intent and no result into `unknown`; this decides what
         // each process the journal names is now.
-        let report = recovery::reconcile(&journal, probe.as_ref())?;
+        let jobs = if launcher.jobs_end_with_server() {
+            recovery::JobsAtRestart::EndWithTheirServer
+        } else {
+            recovery::JobsAtRestart::MayRunOn
+        };
+        let report = recovery::reconcile_as(&journal, probe.as_ref(), jobs)?;
         let mut view = RecoveryView::of(&report);
         view.interrupted = replay.interrupted;
 

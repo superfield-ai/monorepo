@@ -504,6 +504,11 @@ impl HoldLauncher for NsHold {
         self.missing_features().is_empty()
     }
 
+    // fastenv-ns sets `PR_SET_PDEATHSIG` (owner decision of 6 November 2026, "A job ends with its server").
+    fn jobs_end_with_server(&self) -> bool {
+        true
+    }
+
     fn prepare_mounted(
         &self,
         argv: &[String],

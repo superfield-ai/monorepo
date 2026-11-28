@@ -249,6 +249,13 @@ pub trait HoldLauncher: Send + Sync {
         false
     }
 
+    /// True only for a launcher whose every job the kernel ends when the server that launched it ends.
+    /// The next server then never adopts one: a process it still sees is exiting
+    /// (`recovery::JobsAtRestart`). The default is `false`. A launcher that wraps another forwards it.
+    fn jobs_end_with_server(&self) -> bool {
+        false
+    }
+
     /// Start `argv` held at the barrier, as `prepare_relayed`, with `mounts` applied: the verified
     /// image tree is the job's root and each volume is bound into it. Empty mounts are the plain
     /// relayed launch. The default refuses non-empty mounts rather than start the job in the
