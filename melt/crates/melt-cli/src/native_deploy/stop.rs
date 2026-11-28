@@ -77,24 +77,6 @@ pub(crate) fn running(spec: &Spec, name: &str) -> Result<fs::File, String> {
     Ok(f)
 }
 
-/// [`running`] for a backup worker that starts. When no other backup worker of the deployment runs, `alone` runs first,
-/// while the lock is held alone, and its answer is returned with the hold.
-pub(super) fn worker_starting<T>(
-    spec: &Spec,
-    alone: impl FnOnce() -> Result<T, String>,
-) -> Result<(fs::File, Option<T>), String> {
-    let f = open_lock(spec, BACKUP_WORKER_LOCK)?;
-    let mut only = flock(&f, libc::LOCK_EX | libc::LOCK_NB)?;
-    if !only {
-        // Either a stop holds it, which this waits out, or another worker runs.
-        flock(&f, libc::LOCK_SH)?;
-        only = flock(&f, libc::LOCK_EX | libc::LOCK_NB)?;
-    }
-    let out = if only { Some(alone()?) } else { None };
-    flock(&f, libc::LOCK_SH)?;
-    Ok((f, out))
-}
-
 /// Wait up to `bound` until no process holds `name`. The returned file keeps a new one from starting while the
 /// caller holds it. `None` when a holder remains at the bound.
 fn wait_gone(spec: &Spec, name: &str, bound: Duration) -> Result<Option<fs::File>, String> {

@@ -500,6 +500,9 @@ pub trait ScaleDeps: Sync {
     fn token_refusal(&self) -> Option<String> {
         None
     }
+    /// The token is refused and a loop is still inside a pass half a renewal interval later. The binary ends the
+    /// process, as a kill would: the next scheduler adopts its replicas. The default waits for the pass.
+    fn abandon(&self, _why: &str) {}
 }
 
 /// The refusals that mean the job token itself is over: it lapsed, it was revoked, or the principal's enrollment
@@ -514,7 +517,8 @@ const TOKEN_OVER: [&str; 3] = [
 const TOKEN_ASKS_PER_INTERVAL: u32 = 4;
 
 /// Ask `deps` about the job token while any loop runs. On a refusal, asked twice so a token renewed between the read
-/// and the answer is not taken as refused, record the reason and stop every loop.
+/// and the answer is not taken as refused, record the reason and stop every loop. A loop still running two asks later
+/// is abandoned ([`ScaleDeps::abandon`]), so the process ends within the renewal interval whatever a pass waits on.
 fn watch_token(
     deps: &dyn ScaleDeps,
     every: Duration,
@@ -526,10 +530,19 @@ fn watch_token(
     while loops.load(Ordering::SeqCst) > 0 {
         if std::time::Instant::now() >= next {
             if let Some(why) = deps.token_refusal().and_then(|_| deps.token_refusal()) {
-                *refused.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                let why = format!(
                     "the job token was refused ({why}) and the token file holds no other, so its renewal failed. Run the scheduler under fastenv run-enrolled --renew, then start it again"
-                ));
+                );
+                *refused.lock().unwrap_or_else(|p| p.into_inner()) = Some(why.clone());
                 stop.store(true, Ordering::SeqCst);
+                let until = std::time::Instant::now() + every * (TOKEN_ASKS_PER_INTERVAL / 2);
+                while loops.load(Ordering::SeqCst) > 0 {
+                    if std::time::Instant::now() >= until {
+                        deps.abandon(&why);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 return;
             }
             next = std::time::Instant::now() + every;
@@ -1219,6 +1232,10 @@ impl ScaleDeps for ProductionDeps {
             _ => None,
         }
     }
+    fn abandon(&self, why: &str) {
+        println!("error: the scheduler stopped: {why}. A pass is still waiting, so the process ends now and its replicas are left as they are");
+        std::process::exit(1);
+    }
     fn report(&self, line: &str) {
         println!("{line}");
     }
@@ -1478,6 +1495,8 @@ pub(crate) mod tests {
         pub revoked: Vec<(String, Value)>,
         /// `scheduler.preclaim`: the reply body. Unset, the server does not offer the op.
         pub preclaim: Option<Value>,
+        /// How long `scheduler.pending` takes to answer.
+        pub stall: Option<std::time::Duration>,
     }
 
     pub(super) struct Stub {
@@ -1495,6 +1514,10 @@ pub(crate) mod tests {
             &pki.trust(),
             move |peer, head, body| {
                 let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let stall = st.lock().unwrap().stall;
+                if let Some(d) = stall.filter(|_| head.op == "scheduler.pending") {
+                    std::thread::sleep(d);
+                }
                 let mut g = st.lock().unwrap();
                 g.calls.push((head.op.clone(), req.clone()));
                 let reply = |s: u16, v: Value| (s, v.to_string().into_bytes());
@@ -4593,6 +4616,13 @@ pub(crate) mod tests {
         };
         let spec = crate::deploy::Spec::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         let report = std::env::var_os(SCHEDULER_CHILD_REPORT);
+        if report.is_some() {
+            // A token run that does not end by itself ends here, so a failure never waits out the stop bound.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(60));
+                std::process::exit(3);
+            });
+        }
         let tune = |c: &mut WireConfig| {
             fast(c);
             if report.is_some() {
@@ -4793,7 +4823,11 @@ pub(crate) mod tests {
         Expires,
         Revoked,
         Unenrolled,
+        /// Revoked while a pass waits on a queue API that does not answer for [`STALL`].
+        RevokedMidPass,
     }
+
+    const STALL: Duration = Duration::from_secs(20);
 
     /// Run the scheduler process with no renewal and a renewal interval of [`LAPSED_RENEW_MS`], end its token as `over`
     /// says, and assert that it exits 1 within that interval naming `reason`. With `stopping`, each replica holds a
@@ -4863,9 +4897,13 @@ pub(crate) mod tests {
                 g.calls.iter().any(|(op, _)| op == "worker.drain")
             });
         }
+        if over == Over::RevokedMidPass {
+            r.stb.state.lock().unwrap().stall = Some(STALL);
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let over_at = match over {
             Over::Expires => expires_ms,
-            Over::Revoked => {
+            Over::Revoked | Over::RevokedMidPass => {
                 let at = now_ms();
                 authority.revoke(&token_id, "test").expect("revoked");
                 at
@@ -4894,6 +4932,11 @@ pub(crate) mod tests {
             took < LAPSED_RENEW_MS,
             "the scheduler took {took} ms to exit"
         );
+        assert_eq!(dbl.running().len(), 2, "the replicas are left");
+        // An abandoned pass ends the process before the child writes its report.
+        if over == Over::RevokedMidPass {
+            return;
+        }
         let out = std::fs::read_to_string(report).expect("the scheduler reported");
         assert!(
             out.contains(&format!(
@@ -4901,7 +4944,6 @@ pub(crate) mod tests {
             )),
             "{out}"
         );
-        assert_eq!(dbl.running().len(), 2, "the replicas are left: {out}");
     }
 
     #[test]
@@ -4918,6 +4960,11 @@ pub(crate) mod tests {
     #[test]
     fn a_scheduler_whose_enrollment_ended_exits_within_one_renewal_interval() {
         token_over("over-unenrolled", Over::Unenrolled, false, "not-enrolled");
+    }
+
+    #[test]
+    fn a_scheduler_in_a_pass_that_does_not_answer_still_exits_within_one_renewal_interval() {
+        token_over("over-stalled", Over::RevokedMidPass, false, "grant-revoked");
     }
 
     #[test]
