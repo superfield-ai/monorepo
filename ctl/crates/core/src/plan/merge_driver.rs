@@ -1318,9 +1318,10 @@ mod tests {
     #[test]
     fn a_pending_merge_survives_the_merge_driver_and_completion_drops_it() {
         let ancestor = feature_text("");
+        let marker = format!("format_version: '{}'", schema::PENDING_MERGE_FORMAT_MARKER);
         let pending = feature_text("pending_merge: 'abc'\n").replacen(
             &format!("format_version: {}", schema::PLAN_FORMAT_VERSION),
-            &format!("format_version: {}", schema::PENDING_MERGE_FORMAT_VERSION),
+            &marker,
             1,
         );
         let edited = feature_text("").replace("risk: 5", "risk: 6");
@@ -1330,6 +1331,7 @@ mod tests {
         let file = parse_feature_file(&merged).unwrap();
         assert_eq!(file.pending_merge.as_deref(), Some("abc"), "{merged}");
         assert_eq!(file.format_version, schema::PENDING_MERGE_FORMAT_VERSION);
+        assert!(merged.starts_with(&marker), "{merged}");
 
         let completed = feature_text("outcome: 'merged'\ncompleted_at: 100\n");
         let merged = merge_feature(&pending, &pending, &completed, &c)

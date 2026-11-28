@@ -1326,7 +1326,10 @@ fn adopt_merged_with_an_open_criterion_records_the_merge_and_leaves_it_not_compl
         yaml.contains(&format!("pending_merge: '{merged}'")),
         "{yaml}"
     );
-    assert!(yaml.contains("format_version: 7"), "{yaml}");
+    assert!(
+        yaml.starts_with("format_version: '7 upgrade forgectl past 0.23.0:"),
+        "{yaml}"
+    );
     assert!(!yaml.contains("outcome:"), "{yaml}");
     // No other file takes the newer version.
     assert!(feature_yaml(&store, "dependent").contains("format_version: 6"));
@@ -1596,5 +1599,184 @@ fn adopt_merged_pending_refuses_set_criteria_with_no_criterion() {
         out(&refused)
     );
     assert_still_pending(&repo, &store);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An empty `legacy-acceptance-criteria` group added by hand hides nothing:
+/// criteria are counted from items. Each gets an item that can be ticked.
+#[test]
+fn adopt_merged_keeps_criteria_open_under_an_empty_legacy_group() {
+    let (root, repo, store, _, _) = setup("empty-legacy");
+    let group = |id: &str| {
+        ok(
+            &repo,
+            &store,
+            &["add-checklist-group", "ext", id, "--title", "T"],
+        );
+    };
+    // A group of the feature's own first, so the criteria get no group.
+    group("extra");
+    set_two_criteria(&repo, &store);
+    group("legacy-acceptance-criteria");
+    let merged = merge_ext(&repo);
+
+    let said = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    assert!(said.contains("ext is not complete"), "{said}");
+    assert!(
+        said.contains("legacy-1") && said.contains("legacy-2"),
+        "{said}"
+    );
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("0/2 complete"), "{shown}");
+    tick(&repo, &store, "legacy-1");
+    assert_still_pending_on(&repo, &store, "legacy-2");
+    let last = tick(&repo, &store, "legacy-2");
+    assert!(last.contains("ext is merged at"), "{last}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn assert_still_pending_on(repo: &Path, store: &Path, item: &str) {
+    let shown = ok(repo, store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+    assert!(
+        shown.contains(&format!("open: legacy-acceptance-criteria/{item})")),
+        "{shown}"
+    );
+}
+
+/// `adopt-merged` with the sidecar write after its plan commit failing.
+fn adopt_with_a_failed_sidecar_write(repo: &Path, store: &Path, args: &[&str]) {
+    let mut cmd = crate::support::forgectl();
+    let failed = cmd
+        .current_dir(repo)
+        .arg("--db")
+        .arg(store)
+        .args(["adopt-merged", "ext"])
+        .args(args)
+        .env("FORGECTL_TEST_FAIL_SIDECAR_AFTER_COMMIT", "1")
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", out(&failed));
+    assert!(out(&failed).contains("injected fault"), "{}", out(&failed));
+}
+
+/// A waiting feature's CI exit code and replaced commit live only in the local
+/// cache. A cache write that fails after the plan commit is repaired by the
+/// next command.
+#[test]
+fn a_failed_sidecar_write_keeps_a_waiting_features_ci_exit_and_replaced_commit() {
+    let (root, repo, store, merged) = setup_with_criteria("pending-sidecar");
+
+    adopt_with_a_failed_sidecar_write(&repo, &store, &["--commit", &merged, "--ci-exit", "3"]);
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+    assert!(
+        shown.contains(&format!("external CI exit 3 (advisory) at {merged}")),
+        "{shown}"
+    );
+
+    let later = trunk_commit(&repo, "later");
+    adopt_with_a_failed_sidecar_write(&repo, &store, &["--commit", &later, "--replace", &merged]);
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(
+        shown.contains(&format!("Superseded merge commits: {merged}")),
+        "{shown}"
+    );
+    assert!(
+        !forge_core::plan::sidecar::derived_path(&store)
+            .with_file_name("repair.json")
+            .exists(),
+        "the repair record is spent"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A stale queue entry that `queue-reconcile` drops stays dropped.
+#[test]
+fn queue_reconcile_saves_the_removal_of_a_waiting_features_entry() {
+    let (root, repo, store, merged) = setup_with_criteria("stale-entry");
+    ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    ok(&repo, &store, &["queue-add", "ext"]);
+    let local = forge_core::plan::sidecar::local_path(&store);
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap()
+    };
+    let mut state = read();
+    state["merge_queue"][0]["speculative_commit"] = serde_json::json!(merged);
+    std::fs::write(&local, serde_json::to_string(&state).unwrap()).unwrap();
+
+    let said = ok(&repo, &store, &["queue-reconcile"]);
+    assert!(said.contains("Removed 1 stale queue entry"), "{said}");
+    assert_eq!(read()["merge_queue"], serde_json::json!([]), "{said}");
+    let shown = ok(&repo, &store, &["show-feature", "ext"]);
+    assert!(shown.contains("Status: merged-pending-criteria"), "{shown}");
+    let again = ok(&repo, &store, &["queue-reconcile"]);
+    assert!(again.contains("No queued features to reconcile"), "{again}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A waiting feature dropped as wontfix comes back waiting, and `reopen` says
+/// so.
+#[test]
+fn reopen_returns_a_dropped_waiting_feature_to_waiting_and_says_so() {
+    let (root, repo, store, merged) = setup_with_criteria("reopen-waiting");
+    ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+    ok(&repo, &store, &["set-status", "ext", "wontfix"]);
+    assert_eq!(feature_yaml(&store, "ext"), "", "it is archived");
+
+    let said = ok(&repo, &store, &["reopen", "ext"]);
+    assert!(
+        said.contains("ext is back in the active set as merged-pending-criteria"),
+        "{said}"
+    );
+    assert!(!said.contains("as proposed"), "{said}");
+    assert!(said.contains("legacy-1"), "{said}");
+    assert_still_pending(&repo, &store);
+    tick(&repo, &store, "legacy-1");
+    let last = tick(&repo, &store, "legacy-2");
+    assert!(last.contains("ext is merged at"), "{last}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A feature completed by a tick long after its merge is dated by the tick,
+/// not by the merge commit.
+#[test]
+fn a_late_completion_records_its_own_date() {
+    let (root, repo, store, _, _) = setup("late-date");
+    set_two_criteria(&repo, &store);
+    let o = Command::new("git")
+        .current_dir(&repo)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["commit", "-q", "--allow-empty", "-m", "merge: ext"])
+        .env("GIT_COMMITTER_DATE", "2020-03-04T05:06:07Z")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let merged = git(&repo, &["rev-parse", "HEAD"]);
+    // The branch is not there: the commit is adopted on its own.
+    ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
+
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = now();
+    tick(&repo, &store, "legacy-1");
+    tick(&repo, &store, "legacy-2");
+    let archived = git(&store, &["ls-files", "archive"]);
+    assert!(!archived.contains("archive/2020/"), "{archived}");
+    let text = std::fs::read_to_string(store.join(archived.lines().next().unwrap())).unwrap();
+    let at: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("completed_at: "))
+        .expect(&text)
+        .parse()
+        .unwrap();
+    assert!((before..=now()).contains(&at), "{at} {text}");
+    assert!(!text.contains("completion_guessed: true"), "{text}");
     let _ = std::fs::remove_dir_all(root);
 }
