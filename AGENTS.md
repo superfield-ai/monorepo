@@ -37,7 +37,7 @@ bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh <mode>
 ```
 
 - Use `scripts/ci-image-hand-run.sh` for every run in the image, such as `bash scripts/ci-image-hand-run.sh cargo test -p ccsd-core --test rotation_pg_process`. See "Running the gates in the CI image by hand" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
-- Register the build dir before your first run: `d="$HOME/tmp/monorepo-ci-user/$(basename "$PWD")"; mkdir -p "$d"; forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
+- Register the build dir before your first run: `d="$HOME/tmp/monorepo-ci-user/$(basename "$PWD")"; mkdir -p "$d"; forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. For a feature with open criteria `adopt-merged` keeps the dir until the last item is ticked, so do not release it before that. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.

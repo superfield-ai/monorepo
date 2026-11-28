@@ -5,11 +5,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::db::Database;
 use crate::plan::paths;
 use crate::plan::sidecar::{
     derived_path, derived_rule, publish, read_json, DerivedFeature, DerivedState, Unparseable,
 };
+
+/// What `repair.json` holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RepairRecord {
+    /// The derived entry each bound feature was to get.
+    features: BTreeMap<String, DerivedFeature>,
+    /// For a bound feature left waiting on its checklist, the merge commit its
+    /// plan file was to record: the proof that the plan commit landed.
+    #[serde(default)]
+    pending: BTreeMap<String, String>,
+}
 
 /// Where a bound save leaves the derived entries it is about to hold back
 /// until its plan commit has landed.
@@ -25,24 +38,27 @@ pub fn record_repair(
     db: &Database,
     bound: &[BTreeSet<(String, String)>],
 ) -> Result<(), String> {
-    let mut features = BTreeMap::new();
+    let mut record = RepairRecord::default();
     for (kind, id) in bound.iter().flatten() {
         if kind != "features" {
             continue;
         }
         if let Some(feature) = db.features.get(id) {
             let entry = DerivedFeature::from_feature(feature);
-            if entry != DerivedFeature::default() {
-                features.insert(id.clone(), entry);
+            if let Some(sha) = &feature.pending_merge {
+                record.pending.insert(id.clone(), sha.clone());
+                record.features.insert(id.clone(), entry);
+            } else if entry != DerivedFeature::default() {
+                record.features.insert(id.clone(), entry);
             }
         }
     }
     let path = repair_path(store);
-    if features.is_empty() {
+    if record.features.is_empty() {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    let text = serde_json::to_string_pretty(&DerivedState { features })
+    let text = serde_json::to_string_pretty(&record)
         .map_err(|e| format!("could not render {}: {e}", path.display()))?;
     let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
     if let Some(dir) = path.parent() {
@@ -67,9 +83,10 @@ pub fn discard_repair(store: &Path) {
 ///
 /// A repair record names the derived entries (the cached merge commit above
 /// all) a bound save meant to write once its commit landed. One still on disk
-/// means that write did not finish. An entry is restored only for a feature
-/// the plan now holds as archived, which is what the landed commit did, and
-/// only where the cache has no merge commit. The restored entry is written
+/// means that write did not finish. An entry is restored only where the plan
+/// shows that the commit landed: a feature now archived, where the cache has no
+/// merge commit, or a feature waiting on its checklist at the recorded commit,
+/// whose entry holds the CI exit and the replaced commits. The restored entry is written
 /// under the store's write lock and the record removed. Where the lock or the
 /// write is not available, the entries are still applied in memory and the
 /// record is kept for the next command.
@@ -84,20 +101,22 @@ pub(super) fn restore_interrupted_save(
         return;
     }
     let guard = crate::plan::lock::hold(store).ok();
-    let Ok(record) = read_json::<DerivedState>(&path) else {
+    let Ok(record) = read_json::<RepairRecord>(&path) else {
         return;
     };
     let mut repaired = derived.clone();
     for (id, entry) in record.features {
-        let landed = db
-            .features
-            .get(&id)
-            .is_some_and(|feature| feature.archived_at.is_some());
+        let Some(feature) = db.features.get(&id) else {
+            continue;
+        };
         let cached = repaired
             .features
             .get(&id)
             .is_some_and(|have| have.merge_commit.is_some());
-        if landed && !cached && entry.merge_commit.is_some() {
+        let completed = feature.archived_at.is_some() && !cached && entry.merge_commit.is_some();
+        let waiting = feature.pending_merge.is_some()
+            && feature.pending_merge.as_ref() == record.pending.get(&id);
+        if completed || waiting {
             repaired.features.insert(id, entry);
         }
     }

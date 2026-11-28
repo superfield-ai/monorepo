@@ -319,12 +319,21 @@ pub(super) fn execute(
 
         Commands::Reopen { id } => match db.reopen_feature(&id) {
             Ok(()) => {
-                println!(
-                    "{} is back in the active set as proposed. Its file leaves the \
-                     archive when this command saves, and its group follows it out if \
-                     that was the last open thing in it.",
-                    id
-                );
+                // Dropped while its merge waited on the checklist: it is back
+                // waiting, or complete if nothing is open any more.
+                match db.features.get(&id).map(|f| f.status) {
+                    Some(status @ FeatureStatus::MergedPendingCriteria) => {
+                        println!("{id} is back in the active set as {status}, as before.");
+                        report_open_items(db, &id);
+                    }
+                    Some(FeatureStatus::Merged) => announce_completion(db, &id, now),
+                    _ => println!(
+                        "{} is back in the active set as proposed. Its file leaves the \
+                         archive when this command saves, and its group follows it out if \
+                         that was the last open thing in it.",
+                        id
+                    ),
+                }
                 CommandOutcome::changed()
             }
             Err(why) => {
@@ -1040,7 +1049,7 @@ pub(super) fn execute(
         } => match db.get_feature_mut(&feature_id) {
             Some(f) => {
                 let caller = caller_of(agent).to_string();
-                let pending = f.pending_merge.is_some();
+                let pending = f.status == FeatureStatus::MergedPendingCriteria;
                 match f.complete_checklist_item(&group_id, &item_id, &caller, now, evidence) {
                     Ok(()) => {
                         println!(
@@ -1174,9 +1183,14 @@ fn settle_pending_merge(db: &mut Database, id: &str, now: u64) {
         return;
     };
     forge_core::recompute_status(f, now);
-    if report_open_items(db, id) {
-        return;
+    if !report_open_items(db, id) {
+        announce_completion(db, id, now);
     }
+}
+
+/// What follows the completion of a feature whose merge was recorded with
+/// items open.
+fn announce_completion(db: &mut Database, id: &str, now: u64) {
     let Some(f) = db.features.get_mut(id) else {
         return;
     };

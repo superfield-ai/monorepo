@@ -185,7 +185,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
         }
         eprintln!(
             "ccsd: store {} is {:?} (unclean shutdown: {}, latch newer: {}, latch unreadable: {}); \
-             a responder must send ConfirmReconcile",
+             a responder must run ccsd-ctl reconcile confirm",
             s.dir.display(),
             report.state,
             report.unclean_shutdown,

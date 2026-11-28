@@ -154,7 +154,9 @@ impl Database {
             .features
             .iter()
             .filter(|(_, f)| {
-                !f.status.is_done() && dag::claim_state(f, now).holder() == Some(caller)
+                // A merged feature waiting on its checklist has nothing to
+                // build, so a claim on it by name is not renewed here.
+                f.status.awaits_work() && dag::claim_state(f, now).holder() == Some(caller)
             })
             .map(|(id, _)| id.clone())
             .collect();
