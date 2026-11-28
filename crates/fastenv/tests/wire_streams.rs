@@ -996,9 +996,10 @@ fn wire_streams_stranger_helper() {
     std::fs::rename(&tmp, &pid_file).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(60);
+    // The daemon writes the tokens before it binds the socket, and `ready` after.
     let token = loop {
         if let Ok(t) = std::fs::read_to_string(tokens.join(STRANGER)) {
-            if !t.trim().is_empty() {
+            if !t.trim().is_empty() && tokens.join("ready").exists() {
                 break t.trim().to_owned();
             }
         }
