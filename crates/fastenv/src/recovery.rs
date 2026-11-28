@@ -34,6 +34,10 @@
 //     `inc-<uuid>` is reported and left alone.
 //   - Any probe error leaves the incarnation `Uncertain`. Nothing is signalled
 //     on a doubt.
+//
+// A restart decides once. What it leaves live, the server decides again later
+// with [`reconcile_incarnation`], so an adopted process that exits, or an
+// `Uncertain` one whose cgroup empties, is recorded as ended.
 
 use std::fs::File;
 use std::io;
@@ -330,14 +334,29 @@ pub fn reconcile_as(
     }
     let mut report = Report::default();
     for inc in journal.live_incarnations() {
-        if let Err(e) = reconcile_one(journal, probe, jobs, &inc, &mut report) {
-            // A doubt is never resolved by acting. Leave it uncertain.
-            let why = format!("recovery could not decide: {e}");
-            hold_uncertain(journal, &inc, &why, &mut report)?;
-        }
+        reconcile_incarnation(journal, probe, jobs, &inc, &mut report)?;
     }
     sweep_cgroups(journal, probe, &mut report)?;
     Ok(report)
+}
+
+/// The decision [`reconcile_as`] takes for one live incarnation, added to `report`. The server runs
+/// it again, after the restart, on an incarnation the restart left live: a job never reads `Running`
+/// once its process is gone, and an `Uncertain` one is finished once its cgroup reads empty (feature
+/// `fastenv-job-state-after-server-death`). It is never run on an incarnation this daemon launched.
+pub fn reconcile_incarnation(
+    journal: &Journal,
+    probe: &dyn ProcessProbe,
+    jobs: JobsAtRestart,
+    inc: &IncarnationView,
+    report: &mut Report,
+) -> Result<(), RecoveryError> {
+    if let Err(e) = reconcile_one(journal, probe, jobs, inc, report) {
+        // A doubt is never resolved by acting. Leave it uncertain.
+        let why = format!("recovery could not decide: {e}");
+        hold_uncertain(journal, inc, &why, report)?;
+    }
+    Ok(())
 }
 
 fn hold_uncertain(
