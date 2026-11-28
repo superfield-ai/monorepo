@@ -260,8 +260,29 @@ fn sweep_replicas(
     }
 }
 
-/// `melt deploy stop` on a native spec. The code is 0 when nothing the spec started runs, and 1 when a process
-/// could not be proven stopped, with one `could not stop:` line for each.
+#[cfg(test)]
+thread_local! {
+    /// The debug pause of the drain: a stop on this thread, once it has written the stop request, creates
+    /// `<path>.paused` and waits for `<path>`.
+    pub(super) static TEST_DRAIN_PAUSE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn drain_pause() {
+    let Some(go) = TEST_DRAIN_PAUSE.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    fs::write(go.with_extension("paused"), "").expect("the pause is marked");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !go.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `melt deploy stop` on a native spec. The code is 0 when nothing the spec started that this job token sees runs, and
+/// 1 when a process could not be proven stopped, with one `could not stop:` line for each. A `not checked:` line names
+/// what the token cannot see.
 pub fn stop(spec: &Spec) -> Result<Report, String> {
     let deployment = spec
         .fastenv
@@ -289,6 +310,8 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
             bound = bound.max(replica_stop_bound(&scale));
         }
     }
+    #[cfg(test)]
+    drain_pause();
     // Held to the end, so no scheduler starts replicas while the rest of the spec stops.
     let scheduler = wait_gone(spec, SCHEDULER_LOCK, bound + SCHEDULER_MARGIN)?;
     if scheduler.is_none() {
@@ -339,6 +362,14 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
         }
     }
 
+    // What this stop's token cannot see. A spec with a snapshot may run a backup worker, under its own principal.
+    let unchecked = spec.snapshot.as_ref().map(|snap| {
+        format!(
+            "not checked: melt deploy backup-worker: its tool jobs ({}) run under that worker's own provider principal, which this job token cannot see. One that a killed worker left runs until a backup worker starts under that principal, or until its time limit",
+            snap.tool_name()
+        )
+    });
+
     // Last: the services above dial these brokers until they are gone.
     match crate::deploy::pg_rotation::stop(spec) {
         Ok(l) => out.lines.extend(l),
@@ -347,9 +378,15 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
 
     let code = if out.left.is_empty() { 0 } else { 1 };
     if out.left.is_empty() {
+        let what = if unchecked.is_some() {
+            "no process that this stop could check runs"
+        } else {
+            "no process of the spec runs"
+        };
         out.lines
-            .push("no process of the spec runs. Volumes, secrets and records stay".into());
+            .push(format!("{what}. Volumes, secrets and records stay"));
     }
+    out.lines.extend(unchecked);
     out.lines
         .extend(out.left.iter().map(|l| format!("could not stop: {l}")));
     Ok(Report {

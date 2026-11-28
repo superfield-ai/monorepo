@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{chown, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -3196,8 +3197,70 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
     out
 }
 
-/// `melt deploy <spec>`.
+/// The hold on `<root>/deploy.lock` that keeps a `melt deploy` and a `melt deploy stop` of one runtime root apart
+/// (`docs/design/deploy.md`, "Stopping a deployment"). A deploy holds it shared, a stop alone. It is not the lock of
+/// [`pg_rotation::lock_state`], which a stop leaves free through the drain so a dead broker is still started again.
+/// The descriptor is close-on-exec, and dropping the hold unlocks it.
+struct DeployLock(fs::File);
+
+impl DeployLock {
+    fn flock(spec: &Spec, how: libc::c_int) -> Result<Option<DeployLock>, String> {
+        let path = spec.root.join("deploy.lock");
+        let fail = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+        fs::create_dir_all(&spec.root).map_err(fail)?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(fail)?;
+        loop {
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
+                return Ok(Some(DeployLock(f)));
+            }
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => return Ok(None),
+                _ => return Err(fail(e)),
+            }
+        }
+    }
+
+    /// A deploy's hold. `None` while a stop runs: the deploy is refused and never waits to start what the stop ended.
+    fn deploying(spec: &Spec) -> Result<Option<DeployLock>, String> {
+        Self::flock(spec, libc::LOCK_SH | libc::LOCK_NB)
+    }
+
+    /// A stop's hold. It waits for every deploy that runs.
+    fn stopping(spec: &Spec) -> Result<Option<DeployLock>, String> {
+        Self::flock(spec, libc::LOCK_EX)
+    }
+}
+
+impl Drop for DeployLock {
+    fn drop(&mut self) {
+        // SAFETY: flock on the descriptor this value owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// `melt deploy <spec>`. It is refused, with nothing changed, while a `melt deploy stop` of the runtime root runs.
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
+    let Some(_deploying) = DeployLock::deploying(spec)? else {
+        return Ok(Report {
+            code: 2,
+            lines: vec![
+                format!(
+                    "refused: melt deploy stop is running on this runtime root and holds {}. Run melt deploy again once it has returned",
+                    spec.root.join("deploy.lock").display()
+                ),
+                "nothing was changed".into(),
+            ],
+        });
+    };
     if spec.provider.is_some() {
         return crate::native_deploy::deploy(spec);
     }
@@ -3467,7 +3530,9 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 
 /// `melt deploy stop <spec>`: end what the spec started. Volumes, secrets, and records stay. The code is 1 when a
 /// process could not be ended. The native provider's stop is [`crate::native_deploy::stop`].
+/// It holds the runtime root's deploy lock until it returns.
 pub fn stop(spec: &Spec) -> Result<Report, String> {
+    let _stopping = DeployLock::stopping(spec)?;
     if spec.provider.is_some() {
         return crate::native_deploy::stop(spec);
     }
