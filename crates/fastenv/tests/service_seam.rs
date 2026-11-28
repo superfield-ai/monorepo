@@ -365,7 +365,8 @@ fn grant_host_a_task_over_each_limit_is_stopped_and_says_why() {
         ("cpu-time", "while :; do :; done", json!({"cpu_seconds": 1})),
         (
             "memory",
-            "head -c 400000000 /dev/zero | tail -c 1",
+            // One 400 MB buffer, every page written. `head | tail -c 1` holds one byte.
+            "dd if=/dev/zero of=/dev/null bs=400M count=1",
             json!({"memory_bytes": 32u64 << 20}),
         ),
         (
