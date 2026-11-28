@@ -4033,23 +4033,73 @@ mod tests {
     }
 
     /// A job that keeps printing into a full spool while a reader publishes after
-    /// every read: the public stream stays inside its bound.
+    /// every read: publication holds back the end of an open capture, so the
+    /// losses there share one marker and the first output stays.
     #[test]
-    fn markers_published_one_by_one_stay_inside_the_public_bound() {
+    fn a_reader_that_publishes_after_every_loss_gets_one_marker_and_the_first_output() {
         let f = Fx::new();
+        // One segment holds the whole bound, so publication frees no room.
         let mut s = settings();
-        s.max_public_bytes = s.max_raw_bytes + s.max_segment_bytes;
-        let bound = s.max_public_bytes + s.max_segment_bytes;
+        s.max_segment_bytes = 4096;
         let (p, _) = f.open_with(s);
         let id = inc(1);
         p.open_capture(&id, Monitoring::Declared).expect("open");
-        p.append(&id, &[b'a'; 1024]).expect("fill");
+        let out: String = (0..200).map(|i| format!("line {i:04}\n")).collect();
+        p.append(&id, out.as_bytes()).expect("fill");
+        let mut markers = p.publish(&id).expect("publish").gap_markers;
         for _ in 0..200 {
-            p.record_gap(&id, CaptureGap::SpoolFull, 1).expect("a loss");
-            p.publish(&id).expect("publish");
-            let c = p.capture(&id).expect("a capture");
-            assert!(c.retained_public_bytes <= bound, "{c:?}");
+            p.append(&id, &[b'z'; 64]).expect("a loss");
+            markers += p.publish(&id).expect("publish").gap_markers;
         }
+        p.close_capture(&id).expect("close");
+        markers += p.publish(&id).expect("publish the rest").gap_markers;
+        assert_eq!(markers, 1);
+        let text = public_text(&p, &id);
+        assert!(text.starts_with("line 0000\n"), "{text:?}");
+        let (kept, lost) = kept_and_lost(&text);
+        assert_eq!(kept.len() as u64 + lost, out.len() as u64 + 200 * 64);
+    }
+
+    /// A reader that comes after the end publishes a large backlog at once.
+    #[test]
+    fn a_backlog_over_the_record_bound_is_published_as_it_was_printed() {
+        let f = Fx::new();
+        let mut s = Settings::new(NODE);
+        s.max_raw_bytes = 256 * 1024;
+        s.max_public_bytes = s.max_raw_bytes + s.max_segment_bytes;
+        s.max_record_bytes = 4096;
+        let config = DomainConfig {
+            capacity: Resources {
+                log_bytes: 1 << 24,
+                ..capacity()
+            },
+            control_plane: small(),
+            headroom: small(),
+        };
+        let ledger = Ledger::open(&f.dir.join("admission-big"), config).expect("a ledger");
+        ledger
+            .add_grant(DOMAIN, NODE, config.work_budget().expect("a budget"))
+            .expect("the grant");
+        let (p, _) = Pipeline::open(
+            &f.dir.join("logs-big"),
+            Arc::new(ledger),
+            Arc::clone(&f.clock) as Arc<dyn Clock>,
+            redactor(),
+            s,
+        )
+        .expect("open the pipeline");
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        let out: String = (0..25_000).map(|i| format!("line {i:05}\n")).collect();
+        p.pump(&id, &mut out.as_bytes()).expect("pump");
+        while {
+            let done = p.publish(&id).expect("publish");
+            done.through_raw > done.from_raw
+        } {}
+        let (kept, lost) = kept_and_lost(&public_text(&p, &id));
+        assert!(kept.len() > 256 * 1024 - 11, "{}", kept.len());
+        assert_eq!(kept, out[..kept.len()]);
+        assert_eq!(kept.len() as u64 + lost, out.len() as u64);
     }
 
     #[test]

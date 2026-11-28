@@ -1363,15 +1363,20 @@ launcher itself writes to stdout or stderr is in the same stream.
 - A `logs` stream ends `closed` only when the capture is closed, every captured byte and loss marker is published
   and read, and every queued frame has been handed to the reader's socket. Its deadline still bounds the stream.
 - The cut also moves back to the start of any registered secret it would split within one read.
-- `spool-full` losses at one position that are published together share one marker with their summed count. The
-  default `max_public_bytes` is `max_raw_bytes` plus one 64 KiB segment, which leaves room for markers and for
-  what redaction adds. A smaller `max_public_bytes` set by the operator prunes the oldest output.
+- A publication of more than 64 KiB is scrubbed in pieces of at most 64 KiB, cut at line ends or white space, with
+  private key blocks removed first. Before, the pattern scrub replaced the whole publication with one `[redacted]`.
+  A run of more than 64 KiB with no white space is still replaced whole.
+- `spool-full` losses at one position that are published together share one marker with their summed count.
+  Publication holds back the end of an open capture, so the losses of a job that stays at its bound are published
+  together. The default `max_public_bytes` is `max_raw_bytes` plus one 64 KiB segment, which leaves room for markers
+  and for what redaction adds. A smaller `max_public_bytes` set by the operator prunes the oldest output.
 
 Not claimed: a secret split across two reads at the spool bound can leave its first part in the output, where no
-registered fingerprint matches it. Output past the bound that a reader's own publications made room for is captured,
-and the public stream's bound then prunes the oldest published segment. The same holds for the markers of a job that
-stays at its bound while a reader publishes many times. A reader that names a pruned position gets a `public-pruned`
-gap. A reader that names none starts at the earliest retained position.
+registered fingerprint matches it. `serve` registers no secret, so only the pattern scrub applies there, and a token
+cut at the spool bound inside a long line, or a name and its value split between two 64 KiB pieces, may not match
+it. Output past the bound that a reader's own publications made room for is captured, and the public stream's bound
+then prunes the oldest published segment. A reader that names a pruned position gets a `public-pruned` gap. A reader
+that names none starts at the earliest retained position.
 
 What ran, on this host with the installed launcher (`FASTENV_HOST_GRANT=1`, real `fastenv serve`, a pinned
 one-layer `/bin/sh` image from the registry stand-in), in `tests/ns_job_output_capture.rs`:
