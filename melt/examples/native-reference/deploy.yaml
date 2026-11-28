@@ -7,7 +7,8 @@
 # are placeholders as well: `melt image build --points-from` needs only a spec that parses, and the test pins the
 # digests it builds.
 #
-# Two phases, as "Operator order for a new host" in deploy.md orders them. `melt deploy` provisions each
+# Two phases, as "Operator order for a new host" in deploy.md orders them. Before the first, the operator imports the
+# Postgres admin password into CCSD and applies the policy. `melt deploy` provisions each
 # `pg_rotation` entry before it touches any workload, so Postgres must run first. The test deploys the `initdb` job
 # and the `postgres` service of this file alone (its `database.yaml` form), starts the administrator's broker, then
 # deploys this whole file. The second deploy keeps both, because their specs are the same.
@@ -25,6 +26,10 @@ runtime:
 jobs:
   # Postgres from the upstream image the Melt tests pin (`melt_runtime::testpg::IMAGE`), imported into the node
   # registry. The image has no passwd entry for the job's uid, so the shell makes one for libnss_wrapper.
+  # Postgres is locked down as for production (deploy.md, "The one password file left" and "Operator order for a new
+  # host"): `initdb` requires SCRAM-SHA-256 of every login, and gets only CCSD's verifier of the admin password, set in
+  # its environment when it activates. The shell drops the variable and pipes the verifier to initdb, which stores it
+  # as the password. No spec, file or log holds the password.
   - name: initdb
     image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
     entrypoint:
@@ -32,13 +37,16 @@ jobs:
       - -c
       - >-
         set -eu;
+        v="$MELT_PG_ADMIN_VERIFIER"; unset MELT_PG_ADMIN_VERIFIER;
         printf 'pg:x:%s:%s::/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" > /tmp/passwd;
         printf 'pg:x:%s:\n' "$(id -g)" > /tmp/group;
         export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libnss_wrapper.so NSS_WRAPPER_PASSWD=/tmp/passwd NSS_WRAPPER_GROUP=/tmp/group;
-        exec /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/data -U app_admin -E UTF8 --locale=C --auth=trust --no-sync
+        printf %s "$v" | /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/data -U app_admin -E UTF8 --locale=C
+        --auth=scram-sha-256 --pwfile=/dev/stdin --no-sync
     profile: native-service
     volumes: {pgdata: /var/lib/postgresql/data}
     run_once: true
+    scram_verifier: {ccsd_socket: /native-reference-root/ccsd.sock, path: /melt/db/postgres}
     timeout_secs: 240
     limits: {memory_mb: 512, pids: 128, cpu_millis: 1000, disk_mb: 2048}
   # The queue schema and its grants, as the administrator, through the administrator's own broker.

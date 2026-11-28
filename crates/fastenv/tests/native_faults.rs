@@ -8,7 +8,11 @@
 //! launches a real held job, the effect counted), a reply is lost after the server journaled it, and a
 //! lower event retention makes an old cursor an explicit gap. The catalog's faults-using cases then run
 //! against the same harness and must reach their bodies, never `not covered` for want of fault control.
-//! Where the host does not allow a throwaway server, each test prints `not run:` with the refusal.
+//! Where the host does not allow a throwaway server, each of these tests prints `not run:` with its name
+//! and the missing prerequisite, and fails instead under `FASTENV_HOST_GRANT=1`
+//! (`support/native_start.rs`). The CI lane never starts them (`ci/not-run-in-ci.tsv`). One test needs no
+//! grant and runs everywhere: it runs all the others against a launcher that does not exist, and fails on
+//! any that returns without that line or has no row in the list.
 //!
 //! The Native provider declares no adoption (owner decision of 6 November 2026, feature
 //! `fastenv-native-jobs-end-with-server`): every faults-using case passes, the four restart cases by
@@ -1011,4 +1015,67 @@ fn defeat_a_provider_that_declares_no_adoption_but_leaves_a_process_fails_the_in
             && reason.contains("host io pressure at the failure")),
         "a process left behind fails the case, naming the io pressure: {out:?}"
     );
+}
+
+// ---- the check that no test here returns early without saying so -------------------------------
+
+const SELF_CHECK: &str =
+    "a_native_faults_test_whose_server_cannot_start_says_not_run_and_is_declared";
+
+/// What breaks the rule for `names`: a test with no `not run:` line of its own in `said`, or with no
+/// row in the not-run `list`.
+fn silent_or_undeclared(names: &[&str], said: &str, list: &str) -> Vec<String> {
+    let mut broken = Vec::new();
+    for name in names {
+        let line = format!("not run: {name}: ");
+        if !said.lines().any(|l| l.starts_with(&line)) {
+            broken.push(format!("{name} reported without printing `{line}`"));
+        }
+        let row = format!("crates/fastenv/tests/native_faults.rs::{name}\t");
+        if !list.lines().any(|l| l.starts_with(&row)) {
+            broken.push(format!("{name} has no row in ci/not-run-in-ci.tsv"));
+        }
+    }
+    broken
+}
+
+/// Every other test of this file needs a throwaway server. This binary runs them all again with a
+/// launcher that does not exist, so no server starts on any host, a grant host included.
+#[test]
+fn a_native_faults_test_whose_server_cannot_start_says_not_run_and_is_declared() {
+    let exe = std::env::current_exe().expect("this test binary");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&exe)
+            .args(args)
+            .env_remove("FASTENV_HOST_GRANT")
+            .env("FASTENV_THROWAWAY_NS", "/nonexistent/fastenv-ns")
+            .output()
+            .expect("run this test binary");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{args:?}: {stdout}\n{said}");
+        (stdout, said)
+    };
+    let (listed, _) = run(&["--list", "--format", "terse"]);
+    let names: Vec<&str> = listed
+        .lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .filter(|n| *n != SELF_CHECK)
+        .collect();
+    assert!(
+        !names.is_empty() && listed.contains(SELF_CHECK),
+        "the listing: {listed}"
+    );
+    let (ran, said) = run(&["--exact", "--skip", SELF_CHECK]);
+    assert!(
+        ran.contains(&format!("{} passed; 0 failed; 0 ignored", names.len())),
+        "not every listed test ran: {ran}"
+    );
+    let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/not-run-in-ci.tsv");
+    let list = std::fs::read_to_string(&list).expect("ci/not-run-in-ci.tsv");
+    let broken = silent_or_undeclared(&names, &said, &list);
+    assert!(broken.is_empty(), "{broken:#?}\n{said}");
+    // The defeat: a test that says nothing and has no row is caught on both counts.
+    let silent = silent_or_undeclared(&["a_silent_test"], &said, &list);
+    assert_eq!(silent.len(), 2, "{silent:?}");
 }
