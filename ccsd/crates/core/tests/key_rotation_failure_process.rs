@@ -764,12 +764,14 @@ fn rotate_receipt_key(defeat: bool) -> (Stale, Vec<String>) {
         assert_ne!(a.grant_code(), 22, "the new key did not lift the denial");
         // Only the pin set changed: same store, incarnation, KEK, value.
         assert_eq!(others(&a), before, "another authority changed");
+        a.settle_audit(SEED_A2, KEY_A2);
         assert!(a.serves(PW_A));
         // The other shard is the same process with the same key and serves.
         assert!(b.alive());
         assert_eq!(b.pid(), b_pid);
         b.grant_code();
         b.receipt_head(SEED_B, KEY_B);
+        b.settle_audit(SEED_B, KEY_B);
         assert!(b.serves(PW_B));
         // B never honored A's keys, old or new.
         let m = b.call(b.head_receipt(SEED_A2, KEY_A2));
@@ -1042,6 +1044,7 @@ fn the_audit_key_rotates_while_core_runs_and_a_kill_leaves_a_verifiable_journal(
     a.receipt_head(SEED_A1, KEY_A1);
     // Only the audit key changed: the store, KEK, workload key and value.
     assert_eq!(others(&a), before);
+    a.settle_audit(SEED_A1, KEY_A1);
     assert!(signs(&a, key_a) && a.serves(PW_A));
     // The other shard never moved.
     assert!(b.alive() && b.pid() == b_pid && b.epochs() == b_epochs && b.serves(PW_B));
