@@ -2523,3 +2523,96 @@ fn authorize_db_connection_owes_the_record_of_a_replaced_seal_service() {
         rt.authorize_db_connection(BROKER, session, c, live).err()
     });
 }
+
+// ---- a new connection's late answer is asked again, nothing else is ------
+
+/// An authority whose connect answers are scripted. Past the script it
+/// repeats the last answer. It records each call's connection ID.
+struct ConnectScript {
+    answers: Vec<Declined>,
+    asked: std::sync::Mutex<Vec<[u8; 16]>>,
+}
+
+impl Authority for ConnectScript {
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(c.connection_id);
+        Err(self.answers[(asked.len() - 1).min(self.answers.len() - 1)])
+    }
+
+    fn reauthorize(&self, _: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
+        unreachable!("nothing was granted")
+    }
+
+    fn end(&self, _: [u8; 32]) {
+        unreachable!("nothing was granted")
+    }
+}
+
+/// What the workload is told, and the calls core got, when core answers a
+/// new connection with `answers`.
+fn refused_after(answers: &[Declined]) -> (String, Vec<[u8; 16]>) {
+    let e = env();
+    let authority = Arc::new(ConnectScript {
+        answers: answers.to_vec(),
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let broker = {
+        let _g = tokio_rt.enter();
+        let a: Arc<dyn Authority> = authority.clone();
+        PgBroker::bind(e.broker_cfg(), a).unwrap()
+    };
+    let socket = broker.socket_path();
+    tokio_rt.spawn(broker.run());
+    let err = match Client::connect(&socket, &startup_params(&[])) {
+        Ok(_) => panic!("a connection core never granted"),
+        Err(e) => e,
+    };
+    let asked = authority.asked.lock().unwrap().clone();
+    (err, asked)
+}
+
+#[test]
+fn a_late_new_connection_is_refused_by_name_after_a_bounded_number_of_tries() {
+    let stale = crate::runtime::Refusal::StaleLiveness.code();
+    let (err, asked) = refused_after(&[Declined::Refused(stale)]);
+    assert!(err.contains(&format!("(refusal {stale})")), "{err}");
+    assert_eq!(asked.len(), 1 + CONNECT_LATE_RETRIES as usize);
+    let distinct: std::collections::BTreeSet<_> = asked.iter().collect();
+    assert_eq!(distinct.len(), asked.len(), "each try is a new connection");
+}
+
+#[test]
+fn a_refusal_that_follows_a_late_answer_is_final() {
+    use crate::runtime::Refusal;
+    let stale = Declined::Refused(Refusal::StaleLiveness.code());
+    for why in [
+        Refusal::Denied,
+        Refusal::Expired,
+        Refusal::StaleEpoch,
+        Refusal::UnknownSession,
+        Refusal::Unavailable,
+    ] {
+        let code = why.code();
+        let (err, asked) = refused_after(&[stale, Declined::Refused(code)]);
+        assert!(err.contains(&format!("(refusal {code})")), "{why:?}: {err}");
+        assert_eq!(asked.len(), 2, "{why:?} was asked again");
+    }
+}
+
+#[test]
+fn only_a_late_answer_is_asked_again() {
+    use crate::runtime::Refusal;
+    for why in [
+        Declined::Refused(Refusal::Denied.code()),
+        Declined::Refused(Refusal::Expired.code()),
+        Declined::Unavailable(CallPhase::Reply),
+    ] {
+        assert_eq!(refused_after(&[why]).1.len(), 1, "{why:?}");
+    }
+}

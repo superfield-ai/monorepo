@@ -37,6 +37,16 @@
 //!   the defeat run. Core is built to let any peer act as the Postgres
 //!   broker. The same requests then carry the password to a non-broker UID,
 //!   which the refusal test would catch.
+//!
+//! The forced lock wait (feature `ccsd-broker-refusals-after-lock-wait`):
+//! core's state lock is held for 10 s while the broker is in use.
+//!
+//! - `after_a_ten_second_lock_wait_the_same_broker_serves_again_within_the_bound`:
+//!   a connection asked during the wait is served, not refused, and so is one
+//!   asked after it, both within [`SERVED_AGAIN`] of the wait's end, by the
+//!   same broker process on the same session. The held connection is cut at
+//!   its window's end, and a denial after the wait still refuses by name.
+//! - `defeat_run_without_the_connect_retry_a_connection_asked_during_the_wait_is_refused`
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -50,6 +60,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
 use ccsd_core::daemon::{Config as DaemonConfig, Daemon, LogSink};
+use ccsd_core::latch::Scope;
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
@@ -162,6 +173,7 @@ fn core(configured_broker: u32, defeat: bool) -> Core {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = RuntimeConfig::new(dir.path(), STORE);
     cfg.admins = BTreeSet::from([ADMIN]);
+    cfg.responders = BTreeSet::from([ADMIN]);
     cfg.brokers = [(configured_broker, PROVIDER.to_string())]
         .into_iter()
         .collect();
@@ -361,6 +373,10 @@ struct Broker {
 
 impl Broker {
     fn start(core: &Core) -> Broker {
+        Broker::start_with(core, &[])
+    }
+
+    fn start_with(core: &Core, extra: &[&str]) -> Broker {
         let (wrap, uid) = broker_launch();
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let bin = env!("CARGO_BIN_EXE_ccsd-pg-broker");
@@ -383,6 +399,7 @@ impl Broker {
             .args(["--upstream", &upstream()])
             .args(["--path", PATH, "--database", DATABASE, "--role", ROLE])
             .args(["--scope", SCOPE])
+            .args(extra)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdin(Stdio::null())
@@ -658,4 +675,123 @@ fn defeat_run_a_non_broker_uid_is_handed_the_password_when_core_trusts_any_peer(
         vec![ROLE.to_string()]
     );
     assert_eq!(core.allowed(AuditAction::DbConnect).len(), 2);
+}
+
+// ---- the forced lock wait --------------------------------------------------
+
+/// How long the test holds core's state lock.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long after the wait starts the second workload asks for a connection.
+/// Its call to core then waits about 8 s: past the 5-second liveness bound,
+/// inside the broker's 10-second call timeout.
+const ASKED_AFTER: Duration = Duration::from_secs(2);
+/// The stated bound: a connection asked during or after the wait is open and
+/// has answered a query this long after the wait ends, at the latest.
+const SERVED_AGAIN: Duration = Duration::from_secs(5);
+
+struct LockWait {
+    /// What the connection asked during the wait came to, and when, counted
+    /// from the wait's end.
+    during: (Result<Vec<String>, String>, Duration),
+    /// The held connection's next query after the wait.
+    held: Result<Vec<String>, String>,
+}
+
+/// Opens one connection through `broker`, holds core's state lock for
+/// [`LOCK_WAIT`], and asks for a second connection during the wait.
+fn force_lock_wait(core: &Core) -> LockWait {
+    let mut held = Client::connect(&core.endpoint()).expect("connect before the wait");
+    assert_eq!(held.query("select 1").unwrap(), vec!["1".to_string()]);
+    let endpoint = core.endpoint();
+    let (ended, during) = std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lock = s.spawn(move || {
+            core.rt.hold_state_lock(|| {
+                tx.send(()).unwrap();
+                std::thread::sleep(LOCK_WAIT);
+                Instant::now()
+            })
+        });
+        rx.recv().expect("the lock is held");
+        std::thread::sleep(ASKED_AFTER);
+        let during = s.spawn(move || (connect_and_ask(&endpoint), Instant::now()));
+        (lock.join().unwrap(), during.join().unwrap())
+    });
+    let (answer, at) = during;
+    assert!(at >= ended, "answered while the lock was held: {answer:?}");
+    LockWait {
+        during: (answer, at - ended),
+        held: held.query("select 1"),
+    }
+}
+
+/// The audited refusals of new connections, by outcome code.
+fn refused_connects(core: &Core) -> Vec<u16> {
+    core.audit()
+        .into_iter()
+        .filter(|r| r.action == AuditAction::DbConnect as u8 && r.outcome != OUTCOME_ALLOWED)
+        .map(|r| r.outcome)
+        .collect()
+}
+
+#[test]
+fn after_a_ten_second_lock_wait_the_same_broker_serves_again_within_the_bound() {
+    let (_, broker_uid) = broker_launch();
+    let core = core(broker_uid, false);
+    let mut broker = Broker::start(&core);
+
+    let wait = force_lock_wait(&core);
+    let (during, took) = wait.during;
+    assert_eq!(
+        during.expect("a connection asked during the wait is served"),
+        vec![ROLE.to_string()],
+    );
+    println!("asked during the wait: served {took:?} after it ended");
+    assert!(took < SERVED_AGAIN, "served {took:?} after the wait ended");
+
+    let after = Instant::now();
+    assert_eq!(
+        connect_and_ask(&core.endpoint()).expect("a connection after the wait"),
+        vec![ROLE.to_string()]
+    );
+    assert!(after.elapsed() < SERVED_AGAIN, "{:?}", after.elapsed());
+
+    // The wait did reach core's liveness check: core refused the late
+    // observation once, and granted only the fresh one.
+    assert!(
+        !refused_connects(&core).is_empty(),
+        "no connection was ever late"
+    );
+    // The held connection's window ended during the wait, so it stays cut.
+    let err = wait.held.expect_err("a connection outlived its window");
+    assert!(err.contains("ccsd broker: access ended"), "{err}");
+    assert!(broker.child.try_wait().unwrap().is_none(), "no restart");
+
+    // Nothing core refuses for good is served or asked again.
+    let denied = Refusal::Denied.code();
+    let before = refused_connects(&core).len();
+    core.rt
+        .deny(ADMIN, Scope::Session(core.session))
+        .expect("deny the session");
+    let err = connect_and_ask(&core.endpoint()).expect_err("served a denied session");
+    assert!(err.contains(&format!("(refusal {denied})")), "{err}");
+    assert_eq!(
+        refused_connects(&core).len(),
+        before + 1,
+        "a denial is asked once"
+    );
+    broker.stop();
+}
+
+#[test]
+fn defeat_run_without_the_connect_retry_a_connection_asked_during_the_wait_is_refused() {
+    let (_, broker_uid) = broker_launch();
+    let core = core(broker_uid, false);
+    let broker = Broker::start_with(&core, &["--test-defeat-connect-retry"]);
+    let stale = Refusal::StaleLiveness.code();
+
+    let (during, _) = force_lock_wait(&core).during;
+    let err = during.expect_err("the defeated broker served a late connection");
+    assert!(err.contains(&format!("(refusal {stale})")), "{err}");
+    broker.stop();
 }
