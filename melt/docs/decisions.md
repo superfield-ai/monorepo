@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-28: `melt deploy stop` stays inside its principal, and a scheduler without a token ends
+
+Status: owner decisions of 28 November 2026, for feature `melt-deploy-stop-edge-cases`. They change no direction. The design is [design/deploy.md](design/deploy.md), "Stopping a deployment" and "Worker scaling".
+Choice:
+- The fastenv principal boundary stays. Stop gets no power over another principal's jobs.
+- A backup worker ends its own principal's leftover tool jobs when it starts.
+- Stop ends what its token sees. When the spec has a backup worker, stop names those jobs as outside its view, and never says that nothing remains when it could not check.
+- A scheduler whose job token is expired or revoked exits non-zero within one renewal interval, whether or not a stop was requested.
+Alternatives: letting the deploy principal see and stop the backup worker's jobs (refused: it crosses the principal boundary); ending the scheduler on a refused token only during a stop (refused: a running one can do nothing either).
+
 ## 2026-11-27: large content is stored in encrypted chunks and read as a stream
 
 Status: engineering choice inside the strategy, for feature `melt-chunked-encrypted-content-store`. It changes no direction. The design is [design/data.md](design/data.md), "Large content in chunks".
