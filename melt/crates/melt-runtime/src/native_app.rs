@@ -158,6 +158,7 @@ fn wire_spec(spec: &AppSpec) -> ServiceSpec {
             },
         }),
         incarnation_env: None,
+        image_user: None,
     }
 }
 

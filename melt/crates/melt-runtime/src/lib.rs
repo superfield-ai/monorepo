@@ -22,6 +22,7 @@
 mod cgroup;
 mod error;
 mod health;
+mod image_user;
 mod landlock;
 mod launch;
 mod net;
@@ -70,6 +71,7 @@ pub mod testregistry;
 
 pub use error::Error;
 pub use health::{Health, HealthCheck, Probe};
+pub use image_user::{image_passwd, passwd_user, ImageSource};
 pub use launch::{Container, Exit, Limits, Mount, Network, Published, MAX_MOUNTS};
 pub use provider::LocalProvider;
 pub use reference::{Digest, ImageRef, RefError};

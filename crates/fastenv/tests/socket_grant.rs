@@ -66,6 +66,7 @@ fn spec() -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        image_user: None,
     }
 }
 

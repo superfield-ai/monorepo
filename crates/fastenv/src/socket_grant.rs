@@ -2239,3 +2239,21 @@ unsafe fn ancillary(msg: &libc::msghdr) -> (Option<libc::ucred>, bool) {
     }
     (cred, fds)
 }
+
+#[cfg(test)]
+mod image_identity_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A spec's image identity passes the gate, and the keys that choose a host account stay refused, there too.
+    #[test]
+    fn an_image_identity_passes_and_a_host_account_key_is_still_refused() {
+        let ids = crate::backend::ImageIds { uid: 999, gid: 999 };
+        let spec = json!({"body": {"op": "create", "spec": {"image_user": ids}}});
+        assert!(scan(&spec, 0).is_ok(), "{spec}");
+        for key in ["user", "uid", "gid"] {
+            let bad = json!({"body": {"spec": {"image_user": {key: 999}}}});
+            assert_eq!(scan(&bad, 0).unwrap_err().reason, HOST_ACCOUNT_UNAUTHORIZED);
+        }
+    }
+}

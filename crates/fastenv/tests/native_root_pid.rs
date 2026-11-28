@@ -136,6 +136,7 @@ fn spec(h: &NativeHarness, command: Vec<String>) -> ServiceSpec {
         files: vec![],
         readiness: None,
         incarnation_env: None,
+        image_user: None,
     }
 }
 
