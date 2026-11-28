@@ -83,7 +83,8 @@ core = ["fastenv", "nexum", "sharp", "melt"]
 # Postgres from melt-runtime's testpg. It links no core crate.
 nexum = ["melt"]
 # ccsd links melt for tests only: the Postgres static-key broker's tests (ccsd/crates/core/src/pg_broker_tests.rs) get
-# their Postgres from melt-runtime's testpg. No ccsd library or binary links melt.
+# their Postgres from melt-runtime's testpg, and tests/scram_verifier_activation.rs sends the session of `initdb` with
+# melt-cred's CCSD client. No ccsd library or binary links melt.
 # ccsd links fastenv for tests only: the fastenv wire client's tests (ccsd/crates/core/src/fastenv_source_tests.rs)
 # run a real in-process fastenv version 1 server (fastenv-serves-attest-and-receipt). No ccsd library or binary links it.
 ccsd = ["melt", "fastenv"]

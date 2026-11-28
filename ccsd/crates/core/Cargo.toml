@@ -312,6 +312,9 @@ rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
 # host Postgres (scripts/product-deps.toml, tests only).
 melt-runtime = { path = "../../../melt/crates/melt-runtime" }
+# `tests/scram_verifier_activation.rs` prepares the session of `initdb` with melt's own CCSD client, so the deploy
+# guide's policy is checked against what melt sends. Tests only (scripts/product-deps.toml).
+melt-cred = { path = "../../../melt/crates/melt-cred" }
 # The fastenv wire client's tests run a real in-process fastenv version 1 server
 # (src/fastenv_source_tests.rs). Tests only (scripts/product-deps.toml).
 fastenv = { path = "../../../crates/fastenv" }

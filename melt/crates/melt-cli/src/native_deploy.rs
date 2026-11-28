@@ -122,11 +122,13 @@ fn unhex<const N: usize>(rec: &serde_json::Value, key: &str) -> Result<[u8; N], 
     Ok(out)
 }
 
-/// The session request for the prepared record fastenv's `attest` returned, on the entry `path` at `tier`.
+/// The session request for the prepared record fastenv's `attest` returned, on the entry `path` at `tier`, naming
+/// `destination` when one is given.
 fn session_request(
     rec: &serde_json::Value,
     path: &str,
     tier: u8,
+    destination: Option<&str>,
 ) -> Result<SessionRequest, String> {
     let text = |k: &str| {
         rec[k]
@@ -147,6 +149,7 @@ fn session_request(
         path: path.to_owned(),
         tier,
         local_lifetime_secs: ENV_SESSION_SECS,
+        destination: destination.map(str::to_owned),
     })
 }
 
@@ -168,7 +171,7 @@ fn bind_env(backend: &RereadBackend, opt: &EnvOptIn, inc: &IncarnationId) -> Res
     let rec = backend.attest(inc).map_err(|e| {
         format!("database credentials {mode}: cannot read the prepared record of incarnation {inc} from fastenv; the deploy token's grant needs the op attest: {e}")
     })?;
-    let req = session_request(&rec, &opt.path, ENV_SECRET_TIER)?;
+    let req = session_request(&rec, &opt.path, ENV_SECRET_TIER, None)?;
     let mut c = CcsdClient::connect(&opt.ccsd_socket, CCSD_CALL_TIMEOUT).map_err(|e| {
         format!(
             "database credentials {mode}: cannot reach the CCSD daemon at {}: {e}",
@@ -220,7 +223,22 @@ fn bind_scram_verifier(
     let rec = backend.attest(inc).map_err(|e| {
         format!("scram_verifier: cannot read the prepared record of incarnation {inc} from fastenv; the deploy token's grant needs the op attest: {e}")
     })?;
-    let req = session_request(&rec, &v.path, crate::init_host::BROKER_TIER)?;
+    bind_verifier_session(job, v, &rec)
+}
+
+/// The CCSD half of [`bind_scram_verifier`], for the prepared record `rec`: prepare the session, which names the
+/// spec's `destination`, then ask for the verifier at the job's activation.
+fn bind_verifier_session(
+    job: &str,
+    v: &ScramVerifierSpec,
+    rec: &serde_json::Value,
+) -> Result<(), String> {
+    let req = session_request(
+        rec,
+        &v.path,
+        crate::init_host::BROKER_TIER,
+        v.destination.as_deref(),
+    )?;
     let mut c = CcsdClient::connect(&v.ccsd_socket, CCSD_CALL_TIMEOUT).map_err(|e| {
         format!(
             "scram_verifier: cannot reach the CCSD daemon at {}: {e}",
@@ -229,8 +247,9 @@ fn bind_scram_verifier(
     })?;
     let session = c.session_prepare(&req).map_err(|e| {
         format!(
-            "scram_verifier: CCSD refused the session prepare on {} (its policy needs an Authorize rule with ccsd-proxy for this UID): {e}",
-            v.path
+            "scram_verifier: CCSD refused the session prepare on {} (its policy needs an Authorize rule with ccsd-proxy for this UID, and every matching rule that lists destinations must list the one the spec's scram_verifier names, here {}): {e}",
+            v.path,
+            v.destination.as_deref().unwrap_or("none")
         )
     })?;
     c.watcher_session_bind_scram_verifier(session, &req, SCRAM_VERIFIER_ENV, &v.path)

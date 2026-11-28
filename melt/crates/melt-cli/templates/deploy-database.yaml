@@ -15,7 +15,9 @@ jobs:
       [
         'v="$MELT_PG_ADMIN_VERIFIER"; unset MELT_PG_ADMIN_VERIFIER; printf %s "$v" | /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/data -U postgres --auth=scram-sha-256 -E UTF8 --locale=C --pwfile=/dev/stdin',
       ]
-    scram_verifier: { ccsd_socket: /var/lib/ccsd/__NAME__/core.sock, path: /melt/db/postgres }
+    # destination is the server the verifier is for. CCSD's policy limits it (docs/deploy.md, step 3).
+    scram_verifier:
+      { ccsd_socket: /var/lib/ccsd/__NAME__/core.sock, path: /melt/db/postgres, destination: '127.0.0.1:5432' }
     network: host
     volumes_of: postgres
     volumes: { data: /var/lib/postgresql/data }
