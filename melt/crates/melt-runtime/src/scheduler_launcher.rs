@@ -40,7 +40,7 @@
 //! authority against a stateful provider double. That is advisory developer-host evidence. No real container ran.
 
 use crate::provider_migration::Observed;
-use crate::scheduler_controller::{LaunchError, Launcher};
+use crate::scheduler_controller::{LaunchError, Launcher, STOP_RETRY_EVERY, STOP_TRIES};
 use fastenv::backend::{
     Backend, BackendError, DeploymentId, Envelope, Generation, IncarnationId, Lifecycle, Mutation,
     OperationState, RequestId, Scope, ServiceId, ServiceSpec, ServiceView, SessionId,
@@ -245,6 +245,17 @@ pub enum LauncherDefeat {
     /// Every read of a name's views keeps only the first listed incarnation (the launcher before the orphan
     /// finding of `melt-scheduler-real-recovery-run` was closed).
     FirstViewOnly,
+    /// Every stop of an incarnation is asked under one request ID, so a failed answer is read back for good.
+    ReuseStopRequest,
+}
+
+/// The stops asked for one incarnation that has not been seen to stop.
+#[derive(Default)]
+struct StopTry {
+    /// The number in the current request ID.
+    attempt: u32,
+    /// When the provider first answered that ID `failed`.
+    failed_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +308,9 @@ pub struct NativeLauncher {
     initial_outcomes: Mutex<std::collections::HashMap<String, InitialOutcome>>,
     /// What the last `reconcile_orphans` found. Kept so a caller can read it after a tick.
     findings: Mutex<Vec<OrphanFinding>>,
+    /// The stops in flight or failed, by incarnation.
+    stop_tries: Mutex<std::collections::HashMap<String, StopTry>>,
+    stop_retry_every: Mutex<Duration>,
     #[cfg(any(test, debug_assertions))]
     defeat: Mutex<LauncherDefeat>,
 }
@@ -365,6 +379,8 @@ impl NativeLauncher {
             initial: None,
             initial_outcomes: Mutex::new(std::collections::HashMap::new()),
             findings: Mutex::new(Vec::new()),
+            stop_tries: Mutex::new(std::collections::HashMap::new()),
+            stop_retry_every: Mutex::new(STOP_RETRY_EVERY),
             #[cfg(any(test, debug_assertions))]
             defeat: Mutex::new(LauncherDefeat::None),
         })
@@ -490,7 +506,8 @@ impl NativeLauncher {
             return match _which {
                 0 => d == LauncherDefeat::ActByServiceName,
                 1 => d == LauncherDefeat::DropEpochFence,
-                _ => d == LauncherDefeat::FirstViewOnly,
+                2 => d == LauncherDefeat::FirstViewOnly,
+                _ => d == LauncherDefeat::ReuseStopRequest,
             };
         }
         #[allow(unreachable_code)]
@@ -527,6 +544,55 @@ impl NativeLauncher {
             deployment_id: self.cfg.deployment.clone(),
             service_id: service_for(replica)?,
         })
+    }
+
+    /// The step a stop of `inc` is asked under. The provider answers a repeated request ID from its record of the
+    /// first attempt, so a stop it answered `failed` is tried again only under a new one: at once for the first
+    /// [`STOP_TRIES`] attempts, then one every `stop_retry_every`, so a stop that never succeeds does not grow the
+    /// provider's journal on every pass. Any other answer keeps the ID: repeating it reads that operation.
+    fn stop_step(&self, inc: &IncarnationId) -> String {
+        let mut tries = self.stop_tries.lock().unwrap_or_else(|p| p.into_inner());
+        let t = tries.entry(inc.to_string()).or_default();
+        if let Some(at) = t.failed_at {
+            let every = *self
+                .stop_retry_every
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let due = t.attempt.saturating_add(1) < STOP_TRIES || at.elapsed() >= every;
+            if due && !self.defeat_is(3) {
+                t.attempt = t.attempt.saturating_add(1);
+                t.failed_at = None;
+            }
+        }
+        match t.attempt {
+            0 => format!("stop:{inc}"),
+            n => format!("stop:{inc}:{n}"),
+        }
+    }
+
+    fn stop_failed(&self, inc: &IncarnationId) {
+        let mut tries = self.stop_tries.lock().unwrap_or_else(|p| p.into_inner());
+        tries
+            .entry(inc.to_string())
+            .or_default()
+            .failed_at
+            .get_or_insert_with(Instant::now);
+    }
+
+    fn forget_stop(&self, inc: &IncarnationId) {
+        self.stop_tries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+    }
+
+    /// Tests shorten how often a stop that has failed [`STOP_TRIES`] times is tried again.
+    #[cfg(any(test, debug_assertions))]
+    pub fn set_stop_retry_every(&self, every: Duration) {
+        *self
+            .stop_retry_every
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = every;
     }
 
     fn request(&self, replica: &Replica, step: &str) -> RequestId {
@@ -741,7 +807,7 @@ impl NativeLauncher {
         let env = self.envelope(
             replica,
             scope,
-            &format!("stop:{inc}"),
+            &self.stop_step(inc),
             generation,
             Some(inc.clone()),
             Mutation::Stop {
@@ -750,7 +816,10 @@ impl NativeLauncher {
         );
         match self.run(&env) {
             Ok(OperationState::Succeeded { .. }) => {}
-            Ok(OperationState::Failed { reason }) => return Err(format!("stop refused: {reason}")),
+            Ok(OperationState::Failed { reason }) => {
+                self.stop_failed(inc);
+                return Err(format!("stop refused: {reason}"));
+            }
             Ok(OperationState::Unknown { reason }) => {
                 return Err(format!("stop outcome unknown: {reason}"))
             }
@@ -775,7 +844,10 @@ impl NativeLauncher {
                             }
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        None => return Ok(()),
+                        None => {
+                            self.forget_stop(inc);
+                            return Ok(());
+                        }
                     }
                 }
                 Err(e) => return Err(e.to_string()),
@@ -1078,6 +1150,7 @@ impl Launcher for NativeLauncher {
                 };
             }
         } else if Self::dead(v.lifecycle) {
+            self.forget_stop(incarnation);
             return self.revoke(&replica, incarnation);
         }
         self.stop_exact(&replica, &scope, &target)?;
