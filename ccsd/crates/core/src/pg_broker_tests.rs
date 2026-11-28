@@ -2530,11 +2530,14 @@ fn authorize_db_connection_owes_the_record_of_a_replaced_seal_service() {
 /// repeats the last answer. It records each call's connection ID.
 struct ConnectScript {
     answers: Vec<Declined>,
+    /// How long each call takes.
+    takes: Duration,
     asked: std::sync::Mutex<Vec<[u8; 16]>>,
 }
 
 impl Authority for ConnectScript {
     fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        std::thread::sleep(self.takes);
         let mut asked = self.asked.lock().unwrap();
         asked.push(c.connection_id);
         Err(self.answers[(asked.len() - 1).min(self.answers.len() - 1)])
@@ -2552,14 +2555,19 @@ impl Authority for ConnectScript {
 /// What the workload is told, and the calls core got, when core answers a
 /// new connection with `answers`.
 fn refused_after(answers: &[Declined]) -> (String, Vec<[u8; 16]>) {
-    refused_within(Duration::from_secs(30), answers)
+    refused_within(Duration::from_secs(30), Duration::ZERO, answers)
 }
 
-/// [`refused_after`] with this handshake timeout.
-fn refused_within(handshake: Duration, answers: &[Declined]) -> (String, Vec<[u8; 16]>) {
+/// [`refused_after`] with this handshake timeout, each call taking `takes`.
+fn refused_within(
+    handshake: Duration,
+    takes: Duration,
+    answers: &[Declined],
+) -> (String, Vec<[u8; 16]>) {
     let e = env();
     let authority = Arc::new(ConnectScript {
         answers: answers.to_vec(),
+        takes,
         asked: std::sync::Mutex::new(Vec::new()),
     });
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
@@ -2627,8 +2635,13 @@ fn only_a_late_answer_is_asked_again() {
 #[test]
 fn no_new_try_starts_once_the_handshake_deadline_is_reached() {
     let stale = crate::runtime::Refusal::StaleLiveness.code();
-    // The next try would start 250 ms on, past a 200 ms handshake.
-    let (err, asked) = refused_within(Duration::from_millis(200), &[Declined::Refused(stale)]);
+    // The call takes 1.9 s of a 2 s handshake, so the next try, 250 ms after
+    // its answer, would start past the deadline.
+    let (err, asked) = refused_within(
+        Duration::from_secs(2),
+        Duration::from_millis(1_900),
+        &[Declined::Refused(stale)],
+    );
     assert!(err.contains(&format!("(refusal {stale})")), "{err}");
     assert_eq!(asked.len(), 1);
 }
