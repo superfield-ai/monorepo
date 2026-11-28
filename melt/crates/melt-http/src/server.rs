@@ -236,10 +236,11 @@ impl Server {
     }
 
     /// How long a write to the socket may make no progress, on HTTP/1.1 and HTTP/2. A client
-    /// that takes nothing for this long is cut off: the connection is closed, and its response
-    /// body is dropped, which frees whatever the body holds. A client that keeps reading, however
-    /// slowly its socket drains, is not cut off, and neither is a body that is slow to produce its
-    /// next frame. Zero turns this timeout off (`docs/design/http.md`, "Stalled sends").
+    /// that frees no room for this long is cut off: the connection is closed, and its response
+    /// body is dropped, which frees whatever the body holds. A body that is slow to produce its
+    /// next frame is not cut off. A very slow reader can be: its kernel frees room only in large
+    /// steps. The slowest rate each protocol allows is in `docs/design/http.md`, "Stalled
+    /// sends". Zero turns this timeout off.
     pub fn send_timeout(mut self, d: Duration) -> Server {
         self.limits.send = d;
         self
@@ -844,8 +845,9 @@ mod tests {
                 .sum();
             // h2 copies the first bytes of each DATA frame beside the frame header, so one write
             // carries both. It copies no more than that, and allocates nothing for it.
+            // Flow control may split a DATA frame, so one more is allowed for each body frame.
             let copied = if h2 {
-                (FRAME * FRAMES / H2_DATA_FRAME) * H2_COPIED_PER_DATA_FRAME
+                (FRAME * FRAMES / H2_DATA_FRAME + FRAMES) * H2_COPIED_PER_DATA_FRAME
             } else {
                 0
             };

@@ -26,6 +26,10 @@ use crate::{Body, BoxError, Bytes};
 /// A longer frame goes out in slices of this size, which share the frame's memory.
 const H2_SLICE: usize = 64 * 1024;
 
+/// The longest either clock is set to, about 136 years. A longer timeout, such as
+/// [`Duration::MAX`], would overflow the time it is added to.
+const LONGEST: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// An accepted socket under the socket clock.
 pub(crate) type SendIo = Pin<Box<TimeoutStream<Socket>>>;
 
@@ -47,7 +51,7 @@ pub(crate) fn timed<S: AsyncRead + AsyncWrite>(
     timeout: Duration,
 ) -> Pin<Box<TimeoutStream<S>>> {
     let mut io = TimeoutStream::new(io);
-    io.set_write_timeout((!timeout.is_zero()).then_some(timeout));
+    io.set_write_timeout((!timeout.is_zero()).then_some(timeout.min(LONGEST)));
     Box::pin(io)
 }
 
@@ -69,18 +73,26 @@ impl Socket {
         polled: Poll<io::Result<usize>>,
         offer: impl FnOnce(SockRef<'_>) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
-        let polled = match polled {
-            // A task that has used its turn is told `Pending` too. It yields, and nothing is
-            // offered. An error from an offer shows up on the runtime's next write, so it is
-            // not kept.
-            Poll::Pending if has_budget_remaining() => match offer(SockRef::from(&self.tcp)) {
-                Ok(n) if n > 0 => Poll::Ready(Ok(n)),
-                _ => Poll::Pending,
-            },
-            other => other,
-        };
-        self.blocked = polled.is_pending();
-        polled
+        if polled.is_ready() {
+            self.blocked = false;
+            return polled;
+        }
+        // A task that has used its turn is told `Pending` too. It yields: nothing is offered,
+        // and the socket is not known to be blocked.
+        if !has_budget_remaining() {
+            return Poll::Pending;
+        }
+        // An error from the offer shows up on the runtime's next write, so it is not kept.
+        match offer(SockRef::from(&self.tcp)) {
+            Ok(n) if n > 0 => {
+                self.blocked = false;
+                Poll::Ready(Ok(n))
+            }
+            _ => {
+                self.blocked = true;
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -174,8 +186,9 @@ async fn until_stalled(stream: impl Future<Output = ()>, deadline: Deadline) {
 }
 
 /// An HTTP/2 response body that runs the stream clock. Hyper asks for the next frame only once the
-/// client has made room for the last one, so the clock runs from each slice handed over until the
-/// next is asked for. It stops while the body itself has nothing to give.
+/// client has made room for the one before, and room for a further one comes only as that drains.
+/// So the clock runs from each slice handed over until the next is asked for. It stops while the
+/// body itself has nothing to give.
 pub(crate) struct Paced {
     inner: Body,
     /// What is left of a data frame longer than [`H2_SLICE`].

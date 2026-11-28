@@ -439,3 +439,19 @@ async fn a_zero_send_timeout_leaves_a_stalled_client_alone() {
     assert!(freed_within(&slots, TIMEOUT * 4).await.is_none());
     srv.stop().await;
 }
+
+/// The longest timeouts a caller can name must not overflow a clock.
+#[tokio::test]
+async fn the_longest_send_timeouts_leave_a_stalled_client_alone() {
+    let (srv, slots) = serve(File::of(64 * 1024, 4096), Duration::MAX).await;
+    let mut h1 = TcpStream::connect(srv.addr).await.unwrap();
+    ask(&mut h1).await;
+    assert!(freed_within(&slots, TIMEOUT * 2).await.is_none());
+    drop(h1);
+    assert!(freed_within(&slots, CUT_WITHIN).await.is_some());
+
+    let mut send = h2_over(TcpStream::connect(srv.addr).await.unwrap()).await;
+    let _stalled = h2_get(&mut send).await;
+    assert!(freed_within(&slots, TIMEOUT * 2).await.is_none());
+    srv.stop().await;
+}
