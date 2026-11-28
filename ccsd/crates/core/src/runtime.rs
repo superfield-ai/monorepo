@@ -2457,21 +2457,28 @@ impl Runtime {
     }
 
     /// Leaves `ReconcileRequired`. It confirms the denials found. It revives
-    /// no session and lifts no denial.
+    /// no session and lifts no denial. Only a listed responder may, and only
+    /// while a reconcile is pending: otherwise the refusal is
+    /// `State(state)`. Both the confirm and a refusal are audited.
     pub fn confirm_reconcile(&self, uid: u32) -> Result<(), Refusal> {
         let mut g = self.guard()?;
-        if !g.cfg.responders.contains(&uid) {
-            return Err(Refusal::Unauthorized);
-        }
-        if g.state != State::ReconcileRequired {
-            return Err(Refusal::State(g.state));
-        }
+        let checked = (|| {
+            if !g.cfg.responders.contains(&uid) {
+                return Err(Refusal::Unauthorized);
+            }
+            if g.state != State::ReconcileRequired {
+                return Err(Refusal::State(g.state));
+            }
+            g.latch
+                .as_ref()
+                .and_then(|l| l.read().ok())
+                .ok_or(Refusal::Unavailable)
+        })();
+        let contents = match checked {
+            Ok(c) => c,
+            Err(r) => return g.refuse(uid, AuditAction::ReconcileConfirm, [0; 16], r),
+        };
         let now = (g.cfg.clock)().max(g.high_water);
-        let contents = g
-            .latch
-            .as_ref()
-            .and_then(|l| l.read().ok())
-            .ok_or(Refusal::Unavailable)?;
         let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(
             uid,
