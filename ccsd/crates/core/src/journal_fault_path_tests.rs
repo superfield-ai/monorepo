@@ -671,3 +671,6 @@ fn a_refused_clean_stop_leaves_the_next_start_to_reconcile() {
         assert_eq!(report.unclean_shutdown, unclean);
     }
 }
+
+#[path = "incident_block_followup_tests.rs"]
+mod followups;

@@ -182,6 +182,12 @@ fn view(
             }
             Err(e) => s.push_str(&format!("roster: refused {e:?}\n")),
         },
+        ccsd_core::approval::ApprovalAction::IncidentClear => {
+            match ccsd_core::runtime::describe_incident_clear_payload(payload) {
+                Ok(text) => s.push_str(&text),
+                Err(e) => s.push_str(&format!("incident clear: refused {e:?}\n")),
+            }
+        }
         ccsd_core::approval::ApprovalAction::SealMigrate
         | ccsd_core::approval::ApprovalAction::SealRetire => {
             match ccsd_core::runtime::describe_seal_payload(payload) {
@@ -236,6 +242,10 @@ fn payload_signable(
         // approver reads the step it signs in `show` first.
         A::SealMigrate | A::SealRetire => {
             fault(ccsd_core::runtime::describe_seal_payload(payload).map(|_| ()))
+        }
+        // A clear of incident blocks (ADR 0010), the same way.
+        A::IncidentClear => {
+            fault(ccsd_core::runtime::describe_incident_clear_payload(payload).map(|_| ()))
         }
         _ => fault(Err(ccsd_core::approval::ApprovalFault::UnsupportedAction)),
     }

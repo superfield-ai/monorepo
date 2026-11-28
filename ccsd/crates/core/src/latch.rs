@@ -9,12 +9,16 @@
 //! time (8), store incarnation (8), store ID (16), scope kind (1), block (1),
 //! padding (2), denier UID (4), scope ID (16), zero (24), SHA-256 of bytes
 //! 0..96 (32). The block byte is 1 for the block of a refused
-//! `TooManyIncidents` report, which an administrator may clear, and 0 for
-//! every other denial.
+//! `TooManyIncidents` report, which an administrator may clear, 2 for such a
+//! block once cleared, and 0 for every other denial. A clear rewrites its
+//! slot in place ([`Latch::mark_cleared`]), so that a restore, which reads the
+//! latch alone, does not carry the block. A cleared slot keeps its sequence
+//! and is never free again.
 //! An all-zero slot is free. A non-zero slot whose checksum, magic, store ID or
 //! incarnation does not verify is **torn** and counts as a present denial of
 //! unknown scope. It is never read as empty.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -105,6 +109,8 @@ pub struct LatchRecord {
     /// The block of a refused `TooManyIncidents` report. Only such a record
     /// is ever cleared.
     pub block: bool,
+    /// A block an administrator cleared. A restore does not carry it.
+    pub cleared: bool,
 }
 
 /// What reading the latch found.
@@ -139,7 +145,7 @@ fn encode_slot(store_id: &[u8; 16], rec: &LatchRecord) -> [u8; SLOT_LEN] {
     s[24..32].copy_from_slice(&rec.incarnation.to_le_bytes());
     s[32..48].copy_from_slice(store_id);
     s[48] = rec.scope.kind();
-    s[49] = u8::from(rec.block);
+    s[49] = u8::from(rec.block) + u8::from(rec.block && rec.cleared);
     s[52..56].copy_from_slice(&rec.denier_uid.to_le_bytes());
     s[56..72].copy_from_slice(&rec.scope.id_bytes());
     let sum: [u8; 32] = Sha256::digest(&s[..96]).into();
@@ -150,7 +156,7 @@ fn encode_slot(store_id: &[u8; 16], rec: &LatchRecord) -> [u8; SLOT_LEN] {
 fn decode_slot(store_id: &[u8; 16], incarnation: u64, s: &[u8]) -> Option<LatchRecord> {
     if &s[0..4] != MAGIC
         || s[4..8] != [0; 4]
-        || s[49] > 1
+        || s[49] > 2
         || s[50..52] != [0; 2]
         || s[72..96] != [0; 24]
     {
@@ -174,7 +180,8 @@ fn decode_slot(store_id: &[u8; 16], incarnation: u64, s: &[u8]) -> Option<LatchR
         incarnation: rec_inc,
         scope: Scope::from_parts(s[48], s[56..72].try_into().ok()?)?,
         denier_uid: u32::from_le_bytes(s[52..56].try_into().ok()?),
-        block: s[49] == 1,
+        block: s[49] > 0,
+        cleared: s[49] == 2,
     })
 }
 
@@ -240,6 +247,25 @@ impl Latch {
         Ok(out)
     }
 
+    /// Marks every block whose sequence is in `seqs` cleared, in place, each
+    /// with its own fsync. Every other slot is left as it is, an ordinary denial
+    /// of the same sequence among them. Writes nothing when every such block is
+    /// marked.
+    pub fn mark_cleared(&self, seqs: &HashSet<u64>) -> io::Result<()> {
+        let mut buf = vec![0u8; FILE_LEN as usize];
+        self.file.read_exact_at(&mut buf, 0)?;
+        for (i, slot) in buf.chunks(SLOT_LEN).enumerate() {
+            let Some(mut rec) = decode_slot(&self.store_id, self.incarnation, slot) else {
+                continue;
+            };
+            if rec.block && !rec.cleared && seqs.contains(&rec.seq) {
+                rec.cleared = true;
+                self.write(i, &rec)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `rec` into slot `index` in place and fsyncs. The caller picks the
     /// next free index from [`LatchContents::next_free`].
     pub fn write(&self, index: usize, rec: &LatchRecord) -> io::Result<()> {
@@ -271,6 +297,7 @@ mod tests {
             scope,
             denier_uid: 0,
             block: false,
+            cleared: false,
         }
     }
 
@@ -293,6 +320,28 @@ mod tests {
         assert_eq!(c.torn, 0);
         assert_eq!(c.next_free, 3);
         assert_eq!(c.max_seq(), 3);
+    }
+
+    #[test]
+    fn a_cleared_mark_changes_the_named_block_alone_and_survives_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("latch");
+        let l = Latch::create(&p, [7; 16], 1).unwrap();
+        let deny = rec(1, Scope::Lease([1; 16]));
+        let mut first = rec(2, source_scope("a"));
+        first.block = true;
+        let mut second = rec(3, source_scope("b"));
+        second.block = true;
+        for (i, r) in [deny, first, second].iter().enumerate() {
+            l.write(i, r).unwrap();
+        }
+        // Sequence 1 is an ordinary denial: nothing clears it.
+        l.mark_cleared(&HashSet::from([1, 2])).unwrap();
+        drop(l);
+        let c = Latch::open(&p, [7; 16], 1).unwrap().read().unwrap();
+        first.cleared = true;
+        assert_eq!(c.records, [deny, first, second]);
+        assert_eq!((c.torn, c.next_free, c.max_seq()), (0, 3, 3));
     }
 
     #[test]

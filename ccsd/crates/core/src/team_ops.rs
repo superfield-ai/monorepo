@@ -343,7 +343,13 @@ impl Replay {
             // A seal migration approval only consumes the operation. The
             // migration is its own vault commit record (ADR 0026). The erase of the
             // retired seal (ADR 0029) is its own audit record.
-            Some(ApprovalAction::SealMigrate | ApprovalAction::SealRetire) => {}
+            // The clear of incident blocks is its own journal record too
+            // (ADR 0010).
+            Some(
+                ApprovalAction::SealMigrate
+                | ApprovalAction::SealRetire
+                | ApprovalAction::IncidentClear,
+            ) => {}
             _ => return Err(corrupt("unknown approval action")),
         }
         self.team.consumed.insert(
