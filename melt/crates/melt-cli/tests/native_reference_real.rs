@@ -66,6 +66,8 @@ const PG_PROVIDER: &str = "melt-pg";
 /// The digest the administrator states for its own broker session.
 const ADMIN_DIGEST: [u8; 32] = [7; 32];
 const SCOPE: &str = "connect";
+/// The lifetime of the scheduler's token. Short, so a run outlives it.
+const SCHEDULER_TOKEN_SECS: u64 = 60;
 /// The group role the forced job exit of the defeat run grants to. No cluster has it, so `api migrate` exits 1 and
 /// names it in its output.
 const FORCED_EXIT_GROUP: &str = "forced_job_exit_no_such_group";
@@ -665,7 +667,8 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
 struct Opts {
     /// The spec's api does not name the QUIC ingress and the relay table does not declare it.
     drop_quic_ingress: bool,
-    /// `fastenv run-enrolled --renew` around the scheduler.
+    /// The renewal of the scheduler's token stays on for the whole run. False turns it off ([`stop_renewal`]) once
+    /// the quic-task step is done.
     renew: bool,
     /// The `migrate` job grants to a role that does not exist, so it exits 1.
     fail_migrate: bool,
@@ -1715,7 +1718,8 @@ fn step_quic_task(run: &mut Run) -> Step {
     run.say(format!(
         "quic-task: the queue API answered over QUIC, {n} pending"
     ));
-    // The scheduler is the consumer's own process: enrolled, renewing, with a short token.
+    // The scheduler is the consumer's own process: enrolled, renewing, with a short token. It renews in every run, so
+    // this step never depends on the tasks finishing within one token's lifetime.
     let spec = run.root().join("scheduler.yaml");
     let mut v: Value =
         serde_saphyr::from_str(&fs::read_to_string(run.root().join("deploy.yaml")).unwrap())
@@ -1727,8 +1731,8 @@ fn step_quic_task(run: &mut Run) -> Step {
     let p = run.enrolled(
         SCHEDULER,
         "sched-token",
-        run.opts.renew,
-        Some(60),
+        true,
+        Some(SCHEDULER_TOKEN_SECS),
         &[melt, "deploy", "scheduler", spec.to_str().unwrap()],
         &log,
     );
@@ -1760,13 +1764,46 @@ fn started(log: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The renewal defeat: turn the renewal of the scheduler's token off, and return a time by which every token the
+/// scheduler can read has lapsed. `fastenv run-enrolled --renew` is the scheduler's parent and renews from outside
+/// it, so SIGSTOP on that one process leaves the scheduler running on the last token written.
+fn stop_renewal(run: &mut Run) -> Result<Instant, String> {
+    let pid = run
+        .scheduler
+        .as_ref()
+        .ok_or("the scheduler was never started")?
+        .child
+        .id();
+    // SAFETY: kill on the pid of our own child, which is not reaped.
+    if unsafe { libc::kill(pid as i32, libc::SIGSTOP) } != 0 {
+        return Err(format!(
+            "SIGSTOP to run-enrolled: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // The state follows the command name in parentheses. `T` is stopped.
+    wait_for("run-enrolled to stop", 10, || {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.starts_with('T').then(String::new)
+    })?;
+    let after = run.scheduler_started.map_or(0, |t| t.elapsed().as_secs());
+    run.say(format!(
+        "scheduler-renewal: renewal turned off {after} s after the scheduler started"
+    ));
+    // A token is written only by the process now stopped, so none is younger than this moment.
+    Ok(Instant::now() + Duration::from_secs(SCHEDULER_TOKEN_SECS + 5))
+}
+
 fn step_scheduler_renewal(run: &mut Run) -> Step {
     let t0 = run
         .scheduler_started
         .ok_or("the scheduler was never started")?;
     // The first token lapsed at 60 s. Ask for work only past 90 s, when the idle replicas have drained, so the work
     // needs a replica the scheduler starts then.
-    let at = t0 + Duration::from_secs(90);
+    let mut at = t0 + Duration::from_secs(90);
+    if !run.opts.renew {
+        at = at.max(stop_renewal(run)?);
+    }
     std::thread::sleep(at.saturating_duration_since(Instant::now()));
     let before = started(&scheduler_log(run));
     let mut ids = Vec::new();
@@ -2085,12 +2122,14 @@ fn grant_host_defeat_without_renewal_the_scheduler_is_refused_grant_expired() {
     if !host_ready(name) {
         return;
     }
-    // DEFEAT: the scheduler runs under `fastenv run-enrolled` without `--renew`, so its 60 s token lapses.
+    // DEFEAT: the scheduler's renewal is turned off after the quic-task step, so its 60 s token lapses.
+    // `MELT_REFERENCE_DEFEAT_KEEP_RENEWAL=1` leaves the renewal on, and this case must then fail.
+    let keep = std::env::var("MELT_REFERENCE_DEFEAT_KEEP_RENEWAL").as_deref() == Ok("1");
     let (run, result) = run_reference(
         "r",
         Opts {
             drop_quic_ingress: false,
-            renew: false,
+            renew: keep,
             fail_migrate: false,
         },
     );

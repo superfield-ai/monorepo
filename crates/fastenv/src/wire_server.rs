@@ -263,6 +263,9 @@ pub enum Defeat {
     /// answered with whatever public bytes sit at that number instead of being
     /// refused by name.
     SharedLogOffsets,
+    /// Decide about a job at restart and never again: an adopted job whose process exits afterwards
+    /// stays `running`, and an `uncertain` one waits for the next restart.
+    NoRecheckAfterRestart,
     /// Mount the pinned image tree as the job's root without verifying it against its manifest
     /// (`ImageAdmission::job_root(.., verify = false)`), so a tree edited after the pin becomes the
     /// root of a job that is then launched. The writer-fence half of the defeat run is
@@ -563,6 +566,41 @@ impl Config {
 
 // ---- the server -------------------------------------------------------------
 
+fn jobs_at_restart(launcher: &dyn HoldLauncher) -> recovery::JobsAtRestart {
+    if launcher.jobs_end_with_server() {
+        recovery::JobsAtRestart::EndWithTheirServer
+    } else {
+        recovery::JobsAtRestart::MayRunOn
+    }
+}
+
+/// How often the daemon decides again about the incarnations a restart left live. An implementer
+/// default, not an owner decision.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The lock one incarnation a restart left live is decided under. It holds the number of requests of
+/// this daemon that are ending the incarnation: while there is one, that request records the end.
+type Gate = Mutex<u32>;
+
+/// A request's hold on a [`Gate`], from before its intent is journaled until its result is.
+struct Claim(Arc<Gate>);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+    }
+}
+
+/// Which of the incarnations a restart left live one pass decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Before a request is answered: every one that does not read `Uncertain`, and whose adopted
+    /// process has exited. The check is one poll of its pidfd.
+    Exited,
+    /// On the timer: those, and every `Uncertain` one, whose cleanup may wait out its grace.
+    All,
+}
+
 /// One prepared or running incarnation, as this daemon instance holds it. None
 /// of it survives a restart: `recovery::reconcile` decides from the journal and
 /// the host, never from memory.
@@ -645,6 +683,9 @@ pub struct Server {
     /// them open means a PID the journal names cannot be reused under the
     /// daemon's feet, so nothing it later signals is another process.
     adopted: Mutex<Vec<Adopted>>,
+    /// Every incarnation the restart left live, which no thread of this daemon watches: it launched
+    /// none of them. Each is decided again until it ends ([`Server::settle_recovered`]).
+    recovered: Mutex<BTreeMap<String, Arc<Gate>>>,
     /// The one thread every job's launcher process is started from. It lives exactly as long as this
     /// server, so a job's parent-death signal is tied to the server and never to the connection that
     /// prepared it (`fastenv-job-outlives-preparing-connection`).
@@ -885,7 +926,8 @@ impl Server {
                 | Defeat::RootPidIsServer
                 | Defeat::RelayRefusedProbeSpendsPair
                 | Defeat::JournalKeepsFileBytes
-                | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
+                | Defeat::SharedLogOffsets
+                | Defeat::NoRecheckAfterRestart => crate::journal::Defeat::None,
             };
         }
         let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -894,11 +936,7 @@ impl Server {
         // Reconcile the host before anything is served. A restart turns every
         // operation with intent and no result into `unknown`; this decides what
         // each process the journal names is now.
-        let jobs = if launcher.jobs_end_with_server() {
-            recovery::JobsAtRestart::EndWithTheirServer
-        } else {
-            recovery::JobsAtRestart::MayRunOn
-        };
+        let jobs = jobs_at_restart(launcher.as_ref());
         let report = recovery::reconcile_as(&journal, probe.as_ref(), jobs)?;
         let mut view = RecoveryView::of(&report);
         view.interrupted = replay.interrupted;
@@ -1154,7 +1192,12 @@ impl Server {
             .as_ref()
             .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
         let launch = LaunchThread::start().map_err(OpenError::Io)?;
-        Ok(Arc::new_cyclic(|me| Server {
+        let recovered: BTreeMap<String, Arc<Gate>> = journal
+            .live_incarnations()
+            .iter()
+            .map(|i| (i.id.to_string(), Arc::default()))
+            .collect();
+        let server = Arc::new_cyclic(|me| Server {
             me: me.clone(),
             journal,
             auth,
@@ -1176,8 +1219,142 @@ impl Server {
             disk_watch: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
+            recovered: Mutex::new(recovered),
             launch,
-        }))
+        });
+        server.start_recheck().map_err(OpenError::Io)?;
+        Ok(server)
+    }
+
+    // ---- the incarnations a restart left live ------------------------------
+
+    /// Start the timer that decides again about every incarnation the restart left live, until none
+    /// is left or the server is gone. It holds the server weakly between passes.
+    fn start_recheck(self: &Arc<Self>) -> io::Result<()> {
+        if self.recovered_ids().is_empty() {
+            return Ok(());
+        }
+        let me = self.me.clone();
+        std::thread::Builder::new()
+            .name("fastenv-recheck".to_owned())
+            .spawn(move || loop {
+                std::thread::sleep(RECHECK_INTERVAL);
+                let Some(server) = me.upgrade() else {
+                    return;
+                };
+                server.settle_recovered(Settle::All);
+                if server.recovered_ids().is_empty() {
+                    return;
+                }
+            })?;
+        Ok(())
+    }
+
+    fn recovered_ids(&self) -> Vec<(String, Arc<Gate>)> {
+        self.recovered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, gate)| (id.clone(), Arc::clone(gate)))
+            .collect()
+    }
+
+    /// Hold `inc` for a request that ends it, after any pass that is deciding it now. `None` when
+    /// the restart did not leave it live.
+    fn claim_recovered(&self, inc: &IncarnationId) -> Option<Claim> {
+        let gate = self
+            .recovered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(inc.as_str())
+            .cloned()?;
+        *gate.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        Some(Claim(gate))
+    }
+
+    /// Decide again about the incarnations the restart left live (`recovery::reconcile_incarnation`).
+    /// One whose end is recorded here gives back what it held, as a job's own exit does.
+    fn settle_recovered(&self, which: Settle) {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoRecheckAfterRestart {
+            return;
+        }
+        for (id, gate) in self.recovered_ids() {
+            let Ok(inc) = IncarnationId::parse(&id) else {
+                continue;
+            };
+            // Read before the gate, so a request never waits behind the cleanup of an `Uncertain` one.
+            let uncertain =
+                |v: &crate::journal::IncarnationView| v.lifecycle == Lifecycle::Uncertain;
+            if which == Settle::Exited
+                && self
+                    .journal
+                    .incarnation(&inc)
+                    .as_ref()
+                    .is_some_and(uncertain)
+            {
+                continue;
+            }
+            let claims = gate.lock().unwrap_or_else(|p| p.into_inner());
+            if *claims > 0 {
+                continue;
+            }
+            let live = self.journal.live_incarnations();
+            let Some(view) = live.into_iter().find(|v| v.id == inc) else {
+                // Another path recorded its end and gave back what it held.
+                self.forget_recovered(&inc);
+                continue;
+            };
+            if !uncertain(&view) && !self.adopted_process_exited(&inc) {
+                continue;
+            }
+            let jobs = jobs_at_restart(self.launcher.as_ref());
+            let mut report = recovery::Report::default();
+            if let Err(e) = recovery::reconcile_incarnation(
+                &self.journal,
+                self.probe.as_ref(),
+                jobs,
+                &view,
+                &mut report,
+            ) {
+                tracing::warn!(incarnation = %inc, error = %e, "a recovered incarnation is not decided");
+                continue;
+            }
+            if report.exited_unobserved.is_empty() && report.failed.is_empty() {
+                continue;
+            }
+            let name = cgroup_name(&inc);
+            // The charge, the volumes and the deadline go back only on a cgroup proven empty.
+            if let Some(proof) = recovery::confirm_cleanup(self.probe.as_ref(), &name).proof() {
+                self.close_relay(&inc);
+                let _ = self.ledger.release(inc.as_str(), proof);
+                self.detach_volumes(&inc, proof, &Proven { _cleaned: proof });
+                let _ = self.deadlines.release(&inc);
+                self.release_held(&inc);
+            }
+            self.forget_recovered(&inc);
+        }
+    }
+
+    /// True when the process this daemon adopted for `inc` is no longer running. A pin that cannot
+    /// be read is not an exit.
+    fn adopted_process_exited(&self, inc: &IncarnationId) -> bool {
+        self.adopted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|a| &a.incarnation == inc && matches!(a.pin.observed(), Ok(None)))
+    }
+
+    fn forget_recovered(&self, inc: &IncarnationId) {
+        self.recovered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+        self.adopted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|a| &a.incarnation != inc);
     }
 
     pub fn journal(&self) -> &Arc<Journal> {
@@ -1371,6 +1548,8 @@ impl Server {
             Ok(v) => v,
             Err(r) => return refusal_reply(&r),
         };
+        // No request reads, or acts on, a recovered incarnation as running after its process exited.
+        self.settle_recovered(Settle::Exited);
         match verb.query() {
             Some("operation") => return self.query_operation(principal, req),
             Some("snapshot") => return self.query_snapshot(principal, req),
@@ -1470,6 +1649,8 @@ impl Server {
             );
         };
 
+        // A new reader never reads an exited recovered job as running.
+        self.settle_recovered(Settle::Exited);
         let mut events = None;
         let mut logs = None;
         let resume = match kind {
@@ -2040,6 +2221,10 @@ impl Server {
             Err(e) => return journal_error_reply(&e),
         };
         self.crash_if(CrashPoint::AfterIntent, env.body.op());
+        let _claim = match (&env.body, &env.incarnation) {
+            (Mutation::Stop { .. }, Some(inc)) => self.claim_recovered(inc),
+            _ => None,
+        };
         let done = match &env.body {
             Mutation::Create { spec } | Mutation::Replace { spec } => {
                 self.do_generation(&ticket, env, spec)
