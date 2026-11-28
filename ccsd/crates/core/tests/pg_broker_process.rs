@@ -43,8 +43,8 @@
 //!
 //! - `after_a_ten_second_lock_wait_the_same_broker_serves_again_within_the_bound`:
 //!   a connection asked during the wait is served, not refused, and so is one
-//!   asked after it, both within [`SERVED_AGAIN`] of the wait's end, by the
-//!   same broker process on the same session. The held connection is cut at
+//!   asked after it. Both have answered within [`SERVED_AGAIN`] of the wait's
+//!   end, through the same broker process on the same session. The held connection is cut at
 //!   its window's end, and a denial after the wait still refuses by name.
 //! - `defeat_run_without_the_connect_retry_a_connection_asked_during_the_wait_is_refused`
 
@@ -685,11 +685,14 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Its call to core then waits about 8 s: past the 5-second liveness bound,
 /// inside the broker's 10-second call timeout.
 const ASKED_AFTER: Duration = Duration::from_secs(2);
-/// The stated bound: a connection asked during or after the wait is open and
-/// has answered a query this long after the wait ends, at the latest.
+/// The stated bound: this long after the wait ends, at the latest, a
+/// connection asked after it is open and has answered a query. So is one asked
+/// [`ASKED_AFTER`] into the wait.
 const SERVED_AGAIN: Duration = Duration::from_secs(5);
 
 struct LockWait {
+    /// When the wait ended.
+    ended: Instant,
     /// What the connection asked during the wait came to, and when, counted
     /// from the wait's end.
     during: (Result<Vec<String>, String>, Duration),
@@ -720,6 +723,7 @@ fn force_lock_wait(core: &Core) -> LockWait {
     let (answer, at) = during;
     assert!(at >= ended, "answered while the lock was held: {answer:?}");
     LockWait {
+        ended,
         during: (answer, at - ended),
         held: held.query("select 1"),
     }
@@ -749,12 +753,13 @@ fn after_a_ten_second_lock_wait_the_same_broker_serves_again_within_the_bound() 
     println!("asked during the wait: served {took:?} after it ended");
     assert!(took < SERVED_AGAIN, "served {took:?} after the wait ended");
 
-    let after = Instant::now();
     assert_eq!(
         connect_and_ask(&core.endpoint()).expect("a connection after the wait"),
         vec![ROLE.to_string()]
     );
-    assert!(after.elapsed() < SERVED_AGAIN, "{:?}", after.elapsed());
+    let after = wait.ended.elapsed();
+    println!("asked after the wait: served {after:?} after it ended");
+    assert!(after < SERVED_AGAIN, "served {after:?} after the wait ended");
 
     // The wait did reach core's liveness check: core refused the late
     // observation once, and granted only the fresh one.

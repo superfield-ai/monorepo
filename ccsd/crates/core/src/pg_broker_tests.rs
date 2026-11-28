@@ -2552,6 +2552,11 @@ impl Authority for ConnectScript {
 /// What the workload is told, and the calls core got, when core answers a
 /// new connection with `answers`.
 fn refused_after(answers: &[Declined]) -> (String, Vec<[u8; 16]>) {
+    refused_within(Duration::from_secs(30), answers)
+}
+
+/// [`refused_after`] with this handshake timeout.
+fn refused_within(handshake: Duration, answers: &[Declined]) -> (String, Vec<[u8; 16]>) {
     let e = env();
     let authority = Arc::new(ConnectScript {
         answers: answers.to_vec(),
@@ -2565,7 +2570,9 @@ fn refused_after(answers: &[Declined]) -> (String, Vec<[u8; 16]>) {
     let broker = {
         let _g = tokio_rt.enter();
         let a: Arc<dyn Authority> = authority.clone();
-        PgBroker::bind(e.broker_cfg(), a).unwrap()
+        let mut cfg = e.broker_cfg();
+        cfg.handshake_timeout = handshake;
+        PgBroker::bind(cfg, a).unwrap()
     };
     let socket = broker.socket_path();
     tokio_rt.spawn(broker.run());
@@ -2615,4 +2622,13 @@ fn only_a_late_answer_is_asked_again() {
     ] {
         assert_eq!(refused_after(&[why]).1.len(), 1, "{why:?}");
     }
+}
+
+#[test]
+fn no_new_try_starts_once_the_handshake_deadline_is_reached() {
+    let stale = crate::runtime::Refusal::StaleLiveness.code();
+    // The next try would start 250 ms on, past a 200 ms handshake.
+    let (err, asked) = refused_within(Duration::from_millis(200), &[Declined::Refused(stale)]);
+    assert!(err.contains(&format!("(refusal {stale})")), "{err}");
+    assert_eq!(asked.len(), 1);
 }

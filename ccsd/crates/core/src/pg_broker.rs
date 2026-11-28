@@ -17,8 +17,9 @@
 //!    journals the use-intent before it opens the password. An answer of
 //!    `StaleLiveness` means the call reached core's checks too late, as when
 //!    it waited for core's state lock. The broker asks again, with a new
-//!    observation, up to [`CONNECT_LATE_RETRIES`] times inside the
-//!    handshake timeout. Every other refusal is final,
+//!    observation, up to [`CONNECT_LATE_RETRIES`] times, and starts no new
+//!    try once the handshake deadline is reached. Every other refusal is
+//!    final,
 //! 4. connects to the upstream, over verified TLS when [`UpstreamTls`] is
 //!    configured, runs SCRAM-SHA-256 (or SCRAM-SHA-256-PLUS over TLS) through
 //!    the bought `postgres-protocol` codec, requires the server's SCRAM proof,
@@ -1572,8 +1573,8 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
 /// asks again ([`late`]). Each try has its own connection ID and core runs
 /// every check on it again against current state: a session that was denied,
 /// expired or replaced meanwhile gets that refusal, which is final. No bound
-/// is widened, and the tries end at `deadline` or after
-/// [`CONNECT_LATE_RETRIES`] more.
+/// is widened. There are at most [`CONNECT_LATE_RETRIES`] more tries, and none
+/// starts at or after `deadline`.
 async fn authorize(
     shared: &Arc<Shared>,
     uid: u32,
