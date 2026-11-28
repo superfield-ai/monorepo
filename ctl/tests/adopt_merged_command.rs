@@ -1250,9 +1250,15 @@ fn a_rerun_after_a_failed_save_records_the_kept_logs() {
 /// `main`. Returns the merge commit.
 fn setup_with_criteria(name: &str) -> (PathBuf, PathBuf, PathBuf, String) {
     let (root, repo, store, _, _) = setup(name);
+    set_two_criteria(&repo, &store);
+    let merged = merge_ext(&repo);
+    (root, repo, store, merged)
+}
+
+fn set_two_criteria(repo: &Path, store: &Path) {
     ok(
-        &repo,
-        &store,
+        repo,
+        store,
         &[
             "set-criteria",
             "ext",
@@ -1262,15 +1268,15 @@ fn setup_with_criteria(name: &str) -> (PathBuf, PathBuf, PathBuf, String) {
             "three passes on main",
         ],
     );
-    git(&repo, &["checkout", "-q", "-b", "ext"]);
-    git(&repo, &["commit", "-q", "--allow-empty", "-m", "ext work"]);
-    git(&repo, &["checkout", "-q", "main"]);
-    git(
-        &repo,
-        &["merge", "-q", "--no-ff", "-m", "merge: ext", "ext"],
-    );
-    let merged = git(&repo, &["rev-parse", "HEAD"]);
-    (root, repo, store, merged)
+}
+
+/// Merge a new `ext` branch into `main` and return the merge commit.
+fn merge_ext(repo: &Path) -> String {
+    git(repo, &["checkout", "-q", "-b", "ext"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "ext work"]);
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["merge", "-q", "--no-ff", "-m", "merge: ext", "ext"]);
+    git(repo, &["rev-parse", "HEAD"])
 }
 
 fn ok(repo: &Path, store: &Path, args: &[&str]) -> String {
@@ -1530,17 +1536,18 @@ fn assert_still_pending(repo: &Path, store: &Path) {
     assert!(plan.contains("waits on: ext"), "{plan}");
 }
 
-/// A group of the feature's own never hides unticked criteria: not one added
-/// before adoption with all its items done, and not an empty one added after.
+/// A group of the feature's own never hides unticked criteria. A group added
+/// before the criteria leaves them with no group of their own, here with all of
+/// its items done. An empty group added after adoption changes nothing either.
 #[test]
-fn adopt_merged_keeps_criteria_open_beside_a_group_added_before_or_after() {
+fn adopt_merged_keeps_criteria_open_beside_a_group_of_the_features_own() {
     for before in [true, false] {
         let name = if before {
             "group-before"
         } else {
             "group-after"
         };
-        let (root, repo, store, merged) = setup_with_criteria(name);
+        let (root, repo, store, _, _) = setup(name);
         let add = ["add-checklist-group", "ext", "extra", "--title", "Extra"];
         if before {
             ok(&repo, &store, &add);
@@ -1555,6 +1562,8 @@ fn adopt_merged_keeps_criteria_open_beside_a_group_added_before_or_after() {
                 &["complete-checklist-item", "ext", "extra", "one"],
             );
         }
+        set_two_criteria(&repo, &store);
+        let merged = merge_ext(&repo);
         let said = ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
         assert!(said.contains("ext is not complete"), "{said}");
         if !before {
