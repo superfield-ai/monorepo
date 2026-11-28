@@ -694,6 +694,20 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `cleanup-worktrees` | yes | Remove worktrees for merged/wontfix features |
 | `worktree-status` | no | Show dirty/detached status for all feature worktrees, each with its feature's claim state |
 
+### Build output folders and their logs
+
+A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build-output register <id> <dir>` and freed by `adopt-merged` or `build-output release`, only for a merged or wontfix feature, only when no process has a file open under it, and never by age. The path guards and the ledger are `crates/core/src/build_output.rs`.
+
+**`adopt-merged` keeps the logs** (`adopt-merged-keeps-build-logs`, `crates/core/src/build_logs.rs`). Right before it deletes a folder, it moves the folder's logs to `<state_dir>/<repo>/logs/adopted/<feature>/<folder name>/`, keeping each relative path. `<state_dir>` is the `state_dir` key, by default `$XDG_STATE_HOME/forgectl`.
+
+- A log is a file directly in the folder or in its `target/` with the extension `log`, `out`, `txt`, `md`, `json`, `jsonl`, `tsv` or `xml` (hidden files excluded). It is also any file under a directory there named `logs`, `ccsd-evidence` or `nextest`. A `FORGECTL_CI_REPORT` file written at one of those places is kept like any other.
+- Everything else is deleted with the folder. A log written anywhere else, inside or outside the folder, is not collected. Symlinks are never followed.
+- `logs/adopted` has one size cap of 512 MiB over all features together, so each feature's directory is under it too. Over the cap, the files with the oldest modification time are deleted first. A single file larger than the cap is not kept, and the command says so.
+- The command prints the path and appends a dated note naming it to the feature's handoff. The path is on this node only.
+- A folder whose logs cannot be moved is not deleted. Its ledger record stays and the reason is printed.
+- `build-output release` run by hand moves nothing.
+- `logs.retention_days` and `ci prune` do not touch `logs/adopted`: they walk `logs/ci`.
+
 ### The unified read commands: `show` and `next`
 
 Owner decision, 31 October 2026 (`forgectl-unified-show-and-next`): "we should just have a subcommand called show and then have various filters we can apply. The default shows a full tree view of INCOMPLETE tasks. Then we can have filters like --ready --completed etc. Plus, the next task should have an (n) variable which would pick the next N non-conflicting parallelizable tasks. The next task command should call the same internal functions as show and they should always be coherent with one another."

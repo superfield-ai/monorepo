@@ -1070,3 +1070,178 @@ fn merge_feature_refuses_a_contested_audit_as_a_whole() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// forgectl with a private `HOME` and state directory under `root`, so the
+/// build root, the ledger and the log directory belong to one test.
+fn forgectl_at_home(root: &Path, repo: &Path, store: &Path, args: &[&str]) -> Output {
+    crate::support::forgectl()
+        .current_dir(repo)
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .unwrap()
+}
+
+/// A registered build folder for `ext` under the private home of `root`.
+fn registered_build_dir(root: &Path, repo: &Path, store: &Path, files: &[&str]) -> PathBuf {
+    // The private home has no git identity, and the plan commit needs one.
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(
+        root.join("home/.gitconfig"),
+        "[user]\n\tname = t\n\temail = t@t\n",
+    )
+    .unwrap();
+    let build = root.join("home/tmp/monorepo-ci-user/wt-ext");
+    for f in files {
+        let path = build.join(f);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, f).unwrap();
+    }
+    let o = forgectl_at_home(
+        root,
+        repo,
+        store,
+        &[
+            "build-output",
+            "register",
+            "ext",
+            build.to_str().unwrap(),
+            "--owner",
+            "ci-user:test",
+        ],
+    );
+    assert!(o.status.success(), "register: {}", out(&o));
+    build
+}
+
+#[test]
+fn adopt_merged_keeps_the_logs_and_removes_the_build_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, repo, store, on_trunk, _) = setup("keeps-logs");
+    let logs = [
+        "logs/ci.log",
+        "target/forge-test-skips.tsv",
+        "target/ci-report.json",
+        "target/nextest/ci/junit.xml",
+    ];
+    let mut files = logs.to_vec();
+    files.push("target/debug/artifact");
+    let build = registered_build_dir(&root, &repo, &store, &files);
+    // A read-only tree, as a run leaves one.
+    std::fs::set_permissions(build.join("logs"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let adopted = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    );
+    let said = out(&adopted);
+    assert!(adopted.status.success(), "{said}");
+    assert!(!build.exists(), "the build folder is gone: {said}");
+    let kept = root.join("state/forgectl/proj/logs/adopted/ext");
+    for f in logs {
+        assert_eq!(
+            std::fs::read_to_string(kept.join("wt-ext").join(f))
+                .unwrap_or_else(|e| panic!("{f}: {e}\n{said}")),
+            f
+        );
+    }
+    assert!(!kept.join("wt-ext/target/debug").exists(), "{said}");
+    let path = kept.display().to_string();
+    assert!(said.contains(&path), "the path is printed: {said}");
+    let shown = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["show-feature", "ext"],
+    ));
+    assert!(shown.contains("adopt-merged] Build logs"), "{shown}");
+    assert!(shown.contains(&path), "{shown}");
+    // The plan's own commit holds the note, so it outlives the node caches.
+    assert!(
+        git(&store, &["grep", "-c", "adopt-merged] Build logs", "HEAD"]).contains("ext.yaml"),
+        "the plan records the note"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The log directory stays under its cap through `adopt-merged`: the oldest
+/// file is dropped. Sparse files, so the test writes almost nothing.
+#[test]
+fn adopt_merged_drops_the_oldest_logs_to_stay_under_the_cap() {
+    use forge_core::build_logs::LOG_CAP_BYTES;
+    use std::time::{Duration, SystemTime};
+    let (root, repo, store, on_trunk, _) = setup("log-cap");
+    let adopted_logs = root.join("state/forgectl/proj/logs/adopted");
+    let build = registered_build_dir(&root, &repo, &store, &["logs/new.log"]);
+    let old = adopted_logs.join("earlier/wt/logs/old.log");
+    let newer = adopted_logs.join("earlier/wt/logs/newer.log");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    for (path, age) in [(&old, 1_000), (&newer, 2_000)] {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len(LOG_CAP_BYTES / 2).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(age))
+            .unwrap();
+    }
+
+    let adopted = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    );
+    let said = out(&adopted);
+    assert!(adopted.status.success(), "{said}");
+    assert!(!build.exists(), "{said}");
+    assert!(!old.exists(), "the oldest log is dropped: {said}");
+    assert!(newer.exists(), "{said}");
+    assert!(
+        adopted_logs.join("ext/wt-ext/logs/new.log").exists(),
+        "{said}"
+    );
+    assert!(said.contains("dropped the 1 oldest"), "{said}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A save that fails after the folder is gone loses no log, and the rerun
+/// records where they are.
+#[test]
+fn a_rerun_after_a_failed_save_records_the_kept_logs() {
+    let (root, repo, store, on_trunk, _) = setup("logs-rerun");
+    let build = registered_build_dir(&root, &repo, &store, &["logs/ci.log"]);
+    let args = ["adopt-merged", "ext", "--commit", on_trunk.as_str()];
+    // Without an identity the plan commit fails, so the save is refused.
+    let identity = root.join("home/.gitconfig");
+    let kept_identity = std::fs::read_to_string(&identity).unwrap();
+    std::fs::write(&identity, "[user]\n\tuseConfigOnly = true\n").unwrap();
+    let failed = forgectl_at_home(&root, &repo, &store, &args);
+    assert!(!failed.status.success(), "{}", out(&failed));
+    assert!(!build.exists(), "{}", out(&failed));
+    let kept = root.join("state/forgectl/proj/logs/adopted/ext");
+    assert!(
+        kept.join("wt-ext/logs/ci.log").is_file(),
+        "{}",
+        out(&failed)
+    );
+
+    std::fs::write(&identity, kept_identity).unwrap();
+    let again = forgectl_at_home(&root, &repo, &store, &args);
+    assert!(again.status.success(), "{}", out(&again));
+    let shown = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["show-feature", "ext"],
+    ));
+    assert!(shown.contains(&kept.display().to_string()), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
