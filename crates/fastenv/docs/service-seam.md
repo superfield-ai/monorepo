@@ -413,6 +413,8 @@ Recovery rules, in `recovery::reconcile`:
 - A cgroup `inc-<uuid>` under the reserved root that the journal does not know,
   or that a finished incarnation left running, is killed. Any other name is
   reported and left alone. A probe error leaves the incarnation `Uncertain`.
+- The version 1 server decides again about what the restart left live. See
+  "A job never reads running after its process is gone".
 
 ### Socket grant, as implemented
 
@@ -2298,8 +2300,8 @@ asynchronous, so the next server can still see the old job's process. A launcher
 so (`HoldLauncher::jobs_end_with_server`, true for `NsHold`). For it, recovery never adopts such a process
 (`recovery::JobsAtRestart::EndWithTheirServer`). It kills it and its cgroup, and records `exited` with the note
 `the job ended with its server`, or `failed` for a job never activated. A cgroup that does not empty within the 2
-second cleanup grace holds the incarnation `uncertain`, which refuses a new exec, until a later restart finds it empty.
-Nothing else resolves it.
+second cleanup grace holds the incarnation `uncertain`, which refuses a new exec, until the server's recheck timer or a
+later restart finds it empty (see "A job never reads running after its process is gone").
 
 The failure this fixes. A server that adopted the exiting process read it `running`. A new exec on it passed the
 incarnation check, found no image pin, because the pin belonged to the dead server, and was refused as
@@ -2313,6 +2315,41 @@ That this path caused it is inferred from the code and the reproduction. That ru
 admission refusal is not ruled out. The next one is logged with its step and reason. Tests:
 `a_job_still_exiting_at_restart_ends_with_its_server_and_is_never_adopted` (`tests/native_faults.rs`, grant tier) and
 two cases in `tests/runtime_journal.rs`.
+
+**A job never reads running after its process is gone** (feature `fastenv-job-state-after-server-death`). The cause:
+recovery decided once, when the server opened, and nothing watched what it left live. The thread that records a job's
+own exit is started only by the daemon that launched the job. So an adopted job whose process exited later read
+`running` with no end, and so did a job adopted while it was still exiting (`recovery::reconcile_one`). An
+`uncertain` one waited for the next restart.
+
+The version 1 server now decides again about every incarnation its restart left live, with the same rule
+(`recovery::reconcile_incarnation`).
+
+- Before it answers a request or opens a stream, it checks the pidfd of each adopted incarnation that does not read
+  `uncertain`. An exited one is finished first, so no later read says `running`. A gone process leaves `exited` with
+  `unobserved` and the note `the process is gone`, or `failed` for one never activated. The charge, the volumes and
+  the deadline go back only on a cgroup proven empty.
+- A cgroup that does not empty holds the incarnation `uncertain`, with the reason.
+- A timer repeats the check every second and also decides each such `uncertain` incarnation. One whose activation
+  was in flight stays `uncertain` while its process runs, and is finished once it is gone.
+- A `stop` of such an incarnation records its end itself. The check and the timer leave it alone until the stop's
+  result is stored.
+
+An open event stream learns of an end from the timer, so up to one interval late. The 1 second interval is an
+implementer default, not an owner decision. Adoption applies only to a launcher whose jobs can outlive their server.
+On the Native provider every job still ends with its server.
+
+| Test (`tests/wire_lifecycle.rs`, a real daemon process ended with SIGKILL)                    | What it checks                                                          |
+| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `a_job_whose_payload_died_with_its_server_reads_ended_with_a_reason`                          | The next daemon's first answer says it ended, with the reason           |
+| `a_job_alive_across_a_restart_is_adopted_and_reads_running_until_its_payload_dies`            | Adopted and `running`. The first read after the payload dies says ended |
+| `an_uncertain_recovered_job_whose_payload_dies_is_ended_without_another_restart`              | The timer finishes an `uncertain` one once its process is gone          |
+| `a_recovered_job_whose_cgroup_empties_late_is_ended_by_the_timer`                             | Held `uncertain` and charged, then finished once the cgroup reads empty |
+| `a_stop_of_an_adopted_job_is_not_overtaken_by_a_read_or_the_timer`                            | The stop's own result is stored                                         |
+| `defeat_run_without_the_recheck_an_adopted_job_reads_running_after_its_payload_died` (defeat) | Without the recheck the job reads `running` after its payload died      |
+
+At grant tier, the job still exiting at restart in `tests/native_faults.rs` is finished by the same daemon once it has
+gone. These are developer-host and fixture runs, advisory.
 
 What a provider declares. `FaultControl::adoption` has no default. Every
 provider says whether it adopts. `Ok` declares adoption, and the cases run every
