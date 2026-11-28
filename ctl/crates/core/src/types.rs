@@ -564,18 +564,12 @@ impl Feature {
         Ok(())
     }
 
-    /// Every pending item of [`Self::effective_checklist`], with its group id,
-    /// in list order. What `adopt-merged` holds a feature open on. Acceptance
-    /// criteria with no legacy group count as pending too: a feature that added
-    /// a group of its own first has ticked none of them.
+    /// Every pending item of the checklist, with its group id, in list order.
+    /// What `adopt-merged` holds a feature open on. An acceptance criterion
+    /// with no item of its own counts as pending too
+    /// ([`with_criteria_covered`]).
     pub fn open_checklist_items(&self) -> Vec<(String, ChecklistItem)> {
-        let mut groups = self.effective_checklist();
-        if !self.acceptance_criteria.is_empty()
-            && !groups.iter().any(|g| g.id == LEGACY_CHECKLIST_GROUP_ID)
-        {
-            groups.push(legacy_checklist_group(&self.acceptance_criteria));
-        }
-        groups
+        with_criteria_covered(self.checklist.clone(), &self.acceptance_criteria)
             .into_iter()
             .flat_map(|group| {
                 let id = group.id;
@@ -588,15 +582,14 @@ impl Feature {
             .collect()
     }
 
-    /// Store the legacy criteria group if the criteria have none, so that
-    /// `show-feature` lists what a pending merge waits on.
-    pub(crate) fn materialize_legacy_group(&mut self) {
-        if !self.acceptance_criteria.is_empty()
-            && self.checklist_group(LEGACY_CHECKLIST_GROUP_ID).is_none()
-        {
-            self.checklist
-                .push(legacy_checklist_group(&self.acceptance_criteria));
-        }
+    /// Store an item for every acceptance criterion that has none, so that
+    /// `show-feature` lists what a pending merge waits on and each can be
+    /// ticked.
+    pub(crate) fn cover_criteria(&mut self) {
+        self.checklist = with_criteria_covered(
+            std::mem::take(&mut self.checklist),
+            &self.acceptance_criteria,
+        );
     }
 
     /// The commit this feature's work merged at: the merge commit of a merged
@@ -645,12 +638,8 @@ impl Feature {
         &mut self,
         group_id: &str,
     ) -> Result<&mut ChecklistGroup, ChecklistError> {
-        if group_id == LEGACY_CHECKLIST_GROUP_ID
-            && !self.checklist.iter().any(|g| g.id == group_id)
-            && !self.acceptance_criteria.is_empty()
-        {
-            self.checklist
-                .push(legacy_checklist_group(&self.acceptance_criteria));
+        if group_id == LEGACY_CHECKLIST_GROUP_ID {
+            self.cover_criteria();
         }
         let known = self.known_checklist_groups();
         self.checklist_group_mut(group_id)
@@ -1113,6 +1102,52 @@ pub fn legacy_checklist_group(criteria: &[String]) -> ChecklistGroup {
             .map(|(i, text)| ChecklistItem::new(format!("legacy-{}", i + 1), text.clone()))
             .collect(),
     }
+}
+
+/// `groups`, with every criterion holding one item in the legacy group.
+///
+/// Criteria are counted from items, never from the presence of a group of that
+/// name: an empty or partial `legacy-acceptance-criteria` group, added by hand,
+/// hides nothing. An item stands for a criterion when its text is the
+/// criterion's, one item for one criterion. A criterion with none is appended
+/// as a pending item, to a new legacy group if there is none.
+pub fn with_criteria_covered(
+    mut groups: Vec<ChecklistGroup>,
+    criteria: &[String],
+) -> Vec<ChecklistGroup> {
+    let at = groups
+        .iter()
+        .position(|g| g.id == LEGACY_CHECKLIST_GROUP_ID);
+    let held: &[ChecklistItem] = at.map_or(&[], |i| &groups[i].items);
+    let mut unused: Vec<&str> = held.iter().map(|item| item.text.as_str()).collect();
+    let mut taken: Vec<String> = held.iter().map(|item| item.id.clone()).collect();
+    let mut missing = Vec::new();
+    for (i, text) in criteria.iter().enumerate() {
+        if let Some(found) = unused.iter().position(|held| held == text) {
+            unused.swap_remove(found);
+            continue;
+        }
+        let mut id = format!("legacy-{}", i + 1);
+        let mut again = 1;
+        while taken.contains(&id) {
+            again += 1;
+            id = format!("legacy-{}-{}", i + 1, again);
+        }
+        taken.push(id.clone());
+        missing.push(ChecklistItem::new(id, text.clone()));
+    }
+    if missing.is_empty() {
+        return groups;
+    }
+    match at {
+        Some(i) => groups[i].items.extend(missing),
+        None => {
+            let mut group = legacy_checklist_group(&[]);
+            group.items = missing;
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 /// The checklist a feature should read once its legacy `acceptance_criteria`

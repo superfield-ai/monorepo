@@ -177,6 +177,14 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   The first tags for the groups completed before this cadence existed were
   cut this way on 2026-10-09.
 
+### Release notes
+
+The notes of a release are its section of `CHANGELOG.md`. Before the bump
+commit, name the `Unreleased` section for the new version. Pass its text as the
+trunk tag's message (`scripts/release-tag.sh v<version> -m "<section>"`). A
+section that says all hosts must upgrade together means every host that writes
+the plan installs before any of them uses the new behaviour.
+
 ### Restarting flowd
 
 - Installing replaces the file on disk only. The running daemon keeps
