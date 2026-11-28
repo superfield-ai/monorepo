@@ -329,7 +329,9 @@ A restart ends the session supervisor and the broker. Recover CCSD first, then M
 
 Evidence: `ccsd` prints `a responder must run ccsd-ctl reconcile confirm` and the reasons: `unclean shutdown`, `latch newer`, `latch unreadable`.
 
-2. Check why the restart was unclean before you confirm. Read those reasons and the host's own log. An unclean shutdown that no restart or power loss explains is an incident. `latch unreadable: true` cannot be confirmed: the command is refused `Unavailable`.
+2. Check why the restart was unclean before you confirm. Read those reasons and the host's own log. An unclean shutdown that no restart or power loss explains is an incident. `latch unreadable: true` cannot be confirmed: the command is refused `Unavailable`. Stop here in that case.
+
+**Not built:** no command repairs an unreadable denial latch, and no plan feature covers this gap. Keep the store as it is and treat it as an incident.
 
 3. As the responder UID, confirm the reconcile.
 
@@ -373,7 +375,7 @@ Evidence: `ccsd` exits 0. Exit status 1 means the clean stop was refused, so the
 
 4. Start `ccsd` with the flags it had. If it asks for a reconcile, follow steps 2 and 3 of "Recover after a host restart or a power loss". Do not run `melt deploy resume`: `stop` removed the session record.
 
-5. Start the Postgres administrator's broker again on the application database, under a new session from `ccsd-ctl session bind` ("Secret rotation", step 5). Do not import its password again. A deploy reaches Postgres through it.
+5. Start the Postgres administrator's broker again. A deploy reaches Postgres through it. Do not import its password again. Bind a new session with `ccsd-ctl --socket $CCSD_SOCKET session bind`, giving `--workload`, `--uid`, `--path $PATH_PG_ADMIN`, `--destination` and `--digest`, and `--scope connect`. It prints the `--session-id` and `--incarnation-id` flags. Start `ccsd-pg-broker` as you did before, with those two flags replaced, on the endpoint of the spec's `admin:` entry. The session lasts at most 60 seconds and nothing renews it, so go on to step 6 at once.
 
 6. Deploy, check, and start your scheduler and backup worker supervisor again.
 
