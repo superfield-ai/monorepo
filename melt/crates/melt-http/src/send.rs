@@ -22,7 +22,7 @@ use tokio_io_timeout::TimeoutStream;
 
 use crate::{Body, BoxError, Bytes};
 
-/// The most bytes of a frame that one HTTP/2 stream must get accepted within one send timeout.
+/// The most bytes of a frame that one HTTP/2 stream must get accepted within one stream timeout.
 /// A longer frame goes out in slices of this size, which share the frame's memory.
 const H2_SLICE: usize = 64 * 1024;
 
@@ -32,10 +32,21 @@ pub(crate) type SendIo = Pin<Box<TimeoutStream<Socket>>>;
 /// Put the socket clock on an accepted connection. It sits under TLS, so it times the bytes the
 /// socket really takes. A zero timeout turns it off.
 pub(crate) fn send_io(tcp: TcpStream, timeout: Duration) -> SendIo {
-    let mut io = TimeoutStream::new(Socket {
-        tcp,
-        blocked: false,
-    });
+    timed(
+        Socket {
+            tcp,
+            blocked: false,
+        },
+        timeout,
+    )
+}
+
+/// The socket clock over any transport.
+pub(crate) fn timed<S: AsyncRead + AsyncWrite>(
+    io: S,
+    timeout: Duration,
+) -> Pin<Box<TimeoutStream<S>>> {
+    let mut io = TimeoutStream::new(io);
     io.set_write_timeout((!timeout.is_zero()).then_some(timeout));
     Box::pin(io)
 }

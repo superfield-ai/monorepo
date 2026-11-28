@@ -60,8 +60,12 @@ pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 256;
 pub const DEFAULT_LINGER_BYTES: u64 = 16 * 1024 * 1024;
 /// The default longest the server lingers on a connection after its last response.
 pub const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(5);
-/// The default longest a send may make no progress.
+/// The default longest a write to the socket may make no progress.
 pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// The default longest an HTTP/2 stream waits for the client to make room. A client makes room in
+/// batches, often half its window at once: 3 MiB of a 6 MiB window takes two minutes at 25 KiB
+/// each second.
+pub const DEFAULT_H2_SEND_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Which deliberate fault a defeat run injects. Only debug builds have it.
 #[cfg(debug_assertions)]
@@ -103,6 +107,7 @@ struct Limits {
     linger_bytes: u64,
     linger_timeout: Duration,
     send: Duration,
+    h2_send: Duration,
 }
 
 pub struct Server {
@@ -136,6 +141,7 @@ impl Server {
                 linger_bytes: DEFAULT_LINGER_BYTES,
                 linger_timeout: DEFAULT_LINGER_TIMEOUT,
                 send: DEFAULT_SEND_TIMEOUT,
+                h2_send: DEFAULT_H2_SEND_TIMEOUT,
             },
             max_pending: DEFAULT_MAX_PENDING_HANDSHAKES,
             trusted: Arc::new(TrustedProxies::none()),
@@ -229,15 +235,23 @@ impl Server {
         self
     }
 
-    /// How long a send may make no progress. A client that takes nothing for this long is cut
-    /// off, and its response body is dropped, which frees whatever the body holds. On HTTP/1.1
-    /// the connection is closed. On HTTP/2 a stalled stream is reset, and a connection whose
-    /// socket takes nothing is closed. A body that is slow to produce its next frame is not cut
-    /// off. A slow HTTP/1.1 client that keeps reading is not cut off either. An HTTP/2 client
-    /// shows progress only by its window updates, so it must read about half its window within
-    /// the timeout. Zero turns the timeout off (`docs/design/http.md`, "Stalled sends").
+    /// How long a write to the socket may make no progress, on HTTP/1.1 and HTTP/2. A client
+    /// that takes nothing for this long is cut off: the connection is closed, and its response
+    /// body is dropped, which frees whatever the body holds. A client that keeps reading, however
+    /// slowly its socket drains, is not cut off, and neither is a body that is slow to produce its
+    /// next frame. Zero turns this timeout off (`docs/design/http.md`, "Stalled sends").
     pub fn send_timeout(mut self, d: Duration) -> Server {
         self.limits.send = d;
+        self
+    }
+
+    /// How long an HTTP/2 stream waits for the client to make room in its flow-control window.
+    /// A client can stop taking one stream while it still reads the connection. After this long
+    /// that stream is reset and its response body is dropped. The client shows progress only by
+    /// its window updates, so it must read about half its window within this time. Zero turns
+    /// this timeout off (`docs/design/http.md`, "Stalled sends").
+    pub fn h2_send_timeout(mut self, d: Duration) -> Server {
+        self.limits.h2_send = d;
         self
     }
 
@@ -465,10 +479,10 @@ where
         if !first.swap(true, Ordering::SeqCst) {
             slot.release();
         }
-        let send = limits.send;
+        let wait = limits.h2_send;
         // Only HTTP/2 needs the stream clock. HTTP/1.1 sends one response at a time, so a
         // client that stops taking it blocks the socket.
-        let paced = req.version() == http::Version::HTTP_2 && !send.is_zero();
+        let paced = req.version() == http::Version::HTTP_2 && !wait.is_zero();
         let answer = async move {
             let (head, body) = req.into_parts();
             // The one path rule: a path that is not canonical gets 404 here, before the health match, every
@@ -504,7 +518,7 @@ where
             let res: Result<Response, std::convert::Infallible> = answer.await;
             res.map(|res| {
                 if paced {
-                    res.map(|body| Paced::new(body, send).boxed())
+                    res.map(|body| Paced::new(body, wait).boxed())
                 } else {
                     res
                 }
@@ -661,7 +675,9 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
+    use crate::send::timed;
     use crate::{BoxError, Bytes};
+    use hyper_util::rt::TokioExecutor;
 
     /// The address and length of each run of bytes the transport took.
     type Writes = Arc<Mutex<Vec<(usize, usize)>>>;
@@ -839,5 +855,111 @@ mod tests {
                 FRAME * FRAMES
             );
         }
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A server at its default settings on an in-memory connection. Returns the client's end.
+    /// Both timeouts run on tokio's clock, which a paused test moves.
+    async fn at_the_defaults(
+        file: usize,
+        held: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::io::DuplexStream {
+        let router = Router::new().get("/file", move |_req| {
+            let held = held.clone();
+            async move {
+                let slot = held.try_acquire_owned().unwrap();
+                let frame = Bytes::from(vec![b'x'; 64 * 1024]);
+                let parts = (0..file / frame.len()).map(move |_| {
+                    // The body owns the slot, so dropping the body frees it.
+                    let _held = &slot;
+                    Ok::<_, BoxError>(Frame::data(frame.clone()))
+                });
+                http::Response::new(StreamBody::new(futures_util::stream::iter(parts)).boxed())
+            }
+        });
+        let server = Server::new(router);
+        let (client, accepted) = tokio::io::duplex(64 * 1024);
+        let (slot, evicted) = Arc::new(Pending::new(1)).admit();
+        let conn = Conn {
+            peer: "127.0.0.1:1".parse().unwrap(),
+            handler: server.build(),
+            ready: server.ready.clone(),
+            deep: None,
+            limits: server.limits,
+            slot,
+            trusted: server.trusted.clone(),
+            paths: Arc::new(server.paths.clone()),
+            own_headers: server.own_headers.clone(),
+        };
+        let io = timed(accepted, conn.limits.send);
+        tokio::spawn(serve_conn(io, conn, evicted));
+        client
+    }
+
+    const WINDOW: usize = 6 * MIB;
+
+    /// The client grants room as seldom as a browser does: only once it has read half of its
+    /// 6 MiB window, which takes 123 seconds at 25 KiB each second. 100 MiB takes 68 minutes,
+    /// on a simulated clock.
+    #[tokio::test(start_paused = true)]
+    async fn at_the_defaults_a_25_kib_per_second_h2_client_finishes_a_100_mib_download() {
+        const RATE: f64 = 25.0 * 1024.0;
+        let held = Arc::new(tokio::sync::Semaphore::new(1));
+        let io = at_the_defaults(100 * MIB, held).await;
+        let (send, connection) = h2::client::Builder::new()
+            .initial_window_size(WINDOW as u32)
+            .initial_connection_window_size(WINDOW as u32)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::get("http://t/file").body(()).unwrap();
+        let mut send = send.ready().await.unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let started = tokio::time::Instant::now();
+        let mut body = response.await.unwrap().into_body();
+        let (mut total, mut read, mut grants) = (0, 0, 0);
+        while let Some(data) = body.data().await {
+            let n = data
+                .expect("a client that keeps reading is not cut off")
+                .len();
+            total += n;
+            read += n;
+            tokio::time::sleep(Duration::from_secs_f64(n as f64 / RATE)).await;
+            if read >= WINDOW / 2 {
+                body.flow_control().release_capacity(read).unwrap();
+                read = 0;
+                grants += 1;
+            }
+        }
+        assert_eq!(total, 100 * MIB);
+        assert_eq!(grants, 33, "one grant for each 3 MiB");
+        assert!(started.elapsed() >= Duration::from_secs(4096));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn at_the_defaults_a_stalled_h2_stream_is_cut_off_after_the_h2_send_timeout() {
+        let held = Arc::new(tokio::sync::Semaphore::new(1));
+        let io = at_the_defaults(100 * MIB, held.clone()).await;
+        let (mut send, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(WINDOW as u32)
+            .initial_connection_window_size(WINDOW as u32)
+            .handshake(TokioIo::new(io))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::get("http://t/file")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let _stalled = send.send_request(request).await.unwrap();
+        let _freed = held.acquire().await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= crate::DEFAULT_H2_SEND_TIMEOUT
+                && took < crate::DEFAULT_H2_SEND_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
     }
 }

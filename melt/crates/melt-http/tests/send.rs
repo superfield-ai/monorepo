@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use melt_http::{BoxError, Bytes, Router, Server, StatusCode, TlsConfig, DEFAULT_SEND_TIMEOUT};
+use melt_http::{
+    BoxError, Bytes, Router, Server, StatusCode, TlsConfig, DEFAULT_H2_SEND_TIMEOUT,
+    DEFAULT_SEND_TIMEOUT,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -217,13 +220,19 @@ async fn read_h2(mut body: Incoming, pause: Duration) -> Result<usize, hyper::Er
 
 async fn serve(file: File, timeout: Duration) -> (Running, Arc<Semaphore>) {
     let (router, slots) = one_slot(file);
-    let srv = start(Server::new(router).send_timeout(timeout)).await;
+    let srv = start(
+        Server::new(router)
+            .send_timeout(timeout)
+            .h2_send_timeout(timeout),
+    )
+    .await;
     (srv, slots)
 }
 
 #[test]
-fn the_default_send_timeout_is_thirty_seconds() {
+fn the_default_send_timeouts() {
     assert_eq!(DEFAULT_SEND_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(DEFAULT_H2_SEND_TIMEOUT, Duration::from_secs(180));
 }
 
 #[tokio::test]
@@ -297,7 +306,7 @@ async fn an_h2_client_over_tls_that_stops_reading_a_stream_is_cut_off() {
     let srv = start(
         Server::new(router)
             .tls(TlsConfig::from_pem(&leaf, &key).unwrap())
-            .send_timeout(TIMEOUT),
+            .h2_send_timeout(TIMEOUT),
     )
     .await;
     let mut send = h2_over(tls(srv.addr, &ca, b"h2").await).await;

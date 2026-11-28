@@ -59,7 +59,9 @@ melt-pg = { version = "0.1.0", path = "../melt-pg" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs"] }
+# The HTTP/2 client of the 25 KiB each second test in src/server.rs, which chooses when it grants room.
+h2 = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs", "test-util"] }
 
 # These tests drive the bearer or session middleware, so they need `auth`.
 [[test]]
