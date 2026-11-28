@@ -119,6 +119,8 @@ melt deploy status $PREVIOUS_SPEC
 
 Evidence: `status` names the earlier digest as current and the broken one as previous, and `healthy`. The repositories on the volume are unchanged (`platform/tests/deploy.rs`, steps 6 and 7).
 
+Do not downgrade CCSD to a build from before its store format version (feature `ccsd-incident-block-followups`) on a store a newer build has opened: that build cannot read the version, and can only fail closed or apply weaker rules (CCSD ADR 0010, "Store format").
+
 A rollback restores images and configuration. It never undoes what a new image did to the volume or to the database schema. After a failed migration, restore the snapshot label the run printed (see "Restore"), then deploy the release that matches that schema.
 
 ## Backup

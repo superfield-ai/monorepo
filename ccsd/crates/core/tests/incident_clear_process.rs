@@ -18,11 +18,17 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ccsd_core::approval::{
+    ApprovalAction, ApprovalRequest, Approver, ApproverTier, Bundle, Roster, RosterEntry,
+    SoftwareApprover,
+};
 use ccsd_core::audit::{Action as AuditAction, AuditRecord};
 use ccsd_core::journal::replay_readonly;
 use ccsd_core::log_source::Position;
 use ccsd_core::policy::{Mode, Policy, SourceMode};
-use ccsd_core::runtime::{Config, Incident, MonitorFault, Refusal, Runtime, MAX_INCIDENTS};
+use ccsd_core::runtime::{
+    Config, Incident, MonitorFault, Refusal, Runtime, TeamRequestSpec, MAX_INCIDENTS,
+};
 use ccsd_protocol::{read_frame, write_frame, Frame, Message};
 
 const STORE: [u8; 16] = [0x5c; 16];
@@ -50,22 +56,36 @@ fn incident(offset: u64, lease: Option<[u8; 16]>) -> Incident {
     }
 }
 
-/// A store whose latch holds the saved block of one refused report: a lease
-/// and a source.
-fn store_with_a_saved_block(dir: &Path) {
-    let mut cfg = Config::new(dir, STORE);
-    cfg.admins = BTreeSet::from([me()]);
-    cfg.monitors = BTreeSet::from([me()]);
-    let rt = Runtime::bootstrap(cfg).unwrap();
-    let policy = Policy {
+fn monitored_policy(mode: Mode) -> Policy {
+    Policy {
         store_id: STORE,
         policy_epoch: 1,
         roster_epoch: 1,
-        mode: Mode::Development,
+        mode,
         rules: vec![],
         sources: BTreeMap::from([(SOURCE.to_string(), SourceMode::Mandatory)]),
-    };
-    rt.apply_policy(me(), &policy.encode()).unwrap();
+    }
+}
+
+/// A new store this UID administers and monitors.
+fn new_store(dir: &Path) -> Runtime {
+    let mut cfg = Config::new(dir, STORE);
+    cfg.admins = BTreeSet::from([me()]);
+    cfg.monitors = BTreeSet::from([me()]);
+    Runtime::bootstrap(cfg).unwrap()
+}
+
+/// A store whose latch holds the saved block of one refused report: a lease
+/// and a source.
+fn store_with_a_saved_block(dir: &Path) {
+    let rt = new_store(dir);
+    rt.apply_policy(me(), &monitored_policy(Mode::Development).encode())
+        .unwrap();
+    save_a_block(rt);
+}
+
+/// Fills the incident store, sends one report more and stops the runtime.
+fn save_a_block(rt: Runtime) {
     // The stored hits all name one other lease: none of them freezes a source,
     // so the block alone freezes it.
     let fill: Vec<Incident> = (0..MAX_INCIDENTS as u64)
@@ -170,18 +190,49 @@ impl Ccsd {
 
     /// `ccsd-ctl incidents clear`: success and its output.
     fn clear(&self) -> (bool, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
-            .arg("--socket")
-            .arg(&self.socket)
-            .args(["incidents", "clear"])
-            .env_clear()
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
-        (out.status.success(), text)
+        self.incidents(&["clear"])
     }
+
+    /// `ccsd-ctl incidents ...`: success and its output.
+    fn incidents(&self, args: &[&str]) -> (bool, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        cmd.arg("--socket")
+            .arg(&self.socket)
+            .arg("incidents")
+            .args(args);
+        output(cmd)
+    }
+}
+
+fn output(mut cmd: Command) -> (bool, String) {
+    let out = cmd.env_clear().stdin(Stdio::null()).output().unwrap();
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+/// `ccsd-approver ...`, which must succeed.
+fn approver(args: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-approver"));
+    cmd.args(args);
+    let (ok, text) = output(cmd);
+    assert!(ok, "{text}");
+    text
+}
+
+/// A short private directory for the socket and the store.
+fn site() -> (tempfile::TempDir, PathBuf) {
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let d = tempfile::Builder::new()
+        .prefix("ic-")
+        .tempdir_in(&base)
+        .unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = d.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (d, store)
 }
 
 impl Drop for Ccsd {
@@ -208,16 +259,7 @@ fn clears(store: &Path) -> Vec<(u32, u16)> {
 
 #[test]
 fn incidents_clear_lifts_a_saved_block_for_an_administrator_alone_and_is_audited() {
-    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
-    std::fs::create_dir_all(&base).unwrap();
-    let d = tempfile::Builder::new()
-        .prefix("ic-")
-        .tempdir_in(&base)
-        .unwrap();
-    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let store = d.path().join("store");
-    std::fs::create_dir(&store).unwrap();
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (d, store) = site();
     store_with_a_saved_block(&store);
     let socket = d.path().join("c.sock");
 
@@ -259,4 +301,130 @@ fn incidents_clear_lifts_a_saved_block_for_an_administrator_alone_and_is_audited
     assert!(ccsd.frozen().is_empty());
     let (ok, text) = ccsd.clear();
     assert!(!ok && text.contains("NoIncidentBlock"), "{text}");
+}
+
+const APPROVERS: [&str; 3] = ["alice", "bob", "carol"];
+
+/// A team store, 2 of 3, whose latch holds a saved block. The approver keys
+/// are files in `keys`.
+fn team_store_with_a_saved_block(dir: &Path, keys: &Path) {
+    let team: Vec<SoftwareApprover> = APPROVERS
+        .iter()
+        .map(|id| {
+            let key = keys.join(format!("{id}.key"));
+            approver(&["keygen", "--id", id, "--key", key.to_str().unwrap()]);
+            SoftwareApprover::load(id, &key).unwrap()
+        })
+        .collect();
+    let rt = new_store(dir);
+    let roster = Roster {
+        store_id: STORE,
+        epoch: 1,
+        threshold: 2,
+        entries: team
+            .iter()
+            .map(|a| RosterEntry {
+                id: a.approver_id().to_string(),
+                public_key: a.public_key(),
+                tier: ApproverTier::Software,
+                revoked: false,
+            })
+            .collect(),
+    };
+    for (action, payload) in [
+        (ApprovalAction::RosterChange, roster.encode()),
+        (
+            ApprovalAction::PolicyApply,
+            monitored_policy(Mode::Team).encode(),
+        ),
+    ] {
+        let request = rt
+            .approval_request(
+                me(),
+                &TeamRequestSpec {
+                    action,
+                    target: String::new(),
+                    payload: payload.clone(),
+                    recipient_key_hash: None,
+                    validity_secs: 300,
+                },
+            )
+            .unwrap();
+        let parsed = ApprovalRequest::decode(&request).unwrap();
+        let bundle = Bundle {
+            request,
+            payload,
+            sigs: team.iter().map(|a| a.approve(&parsed).unwrap()).collect(),
+        };
+        rt.approval_execute(me(), &bundle.encode()).unwrap();
+    }
+    save_a_block(rt);
+}
+
+#[test]
+fn a_team_mode_clear_over_ctl_succeeds_with_a_quorum_and_is_refused_without_one() {
+    let (d, store) = site();
+    let at = |name: &str| d.path().join(name).display().to_string();
+    team_store_with_a_saved_block(&store, d.path());
+    let ccsd = Ccsd::start(&d.path().join("c.sock"), &store, true);
+    let (ok, text) = ccsd.clear();
+    assert!(!ok && text.contains("QuorumRequired"), "{text}");
+
+    let (ok, text) = ccsd.incidents(&["request", "--out-dir", &at("")]);
+    assert!(ok, "{text}");
+    let op = text
+        .lines()
+        .find_map(|l| l.strip_prefix("operation_id "))
+        .unwrap()
+        .to_string();
+    let (request, payload) = (at(&format!("{op}.request")), at(&format!("{op}.payload")));
+    for id in &APPROVERS[..2] {
+        let shown = approver(&[
+            "sign",
+            "--id",
+            id,
+            "--key",
+            &at(&format!("{id}.key")),
+            "--request",
+            &request,
+            "--payload",
+            &payload,
+            "--out",
+            &at(&format!("{id}.sig")),
+            "--yes",
+        ]);
+        assert!(shown.contains(&format!("source {SOURCE}")), "{shown}");
+    }
+    let joined = |name: &str, signers: &[&str]| {
+        let out = at(name);
+        let sigs: Vec<String> = signers.iter().map(|id| at(&format!("{id}.sig"))).collect();
+        let mut args = vec![
+            "bundle",
+            "--request",
+            &request,
+            "--payload",
+            &payload,
+            "--out",
+            &out,
+        ];
+        for s in &sigs {
+            args.extend(["--sig", s]);
+        }
+        approver(&args);
+        out
+    };
+    let one = joined("one.bundle", &APPROVERS[..1]);
+    let (ok, text) = ccsd.incidents(&["clear", "--bundle", &one]);
+    assert!(!ok && text.contains("BelowQuorum"), "{text}");
+    assert_eq!(ccsd.frozen(), [SOURCE]);
+    let two = joined("two.bundle", &APPROVERS[..2]);
+    let (ok, text) = ccsd.incidents(&["clear", "--bundle", &two]);
+    assert!(ok, "{text}");
+    assert_eq!(
+        text,
+        format!("cleared 2\nlease {}\nsource {SOURCE}\n", hex(&LEASE))
+    );
+    assert!(ccsd.frozen().is_empty());
+    // Refused plain, refused below quorum, allowed with software approvers.
+    assert_eq!(clears(&store), [(me(), 100), (me(), 229), (me(), 3)]);
 }

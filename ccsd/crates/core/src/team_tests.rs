@@ -1564,3 +1564,124 @@ fn pending_requests_and_the_roster_are_listed_to_an_administrator_only() {
     e.advance(301);
     assert_eq!(rt.approval_pending(ADMIN).unwrap(), Vec::new());
 }
+
+// ---- the quorum clear of incident blocks (ADR 0010) -------------------------
+
+const SPOOL: &str = "spool";
+
+/// Saves the block of a refused report, as the monitor entry point does.
+fn save_block(rt: &Runtime, source: &str) {
+    let mut g = rt.inner.lock().unwrap();
+    g.deny_scope_as(4_000, crate::latch::source_scope(source), true);
+}
+
+fn blocked(rt: &Runtime, source: &str) -> bool {
+    let scope = crate::latch::source_scope(source);
+    rt.inner.lock().unwrap().denied.contains(&scope)
+}
+
+/// The action and outcome of each record of a clear and of a team approval.
+fn clear_records(src: &Env) -> Vec<(u8, u16)> {
+    let mut out = Vec::new();
+    crate::journal::replay_readonly(&src.cfg().journal_path(), |_, a| {
+        if let Some(a) = a {
+            let r = AuditRecord::decode(&a.bytes).unwrap();
+            if r.action == AuditAction::IncidentBlockClear as u8 {
+                out.push((r.action, r.outcome));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn a_team_mode_clear_needs_a_quorum_of_the_roster() {
+    let src = env();
+    let (rt, t) = team_store(&src);
+    save_block(&rt, SPOOL);
+    // One administrator does not clear.
+    assert_eq!(
+        rt.clear_incident_blocks(ADMIN),
+        Err(Refusal::QuorumRequired)
+    );
+    assert_eq!(
+        rt.incident_clear_request(OUTSIDER, 300).err(),
+        Some(Refusal::Unauthorized)
+    );
+    let p = rt.incident_clear_request(ADMIN, 300).unwrap();
+    let shown = crate::runtime::describe_incident_clear_payload(&p.payload).unwrap();
+    assert!(shown.contains("source digest "), "{shown}");
+    // The request is not one `team execute` runs.
+    let by_two = bundle(&p.request, &p.payload, &[&t[0], &t[2]]);
+    assert!(rt.approval_execute(ADMIN, &by_two).is_err());
+    // Below quorum: refused, and nothing is lifted.
+    let by_one = bundle(&p.request, &p.payload, &[&t[0]]);
+    assert_eq!(
+        rt.clear_incident_blocks_approved(ADMIN, &by_one),
+        Err(fault(ApprovalFault::BelowQuorum))
+    );
+    assert_eq!(
+        rt.clear_incident_blocks_approved(OUTSIDER, &by_two),
+        Err(Refusal::Unauthorized)
+    );
+    assert!(blocked(&rt, SPOOL));
+    // With the quorum: lifted, once.
+    let out = rt.clear_incident_blocks_approved(ADMIN, &by_two).unwrap();
+    assert_eq!(out.sources.len(), 1);
+    assert!(!blocked(&rt, SPOOL));
+    assert_eq!(
+        rt.clear_incident_blocks_approved(ADMIN, &by_two),
+        Err(fault(ApprovalFault::Replayed))
+    );
+    assert_eq!(
+        rt.incident_clear_request(ADMIN, 300).err(),
+        Some(Refusal::NoIncidentBlock)
+    );
+    assert_eq!(
+        clear_records(&src).last().map(|r| r.1),
+        Some(crate::runtime::refusal_code(&fault(
+            ApprovalFault::Replayed
+        )))
+    );
+    assert!(clear_records(&src).contains(&(
+        AuditAction::IncidentBlockClear as u8,
+        OUTCOME_ALLOWED_SOFTWARE_APPROVERS
+    )));
+    // The spent bundle and the clear survive a restart.
+    drop(rt);
+    let rt = src.reopen();
+    assert!(!blocked(&rt, SPOOL));
+    assert_eq!(
+        rt.clear_incident_blocks_approved(ADMIN, &by_two),
+        Err(fault(ApprovalFault::Replayed))
+    );
+    rt.verify_audit().unwrap();
+}
+
+/// The approvers sign the blocks they read: one saved since is not theirs.
+#[test]
+fn a_clear_bundle_for_other_blocks_is_stale() {
+    let src = env();
+    let (rt, t) = team_store(&src);
+    save_block(&rt, SPOOL);
+    let p = rt.incident_clear_request(ADMIN, 300).unwrap();
+    save_block(&rt, "later");
+    let signed = bundle(&p.request, &p.payload, &[&t[0], &t[1]]);
+    assert_eq!(
+        rt.clear_incident_blocks_approved(ADMIN, &signed),
+        Err(fault(ApprovalFault::StalePrecondition))
+    );
+    assert!(blocked(&rt, SPOOL) && blocked(&rt, "later"));
+}
+
+#[test]
+fn defeat_a_clear_with_no_quorum_check_lifts_on_one_administrator() {
+    let src = env();
+    let (rt, _t) = team_store(&src);
+    save_block(&rt, SPOOL);
+    rt.inner.lock().unwrap().cfg.defeat_clear_quorum = true;
+    assert!(rt.clear_incident_blocks(ADMIN).is_ok());
+    assert!(!blocked(&rt, SPOOL));
+}

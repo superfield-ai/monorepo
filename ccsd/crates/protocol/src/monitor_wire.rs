@@ -456,7 +456,21 @@ mod tests {
             89,
         );
         rt(Message::FrozenSourcesRequest, 90);
-        rt(Message::IncidentBlocksClear, 218);
+        rt(Message::IncidentBlocksClear { bundle: Vec::new() }, 218);
+        rt(
+            Message::IncidentBlocksClear {
+                bundle: vec![9; 32],
+            },
+            218,
+        );
+        rt(Message::IncidentClearRequest { validity_secs: 300 }, 220);
+        rt(
+            Message::IncidentClearReply {
+                request: vec![1; 8],
+                payload: vec![2; 8],
+            },
+            221,
+        );
         rt(
             Message::IncidentBlocksCleared {
                 leases: vec![[1; 16], [2; 16]],

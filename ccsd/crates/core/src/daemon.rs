@@ -1403,7 +1403,8 @@ async fn serve_connection(
             | Message::MonitorRecordIncidents { .. }
             | Message::MonitorRecordGap { .. }
             | Message::MonitorAckCursor { .. }
-            | Message::IncidentBlocksClear) => {
+            | Message::IncidentBlocksClear { .. }
+            | Message::IncidentClearRequest { .. }) => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
                         &mut stream,
@@ -1838,6 +1839,7 @@ async fn serve_connection(
             | Message::RotationWork { .. }
             | Message::FrozenSources { .. }
             | Message::IncidentBlocksCleared { .. }
+            | Message::IncidentClearReply { .. }
             | Message::MonitorCursor { .. }
             | Message::MonitorIncidentsRecorded { .. }
             | Message::AuditBatch { .. }

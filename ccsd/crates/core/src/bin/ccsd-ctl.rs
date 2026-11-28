@@ -28,7 +28,8 @@
 //! ccsd-ctl --socket PATH team pending --out-dir DIR
 //! ccsd-ctl --socket PATH team execute BUNDLE_FILE
 //! ccsd-ctl --socket PATH team roster [--out FILE]
-//! ccsd-ctl --socket PATH incidents clear
+//! ccsd-ctl --socket PATH incidents request --out-dir DIR [--validity-secs N]
+//! ccsd-ctl --socket PATH incidents clear [--bundle FILE]
 //! ccsd-ctl --socket PATH fence status
 //! ccsd-ctl --socket PATH fence item1|expiry-wait|activate
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
@@ -160,9 +161,11 @@
 //! * `incidents clear` lifts every saved block of a refused `TooManyIncidents`
 //!   report, after the operator checked what it named (ADR 0010, wire types 218
 //!   and 219). It prints each lease and source it lifted. It lifts no other
-//!   denial and revives no session. Core takes it only from an `--admin` UID in
-//!   a development policy, refuses it as `NoIncidentBlock` when no block is
-//!   saved, and audits it.
+//!   denial and revives no session. Core takes it only from an `--admin` UID,
+//!   refuses it as `NoIncidentBlock` when no block is saved, and audits it. In
+//!   team mode a plain clear is refused `QuorumRequired`: `incidents request`
+//!   (wire types 220 and 221) writes the request the approvers sign with
+//!   `ccsd-approver`, and `--bundle FILE` runs the clear their bundle names.
 //! * `audit rotate-key` starts a new audit stream epoch under a new signing
 //!   key while core runs (ADR 0036, wire type 213). It prints each epoch and
 //!   its key. Core takes it only from an `--admin` UID.
@@ -262,7 +265,8 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
   ccsd-ctl --socket PATH rotation show [JOB_HEX32]
   ccsd-ctl --socket PATH rotation schedules
-  ccsd-ctl --socket PATH incidents clear
+  ccsd-ctl --socket PATH incidents request --out-dir DIR [--validity-secs N]
+  ccsd-ctl --socket PATH incidents clear [--bundle FILE]
   ccsd-ctl --socket PATH team request policy|roster FILE --out-dir DIR [--validity-secs N]
   ccsd-ctl --socket PATH team pending --out-dir DIR
   ccsd-ctl --socket PATH team execute BUNDLE_FILE
@@ -1178,6 +1182,84 @@ fn team(
     Ok(())
 }
 
+/// `incidents request` and `incidents clear [--bundle FILE]` (ADR 0010).
+fn incidents(socket: &Path, verb: &str, args: Vec<String>) -> Result<(), Failure> {
+    let usage = |m: &str| Failure::Usage(m.to_string());
+    let mut flags = std::collections::BTreeMap::new();
+    let mut it = args.into_iter();
+    while let Some(flag) = it.next() {
+        let known = match verb {
+            "request" => flag == "--out-dir" || flag == "--validity-secs",
+            "clear" => flag == "--bundle",
+            _ => return Err(usage("incidents takes request or clear")),
+        };
+        if !known {
+            return Err(Failure::Usage(format!("unexpected argument {flag:?}")));
+        }
+        let v = it
+            .next()
+            .ok_or_else(|| Failure::Usage(format!("{flag} needs a value")))?;
+        if flags.insert(flag.clone(), v).is_some() {
+            return Err(Failure::Usage(format!("{flag} is given twice")));
+        }
+    }
+    match verb {
+        "request" => {
+            let dir = flags
+                .get("--out-dir")
+                .ok_or_else(|| usage("--out-dir is required"))?;
+            let validity_secs = match flags.get("--validity-secs") {
+                Some(v) => v
+                    .parse::<u64>()
+                    .map_err(|_| usage("--validity-secs must be a number"))?,
+                None => 300,
+            };
+            match call(socket, Message::IncidentClearRequest { validity_secs })? {
+                Message::IncidentClearReply { request, payload } => {
+                    for line in ccsd_core::team_client::write_request_files(
+                        Path::new(dir),
+                        &request,
+                        &payload,
+                    )
+                    .map_err(Failure::Core)?
+                    {
+                        println!("{line}");
+                    }
+                    Ok(())
+                }
+                other => Err(refused(socket, other)),
+            }
+        }
+        "clear" => {
+            let bundle = match flags.get("--bundle") {
+                Some(file) => {
+                    let b = std::fs::read(file)
+                        .map_err(|e| Failure::Usage(format!("cannot read {file}: {e}")))?;
+                    if b.is_empty() || b.len() > ccsd_protocol::seal_wire::MAX_SEAL_BLOB {
+                        return Err(Failure::Usage(format!("{file} is not a bundle")));
+                    }
+                    b
+                }
+                None => Vec::new(),
+            };
+            match call(socket, Message::IncidentBlocksClear { bundle })? {
+                Message::IncidentBlocksCleared { leases, sources } => {
+                    println!("cleared {}", leases.len() + sources.len());
+                    for l in &leases {
+                        println!("lease {}", hex(l));
+                    }
+                    for s in &sources {
+                        println!("source {s}");
+                    }
+                    Ok(())
+                }
+                other => Err(refused(socket, other)),
+            }
+        }
+        _ => Err(usage("incidents takes request or clear")),
+    }
+}
+
 /// The release commands. They open no socket and read no daemon state.
 fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
     use ccsd_core::artifacts as art;
@@ -1370,24 +1452,9 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let socket = need_socket(socket)?;
             rotation(&socket, verb, it)
         }
-        (Some("incidents"), Some("clear")) => {
+        (Some("incidents"), Some(verb)) => {
             let socket = need_socket(socket)?;
-            if let Some(extra) = it.next() {
-                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
-            }
-            match call(&socket, Message::IncidentBlocksClear)? {
-                Message::IncidentBlocksCleared { leases, sources } => {
-                    println!("cleared {}", leases.len() + sources.len());
-                    for l in &leases {
-                        println!("lease {}", hex(l));
-                    }
-                    for s in &sources {
-                        println!("source {s}");
-                    }
-                    Ok(())
-                }
-                other => Err(refused(&socket, other)),
-            }
+            incidents(&socket, verb, it.collect())
         }
         (Some("fence"), Some(verb)) => {
             let socket = need_socket(socket)?;

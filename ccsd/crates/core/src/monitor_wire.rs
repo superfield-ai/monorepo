@@ -84,7 +84,8 @@ pub fn is_monitor_request(m: &Message) -> bool {
             | Message::MonitorRecordIncidents { .. }
             | Message::MonitorRecordGap { .. }
             | Message::MonitorAckCursor { .. }
-            | Message::IncidentBlocksClear
+            | Message::IncidentBlocksClear { .. }
+            | Message::IncidentClearRequest { .. }
     )
 }
 
@@ -110,8 +111,19 @@ pub fn serve_with(
                 incidents: rt.incident_report(reader)?.into_iter().map(view).collect(),
             })
         }
-        Message::IncidentBlocksClear => {
-            let c = rt.clear_incident_blocks(uid)?;
+        Message::IncidentClearRequest { validity_secs } => {
+            let r = rt.incident_clear_request(uid, validity_secs)?;
+            Ok(Message::IncidentClearReply {
+                request: r.request,
+                payload: r.payload,
+            })
+        }
+        Message::IncidentBlocksClear { bundle } => {
+            let c = if bundle.is_empty() {
+                rt.clear_incident_blocks(uid)?
+            } else {
+                rt.clear_incident_blocks_approved(uid, &bundle)?
+            };
             Ok(Message::IncidentBlocksCleared {
                 leases: c.leases,
                 sources: c.sources,
