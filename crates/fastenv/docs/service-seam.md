@@ -1376,7 +1376,8 @@ registered fingerprint matches it. `serve` registers no secret, so only the patt
 cut at the spool bound inside a long line, or a name and its value split between two 64 KiB pieces, may not match
 it. Output past the bound that a reader's own publications made room for is captured, and the public stream's bound
 then prunes the oldest published segment. A reader that names a pruned position gets a `public-pruned` gap. A reader
-that names none starts at the earliest retained position.
+that names none starts at the earliest retained position. A PEM private key block that straddles two publications
+has only its first part replaced, because the later part carries no `BEGIN` line.
 
 What ran, on this host with the installed launcher (`FASTENV_HOST_GRANT=1`, real `fastenv serve`, a pinned
 one-layer `/bin/sh` image from the registry stand-in), in `tests/ns_job_output_capture.rs`:

@@ -1464,7 +1464,7 @@ mod tests {
             outbox_bytes: 4096,
             ..Bounds::default()
         };
-        let streams = Streams::new(l, NODE, bounds.clone());
+        let streams = Streams::new(l, NODE, bounds);
         let slot = streams.take("owner").expect("a slot");
         let open = StreamOpen::parse(&json!({
             "protocol": 1, "query": "logs", "incarnation": uuid(7),
