@@ -2,13 +2,13 @@
 # Checks the not-run list: every listed test exists as a #[test] fn in its file,
 # the lane prints every entry of its own in all three modes and no `hand` entry,
 # and outside the lane it prints none. A `hand` entry's test calls
-# forge_test_skip::not_run_without!, and every ctl test that calls it has a row.
+# forge_test_skip::not_run_without!, and every ctl or fastenv test that calls a not_run_without! has a row.
 # A defeat run: set DEFEAT=1 to add a bogus entry and see this fail.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 list=ci/not-run-in-ci.tsv
 # DEFEAT=1 adds a test that does not exist, DEFEAT=2 adds a plain fn that carries no test attribute, DEFEAT=3 adds
-# a `hand` row for a test with no guard, DEFEAT=4 drops the rows of a guarded test.
+# a `hand` row for a test with no guard, DEFEAT=4 drops the rows of a guarded test, DEFEAT=5 of a fastenv one.
 if [ -n "${DEFEAT:-}" ]; then
   list=$(mktemp -p "$HOME/tmp")
   case "$DEFEAT" in
@@ -16,6 +16,7 @@ if [ -n "${DEFEAT:-}" ]; then
     2) { cat ci/not-run-in-ci.tsv; printf 'crates/sharp/tests/sandbox_launcher.rs::through_the_launcher\tbogus\n'; } >"$list" ;;
     3) { cat ci/not-run-in-ci.tsv; printf 'ctl/crates/test-skip/src/lib.rs::tests::each_skip_is_one_line_of_test_and_reason\tbogus\thand\n'; } >"$list" ;;
     4) grep -v '::startup_closes_inherited_fds' ci/not-run-in-ci.tsv >"$list" ;;
+    5) grep -v '::a_pid_inside_the_job_cgroup_root_is_refused_by_name' ci/not-run-in-ci.tsv >"$list" ;;
     *) echo "unknown DEFEAT=$DEFEAT" >&2; exit 2 ;;
   esac
 fi
@@ -64,7 +65,7 @@ while IFS= read -r file; do
       index($1, file) == 1 { n = split($1, part, "::"); if (part[n] == name) found = 1 }
       END { exit !found }' "$list" || { echo "$file::$name calls not_run_without! and has no row" >&2; exit 1; }
   done < <(guarded "$file")
-done < <(git grep -l --untracked 'not_run_without!(' -- 'ctl/*.rs')
+done < <(git grep -l --untracked 'not_run_without!(' -- 'ctl/*.rs' 'crates/fastenv/*.rs')
 [ "$list" = ci/not-run-in-ci.tsv ] || rm -f "$list"
 lane=$(FORGE_DOCKER_API_CHILD=65534:65534 ci/not-run-in-ci.sh | wc -l)
 [ "$lane" -eq "$entries" ] || { echo "lane lists $lane of $entries" >&2; exit 1; }
@@ -77,7 +78,7 @@ json=$(FORGE_DOCKER_API_CHILD=65534:65534 ci/not-run-in-ci.sh --json | python3 -
 [ "$(env -u FORGE_DOCKER_API_CHILD ci/not-run-in-ci.sh --json)" = '[]' ] || { echo "outside the lane the report must be []" >&2; exit 1; }
 # Defeat runs, once, from the plain run: a missing test and a plain fn must each fail this check.
 if [ -z "${DEFEAT:-}" ]; then
-  for d in 1 2 3 4; do
+  for d in 1 2 3 4 5; do
     if DEFEAT=$d bash "$0" >/dev/null 2>&1; then echo "defeat $d was not caught" >&2; exit 1; fi
   done
 fi

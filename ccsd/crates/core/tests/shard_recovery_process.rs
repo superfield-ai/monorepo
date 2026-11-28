@@ -1367,7 +1367,9 @@ fn receipt_head(c: &Audited, seed: u8, key: [u8; 16]) {
     ) else {
         panic!("pull");
     };
-    if batch.head == 0 {
+    // Nothing unacknowledged: the sink retains all that core holds. A second
+    // receipt of one head has no record to name.
+    if batch.records.is_empty() {
         return;
     }
     let m = call(
@@ -1404,26 +1406,36 @@ fn d09_an_audit_sink_that_stops_receipting_denies_new_grants_on_that_shard() {
         let t = first(c);
         assert!(!t.starts_with("22 "), "denied for audit at the start: {t}");
     }
-    receipt_head(&a, 5, KEY_A);
-    receipt_head(&b, 6, KEY_B);
-    // A's sink stops. B's keeps receipting every few seconds for 65 seconds.
+    // Taken before A's last receipt, from which core counts the 60 seconds.
     let start = Instant::now();
-    let mut a_denied = None;
-    while start.elapsed() < Duration::from_secs(66) {
+    receipt_head(&a, 5, KEY_A);
+    // Core has taken that receipt by now, so 61 s from here the denial is due.
+    let receipted = Instant::now();
+    receipt_head(&b, 6, KEY_B);
+    // A's sink stops. B's keeps receipting every few seconds until A is
+    // denied. A request sent after the denial is due must be denied.
+    let a_denied;
+    loop {
         std::thread::sleep(Duration::from_secs(4));
         receipt_head(&b, 6, KEY_B);
+        let asked = receipted.elapsed();
         let t = first(&a);
         if t.starts_with("22 ") {
-            a_denied = Some((start.elapsed(), t));
+            a_denied = (start.elapsed(), t);
             break;
         }
+        assert!(
+            asked < Duration::from_secs(61),
+            "A was never denied for audit: admitted {asked:?} after its last receipt"
+        );
         let tb = first(&b);
         assert!(!tb.starts_with("22 "), "B was denied: {tb}");
     }
-    let (after, text) = a_denied.expect("A was never denied for audit");
+    let (after, text) = a_denied;
     eprintln!("A denied after {after:?}: {text}");
+    // Core counts whole seconds, so its 60 s can be a little over 59.
     assert!(
-        after >= Duration::from_secs(50),
+        after >= Duration::from_secs(59),
         "denied too early: {after:?}"
     );
     said.add(text);

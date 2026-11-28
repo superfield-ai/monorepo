@@ -2234,6 +2234,8 @@ impl Setup {
         }
         // Resolve the granted names against the table first, so an undeclared
         // name costs nothing.
+        // Only the debug-only defeat below adds to the list.
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut wanted = declarations.select(&granted, health)?;
         // The defeat: the daemon hands the job a control descriptor for every
         // endpoint it declares, not only the ones this grant names. Each extra

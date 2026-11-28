@@ -155,6 +155,18 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "watcher_token::request_enroll — asks the operator socket of serve --wire-config to enroll a recorded controller principal as one running pid, with the grant the controllers record names (docs/service-seam.md, The controller enrollment, as implemented)",
         },
         CommandParityEntry {
+            command: "run-enrolled",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::run_enrolled — holds a command, enrolls its pid as a recorded controller through the operator socket of serve --wire-config, writes the token, then lets it run (docs/service-seam.md, The native deploy token, as implemented)",
+        },
+        CommandParityEntry {
+            command: "unenroll-controller",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request_unenroll — asks the operator socket of serve --wire-config to end a recorded controller's enrollment (docs/service-seam.md, The controller enrollment, as implemented)",
+        },
+        CommandParityEntry {
             command: "grant-job",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
@@ -171,6 +183,12 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
             note: "watcher_token::request_unregister_volume — asks the operator socket of serve --wire-config to delete a registered volume, its data and its reservation (docs/service-seam.md, The volume registration, as implemented)",
+        },
+        CommandParityEntry {
+            command: "record-profile",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "record_profile — runs the native-service profile cases against a throwaway server and writes the run serve --wire-config reads as profile_evidence (docs/service-seam.md)",
         },
         CommandParityEntry {
             command: "doctor",
@@ -307,6 +325,13 @@ mod tests {
             "serve",
             "watchdog",
             "issue-watcher-token",
+            "enroll-controller",
+            "run-enrolled",
+            "unenroll-controller",
+            "grant-job",
+            "register-volume",
+            "unregister-volume",
+            "record-profile",
         ]
         .iter()
         .copied()
@@ -573,6 +598,15 @@ mod tests {
             "lint-manifest",
             // CCSD watcher token from the operator socket (docs/service-seam.md).
             "issue-watcher-token",
+            // The other operator socket verbs (docs/service-seam.md).
+            "enroll-controller",
+            "run-enrolled",
+            "unenroll-controller",
+            "grant-job",
+            "register-volume",
+            "unregister-volume",
+            // The recorded native-service profile run (docs/service-seam.md).
+            "record-profile",
         ]
         .iter()
         .copied()
