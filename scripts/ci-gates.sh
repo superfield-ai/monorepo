@@ -530,11 +530,12 @@ if [ "$mode" = "docs" ]; then
   # the tests below are updated with it. crates/fastenv is left out because
   # the profile does not cover its docs folder. It uses grep, not git, so it
   # runs in the CI image. Each reader has a test below that covers it: the
-  # melt-cli tests for new.rs, and the two ccsd-core tests for the ccsd files.
+  # melt-cli tests for new.rs, and the ccsd-core tests for the ccsd files.
   # Platform's vendor guard embeds nothing. It reads platform/docs/billing.md
   # at run time, so it stays below.
   expected_readers="ccsd/crates/core/src/capture_source_monitor_tests.rs
 ccsd/crates/core/src/pg_rotation.rs
+ccsd/crates/core/tests/scram_verifier_activation.rs
 melt/crates/melt-cli/src/new.rs"
   readers=$(grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules \
     --exclude-dir=.git 'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . |
@@ -570,6 +571,20 @@ melt/crates/melt-cli/src/new.rs"
   for t in "${ccsd_tests[@]}"; do
     if ! grep -qE "^test .*${t##*::} \.\.\. ok$" "$test_log"; then
       echo "the docs mode did not run ${t##*::}" >&2
+      exit 1
+    fi
+  done
+
+  # ccsd-core applies the CCSD policy of the deploy guide `melt new` writes (scram_verifier_activation.rs).
+  guide_tests=(
+    the_deploy_guides_policy_lets_an_initdb_job_with_scram_verifier_start
+    defeat_run_a_destination_on_the_admin_rule_refuses_the_initdb_session
+  )
+  cargo test --no-fail-fast -p ccsd-core --test scram_verifier_activation -- --exact "${guide_tests[@]}" 2>&1 |
+    tee -a "$test_log"
+  for t in "${guide_tests[@]}"; do
+    if ! grep -q "^test $t \.\.\. ok$" "$test_log"; then
+      echo "the docs mode did not run $t" >&2
       exit 1
     fi
   done
