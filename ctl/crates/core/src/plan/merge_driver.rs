@@ -765,7 +765,7 @@ fn merge_feature(
             })
         })?;
 
-    let merged = FeatureFileV1 {
+    let mut merged = FeatureFileV1 {
         format_version: schema::PLAN_FORMAT_VERSION,
         id: id.clone(),
         problem: resolve_scalar(
@@ -865,7 +865,18 @@ fn merge_feature(
             &theirs.completion_guessed,
             ctx,
         ),
+        pending_merge: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.pending_merge),
+            &ours.pending_merge,
+            &theirs.pending_merge,
+            ctx,
+        ),
     };
+    // A side that completed the feature has moved the commit out of the key.
+    if merged.outcome.as_deref() == Some("merged") {
+        merged.pending_merge = None;
+    }
+    merged.format_version = schema::feature_format_version(merged.pending_merge.as_deref());
 
     yaml::emit(&merged).map_err(|e| {
         Conflict::generic(
@@ -1299,5 +1310,32 @@ mod tests {
                 .unwrap();
             assert_eq!(shared.evidence.as_deref(), Some("merged abc"), "{merged}");
         }
+    }
+
+    /// `adopt-merged-respects-open-criteria`: a recorded pending merge
+    /// survives a merge of two plan branches, and the result takes the pending
+    /// version. A side that completed the feature drops it.
+    #[test]
+    fn a_pending_merge_survives_the_merge_driver_and_completion_drops_it() {
+        let ancestor = feature_text("");
+        let pending = feature_text("pending_merge: 'abc'\n").replacen(
+            &format!("format_version: {}", schema::PLAN_FORMAT_VERSION),
+            &format!("format_version: {}", schema::PENDING_MERGE_FORMAT_VERSION),
+            1,
+        );
+        let edited = feature_text("").replace("risk: 5", "risk: 6");
+        let c = ctx(1, "a", 100, "b");
+        let merged = merge_feature(&ancestor, &pending, &edited, &c)
+            .unwrap_or_else(|_| panic!("the merge must not conflict"));
+        let file = parse_feature_file(&merged).unwrap();
+        assert_eq!(file.pending_merge.as_deref(), Some("abc"), "{merged}");
+        assert_eq!(file.format_version, schema::PENDING_MERGE_FORMAT_VERSION);
+
+        let completed = feature_text("outcome: 'merged'\ncompleted_at: 100\n");
+        let merged = merge_feature(&pending, &pending, &completed, &c)
+            .unwrap_or_else(|_| panic!("the merge must not conflict"));
+        let file = parse_feature_file(&merged).unwrap();
+        assert_eq!(file.pending_merge, None, "{merged}");
+        assert_eq!(file.format_version, schema::PLAN_FORMAT_VERSION);
     }
 }

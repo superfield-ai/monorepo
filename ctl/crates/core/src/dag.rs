@@ -234,7 +234,7 @@ pub(crate) fn gates_clear(
 pub fn ready_features(features: &HashMap<String, Feature>, gates: &impl Gates) -> Vec<String> {
     let mut ready = Vec::new();
     for (id, feature) in features {
-        if feature.status.is_done() {
+        if !feature.status.awaits_work() {
             continue;
         }
         if !feature_deps_closed(features, id) {
@@ -304,6 +304,10 @@ pub fn check_merge_ready(
     };
     if f.status.is_done() {
         return vec!["already-done"];
+    }
+    // Its merge is already recorded; only its checklist is left to tick.
+    if f.status == FeatureStatus::MergedPendingCriteria {
+        return vec!["merged-pending-criteria"];
     }
     let mut reasons = Vec::new();
     if f.draft {
@@ -397,6 +401,21 @@ pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
     // checked before the merge derivation below.
     if f.status == FeatureStatus::Wontfix {
         return false;
+    }
+    // A merge recorded while checklist items were open outranks every other
+    // fact about the feature, a cached `merge_commit` included: nothing but
+    // the checklist completes it. With no item left open it is merged.
+    if let Some(sha) = f.pending_merge.clone() {
+        if f.open_checklist_items().is_empty() {
+            f.pending_merge = None;
+            f.merge_commit = Some(sha);
+            f.status = FeatureStatus::Merged;
+            return true;
+        }
+        f.merge_commit = None;
+        let changed = f.status != FeatureStatus::MergedPendingCriteria;
+        f.status = FeatureStatus::MergedPendingCriteria;
+        return changed;
     }
     // Merged-ness outranks everything below it, and is read from a fact git
     // established rather than inferred from spec shape. Without this branch a
@@ -665,7 +684,7 @@ fn eligible_given_deps(
     let Some(f) = features.get(feature_id) else {
         return false;
     };
-    !f.status.is_done()
+    f.status.awaits_work()
         && deps_ok
         && gates_clear(features, gates, feature_id)
         && !is_spinning(history, feature_id)
@@ -1448,7 +1467,7 @@ pub fn select_batch_explain(
     let mut held: Vec<(String, String)> = features
         .iter()
         .filter(|(id, f)| {
-            !f.status.is_done()
+            f.status.awaits_work()
                 && feature_deps_closed(features, id)
                 && group_deps_clear(features, gates.groups(), id)
         })

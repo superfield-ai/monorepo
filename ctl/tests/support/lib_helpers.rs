@@ -23,6 +23,7 @@ pub fn make_feature(id: &str) -> Feature {
         test_surfaces: Vec::new(),
         branch_sha: None,
         merge_commit: None,
+        pending_merge: None,
         draft: true,
         mergeable: false,
         branch_behind: false,

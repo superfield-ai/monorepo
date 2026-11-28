@@ -256,6 +256,11 @@ pub fn worktree_claim_note(db: &Database, feature_id: &str, now: u64) -> String 
             f.status
         );
     }
+    if f.status == forge_core::FeatureStatus::MergedPendingCriteria
+        && !matches!(claim_state(f, now), forge_core::ClaimState::Held { .. })
+    {
+        return format!("{} \u{2014} merged; tick its open checklist items", f.status);
+    }
     match claim_line(&claim_state(f, now)) {
         Some(line) => line,
         None => format!(

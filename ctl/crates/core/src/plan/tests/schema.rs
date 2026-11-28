@@ -96,6 +96,7 @@
             // out of one.
             branch_sha: Some("cafebabe".to_string()),
             merge_commit: Some("deadbeef".to_string()),
+            pending_merge: None,
             draft: true,
             mergeable: true,
             branch_behind: true,

@@ -102,7 +102,7 @@ pub(super) fn execute(
             let ids: Vec<String> = db
                 .features
                 .keys()
-                .filter(|id| !db.features[*id].status.is_done())
+                .filter(|id| db.features[*id].status.awaits_work())
                 .cloned()
                 .collect();
             let mut all_ran = true;

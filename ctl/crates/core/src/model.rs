@@ -7,6 +7,9 @@ pub enum FeatureStatus {
     InProgress,
     Coded,
     Qa,
+    /// Merged on trunk with checklist items still open
+    /// (`adopt-merged-respects-open-criteria`). Not done.
+    MergedPendingCriteria,
     Wontfix,
     Merged,
 }
@@ -16,6 +19,12 @@ impl FeatureStatus {
         matches!(self, FeatureStatus::Merged | FeatureStatus::Wontfix)
     }
 
+    /// Whether there is still work here for a selector to hand out: not done,
+    /// and not already merged with only its checklist left to tick.
+    pub fn awaits_work(self) -> bool {
+        !self.is_done() && self != FeatureStatus::MergedPendingCriteria
+    }
+
     pub fn ordinal(self) -> u8 {
         match self {
             FeatureStatus::Proposed => 0,
@@ -23,8 +32,9 @@ impl FeatureStatus {
             FeatureStatus::InProgress => 2,
             FeatureStatus::Coded => 3,
             FeatureStatus::Qa => 4,
-            FeatureStatus::Wontfix => 5,
-            FeatureStatus::Merged => 6,
+            FeatureStatus::MergedPendingCriteria => 5,
+            FeatureStatus::Wontfix => 6,
+            FeatureStatus::Merged => 7,
         }
     }
 }
@@ -38,6 +48,7 @@ impl std::fmt::Display for FeatureStatus {
             FeatureStatus::InProgress => "in-progress",
             FeatureStatus::Coded => "coded",
             FeatureStatus::Qa => "qa",
+            FeatureStatus::MergedPendingCriteria => "merged-pending-criteria",
             FeatureStatus::Merged => "merged",
         };
         write!(f, "{}", s)
@@ -54,6 +65,7 @@ impl std::str::FromStr for FeatureStatus {
             "in-progress" => Ok(FeatureStatus::InProgress),
             "coded" => Ok(FeatureStatus::Coded),
             "qa" => Ok(FeatureStatus::Qa),
+            "merged-pending-criteria" => Ok(FeatureStatus::MergedPendingCriteria),
             "merged" => Ok(FeatureStatus::Merged),
             _ => Err(format!("unknown status: {}", s)),
         }

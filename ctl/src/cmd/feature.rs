@@ -124,6 +124,7 @@ pub(super) fn execute(
                 test_surfaces,
                 branch_sha: None,
                 merge_commit: None,
+                pending_merge: None,
                 draft: true,
                 mergeable: false,
                 branch_behind: false,
@@ -249,7 +250,10 @@ pub(super) fn execute(
                         ),
                         None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
                     }
-                    super::build_output::release_feature(db, &id, now);
+                    // Build dirs go only with a complete feature.
+                    if !report_open_items(db, &id) {
+                        super::build_output::release_feature(db, &id, now);
+                    }
                     // Only a new record is an admission: a repeat is
                     // `Unchanged` below and touches no audit. A contested
                     // feature or audit refuses the whole save, and the merge
@@ -267,6 +271,7 @@ pub(super) fn execute(
                 }
                 Ok(forge_core::adopt::Adopted::Unchanged) => {
                     println!("{} is already adopted at {}. Nothing changed.", id, sha);
+                    report_open_items(db, &id);
                     CommandOutcome::ok()
                 }
                 Err(why) => {
@@ -280,6 +285,11 @@ pub(super) fn execute(
                             "{} is already done (merge commit {})",
                             id,
                             merge_commit.as_deref().unwrap_or("none recorded")
+                        ),
+                        AdoptRefusal::AlreadyRecorded { merge_commit } => format!(
+                            "{} already has the merge {} recorded and is waiting on its open \
+                             checklist items; use --replace {} to correct the commit",
+                            id, merge_commit, merge_commit
                         ),
                         AdoptRefusal::NotOnTrunk => format!(
                             "{} is not reachable from trunk '{}'; merge it there first",
@@ -894,6 +904,17 @@ pub(super) fn execute(
                     if let Some(out) = forge_core::adopt::evidence_line(f) {
                         println!("  CI evidence: {}", out);
                     }
+                    if let Some(sha) = &f.pending_merge {
+                        let open: Vec<String> = f
+                            .open_checklist_items()
+                            .into_iter()
+                            .map(|(group, item)| format!("{group}/{}", item.id))
+                            .collect();
+                        println!(
+                            "  Merge recorded: {sha} (not complete; open: {})",
+                            open.join(", ")
+                        );
+                    }
                     if !f.superseded_merge_commits.is_empty() {
                         println!(
                             "  Superseded merge commits: {}",
@@ -1019,12 +1040,16 @@ pub(super) fn execute(
         } => match db.get_feature_mut(&feature_id) {
             Some(f) => {
                 let caller = caller_of(agent).to_string();
+                let pending = f.pending_merge.is_some();
                 match f.complete_checklist_item(&group_id, &item_id, &caller, now, evidence) {
                     Ok(()) => {
                         println!(
                             "Completed checklist item {} in {}/{} (by {})",
                             item_id, feature_id, group_id, caller
                         );
+                        if pending {
+                            settle_pending_merge(db, &feature_id, now);
+                        }
                         CommandOutcome::changed()
                     }
                     Err(why) => {
@@ -1118,6 +1143,55 @@ pub(super) fn execute(
 /// each line under `indent`. Shared by `show-feature`'s "Checklist:" section
 /// and `show-checklist`'s dedicated listing, so the two surfaces can never
 /// describe the same feature's progress differently.
+/// Say that `id`'s recorded merge is waiting on open checklist items, and name
+/// them. Returns whether it is.
+fn report_open_items(db: &Database, id: &str) -> bool {
+    let Some(f) = db.features.get(id) else {
+        return false;
+    };
+    if f.pending_merge.is_none() {
+        return false;
+    }
+    let open = f.open_checklist_items();
+    println!(
+        "  {} is not complete ({}): {} checklist item(s) open. It completes when the last one \
+         is ticked.",
+        id,
+        f.status,
+        open.len()
+    );
+    for (group, item) in open {
+        println!("    [ ] {}/{} \u{2014} {}", group, item.id, item.text);
+    }
+    println!("  Tick one: forgectl complete-checklist-item {id} <group> <item> --evidence <text>");
+    true
+}
+
+/// After a tick on a feature whose merge was recorded with items open: complete
+/// it if none is left, or name the ones that are.
+fn settle_pending_merge(db: &mut Database, id: &str, now: u64) {
+    let Some(f) = db.features.get_mut(id) else {
+        return;
+    };
+    forge_core::recompute_status(f, now);
+    if report_open_items(db, id) {
+        return;
+    }
+    let Some(f) = db.features.get_mut(id) else {
+        return;
+    };
+    forge_core::release_claim(f);
+    println!(
+        "  Every checklist item is complete: {} is {} at {}.",
+        id,
+        f.status,
+        f.merge_commit.as_deref().unwrap_or("none recorded")
+    );
+    super::build_output::release_feature(db, id, now);
+    // The merge commit is cached only after the plan commit lands.
+    db.save_feature_with_flake_audits(id);
+}
+
 /// The full sha a commit-ish names in this repository, if it names one.
 fn resolve_commit(commit: &str) -> Option<String> {
     resolve_object(&format!("{}^{{commit}}", commit))

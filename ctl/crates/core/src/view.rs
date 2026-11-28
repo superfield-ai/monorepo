@@ -51,6 +51,9 @@ pub enum ReadyState {
     Spinning,
     /// An open dependency, a blocked group or an incomplete barrier.
     Blocked,
+    /// Merged with checklist items still open. Not done, and not offered by
+    /// any selector: ticking its open items is what completes it.
+    PendingCriteria,
 }
 
 impl ReadyState {
@@ -61,6 +64,7 @@ impl ReadyState {
             ReadyState::Claimed => "claimed",
             ReadyState::Spinning => "spinning",
             ReadyState::Blocked => "blocked",
+            ReadyState::PendingCriteria => "pending-criteria",
         }
     }
 }
@@ -86,6 +90,9 @@ pub struct FeatureRow {
     /// feature already holds: the same overlap `next` reports on the pick
     /// with `claimed: true`. A report; `next` still offers the feature.
     pub conflict: Option<String>,
+    /// On a [`ReadyState::PendingCriteria`] row, the open checklist items as
+    /// `<group>/<item>`. Empty otherwise.
+    pub open_items: Vec<String>,
 }
 
 /// `show`'s filters. Every set filter must hold for a row to be kept (they
@@ -129,6 +136,7 @@ pub struct ViewCounts {
     pub claimed: usize,
     pub spinning: usize,
     pub blocked: usize,
+    pub pending_criteria: usize,
 }
 
 impl ViewCounts {
@@ -141,6 +149,7 @@ impl ViewCounts {
             claimed: n(ReadyState::Claimed),
             spinning: n(ReadyState::Spinning),
             blocked: n(ReadyState::Blocked),
+            pending_criteria: n(ReadyState::PendingCriteria),
         }
     }
 }
@@ -177,7 +186,7 @@ pub fn ready_ids(
 
 /// Not done, dependencies closed, group dependencies clear, barriers clear.
 pub fn unblocked(features: &HashMap<String, Feature>, gates: &impl Gates, id: &str) -> bool {
-    features.get(id).is_some_and(|f| !f.status.is_done())
+    features.get(id).is_some_and(|f| f.status.awaits_work())
         && dag::feature_deps_closed(features, id)
         && dag::gates_clear(features, gates, id)
 }
@@ -231,6 +240,8 @@ pub fn all_rows(
     let state_of = |id: &str, f: &Feature| -> ReadyState {
         if f.status.is_done() {
             ReadyState::Done
+        } else if f.status == FeatureStatus::MergedPendingCriteria {
+            ReadyState::PendingCriteria
         } else if ready_set.contains(id) {
             ReadyState::Ready
         } else if incl_set.contains(id) {
@@ -263,6 +274,14 @@ pub fn all_rows(
             dag::claimed_conflict(features, caller, now, id).map(|r| r.explain())
         } else {
             None
+        },
+        open_items: if f.status == FeatureStatus::MergedPendingCriteria {
+            f.open_checklist_items()
+                .into_iter()
+                .map(|(group, item)| format!("{group}/{}", item.id))
+                .collect()
+        } else {
+            Vec::new()
         },
     };
 
@@ -428,7 +447,7 @@ pub fn next_n(
     }
     let mut blocked: Vec<(String, Vec<String>)> = features
         .iter()
-        .filter(|(id, f)| !f.status.is_done() && !unblocked(features, gates, id) && !skip(id))
+        .filter(|(id, f)| f.status.awaits_work() && !unblocked(features, gates, id) && !skip(id))
         .map(|(id, _)| (id.clone(), waits_on(features, gates, id)))
         .collect();
     blocked.sort();

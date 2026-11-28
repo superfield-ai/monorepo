@@ -310,7 +310,7 @@ pub(super) fn flake_audits_after_merge(
     let commit = db
         .features
         .get(id)
-        .and_then(|f| f.merge_commit.clone())
+        .and_then(|f| f.landed_commit().map(str::to_string))
         .unwrap_or_default();
     for line in super::flake_audit::after_merge(db, id, &commit, admission, now) {
         println!("{line}");
@@ -988,7 +988,7 @@ pub(super) fn execute(
             let ids: Vec<String> = db
                 .features
                 .keys()
-                .filter(|id| !db.features[*id].status.is_done())
+                .filter(|id| db.features[*id].status.awaits_work())
                 .cloned()
                 .collect();
 
@@ -1124,7 +1124,7 @@ pub(super) fn execute(
                 .keys()
                 .filter(|id| {
                     let f = &db.features[*id];
-                    !f.status.is_done() && !f.ci_checks_green && f.branch_sha.is_some()
+                    f.status.awaits_work() && !f.ci_checks_green && f.branch_sha.is_some()
                 })
                 .cloned()
                 .collect();
