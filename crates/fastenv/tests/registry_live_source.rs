@@ -773,6 +773,67 @@ fn source_refusal(r: &PrepareRefusal) -> SourceRefusal {
     }
 }
 
+// ---- the server's admission logs why it refused --------------------------------
+
+#[test]
+fn a_refused_image_admission_logs_the_step_and_the_detail_the_name_drops() {
+    use fastenv::native_foundation::LiveImageAdmission;
+    use fastenv::wire_server::ImageAdmission;
+
+    let w = World::new("log");
+    let authority = w.pull_authority();
+    let registry = RegistryAuthority::new();
+    registry
+        .enroll(RegistryEnrollment::workload(&authority, &[REPO]).unwrap())
+        .unwrap();
+    let admission = LiveImageAdmission::new(
+        LayerCache::open(w.dir.path().join("cache-log")).unwrap(),
+        w.host.source(),
+        registry,
+        w.host.revision(),
+        limits(),
+    );
+    admission
+        .admit(&authority, &w.image, "inc-log", NOW)
+        .expect("admitted");
+    // A file added to the sealed tree after the pin.
+    let tree = admission.job_root("inc-log", false).unwrap().unwrap();
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(tree.join("added"), b"x").unwrap();
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let log = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || LogWriter(writer.clone()))
+        .finish();
+    let refused = tracing::subscriber::with_default(subscriber, || admission.recheck("inc-log"));
+    assert_eq!(refused, Err("tree-integrity".to_owned()));
+    let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    for want in [
+        "image admission refused",
+        r#""step":"recheck""#,
+        r#""incarnation":"inc-log""#,
+        r#""reason":"tree-integrity""#,
+        "entry count differs",
+    ] {
+        assert!(text.contains(want), "{want} is not in {text:?}");
+    }
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 // ---- the plan: pull and launch preparation over the transport ---------------
 
 #[test]
