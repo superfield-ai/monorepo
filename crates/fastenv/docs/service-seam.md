@@ -1370,6 +1370,8 @@ launcher itself writes to stdout or stderr is in the same stream.
   Publication holds back the end of an open capture, so the losses of a job that stays at its bound are published
   together. The default `max_public_bytes` is `max_raw_bytes` plus one 64 KiB segment, which leaves room for markers
   and for what redaction adds. A smaller `max_public_bytes` set by the operator prunes the oldest output.
+- With no monitor, a raw segment leaves the spool once publication has read all of it. That `rotation` gap gets no
+  marker in the public stream, because no output is missing there.
 
 Not claimed: a secret split across two reads at the spool bound can leave its first part in the output, where no
 registered fingerprint matches it. `serve` registers no secret, so only the pattern scrub applies there, and a token

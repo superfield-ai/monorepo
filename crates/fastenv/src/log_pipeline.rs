@@ -853,6 +853,13 @@ impl IncState {
             .cloned()
             .collect()
     }
+    /// True when `g` still needs its marker in the public stream. A rotation gap before the published
+    /// position is a segment that left the raw spool after publication had read all of it: no output is
+    /// missing there.
+    fn needs_marker(&self, g: &GapRecord) -> bool {
+        !self.published_gaps.contains(&g.seq)
+            && !(g.kind == CaptureGap::Rotation && g.at < self.norm(self.published_raw))
+    }
     /// True when a publication has nothing left to do: every captured byte and every loss marker that a
     /// publication can still reach is in the public stream. A closed capture ends its public stream only then.
     fn fully_published(&self) -> bool {
@@ -860,7 +867,7 @@ impl IncState {
             && !self
                 .gaps
                 .iter()
-                .any(|g| g.at >= self.published_raw && !self.published_gaps.contains(&g.seq))
+                .any(|g| g.at >= self.published_raw && self.needs_marker(g))
     }
     /// Every loss inside the half-open range `[from, to)`, which is what a
     /// monitor scanning that range has reached. A loss at `to` is not in it:
@@ -2505,7 +2512,7 @@ impl Pipeline {
         // stream with markers.
         let mut losses: Vec<GapRecord> = Vec::new();
         for gap in st.gaps_in(marked, through_raw) {
-            if st.published_gaps.contains(&gap.seq) {
+            if !st.needs_marker(&gap) {
                 continue;
             }
             new_gaps.push(gap.seq);
@@ -4006,6 +4013,36 @@ mod tests {
         p.publish(&id).expect("publish");
         let (_, lost) = kept_and_lost(&public_text(&p, &id));
         assert_eq!(lost, 77);
+    }
+
+    /// With no monitor, a publication that stops at the end of a segment lets that segment leave the raw spool,
+    /// which records a rotation gap at the same position. Every byte of it was published, so no marker says
+    /// otherwise.
+    #[test]
+    fn a_published_segment_that_leaves_the_raw_spool_gets_no_loss_marker() {
+        let f = Fx::new();
+        let (p, _) = f.open();
+        let id = inc(1);
+        p.open_capture(&id, Monitoring::Declared).expect("open");
+        // Five 64 byte lines: one whole 256 byte segment and one line of the next.
+        let out: String = (0..5).map(|i| format!("{i:063}\n")).collect();
+        p.append(&id, out.as_bytes()).expect("append");
+        // The open capture holds back 64 bytes, so this stops at the segment end.
+        let first = p.publish(&id).expect("publish while open");
+        assert_eq!(
+            (first.through_raw.segment, first.through_raw.offset),
+            (1, 256)
+        );
+        let rotated = p.gaps(&id);
+        assert_eq!(rotated.len(), 1, "{rotated:?}");
+        assert_eq!(rotated[0].kind, CaptureGap::Rotation);
+        p.close_capture(&id).expect("close");
+        assert_eq!(p.publish(&id).expect("publish the rest").gap_markers, 0);
+        let batch = p
+            .read_public(&p.public_start(&id).expect("a cursor"), 1 << 20)
+            .expect("read public");
+        assert_eq!(batch.text, out);
+        assert!(batch.end_of_stream);
     }
 
     #[test]
