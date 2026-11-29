@@ -2036,6 +2036,79 @@ fn worker_api(
     .map_err(|e| format!("cannot reach the API server at {addr}: {e}"))
 }
 
+/// Whether `melt deploy stop` asked, at or after `started`, for this deployment's processes to end. A stop request
+/// written before that belongs to an earlier run.
+fn stop_asked(spec: &Spec, started: std::time::SystemTime) -> bool {
+    fs::metadata(stop_request(spec))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t >= started)
+}
+
+/// End every tool job of this spec that runs under the caller's provider principal, which a backup worker that was
+/// killed left behind. The provider shows a job only to the principal that started it, and a principal has one
+/// enrolled process, so a starting backup worker is the one that can end its predecessor's, and no live process owns
+/// what it sees. A worker may start before its enrollment, so a provider that cannot be asked yet is asked again until
+/// [`LEFTOVER_BOUND`]. `stopping` ends the wait. Returns one line for each job it ended.
+fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+    let c = spec.fastenv.as_ref().ok_or("fastenv: section missing")?;
+    let tool = spec
+        .snapshot
+        .as_ref()
+        .ok_or("this spec has no snapshot section")?
+        .tool_name();
+    let session = session_id(&c.deployment, "backup-worker-start");
+    let until = std::time::Instant::now() + LEFTOVER_BOUND;
+    let mut ended: Vec<String> = Vec::new();
+    loop {
+        // A new client on each round reads the token file again.
+        let left = NativeJobs::connect(&c.socket, &c.token_file, &c.deployment, &session).and_then(
+            |jobs| {
+                let seen = jobs.observe(&tool).map_err(|e| e.to_string())?;
+                if !seen.alive() {
+                    return Ok(None);
+                }
+                let Some(incarnation) = seen.incarnation else {
+                    return Err(format!(
+                        "it is {:?} with no incarnation to stop",
+                        seen.phase
+                    ));
+                };
+                if !ended.contains(&incarnation) {
+                    jobs.stop(&tool, &incarnation, 10)
+                        .map_err(|e| e.to_string())?;
+                    ended.push(incarnation.clone());
+                }
+                Ok(Some(format!(
+                    "incarnation {incarnation} is still {:?}",
+                    seen.phase
+                )))
+            },
+        );
+        let why = match left {
+            Ok(None) => break,
+            Ok(Some(why)) | Err(why) => why,
+        };
+        if stopping() {
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!(
+                "cannot end a leftover tool job {tool} within {} s: {why}",
+                LEFTOVER_BOUND.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(ended
+        .iter()
+        .map(|i| format!("backup worker: ended the leftover tool job {tool}, incarnation {i}"))
+        .collect())
+}
+
+/// How long a starting backup worker keeps trying to end a leftover tool job. It is shorter than the 60 s a
+/// `melt deploy stop` waits for the worker.
+const LEFTOVER_BOUND: Duration = Duration::from_secs(40);
+
 /// `melt deploy backup-worker <spec.yaml>`: the worker process that hosts the backup handler for a native spec.
 /// It claims tasks of its agent type through the API server and runs the backup task kind with provider jobs as
 /// its tools, until the API server closes its claim gate or `melt deploy stop` writes the stop request.
@@ -2047,6 +2120,14 @@ pub fn backup_worker(spec: &Spec) -> Result<Report, String> {
     }
     if spec.snapshot.is_none() {
         return Err("this spec has no snapshot section, so it names no database to back up".into());
+    }
+    // A stop request written from here on is this worker's.
+    let started = std::time::SystemTime::now();
+    // `melt deploy stop` waits until this lock is free.
+    let _running = running(spec, BACKUP_WORKER_LOCK)?;
+    // Before any claim, end what an earlier, killed worker of this principal left running.
+    for line in end_leftover_tool_jobs(spec, &|| stop_asked(spec, started))? {
+        println!("{line}");
     }
     let env = melt_core::Config::from_env();
     let cfg = melt_worker::WorkerConfig::from_config(&env).map_err(|e| e.to_string())?;
@@ -2062,19 +2143,11 @@ pub fn backup_worker(spec: &Spec) -> Result<Report, String> {
     let worker_id = cfg.worker_id.clone();
     let hosted = handlers.job_types().join(", ");
     let stop = melt_worker::Shutdown::new();
-    let stop_file = stop_request(spec);
-    let started = std::time::SystemTime::now();
-    // `melt deploy stop` waits until this lock is free.
-    let _running = running(spec, BACKUP_WORKER_LOCK)?;
     let watcher = {
         let stop = stop.clone();
         std::thread::spawn(move || {
             while !stop.is_triggered() {
-                // A stop request written before this worker started belongs to an earlier run.
-                let asked = fs::metadata(&stop_file)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t >= started);
-                if asked {
+                if stop_asked(spec, started) {
                     stop.trigger();
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -3647,6 +3720,133 @@ mod tests {
     }
 
     #[test]
+    fn a_deploy_started_during_a_stops_drain_is_refused_by_name_and_restarts_nothing() {
+        let s = Served::new("stop-deploy");
+        let d = deploy(&s.spec("")).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        let file = stop_spec_file(&s, &s.text(""));
+        let go = s.dir.join("drain");
+        let stopping = {
+            let (file, go) = (file.clone(), go.clone());
+            std::thread::spawn(move || {
+                super::stop::TEST_DRAIN_PAUSE.with(|p| *p.borrow_mut() = Some(go));
+                melt_deploy_stop(&file)
+            })
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !go.with_extension("paused").exists() {
+            assert!(std::time::Instant::now() < until && !stopping.is_finished());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A service the stop is ending has exited: a deploy that ran now would start it again.
+        s.provider.finish("api", 0);
+        let effects = s.provider.effects();
+        let deployed = crate::deploy::cli(&[file.display().to_string()]).expect("melt deploy");
+        let after = s.provider.effects();
+        fs::write(&go, "").unwrap();
+        let (code, out) = stopping.join().unwrap();
+        assert_eq!(deployed.0, 2, "{}", deployed.1);
+        assert!(
+            deployed
+                .1
+                .contains("refused: melt deploy stop is running on this runtime root")
+                && deployed.1.contains("nothing was changed"),
+            "{}",
+            deployed.1
+        );
+        assert_eq!(after, effects, "the refused deploy changed the provider");
+        assert_eq!(code, 0, "{out}");
+        assert!(s.provider.live().is_empty(), "{:?}", s.provider.live());
+        // Once the stop has returned, a deploy runs again.
+        let again = crate::deploy::deploy(&s.spec("")).unwrap();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+    }
+
+    #[test]
+    fn a_stop_waits_for_a_deploy_that_holds_the_deploy_lock() {
+        use std::os::fd::AsRawFd;
+        let s = Served::new("stop-waits");
+        let spec = s.spec("");
+        let d = deploy(&spec).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        let file = stop_spec_file(&s, &s.text(""));
+        // The hold a running deploy has.
+        let held = fs::File::create(spec.root.join("deploy.lock")).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let effects = s.provider.effects();
+        let stopping = std::thread::spawn(move || melt_deploy_stop(&file));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!stopping.is_finished(), "the stop did not wait");
+        assert_eq!(s.provider.effects(), effects);
+        assert!(!crate::native_deploy::stop_request(&spec).exists());
+        drop(held);
+        let (code, out) = stopping.join().unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(s.provider.live().is_empty(), "{:?}", s.provider.live());
+    }
+
+    #[test]
+    fn stop_ends_a_tool_job_its_token_sees_and_names_the_backup_workers_jobs_it_cannot() {
+        let n = Native::new("stop-leftover");
+        let spec = n.snapshot_spec();
+        // A killed backup worker holds no lock and recorded nothing. Its tool job still runs at the provider. The
+        // fixture has one principal, so this is a job the stop's token sees.
+        run_at_provider(&n.provider, "nr", "db-snapshot");
+        assert_eq!(n.provider.live(), ["db-snapshot"]);
+        assert!(State::load(&State::path_for(
+            &spec.root,
+            &DeploymentId::parse("nr").unwrap()
+        ))
+        .unwrap()
+        .is_none());
+        let r = crate::deploy::stop(&spec).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.starts_with("db-snapshot: stopped ")),
+            "{:?}",
+            r.lines
+        );
+        assert!(n.provider.live().is_empty(), "{:?}", n.provider.live());
+        // It never says that nothing of the spec runs: the backup worker's jobs are outside its view.
+        let out = r.lines.join("\n");
+        assert!(
+            out.contains("not checked: melt deploy backup-worker: its tool jobs (db-snapshot)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("no process that this stop could check runs")
+                && !out.contains("no process of the spec runs"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_starting_backup_worker_ends_the_tool_job_an_earlier_killed_one_left() {
+        let n = Native::new("worker-leftover");
+        let file = n.dir.join("worker.yaml");
+        fs::write(&file, n.snapshot_text()).unwrap();
+        run_at_provider(&n.provider, "nr", "db-snapshot");
+        assert_eq!(n.provider.live(), ["db-snapshot"]);
+        // The worker starts before its enrollment: the token file is written a moment later.
+        let token = n.dir.join("fastenv.token");
+        fs::remove_file(&token).unwrap();
+        let enroll = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            fs::write(token, "job-token\n").unwrap();
+        });
+        // With no worker settings in the environment the command ends right after its start.
+        let args = ["backup-worker".to_string(), file.display().to_string()];
+        let out = crate::deploy::cli(&args);
+        enroll.join().unwrap();
+        assert!(out.is_err(), "{out:?}");
+        assert!(n.provider.live().is_empty(), "{:?}", n.provider.live());
+        assert_eq!(n.count("stop:db-snapshot"), 1);
+    }
+
+    #[test]
     fn a_stop_the_provider_ignores_exits_1_naming_the_process_left() {
         let s = Served::new("stop-ignored");
         let extra = "    stop_grace_secs: 1\n";
@@ -4193,22 +4393,29 @@ mod tests {
         }
 
         /// `top` goes after the fastenv line, `job` is the job's extra fields, `api` the api's.
-        fn spec(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> Spec {
+        fn text(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> String {
             let d = self.dir.display();
-            Spec::parse(&format!(
+            format!(
                 "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n{BOUNDS}    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
-            ))
-            .unwrap()
+            )
         }
 
-        fn snapshot_spec(&self) -> Spec {
+        fn spec(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> Spec {
+            Spec::parse(&self.text(top, fastenv_extra, job, api)).unwrap()
+        }
+
+        fn snapshot_text(&self) -> String {
             let top = format!(
                 "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, user: app_admin, database: app, {}}}\n",
                 self.snaps().display(),
                 self.broker_volume()
             );
             // The migration runs until the operator thread finishes it.
-            self.spec(&top, "", "    entrypoint: [/migrate]\n", "")
+            self.text(&top, "", "    entrypoint: [/migrate]\n", "")
+        }
+
+        fn snapshot_spec(&self) -> Spec {
+            Spec::parse(&self.snapshot_text()).unwrap()
         }
 
         fn count(&self, effect: &str) -> usize {
