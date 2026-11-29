@@ -234,7 +234,8 @@ impl Daemon {
     /// SIGTERM to a daemon that waits for a reconcile: the clean stop is
     /// refused and the exit says so (ADR 0010).
     fn stop_unreconciled(self) {
-        assert_eq!(self.terminate().code(), Some(1));
+        let status = self.terminate();
+        assert_eq!(status.code(), Some(1), "ccsd ended with {status}");
     }
 
     fn terminate(mut self) -> std::process::ExitStatus {
@@ -640,6 +641,9 @@ fn no_file_log_argument_or_environment_holds_a_private_key() {
     let d = site.start();
     images.push(process_image(d.child.id()));
     assert!(!holds(images.last().unwrap(), &secret));
+    // A connect succeeds from the bind on, before `ccsd` handles SIGTERM, and
+    // an early SIGTERM kills it. A served reply means it handles the signal.
+    d.public("made", &site.path("restarted.pem"));
     // The kill left the store unclean.
     d.stop_unreconciled();
 
