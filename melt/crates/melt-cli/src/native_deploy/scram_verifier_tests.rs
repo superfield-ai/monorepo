@@ -135,7 +135,7 @@ fn the_scram_verifier_session_request_names_the_destination_from_the_spec() {
         "domain": "d", "deployment": "shop", "service_id": "01".repeat(16), "generation": 2,
         "incarnation": "02".repeat(16), "digest": "04".repeat(32), "nonce": "03".repeat(16),
     });
-    for destination in [Some("127.0.0.1:5432"), Some("db.internal:6543"), None] {
+    for destination in [Some("10.0.0.7:6543"), Some("db.internal:6543"), None] {
         let dir = Dir::new("svn");
         let socket = dir.0.join("core.sock");
         let mut text = job_spec("").replace("/run/ccsd/core.sock", &socket.display().to_string());
