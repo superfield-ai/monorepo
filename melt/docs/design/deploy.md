@@ -15,6 +15,7 @@ Status: built by `melt-manifests-deploy`. Database passwords through CCSD built 
 - `melt deploy backup <spec.yaml>` takes one backup of the spec's database now, checks that it restores, and applies the retention ("Scheduled backup"). It runs on the legacy launcher and on the native provider. It exits 0 when the backup was taken, 1 when it failed (recorded), and 2 when it was refused before anything ran.
 - `melt deploy backup-worker <spec.yaml>` is the worker process that hosts the backup handler for a native spec ("Scheduled backup"). When it starts, it first ends any tool job that an earlier, killed worker left running under its provider principal ("Scheduled backup"). It runs until the API server closes its claim gate or `melt deploy stop` writes the stop request.
 - `melt deploy scheduler <spec.yaml>` is the scheduler process of a native spec's scaled services ("Worker scaling"). It runs one scheduler loop per scaled service until `melt deploy stop` writes the stop request. It then ends its replicas. It exits 0 when it stopped on that request and ended every replica, 1 when a loop could not be wired, a replica could not be ended, or the provider refused its job token as expired or revoked ("Worker scaling"), and 2 when the spec was refused before any loop started.
+- `melt dev run|hold|up|stop` brings up a whole native deployment of a spec on a private fastenv server and removes it ("Dev runs: `melt dev`").
 - `melt deploy import-compose <compose.yaml>` and `melt deploy export-compose <spec.yaml>` convert between Compose and a spec, and print a mapping report ("Compose ramp, as implemented"). They touch no host.
 
 Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed, which includes a deploy started while a `melt deploy stop` of the runtime root runs. `melt deploy restore` exits 0 when the database is back at the snapshot, 1 when the restore started and failed (the database is the one it found), and 2 when it was refused before the database was touched, such as for a label that names no snapshot.
@@ -987,6 +988,65 @@ Feature `melt-registry-serve-accepts-digest-push`. Code: `crates/melt-cli/src/re
 Why melt ships it and `fastenv serve` imports no layout directory: fastenv keeps its one image path, a pull by digest from the node registry, which is also where an upstream import pushes. An import would make the daemon read a host directory a client names. melt is the only client that pushes, and `melt-runtime` already has the verified OCI layout store. flowd's registry stays pull only.
 
 Evidence is `tests/registry_serve.rs`, the real binary on a loopback port, with the admission `server_config` wires pulling from it and the defeat run `defeat_without_the_digest_check_a_tampered_blob_is_stored`. At grant tier on the developer host (25 November 2026, advisory) `melt deploy` pushed a layout service into `melt registry serve`, and the shipped `fastenv serve` ran it and a job from an upstream-shaped image pushed beforehand (`tests/native_registry_serve_real.rs`). Its defeat run points the deploy at a stand-in that answers every write 405, and the deploy exits 1 with `nothing was changed`. Not run: a real upstream image through this registry, flowd's registry, a registry product, and a protected runner.
+
+## Dev runs: `melt dev`
+
+Feature `melt-dev-run`. Code: `crates/melt-cli/src/dev_run.rs` (the commands) and `crates/melt-cli/src/dev_plan.rs` (what a run derives from its spec). A dev run owns every service it uses: nothing is prepared by hand, and nothing stays afterwards.
+
+| Command                                                    | What it does                                                                                                                        |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `melt dev run <spec> --relay <file> -- CHECK`              | Brings the deployment up, runs `CHECK`, tears everything down, and exits with `CHECK`'s code (128 plus the signal when one ended it) |
+| `melt dev hold <spec> --relay <file>`                      | Brings it up, prints the runtime root on stdout, and waits. A signal or `melt dev stop` tears it down                                |
+| `melt dev up <spec> --root <dir> --relay <file>`           | Brings it up in `<dir>`, leaves it running under a supervisor process, prints `<dir>` on stdout, and exits 0                         |
+| `melt dev stop <root>`                                     | Ends a run `up` or `hold` started, and exits 0 once the root is gone and no process names it                                         |
+
+A runbook step must end with the deployment up ("Worker scaling"), so a step calls `up`. `run` tears down and `hold` blocks. Every line `melt dev` prints goes to stderr. Stdout holds the check's output, or the root alone.
+
+**Refusals.** Each is named, exits 2, and is made before anything exists, in this order:
+
+1. `host-root`. `melt dev` never runs as host root.
+2. `root:`. The runtime root holds a character that cannot be written into a spec, is longer than 77 bytes (the run binds sockets under it, the longest the profile run's `rp/reg-<8>/registry.sock`), or, for `up`, exists and is not empty. A run removes its root.
+3. `provider:`. The spec does not name `provider: fastenv`, or it does not parse.
+4. `relay:`. The relay file does not read or load as a relay table, or an `egress` or `ingress` entry names an endpoint it does not declare: `relay: undeclared endpoint <name>`. An outside entry is looked up with its host in lowercase, the name the deploy sends. A root that leaves no room for a replica's lease socket, `<root>/volumes/data/<volume>/<replica>.sock` within 107 bytes, is then refused as `root: socket-path-too-long`.
+5. The throwaway server's own host checks (`fastenv::throwaway::check_host`): `launcher-lacks-features` and the other launcher refusals, `no-cgroup-delegation`, and `no-host-grant`.
+
+The launcher is the one `FASTENV_THROWAWAY_NS` names, else the installed `/usr/local/libexec/fastenv/fastenv-ns`, the path the host grant covers.
+
+**The relay file** is a JSON list of endpoint declarations, the `relay` field of a fastenv operator file (`crates/fastenv/docs/service-seam.md`, "The bounded TCP relay"). Ports and slots are the operator's. The spec format is unchanged. `tests/fixtures/native/typical-app.relay.json` is the file for the typical app profile.
+
+**The runtime root** is `--root`, else a new `$HOME/tmp/melt-dev-<8 hex>`, mode 0700. `.melt-dev-run` in it records the process that holds the run.
+
+**Bring-up**, in order:
+
+1. Record the `native-service` profile run with the run's launcher (`fastenv::conformance::native::record_with_launcher`, the code of `fastenv record-profile`), when a workload declares `native-service`. It takes minutes. A spec of `native-worker` workloads records none, because the server advertises that profile without a run.
+2. Start a private node registry, `melt registry serve` on a free loopback port, its store in the root.
+3. Start a throwaway fastenv server under the root, with its domain watchdog: the relay table, an image cache, the repositories each principal may pull (every repository of the spec's images, on the private registry), a volume registry, the worker ceiling of each scaled service, the profile evidence, and the controllers `melt-deploy` and `melt-scheduler`.
+4. Register every volume the spec names (the table below).
+5. Render the spec into the root as `dev.yaml`, and as `scheduler.yaml` with the scheduler's token file. `@ROOT@` is the runtime root. `fastenv.socket`, `fastenv.token_file` and `fastenv.registry` are the run's own, whatever the spec says. Each `lease_volume.volume_dir` is the data directory registered for its volume.
+6. Enroll this process as `melt-deploy` and run `melt deploy` in it.
+7. When a service sets `scale`, start `melt deploy scheduler` enrolled as `melt-scheduler`, its token renewed while it runs.
+
+**Volumes.** Each volume is registered once, with the scope `<deployment>/<workload>`, 4 GiB and 200,000 inodes. The first rule that names it gives its owner and workload. Services come before jobs.
+
+| Rule, in order                                | Owner            | Shared read-only |
+| --------------------------------------------- | ---------------- | ---------------- |
+| A writable `volumes` entry, workload unscaled | `melt-deploy`    | no               |
+| A read-only entry, workload unscaled          | `melt-deploy`    | yes              |
+| A `volumes` entry of a scaled service         | `melt-scheduler` | yes              |
+| A `database` or `databases` entry's `volume`  | `melt-deploy`    | yes              |
+| A `lease_volume.volume`                       | `melt-scheduler` | yes              |
+
+A volume any rule shares is shared. A volume that a scaled service and an unscaled workload both name has one owner, so one of the two is refused at attach. Both controllers carry the same grant (`dev_plan::grant_for_spec`), and each may register only the volumes it owns.
+
+**Teardown** runs when the check ends, on `SIGINT`, `SIGTERM` or `SIGHUP`, on `melt dev stop`, and on any failure, including a registry or scheduler that ends by failing. It runs `melt deploy stop` with a new deploy token, stops each process the run started, newest first, then drops the server, which kills its cgroup and removes it, and removes the root. It exits 1 and names each process of the run that is still alive: one it started, or one whose arguments name the root. A signal that arrives during the deploy is acted on when the deploy returns.
+
+**`up`.** The command makes the root and starts a supervisor in a session of its own, which does the bring-up and holds the run. The command relays the supervisor's log, `<root>/dev.log`, until the supervisor says the deployment is up. A failed bring-up tears down as above, and the command exits 1.
+
+Not part of a dev run: CCSD and its brokers (proposed plan feature `melt-dev-ccsd-setup`), a secret scan of the root (`melt-dev-leak-and-clean-check`), image builds, `melt init-host`, secret files, and the volumes of a native `snapshot` block. The spec's secret files and queue PKI exist before the run. A run takes a new or empty root, so they live outside it.
+
+Tests: `crates/melt-cli/tests/dev_run.rs`. `plan_*` compare the plan of the committed typical profile with `tests/fixtures/native/typical-app.dev-plan.json`. `refused_*` run each refusal. `teardown_*` fail a deploy under a stand-in fastenv-ns on a real throwaway server and need a delegated cgroup. `live_*` run `run`, `hold`, `up` and `stop` on the launcher `FASTENV_THROWAWAY_NS` names, with images the test builds. The CI lane runs the first two groups only (`ci/not-run-in-ci.tsv`).
+
+Observed tier (29 November 2026, developer host, advisory, never protected-runner proof): the three `live_*` tests passed with the installed `fastenv-ns`. Each recorded a `native-service` run (23 of 23 cases), deployed the typical app profile with test-built images, answered the api through the relay, and left no root, cgroup or process. The queue API of the spec was not served, so the scheduler ran and started no replica.
 
 ## Compose ramp, as implemented
 

@@ -1272,6 +1272,9 @@ sockets (default `$HOME/tmp/ft`). The host needs the installed `fastenv-ns` unde
 subtree, `/bin/sh`, `/bin/bash` and `/usr/bin/python3`. A second principal's process is the same binary run as
 `fastenv-line-client`. It was run from a copy of the binary outside the repository on the developer host
 (24 November 2026, 23 of 23 cases, `supported`, advisory), and `serve_profile_evidence` passed on that file.
+`conformance::native::record_with_launcher` is that recording as a library call, which `record-profile` and `melt dev`
+make (feature `melt-dev-run`, `melt/docs/design/deploy.md`, "Dev runs: `melt dev`"). The calling binary answers as the
+line client when it is started under that name.
 
 A case the provider refuses is logged on stderr with its own field and reason (`conformance case refused`), because
 the report keeps only the missing capability's name. The server's image admission also logs each refusal with its step
@@ -1417,10 +1420,17 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
-- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes`, `worker_max` and `relay`,
-  as in the operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
-  image a job's scratch root is empty, so a test that runs `/bin/sh` workloads names `host_binds` such as `/usr`,
-  `/bin` and `/lib` (`tests/native_limits.rs`).
+- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes`, `worker_max`, `relay`,
+  `profile_evidence` and `controllers`, as in the operator file. An absent one is refused by the server as unsupported,
+  as under `fastenv serve`. With no admitted image a job's scratch root is empty, so a test that runs `/bin/sh`
+  workloads names `host_binds` such as `/usr`, `/bin` and `/lib` (`tests/native_limits.rs`). A file written before
+  `controllers` existed parses to the same value.
+- Volumes (feature `melt-dev-run`). `register_volume` is `fastenv register-volume` in process, with the operator
+  record of `Integrations::controllers`: the principal is recorded (`controller-not-recorded` otherwise) and enrolled
+  (`not-enrolled` otherwise), and the id and budgets are within its `volume_prefixes` and ceilings ("The volume
+  registration, as implemented").
+- `check_host` runs every check a start makes of the host and the launcher, in the order host root, launcher features,
+  static build, delegated cgroup and probe, for a caller that refuses before it makes anything of its own.
 - A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters
   moved: `limits: oom-killed kills=N group=true; cpu-throttled periods=N usec=N; pids-refused times=N`
   (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
@@ -1448,12 +1458,18 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
+  `enroll_self_for` is `enroll_self` with a lifetime of the caller's choice, 3600 seconds at most.
+- `spawn_enrolled_renewing` is `spawn_enrolled` for a command that outlives its token. Each token lives the named
+  `ttl`. When two thirds of it has passed, a new token for the same principal and pid replaces the token file in one
+  rename, as `run-enrolled --renew` does. Renewal ends when the command ends, when the principal is enrolled again,
+  when the server restarts, or when the returned `Renewal` is dropped. The command runs in a process group of its own.
 - `fastenv-throwaway` wraps the same steps for a CI shell: it runs one command enrolled, passes the socket as
   `FASTENV_THROWAWAY_SOCKET`, tears the server down and exits with the command's code. A refusal exits 3.
 - A consumer crate uses it from its tests with `fastenv` as a dev-dependency at the same pinned tag as its Melt
   crates. Nothing in it reads this repository's layout: the workspace and target dir are arguments.
 
-Tests: `crates/fastenv/tests/throwaway_server.rs` (the refusals by name, a launcher lacking `relay` among them, and
+Tests: `crates/fastenv/tests/throwaway_server.rs` (the refusals by name, a launcher lacking `relay` among them, a
+registration for a recorded and an unrecorded principal, a renewed token admitted after the first expired, and
 a live start, capabilities and teardown where the host allows) and `melt/crates/melt-cli/tests/native_typical_real.rs`.
 Where this host stands is in `melt/docs/design/deploy.md`, "The typical app profile on the native provider".
 
