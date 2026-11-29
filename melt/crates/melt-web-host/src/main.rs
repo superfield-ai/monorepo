@@ -7,11 +7,12 @@ use std::process::ExitCode;
 use melt_web_host::{Config, Host};
 use tokio::signal::unix::{signal, SignalKind};
 
-const USAGE: &str = "usage: melt-web-host --listen <addr> --bundle <dir> --trusted-key <file>... --env <name> --name <name> --api-upstream <http://host:port> [--previous <dir>]";
+const USAGE: &str = "usage: melt-web-host --listen <addr> --bundle <dir> --trusted-key <file>... --env <name> --name <name> --api-upstream <http://host:port> [--previous <dir>] [--no-transform]";
 
 fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Config, String> {
     let (mut listen, mut bundle, mut environment, mut name) = (None, None, None, None);
     let (mut upstream, mut previous, mut keys) = (None, None, Vec::new());
+    let mut no_transform = false;
     let mut args = args;
     while let Some(flag) = args.next() {
         let flag = flag.to_string_lossy().into_owned();
@@ -25,6 +26,13 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Config, Strin
             "--trusted-key" => {
                 let value = args.next().ok_or("--trusted-key needs a value")?;
                 keys.push(PathBuf::from(value));
+                continue;
+            }
+            // The one flag with no value.
+            "--no-transform" => {
+                if std::mem::replace(&mut no_transform, true) {
+                    return Err(format!("{flag} is given twice"));
+                }
                 continue;
             }
             _ => return Err(format!("unknown argument {flag}")),
@@ -55,6 +63,7 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Config, Strin
         name: text(name, "--name")?,
         api_upstream: text(upstream, "--api-upstream")?,
         previous: previous.map(PathBuf::from),
+        no_transform,
     })
 }
 
