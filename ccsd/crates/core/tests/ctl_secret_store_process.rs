@@ -34,10 +34,17 @@
 //! operator is this test writing to the controlling end, not a person or an
 //! SSH connection.
 //!
-//! No test relies on a short sleep. A test waits until the command has read
-//! what was typed. Where it must act within the half second of silence the
-//! command waits for, it times the act, and an act that took too long proves
-//! nothing and is run again ([`until_in_time`]).
+//! No correct command fails a test for being slow. A test waits until the
+//! command has read what was typed. Where it must act within the half second
+//! of silence the command waits for, it times the act, and an act that took
+//! too long proves nothing and is run again ([`until_in_time`]).
+//!
+//! Before a test does the next thing, it pauses ([`let_it_react`]), so a
+//! command that wrongly stopped waiting has restored the terminal or stored,
+//! and the next step shows it. Inside a timed act the pause is a lower bound
+//! of [`REACT`]: on a host too slow for that, such a defect can go unseen in
+//! that run. Where a correct command waits for Ctrl-D with no limit, the
+//! pause is longer than the silence ([`Prompted::assert_still_reading`]).
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -604,6 +611,13 @@ impl Terminal {
 /// `secret_prompt.rs`.
 const SILENCE: Duration = Duration::from_millis(500);
 
+/// How long a command has to react, wrongly, before a test goes on.
+const REACT: Duration = Duration::from_millis(100);
+
+fn let_it_react() {
+    std::thread::sleep(REACT);
+}
+
 /// Runs `act`, whose first step starts or restarts the command's silence and
 /// whose last must reach the command before [`SILENCE`] is over. False when the
 /// host was too slow for that, so what followed proves nothing.
@@ -679,6 +693,16 @@ impl Prompted {
     fn signal(&self, signal: libc::c_int) {
         // SAFETY: kill on the pid of our own child.
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+
+    /// Asserts that the command is still at its prompt after longer than the
+    /// silence it waits for once an input ended.
+    fn assert_still_reading(&mut self, case: &str) {
+        std::thread::sleep(SILENCE * 2);
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "{case}: it ended before Ctrl-D"
+        );
     }
 
     /// Stops the command and returns once the kernel reports it stopped.
@@ -799,31 +823,42 @@ fn a_three_line_secret_typed_at_a_terminal_up_to_ctrl_d_is_released_byte_for_byt
 
 #[test]
 fn a_65536_byte_line_typed_at_a_terminal_is_stored_whole() {
-    let dir = private_dir();
-    let ccsd = Ccsd::start(dir.path(), None, true);
-    apply_policy(&ccsd, dir.path(), &ccsd.store_id());
     let long: Vec<u8> = b"SYNTH-long-"
         .iter()
         .copied()
         .cycle()
         .take(65_536)
         .collect();
-    let terminal = Terminal::new();
-    let prompted = Prompted::start(&ccsd, &terminal, true);
-    terminal.type_in(&long);
-    // A second Ctrl-D adds nothing. Both go into an empty terminal, so they
-    // arrive together.
-    terminal.wait_until_read();
-    terminal.type_in(b"\x04\x04");
-
-    let o = prompted.end();
-    assert!(o.status.success(), "secret store: {}", text(&o.stderr));
-    assert!(terminal.echoed().is_empty(), "the terminal echoed");
-    terminal.assert_given_back("65536 bytes");
-    assert_released(&ccsd, &long);
-
-    ccsd.stop();
-    assert_no_store_file_holds_a_value(dir.path());
+    let case = "65536 bytes";
+    // A slow attempt may find the command gone, so each has its own store.
+    until_in_time(case, || {
+        let dir = private_dir();
+        let ccsd = Ccsd::start(dir.path(), None, true);
+        apply_policy(&ccsd, dir.path(), &ccsd.store_id());
+        let terminal = Terminal::new();
+        let prompted = Prompted::start(&ccsd, &terminal, true);
+        terminal.type_in(&long);
+        terminal.wait_until_read();
+        // More Ctrl-D bytes add nothing: one that comes with the first, and
+        // one that comes on its own while the command waits for silence.
+        let in_time = within_the_silence(|| {
+            terminal.type_in(b"\x04\x04");
+            terminal.wait_until_read();
+            let_it_react();
+            terminal.type_in(b"\x04");
+            terminal.unread();
+        });
+        let o = prompted.end();
+        if in_time {
+            assert!(o.status.success(), "secret store: {}", text(&o.stderr));
+            assert!(terminal.echoed().is_empty(), "the terminal echoed");
+            terminal.assert_given_back(case);
+            assert_released(&ccsd, &long);
+        }
+        ccsd.stop();
+        assert_no_store_file_holds_a_value(dir.path());
+        in_time
+    });
 }
 
 #[test]
@@ -888,12 +923,42 @@ fn a_refused_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
         assert_nothing_taken(case, &ccsd, &terminal, o, code, fault);
     }
 
+    // An input refused for what it holds is read to its Ctrl-D, however long
+    // that takes. The longest of these is past what the reader keeps.
+    let split: [(&str, &[u8], i32, &str); 3] = [
+        ("NUL, then a pause", b"SYNTH-a\r\0SYNTH-b\r", 2, "NUL byte"),
+        (
+            "backspace, then a pause",
+            b"SYNTH-a\x7f\r",
+            1,
+            "control character",
+        ),
+        (
+            "too long, then a pause",
+            &far_over,
+            2,
+            "longer than 65536 bytes",
+        ),
+    ];
+    for (case, first, code, fault) in split {
+        let terminal = Terminal::new();
+        let mut prompted = Prompted::start(&ccsd, &terminal, true);
+        terminal.type_in(first);
+        terminal.wait_until_read();
+        prompted.assert_still_reading(case);
+        terminal.type_in(&end(b"SYNTH-rest\rSYNTH-last\r"));
+        let o = prompted.end();
+        assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
+        assert_nothing_taken(case, &ccsd, &terminal, o, code, fault);
+    }
+
     // Input typed before the prompt: the terminal itself echoes it then.
     let terminal = Terminal::new();
     terminal.type_in(b"SYNTH-early\r");
     assert!(terminal.unread(), "the early line is not there");
     assert!(!terminal.echoed().is_empty());
-    let prompted = Prompted::start(&ccsd, &terminal, true);
+    let mut prompted = Prompted::start(&ccsd, &terminal, true);
+    prompted.assert_still_reading("early");
     terminal.type_in(&end(b"SYNTH-b\rSYNTH-c\r"));
     let o = prompted.end();
     assert!(terminal.echoed().is_empty(), "early: the terminal echoed");
@@ -914,6 +979,7 @@ fn a_refused_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
         let in_time = within_the_silence(|| {
             terminal.type_in(&end(b"SYNTH-a\rSYNTH-b\r"));
             terminal.wait_until_read();
+            let_it_react();
             terminal.type_in(b"SYNTH-late");
             terminal.unread();
         });
@@ -945,6 +1011,7 @@ fn an_interrupted_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell
             let in_time = within_the_silence(|| {
                 terminal.type_in(&[&b"SYNTH-a\r"[..], &[key], b"SYNTH-b\rSYNTH-part"].concat());
                 terminal.wait_until_read();
+                let_it_react();
                 terminal.type_in(b"\rSYNTH-late\r");
                 terminal.unread();
             });
@@ -982,6 +1049,7 @@ fn an_interrupted_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell
             // More arrives after the signal.
             let in_time = within_the_silence(|| {
                 prompted.signal(reported);
+                let_it_react();
                 terminal.type_in(b"\rSYNTH-late\r");
                 terminal.unread();
             });
@@ -1032,6 +1100,8 @@ fn a_dropped_terminal_stores_nothing() {
             let prompted = Prompted::start(&ccsd, &terminal, controlling);
             terminal.type_in(typed);
             terminal.wait_until_read();
+            // Time for a wrong command to take what it holds.
+            let_it_react();
             drop(terminal.controller.take());
             assert_lost(&case, &prompted.end(), controlling);
             assert_released(&ccsd, stored());
@@ -1052,6 +1122,7 @@ fn a_dropped_terminal_stores_nothing() {
             let in_time = within_the_silence(|| {
                 terminal.type_in(b"SYNTH-a\r\x04");
                 terminal.wait_until_read();
+                let_it_react();
                 drop(terminal.controller.take());
             });
             let o = prompted.end();

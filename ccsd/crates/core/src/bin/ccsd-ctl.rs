@@ -99,10 +99,10 @@
 //!   at most 65536 bytes, with interior newlines kept and one trailing `\n`
 //!   (or `\r\n`) dropped. An empty value, a longer one and a NUL byte are
 //!   refused by name. Nothing is sent before the whole input is read and
-//!   checked. At a terminal an interrupt, a signal, a closed terminal, a
-//!   control character or input around the value also stores nothing, and the
-//!   prompt reads on until the terminal is silent, so that pasted lines do not
-//!   reach the shell. What it does not cover is listed in
+//!   checked. While the prompt is open, an interrupt, a signal, a closed
+//!   terminal, a control character or input around the value also stores
+//!   nothing, and the prompt reads on until the terminal is silent, so that
+//!   pasted lines do not reach the shell. What it does not cover is listed in
 //!   `ccsd/docs/architecture.md`, "The operator's command" (code:
 //!   `ccsd-ctl/secret_prompt.rs`). No argument, file or environment variable
 //!   takes the value, and the command never prints it. The vault is created
