@@ -62,21 +62,38 @@
 //!
 //! # A request that was never sent
 //!
-//! A key load that is refused or fails sends nothing. On a first issue (no logged handle), of a batch or of a single
-//! call, the port then answers `Aborted` with a [`RequestNotSent`], whose text starts with
-//! [`RequestNotSent::CODE`]. Nothing is recorded for the step, so a later run issues it again. A caller matches the
-//! text with [`RequestNotSent::matches`]. [`crate::host::FlowHandler`] ends the task as a retry with that same text.
+//! A product may settle money on the claim that a step sent nothing, so the port makes it only where the execution's
+//! log proves it. It answers `Aborted` with a [`RequestNotSent`], whose text starts with [`RequestNotSent::CODE`],
+//! only when all of these hold:
 //!
-//! A reissue with a logged handle never answers it: an earlier issue may have sent a request. A key refused there
-//! answers `Aborted` with the client's own error, as any other error that may clear does.
+//! * the key was refused or could not be loaded;
+//! * the step is a batch ([`StepRequest::Items`]);
+//! * the attempt key names the step's first attempt (the number is 1, and rises with every retry and revisit);
+//! * the issue carries no logged handle;
+//! * the caller keeps a log (the `sending` hook is `Some`).
 //!
-//! The error speaks for the issue that answered it. A single call leaves no record, so an earlier issue of it may
-//! have sent a request and died before its reply was logged (below).
+//! A batch sends nothing before its sending record is on the log, so a first attempt with no record has never sent.
+//! Nothing is recorded for the step, so a later run issues it again. A caller matches the text with
+//! [`RequestNotSent::matches`]. [`crate::host::FlowHandler`] ends the task as a retry with that same text. The claim
+//! covers the named step only. Other steps of the execution may have sent.
+//!
+//! Every other refused key answers `Aborted` with the client's own error, which says nothing about earlier sends:
+//!
+//! * a single call, which logs no record, so an earlier issue may have sent (a timeout records nothing);
+//! * a later attempt of a step, whose earlier attempt may have sent;
+//! * a reissue with a logged handle;
+//! * a caller with no log.
+//!
+//! The proof rests on two things the port cannot check. The request builder keeps a batch step a batch step on every
+//! issue: an issue it made a single call may have sent with no record. And every earlier issue wrote to this same
+//! log, from a build that logs the sending record before it sends: executions begun before 13 November 2026 are
+//! drained first (`docs/decisions.md`).
 //!
 //! # What the attempt key does not cover
 //!
-//! * A single call has no idempotency key at the provider, so a crash between the reply and the log append pays for
-//!   the call again (design open question 1, out of scope for this port).
+//! * A single call has no idempotency key at the provider and logs no sending record. When its reply never reaches
+//!   the log (a timeout, or a crash before the append), the next issue sends and may pay again (design open question
+//!   1, out of scope for this port).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -153,9 +170,10 @@ impl From<String> for BuildError {
     }
 }
 
-/// A step whose model key could not be loaded, so this issue of it sent no request (module docs, "A request that was
-/// never sent"). The port answers it as the text of [`PortReply::Aborted`], and the host ends the task with the same
-/// text. The text starts with [`RequestNotSent::CODE`] and a colon.
+/// A batch step that has sent no request, on this issue or an earlier one, because its model key could not be loaded.
+/// The port answers it only where the log proves that (module docs, "A request that was never sent"), as the text of
+/// [`PortReply::Aborted`], and the host ends the task with the same text. It speaks for the named step only. The text
+/// starts with [`RequestNotSent::CODE`] and a colon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestNotSent {
     /// The step that sent nothing.
@@ -180,7 +198,7 @@ impl std::fmt::Display for RequestNotSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}: step {} could not load its model key, so no request was sent: {}",
+            "{}: step {} has sent no request, because its model key could not be loaded: {}",
             Self::CODE,
             self.step,
             self.why
@@ -327,11 +345,9 @@ impl<'a> InferencePromptPort<'a> {
         true
     }
 
-    fn call(&self, call: &PortCall<'_>, request: InferenceRequest) -> PortReply {
+    fn call(&self, request: InferenceRequest) -> PortReply {
         match self.runtime.block_on(self.client.call(request)) {
             Ok(done) => completed(done),
-            // A logged handle means an earlier issue may have sent, so only a first issue says nothing was sent.
-            Err(e) if call.handle.is_none() => unsent(&call.key.step_id, e),
             Err(e) => from_error(e),
         }
     }
@@ -359,7 +375,11 @@ impl<'a> InferencePromptPort<'a> {
         // defeat-anchor: key-before-record
         let prepared = match self.runtime.block_on(self.client.prepare_batch(wire)) {
             Ok(prepared) => prepared,
-            Err(e) => return unsent(&call.key.step_id, e),
+            // `Credential` comes only from the key load, which is before the send.
+            Err(e @ InferenceError::Credential(_)) if no_earlier_send(call) => {
+                return not_sent(&call.key.step_id, &e)
+            }
+            Err(e) => return from_error(e),
         };
         let sending = PendingHandle::Looking {
             attempt_key: attempt_key_text(call.key),
@@ -499,7 +519,7 @@ impl PromptPort for InferencePromptPort<'_> {
         }
         match (self.build)(call.step, call.prompt) {
             Err(e) => e.reply(),
-            Ok(StepRequest::Call(request)) => self.call(call, request),
+            Ok(StepRequest::Call(request)) => self.call(request),
             Ok(StepRequest::Items(items)) => match check_ids(&items) {
                 Err(reason) => PortReply::Failed { reason },
                 Ok(()) => self.batch(call, items),
@@ -610,20 +630,22 @@ fn completed(done: Completion) -> PortReply {
     }
 }
 
-/// The reply for an error from the part of a first issue that comes before any send: a single call, or a batch's
-/// preparation. A key that was not loaded is named [`RequestNotSent`] and aborts. Every other error maps as
-/// [`from_error`] does. Never use it for a reissue with a logged handle. In those two calls
-/// `InferenceError::Credential` comes only from the key load, which precedes the send.
-fn unsent(step: &str, e: InferenceError) -> PortReply {
-    match e {
-        InferenceError::Credential(_) => PortReply::Aborted {
-            reason: RequestNotSent {
-                step: step.to_string(),
-                why: e.to_string(),
-            }
-            .to_string(),
-        },
-        e => from_error(e),
+/// Whether the log proves that no earlier issue of a batch step with no logged handle sent a request: this is the
+/// step's first attempt, so no earlier attempt exists, and the caller keeps a log, so an earlier issue of this
+/// attempt that sent would have left its record there. Only [`InferencePromptPort::first_send`] may ask: the caller
+/// has no logged handle, and its step is a batch.
+fn no_earlier_send(call: &PortCall<'_>) -> bool {
+    call.key.attempt == 1 && call.sending.is_some()
+}
+
+/// The abort of a step that has sent no request ([`RequestNotSent`]).
+fn not_sent(step: &str, e: &InferenceError) -> PortReply {
+    PortReply::Aborted {
+        reason: RequestNotSent {
+            step: step.to_string(),
+            why: e.to_string(),
+        }
+        .to_string(),
     }
 }
 

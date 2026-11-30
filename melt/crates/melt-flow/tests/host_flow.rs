@@ -16,8 +16,9 @@
 //!   approved a changed flow, finishes on the old flow and uses the batch result; a new task runs the new flow. A
 //!   product that no longer supplies the started flow ends the task with `started_flow_unavailable`, before any model
 //!   call. Defeat run: a source that answers only the current approved flow ends the woken task terminal.
-//! - A refused key lease ends a batch step and a single call as a retry that starts `request_not_sent`, with no
-//!   `step_pending` row and no model request. Its defeat run is in `tests/multi_batch.rs`.
+//! - A refused key lease ends a batch step's first attempt as a retry that starts `request_not_sent`, with no
+//!   `step_pending` row and no model request. A single call retries with the client's own error. The other cases that
+//!   keep the client's own error, and the defeat run of the record order, are in `tests/multi_batch.rs`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1018,29 +1019,39 @@ impl CredentialSource for RefusedLease {
     }
 }
 
+/// Run `yaml` under a lease that is refused. Returns the retry text, after checking that the task logged no
+/// `step_pending` row, reserved nothing and reached no model.
+fn refused_lease_retry(env: &Env, yaml: &'static str) -> String {
+    let (client, _) = env.client_with(RefusedLease);
+    let handler = env.handler(Arc::clone(&client), yaml);
+    let task = env.claimed();
+    let why = match handler.handle(&task) {
+        Outcome::Retry(why) => why,
+        other => panic!("expected a retry, got {other:?}"),
+    };
+    assert!(why.contains("the lease was refused"), "{why}");
+    let log = env.replayed(&task);
+    assert!(!log.is_empty(), "the flow began");
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r.entry, Entry::Event(Event::StepPending { .. }))),
+        "no step_pending record: {log:?}"
+    );
+    assert_eq!(client.ledger().reserved_micros, 0);
+    assert_eq!(env.double.count(), 0, "the model saw nothing");
+    why
+}
+
 #[test]
 fn a_refused_key_lease_ends_the_task_unsent_with_no_step_pending() {
-    let env = Env::new();
-    for (yaml, step) in [(BATCH_THEN_CALL, "b1"), (ONE_PROMPT, "s1")] {
-        let (client, _) = env.client_with(RefusedLease);
-        let handler = env.handler(Arc::clone(&client), yaml);
-        let task = env.claimed();
-        match handler.handle(&task) {
-            Outcome::Retry(why) => {
-                assert!(RequestNotSent::matches(&why), "{why}");
-                assert!(why.contains(&format!("step {step} ")), "{why}");
-                assert!(why.contains("the lease was refused"), "{why}");
-            }
-            other => panic!("{step}: expected a retry, got {other:?}"),
-        }
-        let log = env.replayed(&task);
-        assert!(!log.is_empty(), "{step}: the flow began");
-        assert!(
-            !log.iter()
-                .any(|r| matches!(r.entry, Entry::Event(Event::StepPending { .. }))),
-            "{step}: no step_pending record: {log:?}"
-        );
-        assert_eq!(client.ledger().reserved_micros, 0, "{step}");
-    }
-    assert_eq!(env.double.count(), 0, "the model saw nothing");
+    let why = refused_lease_retry(&Env::new(), BATCH_THEN_CALL);
+    assert!(RequestNotSent::matches(&why), "{why}");
+    assert!(why.contains("step b1 "), "{why}");
+}
+
+#[test]
+fn a_refused_key_lease_on_a_single_call_retries_with_the_clients_own_error() {
+    let why = refused_lease_retry(&Env::new(), ONE_PROMPT);
+    assert!(!RequestNotSent::matches(&why), "{why}");
+    assert!(why.starts_with("step s1 aborted: credential: "), "{why}");
 }

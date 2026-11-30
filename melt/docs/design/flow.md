@@ -47,7 +47,7 @@ The product gives the handler a `RequestBuilder`. For each prompt step it return
 * An `Items` step is a batch of many items keyed by custom id (see "Many items" below). The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
 * On the wake the driver reissues the step under its original attempt key with the logged handle. The port adopts the batch (`adopt_batch`), polls it, and answers `Pending` again with the same handle if it has not ended. When it has ended the port fetches the results and answers `Finished`, `Refused`, or `Failed`. It never submits a second batch for a step whose handle is on the log. A process keeps the handle it already holds, so a wake in the same process takes no new reservation.
 * A request error that a retry cannot fix fails the step. A cap refusal, rate limit, 5xx, timeout, or transport failure aborts the step: nothing is recorded and the task retries. A sending record that was already logged stays on the log (see "A batch the log never recorded").
-* A key that is refused or cannot be loaded also aborts the step. On a first issue the error says that nothing was sent (see "A request that was never sent").
+* A key that is refused or cannot be loaded also aborts the step. The error says that nothing was sent only for a batch step whose log proves it (see "A request that was never sent").
 
 ## Many items
 
@@ -61,23 +61,26 @@ The provider names a batch only in its reply, and a batch has no key. The port p
 
 Feature `melt-flow-no-spend-when-key-refused`, 30 November 2026. A sending record says that a request may have gone out. The port therefore checks the items, reserves their cost and loads the key (`InferenceClient::prepare_batch`) before it logs the record, then sends with that same key. A step that fails any of the three logs no record. A record that cannot be logged sends nothing and releases the reservation.
 
-On a first issue (no logged handle) of a batch or of a single call, a key that is refused or cannot be loaded answers `Aborted` with `prompt_port::RequestNotSent`. Nothing is recorded for the step, and the task retries under the queue's failure budget. The error's text starts `request_not_sent: ` and names the step. The task ends `Outcome::Retry` with exactly that text, so the queue keeps it as the task's last error. A product matches it with `RequestNotSent::matches`.
+A product may settle money on the claim that a step sent nothing, so the port makes it only where the execution's log proves it. A refused or failed key load answers `Aborted` with `prompt_port::RequestNotSent` only when all of these hold: the step is a batch, the attempt key names its first attempt (the number rises with every retry and revisit), the issue carries no logged handle, and the caller keeps a log. A batch sends nothing before its sending record is on the log, so a first attempt with no record has never sent. Nothing is recorded for the step, and the task retries under the queue's failure budget. The error's text starts `request_not_sent: ` and names the step. The task ends `Outcome::Retry` with exactly that text, so the queue keeps it as the task's last error. A product matches it with `RequestNotSent::matches`.
 
-| Case | Sending record | Error |
+| Step and case | Sending record for this attempt | Error |
 |---|---|---|
-| first issue, key refused or not loaded | none | `request_not_sent` |
-| first issue, cap refusal or a request that fails the check | none | the client's own |
-| first issue, the record cannot be logged | none, unless the log stored it and its reply was lost | the driver's log error |
-| key loaded, then a crash or a send failure | logged | the client's own |
-| reissue with a logged handle, key refused | already logged | the client's own, never `request_not_sent` |
+| batch, first attempt, no logged handle, key refused | none | `request_not_sent` |
+| batch, first attempt, cap refusal or a request that fails the check | none | the client's own |
+| batch, the record cannot be logged | none, unless the log stored it and its reply was lost | the driver's log error |
+| batch, key loaded, then a crash or a send failure | logged | the client's own |
+| batch, reissue with a logged handle, key refused | already logged | the client's own |
+| batch, later attempt (retry or revisit), key refused | none, though an earlier attempt may have one | the client's own |
+| batch, a caller with no log, key refused | none | the client's own |
+| single call, any issue, key refused | none, a single call logs none | the client's own |
 
-The error speaks for the issue that answered it. A single call leaves no record, so an earlier issue of that call may have sent a request and died before its reply was logged (next section). How a caller settles its own spend is the caller's rule.
+The claim covers the named step only. Other steps of the same execution may have sent. A single call carries no `request_not_sent`: an earlier issue may have sent a request and recorded nothing, as after a timeout. The proof rests on two things the port cannot check. The request builder keeps a batch step a batch step on every issue, because an issue it made a single call may have sent with no record. Every earlier issue wrote to this same log, from a build that logs the sending record before it sends, so executions begun before 13 November 2026 are drained first (`decisions.md`, 2026-11-13). How a caller settles its own spend is the caller's rule.
 
-Tests: `tests/multi_batch.rs` (a batch, a single call, the one key load before the record, the reissues, and a defeat run that logs the record first) and `tests/host_flow.rs` (the task outcome and the `flow_events` log). Advisory, developer host.
+Tests: `tests/multi_batch.rs` (the batch claim, the one key load before the record, and each case that keeps the client's own error, a single call after a timeout and a retry attempt included) and `tests/host_flow.rs` (the task outcome and the `flow_events` log). Advisory, developer host.
 
 ## What the attempt key does not cover
 
-* A single call has no idempotency key at the provider. A crash between the reply and the log append pays for the call again (design open question 1, out of scope).
+* A single call has no idempotency key at the provider and logs no sending record. When its reply never reaches the log (a timeout, or a crash before the append), the next issue sends and may pay again (design open question 1, out of scope).
 * The spend ledger of `melt-inference` is in memory. A restart loses it, and adoption re-registers a batch's reservation.
 
 ## The log
