@@ -21,11 +21,13 @@
 //!   selecting action `Release`, that UID, that exact path and Tier 0, whose
 //!   constraints admit the `socket-release` delivery mode. Another owner's
 //!   secret and a missing one give the same answer, `unknown secret`.
-//! * Development only (ADR 0008, ADR 0012 "Tier and exposure"): the applied
-//!   policy's mode must be `Development`. Any other mode is refused
-//!   [`Refusal::DevelopmentOnly`] by name, before the value is opened. A
-//!   production app's first administrator takes the hash release instead
-//!   (`password_hash.rs`), whose plaintext never leaves core.
+//! * A `Team` policy names the mode (ADR 0012 "Tier and exposure"): a
+//!   `Development` policy admits `socket-release` where `delivery_modes` is
+//!   unbounded. A `Team` policy releases only when the effective constraints
+//!   name `socket-release`, and otherwise refuses `Policy(DeliveryMode)`
+//!   before the value is opened. Under both modes the release is the Tier 0
+//!   weak path of ADR 0008. An app's first administrator takes the hash release
+//!   instead (`password_hash.rs`), whose plaintext never leaves core.
 //! * The release is journaled and audited (`weak_path`) before the value is
 //!   decrypted. A refusal is audited too. Each record binds the digest of the
 //!   secret's name, never the value.
@@ -42,7 +44,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::audit::OUTCOME_ALLOWED_WEAK_PATH;
 use crate::journal::VAULT_IMPORT;
-use crate::policy::{DeliveryMode, Mode};
+use crate::policy::{names_socket_release, DeliveryMode, Mode};
 
 /// Reserved provider identity of a vault entry that may be released to its
 /// consuming peer. `import_secret` refuses it, so only
@@ -191,8 +193,9 @@ impl Runtime {
     /// no denial covers the peer or the store; the entry exists, is a static
     /// secret and is owned by the peer; typed policy allows action `Release`
     /// for the peer, the exact path and Tier 0 with the `socket-release`
-    /// delivery mode. The release is journaled and audited before the value is
-    /// opened. Identity assurance is 0, as for every local peer.
+    /// delivery mode, which a `Team` policy must name. The release is
+    /// journaled and audited before the value is opened. Identity assurance is
+    /// 0, as for every local peer.
     pub fn release_static_secret(
         &self,
         peer_uid: u32,
@@ -249,16 +252,24 @@ impl Runtime {
                 destination: None,
                 delivery_mode: DeliveryMode::SocketRelease,
             };
+            let eff = match policy.evaluate(&request) {
+                Ok(eff) => eff,
+                Err(d) => return g.refuse_release(peer_uid, digest, Refusal::Policy(d)),
+            };
+            #[cfg(test)]
+            let defeat_explicit = g.cfg.defeat_release_explicit_mode;
+            #[cfg(not(test))]
+            let defeat_explicit = false;
             // ADR 0008 and ADR 0012 "Tier and exposure": a socket release puts
-            // the plaintext in the peer, the development-only Tier 0 weak
-            // path. A production profile never gets it, and an app's first
-            // administrator takes the hash release instead
-            // (`password_hash.rs`).
-            if policy.mode != Mode::Development {
-                return g.refuse_release(peer_uid, digest, Refusal::DevelopmentOnly);
-            }
-            if let Err(d) = policy.evaluate(&request) {
-                return g.refuse_release(peer_uid, digest, Refusal::Policy(d));
+            // the plaintext in the peer, the Tier 0 weak path. Under `Team` the
+            // opt-in is explicit: an unbounded rule does not grant it. No
+            // wildcard arm, so a new mode must state its rule here.
+            let admitted = match policy.mode {
+                Mode::Development => true,
+                Mode::Team => defeat_explicit || names_socket_release(&eff),
+            };
+            if !admitted {
+                return g.refuse_release(peer_uid, digest, Refusal::Policy(Denial::DeliveryMode));
             }
         }
         // The release record first. If it cannot be made durable, no value is

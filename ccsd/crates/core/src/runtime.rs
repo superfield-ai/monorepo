@@ -434,6 +434,10 @@ pub struct Config {
     /// Test-only: release a static secret without the typed policy check.
     #[cfg(test)]
     pub(crate) defeat_release_policy: bool,
+    /// Test-only: let a `Team` policy release a static secret over the socket
+    /// without a rule that names `socket-release`.
+    #[cfg(test)]
+    pub(crate) defeat_release_explicit_mode: bool,
     /// Test-only: release a SCRAM verifier without the typed policy check and
     /// its explicit opt-in.
     #[cfg(test)]
@@ -615,6 +619,8 @@ impl Config {
             #[cfg(test)]
             defeat_release_policy: false,
             #[cfg(test)]
+            defeat_release_explicit_mode: false,
+            #[cfg(test)]
             defeat_verifier_policy: false,
             #[cfg(test)]
             defeat_hash_policy: false,
@@ -735,10 +741,9 @@ pub enum Refusal {
     /// The store's format version is newer than this build reads, or its
     /// format file does not parse. Code 28.
     StoreFormatUnsupported,
-    /// A development-only weak path (ADR 0008: environment delivery or a
-    /// socket release of a static secret's plaintext) asked for under a
-    /// policy whose mode is not `Development`: a production profile never
-    /// gets it.
+    /// A development-only weak path (ADR 0008: environment delivery of a
+    /// static secret's plaintext) asked for under a policy whose mode is not
+    /// `Development`: a production profile never gets it.
     DevelopmentOnly,
     /// Sixty seconds without a valid retention receipt while audit records are
     /// unacknowledged: new grants and proxy use are refused until one arrives
