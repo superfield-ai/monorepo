@@ -31,6 +31,8 @@ A database password always comes from CCSD, Superfield's credential manager. No 
 
 Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt`. You run them as yourself, CCSD's administrator, except each broker, which runs as the broker's UID.
 
+These hand steps are for the host that serves the release. A dev run of a `provider: fastenv` spec needs none of steps 1 to 4: `melt dev up <spec> --root <dir> --relay <file>` starts a CCSD of its own on a new store under `<dir>/ccsd`, applies a development policy, imports a generated admin password that no file, argument or environment variable ever holds, and starts the admin role's brokers. `melt dev stop <dir>` removes all of it. `melt dev run` and `melt dev hold` do the same. The spec's `root` and CCSD socket are then under `<dir>`, written as `@ROOT@/...`.
+
 1. Start CCSD with a store, with your UID as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`. Keep it running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`.
 
    ```sh

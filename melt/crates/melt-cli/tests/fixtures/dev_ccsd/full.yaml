@@ -1,0 +1,69 @@
+# Every fact `melt dev`'s CCSD stage reads (feature melt-dev-ccsd-setup): a scram_verifier job, a pg health check
+# through the admin broker, broker database entries of the admin role, of two other roles (one named twice) and of two
+# rotated roles, and two pg_rotation entries that share one admin endpoint, one with the defaults and one that names
+# its own paths, scope and owner. @ROOT@ is the dev run's root and @PG@ the port of the database server.
+release: dev-ccsd-2
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: devccsd}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+jobs:
+  - name: initdb
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
+    entrypoint: [/initdb]
+    profile: native-service
+    scram_verifier: {ccsd_socket: "@ROOT@/ccsd.sock", path: /melt/db/postgres, destination: "127.0.0.1:@PG@"}
+  - name: seed
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app, seed]
+    profile: native-service
+    after: [postgres]
+    database: {role: postgres, name: seed, endpoint: "@ROOT@/pg/seed", socket: 6553}
+  - name: report
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app, report]
+    profile: native-service
+    after: [seed]
+    databases:
+      - {role: audit_w, name: audit, endpoint: "@ROOT@/pg/report-audit", socket: 6561, env_prefix: AUDIT_}
+      - {role: analytics_w, name: analytics, endpoint: "@ROOT@/pg/report", socket: 6562}
+services:
+  - name: postgres
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b3
+    entrypoint: [/postgres]
+    profile: native-service
+    after: [initdb]
+    health: {kind: pg, port: @PG@, user: postgres, database: postgres, broker: {endpoint: "@ROOT@/pg/health", socket: 6551}}
+  - name: api
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app, serve]
+    profile: native-service
+    after: [seed]
+    databases:
+      - {role: app_rw, name: app, endpoint: "@ROOT@/pg/api", socket: 6571}
+      - {role: analytics_w, name: analytics, endpoint: "@ROOT@/pg/api-analytics", socket: 6572, env_prefix: ANALYTICS_}
+    health: {kind: http, port: 8080, path: /healthz}
+  - name: ingest
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app, ingest]
+    profile: native-service
+    after: [seed]
+    database: {role: ingest, name: app, endpoint: "@ROOT@/pg/ingest", socket: 6573}
+    health: {kind: http, port: 8080, path: /healthz}
+pg_rotation:
+  - role: app_rw
+    database: app
+    broker: {endpoint: "@ROOT@/pg/api", socket: 6571}
+    admin: {role: postgres, endpoint: "@ROOT@/pg/rotadm", socket: 6552}
+    ccsd_socket: "@ROOT@/ccsd.sock"
+    upstream: "127.0.0.1:@PG@"
+  - role: ingest
+    database: app
+    broker: {endpoint: "@ROOT@/pg/ingest", socket: 6573}
+    admin: {role: postgres, endpoint: "@ROOT@/pg/rotadm", socket: 6552}
+    ccsd_socket: "@ROOT@/ccsd.sock"
+    upstream: "127.0.0.1:@PG@"
+    path: /melt/rotated/ingest
+    admin_path: /melt/rotated/ingest-admin
+    scope: ingest
+    owner_uid: 4343

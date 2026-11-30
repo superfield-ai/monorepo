@@ -1,0 +1,20 @@
+# `melt dev`'s CCSD stage (feature melt-dev-ccsd-setup): the admin password alone, for initdb and the pg health
+# check's broker. @ROOT@ is the dev run's root and @PG@ the port of the database server the admin brokers connect to.
+release: dev-ccsd-1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: devccsd}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+jobs:
+  - name: initdb
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
+    entrypoint: [/initdb]
+    profile: native-service
+    scram_verifier: {ccsd_socket: "@ROOT@/ccsd.sock", path: /melt/db/postgres, destination: "127.0.0.1:@PG@"}
+services:
+  - name: postgres
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b3
+    entrypoint: [/postgres]
+    profile: native-service
+    after: [initdb]
+    health: {kind: pg, port: @PG@, user: postgres, database: postgres, broker: {endpoint: "@ROOT@/pg/health", socket: 6551}}
