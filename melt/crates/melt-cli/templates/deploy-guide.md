@@ -204,7 +204,7 @@ Every later release is step 9 alone, with new digests and a new `release` label,
    melt runbook status
    ```
 
-The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
+`dev:deploy` leaves a process that holds the run. `dev:verify-postflight` asks that process whether the server is ready, with `melt dev status /var/tmp/melt-dev/__NAME__/run`. The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
 
 - A failed `dev:deploy` leaves no run. Fix the cause and run the four steps again.
 - `melt runbook step` shows only the last line a failed command printed. Run that step's command yourself to see the rest.

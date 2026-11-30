@@ -1,6 +1,6 @@
 //! `melt dev run|hold|up|stop`: a whole native deployment of one spec on a private fastenv server, removed
-//! afterwards. `melt dev check` makes the refusals of a run and nothing else, and `melt dev status` asks a live run's
-//! server whether its services are ready.
+//! afterwards. `melt dev check` makes the refusals of a run and nothing else. `melt dev status` asks the process that
+//! holds a run of `up` or `hold`, over a socket in the run's root, whether its services are ready.
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`, and "A throwaway server for tests" in
 //! `crates/fastenv/docs/service-seam.md`.
@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -45,8 +46,20 @@ const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> [--ccsd-poli
 
 /// The run record in the root: the process that holds the run, which `melt dev stop` ends.
 const RECORD: &str = ".melt-dev-run";
-/// The rendered spec of the run in its root, which the run deploys and `melt dev status` reads.
+/// The rendered spec of the run in its root, which the run deploys and asks about for `melt dev status`.
 const SPEC: &str = "dev.yaml";
+/// The socket in the root on which the process that holds a run answers `melt dev status`.
+const STATUS_SOCKET: &str = "status.sock";
+/// The whole answer for a run whose every unscaled service is ready. No other answer exits 0.
+const READY: &str = "ready";
+/// How long the holder of a run waits for the provider before it answers that it did not.
+const STATUS_QUERY_WAIT: Duration = Duration::from_secs(30);
+/// How long `melt dev status` waits for the answer: longer than the holder waits, so the holder's error arrives.
+const STATUS_REPLY_WAIT: Duration = Duration::from_secs(40);
+/// The most `melt dev status` calls that wait for one question. A further one is closed with no answer.
+const STATUS_WAITING: usize = 16;
+/// The most of an answer that is read.
+const STATUS_REPLY_MAX: u64 = 64 * 1024;
 /// The log of the process `melt dev up` leaves running.
 const LOG: &str = "dev.log";
 /// The stand-in root of `melt dev check`, which is given none and makes nothing. It is as short and plain as a root
@@ -495,6 +508,8 @@ struct Dev {
     deployed: Option<Spec>,
     scheduler: Option<(Child, Renewal)>,
     check: Option<Child>,
+    /// Where `melt dev status` asks, while `up` or `hold` holds the run.
+    status: Option<StatusSocket>,
     down: bool,
 }
 
@@ -512,6 +527,7 @@ impl Dev {
             deployed: None,
             scheduler: None,
             check: None,
+            status: None,
             down: false,
         };
         // From here a failure drops `dev`, which removes the root.
@@ -827,15 +843,52 @@ impl Dev {
         }
     }
 
-    /// Wait until a signal asks the run to end.
+    /// Wait until a signal asks the run to end, answering `melt dev status` meanwhile.
     fn wait(&mut self) -> Result<(), String> {
-        while interrupted().is_ok() {
-            if let Some(why) = self.failure() {
-                return Err(why);
+        let ended = loop {
+            if interrupted().is_err() {
+                break Ok(());
             }
+            if let Some(why) = self.failure() {
+                break Err(why);
+            }
+            self.answer_status();
             std::thread::sleep(POLL);
+        };
+        // A run that is ending answers no more, so a `melt dev status` that waits exits 1.
+        self.status = None;
+        ended
+    }
+
+    /// Listen for `melt dev status`, before the run says it is up. A run that cannot listen still runs, and
+    /// `melt dev status` of it exits 1.
+    fn listen_for_status(&mut self) {
+        match StatusSocket::bind(&self.root, STATUS_QUERY_WAIT) {
+            Ok(socket) => self.status = Some(socket),
+            Err(e) => say(format_args!(
+                "melt dev status gets no answer from this run: {e}"
+            )),
         }
-        Ok(())
+    }
+
+    /// One turn of answering `melt dev status`. It never waits for a client or for the provider.
+    fn answer_status(&mut self) {
+        let (Some(socket), Some(server)) = (self.status.as_mut(), self.server.as_ref()) else {
+            return;
+        };
+        let (root, plan) = (&self.root, &self.inputs.plan);
+        socket.serve(|| {
+            // The server takes a token from this process alone, and the one of a long run has expired.
+            let token = root.join("secrets/fastenv/deploy.token");
+            let enrolled = enroll_deploy(server, plan, &token);
+            let root = root.clone();
+            let (tx, rx) = mpsc::channel();
+            // A thread that does not start drops `tx`, which the socket answers as an error.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(enrolled.and_then(|()| unready(&root)));
+            });
+            rx
+        });
     }
 
     /// Stop the deployment, then each process the run started, newest first, then the server, whose jobs end with
@@ -932,6 +985,7 @@ fn foreground(args: &Args, root: &Path, inputs: Inputs) -> ExitCode {
         if args.mode == Mode::Run {
             return dev.check(&args.check);
         }
+        dev.listen_for_status();
         print_root(root);
         say("up. Ctrl-C or melt dev stop ends the run");
         dev.wait().map(|()| 0)
@@ -1065,6 +1119,7 @@ fn supervise(root: &Path, inputs: Inputs) -> ExitCode {
         }
     };
     let outcome = dev.bring_up().and_then(|()| {
+        dev.listen_for_status();
         say("up. melt dev stop ends the run");
         let mut status = status;
         status
@@ -1142,9 +1197,12 @@ fn stop(root: &Path) -> ExitCode {
     }
 }
 
-/// `melt dev status <root>`: ask the server of the live run in `root` for each unscaled service of the spec the run
-/// rendered. Exit 0 when each is ready. Exit 1 when one is not, naming each, and when the root holds no live run. It
-/// makes and changes nothing. Its one line is the whole answer, which `melt runbook step` reports on a failure.
+// ---- status -------------------------------------------------------------------------------------
+
+/// `melt dev status <root>`: ask the process that holds the live run in `root` whether each unscaled service of the
+/// spec the run rendered is ready. Exit 0 only when it answers that each is. Exit 1 when one is not, naming each, when
+/// the root holds no live run, and when no whole answer comes. It makes and changes nothing. Its one line is the whole
+/// answer, which `melt runbook step` reports on a failure.
 fn status(root: &Path) -> ExitCode {
     let root = match absolute_root(root) {
         Ok(r) => r,
@@ -1157,32 +1215,155 @@ fn status(root: &Path) -> ExitCode {
         eprintln!("dev status: no run at {}", root.display());
         return ExitCode::from(1);
     }
-    match unready(&root) {
-        Ok(found) if found.is_empty() => {
-            eprintln!("dev status: ready");
-            ExitCode::SUCCESS
-        }
-        Ok(found) => {
-            eprintln!("dev status: not ready: {}", found.join(", "));
-            ExitCode::from(1)
+    match ask_holder(root.join(STATUS_SOCKET), STATUS_REPLY_WAIT) {
+        Ok(answer) => {
+            eprintln!("dev status: {answer}");
+            if answer == READY {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(e) => {
-            eprintln!("dev status: {e}");
+            eprintln!(
+                "dev status: no answer from the run at {}: {e}",
+                root.display()
+            );
             ExitCode::from(1)
         }
     }
 }
 
+/// The answer on `socket`: one whole line and then the end of the stream. Anything else is an error, and so is no end
+/// within `wait`, whatever blocks: the connection or a read.
+fn ask_holder(socket: PathBuf, wait: Duration) -> Result<String, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reply = Vec::new();
+        let read = UnixStream::connect(socket)
+            .and_then(|s| s.take(STATUS_REPLY_MAX).read_to_end(&mut reply));
+        let _ = tx.send(read.map(|_| reply));
+    });
+    let reply = rx
+        .recv_timeout(wait)
+        .map_err(|_| format!("nothing ended within {} s", wait.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    let reply = String::from_utf8_lossy(&reply);
+    match reply.strip_suffix('\n') {
+        Some(line) if !line.is_empty() && !line.contains('\n') => Ok(line.to_owned()),
+        _ => Err(format!("a reply that is not one whole line: {reply:?}")),
+    }
+}
+
+/// What a question to the provider finds: each unscaled service that is not ready, or why it could not be asked.
+type Found = Result<Vec<String>, String>;
+
+/// The one line that answers `melt dev status`.
+fn answer_line(found: Found) -> String {
+    let line = match found {
+        Ok(unready) if unready.is_empty() => READY.to_owned(),
+        Ok(unready) => format!("not ready: {}", unready.join(", ")),
+        Err(e) => format!("error: {e}"),
+    };
+    line.replace('\n', " ")
+}
+
+/// A question the provider has not answered.
+struct Question {
+    found: mpsc::Receiver<Found>,
+    /// When its clients stop waiting for it.
+    deadline: Instant,
+    clients: Vec<UnixStream>,
+}
+
+/// The status socket of a run that `up` or `hold` holds. It is in the root, which only the run's user can enter. Only
+/// the holder can ask the provider, because fastenv pins its token to one process, so `melt dev status` connects,
+/// sends nothing, and reads one line. The holder never blocks on a client or on the provider.
+struct StatusSocket {
+    listener: UnixListener,
+    /// The clients of the next question.
+    next: Vec<UnixStream>,
+    asked: Option<Question>,
+    /// How long a question may take.
+    within: Duration,
+}
+
+impl StatusSocket {
+    fn bind(root: &Path, within: Duration) -> Result<StatusSocket, String> {
+        let path = root.join(STATUS_SOCKET);
+        let at = |e: io::Error| format!("{}: {e}", path.display());
+        let listener = UnixListener::bind(&path).map_err(at)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(at)?;
+        listener.set_nonblocking(true).map_err(at)?;
+        Ok(StatusSocket {
+            listener,
+            next: Vec::new(),
+            asked: None,
+            within,
+        })
+    }
+
+    /// One turn: take the clients that came, put one question to the provider for them with `ask`, and answer them
+    /// when it has. A client is answered only by a question put after it came. It never blocks, and at most one
+    /// question is out: while one is late, each client is told so.
+    fn serve(&mut self, ask: impl FnOnce() -> mpsc::Receiver<Found>) {
+        for _ in 0..STATUS_WAITING {
+            let Ok((client, _)) = self.listener.accept() else {
+                break;
+            };
+            // A write to a client that reads nothing fails at once instead of waiting for it.
+            if self.next.len() < STATUS_WAITING && client.set_nonblocking(true).is_ok() {
+                self.next.push(client);
+            }
+        }
+        if let Some(question) = &mut self.asked {
+            let late = Instant::now() >= question.deadline;
+            match question.found.try_recv() {
+                // An answer that comes late is dropped: its clients were told, or are closed with none.
+                Ok(found) => {
+                    if !late {
+                        answer(&mut question.clients, &answer_line(found));
+                    }
+                    self.asked = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let none = Err("the question to the provider ended with no answer".into());
+                    answer(&mut question.clients, &answer_line(none));
+                    self.asked = None;
+                }
+                Err(mpsc::TryRecvError::Empty) if late => {
+                    let within = self.within.as_secs();
+                    let silent = Err(format!("the provider did not answer within {within} s"));
+                    question.clients.append(&mut self.next);
+                    answer(&mut question.clients, &answer_line(silent));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.asked.is_none() && !self.next.is_empty() {
+            self.asked = Some(Question {
+                found: ask(),
+                deadline: Instant::now() + self.within,
+                clients: std::mem::take(&mut self.next),
+            });
+        }
+    }
+}
+
+/// Send `line` to each client and close it. A client that does not take it gets a short reply, which it reads as none.
+fn answer(clients: &mut Vec<UnixStream>, line: &str) {
+    for mut client in clients.drain(..) {
+        let _ = client.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
 /// Each unscaled service of the run's rendered spec that the provider does not report ready, with what it reports.
-/// It reads the spec and asks as `melt deploy status` does, with the token of the deploy that the spec names.
-fn unready(root: &Path) -> Result<Vec<String>, String> {
+/// It reads the spec and asks as `melt deploy status` does, with the token of the deploy that the spec names, which
+/// the server takes only from the process that holds the run.
+fn unready(root: &Path) -> Found {
     let path = root.join(SPEC);
-    let text = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "the run has no rendered spec yet: cannot read {}: {e}",
-            path.display()
-        )
-    })?;
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read the rendered spec {}: {e}", path.display()))?;
     let spec = Spec::parse(&text)?;
     // A scaled service is no service of the deploy: its replicas are the scheduler's.
     let want = native_deploy::desired(&spec).map_err(|why| why.join("; "))?;
@@ -1510,9 +1691,14 @@ fn wait_gone(alive: impl Fn() -> Vec<(u32, String)>) -> BTreeMap<u32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{not_ready, HealthState, Lifecycle};
+    use super::{not_ready, Found, HealthState, Lifecycle, StatusSocket, STATUS_SOCKET};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-    /// The readiness rule of `melt dev status`. A live run proves the two answers a provider gives: `live_up_*` in
+    /// The readiness rule of `melt dev status`. A live run proves what a provider reports: `live_up_*` in
     /// `tests/dev_run.rs`.
     #[test]
     fn status_is_ready_only_for_a_running_service_the_health_gate_would_pass() {
@@ -1536,5 +1722,136 @@ mod tests {
             not_ready(None, true).as_deref(),
             Some("the provider has no such service")
         );
+    }
+
+    /// A private run root with a short path under `$HOME/tmp`, removed on drop.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            let dir = home
+                .join("tmp")
+                .join(format!("mdh-{tag}{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Root(dir)
+        }
+
+        fn client(&self) -> UnixStream {
+            let client = UnixStream::connect(self.0.join(STATUS_SOCKET)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            client
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// All the client is sent, to the end of the stream.
+    fn read(mut client: UnixStream) -> String {
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        reply
+    }
+
+    /// A question the provider has already answered.
+    fn answered(found: Found) -> mpsc::Receiver<Found> {
+        let (tx, rx) = mpsc::channel();
+        tx.send(found).unwrap();
+        rx
+    }
+
+    #[test]
+    fn status_holder_answers_each_waiting_client_with_one_whole_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Root::new("answers");
+        let mut socket = StatusSocket::bind(&root.0, Duration::from_secs(30)).unwrap();
+        let mode = std::fs::metadata(root.0.join(STATUS_SOCKET))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // No client, no question.
+        socket.serve(|| unreachable!("a question with no client"));
+        let unready = ["api (Exited/Healthy)", "db (gone)"].map(String::from);
+        let cases: [(Found, &str); 3] = [
+            (Ok(Vec::new()), "ready\n"),
+            (
+                Ok(unready.to_vec()),
+                "not ready: api (Exited/Healthy), db (gone)\n",
+            ),
+            (Err("refused:\nno".into()), "error: refused: no\n"),
+        ];
+        for (found, line) in cases {
+            let (first, second) = (root.client(), root.client());
+            let mut questions = 0;
+            for _ in 0..2 {
+                socket.serve(|| {
+                    questions += 1;
+                    answered(found.clone())
+                });
+            }
+            assert_eq!(questions, 1);
+            assert_eq!(read(first), line);
+            assert_eq!(read(second), line);
+        }
+    }
+
+    /// A client that sends and reads nothing, and a provider that answers nothing: each turn returns at once, the
+    /// clients are told the provider is late, one question is out at a time, and a late answer reaches no one.
+    #[test]
+    fn status_holder_never_waits_for_a_silent_client_or_a_hung_provider() {
+        let root = Root::new("late");
+        let within = Duration::from_millis(200);
+        let mut socket = StatusSocket::bind(&root.0, within).unwrap();
+        let (late, hung) = mpsc::channel();
+        let mut hung = Some(hung);
+        let mut turn = |socket: &mut StatusSocket| {
+            let before = Instant::now();
+            socket.serve(|| hung.take().expect("a second question while one is out"));
+            assert!(before.elapsed() < Duration::from_secs(5), "the turn waited");
+        };
+        let silent = root.client();
+        turn(&mut socket);
+        turn(&mut socket);
+        std::thread::sleep(within * 2);
+        turn(&mut socket);
+        let told = "error: the provider did not answer within 0 s\n";
+        assert_eq!(read(silent), told);
+        let next = root.client();
+        turn(&mut socket);
+        assert_eq!(read(next), told);
+        // The answer comes late. It is dropped, and the next client gets a question of its own.
+        late.send(Ok(Vec::new())).unwrap();
+        turn(&mut socket);
+        // The new question must not be late on a loaded host.
+        socket.within = Duration::from_secs(30);
+        let after = root.client();
+        for _ in 0..2 {
+            socket.serve(|| answered(Ok(vec!["api (gone)".into()])));
+        }
+        assert_eq!(read(after), "not ready: api (gone)\n");
+    }
+
+    #[test]
+    fn status_holder_that_ends_closes_a_waiting_client_with_no_answer() {
+        let root = Root::new("ends");
+        let mut socket = StatusSocket::bind(&root.0, Duration::from_secs(30)).unwrap();
+        let (_unanswered, rx) = mpsc::channel();
+        let mut client = root.client();
+        client.write_all(b"ignored").unwrap();
+        socket.serve(|| rx);
+        drop(socket);
+        let mut reply = String::new();
+        // Closed with unread bytes, the stream ends or is reset. Neither carries an answer.
+        let _ = client.read_to_string(&mut reply);
+        assert_eq!(reply, "");
+        assert!(UnixStream::connect(root.0.join(STATUS_SOCKET)).is_err());
     }
 }

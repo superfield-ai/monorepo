@@ -3,7 +3,8 @@
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`.
 //!
 //! `plan_*`, `refused_*` and `status_*` run everywhere, the CI lane included: the plan is pure, every refusal but the
-//! cgroup one is made before the host is asked for a cgroup, and `status_*` asks about no server that runs. The refusal of a host with no delegated cgroup runs only on such
+//! cgroup one is made before the host is asked for a cgroup, and `status_*` is answered by the test itself, with no
+//! server. The refusal of a host with no delegated cgroup runs only on such
 //! a host, as the CI image is. `teardown_*` fails a bring-up under a stand-in fastenv-ns that this test builds, so a
 //! real throwaway server starts and is torn down. It needs a delegated cgroup v2 subtree. `live_*` is the real thing:
 //! the shipped `melt`, the launcher `FASTENV_THROWAWAY_NS` names, the recorded `native-service` run, images this test
@@ -15,6 +16,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -724,9 +726,8 @@ fn status_on_a_root_with_no_run_exits_1() {
     assert_eq!(status_failed(&root), none);
 }
 
-#[test]
-fn status_of_a_live_record_it_cannot_ask_about_exits_1_and_says_why() {
-    let home = Dir::new("mds");
+/// A root whose record names this test process, a live run, with the socket its holder would answer on.
+fn held_run(home: &Dir) -> (PathBuf, UnixListener) {
     let root = home.0.join("run");
     std::fs::create_dir(&root).unwrap();
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
@@ -735,25 +736,90 @@ fn status_of_a_live_record_it_cannot_ask_about_exits_1_and_says_why() {
         record_of_this_process(boot.trim()),
     )
     .unwrap();
-    let said = status_failed(&root);
-    assert!(
-        said.starts_with("dev status: the run has no rendered spec yet: "),
-        "{said}"
+    let socket = UnixListener::bind(root.join("status.sock")).unwrap();
+    (root, socket)
+}
+
+/// `melt dev status` of a run whose holder is this test, which answers the one connection with `reply` and closes
+/// it. Returns the exit code and what the command printed.
+fn status_answered(reply: &'static str) -> (Option<i32>, String, PathBuf) {
+    let home = Dir::new("mds");
+    let (root, socket) = held_run(&home);
+    let holder = std::thread::spawn(move || {
+        let (mut client, _) = socket.accept().unwrap();
+        client.write_all(reply.as_bytes()).unwrap();
+    });
+    let ran = bounded(
+        melt().args(["dev", "status"]).arg(&root),
+        Duration::from_secs(60),
     );
-    // A rendered spec whose server nobody serves.
-    let spec = swap(FAILING, "    layout: \"@ROOT@/no-such-layout\"\n", "");
-    let spec = spec.replace("@ROOT@", &root.display().to_string());
-    std::fs::write(root.join("dev.yaml"), spec).unwrap();
-    std::fs::write(root.join("fastenv.token"), "token").unwrap();
+    holder.join().unwrap();
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    (ran.status.code(), ran.stderr, root)
+}
+
+/// What `melt dev status` prints for a run it got no answer from.
+fn no_answer(root: &Path) -> String {
+    format!("dev status: no answer from the run at {}: ", root.display())
+}
+
+#[test]
+fn status_exits_0_for_a_ready_answer() {
+    let (code, said, _) = status_answered("ready\n");
+    assert_eq!((code, said.as_str()), (Some(0), "dev status: ready\n"));
+}
+
+#[test]
+fn status_exits_1_with_the_holders_answer_for_a_run_that_is_not_ready() {
+    for reply in [
+        "not ready: server (Exited/Healthy), db (the provider has no such service)\n",
+        "error: snapshot of server: refused\n",
+        "readyx\n",
+        "ready \n",
+    ] {
+        let (code, said, _) = status_answered(reply);
+        assert_eq!((code, said), (Some(1), format!("dev status: {reply}")));
+    }
+}
+
+#[test]
+fn status_exits_1_on_a_lost_short_or_malformed_reply() {
+    for reply in ["", "ready", "ready\nready\n", "\n", "ready\nnot ready: a"] {
+        let (code, said, root) = status_answered(reply);
+        assert_eq!(code, Some(1), "{reply:?}: {said}");
+        assert!(said.starts_with(&no_answer(&root)), "{reply:?}: {said}");
+    }
+}
+
+/// A live run that has no socket, as one still coming up or tearing down, and one whose socket nobody serves.
+#[test]
+fn status_of_a_live_run_that_does_not_listen_exits_1() {
+    let home = Dir::new("mds");
+    let (root, socket) = held_run(&home);
+    drop(socket);
     let said = status_failed(&root);
-    let socket = root.join("fastenv.sock");
-    assert!(
-        said.starts_with(&format!(
-            "dev status: cannot reach the fastenv service at {}",
-            socket.display()
-        )),
-        "{said}"
+    assert!(said.starts_with(&no_answer(&root)), "{said}");
+    std::fs::remove_file(root.join("status.sock")).unwrap();
+    let said = status_failed(&root);
+    assert!(said.starts_with(&no_answer(&root)), "{said}");
+    assert_eq!(
+        entries(&root),
+        [".melt-dev-run"],
+        "status wrote in the root"
     );
+}
+
+#[test]
+fn status_exits_1_when_the_holder_never_answers() {
+    let home = Dir::new("mds");
+    let (root, socket) = held_run(&home);
+    // The listener takes no connection and answers none.
+    let said = status_failed(&root);
+    assert_eq!(
+        said,
+        format!("{}nothing ended within 40 s\n", no_answer(&root))
+    );
+    drop(socket);
 }
 
 // ---- teardown under a stand-in launcher ---------------------------------------------------------
@@ -1539,6 +1605,46 @@ impl Held {
     }
 }
 
+/// `melt dev status <root>`, asked as a runbook step asks it: with `PATH`, and no `HOME`.
+fn asked_status(root: &Path) -> Ran {
+    let mut cmd = melt();
+    cmd.args(["dev", "status"])
+        .arg(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap());
+    bounded(&mut cmd, Duration::from_secs(120))
+}
+
+/// The root processes of the held run's api jobs: those below the process the run record names whose arguments are
+/// the app's `serve`.
+fn api_jobs(root: &Path) -> Vec<u32> {
+    let record = std::fs::read_to_string(root.join(".melt-dev-run")).unwrap_or_default();
+    let record: Value = serde_json::from_str(&record).unwrap_or_default();
+    let Some(holder) = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
+        return Vec::new();
+    };
+    let all = processes();
+    let mut below = BTreeSet::from([holder]);
+    loop {
+        let found: Vec<u32> = all
+            .iter()
+            .filter(|p| below.contains(&p.1) && !below.contains(&p.0))
+            .map(|p| p.0)
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        below.extend(found);
+    }
+    below
+        .into_iter()
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|args| args == b"/app/app\0serve\0")
+        })
+        .collect()
+}
+
 #[test]
 fn live_hold_prints_the_root_and_stop_ends_it() {
     if !live() {
@@ -1550,12 +1656,15 @@ fn live_hold_prints_the_root_and_stop_ends_it() {
     let (pid, root) = (hold.child.id(), hold.root.clone());
     let held = root.is_dir();
     let answered = app.api_answers();
+    let ready = asked_status(&root);
     let running = hold.child.try_wait().unwrap();
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
     let status = wait_within(&mut hold.child, LIVE_BOUND, "melt dev hold after the stop");
     let stderr = hold.errors.join().unwrap();
     println!("{stderr}\n{}", stopped.stderr);
     assert!(held && answered, "held {held}, answered {answered}");
+    assert_eq!(ready.status.code(), Some(0), "{ready:?}");
+    assert_eq!(ready.stderr, "dev status: ready\n");
     assert_eq!(running, None, "hold ended before the stop");
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
     assert_eq!(status.code(), Some(0), "{stderr}");
@@ -1662,10 +1771,37 @@ fn live_up_returns_with_the_deployment_up_and_stop_removes_it() {
     let answered = app.api_answers();
     let naming = pgrep(&root);
     let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
+    let ready = asked_status(&root);
+    // The api dies under the run, which still holds: it is then not ready.
+    let jobs = api_jobs(&root);
+    for job in &jobs {
+        signal(*job as libc::pid_t, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut unready = asked_status(&root);
+    while unready.status.code() == Some(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        unready = asked_status(&root);
+    }
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
     println!("{}", stopped.stderr);
+    let gone = asked_status(&root);
     assert_eq!(checked.status.code(), Some(0), "{checked:?}");
     assert_eq!(checked.stderr, "dev check: ready\n");
+    assert_eq!(ready.status.code(), Some(0), "{ready:?}");
+    assert_eq!(ready.stderr, "dev status: ready\n");
+    assert_eq!(jobs.len(), 1, "the api's job: {jobs:?}");
+    println!("{}", unready.stderr);
+    assert_eq!(unready.status.code(), Some(1), "{unready:?}");
+    assert!(
+        unready.stderr.starts_with("dev status: not ready: api ("),
+        "{unready:?}"
+    );
+    assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+    assert_eq!(
+        gone.stderr,
+        format!("dev status: no run at {}\n", root.display())
+    );
     assert_eq!(up.status.code(), Some(0), "{up:?}");
     assert_eq!(up.stdout, format!("{}\n", root.display()));
     assert!(answered, "the api did not answer through the relay");
