@@ -1,4 +1,5 @@
 //! `melt` command line. Today: `melt --version`, `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check|record`, `melt web-bundle sign|verify`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), `melt deploy` (a release as OCI images on `melt-runtime`), `melt registry serve` (the node registry on loopback), and `melt dev run|hold|up|stop` (a whole native deployment on a private fastenv server, removed afterwards).
+//! `melt dev scan|private-keys|check-clean` check what a dev run left (the library: `dev_leak`, `dev_clean`).
 
 mod arch;
 mod compose;
@@ -24,6 +25,7 @@ mod web_bundle;
 mod web_bundle_ccsd;
 
 use ledger::{counts, parse, problems, Status};
+use melt_cli::{dev_clean, dev_leak};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -184,6 +186,17 @@ fn main() -> ExitCode {
             }
         },
         Some("registry") => done(registry_serve::cli(&args[1..]), |()| {}),
+        Some("dev")
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("scan" | "private-keys")
+            ) =>
+        {
+            dev_leak::cli(&args[1..])
+        }
+        Some("dev") if args.get(1).map(String::as_str) == Some("check-clean") => {
+            dev_clean::cli(&args[2..])
+        }
         Some("dev") => dev_run::cli(&args[1..]),
         Some("deploy") => match deploy::cli(&args[1..]) {
             Ok((code, text)) => {
@@ -320,7 +333,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] | melt dev stop <root> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] | melt dev stop <root> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }

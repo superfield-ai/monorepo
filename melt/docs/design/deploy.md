@@ -17,6 +17,7 @@ Status: built by `melt-manifests-deploy`. Database passwords through CCSD built 
 - `melt deploy scheduler <spec.yaml>` is the scheduler process of a native spec's scaled services ("Worker scaling"). It runs one scheduler loop per scaled service until `melt deploy stop` writes the stop request. It then ends its replicas. It exits 0 when it stopped on that request and ended every replica, 1 when a loop could not be wired, a replica could not be ended, or the provider refused its job token as expired or revoked ("Worker scaling"), and 2 when the spec was refused before any loop started.
 - `melt dev run|hold|up|stop` brings up a whole native deployment of a spec on a private fastenv server and removes it ("Dev runs: `melt dev`").
 - `melt deploy import-compose <compose.yaml>` and `melt deploy export-compose <spec.yaml>` convert between Compose and a spec, and print a mapping report ("Compose ramp, as implemented"). They touch no host.
+- `melt dev scan`, `melt dev private-keys` and `melt dev check-clean` check what a dev run leaked and left behind ("Dev run checks"). They touch no deployment.
 
 Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed, which includes a deploy started while a `melt deploy stop` of the runtime root runs. `melt deploy restore` exits 0 when the database is back at the snapshot, 1 when the restore started and failed (the database is the one it found), and 2 when it was refused before the database was touched, such as for a label that names no snapshot.
 
@@ -1051,7 +1052,7 @@ A volume any rule shares is shared. A volume that a scaled service and an unscal
 
 **`up`.** The command makes the root and starts a supervisor in a session of its own, which does the bring-up and holds the run. The command relays the supervisor's log, `<root>/dev.log`, until the supervisor says the deployment is up, which is after the scheduler is ready. A failed bring-up tears down as above, and the command exits 1. A signal to the command is passed to the supervisor until it ends, and a run so ended is never reported up. The supervisor starts with those signals held until it catches them, so one that arrives while it starts tears the run down and leaves no root.
 
-Not part of a dev run: brokers for non-admin `database` entries, `melt init-host`, a secret scan of the root (`melt-dev-leak-and-clean-check`), image builds, secret files, and the volumes of a native `snapshot` block. The spec's secret files and queue PKI exist before the run. A run takes a new or empty root, so they live outside it.
+Not part of a dev run: brokers for non-admin `database` entries, `melt init-host`, a secret scan of the root (`melt dev scan`, "Dev run checks"), image builds, secret files, and the volumes of a native `snapshot` block. The spec's secret files and queue PKI exist before the run. A run takes a new or empty root, so they live outside it.
 
 Tests: `crates/melt-cli/tests/dev_run.rs`. `plan_*` compare the plan of the committed typical profile with `tests/fixtures/native/typical-app.dev-plan.json`. `refused_*` run each refusal but `host-root`, which needs a root caller. The one for `no-cgroup-delegation` runs only on a host with no delegated cgroup, as the CI image is, and elsewhere prints `not run:`. `teardown_*` fail a bring-up under a stand-in fastenv-ns on a real throwaway server and need a delegated cgroup. `live_*` run `run`, `hold`, `up`, `stop` and a terminal's interrupt on the launcher `FASTENV_THROWAWAY_NS` names, with images the test builds. Without that variable or a delegated cgroup they print `not run:`. The CI lane runs the first two groups only (`ci/not-run-in-ci.tsv`).
 
@@ -1098,7 +1099,7 @@ A failure exits 1 and names the failed part: `ccsd start`, `policy apply`, `vaul
 | each `pg_rotation` entry of role R | `melt-rotation-<R>` | authorize | `owner_uid` | `path`, `admin_path` | 60 s, `scope`, `upstream`, `ccsd-proxy` |
 | the same | `melt-rotate-<R>` | rotate | the run's | `path` | none |
 
-**Teardown** stops the renewals and the brokers, sends `ccsd` `SIGTERM`, waits up to 30 seconds for it to close its store (`ccsd: store closed cleanly`) and end, sends `SIGKILL` after that, and removes `<root>/ccsd`. It returns the processes still alive, which fail the run's teardown. A `melt dev` process that is killed takes `ccsd` and the admin brokers with it (parent death signals).
+**Teardown** stops the renewals and the brokers, sends `ccsd` `SIGTERM`, waits up to 30 seconds for it to close its store (`ccsd: store closed cleanly`) and end, sends `SIGKILL` after that, and removes `<root>/ccsd`. It returns the processes still alive, which fail the run's teardown. A `melt dev` process that is killed takes `ccsd` and the admin brokers with it (parent death signals). Each of their arguments names the root, so `melt dev check-clean` names one that is left. A `melt dev scan` or `private-keys` of a held run takes `--keep <root>/ccsd/store`, as the dev run checks say of a CCSD store.
 
 **Limits.** The watcher token lives 3600 seconds, as the deploy token does, and neither is renewed, so a deploy against a run held longer than that is refused. A run does not notice that `ccsd` or a broker died while it holds. Production keeps the hand steps.
 
@@ -1144,3 +1145,64 @@ Semantic loss that is reported, not hidden:
 - Host networking. `network_mode: host` shares the host network namespace on both sides. The Docker adapter's spec has no host network at all (`compose_ramp.rs`).
 
 Not run, and why. No Docker engine, no registry and no launcher ran. The round trip is exact on the spec fields above and is proof of the conversion only. `compose_ramp.rs` runs the Docker adapter over the in-memory engine, so it is advisory and compares limits, volumes, network and privilege, not environment values (the engine state does not expose them) and not health. A real `docker compose up` of an exported file was not run. Open owner decisions, unchanged: whether the production default ever moves to the native provider, and whether `x-melt-health` should become a Compose `healthcheck` the engine can run. Neither is made here. Jobs have no Compose form, and a Compose service that is a one-shot job is imported as a service that needs a probe.
+
+## Dev run checks
+
+Feature `melt-dev-leak-and-clean-check`. Code: `crates/melt-cli/src/dev_leak.rs` and `crates/melt-cli/src/dev_clean.rs`, in the `melt_cli` library, behind three commands. A dev run makes fresh secrets and private keys. Before it ends it checks that none of them leaked, and after it ends it checks that nothing of it is left. carbonext-infra decision D88 asks this of its dev run. Any Melt app whose dev run makes secrets needs the same.
+
+| Command | Reports |
+| --- | --- |
+| `melt dev scan --root <dir> --secrets <dir> [--keep <path>]...` | Each file under the root, and each process of the caller's uid, that holds a secret value of the run |
+| `melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]...` | Each file under the root that holds a private key and whose SHA-256 the allow file does not list |
+| `melt dev check-clean --base <dir>` | Each runtime root, process, cgroup and socket of a dev run that is left |
+
+Each prints to stderr. Exit 0: nothing was found, no control was missed, and everything was checked but the older processes that `scan` passes over (below). Exit 1: something was found, something could not be checked, or a control was missed. Exit 2: the arguments were refused and nothing was checked. A usage error prints no argument back.
+
+**Secrets in output.** A line names a file, a process, a cgroup or a socket. No line holds file contents or an argv. Only `scan` knows the run's values: each part of a line of `scan` that matches a value in any form below is printed as `[redacted]`. `scan` and `private-keys` also blank everything from a private key armor on. `private-keys` and `check-clean` know no value, so a secret that is part of a file, directory, cgroup or socket name would be printed by them.
+
+**Left out by default.** `scan` and `private-keys` leave out two directories, where melt and fastenv keep their own copies of delivered secret files:
+
+- `native/<deployment>.files`, beside the record `native/<deployment>.json` ("Native deployment client, as implemented", point 3). The record is searched.
+- `<state>/secret-files/`, in a fastenv state directory, one that holds `journal/journal.log` (fastenv `service-seam.md`, "Where delivered file bytes live, and for how long"). The rest of the state is searched.
+
+A directory with such a name and no such file beside it is searched. Each default directory left out is printed. Anything else is left out only when `--keep` names it. `scan` also leaves out `--secrets`. `private-keys` does not: the run's own TLS keys are let pass by digest. A dev run with a CCSD store names it with `--keep`, because its signing keys live there.
+
+### `melt dev scan`
+
+1. **Values.** Each line of at least 16 bytes, without a trailing CR, of each file under `--secrets`, links followed. A line that starts `-----` is PEM armor and no value. In a `*.pem` file the lines of a certificate block, from its `-----BEGIN ... CERTIFICATE-----` line to its `END` line, are public and are no value either. Every other line of a `*.pem` file is a value, and a block with no `END` line is not left out. A secrets directory with no value fails the command.
+2. **Control.** In a new directory `<root>/.melt-dev-control-<random>`, mode 0700, it plants a fresh value and a fresh P-256 private key as PEM and as DER. Through the same walk as the search, its value search must find the value and its key check must find both keys, each by path. It then removes the directory. A missed control exits 1 with `missed control: ...` and searches no further. A debug build run with `MELT_DEV_SCAN_TEST_EMPTY_VALUES` set searches for no value, so it misses the value control. This test hook can only make the command fail.
+3. **Files.** Each value is searched for as plaintext, lowercased, in hex, in base64 with and without padding, and in base64url (`melt_test::password::byte_forms`), in any ASCII case, in the bytes of each file, in each file and directory name, and in each link target. Links are not followed.
+4. **Processes.** The argv and the environment of each process whose effective uid is the caller's, the scan itself included. A hit is `a secret value is in the cmdline of process N` or `... in the environ of process N`. A process that ended holds nothing. A cmdline or environ that cannot be read fails the check, with one exception. Linux hides the environment of a non-dumpable process, such as `systemd --user` or an ssh session, from its own user. Such a process that was made at least 5 seconds before `--secrets` and every file in it were is printed as `not checked`, does not fail the check, and is counted in the last line as an older process passed over unchecked. Without both times, it fails. The check fails when it does not read its own process.
+
+Limits:
+
+- **`scan` cannot pass while a fastenv native job runs.** The `fastenv-ns` processes of a job are non-dumpable: the launcher, PID 1 of the job's namespaces, its relay agent or nest spawner when it has one, and the job itself until it is released from the prepare barrier and runs its program (fastenv `src/ns/mod.rs` sets this before it writes the id maps, and the children inherit it). Each is made after the run's secrets, and no process of the user can read its environment, which fastenv set to the job's environment. A running job's own process is readable and searched. `scan` names each such `fastenv-ns` process as `cannot be checked` and exits 1, so no scan of a run passes while its jobs are up. A scan made after `melt deploy stop` and before the root is removed has no job process to name: it searches the root and the processes that remain, and never the argv or environment a job had. That order was not observed on a live deployment. The failure was observed on a developer host with the installed launcher on 30 November 2026. A passing scan of live jobs needs a follow-up in fastenv and here.
+- Passing over an older process rests on its environment being set when its program started. Linux gives the time a process was made, never the time of its last program start. A process that was running before the secrets, then ran another program that is non-dumpable and holds a secret in its environment, is passed over.
+- While a job runs, fastenv's launcher keeps the copies of its delivered files under `<state_dir>/scratch`. That directory is not left out by default, so a scan made then names them unless `--keep` does.
+- Processes of other uids and the file systems inside containers are not searched.
+- A value split over lines, compressed, encrypted or encoded another way is not found.
+
+### `melt dev private-keys`
+
+A file holds a private key when it has a PEM `PRIVATE KEY` armor that ends its line, whatever comes before it; the armor followed, with or without blanks, by at least 16 base64 bytes; the armor followed by an escaped newline (any number of backslashes before `n`, or before `r` and before `n`) and base64; or a P-256 PKCS#8 DER key (version 0, the id-ecPublicKey and prime256v1 algorithm identifier, then the key's two octet strings). An armor followed by other text or a NUL byte is a program constant. So is the DER prefix with the public key tag (`a1 44`) at once after it and no second tag 32 bytes on. A key whose own first bytes are that tag has it again after its 32 bytes, so it is found. A key file whose SHA-256 is a line of `--allow`, in hex, is let pass.
+
+It plants a fresh PEM and DER key under the root first and requires its check to find both, as `scan` does. A file or directory it cannot read is printed as `cannot be checked` and fails.
+
+Limits: other DER keys (RSA, Ed25519, other curves, encrypted DER) are not found. An unpacked image tree that holds a distribution's sample key is left out with `--keep`.
+
+### `melt dev check-clean`
+
+What a dev run must do so that this check finds what it leaves:
+
+- Its runtime root is a directory directly under `--base` that holds the file `.melt-dev-run`.
+- Each cgroup it makes under the user's delegated subtree is named `melt-dev-*`.
+
+`melt dev` ("Dev runs: `melt dev`") writes that file in its runtime root, and its default root is `$HOME/tmp/melt-dev-<8 hex>`, so `--base "$HOME/tmp"` finds such a root, and finds it by name after it is gone. A root named with `--root` is found when it is directly under the base, and by name after it is gone only when it is `melt-dev-*`. The cgroup of its fastenv server is `fastenv-throwaway-<pid>-<n>`, which `check-clean` does not find. That gap waits for a follow-up. The teardown of `melt dev` itself names a server cgroup that remains.
+
+It reports each such directory (and `--base` itself when marked); each process whose argv names a path under one; each unix socket bound under one, and each socket file `melt-dev-*` directly under the base; and each `melt-dev-*` cgroup, at any depth, under `user@<uid>.service` and under the delegated subtree that holds the check. A root that is gone is still named by a process or a socket when its name was `melt-dev-*`. A directory with no marker is ignored, and so is a process that names it. With no delegated subtree it prints that none exists, because a run needs one to make a cgroup. A directory, argv, socket table or cgroup it cannot read fails the check.
+
+Limits: a root deeper than directly under the base is not found. A process that names a root only by a relative path, or only holds it open, is not found. Sockets are those of the check's own network namespace. A cgroup with another name is not found, such as the `fastenv-throwaway-*` cgroup of the server `melt dev` starts. A base with hundreds of thousands of entries takes minutes on a cold file cache.
+
+Tests: `crates/melt-cli/tests/dev_leak_scan.rs` and `tests/dev_check_clean.rs` run the built binary, and the unit tests of `dev_leak` and `dev_clean` cover the patterns, the unreadable processes over a directory shaped as `/proc`, and the cgroups over a directory shaped as the cgroup tree. The cgroup test of `dev_check_clean.rs` needs a delegated cgroup v2 subtree and fails by name without one. The CI image has none, so the CI lane and the docs mode do not run it (`ci/not-run-in-ci.tsv`), and a hand run of melt-cli's tests in the image shows that one refusal. It runs on a developer host with `cargo test -p melt-cli --test dev_check_clean`.
+
+Observed tier (30 November 2026, advisory, never protected-runner proof): on a developer host the four `dev_check_clean` tests passed, the cgroup test included. In the CI image the cgroup test failed as `refused: no-cgroup-delegation`.

@@ -1675,7 +1675,8 @@ fn live_ccsd_up_and_stop() {
     pg.psql("create database app").unwrap();
     let dir = Dir::new("mdc");
     let runs = Dir::new("mdu");
-    let root = runs.0.join("root");
+    // Named as a dev run's root, so `melt dev check-clean` finds what it leaves even after it is gone.
+    let root = runs.0.join("melt-dev-ccsd");
     let database = postgres_with_the_runs_admin(&pg, &root);
     let (spec, relay) = ccsd_app(&dir, database);
     let dev_up = |root: &Path| {
@@ -1694,6 +1695,20 @@ fn live_ccsd_up_and_stop() {
     let running = ccsd_processes(&root);
     let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
     let ccsd_log = std::fs::read_to_string(root.join("ccsd/ccsd.log")).unwrap_or_default();
+    // The lines of `melt dev check-clean` that name something under the runs' directory.
+    let left_under_runs = || {
+        let ran = bounded(
+            melt().args(["dev", "check-clean", "--base"]).arg(&runs.0),
+            LIVE_BOUND,
+        );
+        let under = format!("{}/", runs.0.display());
+        ran.stderr
+            .lines()
+            .filter(|l| l.contains(&under))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let held_up = left_under_runs();
     // Held open, so the log of the teardown is read after the root is removed.
     let mut dev_log = std::fs::File::open(root.join("dev.log")).ok();
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
@@ -1724,6 +1739,17 @@ fn live_ccsd_up_and_stop() {
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{log}");
     // ccsd, the admin broker and the rotation broker.
     assert_eq!(running, ["ccsd", "ccsd-pg-broker", "ccsd-pg-broker"]);
+    // While the run holds, the check names its root, its processes and the CCSD sockets.
+    for what in [
+        "leftover runtime root ",
+        " names the run root ",
+        "/ccsd.sock",
+    ] {
+        assert!(
+            held_up.iter().any(|l| l.contains(what)),
+            "{what}: {held_up:?}"
+        );
+    }
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
     assert_eq!(ccsd_processes(&root), Vec::<String>::new());
     assert!(!root.exists(), "{} remains", root.display());
@@ -1742,10 +1768,11 @@ fn live_ccsd_up_and_stop() {
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{held}");
     assert!(held.contains("its store closed cleanly"), "{held}");
     assert!(!held.contains("is still alive"), "{held}");
+    assert_eq!(left_under_runs(), Vec::<String>::new());
 
     // A `--ccsd-policy` file reaches the supervisor, and a stage that fails tears the run down. This one raises the
     // epoch, which a dev run does not take.
-    let root = runs.0.join("again");
+    let root = runs.0.join("melt-dev-again");
     let policy = dir.write(
         "epoch-two.json",
         r#"{"store_id": "STORE_ID", "policy_epoch": 2, "roster_epoch": 1, "rules": [
@@ -1771,4 +1798,5 @@ fn live_ccsd_up_and_stop() {
     assert!(!failed.stderr.contains("dev: deploying "), "{failed:?}");
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    assert_eq!(left_under_runs(), Vec::<String>::new());
 }
