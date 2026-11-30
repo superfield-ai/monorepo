@@ -48,19 +48,19 @@ use super::pg_rotation::{
 use super::Spec;
 
 /// A renewal sooner than this after the last is refused by core (`RENEW_MIN_INTERVAL_SECS`).
-const RENEW_EVERY: Duration = Duration::from_secs(20);
+pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(20);
 /// How often the supervisor wakes to check the broker, a due renewal, or a retry.
 const TICK: Duration = Duration::from_secs(1);
 /// A renewal call gives up after this long, so a hung core costs less than the session's 60 seconds.
-const RENEW_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const RENEW_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Core's refusals for a renewal that came too early (8) or would not extend the window (9). Not a failure.
-const TOO_EARLY: [u16; 2] = [8, 9];
+pub(crate) const TOO_EARLY: [u16; 2] = [8, 9];
 
 static SPEC_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 /// `melt deploy <spec>` records the spec's own path, so the supervisor it starts reads the same file.
-pub(super) fn remember_spec_file(file: Option<&String>) {
+pub(crate) fn remember_spec_file(file: Option<&String>) {
     if let Some(f) = file {
         if let Ok(p) = fs::canonicalize(f) {
             let _ = SPEC_FILE.set(p);

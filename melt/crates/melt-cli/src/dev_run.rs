@@ -5,11 +5,12 @@
 //! `crates/fastenv/docs/service-seam.md`.
 //!
 //! A run owns everything it uses: a runtime root, a node registry (`melt registry serve`), a throwaway fastenv server
-//! with its domain watchdog, the controllers `melt-deploy` and `melt-scheduler`, the volumes of the spec, the deploy
-//! and the scheduler. What it derives from the spec is [`crate::dev_plan`]. Every refusal is made before anything
-//! exists. Teardown stops the deployment, then every process the run started, newest first, then the server, and
-//! removes the root. A terminal's signals reach this process and the check alone: the registry, the scheduler and
-//! the server's watchdog and jobs run in process groups of their own, so the deployment still runs when it is stopped.
+//! with its domain watchdog, the controllers `melt-deploy` and `melt-scheduler`, the volumes of the spec, the run's
+//! CCSD when the spec names one ([`crate::dev_ccsd`]), the deploy and the scheduler. What it derives from the spec is
+//! [`crate::dev_plan`]. Every refusal is made before anything exists. Teardown stops the deployment, then every
+//! process the run started, newest first, then the server, and removes the root. A terminal's signals reach this
+//! process and the check alone: the registry, the scheduler, `ccsd` and its brokers, and the server's watchdog and jobs
+//! run in process groups of their own, so the deployment still runs when it is stopped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -31,12 +32,13 @@ use fastenv::wire_serve::{ImagesConfig, VolumesConfig};
 use serde_json::{json, Value};
 
 use crate::deploy::{self, Spec};
+use crate::dev_ccsd::{self, CcsdGuard};
 use crate::dev_plan::{
     self, DevPlan, DEPLOY_PRINCIPAL, SCHEDULER_PRINCIPAL, VOLUME_BYTES, VOLUME_INODES,
 };
 use crate::scheduler_wiring::READY_LINE;
 
-const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> -- CHECK... | melt dev hold <spec.yaml> --relay <file> | melt dev up <spec.yaml> --root <dir> --relay <file> | melt dev stop <root>";
+const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] | melt dev stop <root>";
 
 /// The run record in the root: the process that holds the run, which `melt dev stop` ends.
 const RECORD: &str = ".melt-dev-run";
@@ -110,7 +112,7 @@ fn interrupted() -> Result<(), String> {
 }
 
 /// One line on stderr. Stdout is the check's, or holds the runtime root alone.
-fn say(line: impl std::fmt::Display) {
+pub(crate) fn say(line: impl std::fmt::Display) {
     let _ = writeln!(io::stderr(), "dev: {line}");
 }
 
@@ -153,11 +155,14 @@ struct Args {
     spec: PathBuf,
     relay: PathBuf,
     root: Option<PathBuf>,
+    /// The `--ccsd-policy` file, applied in place of the policy derived from the spec.
+    ccsd_policy: Option<PathBuf>,
     check: Vec<String>,
 }
 
 fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
     let (mut spec, mut relay, mut root, mut check) = (None, None, None, Vec::new());
+    let mut ccsd_policy = None;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -168,6 +173,9 @@ fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
                 }
             }
             "--relay" if relay.is_none() => relay = it.next().map(PathBuf::from),
+            "--ccsd-policy" if ccsd_policy.is_none() => {
+                ccsd_policy = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
             "--root" if root.is_none() && matches!(mode, Mode::Up | Mode::Supervise) => {
                 root = it.next().map(PathBuf::from)
             }
@@ -183,6 +191,7 @@ fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
                 spec,
                 relay,
                 root,
+                ccsd_policy,
                 check,
             })
         }
@@ -314,10 +323,14 @@ struct Inputs {
     plan: DevPlan,
     /// A workload declares `native-service`, which the server advertises only from a recorded run.
     native_service: bool,
+    /// The spec names a CCSD socket, so the run sets up a CCSD of its own.
+    ccsd: bool,
+    ccsd_policy: Option<PathBuf>,
 }
 
 /// Refuse, by name and in this order: host root, a spec that is not `provider: fastenv` or does not parse, a plan
-/// refusal, a launcher without the required features, and a host without a delegated cgroup or the launcher's grant.
+/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), a launcher without the required features, and a host
+/// without a delegated cgroup or the launcher's grant.
 fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     // SAFETY: getuid cannot fail.
     if unsafe { libc::getuid() } == 0 {
@@ -343,10 +356,13 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
             provider.unwrap_or("none")
         ));
     }
-    Spec::parse(&draft.to_string())?;
+    let parsed = Spec::parse(&draft.to_string())?;
     let relay = read_relay(&args.relay)?;
     let plan = dev_plan::plan(&draft, &relay).map_err(|e| e.to_string())?;
     check_lease_sockets(root, &draft)?;
+    let ccsd = dev_ccsd::check(&parsed, root, args.ccsd_policy.as_deref())
+        .map_err(|e| e.to_string())?
+        .is_some();
     let native_service = ["jobs", "services"].iter().any(|section| {
         draft[*section]
             .as_array()
@@ -365,6 +381,8 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
         launcher,
         plan,
         native_service,
+        ccsd,
+        ccsd_policy: args.ccsd_policy.clone(),
     })
 }
 
@@ -450,6 +468,8 @@ struct Dev {
     // with it.
     registry: Option<Child>,
     server: Option<ThrowawayServer>,
+    /// The run's CCSD, from the moment its stage stands.
+    ccsd: Option<CcsdGuard>,
     /// The spec of the deploy, from the moment it is attempted.
     deployed: Option<Spec>,
     scheduler: Option<(Child, Renewal)>,
@@ -467,6 +487,7 @@ impl Dev {
             inputs,
             registry: None,
             server: None,
+            ccsd: None,
             deployed: None,
             scheduler: None,
             check: None,
@@ -503,6 +524,12 @@ impl Dev {
             None
         };
         interrupted()?;
+        // CCSD's receipt key is made first: the server enrolls its public half when it opens.
+        let ccsd_record = if self.inputs.ccsd {
+            Some(dev_ccsd::receipt_issuer(&root).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         let registry = self.start_registry()?;
         let plan = self.inputs.plan.clone();
         let integrations = Integrations {
@@ -532,6 +559,7 @@ impl Dev {
             relay: Some(self.inputs.relay.clone()),
             profile_evidence: evidence,
             controllers: plan.controllers.clone(),
+            ccsd: ccsd_record,
         };
         let server = ThrowawayServer::start(&Options {
             launcher: Launcher::Named(self.inputs.launcher.clone()),
@@ -595,6 +623,10 @@ impl Dev {
         write_private(&scheduler_file, &for_scheduler.to_string())?;
         let spec = Spec::parse(&rendered.to_string())?;
         interrupted()?;
+        self.set_up_ccsd(&spec)?;
+        // The session supervisor of a `pg_rotation` entry reads the spec this deploy runs.
+        deploy::pg_session::remember_spec_file(Some(&spec_file.display().to_string()));
+        interrupted()?;
         say(format_args!("deploying {}", spec_file.display()));
         let report = deploy::deploy(self.deployed.insert(spec))?;
         for line in &report.lines {
@@ -607,6 +639,25 @@ impl Dev {
         if !plan.worker_max.is_empty() {
             self.start_scheduler(&scheduler_file, &scheduler_token)?;
         }
+        Ok(())
+    }
+
+    /// The CCSD stage, after the server started and before the deploy ([`dev_ccsd::setup`]).
+    fn set_up_ccsd(&mut self, spec: &Spec) -> Result<(), String> {
+        let server = self.server.as_ref();
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let stage = match &self.inputs.ccsd_policy {
+            None => dev_ccsd::setup(spec, &self.root, uid, server),
+            Some(file) if self.inputs.ccsd => {
+                dev_ccsd::setup_with(spec, &self.root, uid, server, Some(file))
+            }
+            Some(_) => {
+                say("the spec names no CCSD socket, so --ccsd-policy is not applied");
+                Ok(None)
+            }
+        };
+        self.ccsd = stage.map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -796,6 +847,12 @@ impl Dev {
             end("the scheduler", &mut child);
             drop(renewal);
         }
+        // The brokers and `ccsd`, which started after the server and before the deploy.
+        if let Some(ccsd) = self.ccsd.take() {
+            for what in ccsd.teardown() {
+                left.push(format!("{what} is still alive"));
+            }
+        }
         if let Some(mut child) = self.registry.take() {
             end("the node registry", &mut child);
         }
@@ -904,6 +961,9 @@ fn start_supervisor(args: &Args, root: &Path) -> Result<bool, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(write);
+    if let Some(file) = &args.ccsd_policy {
+        cmd.arg("--ccsd-policy").arg(absolute(file)?);
+    }
     // SAFETY: setsid and pthread_sigmask are async-signal-safe. The supervisor outlives this process and its
     // terminal, and starts with the ending signals held.
     unsafe {

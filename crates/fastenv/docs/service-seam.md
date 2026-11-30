@@ -1452,14 +1452,18 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
 - Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes`, `worker_max`, `relay`,
-  `profile_evidence` and `controllers`, as in the operator file. An absent one is refused by the server as unsupported,
-  as under `fastenv serve`. With no admitted image a job's scratch root is empty, so a test that runs `/bin/sh`
+  `profile_evidence`, `controllers` and `ccsd`, as in the operator file. An absent one is refused by the server as
+  unsupported, as under `fastenv serve`. With no admitted image a job's scratch root is empty, so a test that runs `/bin/sh`
   workloads names `host_binds` such as `/usr`, `/bin` and `/lib` (`tests/native_limits.rs`). A file written before
-  `controllers` existed parses to the same value.
+  `controllers` or `ccsd` existed parses to the same value.
 - Volumes (feature `melt-dev-run`). `register_volume` is `fastenv register-volume` in process, with the operator
   record of `Integrations::controllers`: the principal is recorded (`controller-not-recorded` otherwise) and enrolled
   (`not-enrolled` otherwise), and the id and budgets are within its `volume_prefixes` and ceilings ("The volume
   registration, as implemented").
+- CCSD's watcher (feature `melt-dev-ccsd-setup`). `Integrations::ccsd` is the operator file's `ccsd` section: CCSD's
+  receipt issuer, and its watcher principals in `watchers`. `issue_watcher_token` is `fastenv issue-watcher-token` in
+  process (`watcher_token::issue`, "The watcher token, as implemented"): a principal `watchers` does not name is
+  refused `watcher-not-recorded`, and a server with no `ccsd` section `no-receipt-issuer`.
 - `check_host` runs every check a start makes of the host and the launcher, in the order host root, launcher features,
   static build, delegated cgroup and probe, for a caller that refuses before it makes anything of its own.
 - A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters

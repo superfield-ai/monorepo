@@ -1604,3 +1604,14 @@ Choice:
 - A `--root` that is a symlink or holds `..` is refused, because teardown removes the root.
 Alternatives: run `run` and `hold` through a supervisor in a session of its own that gets the signals forwarded (refused: the check would lose its terminal); keep each app's bash harness (refused: a second Melt app needs the same steps); a library target for melt-cli (refused: out of scope); start `fastenv serve` and `fastenv watchdog` as processes, as carbonext-infra does (refused: melt would need the `fastenv` binary beside it, and the throwaway server is the same server in process); record the profile run on every start (refused: it takes minutes and a `native-worker` spec needs none); kill every process that names the root (refused: an editor or a `tail` on a file of the root is the operator's).
 Consequence: a dev run needs no prepared host state beyond the spec's secret files and queue PKI. CCSD, the leak scan and `check-clean` are later features.
+
+## 2026-11-30: a dev run sets up and removes its own CCSD
+
+Status: implemented by feature `melt-dev-ccsd-setup`. Engineering choices inside that feature's scope. [design/deploy.md](design/deploy.md), "The CCSD stage of a dev run", is the contract.
+
+- CCSD's receipt key is made before the throwaway server starts, and the server enrolls its public half, because a wire server takes its receipt issuer only when it opens. The record is the operator file's own `ccsd` section (`throwaway::Integrations::ccsd`), so the watchers are its `watchers`. Alternative: a second watcher list beside it (refused: two records of one fact).
+- `attest` is granted to the deploy principal alone, and only for a spec with a `scram_verifier` job. Alternative: every dev grant holds it (refused: nothing else needs it).
+- The stage refuses, beyond the cases the feature names, an admin broker endpoint outside the run's root, one admin endpoint named for two databases, and two `scram_verifier` jobs that name different paths or destinations. A dev run removes only its root, and one run imports one admin password. A broker outside the root would stay behind, or take the place of an operator's.
+- An admin session with no `pg` health check is bound to the image digest of the `scram_verifier` job. The native provider maps no `pg` health check, so a deployable dev spec has none.
+- The watcher token and the deploy token both live 3600 seconds, and neither is renewed. Alternative: renew the watcher token while the run holds (left out: no step after the deploy needs it).
+- A `pg_rotation` entry is provisioned before any workload starts, so the Postgres server of such a spec runs before the dev run does. Alternative: a two-phase deploy in `melt dev` (out of the feature's scope).
