@@ -56,8 +56,9 @@ pub const BACKOFF_CAP_MS: u64 = 300_000;
 /// Three successive failures mark the type degraded.
 pub const DEGRADED_AFTER: u32 = 3;
 const STATE_VERSION: u32 = 1;
-/// A replica stop that has failed this many times in a row is reported by name ([`TickReport::stop_failing`]).
-/// A launcher asks the provider to try that many stops at once, and then one every [`STOP_RETRY_EVERY`].
+/// A replica stop that has failed this many times in a row is reported by name ([`TickReport::stop_failing`]),
+/// and one whose last stop then has no answer is marked [`ReplicaState::Uncertain`]. A launcher asks the provider
+/// to try that many stops at once, and then one every [`STOP_RETRY_EVERY`].
 pub const STOP_TRIES: u32 = 3;
 pub const STOP_RETRY_EVERY: Duration = Duration::from_secs(30);
 
@@ -309,6 +310,11 @@ pub trait Launcher {
     fn lookup(&self, replica_id: &str) -> Observed<Option<IncarnationId>>;
     fn liveness(&self, incarnation: &IncarnationId) -> Observed<bool>;
     fn stop(&self, incarnation: &IncarnationId) -> Result<(), String>;
+    /// Whether the last stop asked of this incarnation got no answer and left it not proven gone. A launcher that
+    /// cannot tell says no.
+    fn stop_unanswered(&self, _incarnation: &IncarnationId) -> bool {
+        false
+    }
 }
 
 // ---- the FastEnv controller client ----------------------------------------------------------------
@@ -598,7 +604,8 @@ pub struct TickReport {
     /// Replica and the claims a forced drain handed to the sweep. Their effects are not known undone.
     pub forced: Vec<(String, Vec<String>)>,
     /// One line, once, for each replica whose stop has now failed [`STOP_TRIES`] times in a row. It names the
-    /// replica, the incarnation and the last answer. The capacity stays held and the stop is still retried.
+    /// replica, the incarnation and the last answer, and says so when the replica is marked `uncertain`. The
+    /// capacity stays held and the stop is still retried.
     pub stop_failing: Vec<String>,
     pub backed_off_until_ms: Option<u64>,
     pub degraded: bool,
@@ -1397,9 +1404,35 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
                             .push(format!("stop of {inc} for {id} failed: {e}: capacity held"));
                         let failures = self.stop_failures.entry(id.clone()).or_default();
                         *failures = failures.saturating_add(1);
-                        if *failures == STOP_TRIES {
+                        let failures = *failures;
+                        // Still no answer after the bounded tries: the authority records that nobody can say
+                        // what the replica is. It keeps its capacity, and it is still stopped.
+                        let unanswered =
+                            failures >= STOP_TRIES && self.launcher.stop_unanswered(inc);
+                        let mut marked = rep.state == ReplicaState::Uncertain;
+                        if unanswered && !marked {
+                            match self
+                                .ctl
+                                .set_state(epoch, &id, ReplicaState::Uncertain, Some(inc))
+                            {
+                                Ok(_) => marked = true,
+                                Err(lost @ (CtlError::Fenced(_) | CtlError::Lapsed(_))) => {
+                                    self.lose(&mut r, lost);
+                                    return r;
+                                }
+                                Err(refused) => r
+                                    .observations
+                                    .push(format!("mark {id} uncertain refused: {refused:?}")),
+                            }
+                        }
+                        if failures == STOP_TRIES {
+                            let mark = if unanswered && marked {
+                                ", and it is marked uncertain"
+                            } else {
+                                ""
+                            };
                             r.stop_failing.push(format!(
-                                "stop of {id} (incarnation {inc}) failed {STOP_TRIES} times: {e}: capacity held until the replica is gone"
+                                "stop of {id} (incarnation {inc}) failed {STOP_TRIES} times: {e}: capacity held until the replica is gone{mark}"
                             ));
                         }
                         continue;
