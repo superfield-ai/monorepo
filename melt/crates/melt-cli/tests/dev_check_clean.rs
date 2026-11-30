@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use melt_test::password::generate;
+use melt_test::socket::SocketDir;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -22,13 +23,12 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 /// A base directory of one test, removed when dropped.
-struct Base(PathBuf);
+struct Base(SocketDir);
 
 impl Base {
     fn new() -> Base {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cc-{}", generate(6)));
-        fs::create_dir_all(&dir).unwrap();
-        Base(dir)
+        // Short, so the socket a test binds under the base fits a unix address.
+        Base(SocketDir::new("melt-dev-0badf00d/s.sock").unwrap())
     }
 
     /// A directory under the base, marked as a run's root when asked.
@@ -44,12 +44,6 @@ impl Base {
     /// The exit code and the lines of `melt dev check-clean --base <base>`.
     fn check(&self) -> (Option<i32>, String) {
         check(&self.0)
-    }
-}
-
-impl Drop for Base {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

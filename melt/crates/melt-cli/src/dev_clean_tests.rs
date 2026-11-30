@@ -8,6 +8,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
+use melt_test::socket::SocketDir;
+
 use super::*;
 
 #[test]
@@ -135,7 +137,8 @@ fn the_delegated_subtrees_are_the_users_and_the_one_this_process_runs_in() {
 
 /// A directory shaped as a host: `proc` with this process, pid 1, an empty socket table, and a cgroup mount.
 struct FakeHost {
-    tmp: tempfile::TempDir,
+    /// Short, so a socket bound under its base fits a unix address.
+    tmp: SocketDir,
     host: Host,
 }
 
@@ -143,17 +146,17 @@ const TABLE_HEAD: &str = "Num       RefCount Protocol Flags    Type St Inode Pat
 
 impl FakeHost {
     fn new(self_cgroup: &str) -> FakeHost {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = SocketDir::new("base/melt-dev-x.sock").unwrap();
         let host = Host {
-            proc_dir: tmp.path().join("proc"),
-            cgroup_mount: tmp.path().join("cgroup"),
-            uid: fs::metadata(tmp.path()).unwrap().uid(),
+            proc_dir: tmp.join("proc"),
+            cgroup_mount: tmp.join("cgroup"),
+            uid: fs::metadata(&*tmp).unwrap().uid(),
             own: 1,
         };
         write(&host.proc_dir.join("self/cgroup"), self_cgroup.as_bytes());
         write(&host.proc_dir.join("net/unix"), TABLE_HEAD.as_bytes());
         fs::create_dir_all(&host.cgroup_mount).unwrap();
-        fs::create_dir_all(tmp.path().join("base")).unwrap();
+        fs::create_dir_all(tmp.join("base")).unwrap();
         let fake = FakeHost { tmp, host };
         let base = fake.base();
         fake.process(
@@ -164,7 +167,7 @@ impl FakeHost {
     }
 
     fn base(&self) -> PathBuf {
-        self.tmp.path().join("base")
+        self.tmp.join("base")
     }
 
     fn process(&self, pid: u32, argv: &[&str]) {

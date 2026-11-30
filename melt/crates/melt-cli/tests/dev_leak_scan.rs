@@ -9,7 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use melt_test::password::{byte_forms, generate};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use melt_test::password::generate;
 use sha2::{Digest, Sha256};
 
 /// The variable that empties the value list of a debug build of `melt dev scan`.
@@ -86,15 +88,31 @@ impl Drop for Root {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The encoded forms of a value, each with its name. They are written here and not taken from the code under test, so
+/// a form it stops searching for is still planted and still looked for.
+fn forms(secret: &str) -> [(&'static str, String); 6] {
+    [
+        ("plaintext", secret.to_owned()),
+        ("lowercase", secret.to_lowercase()),
+        ("hex", hex(secret.as_bytes())),
+        ("base64", STANDARD.encode(secret)),
+        ("base64 unpadded", STANDARD_NO_PAD.encode(secret)),
+        ("base64url", URL_SAFE_NO_PAD.encode(secret)),
+    ]
+}
+
 /// Fail when `text` holds `secret`: any of its encoded forms, in any case, or any 12 bytes of it. The message never
 /// holds the secret or the text.
 fn assert_hidden(stream: &str, text: &str, secret: &str) {
     let lower = text.to_lowercase();
-    for (form, bytes) in byte_forms(secret.as_bytes()) {
-        let form_text = String::from_utf8(bytes).unwrap().to_lowercase();
+    for (name, form) in forms(secret) {
         assert!(
-            !lower.contains(&form_text),
-            "{stream} holds a secret value as {form}"
+            !lower.contains(&form.to_lowercase()),
+            "{stream} holds a secret value as {name}"
         );
     }
     for part in secret.to_lowercase().as_bytes().windows(12) {
@@ -153,38 +171,24 @@ fn in_file(path: &Path) -> String {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn form(secret: &str, name: &str) -> Vec<u8> {
-    byte_forms(secret.as_bytes())
-        .into_iter()
-        .find(|(n, _)| *n == name)
-        .unwrap()
-        .1
-}
-
 #[test]
 fn a_planted_value_is_found_by_path_and_never_printed() {
     let root = Root::new("planted");
-    let secret = root.secret("token");
+    // A value whose base64 holds `+` and `/`, so its base64url form is another string, and that base64 pads.
+    let secret = format!("{}???>>>x", generate(24));
+    root.put("secrets/token", &secret);
+    let hexed = hex(secret.as_bytes());
+    let (padded, url_form) = (STANDARD.encode(&secret), URL_SAFE_NO_PAD.encode(&secret));
+    assert!(padded.ends_with('=') && padded.contains('+') && padded.contains('/'));
+    assert!(url_form.contains('-') && url_form.contains('_'));
     root.put("logs/clean.log", "nothing of the run\n");
     root.scan(&[&secret]).expect(0);
 
     let plain = root.put("logs/app.log", format!("start\ntoken={secret};\n"));
-    let in_hex = root.put("tmp/hex", form(&secret, "hex"));
-    let upper = root.put(
-        "tmp/upper",
-        String::from_utf8(form(&secret, "hex"))
-            .unwrap()
-            .to_uppercase(),
-    );
-    let in_base64 = root.put(
-        "tmp/base64",
-        [b"x ".as_slice(), &form(&secret, "base64"), b" y"].concat(),
-    );
-    let url = root.put("tmp/url", form(&secret, "base64url"));
+    let in_hex = root.put("tmp/hex", &hexed);
+    let upper = root.put("tmp/upper", hexed.to_uppercase());
+    let in_base64 = root.put("tmp/base64", format!("x {padded} y"));
+    let url = root.put("tmp/url", &url_form);
     // Far into a large file of bytes that are not text.
     let mut large = vec![0u8; 3 << 20];
     large.extend_from_slice(secret.as_bytes());
