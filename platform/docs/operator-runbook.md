@@ -23,6 +23,14 @@ Set these once for the host. Nothing below names a real host.
 | `$BACKUP_KEY`       | The operator's backup key, a P-256 private key in PEM. It is kept outside the backup.                     |
 | `$CCSD_SOCKET`      | The socket `ccsd` listens on.                                                                             |
 | `$HOLDER_PID`       | The process that holds the deploy lock (see "Clear a hung deploy lock holder").                           |
+| `$PATH_PG_ADMIN`    | The vault path of the Postgres administrator's password in CCSD.                                          |
+| `$PG_ADDR`          | The Postgres server as `IP:PORT`: the `upstream` of the spec's `pg_rotation:` entry. The CCSD policy's `destinations` list holds the same text. |
+| `$PG_DATABASE`      | The `database` of that entry.                                                                             |
+| `$PG_ADMIN_ROLE`    | The `role` of that entry's `admin:` block.                                                                |
+| `$ADMIN_ENDPOINT`   | The `endpoint` of that `admin:` block, a directory.                                                       |
+| `$ADMIN_SOCKET`     | The `socket` of that `admin:` block, a number.                                                            |
+| `$CCSD_PID`         | The process ID of `ccsd`.                                                                                 |
+| `$KEEP_PID`         | The process ID of your `ccsd-ctl ... session keep` command for the Postgres administrator's broker.       |
 
 ## TLS certificate
 
@@ -83,11 +91,13 @@ Evidence: the command prints the layout path, the entrypoint, and a `sha256:` di
 ```sh
 ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator-uid> --tier 1 --provider melt-pg
 ccsd-ctl policy apply <policy-file>
-ccsd-ctl session bind <session-arguments>
+ccsd-ctl session keep <session-arguments> -- ccsd-pg-broker <broker-arguments>
 melt init-host --out <dir> --ccsd-socket <path> --owner-uid <operator-uid> --admin-broker <db>=<endpoint>:<socket>
 ```
 
-Evidence: `melt init-host` exits 0 and writes `kms/master.keys` under its `--out` directory. No file under it holds a password.
+Run one `ccsd-ctl session keep` for each broker you start by hand, each in its own terminal or under your host's process supervisor, and leave it running. It binds the broker's session, runs the broker, and renews the session until you stop it, so a job that connects minutes later still gets in (CCSD ADR 0035). "Redeploy after an upgrade", step 5, gives the whole command and where each value comes from.
+
+Evidence: each `session keep` prints `renewed session` about 20 seconds after it starts. `melt init-host` exits 0 and writes `kms/master.keys` under its `--out` directory. No file under it holds a password. `ccsd/crates/core/tests/session_keep_process.rs` connects through such a broker 90 seconds after the bind.
 
 3. Check the spec. The command changes nothing.
 
@@ -254,7 +264,7 @@ Evidence: the next `superfield-platform backup` signs a manifest that the new pu
 
 - Starts `ccsd` with the deploying UID as `--admin`, `--pg-broker UID=PROVIDER` and `--rotation-provider PROVIDER`.
 - Applies a policy with a `rotate` rule for the workload's UID on `$PATH_DB`, and an `authorize` rule for `/platform/**` (the login's path, the administrator's path and the Postgres administrator's own path).
-- Imports the Postgres administrator's password into CCSD on standard input, and starts that administrator's broker on the application database. `melt init-host` reaches Postgres the same way.
+- Imports the Postgres administrator's password into CCSD on standard input, and starts that administrator's broker on the application database with `ccsd-ctl session keep` ("Redeploy after an upgrade", step 5), which keeps its session alive. `melt init-host` reaches Postgres the same way.
 
 ```sh
 ccsd-ctl --socket $CCSD_SOCKET vault import --path $PATH_PG_ADMIN --owner-uid $UID --tier 1 --provider $PROVIDER
@@ -311,7 +321,9 @@ A rotation that fails leaves the old password active. A refused stage (the admin
 
 **Not proven:** one host UID is administrator, broker, workload and test. One Postgres version, and a plaintext loopback upstream (the TLS upstream is not run). A request Platform is running on the old login at the moment of a retire is not proven.
 
-**Session renewal:** `melt deploy` starts a session supervisor beside the broker. It renews the broker's 60 second CCSD session every 20 seconds, rebinds it and restarts the broker when core refuses the renewal (a crash restart), and ends the broker and records the failure when it cannot. `melt deploy status` prints one `pg_rotation` line that says `broker serving`, `DEGRADED` or `FAILED` with the reason (CCSD ADR 0035).
+**Session renewal:** `melt deploy` starts a session supervisor beside the broker. It renews the broker's 60 second CCSD session every 20 seconds. It rebinds and restarts the broker when core says the session is over, as after a crash restart. It asks again when core cannot be reached or does not decide, and ends the broker and records the failure once the session's time is over. `melt deploy status` prints one `pg_rotation` line that says `broker serving`, `DEGRADED` or `FAILED` with the reason (CCSD ADR 0035). `ccsd-ctl session keep` does the same for a broker you start by hand.
+
+**A denied session:** when a responder denies a broker's session, or the principal or the store, the supervisor ends the broker and binds nothing. The status line says `FAILED` and `CCSD denies the session, so the broker is stopped and no new session is bound`. `melt deploy resume` gets the same answer. Check the denial first. Run `melt deploy $SPEC` only when the broker may serve again, because it binds a new session. A `session keep` command prints `CCSD denies session`, stops its broker and waits for you to stop it. A denial of one session covers that session only. To keep a user out of new sessions too, the responder denies the principal.
 
 **After a host restart or a power loss:** follow "Recover after a host restart or a power loss" below.
 
@@ -319,7 +331,7 @@ A rotation that fails leaves the old password active. A refused stage (the admin
 
 ## Recover, upgrade, and unlock
 
-These three procedures are for a host that runs the `pg_rotation:` deploy of "Secret rotation", step 5. `ccsd` and the Postgres administrator's broker are processes you start. `melt deploy stop` never ends them.
+These three procedures are for a host that runs the `pg_rotation:` deploy of "Secret rotation", step 5. `ccsd` and the Postgres administrator's broker, under its `ccsd-ctl session keep` command, are processes you start. `melt deploy stop` never ends them.
 
 ### Recover after a host restart or a power loss
 
@@ -351,7 +363,7 @@ It reads the deploy state under the runtime root and starts the supervisor again
 
 Evidence: it prints `pg_rotation <role>: started the session supervisor`, and `melt deploy status $SPEC` then prints `broker serving`. While the restart is in progress the status says `DEGRADED: restart in progress`. A supervisor that cannot start makes the command exit 1, and the status says `FAILED: the session supervisor restart failed` with the reason. A supervisor with no serving broker after 60 seconds, for example while `ccsd` is down, makes the status say `FAILED: the restart failed` with the reason. It keeps trying, so the broker serves once `ccsd` answers.
 
-`resume` restores the broker only. It starts no workload of the spec. Melt installs no boot unit, so you or the host's own start-up script must run the command after each restart (CCSD ADR 0035).
+`resume` restores the broker only. It starts no workload of the spec. Melt installs no boot unit, so you or the host's own start-up script must run the command after each restart (CCSD ADR 0035). A restart of the host also ends your `session keep` command for the Postgres administrator's broker. `resume` does not need it. Start it again ("Redeploy after an upgrade", step 5) before the next deploy. A restart of `ccsd` alone does not end it: it binds a new session by itself once `ccsd` grants again.
 
 `melt/crates/melt-cli/tests/deploy_pg_rotation.rs` simulates the restart by killing the deploy's processes and `ccsd`. No real host was rebooted. Evidence tier: advisory.
 
@@ -367,15 +379,35 @@ melt deploy stop $SPEC
 
 Evidence: exit 0. For each `pg_rotation` entry it prints that it stopped the session supervisor and the broker. Exit 1 names each process it could not stop: fix the cause and run it again (`melt/docs/design/deploy.md`, "Stopping a deployment").
 
-2. Stop the Postgres administrator's broker. Then stop `ccsd` with `SIGTERM`.
+2. Stop the Postgres administrator's broker by ending its `session keep` command: `kill $KEEP_PID`. The broker ends with it. Then stop `ccsd` with `SIGTERM`: `kill -TERM $CCSD_PID`.
 
-Evidence: `ccsd` exits 0. Exit status 1 means the clean stop was refused, so the next start needs a reconcile.
+Evidence: nothing answers on the administrator's broker socket. `ccsd` exits 0. Exit status 1 means the clean stop was refused, so the next start needs a reconcile.
 
 3. Replace `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` together. Do not downgrade CCSD past its store format version (see "Rollback").
 
 4. Start `ccsd` with the flags it had. If it asks for a reconcile, follow steps 2 and 3 of "Recover after a host restart or a power loss". Do not run `melt deploy resume`: `stop` removed the session record.
 
-5. Start the Postgres administrator's broker again. A deploy reaches Postgres through it. Do not import its password again. Bind a new session with `ccsd-ctl --socket $CCSD_SOCKET session bind`, giving `--workload`, `--uid`, `--path $PATH_PG_ADMIN`, `--destination` and `--digest`, and `--scope connect`. It prints the `--session-id` and `--incarnation-id` flags. Start `ccsd-pg-broker` as you did before, with those two flags replaced, on the endpoint of the spec's `admin:` entry. The session lasts at most 60 seconds and nothing renews it, so go on to step 6 at once.
+5. Start the Postgres administrator's broker again. A deploy reaches Postgres through it. Do not import its password again. Run this command as the UID that deploys, in its own terminal or under your host's process supervisor, and leave it running:
+
+```sh
+ccsd-ctl --socket $CCSD_SOCKET session keep --workload pg-admin --uid "$(id -u)" \
+  --path $PATH_PG_ADMIN --destination $PG_ADDR \
+  --digest "sha256:$(sha256sum "$(command -v ccsd-pg-broker)" | cut -d' ' -f1)" --scope connect -- \
+  ccsd-pg-broker --core-socket $CCSD_SOCKET --broker-uid "$(id -u)" \
+  --socket-dir $ADMIN_ENDPOINT --socket-number $ADMIN_SOCKET --upstream $PG_ADDR \
+  --path $PATH_PG_ADMIN --database $PG_DATABASE --role $PG_ADMIN_ROLE --scope connect
+```
+
+The four values that name the session:
+
+- `--workload`: a name you choose for this broker, from the letters, digits, `-`, `_` and `.`. `pg-admin` serves.
+- `--uid`: your own UID, which `id -u` prints. Only a session's owner may renew it, so `session keep` refuses any other UID.
+- `--destination`: `$PG_ADDR`, the `upstream` of the `pg_rotation:` entry in `$SPEC`. `grep upstream $SPEC` shows it.
+- `--digest`: `sha256:` and 64 hex digits that name the workload. CCSD takes your statement and compares it at each renewal. The command above uses the SHA-256 of the broker program.
+
+`session keep` binds the session, starts the broker with the two flags that name it, and renews the session until you stop the command. When `ccsd` restarts, it binds a new session by itself. When a responder denies the session, it stops the broker and binds nothing ("Secret rotation", "A denied session").
+
+Evidence: the command prints `bound a 60-second session`, then `listening on` and the socket of the `admin:` entry, and about 20 seconds later `renewed session`.
 
 6. Deploy, check, and start your scheduler and backup worker supervisor again.
 
@@ -385,6 +417,8 @@ melt deploy status $SPEC
 ```
 
 Evidence: `melt deploy` prints `so nothing was provisioned`, `started ccsd-pg-broker in rotation mode` and `release <label> is running`. `status` prints `broker serving`.
+
+`melt/crates/melt-cli/tests/deploy_pg_rotation.rs` (`the_runbook_upgrade_and_hung_lock_steps_run_as_written`) reads this section and "Clear a hung deploy lock holder" from this file and runs their commands against a real `ccsd`, broker, Postgres and `melt`. A step 3 there copies one build over itself.
 
 **Not proven:** no test runs this sequence with two builds. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
 
@@ -413,7 +447,7 @@ melt deploy resume $SPEC
 melt deploy status $SPEC
 ```
 
-Evidence: `status` prints `broker serving`. The session supervisor reads the session record again once it holds the lock. It keeps a newer broker that runs, and it ends if `melt deploy stop` removed the record. No test hangs a holder and runs these commands. Evidence tier: advisory.
+Evidence: `status` prints `broker serving`. The session supervisor reads the session record again once it holds the lock. It keeps a newer broker that runs, and it ends if `melt deploy stop` removed the record. The test named in "Redeploy after an upgrade" stops a `resume` that holds the lock, then runs these commands. Evidence tier: advisory.
 
 ## Probe the edge from outside
 

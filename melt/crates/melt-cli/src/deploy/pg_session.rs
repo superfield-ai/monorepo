@@ -1,17 +1,24 @@
 //! The supervisor that keeps a `melt deploy` rotation broker's CCSD session alive (feature
 //! `melt-deploy-pg-broker-session-renewal`, ccsd ADR 0013 step 8 and ADR 0014 section 4a, ADR 0035).
 //!
-//! A session lasts at most 60 seconds, and core forgets every session when it restarts. Nothing but CCSD's fastenv
-//! watcher renews one, and a broker that `melt deploy` starts has no watcher. So `melt deploy` starts one detached
-//! process per `pg_rotation:` declaration, `melt deploy pg-supervise <spec> <role>`, as the same UID that deployed.
-//! It does three things:
+//! A session lasts at most 60 seconds, and an unclean restart of core invalidates every one. CCSD renews only a
+//! session its fastenv watcher bound, and a broker that `melt deploy` starts has no watcher. So `melt deploy` starts
+//! one detached process per `pg_rotation:` declaration, `melt deploy pg-supervise <spec> <role>`, as the same UID
+//! that deployed. It does four things:
 //!
 //! 1. Renews the broker's session every 20 seconds (`SessionRenew`, which the session's owner may send).
-//! 2. When core refuses the renewal (a restarted core answers refusal 12), binds a new session as the CCSD
-//!    administrator and starts the broker again on it. The old broker is ended only after the bind succeeds.
-//! 3. When neither works, ends the broker at the session's expiry and records the failure. `melt deploy status`
-//!    prints it by name. The supervisor keeps trying to rebind, so a core that comes back serves again with no
-//!    manual step.
+//! 2. When core says the session is over and nothing denies it (refusals 12, 14 and 16, as for a session an unclean
+//!    restart closed or one that expired), binds a new session as the CCSD administrator and starts the broker again
+//!    on it. The old broker is ended only after the bind succeeds. A broker that stopped is started again on a new
+//!    session too, once core has answered for the old one.
+//! 3. A renewal core did not decide (core unreachable, a late observation, a reconcile pending) is asked again every
+//!    second. The broker is ended only once the session's time is over, and the failure is recorded. `melt deploy
+//!    status` prints it by name. The supervisor keeps asking, so a core that comes back serves again with no manual
+//!    step.
+//! 4. A denial (refusal 13) ends the broker and records the failure. Nothing is bound or started again until a
+//!    person deploys again. A resumed supervisor asks core for the same session and gets the same answer.
+//!
+//! The codes are read through `ccsd_protocol::renewal` (ccsd ADR 0035, item 11).
 //!
 //! The supervisor holds no secret. It sends the session id and the binding the deploy derived, and the broker
 //! still gets every password from core.
@@ -39,10 +46,10 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use melt_cred::ccsd::{CcsdClient, CcsdError};
+use melt_cred::ccsd::{judge_renewal, CcsdClient, CcsdError, RenewRefusal};
 
 use super::pg_rotation::{
-    binding_of, broker_pid, launch, lock_state, session_file, state_dir, PgRotationSpec,
+    binding_of, broker_pid, launch, lock_state, me, session_file, state_dir, PgRotationSpec,
     SESSION_SECS,
 };
 use super::Spec;
@@ -54,9 +61,6 @@ const TICK: Duration = Duration::from_secs(1);
 /// A renewal call gives up after this long, so a hung core costs less than the session's 60 seconds.
 pub(crate) const RENEW_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Core's refusals for a renewal that came too early (8) or would not extend the window (9). Not a failure.
-pub(crate) const TOO_EARLY: [u16; 2] = [8, 9];
-
 static SPEC_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 /// `melt deploy <spec>` records the spec's own path, so the supervisor it starts reads the same file.
@@ -189,25 +193,48 @@ enum Renewal {
     Renewed,
     /// Core says the window is not due. The session is alive.
     TooEarly,
-    /// Core could not be asked. Retry: the session may still be live.
-    Unreachable(String),
-    /// Core answered and refused: the session is unknown, expired or denied. Bind a new one.
-    Refused(String),
+    /// Core could not be asked, or did not decide: a late observation, a reconcile pending, a journal fault. The
+    /// session may still be live, so ask again.
+    Later(String),
+    /// The session is over and nothing denies it. Bind a new one.
+    Over(String),
+    /// A denial covers it. Bind nothing.
+    Denied(String),
 }
 
-fn renew(d: &PgRotationSpec, session: [u8; 16], incarnation: [u8; 16]) -> Renewal {
+/// How a refusal code is read. [`judge_renewal`] outside the tests' defeat runs.
+type Judge = fn(u16) -> RenewRefusal;
+
+fn renew(d: &PgRotationSpec, session: [u8; 16], incarnation: [u8; 16], judge: Judge) -> Renewal {
+    // Core answers a UID that does not own a session 12 whether or not it is denied, so a supervisor that is not the
+    // owner never learns of a denial, and binds nothing again.
+    if d.owner_uid != me() {
+        return Renewal::Later(format!(
+            "owner_uid {} is not the deploying UID {}, so the session cannot be renewed (ccsd ADR 0035)",
+            d.owner_uid,
+            me()
+        ));
+    }
     let (service_id, digest) = binding_of(d);
     let mut c = match CcsdClient::connect(&d.ccsd_socket, RENEW_TIMEOUT) {
         Ok(c) => c,
-        Err(e) => return Renewal::Unreachable(format!("cannot reach the CCSD daemon: {e}")),
+        Err(e) => return Renewal::Later(format!("cannot reach the CCSD daemon: {e}")),
     };
     match c.session_renew(session, incarnation, service_id, digest, now_unix()) {
         Ok(_) => Renewal::Renewed,
-        Err(CcsdError::RuntimeRefused { code, .. }) if TOO_EARLY.contains(&code) => {
-            Renewal::TooEarly
+        Err(e @ CcsdError::RuntimeRefused { .. }) => {
+            let why = format!("CCSD refused the session renewal: {e}");
+            let CcsdError::RuntimeRefused { code, .. } = e else {
+                return Renewal::Later(why);
+            };
+            match judge(code) {
+                RenewRefusal::TooEarly => Renewal::TooEarly,
+                RenewRefusal::Over => Renewal::Over(why),
+                RenewRefusal::Denied => Renewal::Denied(why),
+                RenewRefusal::Later => Renewal::Later(why),
+            }
         }
-        Err(CcsdError::Io(e)) => Renewal::Unreachable(format!("the renewal call failed: {e}")),
-        Err(e) => Renewal::Refused(format!("CCSD refused the session renewal: {e}")),
+        Err(e) => Renewal::Later(format!("the renewal call failed: {e}")),
     }
 }
 
@@ -256,9 +283,18 @@ fn rebind(spec: &Spec, d: &PgRotationSpec, held: Session) -> Result<Rebound, Str
     Ok(Rebound::Started(child, read_session(spec, d)?))
 }
 
-/// The supervisor loop. Returns when its own state cannot be read, and when it finds the session record gone after
-/// it took the deploy lock.
+fn ended_without_a_record(role: &str) {
+    eprintln!(
+        "pg_rotation {role}: the session record is gone, so the supervisor ends and starts nothing"
+    );
+}
+
+/// The supervisor loop. Returns when its own state cannot be read, and when it finds the session record gone.
 pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
+    supervise_with(spec, role, judge_renewal)
+}
+
+fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
     let d = spec
         .pg_rotation
         .iter()
@@ -272,16 +308,16 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
     if restarting {
         resume_test_pause();
     }
-    let me = std::process::id();
-    let _ = fs::write(supervisor_pid_file(spec, d), format!("{me}\n"));
+    let pid = std::process::id();
+    let _ = fs::write(supervisor_pid_file(spec, d), format!("{pid}\n"));
     // The deploy bound this session moments ago, so it has its whole bound left. A restart has the same bound to
     // get a serving broker before it counts as failed.
     let mut expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
     let mut last_renewed = before.map_or_else(now_unix, |r| r.renewed);
     let mut last_renew: Option<Instant> = None;
-    let mut need_rebind = false;
+    // Core denies the session: nothing is renewed, bound or started again.
+    let mut denied = false;
     let mut child: Option<std::process::Child> = None;
-    let mut reason = String::new();
     if restarting {
         write_status(
             spec,
@@ -299,35 +335,51 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                 child = None;
             }
         }
-        if broker_pid(spec, d).is_none() && !need_rebind {
-            need_rebind = true;
-            reason = "the broker is not running".into();
+        if matches!(session_file(spec, d).try_exists(), Ok(false)) {
+            ended_without_a_record(role);
+            return Ok(());
         }
-        let due = need_rebind || last_renew.is_none_or(|t| t.elapsed() >= RENEW_EVERY);
+        let dead = !denied && broker_pid(spec, d).is_none();
+        let due = !denied && (dead || last_renew.is_none_or(|t| t.elapsed() >= RENEW_EVERY));
         if due {
             let mut failure: Option<String> = None;
-            if !need_rebind {
-                match renew(d, session, incarnation) {
-                    Renewal::Renewed | Renewal::TooEarly => {
-                        last_renew = Some(Instant::now());
-                        expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
-                        last_renewed = now_unix();
-                        restarting = false;
-                        write_status(spec, d, "ok", last_renewed, "session renewed");
-                    }
-                    Renewal::Unreachable(e) => failure = Some(e),
-                    Renewal::Refused(e) => {
-                        need_rebind = true;
-                        reason = e;
-                    }
+            // Why a new session is bound and the broker started on it.
+            let mut over: Option<String> = None;
+            match renew(d, session, incarnation, judge) {
+                // Core holds the session, so no denial stops a new one. A broker that serves nothing moves no
+                // time on, so a start that keeps failing is recorded as failed.
+                Renewal::Renewed | Renewal::TooEarly if dead => {
+                    over = Some("the broker is not running".into());
+                }
+                Renewal::Renewed | Renewal::TooEarly => {
+                    last_renew = Some(Instant::now());
+                    expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
+                    last_renewed = now_unix();
+                    restarting = false;
+                    write_status(spec, d, "ok", last_renewed, "session renewed");
+                }
+                Renewal::Over(e) => over = Some(e),
+                Renewal::Later(e) => failure = Some(e),
+                Renewal::Denied(e) => {
+                    // A rebind would give back what the denial took away.
+                    super::pg_rotation::kill_broker(spec, d);
+                    denied = true;
+                    let failed = if restarting {
+                        "the restart failed: "
+                    } else {
+                        ""
+                    };
+                    let why = format!(
+                        "{failed}CCSD denies the session, so the broker is stopped and no new session is bound: {e}. Check the denial, then run melt deploy <spec.yaml>"
+                    );
+                    eprintln!("pg_rotation {role}: {why}");
+                    write_status(spec, d, "failed", last_renewed, &why);
                 }
             }
-            if need_rebind {
+            if let Some(reason) = over {
                 match rebind(spec, d, (session, incarnation)) {
                     Ok(Rebound::Stopped) => {
-                        eprintln!(
-                            "pg_rotation {role}: the session record is gone, so the supervisor ends and starts nothing"
-                        );
+                        ended_without_a_record(role);
                         return Ok(());
                     }
                     Ok(Rebound::Adopted(now)) => {
@@ -335,7 +387,6 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                         // Renewed on the next tick, which also confirms core knows it.
                         last_renew = None;
                         expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
-                        need_rebind = false;
                         write_status(
                             spec,
                             d,
@@ -350,7 +401,6 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
                         last_renew = Some(Instant::now());
                         expiry = Instant::now() + Duration::from_secs(SESSION_SECS);
                         last_renewed = now_unix();
-                        need_rebind = false;
                         restarting = false;
                         write_status(
                             spec,
@@ -591,6 +641,11 @@ pub(super) fn status_line(spec: &Spec, d: &PgRotationSpec) -> String {
 mod tests {
     use super::super::pg_rotation::{hex, pid_file};
     use super::*;
+    use ccsd_protocol::Message;
+    use std::collections::VecDeque;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn a_recorded_status_round_trips_and_a_bad_one_is_none() {
@@ -773,6 +828,232 @@ mod tests {
         assert!(matches!(stopped, Rebound::Stopped));
         assert!(!session_file(&spec, d).exists());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A stand-in for core's socket, on ccsd's wire. It answers each `SessionRenew` with the next reply of `script`
+    /// and then with the refusal `then`, and it refuses every session bind. It counts both.
+    #[derive(Clone)]
+    struct FakeCore {
+        script: Arc<Mutex<VecDeque<Message>>>,
+        then: Arc<AtomicU16>,
+        renews: Arc<AtomicUsize>,
+        binds: Arc<AtomicUsize>,
+    }
+
+    fn refusal(code: u16) -> Message {
+        Message::RuntimeRefused {
+            code,
+            reason: format!("scripted {code}"),
+        }
+    }
+
+    impl FakeCore {
+        fn start(socket: &std::path::Path, script: Vec<Message>, then: u16) -> FakeCore {
+            let core = FakeCore {
+                script: Arc::new(Mutex::new(script.into())),
+                then: Arc::new(AtomicU16::new(then)),
+                renews: Arc::default(),
+                binds: Arc::default(),
+            };
+            let listener = UnixListener::bind(socket).unwrap();
+            let at = core.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    // The deploy's own status check connects and sends nothing.
+                    let Ok(frame) = ccsd_protocol::read_frame(&mut stream) else {
+                        continue;
+                    };
+                    let message = match frame.message {
+                        Message::SessionRenew { .. } => {
+                            at.renews.fetch_add(1, Ordering::SeqCst);
+                            let next = at.script.lock().unwrap().pop_front();
+                            next.unwrap_or_else(|| refusal(at.then.load(Ordering::SeqCst)))
+                        }
+                        Message::OperatorSessionBind { .. } => {
+                            at.binds.fetch_add(1, Ordering::SeqCst);
+                            refusal(99)
+                        }
+                        other => panic!("the supervisor sent type {}", other.message_type()),
+                    };
+                    let reply = ccsd_protocol::Frame {
+                        request_id: frame.request_id,
+                        message,
+                    };
+                    let _ = ccsd_protocol::write_frame(&mut stream, &reply);
+                }
+            });
+            core
+        }
+    }
+
+    /// A deployed declaration on a stand-in core: a session record, a stand-in broker on it, and the supervisor in a
+    /// thread of this process.
+    struct Supervised {
+        root: PathBuf,
+        spec: &'static Spec,
+        core: FakeCore,
+        broker: StandIn,
+        supervisor: std::thread::JoinHandle<Result<(), String>>,
+    }
+
+    impl Supervised {
+        fn start(tag: &str, script: Vec<Message>, then: u16, judge: Judge) -> Supervised {
+            Supervised::start_owned(tag, script, then, judge, me())
+        }
+
+        fn start_owned(
+            tag: &str,
+            script: Vec<Message>,
+            then: u16,
+            judge: Judge,
+            owner_uid: u32,
+        ) -> Supervised {
+            let root = std::env::temp_dir().join(format!("pgrot-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let mut spec = test_spec(&root);
+            spec.pg_rotation[0].ccsd_socket = root.join("core.sock");
+            spec.pg_rotation[0].owner_uid = owner_uid;
+            let spec: &'static Spec = Box::leak(Box::new(spec));
+            let d = &spec.pg_rotation[0];
+            fs::create_dir_all(state_dir(spec)).unwrap();
+            let core = FakeCore::start(&d.ccsd_socket, script, then);
+            let held: Session = ([0x55; 16], [0x66; 16]);
+            write_session(spec, d, held);
+            let broker = StandIn::start(spec, d, held);
+            let supervisor = std::thread::spawn(move || supervise_with(spec, "app_rw", judge));
+            Supervised {
+                root,
+                spec,
+                core,
+                broker,
+                supervisor,
+            }
+        }
+
+        fn until(&self, what: &str, done: impl Fn(&Supervised) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(self) {
+                let st = read_recorded(self.spec, &self.spec.pg_rotation[0]);
+                assert!(Instant::now() < deadline, "never {what}: {st:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn state(&self) -> Option<Recorded> {
+            read_recorded(self.spec, &self.spec.pg_rotation[0])
+        }
+
+        fn broker_is_the_first(&self) -> bool {
+            broker_pid(self.spec, &self.spec.pg_rotation[0]) == Some(self.broker.0.id() as i32)
+        }
+
+        /// Removes the session record, as `melt deploy stop` does, so the supervisor ends.
+        fn end(self) {
+            self.core.then.store(14, Ordering::SeqCst);
+            forget(self.spec, &self.spec.pg_rotation[0]);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.supervisor.is_finished() {
+                assert!(Instant::now() < deadline, "the supervisor never ended");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(self.supervisor.join().unwrap(), Ok(()));
+            drop(self.broker);
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    /// What core answers a renewal it did not decide: a late observation (17), a journal fault (25 and 99), a
+    /// reconcile or a stopped store (2), a lost audit receipt (22), and an error frame.
+    fn undecided() -> Vec<Message> {
+        let mut v: Vec<Message> = [17, 25, 99, 2, 22].into_iter().map(refusal).collect();
+        v.push(Message::Error(ccsd_protocol::ErrorCode::Unavailable));
+        v
+    }
+
+    /// A late renewal is asked again within the session's time: no new session is bound and the broker is not
+    /// restarted (feature `ccsd-hand-bound-db-session-renewal`).
+    #[test]
+    fn a_late_renewal_is_asked_again_and_the_broker_is_not_restarted() {
+        let n = undecided().len();
+        let s = Supervised::start("late", undecided(), 8, judge_renewal);
+        s.until("renewed after the late answers", |s| {
+            s.core.renews.load(Ordering::SeqCst) > n
+                && s.state().is_some_and(|r| r.detail == "session renewed")
+        });
+        assert_eq!(s.core.binds.load(Ordering::SeqCst), 0, "{:?}", s.state());
+        assert!(s.broker_is_the_first(), "the broker was restarted");
+        s.end();
+    }
+
+    /// A session another UID owns is never replaced: core would answer 12 for it, denied or not.
+    #[test]
+    fn a_session_of_another_uid_is_never_bound_again() {
+        let s = Supervised::start_owned("owner", vec![], 12, judge_renewal, me() + 1);
+        s.until("recorded why", |s| {
+            s.state().is_some_and(|r| r.detail.contains("owner_uid"))
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(s.core.binds.load(Ordering::SeqCst), 0, "{:?}", s.state());
+        assert_eq!(s.state().unwrap().state, "degraded");
+        // The record goes while the broker is not renewed, so end the thread by hand: nothing rebinds.
+        s.end();
+    }
+
+    /// An expired session, one core does not know and one of an older policy are each replaced.
+    #[test]
+    fn a_session_that_is_over_is_replaced() {
+        for code in [12, 14, 16] {
+            let s = Supervised::start(&format!("over{code}"), vec![], code, judge_renewal);
+            s.until("a new session asked for", |s| {
+                s.core.binds.load(Ordering::SeqCst) > 0
+            });
+            // The stand-in refuses the bind, so the broker that runs is left alone.
+            assert!(s.broker_is_the_first(), "refusal {code}");
+            s.end();
+        }
+    }
+
+    /// A denial ends the broker, is recorded, and nothing is bound or asked again.
+    #[test]
+    fn a_denied_session_ends_the_broker_and_nothing_is_bound_again() {
+        let s = Supervised::start("denied", vec![], 13, judge_renewal);
+        s.until("recorded the denial", |s| {
+            s.state().is_some_and(|r| r.state == "failed")
+        });
+        let st = s.state().unwrap();
+        assert!(st.detail.contains("no new session is bound"), "{st:?}");
+        // Many ticks of a supervisor that would try again.
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(s.core.binds.load(Ordering::SeqCst), 0);
+        assert_eq!(s.core.renews.load(Ordering::SeqCst), 1);
+        assert!(!running(s.broker.0.id()), "the broker still runs");
+        assert_eq!(s.state().unwrap().state, "failed");
+        s.end();
+    }
+
+    /// Defeat run: read every refusal but "too early" as a session that is over, as the supervisor did before. A late
+    /// renewal and a denial then each ask for a new session, so the two tests above would fail.
+    #[test]
+    fn defeat_run_reading_every_refusal_as_over_binds_after_a_late_renewal_and_after_a_denial() {
+        fn old(code: u16) -> RenewRefusal {
+            match judge_renewal(code) {
+                RenewRefusal::TooEarly => RenewRefusal::TooEarly,
+                _ => RenewRefusal::Over,
+            }
+        }
+        for (tag, code) in [("old-late", 17), ("old-denied", 13)] {
+            let s = Supervised::start(tag, vec![refusal(code)], 8, old);
+            s.until("a new session asked for", |s| {
+                s.core.binds.load(Ordering::SeqCst) > 0
+            });
+            s.end();
+        }
+    }
+
+    fn running(pid: u32) -> bool {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
     }
 
     #[test]

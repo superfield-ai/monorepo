@@ -11,6 +11,11 @@
 //! seconds, and the supervisor `melt deploy` starts renews it and rebinds it after a core restart. The tests wait past
 //! the bound, restart core, stop core for longer than the bound, and, as the defeat run, kill the supervisor.
 //!
+//! The administrator's broker runs under `ccsd-ctl session keep`, the operator's step (feature
+//! `ccsd-hand-bound-db-session-renewal`). One test holds a deployment for three session lifetimes and restarts core.
+//! One denies the rotation broker's session. One runs the runbook's upgrade and hung-lock steps, read from
+//! `platform/docs/operator-runbook.md`.
+//!
 //! A host restart (feature `melt-pg-supervisor-survives-reboot`) is simulated by killing the supervisor, the broker,
 //! the deploy's service, the administrator's broker and core, and `melt deploy resume` is the startup path. Its
 //! defeat run turns that path off.
@@ -36,6 +41,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
+use ccsd_core::journal::{replay_readonly, Event};
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{TestPg, USER};
@@ -112,8 +119,13 @@ struct Proc {
 
 impl Proc {
     fn spawn(mut cmd: Command, ready: &str) -> Proc {
+        cmd.env_clear();
+        Proc::spawn_with_env(cmd, ready)
+    }
+
+    /// [`Proc::spawn`] with the environment `cmd` already has.
+    fn spawn_with_env(mut cmd: Command, ready: &str) -> Proc {
         let mut child = cmd
-            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -291,6 +303,9 @@ struct Host {
     adm_ep: Dir,
     ccsd: Option<Proc>,
     ccsd_extra: Vec<String>,
+    /// Core was killed, so its next start waits for a responder.
+    crashed: bool,
+    /// The operator's `ccsd-ctl session keep` command, whose child is the administrator's broker.
     _adm_broker: Option<Proc>,
 }
 
@@ -312,6 +327,24 @@ fn direct(db: &str, user: &str, password: &str) -> Result<String, String> {
         password: Redacted::new(password.to_string()),
         database: db.into(),
         timeout: Some(Duration::from_secs(60)),
+        statement_timeout: None,
+    })
+    .map_err(|e| e.to_string())?;
+    let rows = c
+        .query("select current_user", &[])
+        .map_err(|e| e.to_string())?;
+    Ok(rows.rows[0][0].clone().unwrap_or_default())
+}
+
+/// A passwordless login through the broker socket in `endpoint`. `Ok` is the login Postgres says it is.
+fn login_at(endpoint: &Path, user: &str, db: &str) -> Result<String, String> {
+    let mut c = Connection::connect(&ConnectOptions {
+        host: endpoint.display().to_string(),
+        port: SOCKET,
+        user: user.into(),
+        password: Redacted::new(String::new()),
+        database: db.into(),
+        timeout: Some(Duration::from_secs(20)),
         statement_timeout: None,
     })
     .map_err(|e| e.to_string())?;
@@ -428,6 +461,9 @@ impl Host {
             format!("{}={PROV}", me()),
             "--rotation-provider".to_string(),
             PROV.to_string(),
+            // An unclean store starts in reconcile-required until a responder confirms it.
+            "--responder".to_string(),
+            me().to_string(),
         ];
         let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
         let ccsd_extra = extra;
@@ -441,6 +477,7 @@ impl Host {
             adm_ep,
             ccsd: Some(ccsd),
             ccsd_extra,
+            crashed: false,
             _adm_broker: None,
         };
         h._adm_broker = Some(h.start_admin_broker());
@@ -462,9 +499,7 @@ impl Host {
         let mut p = self.ccsd.take().expect("core runs");
         let _ = p.child.kill();
         let _ = p.child.wait();
-        // An unclean store starts in reconcile-required unless a responder is configured to confirm it.
-        self.ccsd_extra
-            .extend(["--responder".to_string(), me().to_string()]);
+        self.crashed = true;
     }
 
     /// Starts core again on the same store and socket.
@@ -472,7 +507,7 @@ impl Host {
         let _ = fs::remove_file(self.socket());
         let args = ccsd_args(&self.store.0, &self.ccsd_extra);
         self.ccsd = Some(start_ccsd(&self.socket(), &args));
-        if self.ccsd_extra.iter().any(|a| a == "--responder") {
+        if std::mem::take(&mut self.crashed) {
             // The responder confirms the unclean store, so core grants again.
             let mut s = std::os::unix::net::UnixStream::connect(self.socket()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -495,20 +530,7 @@ impl Host {
     /// What a workload does: a login through the application broker's socket with no password. `Ok` is the login
     /// Postgres says it is.
     fn through_broker(&self) -> Result<String, String> {
-        let mut c = Connection::connect(&ConnectOptions {
-            host: self.app_ep.0.display().to_string(),
-            port: SOCKET,
-            user: ROLE.into(),
-            password: Redacted::new(String::new()),
-            database: self.n.db.clone(),
-            timeout: Some(Duration::from_secs(20)),
-            statement_timeout: None,
-        })
-        .map_err(|e| e.to_string())?;
-        let rows = c
-            .query("select current_user", &[])
-            .map_err(|e| e.to_string())?;
-        Ok(rows.rows[0][0].clone().unwrap_or_default())
+        login_at(&self.app_ep.0, ROLE, &self.n.db)
     }
 
     /// `melt deploy status` for the last deployed spec.
@@ -546,6 +568,28 @@ impl Host {
             );
             std::thread::sleep(Duration::from_millis(500));
         }
+    }
+
+    /// A responder denies one session.
+    fn deny(&self, session: [u8; 16]) {
+        let mut s = std::os::unix::net::UnixStream::connect(self.socket()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        ccsd_protocol::write_frame(
+            &mut s,
+            &ccsd_protocol::Frame {
+                request_id: [6; 16],
+                message: ccsd_protocol::Message::SessionDeny {
+                    scope_kind: 2,
+                    scope_id: session.to_vec(),
+                },
+            },
+        )
+        .unwrap();
+        let reply = ccsd_protocol::read_frame(&mut s).unwrap().message;
+        assert!(
+            matches!(reply, ccsd_protocol::Message::ControlOk),
+            "deny: {reply:?}"
+        );
     }
 
     fn supervisor_log(&self) -> String {
@@ -702,22 +746,95 @@ impl Host {
     }
 
     /// The Postgres administrator's own broker on the application database: the one thing the operator runs before
-    /// `melt deploy`, as for `melt init-host`.
+    /// `melt deploy`, as for `melt init-host`. `ccsd-ctl session keep` binds its session and keeps it.
     fn start_admin_broker(&self) -> Proc {
-        let (session, incarnation) = self.bind(ADMIN_PATH, "pg-admin");
-        let mut cmd = Command::new(ccsd_bin("ccsd-pg-broker"));
-        cmd.arg("--core-socket")
+        let upstream = format!("{}:{}", pg().host, pg().port);
+        let mut cmd = Command::new(ccsd_bin("ccsd-ctl"));
+        cmd.arg("--socket")
+            .arg(self.socket())
+            .args(["session", "keep", "--workload", "pg-admin"])
+            .args(["--uid", &me().to_string(), "--path", ADMIN_PATH])
+            .args(["--destination", &upstream])
+            .args(["--digest", &format!("sha256:{}", hex(&[7u8; 32]))])
+            .args(["--scope", SCOPE, "--"])
+            .arg(ccsd_bin("ccsd-pg-broker"))
+            .arg("--core-socket")
             .arg(self.socket())
             .args(["--broker-uid", &me().to_string()])
-            .args(["--session-id", &hex(&session)])
-            .args(["--incarnation-id", &hex(&incarnation)])
             .arg("--socket-dir")
             .arg(&self.adm_ep.0)
             .args(["--socket-number", &SOCKET.to_string()])
-            .args(["--upstream", &format!("{}:{}", pg().host, pg().port)])
+            .args(["--upstream", &upstream])
             .args(["--path", ADMIN_PATH, "--database", &self.n.db])
             .args(["--role", USER, "--scope", SCOPE]);
         Proc::spawn(cmd, "listening on")
+    }
+
+    /// A login as the Postgres administrator through its broker, with no password.
+    fn through_admin_broker(&self) -> Result<String, String> {
+        login_at(&self.adm_ep.0, USER, &self.n.db)
+    }
+
+    /// The sessions the administrator's `session keep` command said it bound, in order.
+    fn admin_sessions(&self) -> Vec<[u8; 16]> {
+        let log = self._adm_broker.as_ref().expect("the command runs").log();
+        log.lines()
+            .filter_map(|l| l.split_once("bound a 60-second session "))
+            .map(|(_, rest)| unhex16(rest.split(' ').next().unwrap()))
+            .collect()
+    }
+
+    /// The session the deploy state records for the rotation broker.
+    fn rotation_session(&self) -> [u8; 16] {
+        let record = fs::read_to_string(self.root().join("pg-rotation/app_rw.session")).unwrap();
+        unhex16(record.split_whitespace().next().unwrap())
+    }
+
+    /// How many bind records core's audit holds, refusals included.
+    fn binds(&self) -> usize {
+        let mut binds = 0;
+        replay_readonly(&self.store.0.join("s/journal.log"), |_, a| {
+            if let Some(a) = a {
+                let record = AuditRecord::decode(&a.bytes).unwrap();
+                binds += usize::from(record.action == AuditAction::SessionBind as u8);
+            }
+            Ok(())
+        })
+        .unwrap();
+        binds
+    }
+
+    /// Core renewed `session` at least `least` times, each time before it ended and with an audit record, and never
+    /// closed it.
+    fn assert_kept(&self, what: &str, session: [u8; 16], least: usize) {
+        let mut renewals = Vec::new();
+        let mut audited = 0;
+        replay_readonly(&self.store.0.join("s/journal.log"), |e, a| {
+            match e {
+                Event::SessionRenewed { id, expiry, time } if *id == session => {
+                    renewals.push((*expiry, *time));
+                }
+                Event::SessionClosed { id, reason, .. } => {
+                    assert!(*id != session, "{what}: core closed it: {reason:?}");
+                }
+                _ => {}
+            }
+            if let Some(a) = a {
+                let r = AuditRecord::decode(&a.bytes).unwrap();
+                audited += usize::from(
+                    r.session_id == session
+                        && r.action == AuditAction::SessionRenew as u8
+                        && r.outcome == OUTCOME_ALLOWED,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(renewals.len() >= least, "{what}: {renewals:?}");
+        for pair in renewals.windows(2) {
+            assert!(pair[1].1 < pair[0].0, "{what}: renewed late: {renewals:?}");
+        }
+        assert_eq!(audited, renewals.len(), "{what}: unaudited renewals");
     }
 
     /// The probe job, a hello service at `version`, and the `pg_rotation:` entry. `declare` false is a spec with no
@@ -1424,4 +1541,446 @@ fn defeat_run_without_the_restart_path_status_says_failed_and_the_login_fails() 
         "{st}"
     );
     assert_eq!(h.supervisor_pid(), old_supervisor, "no supervisor started");
+}
+
+// ---- hand-bound and supervised sessions that stay alive (feature `ccsd-hand-bound-db-session-renewal`) ------------
+
+/// Criterion 5: a deployment is held for three session lifetimes with no one touching it. The administrator's broker,
+/// bound by `ccsd-ctl session keep`, and the rotation broker `melt deploy` bound both stay serving on the same
+/// session, renewed before it ends, and every renewal is audited. Core then crashes and a responder confirms the
+/// reconcile: both bind a new session and a login through each works at the end.
+#[test]
+fn a_deployment_held_for_three_session_lifetimes_keeps_serving_and_rebinds_after_a_core_restart() {
+    const LIFETIME: Duration = Duration::from_secs(60);
+    let mut h = Host::new("hold");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    let held = Instant::now();
+    let (app, admin) = (h.rotation_session(), h.admin_sessions()[0]);
+    let brokers = h.broker_pid();
+
+    std::thread::sleep(3 * LIFETIME);
+    assert!(held.elapsed() >= 3 * LIFETIME);
+    assert_eq!(h.through_admin_broker(), Ok(USER.to_string()));
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    assert_eq!(h.rotation_session(), app, "{}", h.supervisor_log());
+    assert_eq!(h.admin_sessions(), [admin]);
+    assert_eq!(h.broker_pid(), brokers, "{}", h.supervisor_log());
+    // One renewal every 20 seconds, with room for a slow host.
+    h.assert_kept("the rotation broker's session", app, 7);
+    h.assert_kept("the administrator's session", admin, 7);
+
+    h.crash_ccsd();
+    h.start_ccsd_again();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while h.rotation_session() == app
+        || h.admin_sessions().len() < 2
+        || h.through_broker().is_err()
+        || h.through_admin_broker().is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "not both rebound after the core restart:\n{}\n{}\n{}",
+            h.status(),
+            h.supervisor_log(),
+            h._adm_broker.as_ref().unwrap().log()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Past the new sessions' first window.
+    std::thread::sleep(LIFETIME + Duration::from_secs(10));
+    assert_eq!(h.through_admin_broker(), Ok(USER.to_string()));
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    h.assert_kept("the new rotation session", h.rotation_session(), 2);
+    h.assert_kept("the new administrator's session", h.admin_sessions()[1], 2);
+    // A deploy reaches Postgres through the administrator's broker.
+    let again = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(again.code, 0, "{}", again.text);
+    assert!(
+        again.text.contains("so nothing was provisioned"),
+        "{}",
+        again.text
+    );
+}
+
+/// A responder's denial of the rotation broker's session ends the broker and is named by the status. Neither the
+/// supervisor, nor a `resume` after the supervisor was killed, binds a new session. A person who deploys again does.
+#[test]
+fn a_denied_session_is_not_rebound_by_the_supervisor_or_by_resume() {
+    let h = Host::new("denied");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    let (session, broker) = (h.rotation_session(), h.broker_pid());
+    let binds = h.binds();
+    assert!(running(broker), "no broker runs before the denial");
+    h.deny(session);
+    let named = |l: &str| l.contains("FAILED") && l.contains("no new session is bound");
+    h.status_until("the named denial", 60, named);
+    assert!(h.through_broker().is_err(), "a denied broker still serves");
+    assert!(!running(broker), "the denied broker still runs");
+    // Longer than the supervisor's retry and renewal times together.
+    std::thread::sleep(Duration::from_secs(25));
+    assert_eq!(h.binds(), binds, "{}", h.supervisor_log());
+    assert_eq!(h.rotation_session(), session);
+
+    // The supervisor is gone, as after a reboot. The resumed one asks core and gets the same answer.
+    let supervisor = h.supervisor_pid();
+    // SAFETY: kill on the pid of the supervisor this test's deploy started.
+    unsafe { libc::kill(supervisor, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(supervisor) {
+        assert!(Instant::now() < deadline, "the supervisor did not die");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let resumed = h.resume(false);
+    assert_eq!(resumed.code, 0, "{}", resumed.text);
+    h.status_until("the denial after resume", 60, named);
+    assert_ne!(h.supervisor_pid(), supervisor);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(h.binds(), binds, "{}", h.supervisor_log());
+    assert!(h.through_broker().is_err(), "a resume gave the access back");
+
+    // The control: a person deploys again, and core binds a new session.
+    let again = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(again.code, 0, "{}", again.text);
+    assert_ne!(h.rotation_session(), session);
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+}
+
+// ---- the runbook's own steps -------------------------------------------------------------------------------------
+
+const RUNBOOK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../platform/docs/operator-runbook.md"
+);
+
+/// The host tools the two procedures give in running text rather than in a `sh` block.
+const HOST_TOOLS: [&str; 3] = ["kill ", "lslocks ", "ps "];
+
+/// One numbered step of a runbook procedure: its text, and the commands it gives, in order.
+#[derive(Debug, Default)]
+struct Step {
+    text: String,
+    commands: Vec<String>,
+}
+
+/// The numbered steps under the heading `### title` of the runbook. A command is a line of a `sh` block, with a line
+/// that ends in a backslash joined to the next one, or an inline code span that runs one of [`HOST_TOOLS`].
+fn runbook_steps(runbook: &str, title: &str) -> Vec<Step> {
+    let section = runbook
+        .split(&format!("\n### {title}\n"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("the runbook has no procedure {title:?}"));
+    let mut steps: Vec<Step> = Vec::new();
+    let (mut fence, mut sh, mut joined) = (false, false, String::new());
+    for line in section.lines() {
+        if line.starts_with("```") {
+            sh = !fence && line == "```sh";
+            fence = !fence;
+            continue;
+        }
+        if !fence {
+            if line.starts_with("##") {
+                break;
+            }
+            let number = line.split_once(". ").map(|(n, _)| n.parse::<usize>());
+            if number == Some(Ok(steps.len() + 1)) {
+                steps.push(Step::default());
+            }
+        }
+        let Some(step) = steps.last_mut() else {
+            continue;
+        };
+        step.text.push_str(line);
+        step.text.push('\n');
+        if !fence {
+            let spans = line.split('`').skip(1).step_by(2);
+            let tools = spans.filter(|s| HOST_TOOLS.iter().any(|t| s.starts_with(t)));
+            step.commands.extend(tools.map(str::to_string));
+        } else if sh {
+            match line.strip_suffix('\\') {
+                Some(part) => joined.push_str(part),
+                None => {
+                    joined.push_str(line);
+                    let command = joined.trim();
+                    if !command.is_empty() && !command.starts_with('#') {
+                        step.commands.push(command.to_string());
+                    }
+                    joined.clear();
+                }
+            }
+        }
+    }
+    steps
+}
+
+/// The operator's shell: the runbook's parameters, and the installed programs first on `PATH`. A parameter a command
+/// names and this shell does not set fails it.
+struct Shell(BTreeMap<String, String>);
+
+impl Shell {
+    fn command(&self, line: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-u", "-c", line]).envs(&self.0);
+        cmd
+    }
+
+    /// Runs `line`, which must succeed, and returns what it printed.
+    fn run(&self, line: &str) -> String {
+        let o = self.command(line).stdin(Stdio::null()).output().unwrap();
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "{line}\n{}\n{out}{err}", o.status);
+        format!("{out}{err}")
+    }
+
+    fn set(&mut self, name: &str, value: impl ToString) {
+        self.0.insert(name.to_string(), value.to_string());
+    }
+}
+
+/// Puts the four programs into `bin`, over the ones there. `cp` writes them, so no thread of this process holds one
+/// open for writing while another starts it.
+fn install(bin: &Path) {
+    fs::create_dir_all(bin).unwrap();
+    let melt = PathBuf::from(env!("CARGO_BIN_EXE_melt"));
+    let mut programs = vec![melt];
+    programs.extend(["ccsd", "ccsd-ctl", "ccsd-pg-broker"].map(ccsd_bin));
+    for program in programs {
+        let to = bin.join(program.file_name().unwrap());
+        let _ = fs::remove_file(&to);
+        let copied = Command::new("cp").arg(&program).arg(&to).status().unwrap();
+        assert!(
+            copied.success(),
+            "cp {} {}",
+            program.display(),
+            to.display()
+        );
+    }
+}
+
+fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        assert!(Instant::now() < deadline, "never {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The step says `evidence`, in code marks, and `output` holds it.
+fn evidence(step: &Step, quoted: &str, output: &str, printed: &str) {
+    let marked = format!("`{quoted}`");
+    assert!(step.text.contains(&marked), "the step lacks {marked}");
+    assert!(output.contains(printed), "no {printed:?} in:\n{output}");
+}
+
+/// Criterion 4: "Redeploy after an upgrade" and "Clear a hung deploy lock holder" run as the runbook writes them. The
+/// commands are read from `platform/docs/operator-runbook.md` and run in a shell that holds only its parameters. The
+/// upgrade's step 3 copies the same build over the installed programs. The hung holder is a `melt deploy resume`
+/// stopped with `SIGSTOP` while it holds the deploy lock, which needs the debug build's pause point.
+#[test]
+fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
+    let runbook = fs::read_to_string(RUNBOOK).unwrap();
+    let upgrade = runbook_steps(&runbook, "Redeploy after an upgrade");
+    let hung = runbook_steps(&runbook, "Clear a hung deploy lock holder");
+    let shape = |s: &[Step]| s.iter().map(|s| s.commands.len()).collect::<Vec<_>>();
+    assert_eq!(shape(&upgrade), [1, 2, 0, 0, 1, 2], "{upgrade:#?}");
+    assert_eq!(shape(&hung), [1, 1, 2, 2], "{hung:#?}");
+
+    let mut h = Host::new("runbook");
+    // The operator's own command starts the administrator's broker below.
+    h._adm_broker = None;
+    let bin = h.dir.join("bin");
+    install(&bin);
+    let start_core = |h: &Host| {
+        let _ = fs::remove_file(h.socket());
+        let mut cmd = Command::new(bin.join("ccsd"));
+        cmd.arg("--socket")
+            .arg(h.socket())
+            .args(ccsd_args(&h.store.0, &h.ccsd_extra));
+        Proc::spawn(cmd, "listening on")
+    };
+    h.stop_ccsd();
+    h.ccsd = Some(start_core(&h));
+
+    let spec_file = h.dir.join("src/deploy.yaml");
+    let spec = h.spec("r1", "v1", true).replace(
+        &ccsd_bin("ccsd-pg-broker").display().to_string(),
+        &bin.join("ccsd-pg-broker").display().to_string(),
+    );
+    fs::write(&spec_file, spec).unwrap();
+    let mut sh = Shell(BTreeMap::new());
+    sh.set("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    sh.set("XDG_CACHE_HOME", h.dir.join("cache").display());
+    sh.set(TIER_CAP, "unprivileged");
+    sh.set("SPEC", spec_file.display());
+    sh.set("RUNTIME_ROOT", h.root().display());
+    sh.set("CCSD_SOCKET", h.socket().display());
+    sh.set("PATH_PG_ADMIN", ADMIN_PATH);
+    sh.set("PG_DATABASE", &h.n.db);
+    sh.set("PG_ADMIN_ROLE", USER);
+    sh.set("ADMIN_ENDPOINT", h.adm_ep.0.display());
+    sh.set("ADMIN_SOCKET", SOCKET);
+    // Step 5 gives a value or a way to find each of the four flags that name the session.
+    let step5 = &upgrade[4];
+    for flag in ["--workload", "--uid", "--destination", "--digest"] {
+        assert!(step5.commands[0].contains(flag), "{flag}: {step5:#?}");
+        assert!(step5.text.contains(&format!("- `{flag}`: ")), "{flag}");
+    }
+    let find = "grep upstream $SPEC";
+    assert!(step5.text.contains(&format!("`{find}`")), "{step5:#?}");
+    let upstream = sh.run(find);
+    sh.set("PG_ADDR", upstream.split('\'').nth(1).expect(&upstream));
+    // The administrator's broker, started as step 5 writes it, then a first deploy.
+    let keep = |sh: &Shell| {
+        let line = format!("exec {}", step5.commands[0]);
+        Proc::spawn_with_env(sh.command(&line), "listening on")
+    };
+    let mut first_keep = keep(&sh);
+    sh.run(&upgrade[5].commands[0]);
+
+    // Step 1.
+    let out = sh.run(&upgrade[0].commands[0]);
+    assert!(out.contains("stopped the session supervisor"), "{out}");
+    assert!(h.rotation_processes().is_empty(), "{out}");
+    // Step 2.
+    let admin_socket = h.adm_ep.0.join(format!(".s.PGSQL.{SOCKET}"));
+    sh.set("KEEP_PID", first_keep.child.id());
+    sh.set("CCSD_PID", h.ccsd.as_ref().unwrap().child.id());
+    sh.run(&upgrade[1].commands[0]);
+    wait_until("ended the administrator's broker", 20, || {
+        first_keep.child.try_wait().unwrap().is_some()
+            && std::os::unix::net::UnixStream::connect(&admin_socket).is_err()
+    });
+    sh.run(&upgrade[1].commands[1]);
+    let mut core = h.ccsd.take().unwrap();
+    let mut status = None;
+    wait_until("stopped core", 30, || {
+        status = core.child.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(upgrade[1].text.contains("`ccsd` exits 0"));
+    assert_eq!(status.unwrap().code(), Some(0), "{}", core.log());
+    // Step 3, with the same build, and step 4.
+    install(&bin);
+    h.ccsd = Some(start_core(&h));
+    // Step 5.
+    let kept = keep(&sh);
+    wait_until("renewed the administrator's session", 40, || {
+        kept.log().contains("renewed session")
+    });
+    evidence(
+        step5,
+        "bound a 60-second session",
+        &kept.log(),
+        "bound a 60-second session",
+    );
+    evidence(step5, "renewed session", &kept.log(), "renewed session");
+    h._adm_broker = Some(kept);
+    // Step 6.
+    let deployed = sh.run(&upgrade[5].commands[0]);
+    for (quoted, printed) in [
+        ("so nothing was provisioned", "so nothing was provisioned"),
+        (
+            "started ccsd-pg-broker in rotation mode",
+            "started ccsd-pg-broker in rotation mode",
+        ),
+        ("release <label> is running", "release r1 is running"),
+    ] {
+        evidence(&upgrade[5], quoted, &deployed, printed);
+    }
+    let status = sh.run(&upgrade[5].commands[1]);
+    evidence(&upgrade[5], "broker serving", &status, "broker serving");
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+
+    // A holder that hangs: the supervisor and the broker die, as after a crash, and the `resume` that starts them
+    // again is stopped while it holds the lock. The supervisor it started then waits for the lock.
+    for pid in [h.supervisor_pid(), h.broker_pid()] {
+        assert!(running(pid), "pid {pid} of this deploy does not run");
+        // SAFETY: kill on a process this test's deploy started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_until("killed a process of the deploy", 10, || !running(pid));
+    }
+    let go = h.dir.join("resume.go");
+    let mut resume = Command::new(bin.join("melt"))
+        .args(["deploy", "resume"])
+        .arg(&spec_file)
+        .envs(&sh.0)
+        .env("MELT_TEST_PG_RESUME_PAUSE", &go)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("paused the resume", 30, || {
+        go.with_extension("paused").exists()
+    });
+    let holder = resume.id() as i32;
+    // SAFETY: kill on the pid of our own child.
+    unsafe { libc::kill(holder, libc::SIGSTOP) };
+    fs::write(&go, "").unwrap();
+
+    // Step 1: `(pid, mode)` of each row for this runtime root's lock.
+    let lock = h.root().join("pg-rotation.lock").display().to_string();
+    let rows = |sh: &Shell| -> Vec<(i32, String)> {
+        // `grep` exits 1 when no row is left.
+        let o = sh.command(&hung[0].commands[0]).output().unwrap();
+        text(&o)
+            .0
+            .lines()
+            .filter(|l| l.split_whitespace().last() == Some(lock.as_str()))
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                (w[0].parse().unwrap(), w[2].to_string())
+            })
+            .collect()
+    };
+    let mut seen = Vec::new();
+    wait_until("listed the holder and a waiter", 30, || {
+        seen = rows(&sh);
+        seen.iter().any(|r| r.1 == "WRITE*")
+    });
+    let writers: Vec<i32> = seen
+        .iter()
+        .filter(|r| r.1 == "WRITE")
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(writers, [holder], "{seen:?}");
+    sh.set("HOLDER_PID", writers[0]);
+    // Step 2.
+    let looked = sh.run(&hung[1].commands[0]);
+    let row: Vec<&str> = looked
+        .lines()
+        .nth(1)
+        .expect(&looked)
+        .split_whitespace()
+        .collect();
+    assert!(row[1].starts_with('T'), "not stopped: {looked}");
+    assert!(looked.contains("deploy resume"), "{looked}");
+    // Step 3: the first command leaves a stopped holder, and the second ends it.
+    assert!(hung[2].text.contains("after 15 seconds"));
+    sh.run(&hung[2].commands[0]);
+    std::thread::sleep(Duration::from_secs(15));
+    assert!(
+        rows(&sh).contains(&(holder, "WRITE".into())),
+        "a stopped holder ended on the first command"
+    );
+    sh.run(&hung[2].commands[1]);
+    wait_until("ended the holder", 15, || {
+        resume.try_wait().unwrap().is_some()
+    });
+    assert!(Path::new(&lock).exists());
+    // Step 4.
+    wait_until("let the waiter take the lock", 60, || {
+        let now = rows(&sh);
+        now.iter().all(|r| r.0 != holder && r.1 != "WRITE*")
+    });
+    sh.run(&hung[3].commands[0]);
+    let mut status = String::new();
+    wait_until("served again", 60, || {
+        status = sh.run(&hung[3].commands[1]);
+        status.contains("broker serving")
+    });
+    evidence(&hung[3], "broker serving", &status, "broker serving");
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
 }

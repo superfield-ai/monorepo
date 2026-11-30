@@ -112,6 +112,16 @@ These hand steps are for the host that serves the release. A dev run of a `provi
      --path /melt/db/postgres --database postgres --role postgres --scope connect &
    ```
 
+   That session ends after 60 seconds, and nothing renews it. When you are also the broker's UID (`BROKER_UID` is `id -u`), run this command in its place and leave it running. It binds the session, runs the broker and renews the session until you stop it. Steps 6 and 7 take the same form for each session whose `--uid` is yours.
+
+   ```sh
+   ccsd-ctl --socket "$sock" session keep --workload health --uid "$(id -u)" --path /melt/db/postgres \
+     --destination 127.0.0.1:5432 --scope connect --digest "$pg" -- \
+     ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
+     --socket-dir /var/lib/ccsd/__NAME__/pg/health --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --path /melt/db/postgres --database postgres --role postgres --scope connect &
+   ```
+
 5. Deploy the database alone. `initdb` runs once, with only CCSD's verifier of the admin password. Then `postgres` starts, and its health check logs in through the broker of step 4. `melt deploy` refuses, before any change, a CCSD socket that is not there and a health broker that nothing serves.
 
    ```sh
@@ -240,8 +250,9 @@ Each exits 1 when it finds something or cannot check something. `melt dev scan` 
 ## Limits
 
 - This guide starts each broker by hand. A broker started by hand is not restarted when it exits. A session that `ccsd-ctl session bind` binds is never renewed, so it ends after 60 seconds. A broker on it serves for that long only, so steps 4, 6 and 7 are repeated for each run.
+- `ccsd-ctl session keep` lifts both limits for a broker that runs as your UID on a session whose `--uid` is yours (step 4). It renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). It cannot keep the session of a workload under another UID, such as 65532 in step 7.
 - `ccsd --pg-workload FILE` makes CCSD's daemon start one broker for each session bound for that workload. The daemon starts it again when it exits (ccsd ADR 0013, "Broker supervision"). It does not renew a session that `ccsd-ctl session bind` binds. CCSD renews only a session its fastenv watcher bound (`ccsd --fastenv`).
-- A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor. It renews the broker's session and binds a new one when CCSD refuses the renewal (ccsd ADR 0035).
+- A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor. It renews the broker's session and binds a new one when CCSD says the session is over, never after a denial (ccsd ADR 0035).
 - `ccsd-ctl session bind` states the workload's image digest. No lifecycle watcher observed the workload, so CCSD trusts the administrator's statement.
 
 - Every workload is on the host network, and every address is 127.0.0.1. `melt deploy` does not yet name a bridge network and its peers.

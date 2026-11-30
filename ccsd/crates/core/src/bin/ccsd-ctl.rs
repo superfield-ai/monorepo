@@ -7,6 +7,7 @@
 //! ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH
 //!     --destination HOST:PORT --digest sha256:HEX64
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+//! ccsd-ctl --socket PATH session keep (the flags of session bind) -- BROKER_COMMAND [ARG ...]
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
 //! ccsd-ctl --socket PATH signing-key create --name NAME --owner-uid UID [--tier 1]
@@ -74,7 +75,17 @@
 //!   development bind path. Production binds through fastenv: `ccsd
 //!   --fastenv FILE` and the workload's `WatcherSessionBind`, where the
 //!   daemon reads the prepared record itself and renews the session (feature
-//!   `ccsd-daemon-renews-from-fastenv`, `ccsd/docs/architecture.md`).
+//!   `ccsd-daemon-renews-from-fastenv`, `ccsd/docs/architecture.md`). A
+//!   session `session bind` binds is never renewed.
+//! * `session keep` binds the same session, runs the broker command after
+//!   `--` with `--session-id` and `--incarnation-id` added, and renews the
+//!   session every 20 seconds for as long as the command runs. It binds a new
+//!   session and starts the broker again when core no longer holds the old
+//!   one, as after a restart of core. After a denial it ends the broker, binds
+//!   nothing more and waits to be stopped. `--uid` must be this process's UID,
+//!   because only a session's owner may renew it, and `--lifetime-secs` is at
+//!   least 30. Core audits every bind and renewal. Code:
+//!   `ccsd_core::session_keep` (ADR 0035, items 11 and 12).
 //! * `vault import` stores one password or key in core's vault for the owner
 //!   UID, at the tier, for the provider whose broker reads it (feature
 //!   `ccsd-ctl-imports-admin-password`). It is how an administrator puts a
@@ -243,6 +254,7 @@ use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
 use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
+use ccsd_core::session_keep::{Keep, KEEP_MIN_LIFETIME_SECS};
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -258,6 +270,8 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+  ccsd-ctl --socket PATH session keep (the flags of session bind) -- BROKER_COMMAND [ARG ...]
+      (runs the broker on the session and renews it until stopped; --uid is this UID)
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
   ccsd-ctl --socket PATH signing-key create|import --name NAME --owner-uid UID [--tier 1]
@@ -576,6 +590,54 @@ fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String
         tier,
         lifetime_secs,
     })
+}
+
+/// `session keep`'s arguments: the flags of `session bind`, `--`, and the
+/// broker command.
+fn parse_keep(mut args: impl Iterator<Item = String>) -> Result<(BindArgs, Vec<String>), String> {
+    let flags: Vec<String> = args.by_ref().take_while(|a| a != "--").collect();
+    let program: Vec<String> = args.collect();
+    if program.is_empty() {
+        return Err("session keep needs `-- BROKER_COMMAND [ARG ...]` after its flags".into());
+    }
+    if program
+        .iter()
+        .any(|a| a == "--session-id" || a == "--incarnation-id")
+    {
+        return Err("session keep adds --session-id and --incarnation-id itself".into());
+    }
+    let b = parse_bind(flags.into_iter())?;
+    if b.lifetime_secs < KEEP_MIN_LIFETIME_SECS {
+        return Err(format!(
+            "session keep renews every 20 seconds, so --lifetime-secs must be {KEEP_MIN_LIFETIME_SECS} to {SESSION_MAX_LIFETIME_SECS}"
+        ));
+    }
+    if b.uid != me() {
+        return Err(format!(
+            "session keep renews the session, and only its owner may: --uid must be {}, the UID that runs this command",
+            me()
+        ));
+    }
+    Ok((b, program))
+}
+
+fn session_keep(socket: &Path, b: BindArgs, program: Vec<String>) -> Result<(), Failure> {
+    let keep = Keep {
+        socket: socket.to_path_buf(),
+        owner_uid: b.uid,
+        service_id: service_id(&b.workload),
+        digest: b.digest,
+        path: b.path,
+        tier: b.tier,
+        lifetime_secs: b.lifetime_secs,
+        scopes: b.scopes,
+        destination: b.destination,
+        program: program.into_iter().map(Into::into).collect(),
+    };
+    match ccsd_core::session_keep::run(&keep) {
+        Ok(never) => match never {},
+        Err(e) => Err(Failure::Core(format!("session keep: {e}"))),
+    }
 }
 
 /// The service ID of a named workload: the same name always gives the same ID.
@@ -1564,6 +1626,11 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let socket = need_socket(socket)?;
             let b = parse_bind(it).map_err(Failure::Usage)?;
             session_bind(&socket, b)
+        }
+        (Some("session"), Some("keep")) => {
+            let socket = need_socket(socket)?;
+            let (b, program) = parse_keep(it).map_err(Failure::Usage)?;
+            session_keep(&socket, b, program)
         }
         _ => Err(Failure::Usage("unknown command".into())),
     }

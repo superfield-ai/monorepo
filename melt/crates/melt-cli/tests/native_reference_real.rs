@@ -48,7 +48,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastenv::wire_serve::{operator_socket, placement_for, OperatorConfig};
-use melt_cred::ccsd::CcsdClient;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -726,7 +725,6 @@ struct Run {
     /// Where the evidence of a failure was kept, once it was.
     kept: Option<PathBuf>,
     captures: Option<Ticker>,
-    admin_renewal: Option<Ticker>,
     opts: Opts,
     names: Names,
     // Dropped in order: the scheduler, the brokers and ccsd, then the servers, then the directories.
@@ -758,7 +756,6 @@ impl Drop for Run {
             }
         }
         self.scheduler.take();
-        self.admin_renewal.take();
         self.admin_broker.take();
         self.ccsd.take();
         for c in &mut self.serve {
@@ -1066,7 +1063,6 @@ fn run_reference(tag: &str, opts: Opts) -> (Run, Result<(), Stopped>) {
         _root: dir,
         kept: None,
         captures: None,
-        admin_renewal: None,
         opts,
         names: Names {
             root: root.clone(),
@@ -1467,53 +1463,6 @@ fn step_ccsd(run: &mut Run) -> Step {
     Ok(())
 }
 
-fn id16(text: &str) -> Result<[u8; 16], String> {
-    let bad = || format!("{text:?} is not 32 hex digits");
-    let mut out = [0u8; 16];
-    for (i, b) in out.iter_mut().enumerate() {
-        let pair = text.get(2 * i..2 * i + 2).ok_or_else(bad)?;
-        *b = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
-    }
-    Ok(out)
-}
-
-/// The operator keeps the administrator's session alive. A session `ccsd-ctl session bind` binds ends after 60
-/// seconds unless its owner renews it, and the `migrate` job reaches the administrator's broker only after the second
-/// deploy imported its images, which can be later than that on a loaded host. So the run renews the session as its
-/// owner (`SessionRenew`, as `melt deploy pg-supervise` does for a rotation broker). A renewal that fails is written to
-/// `log`.
-fn renew_admin_session(
-    ccsd_socket: PathBuf,
-    session: [u8; 16],
-    incarnation: [u8; 16],
-    log: PathBuf,
-) -> Ticker {
-    // CCSD refuses a renewal that comes less than 20 seconds after the last extension.
-    const EVERY: Duration = Duration::from_secs(21);
-    let mut extended = Instant::now();
-    Ticker::start(Duration::from_millis(500), move || {
-        if extended.elapsed() < EVERY {
-            return;
-        }
-        let service = ccsd_core::broker_supervisor::workload_service_id("pg-admin");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let renewed = CcsdClient::connect(&ccsd_socket, Duration::from_secs(5))
-            .and_then(|mut c| c.session_renew(session, incarnation, service, ADMIN_DIGEST, now));
-        let line = match renewed {
-            Ok(expires_at) => {
-                extended = Instant::now();
-                format!("renewed at {now}, expires at {expires_at}")
-            }
-            Err(e) => format!("not renewed at {now}: {e}"),
-        };
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log) {
-            let _ = writeln!(f, "{line}");
-        }
-    })
-}
-
 /// The administrator's broker, on the database, in the volume `pg-admin`: the operator's step between the two
 /// deploys. It serves the `migrate` job and `melt deploy`'s own provisioning.
 fn start_admin_broker(run: &mut Run) -> Step {
@@ -1522,51 +1471,19 @@ fn start_admin_broker(run: &mut Run) -> Step {
     let ctl = ccsd_bin("ccsd-ctl");
     let upstream = format!("127.0.0.1:{}", run.names.pg);
     let digest = format!("sha256:{}", hex(&ADMIN_DIGEST));
-    let out = ccsd_ctl(
-        &sock,
-        &ctl,
-        &[
-            "session",
-            "bind",
-            "--workload",
-            "pg-admin",
-            "--uid",
-            &me().to_string(),
-            "--path",
-            PG_ADMIN_PATH,
-            "--destination",
-            &upstream,
-            "--digest",
-            &digest,
-            "--scope",
-            SCOPE,
-            "--lifetime-secs",
-            "60",
-        ],
-        b"",
-    )?;
-    let words: Vec<&str> = out
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect();
-    let [_, session, _, incarnation] = words.as_slice() else {
-        return Err(format!("unexpected session bind output {out:?}"));
-    };
-    run.admin_renewal = Some(renew_admin_session(
-        sock.clone(),
-        id16(session)?,
-        id16(incarnation)?,
-        root.join("admin-renewal.log"),
-    ));
-    let mut c = Command::new(ccsd_bin("ccsd-pg-broker"));
+    // `session keep` binds the session, runs the broker on it and renews it, as the operator order says.
+    let mut c = Command::new(ctl);
     c.env_clear()
+        .arg("--socket")
+        .arg(&sock)
+        .args(["session", "keep", "--workload", "pg-admin"])
+        .args(["--uid", &me().to_string(), "--path", PG_ADMIN_PATH])
+        .args(["--destination", &upstream, "--digest", &digest])
+        .args(["--scope", SCOPE, "--lifetime-secs", "60", "--"])
+        .arg(ccsd_bin("ccsd-pg-broker"))
         .arg("--core-socket")
         .arg(&sock)
         .args(["--broker-uid", &me().to_string()])
-        .args(["--session-id", session])
-        .args(["--incarnation-id", incarnation])
         .arg("--socket-dir")
         .arg(root.join("volumes/data/pg-admin"))
         .args(["--socket-number", "6572"])
@@ -2106,7 +2023,7 @@ fn step_cleanup(run: &mut Run) -> Step {
             .map_err(|e| e.to_string())?;
     // Every job, service and replica of the spec runs in the server's cgroup root.
     let jobs = cgroup_processes(&placement.root);
-    let operator: BTreeSet<String> = run
+    let mut operator: BTreeSet<String> = run
         .serve
         .iter()
         .chain(&run.registry)
@@ -2117,6 +2034,14 @@ fn step_cleanup(run: &mut Run) -> Step {
     if operator.len() != 5 {
         return Err(format!("the run holds {} servers, not 5", operator.len()));
     }
+    // The administrator's broker is the one child of the operator's `session keep` command.
+    let keeper = run.admin_broker.as_ref().map_or(0, |p| p.child.id());
+    let children = fs::read_to_string(format!("/proc/{keeper}/task/{keeper}/children"))
+        .map_err(|e| format!("the children of the administrator's command: {e}"))?;
+    let [broker] = children.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Err(format!("`session keep` runs {children:?}, not one broker"));
+    };
+    operator.insert(broker.to_owned());
     let leftover: Vec<String> = processes_naming(&root)
         .into_iter()
         .filter(|p| {
@@ -2145,8 +2070,8 @@ fn step_cleanup(run: &mut Run) -> Step {
     }
     run.say("cleanup: no spec, record or log holds the admin password or a verifier".into());
     run.say(format!(
-        "cleanup: no process of the spec remains, and the {} servers of the run still run",
-        operator.len()
+        "cleanup: no process of the spec remains, and the {} servers of the run and the administrator's broker still run",
+        operator.len() - 1
     ));
     Ok(())
 }

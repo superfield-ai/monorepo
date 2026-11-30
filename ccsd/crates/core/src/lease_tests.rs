@@ -511,6 +511,77 @@ fn denial_stops_renewal_and_local_state_is_not_provider_state() {
     );
 }
 
+/// A binder may bind again after a renewal answers `Expired` or
+/// `UnknownSession` (ADR 0035), so a revoked session must answer neither, a
+/// restart included. The denial of `unjournaled` is only in the latch: its
+/// close never reached the journal, and the restart invalidates it like any
+/// open session.
+#[test]
+fn a_renewal_never_extends_a_revoked_session_and_a_restart_does_not_hide_the_denial() {
+    let e = env();
+    let rt = e.fresh();
+    let by_session = bound(&e, &rt, 1, None);
+    let by_lease = bound(&e, &rt, 2, None);
+    let open = bound(&e, &rt, 3, None);
+    let unjournaled = bound(&e, &rt, 4, None);
+    let later = bound(&e, &rt, 5, None);
+    rt.deny(RESPONDER, Scope::Session(by_session)).unwrap();
+    rt.deny(RESPONDER, Scope::Lease(by_lease)).unwrap();
+    e.advance(20);
+    for (id, n) in [(by_session, 1), (by_lease, 2)] {
+        assert_eq!(
+            rt.renew_session(APP, id, presence(&e, n)),
+            Err(Refusal::Denied)
+        );
+    }
+    rt.journal_fail_appends().store(true, Ordering::SeqCst);
+    let ack = rt.deny(RESPONDER, Scope::Session(unjournaled)).unwrap();
+    assert_eq!(
+        ack,
+        DenialAck::Durable {
+            journal_recorded: false
+        }
+    );
+    drop(rt);
+    let (rt, report) = Runtime::open(e.cfg()).unwrap();
+    assert!(report.invalidated.contains(&unjournaled), "{report:?}");
+    assert_eq!(
+        rt.renew_session(APP, open, presence(&e, 3)),
+        Err(Refusal::State(State::ReconcileRequired))
+    );
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    for (id, n) in [(by_session, 1), (by_lease, 2), (unjournaled, 4)] {
+        e.advance(20);
+        assert_eq!(
+            rt.renew_session(APP, id, presence(&e, n)),
+            Err(Refusal::Denied),
+            "session {n}"
+        );
+    }
+    // The control: the restart alone answers `UnknownSession`, until a denial
+    // that comes after it covers the session.
+    assert_eq!(
+        rt.renew_session(APP, later, presence(&e, 5)),
+        Err(Refusal::UnknownSession)
+    );
+    rt.deny(RESPONDER, Scope::Session(later)).unwrap();
+    assert_eq!(
+        rt.renew_session(APP, later, presence(&e, 5)),
+        Err(Refusal::Denied)
+    );
+    rt.deny(RESPONDER, Scope::Principal(APP)).unwrap();
+    assert_eq!(
+        rt.renew_session(APP, open, presence(&e, 3)),
+        Err(Refusal::Denied)
+    );
+    // Another UID learns nothing.
+    assert_eq!(
+        rt.renew_session(4242, open, presence(&e, 3)),
+        Err(Refusal::UnknownSession)
+    );
+    rt.verify_audit().unwrap();
+}
+
 // ---- restart -------------------------------------------------------------------------
 
 #[test]
@@ -561,13 +632,19 @@ fn an_unclean_restart_invalidates_active_and_inactive_sessions_for_good() {
             LocalState::Invalidated
         );
     }
-    // Confirming the reconcile revives nothing.
+    // Confirming the reconcile revives nothing. With no denial, a renewal
+    // answers that core holds no such session any more, and every use stays
+    // denied.
     rt.confirm_reconcile(RESPONDER).unwrap();
     for (id, n) in [(active, 1), (inactive, 2)] {
         e.advance(20);
         assert_eq!(
             rt.renew_session(APP, id, presence(&e, n)),
-            Err(Refusal::Denied)
+            Err(Refusal::UnknownSession)
+        );
+        assert_eq!(
+            rt.session_view(APP, id).unwrap().local,
+            LocalState::Invalidated
         );
         assert_eq!(rt.authorize_use(APP, id, live(&e, n)), Err(Refusal::Denied));
         assert_eq!(

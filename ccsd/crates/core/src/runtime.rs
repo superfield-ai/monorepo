@@ -2294,7 +2294,9 @@ impl Runtime {
     ///
     /// An expired, denied, invalidated or stale-policy session is refused, and
     /// its expiry is journaled on the way, so repeating the call, a restart or
-    /// a clock set back cannot revive it.
+    /// a clock set back cannot revive it. A denial answers `Denied`. A session
+    /// an unclean restart invalidated, with no denial, answers
+    /// `UnknownSession` (ADR 0035, item 11).
     pub fn renew_session(
         &self,
         uid: u32,
@@ -2324,6 +2326,8 @@ impl Inner {
         let weak = false;
         let now = if weak {
             g.now()?
+        } else if g.ended_by_restart(uid, &id) {
+            return g.refuse(uid, AuditAction::SessionRenew, id, Refusal::UnknownSession);
         } else {
             g.check_session(uid, &id, AuditAction::SessionRenew)?
         };
@@ -2407,10 +2411,7 @@ impl Runtime {
             _ => return Err(Refusal::UnknownSession),
         };
         let now = g.revoke_now();
-        let denied = g.is_denied(&Scope::Session(id))
-            || g.is_denied(&Scope::Lease(id))
-            || g.is_denied(&Scope::Principal(uid))
-            || g.is_denied(&Scope::Store);
+        let denied = g.denies_session(uid, &id);
         let local = match s.status {
             Status::Closed(CloseReason::Denied) => LocalState::Denied,
             Status::Closed(CloseReason::Invalidated) => LocalState::Invalidated,
@@ -2831,6 +2832,29 @@ impl Inner {
         self.denied.contains(scope)
     }
 
+    /// A denial covers the session `id` of `uid`: by its ID, its principal or
+    /// the store.
+    fn denies_session(&self, uid: u32, id: &[u8; 16]) -> bool {
+        self.is_denied(&Scope::Session(*id))
+            || self.is_denied(&Scope::Lease(*id))
+            || self.is_denied(&Scope::Principal(uid))
+            || self.is_denied(&Scope::Store)
+    }
+
+    /// `uid`'s session that an unclean restart closed and no denial covers.
+    /// Renewing it answers `UnknownSession`, so its binder tells it from a
+    /// revoked one and may bind a new session (ADR 0035, item 11). Every use
+    /// of it stays refused `Denied`. False while a reconcile is pending.
+    fn ended_by_restart(&self, uid: u32, id: &[u8; 16]) -> bool {
+        let invalidated = Status::Closed(CloseReason::Invalidated);
+        self.state == State::Normal
+            && self
+                .sessions
+                .get(id)
+                .is_some_and(|s| s.rec.uid == uid && s.status == invalidated)
+            && !self.denies_session(uid, id)
+    }
+
     /// The clock reading, refused if it is older than anything journaled.
     fn now(&self) -> Result<u64, Refusal> {
         let t = (self.cfg.clock)();
@@ -2913,10 +2937,7 @@ impl Inner {
         }
         let s = &self.sessions[id];
         let (status, expiry, sess_epoch) = (s.status, s.rec.expiry, s.rec.policy_epoch);
-        let denied = self.is_denied(&Scope::Session(*id))
-            || self.is_denied(&Scope::Lease(*id))
-            || self.is_denied(&Scope::Principal(uid))
-            || self.is_denied(&Scope::Store);
+        let denied = self.denies_session(uid, id);
         let cur_epoch = self.policy.as_ref().map(|p| p.policy_epoch);
         let why = if denied
             || matches!(
