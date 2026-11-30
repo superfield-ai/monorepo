@@ -25,13 +25,16 @@ pub const SCHEDULER_PRINCIPAL: &str = "melt-scheduler";
 pub const VOLUME_BYTES: u64 = 4 << 30;
 /// The inode budget of each volume a run registers.
 pub const VOLUME_INODES: u64 = 200_000;
+/// The provider op that reads a prepared job's record. The scheduler binds no CCSD session and never holds it.
+pub const ATTEST: &str = "attest";
 
 fn set(v: impl IntoIterator<Item = String>) -> BTreeSet<String> {
     v.into_iter().collect()
 }
 
 /// The deploy token's grant, derived from the spec: its deployment, every service and job (and the replica
-/// names of a scaled service), every image digest, endpoint and volume it names.
+/// names of a scaled service), every image digest, endpoint and volume it names, the broker volumes of its `database`
+/// entries included. A spec with a `scram_verifier` job adds [`ATTEST`]: `melt deploy` reads the job's prepared record before it binds the job's CCSD session.
 pub fn grant_for_spec(spec: &Value) -> Grant {
     let mut services = BTreeSet::new();
     let (mut images, mut endpoints, mut mounts) =
@@ -60,11 +63,19 @@ pub fn grant_for_spec(spec: &Value) -> Grant {
             if let Some(v) = w["lease_volume"]["volume"].as_str() {
                 mounts.insert(v.to_owned());
             }
+            // A broker `database` entry's volume is mounted read-only into its workload.
+            let one = w.get("database").into_iter();
+            for entry in one.chain(w["databases"].as_array().into_iter().flatten()) {
+                if let Some(v) = entry["volume"].as_str() {
+                    mounts.insert(v.to_owned());
+                }
+            }
         }
     }
     if spec.get("queue_api").is_some() {
         endpoints.insert("queue-api".into());
     }
+    let attests = section(spec, "jobs").any(|w| !w["scram_verifier"].is_null());
     let ops = [
         "capabilities",
         "status",
@@ -84,7 +95,10 @@ pub fn grant_for_spec(spec: &Value) -> Grant {
         "release_replica",
     ];
     Grant {
-        ops: set(ops.iter().map(|s| s.to_string())),
+        ops: set(ops
+            .iter()
+            .chain(attests.then_some(&ATTEST))
+            .map(|s| s.to_string())),
         deployments: set(spec["fastenv"]["deployment"].as_str().map(str::to_owned)),
         services,
         images,
@@ -269,8 +283,12 @@ fn controller(grant: &Grant, volumes: &[DevVolume], principal: &str) -> Controll
         .map(|v| v.name.clone())
         .collect();
     let ceiling = |n: u64| (!owned.is_empty()).then_some(n);
+    let mut ops = grant.ops.clone();
+    if principal != DEPLOY_PRINCIPAL {
+        ops.remove(ATTEST);
+    }
     ControllerGrant {
-        ops: grant.ops.clone(),
+        ops,
         deployments: grant.deployments.clone(),
         services: grant.services.clone(),
         images: grant.images.clone(),

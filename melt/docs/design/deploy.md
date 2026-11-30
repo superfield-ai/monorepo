@@ -450,6 +450,8 @@ Neither file holds a secret.
 
 Every step is a shipped command (feature `ccsd-ctl-imports-admin-password`). No password is a file at any step.
 
+This order is for the host that serves a release. On the dev path, `melt dev up`, `run` and `hold` do steps 1 to 4 themselves, on a new store at `<root>/ccsd/store` that the run's teardown removes ("The CCSD stage of a dev run").
+
 1. Start CCSD with a store, the operator as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`.
 2. Import the Postgres admin password with `ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator UID> --tier 1 --provider melt-pg`. The value is read once, from a prompt with echo off or from standard input, so a generator can pipe it in and nobody sees it.
 3. Apply the CCSD policy with `ccsd-ctl policy apply`: the workloads' UID may reach `/melt/db/postgres` and `/melt/db/app_rw` through a broker, the operator may reach `/melt/db/postgres` through a broker, and the operator may have a SCRAM verifier of `/melt/db/postgres` (delivery mode `scram-verifier`). The operator's rule on `/melt/db/postgres` is for the brokers and for the session `melt deploy` prepares for `initdb`. Both rules keep `destinations: ["127.0.0.1:5432"]`, so CCSD limits where the admin brokers may connect. The session of `initdb` names the `destination` of the job's `scram_verifier`. CCSD applies every rule that matches a request, so each `destinations` list that matches must hold that value. A session that names another is refused with `Policy(Destination)`. One that names none is refused with `Policy(MissingValue)`. `ccsd/crates/core/tests/scram_verifier_activation.rs` applies the guide's policy as written and prepares that session with melt's CCSD client.
@@ -1000,6 +1002,8 @@ Feature `melt-dev-run`. Code: `crates/melt-cli/src/dev_run.rs` (the commands) an
 | `melt dev up <spec> --root <dir> --relay <file>`           | Brings it up in `<dir>`, leaves it running under a supervisor process, prints `<dir>` on stdout, and exits 0                         |
 | `melt dev stop <root>`                                     | Ends a run `up` or `hold` started, and exits 0 once the root is gone and no process names it                                         |
 
+`run`, `hold` and `up` also take `--ccsd-policy <file>` ("The CCSD stage of a dev run").
+
 A runbook step must end with the deployment up ("Worker scaling"), so a step calls `up`. `run` tears down and `hold` blocks. Every line `melt dev` prints goes to stderr. Stdout holds the check's output, or the root alone.
 
 **Refusals.** Each is named, exits 2, and is made before anything exists, in this order:
@@ -1008,7 +1012,8 @@ A runbook step must end with the deployment up ("Worker scaling"), so a step cal
 2. `root:`. The runtime root holds a character that cannot be written into a spec, is longer than 77 bytes (the run binds sockets under it, the longest the profile run's `rp/reg-<8>/registry.sock`), or, for `up`, exists and is not empty. A `--root` that is a symlink or holds `..` is refused too. A trailing slash is dropped, so every process of the run names the root the same way. A run removes its root, so the root is the directory its name reads as.
 3. `provider:`. The spec does not name `provider: fastenv`, or it does not parse.
 4. `relay:`. The relay file does not read or load as a relay table, or an `egress` or `ingress` entry names an endpoint it does not declare: `relay: undeclared endpoint <name>`. An outside entry is looked up with its host in lowercase, the name the deploy sends. A root that leaves no room for a replica's lease socket, `<root>/volumes/data/<volume>/<replica>.sock` within 107 bytes, is then refused as `root: socket-path-too-long`.
-5. The throwaway server's own host checks (`fastenv::throwaway::check_host`): `launcher-lacks-features` and the other launcher refusals, `no-cgroup-delegation`, and `no-host-grant`.
+5. `ccsd`. The refusals of the CCSD stage, when the spec names a CCSD socket ("The CCSD stage of a dev run"). The `--ccsd-policy` mode is refused whatever the spec names.
+6. The throwaway server's own host checks (`fastenv::throwaway::check_host`): `launcher-lacks-features` and the other launcher refusals, `no-cgroup-delegation`, and `no-host-grant`.
 
 The launcher is the one `FASTENV_THROWAWAY_NS` names, else the installed `/usr/local/libexec/fastenv/fastenv-ns`, the path the host grant covers.
 
@@ -1019,12 +1024,14 @@ The launcher is the one `FASTENV_THROWAWAY_NS` names, else the installed `/usr/l
 **Bring-up**, in order:
 
 1. Record the `native-service` profile run with the run's launcher (`fastenv::conformance::native::record_with_launcher`, the code of `fastenv record-profile`), when a workload declares `native-service`. It takes minutes. A spec of `native-worker` workloads records none, because the server advertises that profile without a run.
-2. Start a private node registry, `melt registry serve` on a free loopback port, its store in the root.
-3. Start a throwaway fastenv server under the root, with its domain watchdog: the relay table, an image cache, the repositories each principal may pull (every repository of the spec's images, on the private registry), a volume registry, the worker ceiling of each scaled service, the profile evidence, and the controllers `melt-deploy` and `melt-scheduler`.
-4. Register every volume the spec names (the table below).
-5. Render the spec into the root as `dev.yaml`, and as `scheduler.yaml` with the scheduler's token file. `@ROOT@` is the runtime root. `fastenv.socket`, `fastenv.token_file` and `fastenv.registry` are the run's own, whatever the spec says. Each `lease_volume.volume_dir` is the data directory registered for its volume.
-6. Enroll this process as `melt-deploy` and run `melt deploy` in it.
-7. When a service sets `scale`, start `melt deploy scheduler` enrolled as `melt-scheduler`, its token renewed while it runs, and wait until it prints that every scaled service is wired. A scheduler that ends first, or is not ready within 120 seconds, fails the bring-up.
+2. When the spec names a CCSD socket, make CCSD's receipt key, `<root>/ccsd/receipt.key`, with `ccsd-ctl receipt-key create`.
+3. Start a private node registry, `melt registry serve` on a free loopback port, its store in the root.
+4. Start a throwaway fastenv server under the root, with its domain watchdog: the relay table, an image cache, the repositories each principal may pull (every repository of the spec's images, on the private registry), a volume registry, the worker ceiling of each scaled service, the profile evidence, the controllers `melt-deploy` and `melt-scheduler`, and, with a CCSD socket, the `ccsd` record: the receipt key's public half and the watcher principal `ccsd`.
+5. Register every volume the spec names (the table below).
+6. Render the spec into the root as `dev.yaml`, and as `scheduler.yaml` with the scheduler's token file. `@ROOT@` is the runtime root. `fastenv.socket`, `fastenv.token_file` and `fastenv.registry` are the run's own, whatever the spec says. Each `lease_volume.volume_dir` is the data directory registered for its volume.
+7. When the spec names a CCSD socket, run the CCSD stage ("The CCSD stage of a dev run").
+8. Enroll this process as `melt-deploy` and run `melt deploy` in it. The `pg_rotation` supervisors read the rendered `dev.yaml`.
+9. When a service sets `scale`, start `melt deploy scheduler` enrolled as `melt-scheduler`, its token renewed while it runs, and wait until it prints that every scaled service is wired. A scheduler that ends first, or is not ready within 120 seconds, fails the bring-up.
 
 **Volumes.** Each volume is registered once, with the scope `<deployment>/<workload>`, 4 GiB and 200,000 inodes. The first rule that names it gives its owner and workload. Services come before jobs.
 
@@ -1036,19 +1043,66 @@ The launcher is the one `FASTENV_THROWAWAY_NS` names, else the installed `/usr/l
 | A `database` or `databases` entry's `volume`  | `melt-deploy`    | yes              |
 | A `lease_volume.volume`                       | `melt-scheduler` | yes              |
 
-A volume any rule shares is shared. A volume that a scaled service and an unscaled workload both name has one owner, so one of the two is refused at attach. Both controllers carry the same grant (`dev_plan::grant_for_spec`), and each may register only the volumes it owns.
+A volume any rule shares is shared. A volume that a scaled service and an unscaled workload both name has one owner, so one of the two is refused at attach. Both controllers carry the same grant (`dev_plan::grant_for_spec`), and each may register only the volumes it owns. The grant mounts each volume a workload names, the volume of a broker `database` entry included. A spec with a `scram_verifier` job adds the op `attest` to the grant of `melt-deploy` alone: `melt deploy` reads the job's prepared record before it binds the job's CCSD session.
 
-**Teardown** runs when the check ends, on `SIGINT`, `SIGTERM` or `SIGHUP`, on `melt dev stop`, and on any failure, including a registry or scheduler that ends by failing. It runs `melt deploy stop` with a new deploy token, stops each process the run started, newest first, then drops the server, which kills its cgroup and removes it, and removes the root. It exits 1 and names each process of the run that is still alive: one it started, or one whose arguments name the root. A signal that arrives during the deploy is acted on when the deploy returns.
+**Teardown** runs when the check ends, on `SIGINT`, `SIGTERM` or `SIGHUP`, on `melt dev stop`, and on any failure, including a registry or scheduler that ends by failing. It runs `melt deploy stop` with a new deploy token, stops each process the run started, newest first (the check, the scheduler, the CCSD brokers and `ccsd`, the node registry), then drops the server, which kills its cgroup and removes it, and removes the root. It exits 1 and names each process of the run that is still alive: one it started, or one whose arguments name the root. A signal that arrives during the deploy is acted on when the deploy returns.
 
-**Signals.** A terminal's interrupt or hangup goes to every process of the foreground group. In a dev run that is `melt dev` and the check. The node registry, the scheduler, the server's domain watchdog and each job launcher run in process groups of their own, so the deployment still runs when `melt deploy stop` stops it.
+**Signals.** A terminal's interrupt or hangup goes to every process of the foreground group. In a dev run that is `melt dev` and the check. The node registry, the scheduler, `ccsd` and its brokers, the server's domain watchdog and each job launcher run in process groups of their own, so the deployment still runs when `melt deploy stop` stops it.
 
 **`up`.** The command makes the root and starts a supervisor in a session of its own, which does the bring-up and holds the run. The command relays the supervisor's log, `<root>/dev.log`, until the supervisor says the deployment is up, which is after the scheduler is ready. A failed bring-up tears down as above, and the command exits 1. A signal to the command is passed to the supervisor until it ends, and a run so ended is never reported up. The supervisor starts with those signals held until it catches them, so one that arrives while it starts tears the run down and leaves no root.
 
-Not part of a dev run: CCSD and its brokers (proposed plan feature `melt-dev-ccsd-setup`), a secret scan of the root (`melt-dev-leak-and-clean-check`), image builds, `melt init-host`, secret files, and the volumes of a native `snapshot` block. The spec's secret files and queue PKI exist before the run. A run takes a new or empty root, so they live outside it.
+Not part of a dev run: brokers for non-admin `database` entries, `melt init-host`, a secret scan of the root (`melt-dev-leak-and-clean-check`), image builds, secret files, and the volumes of a native `snapshot` block. The spec's secret files and queue PKI exist before the run. A run takes a new or empty root, so they live outside it.
 
 Tests: `crates/melt-cli/tests/dev_run.rs`. `plan_*` compare the plan of the committed typical profile with `tests/fixtures/native/typical-app.dev-plan.json`. `refused_*` run each refusal but `host-root`, which needs a root caller. The one for `no-cgroup-delegation` runs only on a host with no delegated cgroup, as the CI image is, and elsewhere prints `not run:`. `teardown_*` fail a bring-up under a stand-in fastenv-ns on a real throwaway server and need a delegated cgroup. `live_*` run `run`, `hold`, `up`, `stop` and a terminal's interrupt on the launcher `FASTENV_THROWAWAY_NS` names, with images the test builds. Without that variable or a delegated cgroup they print `not run:`. The CI lane runs the first two groups only (`ci/not-run-in-ci.tsv`).
 
 Observed tier (30 November 2026, developer host, advisory, never protected-runner proof): the four `live_*` tests passed with the installed `fastenv-ns`. Each recorded a `native-service` run (23 of 23 cases), deployed the typical app profile with test-built images, and left no root, cgroup or process. `run`, `hold` and `up` answered the api through the relay. After a `SIGINT` to the process group of a held run, `melt deploy stop` still stopped the api and Postgres. The queue API of the spec was not served, so the scheduler ran and started no replica.
+
+### The CCSD stage of a dev run
+
+Feature `melt-dev-ccsd-setup`. Code: `crates/melt-cli/src/dev_ccsd.rs`. `melt dev up`, `run` and `hold` set up the run's own CCSD from the spec, and every teardown removes it. The operator does none of steps 1 to 4 of "Operator order for a new host". The library entry is `dev_ccsd::setup(spec, root, uid, fastenv)`, whose guard tears the stage down when it drops. `uid` is the UID that runs `melt dev`: it is the CCSD administrator, the broker UID, the operator and every session principal of the run.
+
+**When it runs.** A spec that names no CCSD socket (no `scram_verifier`, no `pg_rotation`, no `ccsd_socket` in any `database` entry) gets nothing. Otherwise the stage runs after the server starts and before `melt deploy`.
+
+**Refusals.** Each exits 2 with its cause named, starts no `ccsd` and writes nothing under `<root>/ccsd`. In order:
+
+- `--ccsd-policy <file>` does not read as a JSON policy file, or its `mode` is anything but absent or `development`: `ccsd policy: mode "<value>" is refused; a dev run applies only a development policy (ccsd ADR 0012)`.
+- The spec's `runtime.root`, or a CCSD socket it names, is not under the run's root. A path that holds `..` or passes through a symlink under the root is not under it.
+- The spec names more than one CCSD socket.
+- No job has `scram_verifier` with a `destination`, or two such jobs name different `path`s or `destination`s.
+- A `pg_rotation` entry's `upstream` is not that destination.
+- A `database` entry has `credentials: ccsd-env-lower-security`.
+- The admin role is not one name: a `pg` health check's broker `user` and a `pg_rotation` entry's `admin.role` differ.
+- One admin endpoint is named for two databases, or an admin endpoint is not under the run's root.
+- `<root>/ccsd/store` exists already.
+- Another process answers on the CCSD socket.
+- `ccsd`, `ccsd-ctl` or `ccsd-pg-broker` is not on `PATH`.
+
+**Bring-up.** Each program runs with an empty environment, in a process group of its own.
+
+1. `ccsd --socket S --allow-uid UID --store <root>/ccsd/store --create-store --admin UID --pg-broker UID=melt-pg`, with `--rotation-provider melt-pg` when the spec has `pg_rotation` and `--fastenv <root>/ccsd/fastenv.json` when a server is given. Its log is `<root>/ccsd/ccsd.log`, and the store id is the one it prints.
+2. The policy of the table below, or the `--ccsd-policy` file with its `"STORE_ID"` replaced, is written to `<root>/ccsd/policy.json` and applied with `ccsd-ctl policy apply`. The file holds no secret.
+3. The admin password is made in memory (`melt_cred::policy::random_password`), sent over the socket (`vault_init`, then `vault_import` at the `scram_verifier` path, Tier 1, provider `melt-pg`) and zeroized. No file, argument or environment variable ever holds it. `pg_rotation` entries are provisioned by `melt deploy`, application role passwords by `melt init-host`, and no first administrator hash is imported.
+4. One admin broker per distinct admin endpoint: each `pg` health check `broker` (its `database`), each `pg_rotation` `admin` endpoint (the entry's `database`), and each `ccsd-broker` `database` entry of the admin role (its `name`). Each gets a session of `operator_session_bind` on the password's path for the destination, 60 seconds, scope `connect`, which the stage renews every 20 seconds. The session's image digest is that of the service with the `pg` health check, else of the `scram_verifier` job.
+5. With a server, `ccsd`'s watcher token (principal `ccsd`, bound to `ccsd`'s process, 3600 seconds) is issued in process (`ThrowawayServer::issue_watcher_token`) into the enrollment's token file, and the stage waits up to 30 seconds for `ccsd` to adopt it.
+6. The stage prints `ccsd ready store_id=<32 hex>` on stderr.
+
+A failure exits 1 and names the failed part: `ccsd start`, `policy apply`, `vault import`, `admin broker <socket>` or `watcher token`.
+
+**The policy.** Always `mode: development`, the store id, `policy_epoch: 1` and `roster_epoch: 1`. D is the `scram_verifier` destination and P its path. A is the admin role: the `user` of a `pg` health check with a `broker`, else a `pg_rotation` entry's `admin.role`, else `postgres`. Every rule is at Tier 1. The paths are disjoint, so no two authorize rules overlap. A rule whose fact is absent is not emitted.
+
+| Spec fact | Rule | Action | UID | Paths | Constraints |
+| --- | --- | --- | --- | --- | --- |
+| a job's `scram_verifier` | `melt-admin` | authorize | the run's | P | 60 s, `connect`, D, `ccsd-proxy` |
+| the same | `melt-db-bootstrap` | release | the run's | P | `scram-verifier` |
+| broker `database` entries whose role is not A and not rotated | `melt-db` | authorize | the run's | `/melt/db/<role>`, sorted, once each | 60 s, `connect`, D, `ccsd-proxy` |
+| each `pg_rotation` entry of role R | `melt-rotation-<R>` | authorize | `owner_uid` | `path`, `admin_path` | 60 s, `scope`, `upstream`, `ccsd-proxy` |
+| the same | `melt-rotate-<R>` | rotate | the run's | `path` | none |
+
+**Teardown** stops the renewals and the brokers, sends `ccsd` `SIGTERM`, waits up to 30 seconds for it to close its store (`ccsd: store closed cleanly`) and end, sends `SIGKILL` after that, and removes `<root>/ccsd`. It returns the processes still alive, which fail the run's teardown. A `melt dev` process that is killed takes `ccsd` and the admin brokers with it (parent death signals).
+
+**Limits.** The watcher token lives 3600 seconds, as the deploy token does, and neither is renewed, so a deploy against a run held longer than that is refused. A run does not notice that `ccsd` or a broker died while it holds. Production keeps the hand steps.
+
+Tests: `cargo test -p melt-cli --bin melt dev_ccsd::tests` runs the golden policies and the refusals with no process started, and the setup, the renewal past 60 seconds, the password scan with its defeat run and the teardown against the real `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and Postgres, with no server. `tests/dev_run.rs` holds `refused_a_team_ccsd_policy_and_a_ccsd_socket_outside_the_root`, the `plan_` checks of the grant, and `live_ccsd_up_and_stop`, which runs `melt dev up` and `stop` on a spec with `scram_verifier` and `pg_rotation` on the developer host, then a `--ccsd-policy` file the stage fails on. The CI lane does not run the live one. `crates/fastenv/tests/throwaway_server.rs` covers `issue_watcher_token`.
 
 ## Compose ramp, as implemented
 
