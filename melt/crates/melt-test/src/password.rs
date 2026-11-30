@@ -47,14 +47,29 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The forms of `password` [`scan`] looks for, each with its name.
 pub fn plaintext_forms(password: &str) -> Vec<(&'static str, String)> {
-    let b = password.as_bytes();
+    byte_forms(password.as_bytes())
+        .into_iter()
+        .map(|(name, form)| (name, String::from_utf8_lossy(&form).into_owned()))
+        .collect()
+}
+
+/// [`plaintext_forms`] of a secret that need not be text, as bytes. Bytes that are not UTF-8 have only their ASCII
+/// letters lowercased.
+pub fn byte_forms(secret: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let lowercase = match std::str::from_utf8(secret) {
+        Ok(text) => text.to_lowercase().into_bytes(),
+        Err(_) => secret.to_ascii_lowercase(),
+    };
     vec![
-        ("plaintext", password.to_string()),
-        ("lowercase", password.to_lowercase()),
-        ("hex", hex(b)),
-        ("base64", STANDARD.encode(b)),
-        ("base64 unpadded", STANDARD_NO_PAD.encode(b)),
-        ("base64url", URL_SAFE_NO_PAD.encode(b)),
+        ("plaintext", secret.to_vec()),
+        ("lowercase", lowercase),
+        ("hex", hex(secret).into_bytes()),
+        ("base64", STANDARD.encode(secret).into_bytes()),
+        (
+            "base64 unpadded",
+            STANDARD_NO_PAD.encode(secret).into_bytes(),
+        ),
+        ("base64url", URL_SAFE_NO_PAD.encode(secret).into_bytes()),
     ]
 }
 
@@ -136,6 +151,21 @@ mod tests {
         assert!(scan(&hex(pw.as_bytes()).to_uppercase(), pw).contains(&"hex"));
         assert!(scan(&STANDARD.encode(pw), pw).contains(&"base64"));
         assert!(scan(&URL_SAFE_NO_PAD.encode(pw), pw).contains(&"base64url"));
+    }
+
+    #[test]
+    fn a_secret_that_is_not_text_has_every_encoded_form() {
+        let secret = [0xff, b'A', 0x00, b'b', 0xfe];
+        let forms = byte_forms(&secret);
+        assert_eq!(forms[0], ("plaintext", secret.to_vec()));
+        assert_eq!(forms[1].1, [0xff, b'a', 0x00, b'b', 0xfe]);
+        assert_eq!(forms[2].1, b"ff410062fe".to_vec());
+        assert_eq!(forms[3].1, STANDARD.encode(secret).into_bytes());
+        let text: Vec<_> = plaintext_forms("PassWord-1")
+            .into_iter()
+            .map(|(name, form)| (name, form.into_bytes()))
+            .collect();
+        assert_eq!(text, byte_forms(b"PassWord-1"));
     }
 
     #[test]

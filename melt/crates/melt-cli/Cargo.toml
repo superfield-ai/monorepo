@@ -80,6 +80,11 @@ serde = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 getrandom = "0.4.3"
 libc = "0.2"
+# `melt dev scan` searches files for every form of every secret value in one pass (`src/dev_leak.rs`), and
+# `melt dev private-keys` matches the PEM and DER key patterns. Matching is bought, never written ("Buy versus
+# build", step 5); both crates are already locked.
+aho-corasick = "1"
+regex = "1"
 
 
 [dev-dependencies]
