@@ -2,18 +2,20 @@
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`.
 //!
-//! `plan_*` and `refused_*` run everywhere, the CI lane included: the plan is pure, and every refusal is made before
-//! the host is asked for a cgroup. `teardown_*` fails a deploy under a stand-in fastenv-ns that this test builds, so
-//! a real throwaway server starts and is torn down. It needs a delegated cgroup v2 subtree. `live_*` is the real
-//! thing: the shipped `melt`, the launcher `FASTENV_THROWAWAY_NS` names, the recorded `native-service` run, images this
-//! test builds with `melt image build`, and the typical app profile. Where a prerequisite is missing, a test prints
-//! `not run:` and returns, which is no evidence. Both groups are named in `ci/not-run-in-ci.tsv`. Advisory
-//! developer-host evidence, never protected-runner proof.
+//! `plan_*` and `refused_*` run everywhere, the CI lane included: the plan is pure, and every refusal but the cgroup
+//! one is made before the host is asked for a cgroup. The refusal of a host with no delegated cgroup runs only on such
+//! a host, as the CI image is. `teardown_*` fails a bring-up under a stand-in fastenv-ns that this test builds, so a
+//! real throwaway server starts and is torn down. It needs a delegated cgroup v2 subtree. `live_*` is the real thing:
+//! the shipped `melt`, the launcher `FASTENV_THROWAWAY_NS` names, the recorded `native-service` run, images this test
+//! builds with `melt image build`, and the typical app profile. Where a prerequisite is missing, a test prints
+//! `not run:` and returns, which is no evidence. `teardown_*` and `live_*` are named in `ci/not-run-in-ci.tsv`.
+//! Advisory developer-host evidence, never protected-runner proof.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -252,6 +254,13 @@ fn bounded(cmd: &mut Command, within: Duration) -> Ran {
     }
 }
 
+/// Send `signal` to a process, or to a process group when `pid` is negative.
+fn signal(pid: libc::pid_t, signal: libc::c_int) {
+    assert!(!(-1..=1).contains(&pid), "never every process");
+    // SAFETY: kill takes the pid or group of a child this test holds.
+    unsafe { libc::kill(pid, signal) };
+}
+
 /// The processes whose arguments name `needle`, as `pgrep -f` lists them.
 fn pgrep(needle: &Path) -> String {
     let out = Command::new("pgrep")
@@ -435,6 +444,68 @@ fn refused_an_up_root_that_holds_something_and_leaves_it() {
     }
 }
 
+#[test]
+fn refused_an_up_root_that_is_a_symlink_or_climbs() {
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let target = home.0.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = home.0.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (link, home_text) = (link.display().to_string(), home.0.display().to_string());
+    for (root, why) in [
+        (link.clone(), "is a symlink"),
+        // A trailing slash or `.` would follow the link.
+        (format!("{link}/"), "is a symlink"),
+        (format!("{link}/."), "is a symlink"),
+        // `absent/..` reads as nothing there and names the directory that holds everything else.
+        (format!("{home_text}/absent/.."), "holds `..`"),
+    ] {
+        let ran = bounded(
+            melt()
+                .args(["dev", "up"])
+                .arg(&spec)
+                .arg("--relay")
+                .arg(&relay)
+                .arg("--root")
+                .arg(&root)
+                .env("HOME", &home.0)
+                // No launcher: a root let through is refused next, and nothing runs.
+                .env("FASTENV_THROWAWAY_NS", home.0.join("no-launcher")),
+            Duration::from_secs(60),
+        );
+        assert_eq!(ran.status.code(), Some(2), "{root}: {ran:?}");
+        assert!(
+            ran.stderr.starts_with("error: root: ") && ran.stderr.contains(why),
+            "{root}: {ran:?}"
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(entries(&target).is_empty(), "{root} wrote through the link");
+        assert!(!home.0.join("absent").exists(), "{root} made a directory");
+        assert!(spec.is_file(), "{root} removed the directory above");
+    }
+}
+
+/// The cgroup refusal, which only a host with no delegation can show: the CI image reads `0::/`.
+#[test]
+fn refused_a_host_with_no_delegated_cgroup() {
+    if delegated().is_some() {
+        // The process's own stderr, which libtest does not capture.
+        let _ = writeln!(
+            std::io::stderr(),
+            "not run: dev_run::refused_a_host_with_no_delegated_cgroup: needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image"
+        );
+        return;
+    }
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    // It passes the launcher checks, so the cgroup check is the one that refuses.
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    refused(&home, &spec, &relay, &launcher, &["(no-cgroup-delegation)"]);
+}
+
 // ---- teardown under a stand-in launcher ---------------------------------------------------------
 
 /// The cgroup subtree delegated to this uid, when the host has one.
@@ -489,11 +560,29 @@ fn static_binary(dir: &Path, name: &str, source: &str) -> PathBuf {
     bin
 }
 
-/// A fastenv-ns that lists the required features and says its probe passed, and starts nothing.
+/// A fastenv-ns that lists the installed launcher's features and says its probe passed, and starts nothing.
 const STAND_IN: &str = r#"
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("features") => println!("barrier relay pinned-root"),
+        Some("features") => println!(
+            "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env \
+             relay-probe-reuse relay-datagram-ingress relay-pair-reuse"
+        ),
+        Some("probe") => println!("ok"),
+        _ => std::process::exit(2),
+    }
+}
+"#;
+
+/// [`STAND_IN`] answering `features` after two seconds, so a signal reaches `melt dev up`'s supervisor while it
+/// still makes its refusals.
+const SLOW_STAND_IN: &str = r#"
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("features") => {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            println!("barrier relay pinned-root");
+        }
         Some("probe") => println!("ok"),
         _ => std::process::exit(2),
     }
@@ -536,6 +625,8 @@ fn assert_torn_down_in_order(stderr: &str, root: &Path) {
         "dev: deploying ",
         "dev: error: ",
         "dev: tearing down",
+        // `melt deploy stop` ran, while the server still did.
+        "dev: no process of the spec runs",
         "dev: stopped the node registry (pid ",
         "dev: stopped the fastenv server",
         "dev: removed ",
@@ -624,6 +715,204 @@ fn teardown_up_whose_deploy_fails_leaves_no_root_cgroup_or_supervisor() {
         !Path::new(&format!("/proc/{supervisor}")).exists(),
         "the supervisor {supervisor} remains"
     );
+}
+
+/// A spec whose deploy succeeds with no job to launch, and whose scheduler cannot start: its worker CA key is not a
+/// key. `@HOST@` is the directory of the queue PKI, `@IMAGE@` and `@LAYOUT@` the built image.
+const UNREADY: &str = r#"release: r1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: unready}
+queue_api: {address: "127.0.0.1:9", server_name: api.internal, tenant: unready,
+            ca_file: "@HOST@/ca.pem", cert_file: "@HOST@/ctl.pem", key_file: "@HOST@/ctl.key",
+            worker_ca_file: "@HOST@/ca.pem", worker_ca_key_file: "@HOST@/not-a-key"}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+services:
+  - name: worker
+    image: registry.example/app:1@@IMAGE@
+    layout: @LAYOUT@
+    entrypoint: [/app/app]
+    profile: native-worker
+    egress: [queue-api]
+    scale: {max: 1}
+    lease_volume: {volume: lease, volume_dir: "@ROOT@/lease", path: /srv/melt-lease}
+    limits: {memory_mb: 64, pids: 16, cpu_millis: 500, disk_mb: 64}
+"#;
+
+const UNREADY_RELAY: &str = r#"[{"name": "queue-api", "class": "queue", "listen_port": 7443,
+    "to": {"kind": "addr", "addr": "127.0.0.1", "port": 9}, "slots": 1, "max_buffer_bytes": 4096}]"#;
+
+#[test]
+fn teardown_up_whose_scheduler_cannot_start_exits_1_and_leaves_nothing() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    queue_pki(&home.0);
+    home.write("not-a-key", "not a key");
+    let spec = |image: &str, layout: &Path| {
+        UNREADY
+            .replace("@HOST@", &home.0.display().to_string())
+            .replace("@IMAGE@", image)
+            .replace("@LAYOUT@", &layout.display().to_string())
+    };
+    let layout = home.0.join("layout");
+    // The spec the image points are read from: it parses with stand-ins for the run's root, registry and digest.
+    let draft = spec(
+        "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        &layout,
+    );
+    let draft = swap(&draft, "@ROOT@", "/srv/run");
+    let draft = swap(
+        &draft,
+        "deployment: unready}",
+        "deployment: unready, registry: 'http://127.0.0.1:1'}",
+    );
+    let draft = home.write("draft.yaml", &draft);
+    let built = bounded(
+        melt()
+            .args(["image", "build", "--binary"])
+            .arg(&launcher)
+            .arg("--out")
+            .arg(&layout)
+            .arg("--points-from")
+            .arg(&draft)
+            .args(["--repository", "registry.example/app"]),
+        Duration::from_secs(300),
+    );
+    assert!(built.status.success(), "{built:?}");
+    // `melt image build` names the binary after its file.
+    let text =
+        spec(after(&built.stdout, "digest: "), &layout).replace("[/app/app]", "[/app/stand-in-ns]");
+    let spec = home.write("unready.yaml", &text);
+    let relay = home.write("relay.json", UNREADY_RELAY);
+    let root = home.0.join("up-root");
+    let ran = bounded(
+        melt()
+            .args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(&root)
+            .arg("--relay")
+            .arg(&relay)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", &launcher),
+        Duration::from_secs(300),
+    );
+    // Stopped first, so a run that wrongly reports up is not left behind.
+    let reported_up = ran.status.success();
+    if reported_up {
+        bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    }
+    assert!(!reported_up, "up reported a deployment up: {ran:?}");
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert_eq!(ran.stdout, "", "no root is printed");
+    let order = [
+        // The deploy succeeded: it left the scaled service to the scheduler.
+        "dev: worker: scaled, its replicas are kept",
+        "dev: started the scheduler (pid ",
+        "dev: error: the scheduler ended before it was ready",
+        "dev: tearing down",
+        "dev: stopped the scheduler (pid ",
+        "dev: stopped the fastenv server",
+        "dev: removed ",
+    ]
+    .map(|start| line_at(&ran.stderr, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert!(!ran.stderr.contains("dev: up."), "{ran:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes of the run remain");
+}
+
+#[test]
+fn teardown_an_interrupt_while_the_supervisor_starts_leaves_no_root() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let spec = home.write("failing.yaml", FAILING);
+    let relay = home.write("relay.json", FAILING_RELAY);
+    let launcher = static_binary(&home.0, "slow-ns", SLOW_STAND_IN);
+    let root = home.0.join("up-root");
+    let mut up = melt()
+        .args(["dev", "up"])
+        .arg(&spec)
+        .arg("--root")
+        .arg(&root)
+        .arg("--relay")
+        .arg(&relay)
+        .env("HOME", &home.0)
+        .env("FASTENV_THROWAWAY_NS", &launcher)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let errors = drain(up.stderr.take().unwrap());
+    let out = drain(up.stdout.take().unwrap());
+    // `up` makes the log as it starts the supervisor, which then asks the launcher for its features.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !root.join("dev.log").exists() && up.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "no supervisor started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    signal(up.id() as libc::pid_t, libc::SIGTERM);
+    let status = wait_within(&mut up, Duration::from_secs(300), "melt dev up");
+    let (stdout, stderr) = (out.join().unwrap(), errors.join().unwrap());
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(stdout, "", "no root is printed");
+    assert!(!root.exists(), "{} remains:\n{stderr}", root.display());
+    line_at(&stderr, "dev: error: interrupted by signal 15");
+    assert!(!stderr.contains("dev: deploying "), "{stderr}");
+    assert_eq!(pgrep(&root), "", "processes of the run remain");
+}
+
+#[test]
+fn teardown_reports_a_process_that_names_a_root_given_with_a_trailing_slash_and_leaves_it() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let spec = home.write("failing.yaml", FAILING);
+    let relay = home.write("relay.json", FAILING_RELAY);
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    let root = home.0.join("up-root");
+    // Not a process of the run: a shell whose arguments name a file under the root. The `true` keeps the shell
+    // from becoming `sleep`.
+    let mut bystander = Command::new("/bin/sh")
+        .args(["-c", "sleep 600; true"])
+        .arg(root.join("bystander"))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let ran = bounded(
+        melt()
+            .args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(format!("{}/", root.display()))
+            .arg("--relay")
+            .arg(&relay)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", &launcher),
+        Duration::from_secs(300),
+    );
+    let left_running = bystander.try_wait().unwrap().is_none();
+    signal(-(bystander.id() as libc::pid_t), libc::SIGKILL);
+    let _ = bystander.wait();
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    line_at(
+        &ran.stderr,
+        &format!("dev: runtime root {}", root.display()),
+    );
+    assert!(!ran.stderr.contains("up-root/\n"), "{ran:?}");
+    line_at(
+        &ran.stderr,
+        &format!("dev: error: process {} is still alive: ", bystander.id()),
+    );
+    assert!(left_running, "a process the run did not start was ended");
+    assert!(!root.exists(), "{} remains", root.display());
 }
 
 // ---- the live runs ------------------------------------------------------------------------------
@@ -882,17 +1171,17 @@ impl App {
     }
 }
 
-/// Whether this host runs the live tests: the launcher is named and a cgroup is delegated. A named launcher on a host
-/// without the delegation fails the test.
+/// Whether this host runs the live tests: the launcher is named and a cgroup is delegated. Elsewhere the test prints
+/// `not run:` with what is missing. With both present it runs, and anything that goes wrong fails it.
 fn live() -> bool {
     if std::env::var_os("FASTENV_THROWAWAY_NS").is_none() {
         not_run("FASTENV_THROWAWAY_NS naming a fastenv-ns the host grants, and a delegated cgroup");
         return false;
     }
-    assert!(
-        delegated().is_some(),
-        "FASTENV_THROWAWAY_NS is set, yet no cgroup v2 subtree is delegated to this uid"
-    );
+    if delegated().is_none() {
+        not_run("a cgroup v2 subtree delegated to this uid");
+        return false;
+    }
     true
 }
 
@@ -935,6 +1224,8 @@ fn live_run_exits_with_the_checks_code_after_the_api_answers_and_leaves_nothing(
     let order = [
         "dev: the check ended",
         "dev: tearing down",
+        // `melt deploy stop` ended the api while it still ran, before any process of the run was ended.
+        "dev: api: stopped ",
         "dev: stopped the check",
         "dev: stopped the scheduler",
         "dev: stopped the node registry",
@@ -946,6 +1237,48 @@ fn live_run_exits_with_the_checks_code_after_the_api_answers_and_leaves_nothing(
     drop(app.dir);
 }
 
+/// A `melt dev hold` of the app that has printed its root, in a process group of its own.
+struct Held {
+    child: std::process::Child,
+    errors: std::thread::JoinHandle<String>,
+    root: PathBuf,
+}
+
+impl Held {
+    fn start(app: &App) -> Held {
+        let mut child = app
+            .dev("hold")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let errors = drain(child.stderr.take().unwrap());
+        let out = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = BufReader::new(out);
+            let mut line = String::new();
+            let _ = out.read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let Ok(line) = rx.recv_timeout(LIVE_BOUND) else {
+            wait_within(&mut child, Duration::ZERO, "melt dev hold without a root");
+            unreachable!();
+        };
+        if !line.ends_with('\n') {
+            let status = wait_within(&mut child, LIVE_BOUND, "melt dev hold");
+            panic!("melt dev hold ended {status}: {}", errors.join().unwrap());
+        }
+        Held {
+            child,
+            errors,
+            root: PathBuf::from(line.trim_end()),
+        }
+    }
+}
+
 #[test]
 fn live_hold_prints_the_root_and_stop_ends_it() {
     if !live() {
@@ -953,47 +1286,95 @@ fn live_hold_prints_the_root_and_stop_ends_it() {
     }
     let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
     let app = App::build();
-    let mut hold = app
-        .dev("hold")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = hold.id();
-    let errors = drain(hold.stderr.take().unwrap());
-    let out = hold.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = BufReader::new(out);
-        let mut line = String::new();
-        let _ = out.read_line(&mut line);
-        let _ = tx.send(line);
-    });
-    let Ok(line) = rx.recv_timeout(LIVE_BOUND) else {
-        wait_within(&mut hold, Duration::ZERO, "melt dev hold without a root");
-        unreachable!();
-    };
-    if !line.ends_with('\n') {
-        let status = wait_within(&mut hold, LIVE_BOUND, "melt dev hold");
-        panic!("melt dev hold ended {status}: {}", errors.join().unwrap());
-    }
-    let root = PathBuf::from(line.trim_end());
+    let mut hold = Held::start(&app);
+    let (pid, root) = (hold.child.id(), hold.root.clone());
     let held = root.is_dir();
     let answered = app.api_answers();
-    let running = hold.try_wait().unwrap();
+    let running = hold.child.try_wait().unwrap();
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
-    let status = wait_within(&mut hold, LIVE_BOUND, "melt dev hold after the stop");
-    let stderr = errors.join().unwrap();
+    let status = wait_within(&mut hold.child, LIVE_BOUND, "melt dev hold after the stop");
+    let stderr = hold.errors.join().unwrap();
     println!("{stderr}\n{}", stopped.stderr);
     assert!(held && answered, "held {held}, answered {answered}");
     assert_eq!(running, None, "hold ended before the stop");
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert_deployed(&stderr);
+    line_at(&stderr, "dev: api: stopped ");
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(pgrep(&root), "", "processes name the root");
     assert_eq!(cgroups_of(&pid.to_string()), Vec::<String>::new());
+}
+
+/// Every live process with the process group and parent `/proc/<pid>/stat` names: `(pid, parent, group)`.
+fn processes() -> Vec<(u32, u32, u32)> {
+    entries(Path::new("/proc"))
+        .into_iter()
+        .filter_map(|name| name.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // After the command name: state, parent, process group.
+            let mut after = stat.rsplit_once(')')?.1.split_whitespace();
+            if after.next()? == "Z" {
+                return None;
+            }
+            Some((
+                pid,
+                after.next()?.parse().ok()?,
+                after.next()?.parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn live_a_terminal_interrupt_reaches_the_run_alone_and_the_deployment_is_stopped() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let app = App::build();
+    let mut hold = Held::start(&app);
+    let (group, root) = (hold.child.id(), hold.root.clone());
+    // What runs below the run, and what a terminal's signal to the run's group would reach.
+    let all = processes();
+    let mut below = BTreeSet::from([group]);
+    loop {
+        let found: Vec<u32> = all
+            .iter()
+            .filter(|p| below.contains(&p.1) && !below.contains(&p.0))
+            .map(|p| p.0)
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        below.extend(found);
+    }
+    let reached: Vec<u32> = all.iter().filter(|p| p.2 == group).map(|p| p.0).collect();
+    // What Ctrl-C does: the signal goes to every process of the foreground group.
+    signal(-(group as libc::pid_t), libc::SIGINT);
+    let status = wait_within(&mut hold.child, LIVE_BOUND, "melt dev hold after Ctrl-C");
+    let stderr = hold.errors.join().unwrap();
+    println!("{stderr}");
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    // The deployment still ran when it was stopped.
+    let order = [
+        "dev: tearing down",
+        "dev: api: stopped ",
+        "dev: postgres: stopped ",
+        "dev: no process of the spec runs",
+        "dev: stopped the scheduler",
+        "dev: stopped the fastenv server",
+    ]
+    .map(|start| line_at(&stderr, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert!(!stderr.contains("could not stop"), "{stderr}");
+    // The registry, the scheduler, the watchdog and the jobs ran below it, each outside its group.
+    assert!(below.len() > 5, "{below:?}");
+    assert_eq!(reached, [group], "processes a terminal's signal reaches");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(cgroups_of(&group.to_string()), Vec::<String>::new());
 }
 
 #[test]

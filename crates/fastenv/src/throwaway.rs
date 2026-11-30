@@ -37,6 +37,10 @@
 //! [`ThrowawayServer::start_watchdog`] starts the next generation. The watchdog ends itself when the
 //! process that started it is gone, so it never outlives the server's own process.
 //!
+//! Signals. The watchdog and each job launcher run in a process group of their own, so a terminal's
+//! interrupt or hangup reaches only the process that serves. It decides what ends, and its death ends
+//! the watchdog and every job.
+//!
 //! Authority. The server enrolls nobody by itself. [`ThrowawayServer::enroll_self`] enrolls this process
 //! as a host controller, and [`ThrowawayServer::spawn_enrolled`] starts a command held behind `/bin/sh`
 //! until its process is enrolled and its token written, so the command's own pid is the pinned peer.
@@ -709,7 +713,10 @@ impl ThrowawayServer {
                     .map_err(|e| Refusal::ProfileEvidence(e.to_string()))?,
             ),
         };
-        let ns: Arc<dyn HoldLauncher> = Arc::new(crate::wire_serve::launcher_for(&cfg));
+        let mut launcher = crate::wire_serve::launcher_for(&cfg);
+        // This process is the caller's: its terminal's signals must not end a job the caller still stops.
+        launcher.own_process_group = true;
+        let ns: Arc<dyn HoldLauncher> = Arc::new(launcher);
         let ns = match &hooks.wrap_launcher {
             Some(wrap) => wrap(ns),
             None => ns,
@@ -831,6 +838,8 @@ impl ThrowawayServer {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
+            // A terminal's signal to the caller's group does not end it: it ends with the caller.
+            .process_group(0)
             .spawn()
             .map_err(|e| Refusal::Watchdog(format!("spawn the watchdog: {e}")))?;
         let pid = child.id();

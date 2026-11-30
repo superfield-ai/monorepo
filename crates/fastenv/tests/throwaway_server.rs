@@ -145,6 +145,18 @@ fn throwaway_refuses_a_socket_path_too_long_for_a_unix_address() {
     assert_eq!(err.name(), "socket-path-too-long");
 }
 
+/// The process group of `pid`, from `/proc/<pid>/stat`.
+fn process_group(pid: u32) -> u32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("a live process");
+    let after = stat.rsplit_once(')').expect("a command name").1;
+    // After the name: state, parent, process group.
+    after
+        .split_whitespace()
+        .nth(2)
+        .and_then(|g| g.parse().ok())
+        .expect("a process group")
+}
+
 #[test]
 fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() {
     // A unix socket path is short, so the live root goes under FASTENV_THROWAWAY_PARENT or $HOME/tmp/ft.
@@ -163,6 +175,10 @@ fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() 
     let (root, cgroup) = (server.root().to_path_buf(), server.cgroup().to_path_buf());
     assert!(server.socket().exists());
     assert!(cgroup.exists());
+    // A terminal's interrupt goes to this process's group. The watchdog is not in it.
+    let watchdog = server.watchdog_pid().expect("a watchdog");
+    assert_eq!(process_group(watchdog), watchdog);
+    assert_ne!(process_group(watchdog), process_group(std::process::id()));
     let grant = Grant {
         ops: ["capabilities".to_string()].into_iter().collect(),
         ..Grant::default()

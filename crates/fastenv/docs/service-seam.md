@@ -1455,6 +1455,10 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   bound into a writable volume and asserts the report (`tests/native_limits.rs`, grant tier).
 - The domain watchdog. The server starts and holds its own as a separate process, so a timed job is admitted
   ("Starting the domain watchdog").
+- Signals (feature `melt-dev-run`). The watchdog and each job launcher (`NsHold::own_process_group`, off for
+  `fastenv serve`) start in a process group of their own, so a terminal's interrupt or hangup reaches only the
+  process that serves. A caller that stops its deployment on a signal still finds it running. The watchdog still ends
+  when that process is gone, and each job with it (`PR_SET_PDEATHSIG`).
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.

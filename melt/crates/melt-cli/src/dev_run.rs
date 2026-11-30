@@ -8,7 +8,8 @@
 //! with its domain watchdog, the controllers `melt-deploy` and `melt-scheduler`, the volumes of the spec, the deploy
 //! and the scheduler. What it derives from the spec is [`crate::dev_plan`]. Every refusal is made before anything
 //! exists. Teardown stops the deployment, then every process the run started, newest first, then the server, and
-//! removes the root.
+//! removes the root. A terminal's signals reach this process and the check alone: the registry, the scheduler and
+//! the server's watchdog and jobs run in process groups of their own, so the deployment still runs when it is stopped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,7 +17,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
@@ -33,6 +34,7 @@ use crate::deploy::{self, Spec};
 use crate::dev_plan::{
     self, DevPlan, DEPLOY_PRINCIPAL, SCHEDULER_PRINCIPAL, VOLUME_BYTES, VOLUME_INODES,
 };
+use crate::scheduler_wiring::READY_LINE;
 
 const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> -- CHECK... | melt dev hold <spec.yaml> --relay <file> | melt dev up <spec.yaml> --root <dir> --relay <file> | melt dev stop <root>";
 
@@ -49,6 +51,10 @@ const TOKEN_TTL: Duration = Duration::from_secs(3600);
 const END_GRACE: Duration = Duration::from_secs(15);
 /// How long the node registry may take to listen.
 const LISTEN_WAIT: Duration = Duration::from_secs(30);
+/// How long the scheduler may take to wire its services.
+const SCHEDULER_WAIT: Duration = Duration::from_secs(120);
+/// How often `melt dev up` passes its signal on to a supervisor that has not ended.
+const FORWARD_EVERY: Duration = Duration::from_secs(1);
 /// How long processes of a torn down run may take to leave the process table.
 const GONE_WAIT: Duration = Duration::from_secs(5);
 /// How long `melt dev stop` waits for the run's process to end.
@@ -62,9 +68,30 @@ extern "C" fn on_signal(signal: libc::c_int) {
     SIGNAL.store(signal, Ordering::SeqCst);
 }
 
-/// Record an interrupt, a termination or a hangup instead of dying, so the run is torn down.
+/// The signals that end a run: an interrupt, a termination and a hangup.
+const ENDING: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Hold (`SIG_BLOCK`) or let through (`SIG_UNBLOCK`) the ending signals on this thread. A held signal waits, across
+/// an exec too. It is async-signal-safe.
+fn mask_signals(how: libc::c_int) -> io::Result<()> {
+    // SAFETY: a zeroed set, filled by sigemptyset and sigaddset before pthread_sigmask reads it.
+    let error = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in ENDING {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(how, &set, std::ptr::null_mut())
+    };
+    match error {
+        0 => Ok(()),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
+}
+
+/// Record an ending signal instead of dying, so the run is torn down.
 fn catch_signals() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+    for signal in ENDING {
         // SAFETY: a zeroed sigaction with a handler that only stores into an atomic.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -173,6 +200,14 @@ pub fn cli(args: &[String]) -> ExitCode {
         Some("stop") if args.len() == 2 => return stop(Path::new(&args[1])),
         _ => return refused(USAGE),
     };
+    // `up` starts its supervisor with the ending signals held, so one sent while the supervisor starts is not
+    // lost and does not kill it with the root half made. It is caught first, then let through.
+    if mode == Mode::Supervise {
+        catch_signals();
+        if let Err(e) = mask_signals(libc::SIG_UNBLOCK) {
+            return refused(&format!("signals: {e}"));
+        }
+    }
     let args = match parse_args(mode, &args[1..]) {
         Ok(a) => a,
         Err(e) => return refused(&e),
@@ -203,9 +238,7 @@ fn refused(why: &str) -> ExitCode {
 /// The runtime root of the run: `--root`, else a new name under `$HOME/tmp`. Nothing is made.
 fn runtime_root(args: &Args) -> Result<PathBuf, String> {
     let root = match &args.root {
-        Some(dir) => {
-            std::path::absolute(dir).map_err(|e| format!("root: {}: {e}", dir.display()))?
-        }
+        Some(dir) => named_root(dir)?,
         None => {
             let home = std::env::var_os("HOME").ok_or("root: HOME is not set")?;
             let mut tag = [0u8; 4];
@@ -247,6 +280,28 @@ fn runtime_root(args: &Args) -> Result<PathBuf, String> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("root: {}: {e}", root.display())),
         }
+    }
+    Ok(root)
+}
+
+/// The directory `--root` names, absolute and with no trailing slash, so every process of the run names it the same
+/// way. Teardown removes it, so it must be the directory it reads as: not a symlink to another, and no `..`.
+fn named_root(dir: &Path) -> Result<PathBuf, String> {
+    let root: PathBuf = std::path::absolute(dir)
+        .map_err(|e| format!("root: {}: {e}", dir.display()))?
+        .components()
+        .collect();
+    if root.components().any(|c| c == Component::ParentDir) {
+        return Err(format!(
+            "root: {} holds `..`, and a dev run removes the directory it names",
+            root.display()
+        ));
+    }
+    if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "root: {} is a symlink, and a dev run removes its root",
+            root.display()
+        ));
     }
     Ok(root)
 }
@@ -424,6 +479,7 @@ impl Dev {
     }
 
     fn bring_up(&mut self) -> Result<(), String> {
+        interrupted()?;
         let root = self.root.clone();
         let secrets = root.join("secrets").join("fastenv");
         let volumes = root.join("volumes");
@@ -632,11 +688,33 @@ impl Dev {
             .map_err(|e| e.to_string())?;
         let out = child.stdout.take();
         let err = child.stderr.take();
-        copy_into(out, &log);
         copy_into(err, &log);
         say(format_args!("started the scheduler (pid {})", child.id()));
-        self.scheduler = Some((child, renewal));
-        Ok(())
+        let (child, _) = self.scheduler.insert((child, renewal));
+        let ready = watch_for(out, &log, READY_LINE);
+        let deadline = Instant::now() + SCHEDULER_WAIT;
+        loop {
+            match ready.recv_timeout(POLL) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Its output closed without the line: it is ending.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+            }
+            if let Some(status) = ended(child) {
+                return Err(format!(
+                    "the scheduler ended before it was ready ({status}): {}",
+                    tail(&self.root.join("scheduler.log"))
+                ));
+            }
+            interrupted()?;
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "the scheduler was not ready within {} s: {}",
+                    SCHEDULER_WAIT.as_secs(),
+                    tail(&self.root.join("scheduler.log"))
+                ));
+            }
+        }
     }
 
     /// Why the run can no longer stand: a process it holds ended by failing. A scheduler that exited 0 was asked
@@ -826,18 +904,21 @@ fn start_supervisor(args: &Args, root: &Path) -> Result<bool, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(write);
-    // SAFETY: setsid is async-signal-safe. The supervisor outlives this process and its terminal.
+    // SAFETY: setsid and pthread_sigmask are async-signal-safe. The supervisor outlives this process and its
+    // terminal, and starts with the ending signals held.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
+            mask_signals(libc::SIG_BLOCK)
         });
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("start the supervisor: {e}"))?;
+    let signals = |e: io::Error| format!("signals: {e}");
+    mask_signals(libc::SIG_BLOCK).map_err(signals)?;
+    let spawned = cmd.spawn();
+    mask_signals(libc::SIG_UNBLOCK).map_err(signals)?;
+    let mut child = spawned.map_err(|e| format!("start the supervisor: {e}"))?;
     let out = child.stdout.take().ok_or("the supervisor has no stdout")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -849,11 +930,12 @@ fn start_supervisor(args: &Args, root: &Path) -> Result<bool, String> {
     let mut relay_log = move || {
         let _ = io::copy(&mut read, &mut io::stderr());
     };
-    let mut forwarded = false;
+    let mut forwarded: Option<Instant> = None;
     loop {
         relay_log();
         match rx.recv_timeout(POLL) {
-            Ok(line) if line == "up\n" => {
+            // A run this process was asked to end is not reported up: the signal is passed on below.
+            Ok(line) if line == "up\n" && interrupted().is_ok() => {
                 relay_log();
                 return Ok(true);
             }
@@ -873,9 +955,9 @@ fn start_supervisor(args: &Args, root: &Path) -> Result<bool, String> {
             }
             return Ok(false);
         }
-        if !forwarded && interrupted().is_err() {
+        if interrupted().is_err() && forwarded.is_none_or(|at| at.elapsed() >= FORWARD_EVERY) {
             signal(child.id(), libc::SIGTERM);
-            forwarded = true;
+            forwarded = Some(Instant::now());
         }
     }
 }
@@ -923,8 +1005,9 @@ fn supervise(root: &Path, inputs: Inputs) -> ExitCode {
 
 /// `melt dev stop <root>`: end the process that holds the run, which tears it down, and check that it did.
 fn stop(root: &Path) -> ExitCode {
-    let root = match std::path::absolute(root) {
-        Ok(r) => r,
+    // With no trailing slash, as the processes of the run name it.
+    let root: PathBuf = match std::path::absolute(root) {
+        Ok(r) => r.components().collect(),
         Err(e) => return refused(&format!("stop: {}: {e}", root.display())),
     };
     let path = root.join(RECORD);
@@ -1054,6 +1137,30 @@ fn tail(log: &Path) -> String {
     let text = fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
+}
+
+/// Copy a child's output into the log, line by line, until it closes. The channel gets one message when a line is
+/// exactly `wanted`.
+fn watch_for(
+    from: Option<impl Read + Send + 'static>,
+    log: &fs::File,
+    wanted: &'static str,
+) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    if let (Some(from), Ok(mut log)) = (from, log.try_clone()) {
+        std::thread::spawn(move || {
+            let mut from = BufReader::new(from);
+            let mut line = Vec::new();
+            while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let _ = log.write_all(&line);
+                if line.strip_suffix(b"\n") == Some(wanted.as_bytes()) {
+                    let _ = tx.send(());
+                }
+                line.clear();
+            }
+        });
+    }
+    rx
 }
 
 /// Copy a child's pipe into the log until it closes.
