@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -701,7 +702,7 @@ fn refused_init_host_and_first_admin_before_anything_exists() {
             "run" => {
                 cmd.args(["--", "true"]);
             }
-            "up" => {
+            "up" if !flags.contains(&"--root") => {
                 cmd.arg("--root").arg(&up_root);
             }
             _ => {}
@@ -811,6 +812,34 @@ fn refused_init_host_and_first_admin_before_anything_exists() {
             format!("error: ccsd: --init-host {dir} is inside the dev run's root {root}, which the run removes\n")
         );
     }
+    // A root with no room for the longest init broker socket, `<root>/ccsd/init/superfield_analytics/.s.PGSQL.1`: 66
+    // bytes, one more than fits. Only `--init-host` binds it, and `check` stands in `/r`.
+    let root_of = |bytes: usize| {
+        let name = bytes
+            .checked_sub(at(&home.0).len() + 1)
+            .expect("a short HOME");
+        at(&home.0.join("r".repeat(name)))
+    };
+    for bytes in [66, 70] {
+        let root = root_of(bytes);
+        assert_eq!(root.len(), bytes);
+        assert_eq!(
+            refused("up", &ccsd, &["--init-host", &at(&new), "--root", &root]),
+            format!("error: root: socket-path-too-long: an init broker's socket {root}/ccsd/init/superfield_analytics/.s.PGSQL.1 would be longer than 107 bytes; name a shorter root\n")
+        );
+    }
+    for (bytes, flags) in [
+        (65, vec!["--init-host".to_owned(), at(&new)]),
+        (66, vec!["--first-admin".to_owned(), first.clone()]),
+    ] {
+        let root = root_of(bytes);
+        let mut flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        flags.extend(["--root", &root]);
+        let said = refused("up", &ccsd, &flags);
+        assert!(said.contains("launcher-lacks-features"), "{bytes}: {said}");
+    }
+    let said = refused("check", &ccsd, &["--init-host", &at(&new)]);
+    assert!(said.contains("launcher-lacks-features"), "{said}");
     // A directory that holds the root the run makes: it is not empty once the run stands.
     let parent = at(&home.0.join("tmp"));
     for mode in ["run", "hold"] {
@@ -1066,19 +1095,23 @@ struct Rotations {
     socket: UnixListener,
 }
 
-/// What stands in for the serving broker of one entry: its listener, and a process that passes for its session
-/// supervisor, whose arguments end `pg-supervise <spec> <role>` and whose standard error is the supervisor's log.
-struct Serving {
-    broker: Option<UnixListener>,
-    supervisor: std::process::Child,
-}
+/// A process that passes for the session supervisor of one entry: its arguments end `pg-supervise <spec> <role>`, and
+/// its standard error is the supervisor's log. Ended on drop.
+struct Supervisor(std::process::Child);
 
-impl Drop for Serving {
+impl Drop for Supervisor {
     fn drop(&mut self) {
         // The group this test started, whose leader is not reaped yet.
-        signal(-(self.supervisor.id() as libc::pid_t), libc::SIGKILL);
-        let _ = self.supervisor.wait();
+        signal(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+        let _ = self.0.wait();
     }
+}
+
+/// What stands in for the serving broker of one entry: its listener and its session supervisor. `None` is a broker
+/// that stopped listening, or a supervisor that ended.
+struct Serving {
+    broker: Option<UnixListener>,
+    supervisor: Option<Supervisor>,
 }
 
 impl Rotations {
@@ -1102,18 +1135,31 @@ impl Rotations {
         self.root.join(format!("melt/pg-rotation/{role}.{kind}"))
     }
 
-    /// The state of a broker of `role` that serves, as `melt deploy` and its supervisor leave it.
-    fn serve(&self, role: &str) -> Serving {
+    /// The socket of the broker of `role`, as the fixture names it.
+    fn broker_socket(&self, role: &str) -> PathBuf {
         let (dir, number) = match role {
             "app_rw" => ("api", 6571),
             _ => ("ingest", 6573),
         };
-        let endpoint = self.root.join("pg").join(dir);
-        std::fs::create_dir_all(&endpoint).unwrap();
-        let broker = UnixListener::bind(endpoint.join(format!(".s.PGSQL.{number}"))).unwrap();
+        self.root
+            .join("pg")
+            .join(dir)
+            .join(format!(".s.PGSQL.{number}"))
+    }
+
+    /// A listener at the socket of the broker of `role`, in place of the file one that stopped left.
+    fn listen(&self, role: &str) -> UnixListener {
+        let socket = self.broker_socket(role);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&socket);
+        UnixListener::bind(socket).unwrap()
+    }
+
+    /// A stand-in session supervisor of `role`, whose pid is recorded as the entry's.
+    fn supervise(&self, role: &str) -> Supervisor {
         let log = std::fs::File::create(self.state(role, "supervisor.log")).unwrap();
         // The second command keeps the shell from replacing itself with `sleep`.
-        let supervisor = Command::new("/bin/sh")
+        let child = Command::new("/bin/sh")
             .args(["-c", "sleep 120; :", "stand-in", "pg-supervise"])
             .arg(self.root.join("dev.yaml"))
             .arg(role)
@@ -1123,27 +1169,40 @@ impl Rotations {
             .process_group(0)
             .spawn()
             .unwrap();
+        let supervisor = Supervisor(child);
         std::fs::write(
             self.state(role, "supervisor.pid"),
-            format!("{}\n", supervisor.id()),
+            format!("{}\n", supervisor.0.id()),
         )
         .unwrap();
+        supervisor
+    }
+
+    /// The state of a broker of `role` that serves, as `melt deploy` and its supervisor leave it.
+    fn serve(&self, role: &str) -> Serving {
+        let serving = Serving {
+            broker: Some(self.listen(role)),
+            supervisor: Some(self.supervise(role)),
+        };
         self.record(role, "ok", "session renewed");
-        Serving {
-            broker: Some(broker),
-            supervisor,
-        }
+        serving
     }
 
     /// The status the supervisor of `role` records, now.
     fn record(&self, role: &str, state: &str, detail: &str) {
+        self.record_aged(role, state, detail, 0);
+    }
+
+    /// The status the supervisor of `role` recorded `age` seconds ago.
+    fn record_aged(&self, role: &str, state: &str, detail: &str, age: u64) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let at = now - age;
         std::fs::write(
             self.state(role, "status"),
-            format!("state={state}\nat={now}\nrenewed={now}\ndetail={detail}\n"),
+            format!("state={state}\nat={at}\nrenewed={at}\ndetail={detail}\n"),
         )
         .unwrap();
     }
@@ -1189,9 +1248,9 @@ fn status_pg_rotation_line_of_each_serving_broker_exits_0_after_the_answer() {
     );
 }
 
-/// The defeat run: with no database running, and the rotation broker of an entry not serving, `status` prints a
-/// `FAILED` line for it and exits 1, though the holder answers `ready`. The failed line is the last, the one a
-/// runbook step reports.
+/// The defeat run: an entry whose broker or session supervisor does not serve fails `status`, though the holder
+/// answers `ready`, and its `FAILED` line is the last, the one a runbook step reports. A line reports the broker and
+/// its supervisor alone. No database runs in this test or is asked, and a serving broker's line is `broker serving`.
 #[test]
 fn status_pg_rotation_line_that_fails_exits_1_and_is_the_last_line() {
     let run = Rotations::new();
@@ -1238,6 +1297,128 @@ fn status_pg_rotation_line_that_fails_exits_1_and_is_the_last_line() {
     assert_eq!(code, Some(1), "{lines:?}");
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[1].starts_with("dev status: "), "{lines:?}");
+}
+
+/// The grading text of the feature's criterion 6 (plan owner decision, 30 November 2026): when a started broker stops
+/// listening, or its session supervisor ends, `status` exits 1 with another line than `broker serving` for the entry,
+/// though the holder answers `ready`, until the supervisor has a serving broker again. The line follows what the
+/// supervisor recorded last, and how long ago. Each age is written into the record, so nothing here waits.
+#[test]
+fn status_pg_rotation_line_is_not_broker_serving_until_the_supervisor_restarts_the_broker() {
+    let run = Rotations::new();
+    let _ingest = run.serve("ingest");
+    let mut app = run.serve("app_rw");
+    let pid = |app: &Serving| app.supervisor.as_ref().expect("a supervisor").0.id();
+    // The one line of `app_rw`, and the exit code, while the holder answers `ready` and `ingest` serves.
+    let asked = |case: &str| -> (Option<i32>, String) {
+        let (code, lines) = run.status("ready\n");
+        assert!(
+            lines.iter().any(|l| l == "dev status: ready"),
+            "{case}: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("pg_rotation ingest: broker serving,")),
+            "{case}: {lines:?}"
+        );
+        let mut own: Vec<String> = lines
+            .iter()
+            .filter(|l| l.starts_with("pg_rotation app_rw: "))
+            .cloned()
+            .collect();
+        assert_eq!(own.len(), 1, "{case}: {lines:?}");
+        (code, own.remove(0))
+    };
+    // Exit 1, and the line of `app_rw` starts `start`: it is no `broker serving` line.
+    let not_serving = |case: &str, start: String| {
+        let (code, line) = asked(case);
+        assert_eq!(code, Some(1), "{case}: {line}");
+        let start = format!("pg_rotation app_rw: {start}");
+        assert!(line.starts_with(&start), "{case}: {line}");
+        assert!(
+            !line.starts_with("pg_rotation app_rw: broker serving"),
+            "{case}: {line}"
+        );
+    };
+    let gone = |recorded: &str| {
+        format!(
+            "FAILED: the session supervisor is not running (it last recorded {recorded} at unix "
+        )
+    };
+    let (retrying, restarting) = (
+        "the session is not renewed, retrying: why",
+        "restart in progress: why",
+    );
+
+    // The supervisor runs, and the broker stops listening.
+    app.broker = None;
+    let socket = run.broker_socket("app_rw");
+    not_serving(
+        "a: recorded ok",
+        format!(
+            "FAILED: the broker does not listen at {} (supervisor pid {} ",
+            socket.display(),
+            pid(&app)
+        ),
+    );
+    run.record("app_rw", "degraded", retrying);
+    not_serving(
+        "b: recorded degraded",
+        format!("DEGRADED: {retrying} (supervisor pid {}, ", pid(&app)),
+    );
+    run.record("app_rw", "restarting", restarting);
+    not_serving(
+        "c: recorded restarting",
+        format!("DEGRADED: {restarting} (supervisor pid {}, ", pid(&app)),
+    );
+
+    // The broker listens, and the supervisor ends.
+    app.broker = Some(run.listen("app_rw"));
+    run.record("app_rw", "ok", "session renewed");
+    app.supervisor = None;
+    not_serving("d: ended, recorded ok", gone("ok"));
+    run.record("app_rw", "restarting", restarting);
+    not_serving(
+        "e: ended, recorded restarting now",
+        format!("DEGRADED: {restarting} (since unix "),
+    );
+    run.record("app_rw", "degraded", retrying);
+    not_serving("f: ended, recorded degraded", gone("degraded"));
+    // A restart may take 15 seconds.
+    run.record_aged("app_rw", "restarting", restarting, 20);
+    not_serving("g: ended, recorded restarting long ago", gone("restarting"));
+
+    // A supervisor that runs and has not reported for longer than a session lasts, 60 seconds.
+    app.supervisor = Some(run.supervise("app_rw"));
+    run.record_aged("app_rw", "degraded", retrying, 90);
+    not_serving(
+        "h: silent supervisor",
+        format!(
+            "FAILED: the session supervisor (pid {}) has not reported for ",
+            pid(&app)
+        ),
+    );
+
+    // Recovery: the broker listens again, and the supervisor records ok.
+    app.broker = None;
+    run.record("app_rw", "ok", "session renewed");
+    not_serving(
+        "i: before the broker listens again",
+        "FAILED: the broker does not listen at ".to_owned(),
+    );
+    app.broker = Some(run.listen("app_rw"));
+    run.record(
+        "app_rw",
+        "ok",
+        "rebound a new session and restarted the broker",
+    );
+    let (code, line) = asked("i: recovered");
+    assert_eq!(code, Some(0), "{line}");
+    assert!(
+        line.starts_with("pg_rotation app_rw: broker serving, session renewed at unix "),
+        "{line}"
+    );
 }
 
 // ---- TARGET_DIGEST ------------------------------------------------------------------------------
@@ -2876,6 +3057,26 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     found
 }
 
+/// The live rotation brokers of the run in `root`: each `ccsd-pg-broker` in rotation mode that listens in the api's
+/// broker volume under that root.
+fn rotation_brokers(root: &Path) -> Vec<u32> {
+    let socket_dir = root.join("volumes/data/pg-app");
+    let socket_dir = socket_dir.as_os_str().as_bytes();
+    processes()
+        .into_iter()
+        .map(|p| p.0)
+        .filter(|pid| {
+            let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
+            args[0].ends_with(b"ccsd-pg-broker")
+                && args.contains(&&b"--rotation-admin-path"[..])
+                && args
+                    .windows(2)
+                    .any(|w| w[0] == b"--socket-dir" && w[1] == socket_dir)
+        })
+        .collect()
+}
+
 #[test]
 fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_spec() {
     if !live() {
@@ -2911,9 +3112,18 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         cmd
     };
     let root = runs.0.join("melt-dev-first");
+    // No output of a run is printed or asserted with before it is known not to hold the first administrator's password.
+    let leaks = |text: &str| text.contains(&password);
+    let shown = |text: &str| {
+        if leaks(text) {
+            "[withheld: it holds the first administrator's password]".to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
     let up = bounded(&mut dev_up(&root, &host), LIVE_BOUND);
     let upped = Instant::now();
-    println!("{}", up.stderr);
+    println!("{}", shown(&up.stderr));
 
     // Everything is looked at before the first assertion, and the run is stopped before it too.
     let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
@@ -2942,10 +3152,36 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
     .map(|rows| rows.rows.first().and_then(|r| r.first().cloned().flatten()))
     .map_err(|e| e.to_string());
     let brokers = ccsd_processes(&root);
-    let holding = files_holding(&root, password.as_bytes());
     // Past a rotation broker session's 60 seconds, so its supervisor's renewals are what keep it serving.
     std::thread::sleep(Duration::from_secs(75).saturating_sub(upped.elapsed()));
     let ready = asked_status(&root);
+    // The rotation broker of this run, found by the run's root, dies. Its session supervisor starts another.
+    let killed = rotation_brokers(&root);
+    for broker in &killed {
+        signal(*broker as libc::pid_t, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // Each `status` asked since: its exit code, what it printed, and the rotation brokers that ran before it.
+    let mut asked = Vec::new();
+    loop {
+        let running = rotation_brokers(&root);
+        let status = asked_status(&root);
+        let replaced = running.len() == 1 && !killed.contains(&running[0]);
+        let serving = status.status.code() == Some(0)
+            && status
+                .stderr
+                .contains("\npg_rotation app_rw: broker serving, ");
+        asked.push((status.status.code(), status.stderr, running));
+        if (replaced && serving) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (again, again_said, restarted) = asked.last().cloned().expect("a status was asked");
+    let parent_of_restarted = processes()
+        .into_iter()
+        .find(|p| restarted.first() == Some(&p.0))
+        .map(|p| p.1);
     // The database server dies under the run, which still holds.
     let servers = jobs_below(&root, |args| {
         args.starts_with(b"/usr/lib/postgresql/16/bin/postgres\0-D\0")
@@ -2959,11 +3195,53 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         std::thread::sleep(Duration::from_millis(500));
         down = asked_status(&root);
     }
+    let holding = files_holding(&root, password.as_bytes());
+    // Held open, so the log of the teardown is read after the root is removed.
+    let mut dev_log = std::fs::File::open(root.join("dev.log")).ok();
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
-    println!("{}", stopped.stderr);
-    println!("status 75 s after up:\n{}", ready.stderr);
-    println!("status with the database server killed:\n{}", down.stderr);
+    let mut held = String::new();
+    if let Some(file) = dev_log.as_mut() {
+        let _ = file.read_to_string(&mut held);
+    }
+    println!("{}", shown(&stopped.stderr));
+    println!("status 75 s after up:\n{}", shown(&ready.stderr));
+    println!("the rotation broker {killed:?} was killed. Each different status since:");
+    let mut last = None;
+    for (code, said, running) in &asked {
+        if last != Some((code, said)) {
+            println!(
+                "exit {code:?}, rotation brokers {running:?}:\n{}",
+                shown(said)
+            );
+            last = Some((code, said));
+        }
+    }
+    println!(
+        "a status that did not exit 0 was seen before the restart: {}",
+        asked.iter().any(|(code, ..)| *code != Some(0))
+    );
+    println!(
+        "status with the database server killed:\n{}",
+        shown(&down.stderr)
+    );
 
+    // The password first: no output and no file of the root holds it. Neither assertion prints a text.
+    assert_eq!(holding, Vec::<PathBuf>::new(), "files hold the password");
+    let texts = [
+        &up.stdout,
+        &up.stderr,
+        &log,
+        &held,
+        &ready.stderr,
+        &down.stderr,
+    ]
+    .into_iter()
+    .chain([&stopped.stdout, &stopped.stderr])
+    .chain(asked.iter().map(|(_, said, _)| said));
+    assert!(
+        !texts.into_iter().any(|text| leaks(text)),
+        "an output of the run holds the first administrator's password"
+    );
     assert_eq!(up.status.code(), Some(0), "{up:?}");
     assert_eq!(up.stdout, format!("{}\n", root.display()));
     assert_eq!(key_mode, Some(0o600), "{}/kms/master.keys", host.display());
@@ -3014,18 +3292,29 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
     assert!(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok());
-    assert_eq!(holding, Vec::<PathBuf>::new(), "files hold the password");
-    assert!(!log.contains(&password) && !up.stderr.contains(&password));
     // The rotation broker reaches the database as a login of the rotated pair.
     assert_eq!(rotated, Ok(Some("app_rw_blue".to_owned())));
     assert_eq!(ready.status.code(), Some(0), "{ready:?}");
     let lines: Vec<&str> = ready.stderr.lines().collect();
     assert_eq!(lines.len(), 2, "{ready:?}");
     assert_eq!(lines[0], "dev status: ready");
+    let serving = "pg_rotation app_rw: broker serving, session renewed at unix ";
+    assert!(lines[1].starts_with(serving), "{ready:?}");
+    // The session supervisor that served before the broker died started another broker, and serves again.
+    assert_eq!(killed.len(), 1, "the rotation broker: {killed:?}");
+    assert_eq!(again, Some(0), "{again_said}");
+    let supervisor = |said: &str| -> Option<u32> {
+        let after = said.split_once(" by supervisor pid ")?.1;
+        after.split_whitespace().next()?.parse().ok()
+    };
     assert!(
-        lines[1].starts_with("pg_rotation app_rw: broker serving, session renewed at unix "),
-        "{ready:?}"
+        again_said.lines().any(|l| l.starts_with(serving)),
+        "{again_said}"
     );
+    assert_eq!(restarted.len(), 1, "the rotation broker: {restarted:?}");
+    assert_ne!(restarted, killed);
+    assert_eq!(supervisor(&again_said), supervisor(&ready.stderr));
+    assert_eq!(parent_of_restarted, supervisor(&ready.stderr));
     assert_eq!(servers.len(), 1, "the database's job: {servers:?}");
     assert_eq!(down.status.code(), Some(1), "{down:?}");
     assert!(
@@ -3047,7 +3336,11 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         dev_up(&root, &unused).env("MELT_DEV_TEST_ONE_PHASE", "1"),
         LIVE_BOUND,
     );
-    println!("{}", failed.stderr);
+    println!("{}", shown(&failed.stderr));
+    assert!(
+        !leaks(&failed.stdout) && !leaks(&failed.stderr),
+        "an output of the run holds the first administrator's password"
+    );
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
     assert!(
         failed
@@ -3060,4 +3353,42 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(pgrep(&root), "", "processes name the root");
     assert!(!unused.exists(), "init-host ran");
+
+    // A run that fails between the two phases: init-host cannot make its directory in one that is read-only. Teardown
+    // stops the database the first phase started.
+    let root = runs.0.join("melt-dev-nowrite");
+    let sealed = dir.0.join("sealed");
+    std::fs::create_dir(&sealed).unwrap();
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = bounded(&mut dev_up(&root, &sealed.join("host")), LIVE_BOUND);
+    // Writable again before the first assertion, so the directory can be removed.
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    println!("{}", shown(&failed.stderr));
+    assert!(
+        !leaks(&failed.stdout) && !leaks(&failed.stderr),
+        "an output of the run holds the first administrator's password"
+    );
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let first_spec = format!("dev: deploying {}", root.join("database.yaml").display());
+    let order = [
+        first_spec.as_str(),
+        "dev: postgres: healthy",
+        "dev: error: init-host: ",
+        "dev: tearing down",
+        "dev: postgres: stopped ",
+    ]
+    .map(|start| line_at(&failed.stderr, start));
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "{order:?}:\n{failed:?}"
+    );
+    let whole_spec = format!("dev: deploying {}", root.join("dev.yaml").display());
+    assert!(!failed.stderr.contains(&whole_spec), "{failed:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    assert!(
+        entries(&sealed).is_empty(),
+        "init-host wrote in the directory"
+    );
 }

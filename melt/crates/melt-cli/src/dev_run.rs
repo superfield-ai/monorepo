@@ -463,7 +463,8 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
 }
 
 /// The refusals of `--init-host` and `--first-admin`, made before anything exists: either with a spec that names no
-/// CCSD socket (`ccsd` false), then the directory of `--init-host`, then `--first-admin`, whose file is read here.
+/// CCSD socket (`ccsd` false), then, with `--init-host`, a root too long for its brokers' sockets and its directory,
+/// then `--first-admin`, whose file is read here.
 fn first_deploy(args: &Args, root: &Path, ccsd: bool) -> Result<Option<FirstAdmin>, String> {
     let given = [
         ("--init-host", args.init_host.is_some()),
@@ -475,6 +476,7 @@ fn first_deploy(args: &Args, root: &Path, ccsd: bool) -> Result<Option<FirstAdmi
         ));
     }
     if let Some(dir) = &args.init_host {
+        check_init_sockets(root)?;
         check_init_host(dir, root)
             .map_err(|why| format!("ccsd: --init-host {} {why}", dir.display()))?;
     }
@@ -483,6 +485,22 @@ fn first_deploy(args: &Args, root: &Path, ccsd: bool) -> Result<Option<FirstAdmi
         .map(FirstAdmin::read)
         .transpose()
         .map_err(|e| e.to_string())
+}
+
+/// With `--init-host`, each init broker binds a socket under the root, `<root>/ccsd/init/<database>/.s.PGSQL.1`. A
+/// root that leaves no room for the longest is refused.
+fn check_init_sockets(root: &Path) -> Result<(), String> {
+    let longest = dev_ccsd::init_sockets(root)
+        .into_iter()
+        .max_by_key(|socket| socket.as_os_str().len());
+    match longest.filter(|s| s.as_os_str().len() > deploy::MAX_SOCKET_PATH) {
+        Some(socket) => Err(format!(
+            "root: socket-path-too-long: an init broker's socket {} would be longer than {} bytes; name a shorter root",
+            socket.display(),
+            deploy::MAX_SOCKET_PATH
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Why `dir` cannot be the directory of `--init-host`: it is relative, holds `..`, is a symlink, lies in the root,

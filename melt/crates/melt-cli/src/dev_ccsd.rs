@@ -274,6 +274,26 @@ impl AdminEndpoint {
     }
 }
 
+/// The admin brokers of `melt init-host` under `dir`, `<root>/ccsd`: one at `<dir>/init/<database>` for each database
+/// it touches, the admin's own and those of the three default roles.
+fn init_endpoints(dir: &Path) -> Vec<AdminEndpoint> {
+    let roles = default_roles();
+    std::iter::once(ADMIN_DATABASE)
+        .chain(roles.iter().map(|r| &*r.database))
+        .map(|database| AdminEndpoint {
+            endpoint: dir.join("init").join(database),
+            socket: INIT_BROKER_SOCKET,
+            database: database.to_owned(),
+        })
+        .collect()
+}
+
+/// The sockets the init brokers of a run in `root` bind, for the refusal of a root too long for them.
+pub fn init_sockets(root: &Path) -> Vec<PathBuf> {
+    let endpoints = init_endpoints(&root.join("ccsd"));
+    endpoints.iter().map(AdminEndpoint::path).collect()
+}
+
 /// One admin broker per distinct admin endpoint: each `pg` health check `broker`, each `pg_rotation` `admin`
 /// endpoint, and each broker `database` entry whose role is the admin role.
 fn admin_endpoints(spec: &Spec) -> Result<Vec<AdminEndpoint>, String> {
@@ -858,15 +878,8 @@ impl CcsdGuard {
     /// [`CcsdGuard::stop_init_brokers`] ends them.
     pub fn start_init_brokers(&mut self, out: &Path) -> Result<InitHost, DevCcsdError> {
         let c = Arc::clone(&self.checked);
-        let roles = default_roles();
-        let databases = std::iter::once(ADMIN_DATABASE).chain(roles.iter().map(|r| &*r.database));
         let mut brokers = BTreeMap::new();
-        for database in databases {
-            let at = AdminEndpoint {
-                endpoint: self.dir.join("init").join(database),
-                socket: INIT_BROKER_SOCKET,
-                database: database.to_owned(),
-            };
+        for at in init_endpoints(&self.dir) {
             self.start_broker(&c, INIT_BROKER, &at, self.uid)?;
             let broker = BrokerEndpoint {
                 endpoint: at.endpoint,
