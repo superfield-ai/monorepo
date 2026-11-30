@@ -550,8 +550,15 @@ melt/crates/melt-cli/src/new.rs"
   test_log=$(mktemp)
   # melt-cli embeds Melt's conformance ledger and its pull request template. A test an open flake audit skips
   # provisionally is left out by exact name (ci/flake-audits.py).
+  # One more test is left out by exact name, in the lane and outside it: the cgroup test of `melt dev check-clean`
+  # reads no document, and it fails by name wherever no cgroup v2 subtree is delegated, as in the lane and the CI
+  # image. Its ci/not-run-in-ci.tsv row gives the reason and where it runs. The row is printed here and the report
+  # lists it as not run (docs/engineering-strategy.md section 4).
+  docs_not_run=melt/crates/melt-cli/tests/dev_check_clean.rs::a_leftover_melt_dev_cgroup_under_the_delegated_subtree_is_named
+  env -u FORGE_DOCKER_API_CHILD NOT_RUN_ALSO="$docs_not_run" ci/not-run-in-ci.sh
   docs_skip=()
-  mapfile -t docs_skip < <(python3 ci/flake-audits.py --skip-args)
+  mapfile -t docs_skip < <(env -u FORGE_DOCKER_API_CHILD NOT_RUN_ALSO="$docs_not_run" ci/not-run-in-ci.sh --skip-args)
+  mapfile -t -O "${#docs_skip[@]}" docs_skip < <(python3 ci/flake-audits.py --skip-args)
   if [ "${#docs_skip[@]}" -gt 0 ]; then docs_skip=(-- --exact "${docs_skip[@]}"); fi
   cargo test --no-fail-fast -p melt-cli "${docs_skip[@]}" 2>&1 | tee "$test_log"
   # Platform's vendor guard reads platform/docs/billing.md.
@@ -592,7 +599,7 @@ melt/crates/melt-cli/src/new.rs"
   done
 
   step "test report"
-  python3 ci/write-test-report.py --checks "$checks" "$test_log"
+  NOT_RUN_ALSO="$docs_not_run" python3 ci/write-test-report.py --checks "$checks" "$test_log"
 fi
 
 if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
