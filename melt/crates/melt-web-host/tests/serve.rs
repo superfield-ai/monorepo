@@ -407,7 +407,11 @@ struct Seen {
     body: Vec<u8>,
 }
 
-/// A fake API server on loopback that records each request.
+/// A request header that asks the fake API for one `Cache-Control` header with its value.
+const SEND_CACHE_CONTROL: &str = "x-send-cache-control";
+
+/// A fake API server on loopback that records each request. Its answer has no `Cache-Control` unless the request
+/// asks for one.
 fn upstream() -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
@@ -434,6 +438,8 @@ fn upstream() -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
                             .or_default()
                             .push(value.to_str().unwrap().to_string());
                     }
+                    let asked = req.head.headers.get_all(SEND_CACHE_CONTROL);
+                    let cache: Vec<http::HeaderValue> = asked.iter().cloned().collect();
                     let body = req.read_body(1 << 22).await.unwrap().to_vec();
                     let echo = body.clone();
                     record.lock().unwrap().push(Seen {
@@ -452,6 +458,9 @@ fn upstream() -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
                     ] {
                         res.headers_mut()
                             .append(name, http::HeaderValue::from_static(value));
+                    }
+                    for value in cache {
+                        res.headers_mut().append("cache-control", value);
                     }
                     res
                 })
@@ -678,6 +687,7 @@ fn defeat_with_the_octet_stream_fallback_an_untyped_bundle_starts() {
         name: "web".into(),
         api_upstream: format!("http://{DEAD}"),
         previous: None,
+        no_transform: false,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -711,6 +721,7 @@ fn defeat_without_forward_prefix_a_trailing_slash_api_path_is_404() {
         name: "web".into(),
         api_upstream: format!("http://{api}"),
         previous: None,
+        no_transform: false,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1053,5 +1064,208 @@ fn a_wrong_command_line_exits_2() {
         let at = line.iter().position(|a| a == "--api-upstream").unwrap();
         line[at + 1] = upstream.into();
         assert_refused(&mut line, &format!("api upstream {upstream}"));
+    }
+}
+
+const NO_CACHE_UNTRANSFORMED: &str = "no-cache, no-transform";
+const IMMUTABLE_UNTRANSFORMED: &str = "public, max-age=31536000, immutable, no-transform";
+
+/// Asks the fake API, through the host, for an answer with one `Cache-Control` header for each of `sent`.
+fn api_answer(host: &Running, sent: &[&str]) -> Answer {
+    let headers: Vec<_> = sent.iter().map(|v| (SEND_CACHE_CONTROL, *v)).collect();
+    call(host.address, "GET", "/api/x", &headers, b"")
+}
+
+#[test]
+fn no_transform_marks_every_static_answer() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let previous = world.previous();
+    let mut line = args(&world, &bundle, "127.0.0.1:0", DEAD);
+    // The flag takes no value, so the flag after it is read as one.
+    line.extend([
+        "--no-transform".into(),
+        "--previous".into(),
+        previous.display().to_string(),
+    ]);
+    let host = Running::start(&line);
+
+    let assets: [(&str, &[u8], &str); 6] = [
+        ("/", INDEX_NOW, NO_CACHE_UNTRANSFORMED),
+        ("/index.html", INDEX_NOW, NO_CACHE_UNTRANSFORMED),
+        ("/favicon.svg", b"<svg/>", NO_CACHE_UNTRANSFORMED),
+        ("/index-0a1b2c3d.js", b"now();", IMMUTABLE_UNTRANSFORMED),
+        ("/style-0a1b2c3d.css", b"body{}", IMMUTABLE_UNTRANSFORMED),
+        // Only in the previous release.
+        ("/index-9f8e7d6c.js", b"before();", IMMUTABLE_UNTRANSFORMED),
+    ];
+    for (path, body, cache) in assets {
+        for method in ["GET", "HEAD"] {
+            let what = format!("{method} {path}");
+            let answer = call(host.address, method, path, &[], b"");
+            assert_eq!(answer.status, 200, "{what}");
+            let want: &[u8] = if method == "GET" { body } else { b"" };
+            assert_eq!(answer.body, want, "{what}");
+            assert_eq!(answer.header("cache-control"), Some(cache), "{what}");
+            assert_guarded(&answer, &what);
+        }
+    }
+}
+
+#[test]
+fn no_transform_marks_every_own_answer() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let mut line = args(&world, &bundle, "127.0.0.1:0", DEAD);
+    line.push("--no-transform".into());
+    let host = Running::start(&line);
+    for (method, path, status) in [
+        // melt-http answers these before the host sees them.
+        ("GET", "/healthz", 200),
+        ("GET", "/readyz", 200),
+        ("GET", "/a/", 404),
+        ("GET", "//a", 404),
+        ("GET", "/api/../x", 404),
+        // The host answers these.
+        ("GET", "/nothing", 404),
+        ("POST", "/", 405),
+        ("POST", "/index-0a1b2c3d.js", 405),
+        ("TRACE", "/api/x", 405),
+        ("GET", "/api/x", 502),
+        ("GET", "/api//x/", 502),
+    ] {
+        let what = format!("{method} {path}");
+        let answer = call(host.address, method, path, &[], b"");
+        assert_eq!(answer.status, status, "{what}");
+        assert_eq!(
+            answer.header("cache-control"),
+            Some("no-transform"),
+            "{what}"
+        );
+        assert_guarded(&answer, &what);
+    }
+}
+
+#[test]
+fn no_transform_merges_into_forwarded_cache_control() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let (api, seen) = upstream();
+    let mut line = args(&world, &bundle, "127.0.0.1:0", &api.to_string());
+    line.push("--no-transform".into());
+    let host = Running::start(&line);
+    let cases: [(&[&str], &[&str]); 6] = [
+        (
+            &["private, max-age=0"],
+            &["private, max-age=0, no-transform"],
+        ),
+        (&[], &["no-transform"]),
+        (&["no-store, no-transform"], &["no-store, no-transform"]),
+        (&["private, No-Transform"], &["private, No-Transform"]),
+        // Repeated headers keep every directive.
+        (
+            &["private", "max-age=0"],
+            &["private, max-age=0, no-transform"],
+        ),
+        (&["private", "NO-TRANSFORM"], &["private", "NO-TRANSFORM"]),
+    ];
+    for (sent, want) in cases {
+        let answer = api_answer(&host, sent);
+        assert_eq!(answer.status, 418, "{sent:?}");
+        assert_eq!(answer.headers["cache-control"], want, "{sent:?}");
+        assert_eq!(
+            answer.headers["set-cookie"],
+            ["a=1; HttpOnly", "b=2; Secure"],
+            "{sent:?}"
+        );
+        for absent in ["content-security-policy", "x-content-type-options"] {
+            assert_eq!(answer.header(absent), None, "{sent:?} {absent}");
+        }
+    }
+    assert_eq!(seen.lock().unwrap().len(), cases.len());
+}
+
+#[test]
+fn without_no_transform_answers_are_unchanged() {
+    let mut world = World::new();
+    let bundle = world.current();
+    let (api, _) = upstream();
+    let host = Running::start(&args(&world, &bundle, "127.0.0.1:0", &api.to_string()));
+
+    for (path, cache) in [
+        ("/", "no-cache"),
+        ("/index.html", "no-cache"),
+        ("/index-0a1b2c3d.js", IMMUTABLE),
+    ] {
+        assert_eq!(
+            host.get(path).header("cache-control"),
+            Some(cache),
+            "{path}"
+        );
+    }
+    let dead = Running::start(&args(&world, &bundle, "127.0.0.1:0", DEAD));
+    for (method, path, status) in [
+        ("GET", "/healthz", 200),
+        ("GET", "/readyz", 200),
+        ("GET", "/a/", 404),
+        ("GET", "//a", 404),
+        ("GET", "/nothing", 404),
+        ("POST", "/", 405),
+        ("TRACE", "/api/x", 405),
+        ("GET", "/api/x", 502),
+    ] {
+        let what = format!("{method} {path}");
+        let answer = call(dead.address, method, path, &[], b"");
+        assert_eq!(answer.status, status, "{what}");
+        assert_eq!(answer.header("cache-control"), None, "{what}");
+    }
+
+    let forwarded: [&[&str]; 3] = [&[], &["private, max-age=0"], &["private", "max-age=0"]];
+    for sent in forwarded {
+        let answer = api_answer(&host, sent);
+        assert_eq!(answer.status, 418, "{sent:?}");
+        let got = answer.headers.get("cache-control");
+        assert_eq!(got.map_or(&[][..], Vec::as_slice), sent, "{sent:?}");
+    }
+}
+
+#[test]
+fn no_transform_is_a_bare_flag_given_at_most_once() {
+    let mut world = World::new();
+    let bundle = world.current();
+    // The port is held, so a command line the host wrongly accepts exits 1, and no run waits on a serving host.
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = held.local_addr().unwrap().to_string();
+    let good = args(&world, &bundle, &listen, DEAD);
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_melt-web-host"))
+            .args(&good)
+            .args(extra)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+
+    // The control: one flag is accepted, and the only complaint is the port.
+    let (code, err) = run(&["--no-transform"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.starts_with("refused: listen "), "{err}");
+
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &["--no-transform", "--no-transform"],
+            "--no-transform is given twice",
+        ),
+        // The word after the flag is read as the next flag, never as its value.
+        (&["--no-transform", "true"], "unknown argument true"),
+        (&["--no-transform", "false"], "unknown argument false"),
+    ];
+    for (extra, message) in cases {
+        let (code, err) = run(extra);
+        assert_eq!(code, Some(2), "{extra:?} {err}");
+        assert!(
+            err.starts_with(&format!("melt-web-host: {message}\n")),
+            "{extra:?} {err}"
+        );
     }
 }

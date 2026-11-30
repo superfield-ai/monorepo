@@ -27,6 +27,7 @@ const INDEX: &str = "index.html";
 const CSP_FILE: &str = "csp.json";
 const NO_CACHE: &str = "no-cache";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const NO_TRANSFORM: &str = "no-transform";
 /// Largest manifest read to name a hidden file, the limit `verify` reads up to.
 const MAX_MANIFEST_READ: u64 = 1 << 20;
 
@@ -46,6 +47,8 @@ pub struct Config {
     pub api_upstream: String,
     /// The previous release, whose hashed assets stay servable.
     pub previous: Option<PathBuf>,
+    /// Add `no-transform` to the `Cache-Control` of every answer, the upstream's included.
+    pub no_transform: bool,
 }
 
 /// Why the host did not start. `Display` is the refusal's name.
@@ -178,22 +181,31 @@ impl Host {
         let listener = TcpListener::bind(config.listen).await.map_err(refused)?;
         let address = listener.local_addr().map_err(refused)?;
 
-        let guards = site.guards.clone();
+        let no_transform = config.no_transform;
+        let mut own_headers = site.guards.clone();
+        if no_transform {
+            add_no_transform(&mut own_headers);
+        }
         let (site, upstream) = (Arc::new(site), Arc::new(upstream));
         // One layer answers every request, so every method gets an answer with the host's headers, and no router
         // answer goes out without them.
         // melt-http answers the probes and the 404 for a refused path before the layer, and gets the same headers.
         let mut server = Server::new(Router::new())
-            .own_answer_headers(guards)
+            .own_answer_headers(own_headers)
             .layer(Arc::new(move |req: Request, _next| {
                 let (site, upstream) = (site.clone(), upstream.clone());
                 Box::pin(async move {
                     let path = req.path();
-                    if path == "/api" || path.starts_with(API_PREFIX) {
+                    let mut res = if path == "/api" || path.starts_with(API_PREFIX) {
                         upstream.forward(req, &site.guards).await
                     } else {
                         site.respond(req.method(), req.path())
+                    };
+                    // Added last, so it joins whatever cache directives the file or the upstream gave.
+                    if no_transform {
+                        add_no_transform(res.headers_mut());
                     }
+                    res
                 })
             }));
         if forward_prefix {
@@ -322,6 +334,28 @@ fn guards(csp: HeaderValue) -> HeaderMap {
         HeaderValue::from_static("nosniff"),
     );
     headers
+}
+
+/// Adds `no-transform` to `Cache-Control`, which tells a relay or an edge not to rewrite the body. Headers that
+/// already name it, in any case, stay as they are. Otherwise they become one header that keeps every directive.
+fn add_no_transform(headers: &mut HeaderMap) {
+    let values = headers.get_all(header::CACHE_CONTROL);
+    let mut directives = values
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','));
+    if directives.any(|d| d.trim_ascii().eq_ignore_ascii_case(NO_TRANSFORM.as_bytes())) {
+        return;
+    }
+    let mut list: Vec<u8> = Vec::new();
+    for value in values.iter().filter(|value| !value.is_empty()) {
+        list.extend_from_slice(value.as_bytes());
+        list.extend_from_slice(b", ");
+    }
+    list.extend_from_slice(NO_TRANSFORM.as_bytes());
+    // Every part was a header value or the directive, so the join is one too.
+    if let Ok(value) = HeaderValue::from_bytes(&list) {
+        headers.insert(header::CACHE_CONTROL, value);
+    }
 }
 
 fn file_response(file: &File, immutable: bool) -> Response {
@@ -457,4 +491,69 @@ fn is_sha256_source(source: &str) -> bool {
         .is_some_and(|hash| {
             hash.len() == 44 && STANDARD.decode(hash).is_ok_and(|bytes| bytes.len() == 32)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `Cache-Control` headers an answer that had `before` ends with.
+    fn merged(before: &[&'static str]) -> Vec<String> {
+        let mut headers = HeaderMap::new();
+        for value in before {
+            headers.append(header::CACHE_CONTROL, HeaderValue::from_static(value));
+        }
+        add_no_transform(&mut headers);
+        headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn an_absent_cache_control_becomes_no_transform() {
+        assert_eq!(merged(&[]), ["no-transform"]);
+        assert_eq!(merged(&[""]), ["no-transform"]);
+    }
+
+    #[test]
+    fn a_value_without_the_directive_gets_it_at_the_end() {
+        assert_eq!(merged(&["no-cache"]), ["no-cache, no-transform"]);
+        // A longer name that only holds the directive's letters is another directive.
+        assert_eq!(
+            merged(&["x-no-transform"]),
+            ["x-no-transform, no-transform"]
+        );
+    }
+
+    #[test]
+    fn a_value_with_the_directive_in_any_case_is_unchanged() {
+        for value in [
+            "no-transform",
+            "No-Transform",
+            "no-store, NO-TRANSFORM",
+            "no-transform,private",
+            "private ,\tno-transform , max-age=0",
+        ] {
+            assert_eq!(merged(&[value]), [value]);
+        }
+    }
+
+    #[test]
+    fn every_directive_of_every_value_is_kept() {
+        assert_eq!(
+            merged(&["private, max-age=0"]),
+            ["private, max-age=0, no-transform"]
+        );
+        assert_eq!(
+            merged(&["private", "", "max-age=0, must-revalidate"]),
+            ["private, max-age=0, must-revalidate, no-transform"]
+        );
+        // The second header already says it, so neither header changes.
+        assert_eq!(
+            merged(&["private", "No-Transform"]),
+            ["private", "No-Transform"]
+        );
+    }
 }
