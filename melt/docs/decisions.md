@@ -1615,3 +1615,18 @@ Status: implemented by feature `melt-dev-ccsd-setup`. Engineering choices inside
 - An admin session with no `pg` health check is bound to the image digest of the `scram_verifier` job. The native provider maps no `pg` health check, so a deployable dev spec has none.
 - The watcher token and the deploy token both live 3600 seconds, and neither is renewed. Alternative: renew the watcher token while the run holds (left out: no step after the deploy needs it).
 - A `pg_rotation` entry is provisioned before any workload starts, so the Postgres server of such a spec runs before the dev run does. Alternative: a two-phase deploy in `melt dev` (out of the feature's scope).
+
+## 2026-11-30: a dev run deploys the database first, then runs init-host and imports the first administrator
+
+Status: implemented by feature `melt-dev-first-deploy-order`. The consumer is carbonext-infra. Engineering choices inside that feature's scope. [design/deploy.md](design/deploy.md), "The two phases of a dev run", is the contract.
+Choice:
+
+- `melt dev up`, `run` and `hold` deploy a spec with a `scram_verifier` job in two phases when it has a `pg_rotation` entry or the run has `--init-host`. This takes the alternative the entry "a dev run sets up and removes its own CCSD" left out. A spec with its own Postgres service and a `pg_rotation` entry could not come up in one pass, and no caller can deploy in between, because the run's deploy token is bound to the `melt dev` process.
+- The first phase is the cut carbonext-infra made by hand: the `scram_verifier` job, each service that mounts a volume it writes, no `queue_api` and no `pg_rotation`. A spec whose job writes no volume a service mounts has its database server outside it, and deploys in one pass as before, after init-host when `--init-host` is given.
+- `--init-host <dir>` runs `init_host::run` in process with a generated phrase that nothing keeps, so each dev run has new role passwords and a new master key.
+- `--first-admin <ccsd-path>=<file>` reads a password from a file, in dev only. The developer signs in with it, so the file is the developer's. Production keeps the hand steps, and no password is a file at any step there.
+- `melt dev status` prints the `pg_rotation` lines of `melt deploy status`, which the caller cannot run against a held run. It adds no check of its own, so a line says what the broker and its session supervisor do, not whether the database answers.
+- Each init broker's socket number is 1, so the longest socket path leaves a root of 65 bytes.
+
+Alternatives: let the caller deploy the database itself before `up` (refused: the run owns its server and its token); a flag that runs a command of the caller between the two deploys (refused: it cannot use the run's deploy token, and every Melt app needs the same order); take the first password from standard input (refused: `up` passes no input to the process that holds the run, and the developer needs the password afterwards); refuse a spec with no database service under `--init-host` (refused: an outside server is a supported dev setup).
+Consequence: a Melt app with melt-auth and `pg_rotation` comes up in dev with one `melt dev up`.

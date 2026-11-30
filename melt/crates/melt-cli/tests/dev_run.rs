@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use fastenv::relay::{Declarations, Declared};
 use serde_json::{json, Value};
 
@@ -157,6 +158,58 @@ fn plan_names_an_undeclared_endpoint_and_takes_an_outside_one_declared_in_lowerc
     assert!(dev_plan::plan(&spec("API.Example.com:443"), &relay).is_ok());
     let refused = dev_plan::plan(&spec("collector"), &relay).unwrap_err();
     assert_eq!(refused.to_string(), "relay: undeclared endpoint collector");
+}
+
+/// The typical profile with a `scram_verifier` job, and a `pg_rotation` entry.
+fn typical_with_rotation() -> Value {
+    let mut spec = typical();
+    spec["jobs"][0]["scram_verifier"] = json!({"ccsd_socket": "/srv/run/ccsd.sock",
+        "path": "/melt/db/postgres", "destination": "127.0.0.1:6543"});
+    spec["pg_rotation"] = json!([{"role": "app_rw", "database": "app", "ccsd_socket": "/srv/run/ccsd.sock",
+        "broker": {"endpoint": "/srv/run/pg/api", "socket": 6571},
+        "admin": {"role": "app_admin", "endpoint": "/srv/run/pg/admin", "socket": 6572},
+        "upstream": "127.0.0.1:6543"}]);
+    spec
+}
+
+/// The first phase of a two-phase run is the `scram_verifier` job and the service that mounts the volume it writes,
+/// with no `queue_api` and no `pg_rotation`. Every other field is the spec's.
+#[test]
+fn plan_database_phase_is_the_scram_verifier_job_and_its_database_service() {
+    let spec = typical_with_rotation();
+    let (job, database) = (&spec["jobs"][0], &spec["services"][0]);
+    assert_eq!(
+        (&job["name"], &database["name"]),
+        (&json!("initdb"), &json!("postgres"))
+    );
+    let phase = dev_plan::database_phase(&spec).expect("a first phase");
+    assert_eq!(phase["jobs"], json!([job]));
+    assert_eq!(phase["services"], json!([database]));
+    let mut expected = spec.clone();
+    let fields = expected.as_object_mut().unwrap();
+    assert!(fields.remove("queue_api").is_some() && fields.remove("pg_rotation").is_some());
+    fields.insert("jobs".into(), json!([job]));
+    fields.insert("services".into(), json!([database]));
+    assert_eq!(phase, expected);
+}
+
+/// No `scram_verifier`, or none that writes a volume a service mounts, as when the database server is outside the
+/// spec: there is no first phase.
+#[test]
+fn plan_database_phase_is_none_without_a_scram_verifier_or_a_database_of_the_spec() {
+    let mut none = typical_with_rotation();
+    none["jobs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("scram_verifier");
+    assert_eq!(dev_plan::database_phase(&none), None);
+    assert_eq!(dev_plan::database_phase(&typical()), None);
+    let mut outside = typical_with_rotation();
+    outside["jobs"][0]["volumes"] = json!({"verifier": "/var/lib/verifier"});
+    assert_eq!(dev_plan::database_phase(&outside), None);
+    let mut reads = typical_with_rotation();
+    reads["jobs"][0]["volumes"] = json!({"pgdata": {"path": "/data", "read_only": true}});
+    assert_eq!(dev_plan::database_phase(&reads), None);
 }
 
 // ---- running melt -------------------------------------------------------------------------------
@@ -509,6 +562,15 @@ fn refused_an_up_root_that_is_a_symlink_or_climbs() {
     }
 }
 
+/// The typical profile with a `scram_verifier` job whose CCSD socket is where `socket` says.
+fn typical_with_socket(socket: &str) -> String {
+    swap(
+        TYPICAL,
+        "    run_once: true\n",
+        &format!("    run_once: true\n    scram_verifier: {{ccsd_socket: '{socket}', path: /melt/db/postgres, destination: '127.0.0.1:6543'}}\n"),
+    )
+}
+
 /// The CCSD stage refuses before anything exists, before the launcher is asked for anything: a `--ccsd-policy` file of
 /// another mode than `development`, and a CCSD socket outside the run's root.
 #[test]
@@ -519,14 +581,6 @@ fn refused_a_team_ccsd_policy_and_a_ccsd_socket_outside_the_root() {
         "team-policy.json",
         include_str!("fixtures/dev_ccsd/team-policy.json"),
     );
-    // The typical profile with a scram_verifier job whose CCSD socket is where `socket` says.
-    let with_ccsd = |socket: &str| {
-        swap(
-            TYPICAL,
-            "    run_once: true\n",
-            &format!("    run_once: true\n    scram_verifier: {{ccsd_socket: '{socket}', path: /melt/db/postgres, destination: '127.0.0.1:6543'}}\n"),
-        )
-    };
     // It lacks every feature, so a refusal of the CCSD stage is made before the launcher's.
     let launcher = scripted_launcher(&home.0, "none");
     for (spec, policy, why) in [
@@ -536,7 +590,7 @@ fn refused_a_team_ccsd_policy_and_a_ccsd_socket_outside_the_root() {
             "error: ccsd policy: mode \"team\" is refused; a dev run applies only a development policy (ccsd ADR 0012)\n",
         ),
         (
-            with_ccsd("/srv/outside/ccsd.sock"),
+            typical_with_socket("/srv/outside/ccsd.sock"),
             None,
             "error: ccsd: the CCSD socket /srv/outside/ccsd.sock is not under the dev run's root ",
         ),
@@ -590,6 +644,182 @@ fn refused_a_host_with_no_delegated_cgroup() {
     // It passes the launcher checks, so the cgroup check is the one that refuses.
     let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
     refused(&home, &spec, &relay, &launcher, &["(no-cgroup-delegation)"]);
+}
+
+/// The `ccsd` programs as executables that do nothing: enough for the refusals, which start none.
+fn stub_ccsd_programs(dir: &Path) -> PathBuf {
+    let bins = dir.join("bins");
+    std::fs::create_dir(&bins).unwrap();
+    for name in ["ccsd", "ccsd-ctl", "ccsd-pg-broker"] {
+        std::fs::write(bins.join(name), "").unwrap();
+        std::fs::set_permissions(bins.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bins
+}
+
+/// The refusals of `--init-host` and `--first-admin`, asked of `run`, `hold`, `up` and `check`: each exits 2 with its
+/// text and makes no path. They come after the CCSD stage's and before the launcher's, which a launcher that lacks
+/// every feature then shows for flags that pass.
+#[test]
+fn refused_init_host_and_first_admin_before_anything_exists() {
+    const SECRET: &str = "a-first-password-that-no-line-may-hold";
+    let home = Dir::new("mdr");
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let plain = home.write("plain.yaml", TYPICAL);
+    let ccsd = home.write("ccsd.yaml", &typical_with_socket("@ROOT@/ccsd.sock"));
+    let launcher = scripted_launcher(&home.0, "none");
+    let bins = stub_ccsd_programs(&home.0);
+    let password = home.write("first.password", &format!("{SECRET}\n"));
+    let empty = home.write("empty.password", &format!("\n{SECRET}\n"));
+    let full = home.0.join("full");
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(full.join("mine"), "keep").unwrap();
+    let new = home.0.join("new");
+    std::fs::create_dir(&new).unwrap();
+    std::os::unix::fs::symlink(&new, home.0.join("link")).unwrap();
+    std::os::unix::fs::symlink(&home.0, home.0.join("alias")).unwrap();
+    let up_root = home.0.join("up-root");
+    let at = |p: &Path| p.display().to_string();
+
+    // The names under the parent directory and under each directory a flag names.
+    let held =
+        || [&home.0, &full, &new].map(|dir| entries(dir).into_iter().collect::<BTreeSet<_>>());
+    // `melt dev <mode>` with `flags`, which must exit 2, print nothing on stdout and make no path. Returns stderr.
+    let refused = |mode: &str, spec: &Path, flags: &[&str]| {
+        let before = held();
+        let mut cmd = melt();
+        cmd.args(["dev", mode])
+            .arg(spec)
+            .arg("--relay")
+            .arg(&relay)
+            .args(flags)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("PATH", &bins)
+            .env("FASTENV_THROWAWAY_NS", &launcher);
+        match mode {
+            "run" => {
+                cmd.args(["--", "true"]);
+            }
+            "up" => {
+                cmd.arg("--root").arg(&up_root);
+            }
+            _ => {}
+        }
+        let ran = bounded(&mut cmd, Duration::from_secs(60));
+        assert_eq!(ran.status.code(), Some(2), "{mode} {flags:?}: {ran:?}");
+        assert!(ran.stdout.is_empty(), "{mode} {flags:?}: {ran:?}");
+        assert_eq!(held(), before, "{mode} {flags:?} made a path");
+        assert!(!up_root.exists(), "{mode} {flags:?} made the root");
+        assert!(
+            !ran.stderr.contains(SECRET),
+            "{mode} {flags:?} printed the password"
+        );
+        ran.stderr
+    };
+    const MODES: [&str; 4] = ["run", "hold", "up", "check"];
+
+    let first = format!("/carbonext/admin/first={}", at(&password));
+    let host = at(&home.0.join("host"));
+    for mode in MODES {
+        // A spec that names no CCSD socket.
+        for (flags, flag) in [
+            (vec!["--init-host", &host], "--init-host"),
+            (vec!["--first-admin", &first], "--first-admin"),
+            (
+                vec!["--first-admin", &first, "--init-host", &host],
+                "--init-host",
+            ),
+        ] {
+            assert_eq!(
+                refused(mode, &plain, &flags),
+                format!("error: ccsd: {flag} needs a spec that names a CCSD socket\n"),
+                "{mode}"
+            );
+        }
+        // The directory of --init-host.
+        for (dir, why) in [
+            ("host".to_owned(), "is not an absolute path"),
+            (format!("{}/../host", at(&new)), "holds `..`"),
+            (at(&home.0.join("link")), "is a symlink"),
+            (format!("{}/", at(&home.0.join("link"))), "is a symlink"),
+            (at(&full), "is not empty"),
+        ] {
+            assert_eq!(
+                refused(mode, &ccsd, &["--init-host", &dir]),
+                format!("error: ccsd: --init-host {dir} {why}\n"),
+                "{mode}"
+            );
+        }
+        let file = at(&password);
+        let said = refused(mode, &ccsd, &["--init-host", &file]);
+        let start =
+            format!("error: ccsd: --init-host {file} is not a directory that can be read: ");
+        assert!(said.starts_with(&start), "{mode}: {said}");
+        // --first-admin.
+        for (value, why) in [
+            (
+                "typed-by-mistake".to_owned(),
+                "takes <ccsd-path>=<file>, and its value holds no `=`".to_owned(),
+            ),
+            (
+                format!("carbonext/first={}", at(&password)),
+                ": the CCSD path before `=` is not absolute".to_owned(),
+            ),
+            (
+                format!("/first={}", at(&empty)),
+                format!(": the first line of {} is empty", at(&empty)),
+            ),
+        ] {
+            let gap = if why.starts_with(':') { "" } else { " " };
+            assert_eq!(
+                refused(mode, &ccsd, &["--first-admin", &value]),
+                format!("error: ccsd: --first-admin{gap}{why}\n"),
+                "{mode}"
+            );
+        }
+        for unread in [home.0.join("absent"), full.clone()] {
+            let said = refused(
+                mode,
+                &ccsd,
+                &["--first-admin", &format!("/first={}", at(&unread))],
+            );
+            let start = format!("error: ccsd: --first-admin: cannot read {}: ", at(&unread));
+            assert!(said.starts_with(&start), "{mode}: {said}");
+        }
+        // Flags that pass: the refusal is the launcher's, the one after them.
+        let said = refused(
+            mode,
+            &ccsd,
+            &["--init-host", &at(&new), "--first-admin", &first],
+        );
+        assert!(said.contains("launcher-lacks-features"), "{mode}: {said}");
+        assert!(
+            !said.contains("--init-host") && !said.contains("--first-admin"),
+            "{mode}: {said}"
+        );
+    }
+    // A directory in the root, which the run removes: `up` is given one, and `check` stands in `/r`.
+    for (mode, dir, root) in [
+        ("up", at(&up_root.join("host")), at(&up_root)),
+        ("up", at(&up_root), at(&up_root)),
+        ("up", at(&home.0.join("alias/up-root/host")), at(&up_root)),
+        ("check", "/r/host".to_owned(), "/r".to_owned()),
+    ] {
+        assert_eq!(
+            refused(mode, &ccsd, &["--init-host", &dir]),
+            format!("error: ccsd: --init-host {dir} is inside the dev run's root {root}, which the run removes\n")
+        );
+    }
+    // A directory that holds the root the run makes: it is not empty once the run stands.
+    let parent = at(&home.0.join("tmp"));
+    for mode in ["run", "hold"] {
+        let said = refused(mode, &ccsd, &["--init-host", &parent]);
+        let start = format!(
+            "error: ccsd: --init-host {parent} holds the dev run's root {parent}/melt-dev-"
+        );
+        assert!(said.starts_with(&start), "{mode}: {said}");
+    }
 }
 
 // ---- melt dev check and melt dev status ---------------------------------------------------------
@@ -823,6 +1053,191 @@ fn status_exits_1_when_the_holder_never_answers() {
         format!("{}nothing ended within 40 s\n", no_answer(&root))
     );
     drop(socket);
+}
+
+// ---- melt dev status and pg_rotation ------------------------------------------------------------
+
+/// A held run this test plays, whose rendered spec has the two `pg_rotation` entries `app_rw` and `ingest` of the
+/// full CCSD fixture. No database, CCSD or broker of it runs.
+struct Rotations {
+    /// Holds the run, and removes it when dropped.
+    _home: Dir,
+    root: PathBuf,
+    socket: UnixListener,
+}
+
+/// What stands in for the serving broker of one entry: its listener, and a process that passes for its session
+/// supervisor, whose arguments end `pg-supervise <spec> <role>` and whose standard error is the supervisor's log.
+struct Serving {
+    broker: Option<UnixListener>,
+    supervisor: std::process::Child,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        // The group this test started, whose leader is not reaped yet.
+        signal(-(self.supervisor.id() as libc::pid_t), libc::SIGKILL);
+        let _ = self.supervisor.wait();
+    }
+}
+
+impl Rotations {
+    fn new() -> Rotations {
+        let home = Dir::new("mds");
+        let (root, socket) = held_run(&home);
+        let spec = include_str!("fixtures/dev_ccsd/full.yaml")
+            .replace("@ROOT@", &root.display().to_string())
+            .replace("@PG@", "1");
+        std::fs::write(root.join("dev.yaml"), spec).unwrap();
+        std::fs::create_dir_all(root.join("melt/pg-rotation")).unwrap();
+        Rotations {
+            _home: home,
+            root,
+            socket,
+        }
+    }
+
+    /// The file `<role>.<kind>` of the deploy's rotation state.
+    fn state(&self, role: &str, kind: &str) -> PathBuf {
+        self.root.join(format!("melt/pg-rotation/{role}.{kind}"))
+    }
+
+    /// The state of a broker of `role` that serves, as `melt deploy` and its supervisor leave it.
+    fn serve(&self, role: &str) -> Serving {
+        let (dir, number) = match role {
+            "app_rw" => ("api", 6571),
+            _ => ("ingest", 6573),
+        };
+        let endpoint = self.root.join("pg").join(dir);
+        std::fs::create_dir_all(&endpoint).unwrap();
+        let broker = UnixListener::bind(endpoint.join(format!(".s.PGSQL.{number}"))).unwrap();
+        let log = std::fs::File::create(self.state(role, "supervisor.log")).unwrap();
+        // The second command keeps the shell from replacing itself with `sleep`.
+        let supervisor = Command::new("/bin/sh")
+            .args(["-c", "sleep 120; :", "stand-in", "pg-supervise"])
+            .arg(self.root.join("dev.yaml"))
+            .arg(role)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            self.state(role, "supervisor.pid"),
+            format!("{}\n", supervisor.id()),
+        )
+        .unwrap();
+        self.record(role, "ok", "session renewed");
+        Serving {
+            broker: Some(broker),
+            supervisor,
+        }
+    }
+
+    /// The status the supervisor of `role` records, now.
+    fn record(&self, role: &str, state: &str, detail: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            self.state(role, "status"),
+            format!("state={state}\nat={now}\nrenewed={now}\ndetail={detail}\n"),
+        )
+        .unwrap();
+    }
+
+    /// `melt dev status` of the run, whose holder answers `reply`. The exit code and the lines it printed.
+    fn status(&self, reply: &'static str) -> (Option<i32>, Vec<String>) {
+        let socket = self.socket.try_clone().unwrap();
+        let holder = std::thread::spawn(move || {
+            let (mut client, _) = socket.accept().unwrap();
+            client.write_all(reply.as_bytes()).unwrap();
+        });
+        let ran = bounded(
+            melt().args(["dev", "status"]).arg(&self.root),
+            Duration::from_secs(60),
+        );
+        holder.join().unwrap();
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let lines = ran.stderr.lines().map(str::to_owned).collect();
+        (ran.status.code(), lines)
+    }
+}
+
+#[test]
+fn status_pg_rotation_line_of_each_serving_broker_exits_0_after_the_answer() {
+    let run = Rotations::new();
+    let _app = run.serve("app_rw");
+    let _ingest = run.serve("ingest");
+    let (code, lines) = run.status("ready\n");
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0], "dev status: ready");
+    for (line, role) in lines[1..].iter().zip(["app_rw", "ingest"]) {
+        let start = format!("pg_rotation {role}: broker serving, session renewed at unix ");
+        assert!(line.starts_with(&start), "{lines:?}");
+    }
+    // A run that is not ready stays so with every broker serving, and its answer is the last line.
+    let (code, lines) = run.status("not ready: postgres (Exited/Healthy)\n");
+    assert_eq!(code, Some(1), "{lines:?}");
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("dev status: not ready: postgres (Exited/Healthy)"),
+        "{lines:?}"
+    );
+}
+
+/// The defeat run: with no database running, and the rotation broker of an entry not serving, `status` prints a
+/// `FAILED` line for it and exits 1, though the holder answers `ready`. The failed line is the last, the one a
+/// runbook step reports.
+#[test]
+fn status_pg_rotation_line_that_fails_exits_1_and_is_the_last_line() {
+    let run = Rotations::new();
+    let failed = |role: &str, why: &str| {
+        let (code, lines) = run.status("ready\n");
+        assert_eq!(code, Some(1), "{why}: {lines:?}");
+        assert_eq!(lines.len(), 3, "{why}: {lines:?}");
+        let start = format!("pg_rotation {role}: FAILED: {why}");
+        assert!(lines[2].starts_with(&start), "{why}: {lines:?}");
+        lines
+    };
+    // Nothing recorded for any entry: no broker was started.
+    let (code, lines) = run.status("ready\n");
+    assert_eq!(code, Some(1), "{lines:?}");
+    for (line, role) in lines[1..].iter().zip(["app_rw", "ingest"]) {
+        let start = format!("pg_rotation {role}: no session supervisor ");
+        assert!(line.starts_with(&start), "{lines:?}");
+    }
+    let mut ingest = run.serve("ingest");
+    // A session and no status.
+    std::fs::write(run.state("app_rw", "session"), "session\n").unwrap();
+    let lines = failed("app_rw", "no session status is recorded");
+    assert!(
+        lines[1].starts_with("pg_rotation ingest: broker serving,"),
+        "{lines:?}"
+    );
+    // A recorded status and no supervisor.
+    run.record("app_rw", "ok", "session renewed");
+    failed("app_rw", "the session supervisor is not running");
+    // The broker of the other entry stops listening, and then its supervisor ends.
+    let app = run.serve("app_rw");
+    ingest.broker = None;
+    let lines = failed("ingest", "the broker does not listen at ");
+    assert!(
+        lines[1].starts_with("pg_rotation app_rw: broker serving,"),
+        "{lines:?}"
+    );
+    drop(ingest);
+    failed("ingest", "the session supervisor is not running");
+    drop(app);
+    // A rendered spec that does not parse says nothing of a broker, so the status fails.
+    std::fs::write(run.root.join("dev.yaml"), "release: [").unwrap();
+    let (code, lines) = run.status("ready\n");
+    assert_eq!(code, Some(1), "{lines:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].starts_with("dev status: "), "{lines:?}");
 }
 
 // ---- TARGET_DIGEST ------------------------------------------------------------------------------
@@ -1477,6 +1892,12 @@ fn main() {
             assert_eq!(std::env::var("MELT_DB_USER").as_deref(), Ok("app_rw"));
             serve(8080);
         }
+        // The live first deploy run: the api has the key file `melt init-host` made, and the rotated role's broker.
+        "first-api" => {
+            secret("master.keys");
+            assert_eq!(std::env::var("MELT_DB_USER").as_deref(), Ok("app_rw"));
+            serve(8080);
+        }
         // The check on the host: the api answers through the relay, then exit with the code asked for.
         "check" => {
             let port: u16 = args[2].parse().expect("a port");
@@ -1786,9 +2207,8 @@ fn asked_status(root: &Path) -> Ran {
     bounded(&mut cmd, Duration::from_secs(120))
 }
 
-/// The root processes of the held run's api jobs: those below the process the run record names whose arguments are
-/// the app's `serve`.
-fn api_jobs(root: &Path) -> Vec<u32> {
+/// The processes below the one the run record in `root` names whose arguments, as `/proc` has them, `wanted` takes.
+fn jobs_below(root: &Path, wanted: impl Fn(&[u8]) -> bool) -> Vec<u32> {
     let record = std::fs::read_to_string(root.join(".melt-dev-run")).unwrap_or_default();
     let record: Value = serde_json::from_str(&record).unwrap_or_default();
     let Some(holder) = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
@@ -1809,11 +2229,13 @@ fn api_jobs(root: &Path) -> Vec<u32> {
     }
     below
         .into_iter()
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|args| args == b"/app/app\0serve\0")
-        })
+        .filter(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|args| wanted(&args)))
         .collect()
+}
+
+/// The root processes of the held run's api jobs: those whose arguments are the app's `serve`.
+fn api_jobs(root: &Path) -> Vec<u32> {
+    jobs_below(root, |args| args == b"/app/app\0serve\0")
 }
 
 #[test]
@@ -2046,6 +2468,15 @@ fn ccsd_bins() -> PathBuf {
     target.join("debug")
 }
 
+/// This process's `PATH` with the directory of the built CCSD programs ([`ccsd_bins`]) before it.
+fn path_with_ccsd() -> std::ffi::OsString {
+    let bins = ccsd_bins();
+    std::env::join_paths(std::iter::once(bins).chain(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    )))
+    .unwrap()
+}
+
 /// Every live `ccsd` or `ccsd-pg-broker` whose arguments name a path under `root`, by program name.
 fn ccsd_processes(root: &Path) -> Vec<String> {
     let under = format!("{}/", root.display());
@@ -2155,11 +2586,7 @@ fn live_ccsd_up_and_stop() {
         return;
     }
     let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
-    let bins = ccsd_bins();
-    let path = std::env::join_paths(std::iter::once(bins).chain(std::env::split_paths(
-        &std::env::var_os("PATH").expect("PATH"),
-    )))
-    .unwrap();
+    let path = path_with_ccsd();
     let pg = melt_runtime::testpg::start();
     pg.psql("create database app").unwrap();
     let dir = Dir::new("mdc");
@@ -2288,4 +2715,349 @@ fn live_ccsd_up_and_stop() {
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(ccsd_processes(&root), Vec::<String>::new());
     assert_eq!(left_under_runs(), Vec::<String>::new());
+}
+
+// ---- the live first deploy ----------------------------------------------------------------------
+
+/// A spec with a database server of its own, as a Melt app's dev spec has: `initdb` gets CCSD's verifier of the admin
+/// password, the api names the key file `melt init-host` writes, and its role is rotated, as a member of the role
+/// `melt init-host` makes. `@PG@` is the database's port, in its job and on the relay. `@PGIMAGE@` is the pinned
+/// Postgres image of the layout `@STORE@`, and `@HOST@` the directory of `--init-host`.
+const FIRST_APP: &str = r#"release: first-1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: firstdeploy}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+jobs:
+  - name: initdb
+    image: "@PGIMAGE@"
+    layout: "@STORE@"
+    user: postgres
+    entrypoint: [/bin/sh, -c]
+    args:
+      - |
+        v="$MELT_PG_ADMIN_VERIFIER"; unset MELT_PG_ADMIN_VERIFIER
+        printf %s "$v" | /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/data -U postgres --auth=scram-sha-256 -E UTF8 --locale=C --pwfile=/dev/stdin
+    profile: native-service
+    scram_verifier: {ccsd_socket: "@ROOT@/ccsd.sock", path: /melt/db/postgres, destination: "127.0.0.1:@PG@"}
+    volumes: {pgdata: /var/lib/postgresql/data}
+    run_once: true
+    timeout_secs: 300
+    limits: {memory_mb: 512, pids: 64, cpu_millis: 1000, disk_mb: 256}
+services:
+  - name: postgres
+    after: [initdb]
+    image: "@PGIMAGE@"
+    layout: "@STORE@"
+    user: postgres
+    entrypoint: [/bin/sh, -c]
+    args:
+      - |
+        exec /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/data -c listen_addresses=127.0.0.1 -p @PG@ -c unix_socket_directories= -c dynamic_shared_memory_type=mmap
+    profile: native-service
+    ingress: [postgres]
+    volumes: {pgdata: /var/lib/postgresql/data}
+    health: {kind: tcp, port: @PG@, deadline_secs: 120}
+    limits: {memory_mb: 1024, pids: 256, cpu_millis: 2000, disk_mb: 4096}
+  - name: api
+    after: [postgres]
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app/app, first-api]
+    profile: native-service
+    database: {role: app_rw, name: superfield_app, endpoint: "@ROOT@/volumes/data/pg-app", socket: 6571, volume: pg-app}
+    secrets: {master.keys: "@HOST@/kms/master.keys"}
+    health: {kind: http, port: 8080, path: /healthz}
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}
+pg_rotation:
+  - role: app_rw
+    database: superfield_app
+    broker: {endpoint: "@ROOT@/volumes/data/pg-app", socket: 6571}
+    admin: {role: postgres, endpoint: "@ROOT@/pg-admin", socket: 6572}
+    ccsd_socket: "@ROOT@/ccsd.sock"
+    upstream: "127.0.0.1:@PG@"
+    path: /melt/db/app_rw-rotation
+    admin_path: /melt/db/app_rw-rotation-admin
+    member_of: [app_rw]
+"#;
+
+/// The CCSD path of the first administrator's password.
+const FIRST_ADMIN: &str = "/carbonext/admin/first";
+
+/// The pinned Postgres image as this host's platform of it, which `store` holds. A deploy pushes a whole layout image,
+/// and the store holds one platform of the pinned index.
+fn postgres_of_this_host(store: &Path) -> String {
+    let (name, digest) = melt_runtime::testpg::IMAGE.split_once('@').unwrap();
+    let blob = store
+        .join("blobs/sha256")
+        .join(digest.trim_start_matches("sha256:"));
+    let index: Value = serde_json::from_slice(&std::fs::read(blob).unwrap()).unwrap();
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let platform = index["manifests"]
+        .as_array()
+        .expect("the pinned image is an index")
+        .iter()
+        .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch)
+        .and_then(|m| m["digest"].as_str())
+        .expect("an image of this host's platform");
+    format!("{name}@{platform}")
+}
+
+/// [`FIRST_APP`] but for `@HOST@`, with the database on a free port and a real image of [`APP`], and its relay file.
+fn first_app(dir: &Dir) -> (String, PathBuf) {
+    let binary = static_binary(&dir.0, "app", APP);
+    let layout = dir.0.join("layout-app");
+    let store = melt_runtime::testpg::ensure_image().expect("the pinned Postgres image");
+    let [pg] = free_ports();
+    let text = FIRST_APP
+        .replace("@PG@", &pg.to_string())
+        .replace("@PGIMAGE@", &postgres_of_this_host(&store))
+        .replace("@STORE@", &store.display().to_string());
+    let placeholder = "image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1\n";
+    let draft = swap(
+        &text,
+        placeholder,
+        &format!("{placeholder}    layout: {}\n", layout.display()),
+    );
+    let draft = swap(
+        &swap(&swap(&draft, "@ROOT@", "/srv/run"), "@HOST@", "/srv/host"),
+        "deployment: firstdeploy}",
+        "deployment: firstdeploy, registry: 'http://127.0.0.1:1'}",
+    );
+    let draft = dir.write("draft.yaml", &draft);
+    let built = bounded(
+        melt()
+            .args(["image", "build", "--binary"])
+            .arg(&binary)
+            .arg("--out")
+            .arg(&layout)
+            .arg("--points-from")
+            .arg(&draft)
+            .args(["--repository", "registry.example/app"]),
+        Duration::from_secs(300),
+    );
+    assert!(built.status.success(), "{built:?}");
+    let image = format!(
+        "image: registry.example/app:1@{}\n    layout: {}\n",
+        after(&built.stdout, "digest: "),
+        layout.display()
+    );
+    let relay = json!([
+        {"name": "postgres", "class": "ingress", "to": {"kind": "job_port", "port": pg},
+         "listen_port": pg, "slots": 24, "max_buffer_bytes": 65536},
+        {"name": "pg-health", "class": "health", "to": {"kind": "job_port", "port": pg},
+         "slots": 16, "max_buffer_bytes": 65536},
+        {"name": "api-health", "class": "health", "to": {"kind": "job_port", "port": 8080},
+         "slots": 8, "max_buffer_bytes": 65536, "health_paths": ["/healthz"]}
+    ]);
+    let relay = dir.write("first-relay.json", &relay.to_string());
+    (swap(&text, placeholder, &image), relay)
+}
+
+/// The files under `dir` that hold `needle`. One this user cannot read is passed over.
+fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => found.extend(files_holding(&entry.path(), needle)),
+            Ok(kind) if kind.is_file() => {
+                let holds = std::fs::read(entry.path())
+                    .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle));
+                if holds {
+                    found.push(entry.path());
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_spec() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let path = path_with_ccsd();
+    let dir = Dir::new("mdf");
+    let runs = Dir::new("mdu");
+    let (template, relay) = first_app(&dir);
+    let password = melt_cred::policy::random_password().unwrap();
+    let password_file = dir.write("first.password", &format!("{password}\nnot the password\n"));
+    // The directory of the first run's `--init-host`, whose key file the spec names.
+    let host = dir.0.join("host");
+    let spec = dir.write(
+        "first-app.yaml",
+        &template.replace("@HOST@", &host.display().to_string()),
+    );
+    // `melt dev up` of the spec into `root`, with `out` as the directory of `--init-host`.
+    let dev_up = |root: &Path, out: &Path| {
+        let mut cmd = melt();
+        cmd.args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(root)
+            .arg("--relay")
+            .arg(&relay)
+            .arg("--init-host")
+            .arg(out)
+            .arg("--first-admin")
+            .arg(format!("{FIRST_ADMIN}={}", password_file.display()))
+            .env("PATH", &path);
+        cmd
+    };
+    let root = runs.0.join("melt-dev-first");
+    let up = bounded(&mut dev_up(&root, &host), LIVE_BOUND);
+    let upped = Instant::now();
+    println!("{}", up.stderr);
+
+    // Everything is looked at before the first assertion, and the run is stopped before it too.
+    let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
+    let key_mode = std::fs::metadata(host.join("kms/master.keys"))
+        .map(|m| m.permissions().mode() & 0o777)
+        .ok();
+    let database: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("database.yaml")).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let hash =
+        melt_cred::ccsd::CcsdClient::connect(&root.join("ccsd.sock"), Duration::from_secs(60))
+            .and_then(|mut ccsd| ccsd.password_hash_release(FIRST_ADMIN))
+            .map(|(phc, _)| phc.to_string())
+            .map_err(|e| e.to_string());
+    let rotated = melt_pg::Connection::connect(&melt_pg::ConnectOptions {
+        host: root.join("volumes/data/pg-app").display().to_string(),
+        port: 6571,
+        user: "app_rw".into(),
+        password: melt_core::Redacted::new(String::new()),
+        database: "superfield_app".into(),
+        timeout: Some(Duration::from_secs(60)),
+        statement_timeout: None,
+    })
+    .and_then(|mut c| c.query("select current_user::text", &[]))
+    .map(|rows| rows.rows.first().and_then(|r| r.first().cloned().flatten()))
+    .map_err(|e| e.to_string());
+    let brokers = ccsd_processes(&root);
+    let holding = files_holding(&root, password.as_bytes());
+    // Past a rotation broker session's 60 seconds, so its supervisor's renewals are what keep it serving.
+    std::thread::sleep(Duration::from_secs(75).saturating_sub(upped.elapsed()));
+    let ready = asked_status(&root);
+    // The database server dies under the run, which still holds.
+    let servers = jobs_below(&root, |args| {
+        args.starts_with(b"/usr/lib/postgresql/16/bin/postgres\0-D\0")
+    });
+    for server in &servers {
+        signal(*server as libc::pid_t, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut down = asked_status(&root);
+    while down.status.code() == Some(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        down = asked_status(&root);
+    }
+    let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    println!("{}", stopped.stderr);
+    println!("status 75 s after up:\n{}", ready.stderr);
+    println!("status with the database server killed:\n{}", down.stderr);
+
+    assert_eq!(up.status.code(), Some(0), "{up:?}");
+    assert_eq!(up.stdout, format!("{}\n", root.display()));
+    assert_eq!(key_mode, Some(0o600), "{}/kms/master.keys", host.display());
+    // The first phase was the database alone.
+    let names = |section: &str| -> Vec<String> {
+        database[section]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        (names("jobs"), names("services")),
+        (vec!["initdb".to_owned()], vec!["postgres".to_owned()])
+    );
+    assert!(database.get("pg_rotation").is_none(), "{database}");
+    let (first_spec, whole_spec) = (
+        format!("dev: deploying {}", root.join("database.yaml").display()),
+        format!("dev: deploying {}", root.join("dev.yaml").display()),
+    );
+    let order = [
+        "dev: imported the first administrator's password to /carbonext/admin/first",
+        "dev: ccsd ready store_id=",
+        &first_spec,
+        "dev: job initdb: ran to exit 0",
+        "dev: postgres: healthy",
+        "dev: started the init broker ",
+        "dev: init-host: made the roles app_rw, analytics_w, audit_w and stored their passwords in CCSD",
+        "dev: init-host: wrote ",
+        "dev: stopped the init broker ",
+        &whole_spec,
+        "dev: pg_rotation app_rw: provisioned rotation admin app_rw_rotadm",
+        "dev: postgres: adopted, nothing to change",
+        "dev: api: healthy",
+    ]
+    .map(|start| line_at(&log, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{log}");
+    let count = |start: &str| log.lines().filter(|l| l.starts_with(start)).count();
+    assert_eq!(count("dev: started the init broker "), 4, "{log}");
+    assert_eq!(count("dev: stopped the init broker "), 4, "{log}");
+    // ccsd, the stage's admin broker and the rotation broker: the init brokers are gone.
+    assert_eq!(brokers, ["ccsd", "ccsd-pg-broker", "ccsd-pg-broker"]);
+    // CCSD releases a hash of the first administrator's password, the first line of the file alone.
+    let phc = hash.expect("the hash of the first administrator's password");
+    assert!(phc.starts_with("$argon2id$"), "not an Argon2id hash");
+    let parsed = PasswordHash::new(&phc).expect("a PHC string");
+    assert!(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok());
+    assert_eq!(holding, Vec::<PathBuf>::new(), "files hold the password");
+    assert!(!log.contains(&password) && !up.stderr.contains(&password));
+    // The rotation broker reaches the database as a login of the rotated pair.
+    assert_eq!(rotated, Ok(Some("app_rw_blue".to_owned())));
+    assert_eq!(ready.status.code(), Some(0), "{ready:?}");
+    let lines: Vec<&str> = ready.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{ready:?}");
+    assert_eq!(lines[0], "dev status: ready");
+    assert!(
+        lines[1].starts_with("pg_rotation app_rw: broker serving, session renewed at unix "),
+        "{ready:?}"
+    );
+    assert_eq!(servers.len(), 1, "the database's job: {servers:?}");
+    assert_eq!(down.status.code(), Some(1), "{down:?}");
+    assert!(
+        down.stderr.contains("dev status: not ready: postgres ("),
+        "{down:?}"
+    );
+    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    // The directory of --init-host is the caller's.
+    assert!(host.join("kms/master.keys").is_file());
+
+    // The defeat run, of the same spec, whose key file the first run left: with the first phase skipped, the deploy of
+    // the whole spec finds no database to provision.
+    let root = runs.0.join("melt-dev-onephase");
+    let unused = dir.0.join("host-onephase");
+    let failed = bounded(
+        dev_up(&root, &unused).env("MELT_DEV_TEST_ONE_PHASE", "1"),
+        LIVE_BOUND,
+    );
+    println!("{}", failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        failed
+            .stderr
+            .contains("pg_rotation app_rw: cannot log in as postgres through its broker at "),
+        "{failed:?}"
+    );
+    line_at(&failed.stderr, "dev: error: melt deploy exited 2");
+    assert!(!failed.stderr.contains("database.yaml"), "{failed:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert!(!unused.exists(), "init-host ran");
 }

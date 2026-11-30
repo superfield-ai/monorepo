@@ -1,7 +1,10 @@
 //! `melt dev run|hold|up|stop`: a whole native deployment of one spec on a private fastenv server, removed
 //! afterwards. `melt dev check` makes the refusals of a run, and refuses a `TARGET_DIGEST` the spec does not pin.
 //! It does nothing else. `melt dev status` asks the process that holds a run of `up` or `hold`, over a socket in the
-//! run's root, whether its services are ready.
+//! run's root, whether its services are ready, and prints each `pg_rotation` entry's broker line.
+//!
+//! A spec with a `scram_verifier` job and a `pg_rotation` entry, or run with `--init-host`, deploys in two phases:
+//! the database alone ([`dev_plan::database_phase`]), then `melt init-host` with `--init-host`, then the whole spec.
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`, and "A throwaway server for tests" in
 //! `crates/fastenv/docs/service-seam.md`.
@@ -34,23 +37,31 @@ use fastenv::relay::{Declarations, Declared};
 use fastenv::throwaway::{self, Integrations, Launcher, Options, Renewal, ThrowawayServer};
 use fastenv::watcher_token::{RegisterVolumeRequest, REGISTER_VOLUME};
 use fastenv::wire_serve::{ImagesConfig, VolumesConfig};
+use melt_auth::mnemonic;
 use melt_runtime::{Digest, ImageRef};
 use serde_json::{json, Value};
 
 use crate::deploy::{self, Spec};
-use crate::dev_ccsd::{self, CcsdGuard};
+use crate::dev_ccsd::{self, CcsdGuard, FirstAdmin};
 use crate::dev_plan::{
     self, DevPlan, DEPLOY_PRINCIPAL, SCHEDULER_PRINCIPAL, VOLUME_BYTES, VOLUME_INODES,
 };
+use crate::init_host;
 use crate::native_deploy;
 use crate::scheduler_wiring::READY_LINE;
 
-const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev status <root>";
+const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> [flags] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [flags] | melt dev up <spec.yaml> --root <dir> --relay <file> [flags] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [flags] | melt dev status <root>. Flags: [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>]";
 
 /// The run record in the root: the process that holds the run, which `melt dev stop` ends.
 const RECORD: &str = ".melt-dev-run";
 /// The rendered spec of the run in its root, which the run deploys and asks about for `melt dev status`.
 const SPEC: &str = "dev.yaml";
+/// The spec of the first phase of a two-phase run in its root: the database alone.
+const DATABASE_SPEC: &str = "database.yaml";
+/// A debug build with this variable set skips the first phase and `melt init-host`, and then fails the run. For a
+/// test's defeat run: it can only make a run fail.
+#[cfg(debug_assertions)]
+const ONE_PHASE_HOOK: &str = "MELT_DEV_TEST_ONE_PHASE";
 /// The socket in the root on which the process that holds a run answers `melt dev status`.
 const STATUS_SOCKET: &str = "status.sock";
 /// The whole answer for a run whose every unscaled service is ready. No other answer exits 0.
@@ -185,12 +196,16 @@ struct Args {
     root: Option<PathBuf>,
     /// The `--ccsd-policy` file, applied in place of the policy derived from the spec.
     ccsd_policy: Option<PathBuf>,
+    /// The `--init-host` directory, where `melt init-host` writes its key file between the two phases.
+    init_host: Option<PathBuf>,
+    /// The value of `--first-admin`: `<ccsd-path>=<file>`.
+    first_admin: Option<String>,
     check: Vec<String>,
 }
 
 fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
     let (mut spec, mut relay, mut root, mut check) = (None, None, None, Vec::new());
-    let mut ccsd_policy = None;
+    let (mut ccsd_policy, mut init_host, mut first_admin) = (None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -203,6 +218,12 @@ fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
             "--relay" if relay.is_none() => relay = it.next().map(PathBuf::from),
             "--ccsd-policy" if ccsd_policy.is_none() => {
                 ccsd_policy = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
+            "--init-host" if init_host.is_none() => {
+                init_host = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
+            "--first-admin" if first_admin.is_none() => {
+                first_admin = Some(it.next().cloned().ok_or(USAGE)?)
             }
             "--root" if root.is_none() && matches!(mode, Mode::Up | Mode::Supervise) => {
                 root = it.next().map(PathBuf::from)
@@ -220,6 +241,8 @@ fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
                 relay,
                 root,
                 ccsd_policy,
+                init_host,
+                first_admin,
                 check,
             })
         }
@@ -268,7 +291,11 @@ pub fn cli(args: &[String]) -> ExitCode {
             eprintln!("dev check: ready");
             ExitCode::SUCCESS
         }
-        Mode::Up => up(&args, &root),
+        Mode::Up => {
+            // The supervisor reads what it needs itself. This process keeps no first administrator password.
+            drop(inputs);
+            up(&args, &root)
+        }
         Mode::Supervise => supervise(&root, inputs),
         Mode::Run | Mode::Hold => foreground(&args, &root, inputs),
     }
@@ -365,12 +392,15 @@ struct Inputs {
     /// The spec names a CCSD socket, so the run sets up a CCSD of its own.
     ccsd: bool,
     ccsd_policy: Option<PathBuf>,
+    init_host: Option<PathBuf>,
+    /// The password of `--first-admin`, until the CCSD stage takes it.
+    first_admin: Option<FirstAdmin>,
 }
 
 /// Refuse, by name and in this order: host root, a spec that is not `provider: fastenv` or does not parse, a plan
-/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), for `check` alone a `TARGET_DIGEST` that no service
-/// pins ([`require_pinned`]), a launcher without the required features, and a host without a delegated cgroup or the
-/// launcher's grant.
+/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), then of `--init-host` and `--first-admin`
+/// ([`first_deploy`]), for `check` alone a `TARGET_DIGEST` that no service pins ([`require_pinned`]), a launcher
+/// without the required features, and a host without a delegated cgroup or the launcher's grant.
 fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     // SAFETY: getuid cannot fail.
     if unsafe { libc::getuid() } == 0 {
@@ -403,6 +433,7 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     let ccsd = dev_ccsd::check(&parsed, root, args.ccsd_policy.as_deref())
         .map_err(|e| e.to_string())?
         .is_some();
+    let first_admin = first_deploy(args, root, ccsd)?;
     if let (Mode::Check, Some(target)) = (args.mode, std::env::var_os(TARGET_DIGEST)) {
         require_pinned(&parsed, &target).map_err(|e| format!("digest: {e}"))?;
     }
@@ -426,7 +457,89 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
         native_service,
         ccsd,
         ccsd_policy: args.ccsd_policy.clone(),
+        init_host: args.init_host.clone(),
+        first_admin,
     })
+}
+
+/// The refusals of `--init-host` and `--first-admin`, made before anything exists: either with a spec that names no
+/// CCSD socket (`ccsd` false), then the directory of `--init-host`, then `--first-admin`, whose file is read here.
+fn first_deploy(args: &Args, root: &Path, ccsd: bool) -> Result<Option<FirstAdmin>, String> {
+    let given = [
+        ("--init-host", args.init_host.is_some()),
+        ("--first-admin", args.first_admin.is_some()),
+    ];
+    if let Some((flag, _)) = given.iter().find(|(_, given)| *given && !ccsd) {
+        return Err(format!(
+            "ccsd: {flag} needs a spec that names a CCSD socket"
+        ));
+    }
+    if let Some(dir) = &args.init_host {
+        check_init_host(dir, root)
+            .map_err(|why| format!("ccsd: --init-host {} {why}", dir.display()))?;
+    }
+    args.first_admin
+        .as_deref()
+        .map(FirstAdmin::read)
+        .transpose()
+        .map_err(|e| e.to_string())
+}
+
+/// Why `dir` cannot be the directory of `--init-host`: it is relative, holds `..`, is a symlink, lies in the root,
+/// which the run removes, or is not new or empty, as one that holds the root is not.
+fn check_init_host(dir: &Path, root: &Path) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err("is not an absolute path".into());
+    }
+    if dir.components().any(|c| c == Component::ParentDir) {
+        return Err("holds `..`".into());
+    }
+    // With no trailing slash, which would follow a symlink.
+    let dir: PathBuf = dir.components().collect();
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("is a symlink".into());
+    }
+    let (real, real_root) = (resolved(&dir)?, resolved(root)?);
+    if real.starts_with(&real_root) {
+        return Err(format!(
+            "is inside the dev run's root {}, which the run removes",
+            root.display()
+        ));
+    }
+    if real_root.starts_with(&real) {
+        return Err(format!(
+            "holds the dev run's root {}, so it is not new or empty",
+            root.display()
+        ));
+    }
+    match fs::read_dir(&dir).map(|mut entries| entries.next()) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err("is not empty".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("is not a directory that can be read: {e}")),
+    }
+}
+
+/// `path`, absolute, with each symlink of the part of it that exists resolved.
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        match fs::canonicalize(at) {
+            Ok(real) => return Ok(missing.iter().rev().fold(real, |p, name| p.join(name))),
+            // Nothing is at the name, a symlink that leads nowhere included.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(at).is_err() => {
+                match (at.parent(), at.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        missing.push(name);
+                        at = parent;
+                    }
+                    _ => return Err(format!("cannot be resolved: {}: {e}", at.display())),
+                }
+            }
+            Err(e) => return Err(format!("cannot be resolved: {}: {e}", at.display())),
+        }
+    }
 }
 
 /// Refuse a spec no service of which pins `target`, the digest of a runbook run: the runbook would record that its
@@ -691,13 +804,11 @@ impl Dev {
         // The session supervisor of a `pg_rotation` entry reads the spec this deploy runs.
         deploy::pg_session::remember_spec_file(Some(&spec_file.display().to_string()));
         interrupted()?;
+        let skipped = self.database_first(&rendered, !spec.pg_rotation.is_empty())?;
         say(format_args!("deploying {}", spec_file.display()));
-        let report = deploy::deploy(self.deployed.insert(spec))?;
-        for line in &report.lines {
-            say(line);
-        }
-        if report.code != 0 {
-            return Err(format!("melt deploy exited {}", report.code));
+        self.deploy(spec)?;
+        if skipped {
+            return Err("the first phase was skipped by a test hook, so the run fails".into());
         }
         interrupted()?;
         if !plan.worker_max.is_empty() {
@@ -706,19 +817,80 @@ impl Dev {
         Ok(())
     }
 
+    /// One `melt deploy` of `spec`, which teardown stops from the moment it is attempted.
+    fn deploy(&mut self, spec: Spec) -> Result<(), String> {
+        let report = deploy::deploy(self.deployed.insert(spec))?;
+        for line in &report.lines {
+            say(line);
+        }
+        if report.code != 0 {
+            return Err(format!("melt deploy exited {}", report.code));
+        }
+        Ok(())
+    }
+
+    /// What comes before the deploy of the whole spec, when it has a `pg_rotation` entry (`rotation`) or the run has
+    /// `--init-host`. First the database alone ([`dev_plan::database_phase`] of the rendered spec): `pg_rotation` is
+    /// provisioned on a server that runs. A spec with no database of its own has no such phase. Then, with
+    /// `--init-host`, `melt init-host`. True when the test hook skipped both.
+    fn database_first(&mut self, rendered: &Value, rotation: bool) -> Result<bool, String> {
+        let out = self.inputs.init_host.clone();
+        if !rotation && out.is_none() {
+            return Ok(false);
+        }
+        if let Some(database) = dev_plan::database_phase(rendered) {
+            #[cfg(debug_assertions)]
+            if std::env::var_os(ONE_PHASE_HOOK).is_some() {
+                return Ok(true);
+            }
+            let file = self.root.join(DATABASE_SPEC);
+            let text = database.to_string();
+            write_private(&file, &text)?;
+            say(format_args!("deploying {}", file.display()));
+            Spec::parse(&text)
+                .and_then(|spec| self.deploy(spec))
+                .map_err(|e| format!("database deploy: {e}"))?;
+            interrupted()?;
+        }
+        if let Some(out) = out {
+            self.init_host(&out)?;
+            interrupted()?;
+        }
+        Ok(false)
+    }
+
+    /// `melt init-host --out out` in this process, through admin brokers the run's CCSD stage starts for it and stops
+    /// again. The recovery phrase is made here and goes nowhere: it is not printed, written or passed on, and is
+    /// zeroized when dropped. The key file `out` gets is the caller's, and the run never removes it.
+    fn init_host(&mut self, out: &Path) -> Result<(), String> {
+        let ccsd = self.ccsd.as_mut().ok_or("init-host: the run has no CCSD")?;
+        let config = ccsd.start_init_brokers(out).map_err(|e| e.to_string())?;
+        let (phrase, _) = mnemonic::generate().map_err(|e| format!("init-host: {e}"))?;
+        let report = init_host::run(&config, &phrase).map_err(|e| format!("init-host: {e}"))?;
+        say(format_args!(
+            "init-host: made the roles {} and stored their passwords in CCSD",
+            report.roles.join(", ")
+        ));
+        for file in &report.files {
+            say(format_args!("init-host: wrote {}", file.display()));
+        }
+        ccsd.stop_init_brokers().map_err(|e| e.to_string())
+    }
+
     /// The CCSD stage, after the server started and before the deploy ([`dev_ccsd::setup`]).
     fn set_up_ccsd(&mut self, spec: &Spec) -> Result<(), String> {
+        let first_admin = self.inputs.first_admin.take();
         let server = self.server.as_ref();
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let stage = match &self.inputs.ccsd_policy {
-            None => dev_ccsd::setup(spec, &self.root, uid, server),
-            Some(file) if self.inputs.ccsd => {
-                dev_ccsd::setup_with(spec, &self.root, uid, server, Some(file))
-            }
-            Some(_) => {
+        let stage = match (self.inputs.ccsd_policy.as_deref(), first_admin) {
+            (None, None) => dev_ccsd::setup(spec, &self.root, uid, server),
+            (Some(_), _) if !self.inputs.ccsd => {
                 say("the spec names no CCSD socket, so --ccsd-policy is not applied");
                 Ok(None)
+            }
+            (file, first_admin) => {
+                dev_ccsd::setup_with(spec, &self.root, uid, server, file, first_admin)
             }
         };
         self.ccsd = stage.map_err(|e| e.to_string())?;
@@ -1067,6 +1239,15 @@ fn start_supervisor(args: &Args, root: &Path) -> Result<bool, String> {
     if let Some(file) = &args.ccsd_policy {
         cmd.arg("--ccsd-policy").arg(absolute(file)?);
     }
+    if let Some(dir) = &args.init_host {
+        cmd.arg("--init-host").arg(dir);
+    }
+    // The CCSD path and the file's name. The refusals read the file, so the value holds a `=`.
+    if let Some((path, file)) = args.first_admin.as_deref().and_then(|a| a.split_once('=')) {
+        let mut value = std::ffi::OsString::from(format!("{path}="));
+        value.push(absolute(Path::new(file))?);
+        cmd.arg("--first-admin").arg(value);
+    }
     // SAFETY: setsid and pthread_sigmask are async-signal-safe. The supervisor outlives this process and its
     // terminal, and starts with the ending signals held.
     unsafe {
@@ -1228,10 +1409,12 @@ fn stop(root: &Path) -> ExitCode {
 // ---- status -------------------------------------------------------------------------------------
 
 /// `melt dev status <root>`: ask the process that holds the live run in `root` whether each unscaled service of the
-/// spec the run rendered is ready. Exit 0 only when it answers that each is. Exit 1 when one is not, naming each, when
-/// the root holds no live run, and when no whole answer comes. With `TARGET_DIGEST` set, it exits 1 before it asks
-/// unless a service of the rendered spec pins that digest. It makes and changes nothing. Its one line is the whole
-/// answer, which `melt runbook step` reports on a failure.
+/// spec the run rendered is ready, and say what each `pg_rotation` entry's broker does ([`rotation_lines`]). Exit 0
+/// only when the holder answers that each service is ready and each broker serves. Exit 1 when one is not, naming
+/// each, when the root holds no live run, and when no whole answer comes. With `TARGET_DIGEST` set, it exits 1 before
+/// it asks unless a service of the rendered spec pins that digest. It makes and changes nothing. The holder's answer
+/// is one line, and each entry adds one. The lines that fail come last, so the line `melt runbook step` reports on a
+/// failure, the last one, names a failure.
 fn status(root: &Path) -> ExitCode {
     let root = match absolute_root(root) {
         Ok(r) => r,
@@ -1250,23 +1433,48 @@ fn status(root: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    match ask_holder(root.join(STATUS_SOCKET), STATUS_REPLY_WAIT) {
-        Ok(answer) => {
-            eprintln!("dev status: {answer}");
-            if answer == READY {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-        Err(e) => {
-            eprintln!(
+    let answer = match ask_holder(root.join(STATUS_SOCKET), STATUS_REPLY_WAIT) {
+        Ok(answer) => (answer == READY, format!("dev status: {answer}")),
+        Err(e) => (
+            false,
+            format!(
                 "dev status: no answer from the run at {}: {e}",
                 root.display()
-            );
-            ExitCode::from(1)
-        }
+            ),
+        ),
+    };
+    let mut lines = vec![answer];
+    lines.extend(rotation_lines(&root));
+    lines.sort_by_key(|(good, _)| !good);
+    for (_, line) in &lines {
+        eprintln!("{line}");
     }
+    if lines.iter().all(|(good, _)| *good) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// One line for each `pg_rotation` entry of the spec the run in `root` rendered, the one `melt deploy status` prints,
+/// and whether it says the broker serves. They come from the run's own files and sockets, which any process of the
+/// user reads, so the holder is not asked. A run that rendered no spec yet has none.
+fn rotation_lines(root: &Path) -> Vec<(bool, String)> {
+    if !root.join(SPEC).exists() {
+        return Vec::new();
+    }
+    let spec = match rendered_spec(root) {
+        Ok(spec) => spec,
+        Err(e) => return vec![(false, format!("dev status: {}", e.replace('\n', " ")))],
+    };
+    spec.pg_rotation
+        .iter()
+        .zip(deploy::pg_rotation::status(&spec))
+        .map(|(entry, line)| {
+            let serving = format!("pg_rotation {}: broker serving,", entry.role);
+            (line.starts_with(&serving), line)
+        })
+        .collect()
 }
 
 /// The answer on `socket`: one whole line and then the end of the stream. Anything else is an error, and so is no end
