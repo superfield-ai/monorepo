@@ -1,0 +1,17 @@
+{
+  "mode": "team",
+  "store_id": "STORE_ID",
+  "policy_epoch": 1,
+  "roster_epoch": 1,
+  "rules": [
+    {
+      "id": "melt-db-bootstrap",
+      "kind": "allow",
+      "actions": ["release"],
+      "uids": [1000],
+      "paths": ["/melt/db/postgres"],
+      "tiers": [1],
+      "delivery_modes": ["scram-verifier"]
+    }
+  ]
+}

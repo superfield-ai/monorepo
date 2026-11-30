@@ -1,0 +1,1802 @@
+//! `melt dev run|hold|up|stop` (feature `melt-dev-run`).
+//!
+//! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`.
+//!
+//! `plan_*` and `refused_*` run everywhere, the CI lane included: the plan is pure, and every refusal but the cgroup
+//! one is made before the host is asked for a cgroup. The refusal of a host with no delegated cgroup runs only on such
+//! a host, as the CI image is. `teardown_*` fails a bring-up under a stand-in fastenv-ns that this test builds, so a
+//! real throwaway server starts and is torn down. It needs a delegated cgroup v2 subtree. `live_*` is the real thing:
+//! the shipped `melt`, the launcher `FASTENV_THROWAWAY_NS` names, the recorded `native-service` run, images this test
+//! builds with `melt image build`, and the typical app profile. Where a prerequisite is missing, a test prints
+//! `not run:` and returns, which is no evidence. `teardown_*` and `live_*` are named in `ci/not-run-in-ci.tsv`.
+//! Advisory developer-host evidence, never protected-runner proof.
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use fastenv::relay::{Declarations, Declared};
+use serde_json::{json, Value};
+
+#[allow(dead_code)]
+#[path = "../src/dev_plan.rs"]
+mod dev_plan;
+
+const TYPICAL: &str = include_str!("fixtures/native/typical-app.yaml");
+const TYPICAL_RELAY: &str = include_str!("fixtures/native/typical-app.relay.json");
+const TYPICAL_PLAN: &str = include_str!("fixtures/native/typical-app.dev-plan.json");
+
+fn typical() -> Value {
+    serde_saphyr::from_str(TYPICAL).expect("the typical profile parses")
+}
+
+fn typical_relay() -> Vec<Declared> {
+    let relay: Vec<Declared> = serde_json::from_str(TYPICAL_RELAY).expect("the relay file parses");
+    Declarations::load(relay.clone()).expect("the relay file is a table a server loads");
+    relay
+}
+
+// ---- the plan -----------------------------------------------------------------------------------
+
+#[test]
+fn plan_of_the_typical_app_is_the_committed_plan() {
+    let plan = dev_plan::plan(&typical(), &typical_relay()).expect("a plan");
+    let committed: Value = serde_json::from_str(TYPICAL_PLAN).expect("the committed plan parses");
+    assert_eq!(plan.to_json(), committed);
+}
+
+#[test]
+fn plan_deploy_grant_is_the_grant_for_the_spec() {
+    let plan = dev_plan::plan(&typical(), &typical_relay()).expect("a plan");
+    assert_eq!(plan.grant, dev_plan::grant_for_spec(&typical()));
+}
+
+/// The volume rules: a read-only mount, a database broker volume, a lease volume and a scaled service's volume are
+/// shared, a scaled service's volumes belong to the scheduler, and a volume a job and a service write belongs to the
+/// service's scope.
+#[test]
+fn plan_volumes_have_the_owner_scope_and_sharing_their_mounts_need() {
+    let spec = json!({
+        "fastenv": {"deployment": "d"},
+        "jobs": [
+            {"name": "load", "image": "app@sha256:a", "volumes": {"data": "/d", "socket": "/s"},
+             "database": {"role": "r", "volume": "job-broker"}},
+        ],
+        "services": [
+            {"name": "db", "image": "app@sha256:a", "volumes": {"data": "/d"}},
+            {"name": "api", "image": "app@sha256:a",
+             "volumes": {"socket": {"path": "/s", "read_only": true}},
+             "databases": [{"role": "r", "volume": "api-broker"}]},
+            {"name": "worker", "image": "app@sha256:a", "scale": {"max": 3},
+             "volumes": {"scratch": "/w"}, "lease_volume": {"volume": "lease"}},
+        ],
+    });
+    let plan = dev_plan::plan(&spec, &[]).expect("a plan");
+    let rows: BTreeSet<(String, &str, bool, String)> = plan
+        .volumes
+        .iter()
+        .map(|v| (v.name.clone(), v.owner, v.shared, v.workload.clone()))
+        .collect();
+    let row = |n: &str, o: &'static str, s: bool, w: &str| (n.to_owned(), o, s, w.to_owned());
+    let (deploy, scheduler) = (dev_plan::DEPLOY_PRINCIPAL, dev_plan::SCHEDULER_PRINCIPAL);
+    let expected: BTreeSet<_> = [
+        row("data", deploy, false, "db"),
+        // The job writes it and the api mounts it read-only.
+        row("socket", deploy, true, "load"),
+        row("scratch", scheduler, true, "worker"),
+        row("api-broker", deploy, true, "api"),
+        row("job-broker", deploy, true, "load"),
+        row("lease", scheduler, true, "worker"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(rows, expected);
+    assert_eq!(plan.volumes.len(), expected.len(), "each volume once");
+    // A workload mounts its database broker volume, so the deploy's grant names it.
+    assert!(plan.grant.mounts.contains("api-broker") && plan.grant.mounts.contains("job-broker"));
+    assert_eq!(
+        plan.controllers[scheduler].volume_prefixes,
+        ["scratch", "lease"]
+    );
+}
+
+/// `melt deploy` reads a `scram_verifier` job's prepared record before it binds the job's CCSD session, so the deploy
+/// principal's grant holds `attest`. No other grant does, and a spec with no such job grants it to nobody.
+#[test]
+fn plan_a_scram_verifier_job_grants_attest_to_the_deploy_principal_alone() {
+    let mut spec = typical();
+    spec["jobs"][0]["scram_verifier"] = json!({"ccsd_socket": "/srv/run/ccsd.sock",
+        "path": "/melt/db/postgres", "destination": "127.0.0.1:6543"});
+    let plan = dev_plan::plan(&spec, &typical_relay()).expect("a plan");
+    let (deploy, scheduler) = (dev_plan::DEPLOY_PRINCIPAL, dev_plan::SCHEDULER_PRINCIPAL);
+    assert!(plan.grant.ops.contains("attest"));
+    assert!(plan.controllers[deploy].grant().ops.contains("attest"));
+    assert!(!plan.controllers[scheduler].grant().ops.contains("attest"));
+    assert!(!dev_plan::grant_for_spec(&typical()).ops.contains("attest"));
+}
+
+#[test]
+fn plan_image_principals_name_repositories_without_a_registry_or_a_tag() {
+    let spec = json!({
+        "fastenv": {"deployment": "d"},
+        "services": [
+            {"name": "a", "image": "docker.io/library/postgres:16@sha256:a"},
+            {"name": "b", "image": "localhost/team/app@sha256:b"},
+            {"name": "c", "image": "team/tool:2@sha256:c"},
+            {"name": "d", "image": "registry:5000/mirror/app@sha256:d"},
+        ],
+    });
+    let plan = dev_plan::plan(&spec, &[]).expect("a plan");
+    assert_eq!(
+        plan.image_principals[dev_plan::DEPLOY_PRINCIPAL],
+        ["library/postgres", "mirror/app", "team/app", "team/tool"]
+    );
+}
+
+#[test]
+fn plan_names_an_undeclared_endpoint_and_takes_an_outside_one_declared_in_lowercase() {
+    let spec = |endpoint: &str| {
+        json!({"fastenv": {"deployment": "d"},
+               "services": [{"name": "w", "image": "app@sha256:a", "egress": [endpoint]}]})
+    };
+    let relay: Vec<Declared> = serde_json::from_value(json!([
+        {"name": "api.example.com:443", "class": "outside", "listen_port": 9443,
+         "to": {"kind": "outside", "host": "api.example.com", "port": 443},
+         "slots": 1, "max_buffer_bytes": 4096}
+    ]))
+    .unwrap();
+    assert!(dev_plan::plan(&spec("API.Example.com:443"), &relay).is_ok());
+    let refused = dev_plan::plan(&spec("collector"), &relay).unwrap_err();
+    assert_eq!(refused.to_string(), "relay: undeclared endpoint collector");
+}
+
+// ---- running melt -------------------------------------------------------------------------------
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A private directory with a short path under `$HOME/tmp`, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = home
+            .join("tmp")
+            .join(format!("{tag}{}-{n}", std::process::id()));
+        unseal(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Dir(dir)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        unseal(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unseal(p: &Path) {
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            unseal(&e.path());
+        }
+    }
+}
+
+/// The names under `dir`, empty when it does not exist.
+fn entries(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn melt() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_melt"))
+}
+
+#[derive(Debug)]
+struct Ran {
+    pid: u32,
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn drain(from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut from = from;
+        let mut bytes = Vec::new();
+        let _ = from.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// Wait for `child` up to `within`. Past it the child is asked to end, so it tears its run down, and the test fails.
+fn wait_within(child: &mut std::process::Child, within: Duration, what: &str) -> ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: kill takes the pid of a child this test holds.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            std::thread::sleep(Duration::from_secs(60));
+            let _ = child.kill();
+            panic!("{what} ran past {within:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn bounded(cmd: &mut Command, within: Duration) -> Ran {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (out, err) = (
+        drain(child.stdout.take().unwrap()),
+        drain(child.stderr.take().unwrap()),
+    );
+    let status = wait_within(&mut child, within, &format!("{cmd:?}"));
+    Ran {
+        pid,
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
+
+/// Send `signal` to a process, or to a process group when `pid` is negative.
+fn signal(pid: libc::pid_t, signal: libc::c_int) {
+    assert!(!(-1..=1).contains(&pid), "never every process");
+    // SAFETY: kill takes the pid or group of a child this test holds.
+    unsafe { libc::kill(pid, signal) };
+}
+
+/// The processes whose arguments name `needle`, as `pgrep -f` lists them.
+fn pgrep(needle: &Path) -> String {
+    let out = Command::new("pgrep")
+        .args(["-a", "-f", "--"])
+        .arg(needle)
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "pgrep failed: {out:?}"
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+// ---- the refusals -------------------------------------------------------------------------------
+
+/// A stand-in fastenv-ns that answers `features` with `listed`. A child `sh` writes it, so this process never holds
+/// a write descriptor on a file another test thread then runs.
+fn scripted_launcher(dir: &Path, listed: &str) -> PathBuf {
+    let path = dir.join("fastenv-ns");
+    let body = format!("#!/bin/sh\n[ \"$1\" = features ] && echo '{listed}' && exit 0\nexit 2\n");
+    let st = Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$2\"", "sh", &body])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "write {}: {st}", path.display());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// `melt dev run`, `hold` and `up` of `spec`, each with `home` as `$HOME`. Each must exit 2, name `why`, print
+/// nothing on stdout and make no root.
+fn refused(home: &Dir, spec: &Path, relay: &Path, launcher: &Path, why: &[&str]) {
+    let up_root = home.0.join("up-root");
+    let marker = home.0.join("check-ran");
+    for mode in ["run", "hold", "up"] {
+        let mut cmd = melt();
+        cmd.args(["dev", mode])
+            .arg(spec)
+            .arg("--relay")
+            .arg(relay)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", launcher);
+        match mode {
+            "run" => {
+                cmd.arg("--").arg("touch").arg(&marker);
+            }
+            "up" => {
+                cmd.arg("--root").arg(&up_root);
+            }
+            _ => {}
+        }
+        let ran = bounded(&mut cmd, Duration::from_secs(60));
+        assert_eq!(ran.status.code(), Some(2), "{mode}: {ran:?}");
+        for part in why {
+            assert!(ran.stderr.contains(part), "{mode}: {part}: {ran:?}");
+        }
+        assert!(ran.stdout.is_empty(), "{mode}: {ran:?}");
+        assert!(
+            entries(&home.0.join("tmp")).is_empty(),
+            "{mode} left {:?} in the parent",
+            entries(&home.0.join("tmp"))
+        );
+        assert!(!up_root.exists(), "{mode} made the root");
+        assert!(!marker.exists(), "{mode} ran the check");
+    }
+}
+
+#[test]
+fn refused_a_spec_endpoint_the_relay_file_does_not_declare() {
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let mut relay: Vec<Value> = serde_json::from_str(TYPICAL_RELAY).unwrap();
+    relay.retain(|e| e["name"] != "api");
+    let relay = home.write("relay.json", &Value::from(relay).to_string());
+    let launcher = scripted_launcher(&home.0, "barrier relay pinned-root");
+    refused(
+        &home,
+        &spec,
+        &relay,
+        &launcher,
+        &["error: relay: undeclared endpoint api\n"],
+    );
+}
+
+#[test]
+fn refused_a_launcher_that_lacks_relay_or_pinned_root() {
+    for (listed, missing) in [
+        ("barrier map-user pinned-root", "relay"),
+        ("barrier map-user relay", "pinned-root"),
+    ] {
+        let home = Dir::new("mdr");
+        let spec = home.write("typical-app.yaml", TYPICAL);
+        let relay = home.write("relay.json", TYPICAL_RELAY);
+        let launcher = scripted_launcher(&home.0, listed);
+        refused(
+            &home,
+            &spec,
+            &relay,
+            &launcher,
+            &["launcher-lacks-features", &format!("lacks {missing}")],
+        );
+    }
+}
+
+#[test]
+fn refused_a_spec_that_is_not_provider_fastenv() {
+    let home = Dir::new("mdr");
+    let legacy = "release: r1\nruntime: {root: \"@ROOT@/melt\", cgroup: /sys/fs/cgroup/melt}\n\
+                  services:\n  - name: web\n    image: registry.example/web:1@sha256:0000000000000000000000000000000000000000000000000000000000000001\n";
+    let spec = home.write("legacy.yaml", legacy);
+    let relay = home.write("relay.json", "[]");
+    let launcher = scripted_launcher(&home.0, "barrier relay pinned-root");
+    refused(
+        &home,
+        &spec,
+        &relay,
+        &launcher,
+        &["error: provider: melt dev runs a spec with `provider: fastenv`"],
+    );
+}
+
+/// The run binds sockets under its root: the profile run's, and each replica's lease socket in the lease volume.
+#[test]
+fn refused_a_root_too_long_for_the_sockets_under_it() {
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let taken = home.0.as_os_str().len() + 1;
+    // 75 bytes leave no room for `volumes/data/worker-lease/<replica>.sock`. 90 leave none for any run.
+    for (length, why) in [
+        (
+            75,
+            "volumes/data/worker-lease/99999.sock would be longer than 107 bytes",
+        ),
+        (90, "is longer than 77 bytes"),
+    ] {
+        let root = home.0.join("r".repeat(length - taken));
+        let ran = bounded(
+            melt()
+                .args(["dev", "up"])
+                .arg(&spec)
+                .arg("--relay")
+                .arg(&relay)
+                .arg("--root")
+                .arg(&root)
+                .env("HOME", &home.0),
+            Duration::from_secs(60),
+        );
+        assert_eq!(ran.status.code(), Some(2), "{ran:?}");
+        assert!(ran.stderr.contains("socket-path-too-long"), "{ran:?}");
+        assert!(ran.stderr.contains(why), "{ran:?}");
+        assert!(!root.exists(), "the root was made");
+    }
+}
+
+#[test]
+fn refused_an_up_root_that_holds_something_and_leaves_it() {
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let root = home.0.join("kept");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("mine"), "keep").unwrap();
+    for mode in ["up", "supervise"] {
+        let ran = bounded(
+            melt()
+                .args(["dev", mode])
+                .arg(&spec)
+                .arg("--relay")
+                .arg(&relay)
+                .arg("--root")
+                .arg(&root)
+                .env("HOME", &home.0),
+            Duration::from_secs(60),
+        );
+        assert_eq!(ran.status.code(), Some(2), "{mode}: {ran:?}");
+        assert!(ran.stderr.contains("exists and is not empty"), "{ran:?}");
+        assert_eq!(std::fs::read_to_string(root.join("mine")).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn refused_an_up_root_that_is_a_symlink_or_climbs() {
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let target = home.0.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = home.0.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (link, home_text) = (link.display().to_string(), home.0.display().to_string());
+    for (root, why) in [
+        (link.clone(), "is a symlink"),
+        // A trailing slash or `.` would follow the link.
+        (format!("{link}/"), "is a symlink"),
+        (format!("{link}/."), "is a symlink"),
+        // `absent/..` reads as nothing there and names the directory that holds everything else.
+        (format!("{home_text}/absent/.."), "holds `..`"),
+    ] {
+        let ran = bounded(
+            melt()
+                .args(["dev", "up"])
+                .arg(&spec)
+                .arg("--relay")
+                .arg(&relay)
+                .arg("--root")
+                .arg(&root)
+                .env("HOME", &home.0)
+                // No launcher: a root let through is refused next, and nothing runs.
+                .env("FASTENV_THROWAWAY_NS", home.0.join("no-launcher")),
+            Duration::from_secs(60),
+        );
+        assert_eq!(ran.status.code(), Some(2), "{root}: {ran:?}");
+        assert!(
+            ran.stderr.starts_with("error: root: ") && ran.stderr.contains(why),
+            "{root}: {ran:?}"
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(entries(&target).is_empty(), "{root} wrote through the link");
+        assert!(!home.0.join("absent").exists(), "{root} made a directory");
+        assert!(spec.is_file(), "{root} removed the directory above");
+    }
+}
+
+/// The CCSD stage refuses before anything exists, before the launcher is asked for anything: a `--ccsd-policy` file of
+/// another mode than `development`, and a CCSD socket outside the run's root.
+#[test]
+fn refused_a_team_ccsd_policy_and_a_ccsd_socket_outside_the_root() {
+    let home = Dir::new("mdr");
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let policy = home.write(
+        "team-policy.json",
+        include_str!("fixtures/dev_ccsd/team-policy.json"),
+    );
+    // The typical profile with a scram_verifier job whose CCSD socket is where `socket` says.
+    let with_ccsd = |socket: &str| {
+        swap(
+            TYPICAL,
+            "    run_once: true\n",
+            &format!("    run_once: true\n    scram_verifier: {{ccsd_socket: '{socket}', path: /melt/db/postgres, destination: '127.0.0.1:6543'}}\n"),
+        )
+    };
+    // It lacks every feature, so a refusal of the CCSD stage is made before the launcher's.
+    let launcher = scripted_launcher(&home.0, "none");
+    for (spec, policy, why) in [
+        (
+            TYPICAL.to_owned(),
+            Some(&policy),
+            "error: ccsd policy: mode \"team\" is refused; a dev run applies only a development policy (ccsd ADR 0012)\n",
+        ),
+        (
+            with_ccsd("/srv/outside/ccsd.sock"),
+            None,
+            "error: ccsd: the CCSD socket /srv/outside/ccsd.sock is not under the dev run's root ",
+        ),
+    ] {
+        let spec = home.write("spec.yaml", &spec);
+        let up_root = home.0.join("up-root");
+        for mode in ["run", "hold", "up"] {
+            let mut cmd = melt();
+            cmd.args(["dev", mode])
+                .arg(&spec)
+                .arg("--relay")
+                .arg(&relay)
+                .env("HOME", &home.0)
+                .env("FASTENV_THROWAWAY_NS", &launcher);
+            if let Some(policy) = policy {
+                cmd.arg("--ccsd-policy").arg(policy);
+            }
+            match mode {
+                "run" => {
+                    cmd.args(["--", "true"]);
+                }
+                "up" => {
+                    cmd.arg("--root").arg(&up_root);
+                }
+                _ => {}
+            }
+            let ran = bounded(&mut cmd, Duration::from_secs(60));
+            assert_eq!(ran.status.code(), Some(2), "{mode}: {ran:?}");
+            assert!(ran.stderr.contains(why), "{mode}: {why}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "{mode}: {ran:?}");
+            assert!(entries(&home.0.join("tmp")).is_empty(), "{mode}: {ran:?}");
+            assert!(!up_root.exists(), "{mode} made the root");
+        }
+    }
+}
+
+/// The cgroup refusal, which only a host with no delegation can show: the CI image reads `0::/`.
+#[test]
+fn refused_a_host_with_no_delegated_cgroup() {
+    if delegated().is_some() {
+        // The process's own stderr, which libtest does not capture.
+        let _ = writeln!(
+            std::io::stderr(),
+            "not run: dev_run::refused_a_host_with_no_delegated_cgroup: needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image"
+        );
+        return;
+    }
+    let home = Dir::new("mdr");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    // It passes the launcher checks, so the cgroup check is the one that refuses.
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    refused(&home, &spec, &relay, &launcher, &["(no-cgroup-delegation)"]);
+}
+
+// ---- teardown under a stand-in launcher ---------------------------------------------------------
+
+/// The cgroup subtree delegated to this uid, when the host has one.
+fn delegated() -> Option<PathBuf> {
+    let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    fastenv::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup"))
+}
+
+/// Print `not run:` for a test this host cannot run. With the prerequisites required, it fails instead.
+fn not_run(needs: &str) {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let line = format!("not run: dev_run::{test}: needs {needs}");
+    assert!(
+        std::env::var("FORGE_TEST_REQUIRE_PREREQS").as_deref() != Ok("1"),
+        "{line}"
+    );
+    // The process's own stderr, which libtest does not capture.
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// The server cgroups the melt process `pid` made and did not remove.
+fn cgroups_of(pid: &str) -> Vec<String> {
+    let prefix = format!("fastenv-throwaway-{pid}-");
+    entries(&delegated().expect("a delegated cgroup"))
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect()
+}
+
+/// Build `source` as one static binary under `dir`.
+fn static_binary(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let src = dir.join(format!("{name}.rs"));
+    std::fs::write(&src, source).unwrap();
+    let bin = dir.join(name);
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let status = Command::new(rustc)
+        .args([
+            "--edition",
+            "2021",
+            "-C",
+            "target-feature=+crt-static",
+            "-o",
+        ])
+        .arg(&bin)
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success(), "building {name} failed");
+    bin
+}
+
+/// A fastenv-ns that lists the installed launcher's features and says its probe passed, and starts nothing.
+const STAND_IN: &str = r#"
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("features") => println!(
+            "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env \
+             relay-probe-reuse relay-datagram-ingress relay-pair-reuse"
+        ),
+        Some("probe") => println!("ok"),
+        _ => std::process::exit(2),
+    }
+}
+"#;
+
+/// [`STAND_IN`] answering `features` after two seconds, so a signal reaches `melt dev up`'s supervisor while it
+/// still makes its refusals.
+const SLOW_STAND_IN: &str = r#"
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("features") => {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            println!("barrier relay pinned-root");
+        }
+        Some("probe") => println!("ok"),
+        _ => std::process::exit(2),
+    }
+}
+"#;
+
+/// A spec whose deploy fails: its layout does not exist. It names a volume, so the run registers one first.
+const FAILING: &str = r#"release: r1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: teardown}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+services:
+  - name: web
+    image: registry.example/web:1@sha256:0000000000000000000000000000000000000000000000000000000000000001
+    layout: "@ROOT@/no-such-layout"
+    entrypoint: [/web]
+    profile: native-worker
+    volumes: {data: /var/lib/data}
+    health: {kind: tcp, port: 8080}
+    limits: {memory_mb: 64, pids: 16, cpu_millis: 500, disk_mb: 64}
+"#;
+
+/// The relay table of [`FAILING`]: the health endpoint its service needs.
+const FAILING_RELAY: &str = r#"[{"name": "web-health", "class": "health",
+    "to": {"kind": "job_port", "port": 8080}, "slots": 8, "max_buffer_bytes": 4096}]"#;
+
+/// The position of the first line of `text` that starts with `start`.
+fn line_at(text: &str, start: &str) -> usize {
+    text.lines()
+        .position(|l| l.starts_with(start))
+        .unwrap_or_else(|| panic!("no line starts {start:?} in:\n{text}"))
+}
+
+/// What a failed bring-up says, in order: the deploy was reached and failed, the stop ran, the registry ended
+/// before the server, and the root went last.
+fn assert_torn_down_in_order(stderr: &str, root: &Path) {
+    let order = [
+        "dev: registered the volume data for melt-deploy",
+        "dev: deploying ",
+        "dev: error: ",
+        "dev: tearing down",
+        // `melt deploy stop` ran, while the server still did.
+        "dev: no process of the spec runs",
+        "dev: stopped the node registry (pid ",
+        "dev: stopped the fastenv server",
+        "dev: removed ",
+    ]
+    .map(|start| line_at(stderr, start));
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "{order:?}:\n{stderr}"
+    );
+    assert!(!stderr.contains("started the scheduler"), "{stderr}");
+    assert!(!stderr.contains("is still alive"), "{stderr}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(root), "", "processes of the run remain");
+}
+
+/// The text after `start` on the first line that holds it.
+fn after<'a>(text: &'a str, start: &str) -> &'a str {
+    text.lines()
+        .find_map(|l| l.strip_prefix(start))
+        .unwrap_or_else(|| panic!("no line starts {start:?} in:\n{text}"))
+}
+
+#[test]
+fn teardown_a_run_whose_deploy_fails_stops_newest_first_with_the_server_last() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let spec = home.write("failing.yaml", FAILING);
+    let relay = home.write("relay.json", FAILING_RELAY);
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    let marker = home.0.join("check-ran");
+    let ran = bounded(
+        melt()
+            .args(["dev", "run"])
+            .arg(&spec)
+            .arg("--relay")
+            .arg(&relay)
+            .arg("--")
+            .arg("touch")
+            .arg(&marker)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", &launcher),
+        Duration::from_secs(300),
+    );
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let root = PathBuf::from(after(&ran.stderr, "dev: runtime root "));
+    assert!(root.starts_with(home.0.join("tmp")), "{}", root.display());
+    assert_torn_down_in_order(&ran.stderr, &root);
+    assert!(!marker.exists(), "the check ran after a failed deploy");
+    assert!(entries(&home.0.join("tmp")).is_empty());
+    assert_eq!(cgroups_of(&ran.pid.to_string()), Vec::<String>::new());
+}
+
+#[test]
+fn teardown_up_whose_deploy_fails_leaves_no_root_cgroup_or_supervisor() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let spec = home.write("failing.yaml", FAILING);
+    let relay = home.write("relay.json", FAILING_RELAY);
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    let root = home.0.join("up-root");
+    let ran = bounded(
+        melt()
+            .args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(&root)
+            .arg("--relay")
+            .arg(&relay)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", &launcher),
+        Duration::from_secs(300),
+    );
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert_eq!(ran.stdout, "", "no root is printed");
+    assert_torn_down_in_order(&ran.stderr, &root);
+    // The supervisor's server socket is `<root>/fe-<pid>-<n>/v1.sock`, which names the supervisor's pid.
+    let socket = after(&ran.stderr, "dev: started the fastenv server on ");
+    let server = socket.split("/fe-").nth(1).expect("a server root");
+    let supervisor = server.split('-').next().expect("a pid");
+    assert_eq!(cgroups_of(supervisor), Vec::<String>::new());
+    assert!(
+        !Path::new(&format!("/proc/{supervisor}")).exists(),
+        "the supervisor {supervisor} remains"
+    );
+}
+
+/// A spec whose deploy succeeds with no job to launch, and whose scheduler cannot start: its worker CA key is not a
+/// key. `@HOST@` is the directory of the queue PKI, `@IMAGE@` and `@LAYOUT@` the built image.
+const UNREADY: &str = r#"release: r1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: unready}
+queue_api: {address: "127.0.0.1:9", server_name: api.internal, tenant: unready,
+            ca_file: "@HOST@/ca.pem", cert_file: "@HOST@/ctl.pem", key_file: "@HOST@/ctl.key",
+            worker_ca_file: "@HOST@/ca.pem", worker_ca_key_file: "@HOST@/not-a-key"}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+services:
+  - name: worker
+    image: registry.example/app:1@@IMAGE@
+    layout: @LAYOUT@
+    entrypoint: [/app/app]
+    profile: native-worker
+    egress: [queue-api]
+    scale: {max: 1}
+    lease_volume: {volume: lease, volume_dir: "@ROOT@/lease", path: /srv/melt-lease}
+    limits: {memory_mb: 64, pids: 16, cpu_millis: 500, disk_mb: 64}
+"#;
+
+const UNREADY_RELAY: &str = r#"[{"name": "queue-api", "class": "queue", "listen_port": 7443,
+    "to": {"kind": "addr", "addr": "127.0.0.1", "port": 9}, "slots": 1, "max_buffer_bytes": 4096}]"#;
+
+#[test]
+fn teardown_up_whose_scheduler_cannot_start_exits_1_and_leaves_nothing() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    queue_pki(&home.0);
+    home.write("not-a-key", "not a key");
+    let spec = |image: &str, layout: &Path| {
+        UNREADY
+            .replace("@HOST@", &home.0.display().to_string())
+            .replace("@IMAGE@", image)
+            .replace("@LAYOUT@", &layout.display().to_string())
+    };
+    let layout = home.0.join("layout");
+    // The spec the image points are read from: it parses with stand-ins for the run's root, registry and digest.
+    let draft = spec(
+        "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        &layout,
+    );
+    let draft = swap(&draft, "@ROOT@", "/srv/run");
+    let draft = swap(
+        &draft,
+        "deployment: unready}",
+        "deployment: unready, registry: 'http://127.0.0.1:1'}",
+    );
+    let draft = home.write("draft.yaml", &draft);
+    let built = bounded(
+        melt()
+            .args(["image", "build", "--binary"])
+            .arg(&launcher)
+            .arg("--out")
+            .arg(&layout)
+            .arg("--points-from")
+            .arg(&draft)
+            .args(["--repository", "registry.example/app"]),
+        Duration::from_secs(300),
+    );
+    assert!(built.status.success(), "{built:?}");
+    // `melt image build` names the binary after its file.
+    let text =
+        spec(after(&built.stdout, "digest: "), &layout).replace("[/app/app]", "[/app/stand-in-ns]");
+    let spec = home.write("unready.yaml", &text);
+    let relay = home.write("relay.json", UNREADY_RELAY);
+    let root = home.0.join("up-root");
+    let ran = bounded(
+        melt()
+            .args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(&root)
+            .arg("--relay")
+            .arg(&relay)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", &launcher),
+        Duration::from_secs(300),
+    );
+    // Stopped first, so a run that wrongly reports up is not left behind.
+    let reported_up = ran.status.success();
+    if reported_up {
+        bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    }
+    assert!(!reported_up, "up reported a deployment up: {ran:?}");
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert_eq!(ran.stdout, "", "no root is printed");
+    let order = [
+        // The deploy succeeded: it left the scaled service to the scheduler.
+        "dev: worker: scaled, its replicas are kept",
+        "dev: started the scheduler (pid ",
+        "dev: error: the scheduler ended before it was ready",
+        "dev: tearing down",
+        "dev: stopped the scheduler (pid ",
+        "dev: stopped the fastenv server",
+        "dev: removed ",
+    ]
+    .map(|start| line_at(&ran.stderr, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert!(!ran.stderr.contains("dev: up."), "{ran:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes of the run remain");
+}
+
+#[test]
+fn teardown_an_interrupt_while_the_supervisor_starts_leaves_no_root() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let spec = home.write("failing.yaml", FAILING);
+    let relay = home.write("relay.json", FAILING_RELAY);
+    let launcher = static_binary(&home.0, "slow-ns", SLOW_STAND_IN);
+    let root = home.0.join("up-root");
+    let mut up = melt()
+        .args(["dev", "up"])
+        .arg(&spec)
+        .arg("--root")
+        .arg(&root)
+        .arg("--relay")
+        .arg(&relay)
+        .env("HOME", &home.0)
+        .env("FASTENV_THROWAWAY_NS", &launcher)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let errors = drain(up.stderr.take().unwrap());
+    let out = drain(up.stdout.take().unwrap());
+    // `up` makes the log as it starts the supervisor, which then asks the launcher for its features.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !root.join("dev.log").exists() && up.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "no supervisor started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    signal(up.id() as libc::pid_t, libc::SIGTERM);
+    let status = wait_within(&mut up, Duration::from_secs(300), "melt dev up");
+    let (stdout, stderr) = (out.join().unwrap(), errors.join().unwrap());
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(stdout, "", "no root is printed");
+    assert!(!root.exists(), "{} remains:\n{stderr}", root.display());
+    line_at(&stderr, "dev: error: interrupted by signal 15");
+    assert!(!stderr.contains("dev: deploying "), "{stderr}");
+    assert_eq!(pgrep(&root), "", "processes of the run remain");
+}
+
+#[test]
+fn teardown_reports_a_process_that_names_a_root_given_with_a_trailing_slash_and_leaves_it() {
+    if delegated().is_none() {
+        return not_run("a cgroup v2 subtree delegated to this uid");
+    }
+    let home = Dir::new("mdt");
+    let spec = home.write("failing.yaml", FAILING);
+    let relay = home.write("relay.json", FAILING_RELAY);
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    let root = home.0.join("up-root");
+    // Not a process of the run: a shell whose arguments name a file under the root. The `true` keeps the shell
+    // from becoming `sleep`.
+    let mut bystander = Command::new("/bin/sh")
+        .args(["-c", "sleep 600; true"])
+        .arg(root.join("bystander"))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let ran = bounded(
+        melt()
+            .args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(format!("{}/", root.display()))
+            .arg("--relay")
+            .arg(&relay)
+            .env("HOME", &home.0)
+            .env("FASTENV_THROWAWAY_NS", &launcher),
+        Duration::from_secs(300),
+    );
+    let left_running = bystander.try_wait().unwrap().is_none();
+    signal(-(bystander.id() as libc::pid_t), libc::SIGKILL);
+    let _ = bystander.wait();
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    line_at(
+        &ran.stderr,
+        &format!("dev: runtime root {}", root.display()),
+    );
+    assert!(!ran.stderr.contains("up-root/\n"), "{ran:?}");
+    line_at(
+        &ran.stderr,
+        &format!("dev: error: process {} is still alive: ", bystander.id()),
+    );
+    assert!(left_running, "a process the run did not start was ended");
+    assert!(!root.exists(), "{} remains", root.display());
+}
+
+// ---- the live runs ------------------------------------------------------------------------------
+
+/// One live run at a time: each records the profile run and deploys the whole application.
+static LIVE: Mutex<()> = Mutex::new(());
+
+/// The application of the live runs, as one static binary: what each workload of the typical profile does, as small
+/// as the run needs.
+const APP: &str = r#"
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+const DATA: &str = "/var/lib/postgresql/data/PG_VERSION";
+
+fn secret(name: &str) {
+    assert!(!std::fs::read(format!("/run/secrets/{name}")).expect("a secret file").is_empty());
+}
+
+fn serve(port: u16) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("listen");
+    for conn in listener.incoming() {
+        let Ok(mut conn) = conn else { continue };
+        let _ = conn.read(&mut [0u8; 1024]);
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    }
+}
+
+/// Whether an HTTP server on loopback `port` answers `/healthz` with 200.
+fn answers(port: u16) -> bool {
+    let Ok(mut conn) = TcpStream::connect(("127.0.0.1", port)) else { return false };
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n");
+    let mut reply = String::new();
+    let _ = conn.read_to_string(&mut reply);
+    reply.starts_with("HTTP/1.1 200")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args[1].as_str() {
+        "initdb" => {
+            secret("db_admin_password");
+            std::fs::write(DATA, "16").expect("write the volume");
+        }
+        "postgres" => {
+            std::fs::read(DATA).expect("the initdb job wrote the volume");
+            serve(6543);
+        }
+        "seed" => {
+            secret("db_admin_password");
+            // The egress listener of the relay, on the job's own loopback.
+            for _ in 0..60 {
+                if TcpStream::connect(("127.0.0.1", 6432)).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            panic!("seed: postgres unreachable");
+        }
+        "serve" => {
+            secret("db_password");
+            secret("session_key");
+            serve(8080);
+        }
+        "worker" => std::thread::sleep(Duration::from_secs(1 << 30)),
+        // The live CCSD run: initdb gets CCSD's verifier of the admin password, and the api the rotated role's broker.
+        "ccsd-initdb" => {
+            let verifier = std::env::var("MELT_PG_ADMIN_VERIFIER").expect("the verifier");
+            assert!(verifier.starts_with("SCRAM-SHA-256$"));
+            std::fs::write(DATA, "16").expect("write the volume");
+        }
+        "ccsd-api" => {
+            assert_eq!(std::env::var("MELT_DB_USER").as_deref(), Ok("app_rw"));
+            serve(8080);
+        }
+        // The check on the host: the api answers through the relay, then exit with the code asked for.
+        "check" => {
+            let port: u16 = args[2].parse().expect("a port");
+            let code: i32 = args[3].parse().expect("a code");
+            std::process::exit(if answers(port) { code } else { 99 });
+        }
+        other => panic!("unknown mode {other}"),
+    }
+}
+"#;
+
+/// The typical profile with real images, its secrets and queue PKI, and a relay file on free host ports.
+struct App {
+    dir: Dir,
+    binary: PathBuf,
+    spec: PathBuf,
+    relay: PathBuf,
+    /// The host port the relay serves the api's ingress on.
+    api: u16,
+}
+
+fn free_ports<const N: usize>() -> [u16; N] {
+    let held: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind(("127.0.0.1", 0)).unwrap())
+        .collect();
+    std::array::from_fn(|i| held[i].local_addr().unwrap().port())
+}
+
+/// A CA and the scheduler's controller identity, which `melt deploy scheduler` reads before its first pass.
+fn queue_pki(dir: &Path) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let cert = ca.self_signed(&ca_key).unwrap();
+    std::fs::write(dir.join("ca.pem"), cert.pem()).unwrap();
+    std::fs::write(dir.join("ca.key"), ca_key.serialize_pem()).unwrap();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let ctl = rcgen::CertificateParams::new(vec!["ctl".to_owned()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    std::fs::write(dir.join("ctl.pem"), ctl.pem()).unwrap();
+    std::fs::write(dir.join("ctl.key"), key.serialize_pem()).unwrap();
+}
+
+/// `text` with every `from` replaced, which the fixture must hold.
+fn swap(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "the fixture no longer holds {from:?}");
+    text.replace(from, to)
+}
+
+/// The directory of the layout built for `repository`.
+fn layout_dir(repository: &str) -> String {
+    format!(
+        "layout-{}",
+        repository.rsplit('/').next().unwrap_or_default()
+    )
+}
+
+impl App {
+    fn build() -> App {
+        let dir = Dir::new("mdl");
+        let binary = static_binary(&dir.0, "app", APP);
+        let host = dir.0.join("host");
+        std::fs::create_dir_all(host.join("secrets")).unwrap();
+        for name in ["db_admin_password", "db_password", "session_key"] {
+            std::fs::write(host.join("secrets").join(name), format!("{name}-value")).unwrap();
+        }
+        queue_pki(&host);
+        let h = host.display().to_string();
+        let mut text = TYPICAL.to_owned();
+        for file in ["ca.pem", "ctl.pem", "ctl.key", "ca.key"] {
+            text = swap(
+                &text,
+                &format!("\"@ROOT@/{file}\""),
+                &format!("\"{h}/{file}\""),
+            );
+        }
+        text = swap(&text, "\"@ROOT@/secrets/", &format!("\"{h}/secrets/"));
+        for (from, mode) in [
+            (
+                "[/usr/lib/postgresql/16/bin/initdb, -D, /var/lib/postgresql/data, -U, app_admin, --auth=scram-sha-256, --pwfile=/run/secrets/db_admin_password]",
+                "initdb]",
+            ),
+            ("[/app, seed]", "seed]"),
+            (
+                "[/usr/local/bin/postgres, -p, \"6543\", -D, /var/lib/postgresql/data]",
+                "postgres]\n    ingress: [pg]",
+            ),
+            ("[/app, serve]", "serve]"),
+            ("[/app, worker]", "worker]"),
+        ] {
+            text = swap(&text, from, &format!("[/app/app, {mode}"));
+        }
+        // Each image is a layout this test builds, with the mount points the spec names.
+        let images = [
+            (
+                "registry.example/postgres",
+                "registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2",
+            ),
+            (
+                "registry.example/app",
+                "registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1",
+            ),
+        ];
+        // The spec the image points are read from: it parses with stand-ins for the run's root and registry.
+        let mut draft = text.clone();
+        for (repository, reference) in images {
+            let layout = dir.0.join(layout_dir(repository));
+            draft = swap(
+                &draft,
+                &format!("image: {reference}\n"),
+                &format!("image: {reference}\n    layout: {}\n", layout.display()),
+            );
+        }
+        let draft = swap(&draft, "@ROOT@", "/srv/run");
+        let draft = swap(
+            &draft,
+            "deployment: typical}",
+            "deployment: typical, registry: 'http://127.0.0.1:1'}",
+        );
+        let draft = dir.write("draft.yaml", &draft);
+        for (repository, reference) in images {
+            let layout = dir.0.join(layout_dir(repository));
+            let built = bounded(
+                melt()
+                    .args(["image", "build", "--binary"])
+                    .arg(&binary)
+                    .arg("--out")
+                    .arg(&layout)
+                    .arg("--points-from")
+                    .arg(&draft)
+                    .args(["--repository", repository]),
+                Duration::from_secs(300),
+            );
+            assert!(built.status.success(), "{built:?}");
+            let digest = after(&built.stdout, "digest: ").to_owned();
+            let name = reference.split('@').next().unwrap();
+            text = swap(
+                &text,
+                &format!("image: {reference}\n"),
+                &format!("image: {name}@{digest}\n    layout: {}\n", layout.display()),
+            );
+        }
+        let spec = dir.write("typical-app.yaml", &text);
+        // The committed relay table, its host ports moved to free ones, and the ingress postgres is reached by.
+        let [pg, api, queue] = free_ports();
+        let mut relay: Vec<Value> = serde_json::from_str(TYPICAL_RELAY).unwrap();
+        for e in &mut relay {
+            match e["name"].as_str() {
+                Some("postgres") => e["to"]["port"] = json!(pg),
+                Some("api") => e["listen_port"] = json!(api),
+                Some("queue-api") => e["to"]["port"] = json!(queue),
+                _ => {}
+            }
+        }
+        relay.push(
+            json!({"name": "pg", "class": "ingress", "to": {"kind": "job_port", "port": 6543},
+                          "listen_port": pg, "slots": 8, "max_buffer_bytes": 65536}),
+        );
+        let relay = dir.write("relay.json", &Value::from(relay).to_string());
+        App {
+            dir,
+            binary,
+            spec,
+            relay,
+            api,
+        }
+    }
+
+    fn dev(&self, mode: &str) -> Command {
+        let mut cmd = melt();
+        cmd.args(["dev", mode])
+            .arg(&self.spec)
+            .arg("--relay")
+            .arg(&self.relay);
+        cmd
+    }
+
+    /// Whether the api answers through the relay now.
+    fn api_answers(&self) -> bool {
+        Command::new(&self.binary)
+            .args(["check", &self.api.to_string(), "0"])
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+/// Whether this host runs the live tests: the launcher is named and a cgroup is delegated. Elsewhere the test prints
+/// `not run:` with what is missing. With both present it runs, and anything that goes wrong fails it.
+fn live() -> bool {
+    if std::env::var_os("FASTENV_THROWAWAY_NS").is_none() {
+        not_run("FASTENV_THROWAWAY_NS naming a fastenv-ns the host grants, and a delegated cgroup");
+        return false;
+    }
+    if delegated().is_none() {
+        not_run("a cgroup v2 subtree delegated to this uid");
+        return false;
+    }
+    true
+}
+
+/// The deploy, in the order the run printed it.
+fn assert_deployed(stderr: &str) {
+    for line in [
+        "dev: job initdb: ran to exit 0",
+        "dev: postgres: healthy",
+        "dev: job seed: ran to exit 0",
+        "dev: api: healthy",
+        "dev: started the scheduler (pid ",
+    ] {
+        line_at(stderr, line);
+    }
+}
+
+const LIVE_BOUND: Duration = Duration::from_secs(1200);
+
+#[test]
+fn live_run_exits_with_the_checks_code_after_the_api_answers_and_leaves_nothing() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let app = App::build();
+    let ran = bounded(
+        app.dev("run")
+            .arg("--")
+            .arg(&app.binary)
+            .args(["check", &app.api.to_string(), "7"]),
+        LIVE_BOUND,
+    );
+    println!("{}", ran.stderr);
+    assert_eq!(ran.status.code(), Some(7), "{ran:?}");
+    assert_deployed(&ran.stderr);
+    let root = PathBuf::from(after(&ran.stderr, "dev: runtime root "));
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(cgroups_of(&ran.pid.to_string()), Vec::<String>::new());
+    let order = [
+        "dev: the check ended",
+        "dev: tearing down",
+        // `melt deploy stop` ended the api while it still ran, before any process of the run was ended.
+        "dev: api: stopped ",
+        "dev: stopped the check",
+        "dev: stopped the scheduler",
+        "dev: stopped the node registry",
+        "dev: stopped the fastenv server",
+        "dev: removed ",
+    ]
+    .map(|start| line_at(&ran.stderr, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    drop(app.dir);
+}
+
+/// A `melt dev hold` of the app that has printed its root, in a process group of its own.
+struct Held {
+    child: std::process::Child,
+    errors: std::thread::JoinHandle<String>,
+    root: PathBuf,
+}
+
+impl Held {
+    fn start(app: &App) -> Held {
+        let mut child = app
+            .dev("hold")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let errors = drain(child.stderr.take().unwrap());
+        let out = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = BufReader::new(out);
+            let mut line = String::new();
+            let _ = out.read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let Ok(line) = rx.recv_timeout(LIVE_BOUND) else {
+            wait_within(&mut child, Duration::ZERO, "melt dev hold without a root");
+            unreachable!();
+        };
+        if !line.ends_with('\n') {
+            let status = wait_within(&mut child, LIVE_BOUND, "melt dev hold");
+            panic!("melt dev hold ended {status}: {}", errors.join().unwrap());
+        }
+        Held {
+            child,
+            errors,
+            root: PathBuf::from(line.trim_end()),
+        }
+    }
+}
+
+#[test]
+fn live_hold_prints_the_root_and_stop_ends_it() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let app = App::build();
+    let mut hold = Held::start(&app);
+    let (pid, root) = (hold.child.id(), hold.root.clone());
+    let held = root.is_dir();
+    let answered = app.api_answers();
+    let running = hold.child.try_wait().unwrap();
+    let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    let status = wait_within(&mut hold.child, LIVE_BOUND, "melt dev hold after the stop");
+    let stderr = hold.errors.join().unwrap();
+    println!("{stderr}\n{}", stopped.stderr);
+    assert!(held && answered, "held {held}, answered {answered}");
+    assert_eq!(running, None, "hold ended before the stop");
+    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert_deployed(&stderr);
+    line_at(&stderr, "dev: api: stopped ");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(cgroups_of(&pid.to_string()), Vec::<String>::new());
+}
+
+/// Every live process with the process group and parent `/proc/<pid>/stat` names: `(pid, parent, group)`.
+fn processes() -> Vec<(u32, u32, u32)> {
+    entries(Path::new("/proc"))
+        .into_iter()
+        .filter_map(|name| name.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // After the command name: state, parent, process group.
+            let mut after = stat.rsplit_once(')')?.1.split_whitespace();
+            if after.next()? == "Z" {
+                return None;
+            }
+            Some((
+                pid,
+                after.next()?.parse().ok()?,
+                after.next()?.parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn live_a_terminal_interrupt_reaches_the_run_alone_and_the_deployment_is_stopped() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let app = App::build();
+    let mut hold = Held::start(&app);
+    let (group, root) = (hold.child.id(), hold.root.clone());
+    // What runs below the run, and what a terminal's signal to the run's group would reach.
+    let all = processes();
+    let mut below = BTreeSet::from([group]);
+    loop {
+        let found: Vec<u32> = all
+            .iter()
+            .filter(|p| below.contains(&p.1) && !below.contains(&p.0))
+            .map(|p| p.0)
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        below.extend(found);
+    }
+    let reached: Vec<u32> = all.iter().filter(|p| p.2 == group).map(|p| p.0).collect();
+    // What Ctrl-C does: the signal goes to every process of the foreground group.
+    signal(-(group as libc::pid_t), libc::SIGINT);
+    let status = wait_within(&mut hold.child, LIVE_BOUND, "melt dev hold after Ctrl-C");
+    let stderr = hold.errors.join().unwrap();
+    println!("{stderr}");
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    // The deployment still ran when it was stopped.
+    let order = [
+        "dev: tearing down",
+        "dev: api: stopped ",
+        "dev: postgres: stopped ",
+        "dev: no process of the spec runs",
+        "dev: stopped the scheduler",
+        "dev: stopped the fastenv server",
+    ]
+    .map(|start| line_at(&stderr, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert!(!stderr.contains("could not stop"), "{stderr}");
+    // The registry, the scheduler, the watchdog and the jobs ran below it, each outside its group.
+    assert!(below.len() > 5, "{below:?}");
+    assert_eq!(reached, [group], "processes a terminal's signal reaches");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(cgroups_of(&group.to_string()), Vec::<String>::new());
+}
+
+#[test]
+fn live_up_returns_with_the_deployment_up_and_stop_removes_it() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let app = App::build();
+    let runs = Dir::new("mdu");
+    let root = runs.0.join("root");
+    let up = bounded(app.dev("up").arg("--root").arg(&root), LIVE_BOUND);
+    println!("{}", up.stderr);
+    let answered = app.api_answers();
+    let naming = pgrep(&root);
+    let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
+    let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    println!("{}", stopped.stderr);
+    assert_eq!(up.status.code(), Some(0), "{up:?}");
+    assert_eq!(up.stdout, format!("{}\n", root.display()));
+    assert!(answered, "the api did not answer through the relay");
+    assert!(
+        !naming.is_empty(),
+        "nothing holds the run after up returned"
+    );
+    assert_deployed(&log);
+    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    assert!(!app.api_answers(), "the api still answers after the stop");
+}
+
+// ---- the live run with CCSD ---------------------------------------------------------------------
+
+/// A spec whose `initdb` gets CCSD's verifier of the admin password and whose api reaches Postgres through the broker
+/// of a rotated role. `@PG@` is the port of the database server, which is outside the spec: `melt deploy` provisions a
+/// `pg_rotation` entry before it starts any workload, so that server runs before the run.
+const CCSD_APP: &str = r#"release: ccsd-1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: ccsddev}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+jobs:
+  - name: initdb
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app/app, ccsd-initdb]
+    profile: native-service
+    volumes: {pgdata: /var/lib/postgresql/data}
+    run_once: true
+    scram_verifier: {ccsd_socket: "@ROOT@/ccsd.sock", path: /melt/db/postgres, destination: "127.0.0.1:@PG@"}
+    timeout_secs: 120
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 500, disk_mb: 256}
+services:
+  - name: api
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app/app, ccsd-api]
+    profile: native-service
+    database: {role: app_rw, name: app, endpoint: "@ROOT@/volumes/data/pg-app", socket: 6571, volume: pg-app}
+    health: {kind: http, port: 8080, path: /healthz}
+    after: [initdb]
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}
+pg_rotation:
+  - role: app_rw
+    database: app
+    broker: {endpoint: "@ROOT@/volumes/data/pg-app", socket: 6571}
+    admin: {role: postgres, endpoint: "@ROOT@/pg-admin", socket: 6572}
+    ccsd_socket: "@ROOT@/ccsd.sock"
+    upstream: "127.0.0.1:@PG@"
+"#;
+
+const CCSD_RELAY: &str = r#"[{"name": "api-health", "class": "health",
+    "to": {"kind": "job_port", "port": 8080}, "slots": 8, "max_buffer_bytes": 65536,
+    "health_paths": ["/healthz"]}]"#;
+
+/// The directory of `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built into the target directory of the `melt` under test,
+/// beside it.
+fn ccsd_bins() -> PathBuf {
+    let bins = Path::new(env!("CARGO_BIN_EXE_melt"))
+        .parent()
+        .expect("the directory of melt");
+    let target = bins.parent().expect("a target directory");
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "-q", "-p", "ccsd-core", "--bins", "--target-dir"])
+        .arg(target)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run cargo build for the ccsd programs");
+    assert!(status.success(), "cargo build -p ccsd-core --bins failed");
+    target.join("debug")
+}
+
+/// Every live `ccsd` or `ccsd-pg-broker` whose arguments name a path under `root`, by program name.
+fn ccsd_processes(root: &Path) -> Vec<String> {
+    let under = format!("{}/", root.display());
+    let mut found: Vec<String> = entries(Path::new("/proc"))
+        .into_iter()
+        .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+        .filter_map(|raw| {
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            let program = line.split('\0').next()?.rsplit('/').next()?.to_owned();
+            (["ccsd", "ccsd-pg-broker"].contains(&program.as_str()) && line.contains(&under))
+                .then_some(program)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A relay in front of the test Postgres, at the address the spec names as its database. Before it passes the first
+/// connection, the admin broker's, it gives the admin role CCSD's verifier of the run's admin password, as `initdb`
+/// would give a server of the run. Returns its port.
+fn postgres_with_the_runs_admin(pg: &melt_runtime::testpg::TestPg, root: &Path) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server, socket) = (pg.port, root.join("ccsd.sock"));
+    let superuser = melt_pg::ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: server,
+        user: "postgres".into(),
+        password: melt_core::Redacted::new(pg.password.clone()),
+        database: "postgres".into(),
+        timeout: Some(Duration::from_secs(60)),
+        statement_timeout: None,
+    };
+    std::thread::spawn(move || {
+        let mut given = false;
+        for client in listener.incoming() {
+            let Ok(client) = client else { continue };
+            if !given {
+                let (verifier, _) =
+                    melt_cred::ccsd::CcsdClient::connect(&socket, Duration::from_secs(30))
+                        .and_then(|mut c| c.scram_verifier_release("/melt/db/postgres"))
+                        .expect("CCSD's verifier of the admin password");
+                melt_pg::Connection::connect(&superuser)
+                    .and_then(|mut c| {
+                        c.batch_execute(&format!("alter role postgres password '{}'", *verifier))
+                            .map(|_| ())
+                    })
+                    .expect("give the admin role the verifier");
+                given = true;
+            }
+            let upstream = std::net::TcpStream::connect(("127.0.0.1", server)).unwrap();
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), upstream.try_clone().unwrap()),
+                (upstream, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    port
+}
+
+/// [`CCSD_APP`] with a real image of [`APP`] and its relay file, in `dir`.
+fn ccsd_app(dir: &Dir, pg: u16) -> (PathBuf, PathBuf) {
+    let binary = static_binary(&dir.0, "app", APP);
+    let layout = dir.0.join("layout-app");
+    let placeholder = "image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1\n";
+    let text = CCSD_APP.replace("@PG@", &pg.to_string());
+    let draft = swap(
+        &text,
+        placeholder,
+        &format!("{placeholder}    layout: {}\n", layout.display()),
+    );
+    let draft = swap(
+        &swap(&draft, "@ROOT@", "/srv/run"),
+        "deployment: ccsddev}",
+        "deployment: ccsddev, registry: 'http://127.0.0.1:1'}",
+    );
+    let draft = dir.write("draft.yaml", &draft);
+    let built = bounded(
+        melt()
+            .args(["image", "build", "--binary"])
+            .arg(&binary)
+            .arg("--out")
+            .arg(&layout)
+            .arg("--points-from")
+            .arg(&draft)
+            .args(["--repository", "registry.example/app"]),
+        Duration::from_secs(300),
+    );
+    assert!(built.status.success(), "{built:?}");
+    let image = format!(
+        "image: registry.example/app:1@{}\n    layout: {}\n",
+        after(&built.stdout, "digest: "),
+        layout.display()
+    );
+    let spec = dir.write("ccsd-app.yaml", &swap(&text, placeholder, &image));
+    (spec, dir.write("ccsd-relay.json", CCSD_RELAY))
+}
+
+#[test]
+fn live_ccsd_up_and_stop() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let bins = ccsd_bins();
+    let path = std::env::join_paths(std::iter::once(bins).chain(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    )))
+    .unwrap();
+    let pg = melt_runtime::testpg::start();
+    pg.psql("create database app").unwrap();
+    let dir = Dir::new("mdc");
+    let runs = Dir::new("mdu");
+    // Named as a dev run's root, so `melt dev check-clean` finds what it leaves even after it is gone.
+    let root = runs.0.join("melt-dev-ccsd");
+    let database = postgres_with_the_runs_admin(&pg, &root);
+    let (spec, relay) = ccsd_app(&dir, database);
+    let dev_up = |root: &Path| {
+        let mut cmd = melt();
+        cmd.args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(root)
+            .arg("--relay")
+            .arg(&relay)
+            .env("PATH", &path);
+        cmd
+    };
+    let up = bounded(&mut dev_up(&root), LIVE_BOUND);
+    println!("{}", up.stderr);
+    let running = ccsd_processes(&root);
+    let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
+    let ccsd_log = std::fs::read_to_string(root.join("ccsd/ccsd.log")).unwrap_or_default();
+    // The lines of `melt dev check-clean` that name something under the runs' directory.
+    let left_under_runs = || {
+        let ran = bounded(
+            melt().args(["dev", "check-clean", "--base"]).arg(&runs.0),
+            LIVE_BOUND,
+        );
+        let under = format!("{}/", runs.0.display());
+        ran.stderr
+            .lines()
+            .filter(|l| l.contains(&under))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let held_up = left_under_runs();
+    // Held open, so the log of the teardown is read after the root is removed.
+    let mut dev_log = std::fs::File::open(root.join("dev.log")).ok();
+    let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    println!("{}", stopped.stderr);
+    let mut held = String::new();
+    if let Some(file) = dev_log.as_mut() {
+        file.read_to_string(&mut held).unwrap();
+    }
+    println!("{held}");
+    assert_eq!(up.status.code(), Some(0), "{up:?}");
+    assert_eq!(up.stdout, format!("{}\n", root.display()));
+    assert!(
+        ccsd_log.contains("--fastenv: adopted the new watcher token"),
+        "{ccsd_log}"
+    );
+    let order = [
+        "dev: started ccsd (pid ",
+        "dev: applied policy epoch 1, sha256 ",
+        "dev: started the admin broker ",
+        "dev: ccsd adopted its watcher token",
+        "dev: ccsd ready store_id=",
+        "dev: deploying ",
+        "dev: pg_rotation app_rw: provisioned rotation admin app_rw_rotadm",
+        "dev: job initdb: ran to exit 0",
+        "dev: api: healthy",
+    ]
+    .map(|start| line_at(&log, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{log}");
+    // ccsd, the admin broker and the rotation broker.
+    assert_eq!(running, ["ccsd", "ccsd-pg-broker", "ccsd-pg-broker"]);
+    // While the run holds, the check names its root, its processes and the CCSD sockets.
+    for what in [
+        "leftover runtime root ",
+        " names the run root ",
+        "/ccsd.sock",
+    ] {
+        assert!(
+            held_up.iter().any(|l| l.contains(what)),
+            "{what}: {held_up:?}"
+        );
+    }
+    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    // The stage went after the deployment stopped and before the server, and ccsd closed its store.
+    let order = [
+        "dev: tearing down",
+        "dev: no process of the spec runs",
+        "dev: stopped the admin broker ",
+        "dev: stopped ccsd (pid ",
+        // `<root>/ccsd`, then the server.
+        "dev: removed ",
+        "dev: stopped the fastenv server",
+    ]
+    .map(|start| line_at(&held[held.find("dev: tearing down").unwrap_or(0)..], start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{held}");
+    assert!(held.contains("its store closed cleanly"), "{held}");
+    assert!(!held.contains("is still alive"), "{held}");
+    assert_eq!(left_under_runs(), Vec::<String>::new());
+
+    // A `--ccsd-policy` file reaches the supervisor, and a stage that fails tears the run down. This one raises the
+    // epoch, which a dev run does not take.
+    let root = runs.0.join("melt-dev-again");
+    let policy = dir.write(
+        "epoch-two.json",
+        r#"{"store_id": "STORE_ID", "policy_epoch": 2, "roster_epoch": 1, "rules": [
+            {"id": "r", "kind": "allow", "actions": ["rotate"], "uids": [1], "paths": ["/p"], "tiers": [1]}]}"#,
+    );
+    let failed = bounded(dev_up(&root).arg("--ccsd-policy").arg(&policy), LIVE_BOUND);
+    println!("{}", failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let order = [
+        "dev: started ccsd (pid ",
+        "dev: stopped ccsd (pid ",
+        "dev: error: policy apply: ccsd-ctl did not apply policy epoch 1: applied policy epoch 2,",
+        "dev: tearing down",
+        "dev: stopped the fastenv server",
+        "dev: removed ",
+    ];
+    for start in order {
+        assert!(
+            failed.stderr.lines().any(|l| l.starts_with(start)),
+            "no line starts {start:?}: {failed:?}"
+        );
+    }
+    assert!(!failed.stderr.contains("dev: deploying "), "{failed:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    assert_eq!(left_under_runs(), Vec::<String>::new());
+}

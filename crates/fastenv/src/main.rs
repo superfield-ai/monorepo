@@ -523,32 +523,8 @@ fn record_profile(out: PathBuf, launcher: Option<PathBuf>, work: Option<PathBuf>
             .join("tmp/ft"),
     };
     let out = std::path::absolute(out).context("--out")?;
-    std::fs::create_dir_all(&work).with_context(|| format!("cannot create {}", work.display()))?;
-    let scratch = tempfile::Builder::new()
-        .prefix("rp-")
-        .tempdir_in(&work)
-        .with_context(|| format!("cannot create a directory in {}", work.display()))?;
-    let volumes = scratch.path().join("volumes");
-    std::fs::create_dir(&volumes)?;
-    // A second principal sends from a process of its own: this binary, under the line client's name.
-    let client = scratch.path().join(native::LINE_CLIENT);
-    std::os::unix::fs::symlink(std::env::current_exe()?, &client)?;
-    let opts = native::native_service_options(
-        fastenv::throwaway::Launcher::Named(launcher.clone()),
-        work,
-        volumes,
-        client,
-    );
-    let (path, run) = native::record_native_service(&opts, &out)?;
-    eprintln!("{}", run.report.summary());
-    if let Err(refusals) = fastenv::native_foundation::proven_profile(&run, Some(&launcher)) {
-        let causes: Vec<String> = refusals.iter().map(ToString::to_string).collect();
-        anyhow::bail!(
-            "profile-evidence: the run at {} does not prove native-service: {}",
-            path.display(),
-            causes.join("; ")
-        );
-    }
+    let path = native::record_with_launcher(&launcher, &out, &work, |s| eprintln!("{s}"))
+        .map_err(anyhow::Error::msg)?;
     println!("{}", path.display());
     Ok(())
 }

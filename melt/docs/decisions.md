@@ -1598,3 +1598,32 @@ Choice:
 Engineering choice inside those decisions: a second timeout, `h2_send_timeout`, 180 seconds. A 6 MiB window is updated after 3 MiB, which takes 123 seconds at 25 KiB each second, so 120 seconds is too short. The socket timeout stays 30 seconds, so a client that stops reading its socket is still cut off quickly.
 Alternatives: one 180-second timeout for both clocks (refused: it holds an HTTP/1.1 slot six times longer for no gain); counting bytes sent in place of window updates (refused: when the window is spent the server sends nothing, so no byte count moves).
 Consequence: a caller that stops reading one HTTP/2 stream holds its slot for 180 seconds.
+
+## 2026-11-29: `melt dev` derives a whole dev run from the spec and a relay file
+
+Status: implemented by feature `melt-dev-run`. The consumer is carbonext-infra. Engineering choices inside that feature's scope. [design/deploy.md](design/deploy.md), "Dev runs: `melt dev`", is the contract.
+Choice:
+- `melt dev run|hold|up|stop` runs a deployment on `fastenv::throwaway::ThrowawayServer`, which now records controllers, registers volumes and renews an enrolled command's token. The derivation is `src/dev_plan.rs`, which tests include by `#[path]`.
+- The volume rules are carbonext-infra's `volume_table`: the first rule gives a volume its owner and workload, and any sharing rule shares it. Both controllers carry the deploy grant, and both may pull every repository of the spec.
+- The spec and relay refusals come before the launcher and cgroup checks, so every refusal is tested on a host with no delegated cgroup.
+- The launcher is `FASTENV_THROWAWAY_NS`, else the installed one, the one path the host grant covers.
+- The `native-service` profile run is recorded only when a workload declares that profile.
+- The node registry is the run's own, on a free port. It replaces the spec's `fastenv.registry`.
+- `up` takes only a new or empty root, because teardown removes it.
+- Teardown ends only processes the run started. Another process that names the root is reported and left running.
+- The server's domain watchdog and job launchers run in process groups of their own, as the registry and the scheduler do, so a terminal's signal reaches `melt dev` and the check alone.
+- `up` reports success only once the scheduler says every scaled service is wired. `melt deploy scheduler` prints that line.
+- A `--root` that is a symlink or holds `..` is refused, because teardown removes the root.
+Alternatives: run `run` and `hold` through a supervisor in a session of its own that gets the signals forwarded (refused: the check would lose its terminal); keep each app's bash harness (refused: a second Melt app needs the same steps); a library target for melt-cli (refused: out of scope); start `fastenv serve` and `fastenv watchdog` as processes, as carbonext-infra does (refused: melt would need the `fastenv` binary beside it, and the throwaway server is the same server in process); record the profile run on every start (refused: it takes minutes and a `native-worker` spec needs none); kill every process that names the root (refused: an editor or a `tail` on a file of the root is the operator's).
+Consequence: a dev run needs no prepared host state beyond the spec's secret files and queue PKI. CCSD, the leak scan and `check-clean` are later features.
+
+## 2026-11-30: a dev run sets up and removes its own CCSD
+
+Status: implemented by feature `melt-dev-ccsd-setup`. Engineering choices inside that feature's scope. [design/deploy.md](design/deploy.md), "The CCSD stage of a dev run", is the contract.
+
+- CCSD's receipt key is made before the throwaway server starts, and the server enrolls its public half, because a wire server takes its receipt issuer only when it opens. The record is the operator file's own `ccsd` section (`throwaway::Integrations::ccsd`), so the watchers are its `watchers`. Alternative: a second watcher list beside it (refused: two records of one fact).
+- `attest` is granted to the deploy principal alone, and only for a spec with a `scram_verifier` job. Alternative: every dev grant holds it (refused: nothing else needs it).
+- The stage refuses, beyond the cases the feature names, an admin broker endpoint outside the run's root, one admin endpoint named for two databases, and two `scram_verifier` jobs that name different paths or destinations. A dev run removes only its root, and one run imports one admin password. A broker outside the root would stay behind, or take the place of an operator's.
+- An admin session with no `pg` health check is bound to the image digest of the `scram_verifier` job. The native provider maps no `pg` health check, so a deployable dev spec has none.
+- The watcher token and the deploy token both live 3600 seconds, and neither is renewed. Alternative: renew the watcher token while the run holds (left out: no step after the deploy needs it).
+- A `pg_rotation` entry is provisioned before any workload starts, so the Postgres server of such a spec runs before the dev run does. Alternative: a two-phase deploy in `melt dev` (out of the feature's scope).
