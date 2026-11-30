@@ -280,10 +280,10 @@ impl CcsdClient {
     /// decides from this process's kernel UID and its policy: the peer must own the entry, and an `Allow` rule must
     /// select action `Release`, this UID, the path and Tier 0 with the `socket-release` delivery mode. Returns the
     /// secret and its version. The secret is zeroized on drop and never appears in an error. A Development policy also
-    /// admits a rule with unbounded delivery modes. A Team policy releases only when the rule names `socket-release`,
-    /// and otherwise CCSD refuses `unauthorized peer: policy DeliveryMode` (ccsd ADR 0012 "Tier and exposure"). Under
-    /// both it is the Tier 0 weak path of ccsd ADR 0008: this process holds the plaintext. melt-auth does not use it:
-    /// its first administrator takes [`CcsdClient::password_hash_release`].
+    /// admits a rule with unbounded delivery modes. A Team policy releases only when an `Allow` rule itself names
+    /// `socket-release`, and otherwise CCSD refuses `unauthorized peer: policy DeliveryMode` (ccsd ADR 0012 "Tier and
+    /// exposure"). Under both it is the Tier 0 weak path of ccsd ADR 0008: this process holds the plaintext. melt-auth
+    /// does not use it: its first administrator takes [`CcsdClient::password_hash_release`].
     pub fn secret_release(
         &mut self,
         path: &str,

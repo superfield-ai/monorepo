@@ -420,6 +420,40 @@ fn defeat_run_without_the_explicit_mode_check_an_unbounded_team_rule_gets_the_pl
     assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
 }
 
+/// An unbounded `Allow` rule beside a `Constrain` rule that names
+/// `socket-release`, so only the effective constraints name it.
+fn named_by_a_constrain_rule_only() -> Vec<Rule> {
+    let mut narrow = release_rule("narrow", policy::Action::Release, APP, ROLE);
+    narrow.kind = RuleKind::Constrain;
+    let mut rules = unbounded();
+    rules.push(narrow);
+    rules
+}
+
+#[test]
+fn a_team_constrain_rule_naming_socket_release_grants_nothing() {
+    let e = env();
+    let rt = team(&e, e.cfg(), named_by_a_constrain_rule_only());
+    let why = Refusal::Policy(Denial::DeliveryMode);
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap_err(), why);
+    let last = last_release(&e);
+    assert_eq!(
+        (last.outcome, last.detail),
+        (refusal_code(&why), secret_name_digest(ROLE))
+    );
+    assert_eq!(release_events(&e), 0);
+}
+
+#[test]
+fn defeat_run_without_the_explicit_mode_check_a_team_constrain_rule_yields_the_plaintext() {
+    let e = env();
+    let mut cfg = e.cfg();
+    cfg.defeat_release_explicit_mode = true;
+    let rt = team(&e, cfg, named_by_a_constrain_rule_only());
+    // The same store and request as the test above.
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+}
+
 #[test]
 fn a_development_policy_still_releases_on_an_unbounded_rule() {
     let e = env();

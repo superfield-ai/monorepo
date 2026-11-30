@@ -435,7 +435,7 @@ pub struct Config {
     #[cfg(test)]
     pub(crate) defeat_release_policy: bool,
     /// Test-only: let a `Team` policy release a static secret over the socket
-    /// without a rule that names `socket-release`.
+    /// without an `Allow` rule that names `socket-release`.
     #[cfg(test)]
     pub(crate) defeat_release_explicit_mode: bool,
     /// Test-only: release a SCRAM verifier without the typed policy check and
