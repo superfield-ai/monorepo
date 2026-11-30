@@ -867,6 +867,11 @@ pub fn serve(
                     frames += 1;
                 }
             }
+            // The source has nothing more. What the reader has not taken yet is
+            // delivered before the stream says so: ending drops queued frames,
+            // and `closed` would then claim output the reader never got. The
+            // stream's deadline still bounds the wait.
+            Progress::Gap(_) | Progress::Done(_) if !out.is_empty() => more = false,
             Progress::Gap(g) => {
                 out.push(&g);
                 frames += 1;
@@ -919,6 +924,10 @@ impl Outbox {
             bound: bound.clamp(1024, MAX_FRAME_BYTES as u64) as usize,
             cancelled: false,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
 
     fn full(&self) -> bool {
@@ -1434,6 +1443,64 @@ mod tests {
         streams.take("p1").expect("the released slot is reusable");
         drop(b);
         drop(other);
+    }
+
+    /// A reader that has not taken every frame when the source runs out still gets
+    /// all of them before the stream says `closed`.
+    #[test]
+    fn a_slow_reader_gets_every_frame_before_the_stream_says_closed() {
+        use std::io::BufRead;
+        let d = tmp();
+        let l = ledger(d.path());
+        let p = pipeline(d.path(), Arc::clone(&l));
+        let inc = IncarnationId::parse(&uuid(7)).unwrap();
+        p.open_capture(&inc, Monitoring::Declared)
+            .expect("a capture");
+        let printed: String = (0..2000).map(|i| format!("line {i:05}\n")).collect();
+        p.append(&inc, printed.as_bytes()).expect("capture");
+        p.close_capture(&inc).expect("close");
+
+        let bounds = Bounds {
+            outbox_bytes: 4096,
+            ..Bounds::default()
+        };
+        let streams = Streams::new(l, NODE, bounds);
+        let slot = streams.take("owner").expect("a slot");
+        let open = StreamOpen::parse(&json!({
+            "protocol": 1, "query": "logs", "incarnation": uuid(7),
+            "stream": {"buffer": 8, "deadline_ms": 20_000}
+        }))
+        .expect("a log open");
+        let feed = LogFeed::new(Arc::clone(&p), &inc, None, None, 512);
+        let (ours, theirs) = UnixStream::pair().expect("a socket pair");
+        let server = std::thread::spawn(move || {
+            serve(
+                ours,
+                slot,
+                &open,
+                None,
+                Some(feed),
+                Box::new(|| Ok(())),
+                bounds,
+                #[cfg(debug_assertions)]
+                Defeat::None,
+            )
+        });
+        // Slower than the source, so frames are still queued when it runs out.
+        let mut text = String::new();
+        let mut end = Value::Null;
+        for line in std::io::BufReader::new(theirs).lines() {
+            let v: Value = serde_json::from_str(&line.expect("a line")).expect("a whole frame");
+            text.push_str(v["item"]["text"].as_str().unwrap_or(""));
+            std::thread::sleep(Duration::from_millis(5));
+            if v.get("end").is_some() {
+                end = v["end"]["reason"].clone();
+                break;
+            }
+        }
+        server.join().expect("the stream thread").expect("served");
+        assert_eq!(end, json!("closed"));
+        assert_eq!(text, printed);
     }
 
     /// The in-process authorized seam (`log_pipeline::ScopedStreams`): a

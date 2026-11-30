@@ -537,7 +537,7 @@ impl Redactor {
         // Invalid UTF-8 becomes the replacement character before the pattern
         // layer runs. That is a conservative transform, and the public stream
         // is text (`backend::LogChunk::text`).
-        let text = anomaly::scrub::scrub_str(&String::from_utf8_lossy(&bytes));
+        let text = scrub_all(&String::from_utf8_lossy(&bytes));
         Redacted {
             text,
             matches: scan.matches,
@@ -547,11 +547,99 @@ impl Redactor {
     }
 }
 
+/// The pattern layer over a text of any length. `anomaly::scrub::scrub_str`
+/// answers one marker for a text over the record bound, and a publication reads
+/// far more than one record, so a longer text is scrubbed in pieces of at most
+/// that bound, each ending at a line end or else at white space. Private key
+/// blocks are removed first, because they span lines. A run with no white space
+/// that is longer than a record is one piece, and the scrub replaces it whole.
+fn scrub_all(text: &str) -> String {
+    use anomaly::scrub::scrub_str;
+    if text.len() <= MAX_RECORD_BYTES {
+        return scrub_str(text);
+    }
+    let text = without_key_blocks(text);
+    let mut rest = text.as_str();
+    let mut out = String::with_capacity(rest.len());
+    while rest.len() > MAX_RECORD_BYTES {
+        let window = &rest.as_bytes()[..MAX_RECORD_BYTES];
+        let cut = window
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .or_else(|| window.iter().rposition(u8::is_ascii_whitespace))
+            .or_else(|| {
+                rest.as_bytes()[MAX_RECORD_BYTES..]
+                    .iter()
+                    .position(u8::is_ascii_whitespace)
+                    .map(|p| MAX_RECORD_BYTES + p)
+            })
+            .map_or(rest.len(), |p| p + 1);
+        out.push_str(&scrub_str(&rest[..cut]));
+        rest = &rest[cut..];
+    }
+    out.push_str(&scrub_str(rest));
+    out
+}
+
+/// `text` with every PEM private key block replaced, through its end line, or
+/// through the end of the text when it has none.
+fn without_key_blocks(text: &str) -> String {
+    const BEGIN: &str = "-----BEGIN ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let private = after
+            .find("-----")
+            .is_some_and(|label| after[..label].contains("PRIVATE KEY"));
+        if !private {
+            out.push_str(&rest[..start + BEGIN.len()]);
+            rest = after;
+            continue;
+        }
+        let end = after
+            .find("-----END ")
+            .and_then(|e| {
+                after[e + 9..]
+                    .find("-----")
+                    .map(|n| start + BEGIN.len() + e + 9 + n + 5)
+            })
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..start]);
+        out.push_str(REDACTED);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEY: [u8; 32] = [7u8; 32];
+
+    #[test]
+    fn a_text_over_the_record_bound_keeps_its_output_and_loses_its_credentials() {
+        let r = Redactor::new(Fingerprints::new(KEY));
+        let lines: String = (0..20_000).map(|i| format!("line {i:05}\n")).collect();
+        assert!(lines.len() > 3 * MAX_RECORD_BYTES);
+        assert_eq!(r.redact(lines.as_bytes()).text, lines);
+        // A key block lies over the first piece's end, a token near the end.
+        let head = &lines[..(MAX_RECORD_BYTES / 11 - 1) * 11];
+        let body = "c2VjcmV0a2V5Ym9keQ\n".repeat(20);
+        let input = format!(
+            "{head}-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n{lines}password=hunter2\n"
+        );
+        let out = r.redact(input.as_bytes()).text;
+        assert!(out.starts_with(head), "the output before the key is kept");
+        assert!(!out.contains("c2VjcmV0"), "no key body is left");
+        assert!(!out.contains("hunter2"), "no named value is left");
+        assert!(out.contains(&lines), "the output after the key is kept");
+        // Invalid bytes grow when read as text.
+        let bad = [&[0xffu8; 10_000][..], b"\n"].concat().repeat(8);
+        assert_eq!(r.redact(&bad).text.matches('\n').count(), 8);
+    }
     const SECRET: &str = "sk-live-7f3a9c21d4e6b8a05c1f2e3d4b5a6978";
 
     fn set() -> Fingerprints {

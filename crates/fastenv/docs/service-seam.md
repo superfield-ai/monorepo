@@ -1199,7 +1199,7 @@ two servers running at once on one host (parallel tests) each need their own nam
   mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
-- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes`) and
+- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes` plus 64 KiB) and
   optional absolute `spool_dir` (default `<state_dir>/state/logs`). It sets `wire_server::LogCapture` on the
   declared-gap profile with a per-start redaction key, so the daemon advertises `logs` and captures every job's
   output. Absent: output is drained and discarded and `logs` is not advertised ("The job output capture").
@@ -1346,19 +1346,50 @@ static, and no loader variable is added. The read end is `Held::output`. The dae
 `Server::start_capture` runs `Pipeline::pump` on it when the config has a `capture` section, and otherwise drains
 and discards it so a job never blocks on a full pipe. The controller reads the redacted public stream through the
 version 1 `logs` stream with the job token whose grant names that job. A token for another job is `scope-denied`.
-Over the `max_raw_bytes` bound the capture drops with a `spool-full` gap record that counts the bytes it dropped,
-the public stream carries it as a `[fastenv: gap spool-full ..., N bytes not captured]` line, and the job is
-neither killed nor blocked. Anything the launcher itself writes to stdout or stderr is in the same stream.
+Over the `max_raw_bytes` bound the capture keeps the output up to the bound and drops the rest with a `spool-full`
+gap record that counts the bytes it dropped, the public stream carries it as a
+`[fastenv: gap spool-full ..., N bytes not captured]` line, and the job is neither killed nor blocked. Anything the
+launcher itself writes to stdout or stderr is in the same stream.
+
+**What an ended job's output holds** (feature `fastenv-job-output-not-lost-over-spool-bound`, 28 November 2026).
+
+- A read that is larger than the room left is not dropped whole. The part that fits is kept, cut back to its last
+  line end when one lies within the declared match length (4 KiB) of the cut. Without such a line end the exact
+  prefix is kept when the spool is empty or has more than that length of room. A capture already dropping takes no
+  fragment of a later read.
+- A job that exits or is stopped reads ended only after its capture has closed, so its output and loss counts are in
+  the spool. The wait is bounded at 10 seconds, for a pipe something outside the job's cgroup still holds. A
+  `logs` stream of such a job stays open until the capture closes.
+- A `logs` stream ends `closed` only when the capture is closed, every captured byte and loss marker is published
+  and read, and every queued frame has been handed to the reader's socket. Its deadline still bounds the stream.
+- The cut also moves back to the start of any registered secret it would split within one read.
+- A publication of more than 64 KiB is scrubbed in pieces of at most 64 KiB, cut at line ends or white space, with
+  private key blocks removed first. Before, the pattern scrub replaced the whole publication with one `[redacted]`.
+  A run of more than 64 KiB with no white space is still replaced whole.
+- `spool-full` losses at one position that are published together share one marker with their summed count.
+  Publication holds back the end of an open capture, so the losses of a job that stays at its bound are published
+  together. The default `max_public_bytes` is `max_raw_bytes` plus one 64 KiB segment, which leaves room for markers
+  and for what redaction adds. A smaller `max_public_bytes` set by the operator prunes the oldest output.
+- With no monitor, a raw segment leaves the spool once publication has read all of it. That `rotation` gap gets no
+  marker in the public stream, because no output is missing there.
+
+Not claimed: a secret split across two reads at the spool bound can leave its first part in the output, where no
+registered fingerprint matches it. `serve` registers no secret, so only the pattern scrub applies there, and a token
+cut at the spool bound inside a long line, or a name and its value split between two 64 KiB pieces, may not match
+it. Output past the bound that a reader's own publications made room for is captured, and the public stream's bound
+then prunes the oldest published segment. A reader that names a pruned position gets a `public-pruned` gap. A reader
+that names none starts at the earliest retained position. A PEM private key block that straddles two publications
+has only its first part replaced, because the later part carries no `BEGIN` line.
 
 What ran, on this host with the installed launcher (`FASTENV_HOST_GRANT=1`, real `fastenv serve`, a pinned
 one-layer `/bin/sh` image from the registry stand-in), in `tests/ns_job_output_capture.rs`:
 
-| Test                                                                           | What it shows                                                                                                                                                                                      |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `a_jobs_stdout_and_stderr_are_read_through_logs_by_its_own_token_and_no_other` | A stdout and a stderr marker are read through `logs`, `logs` is advertised, the stream ends `closed`, another job's token is `scope-denied`, another principal's token and a bad token are refused |
-| `output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally`      | About 400 KB against a 16 KiB bound: the public stream stays bounded, gap lines count more than 100000 dropped bytes, and the job exits with code 0                                                |
-| `defeat_run_a_launcher_with_no_capture_pipe_serves_no_output`                  | With the pipe removed (debug-only `FASTENV_DEFEAT_NS_NO_CAPTURE_PIPE=1`) no marker is served. The marker test run under the same variable fails                                                    |
-| `defeat_run_a_config_with_no_capture_section_serves_no_logs`                   | No `capture` section: `logs` is `false` in the hello, a `logs` open is refused, and the job still runs to exit 0                                                                                   |
+| Test                                                                           | What it shows                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_jobs_stdout_and_stderr_are_read_through_logs_by_its_own_token_and_no_other` | A stdout and a stderr marker are read through `logs`, `logs` is advertised, the stream ends `closed`, another job's token is `scope-denied`, another principal's token and a bad token are refused                                      |
+| `output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally`      | About 400 KB against a 16 KiB bound, read while the job runs and again after it reads ended: both streams end `closed`, hold the output up to the bound, and kept plus counted bytes equal the bytes printed. The job exits with code 0 |
+| `defeat_run_a_launcher_with_no_capture_pipe_serves_no_output`                  | With the pipe removed (debug-only `FASTENV_DEFEAT_NS_NO_CAPTURE_PIPE=1`) no marker is served. The marker test run under the same variable fails                                                                                         |
+| `defeat_run_a_config_with_no_capture_section_serves_no_logs`                   | No `capture` section: `logs` is `false` in the hello, a `logs` open is refused, and the job still runs to exit 0                                                                                                                        |
 
 Not proven: redaction of a planted secret on the real launcher (`wire_streams.rs` proves it on a fixture
 launcher), a monitor reading the protected raw spool (CCSD's), several processes in one job writing at once, a
@@ -3177,7 +3208,9 @@ source waits for the reader to drain rather than turning again at once, so a
 reader that never drains cannot spend a core for the whole deadline of its
 stream. The wait costs no latency, because the poll arms `POLLOUT` whenever the
 outbox has bytes and so returns the moment the reader drains.
-When a stream ends, what the reader has not taken is dropped in favour of the
+A source that has nothing more waits for the reader to take what is queued
+before the stream says `closed` or sends its gap. When a stream ends for any
+other reason, what the reader has not taken is dropped in favour of the
 end frame — it was never delivered, and the reader resumes it from its own
 cursor — and the attempt to deliver that frame is itself bounded (`END_GRACE`).
 A reader that never drains at all cannot be told anything: it sees the
