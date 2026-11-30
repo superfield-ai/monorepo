@@ -1,0 +1,41 @@
+[
+  {
+    "name": "postgres",
+    "class": "database",
+    "to": { "kind": "addr", "addr": "127.0.0.1", "port": 16543 },
+    "listen_port": 6432,
+    "slots": 8,
+    "max_buffer_bytes": 65536
+  },
+  {
+    "name": "api",
+    "class": "ingress",
+    "to": { "kind": "job_port", "port": 8080 },
+    "listen_port": 18080,
+    "slots": 8,
+    "max_buffer_bytes": 65536
+  },
+  {
+    "name": "queue-api",
+    "class": "queue",
+    "to": { "kind": "addr", "addr": "127.0.0.1", "port": 17443 },
+    "listen_port": 7443,
+    "slots": 8,
+    "max_buffer_bytes": 65536
+  },
+  {
+    "name": "pg-health",
+    "class": "health",
+    "to": { "kind": "job_port", "port": 6543 },
+    "slots": 40,
+    "max_buffer_bytes": 65536
+  },
+  {
+    "name": "api-health",
+    "class": "health",
+    "to": { "kind": "job_port", "port": 8080 },
+    "slots": 8,
+    "max_buffer_bytes": 65536,
+    "health_paths": ["/healthz"]
+  }
+]
