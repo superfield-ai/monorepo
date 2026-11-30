@@ -3,7 +3,7 @@
     "name": "postgres",
     "class": "database",
     "to": { "kind": "addr", "addr": "127.0.0.1", "port": 16543 },
-    "listen_port": 5432,
+    "listen_port": 6432,
     "slots": 8,
     "max_buffer_bytes": 65536
   },

@@ -109,14 +109,15 @@ fn plan_image_principals_name_repositories_without_a_registry_or_a_tag() {
         "fastenv": {"deployment": "d"},
         "services": [
             {"name": "a", "image": "docker.io/library/postgres:16@sha256:a"},
-            {"name": "b", "image": "localhost:5000/team/app@sha256:b"},
+            {"name": "b", "image": "localhost/team/app@sha256:b"},
             {"name": "c", "image": "team/tool:2@sha256:c"},
+            {"name": "d", "image": "registry:5000/mirror/app@sha256:d"},
         ],
     });
     let plan = dev_plan::plan(&spec, &[]).expect("a plan");
     assert_eq!(
         plan.image_principals[dev_plan::DEPLOY_PRINCIPAL],
-        ["library/postgres", "team/app", "team/tool"]
+        ["library/postgres", "mirror/app", "team/app", "team/tool"]
     );
 }
 
@@ -677,7 +678,7 @@ fn main() {
             secret("db_admin_password");
             // The egress listener of the relay, on the job's own loopback.
             for _ in 0..60 {
-                if TcpStream::connect(("127.0.0.1", 5432)).is_ok() {
+                if TcpStream::connect(("127.0.0.1", 6432)).is_ok() {
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(1));
