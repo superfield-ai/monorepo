@@ -170,6 +170,24 @@ Every later release is step 9 alone, with new digests and a new `release` label,
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.
 
+## Dev runs: check for leaks and leftovers
+
+A dev run of this app makes fresh secrets and keys. Give each run one runtime root that holds the marker file `.melt-dev-run`, keep every secret it makes under one directory of that root, and name each cgroup it makes `melt-dev-*`. Before the run ends, while its processes are up, check that nothing leaked. After it ends, check that nothing is left.
+
+```sh
+root=$HOME/tmp/melt-dev-__NAME__
+melt dev scan --root "$root" --secrets "$root/secrets" --keep "$root/ccsd/store"
+melt dev private-keys --root "$root" --allow "$root/tls-keys.sha256" --keep "$root/ccsd/store"
+# Stop the run and remove its root, then:
+melt dev check-clean --base "$HOME/tmp"
+```
+
+- `melt dev scan` names each file under the root, and each of your processes, that holds a secret value outside `--secrets` and the copies melt and fastenv keep. It reads values from the files under `--secrets`, one on each line of at least 16 bytes.
+- `melt dev private-keys` names each private key file whose SHA-256 is not in the `--allow` file. List the digests of the TLS keys the run makes itself, with `sha256sum`.
+- `melt dev check-clean` names each runtime root, process, cgroup and socket of a dev run that is left.
+
+Each exits 0 only when it checked everything and found nothing, and none prints a secret. `melt dev scan` exits 1 while a fastenv job runs, because it cannot read the environment of the job's two `fastenv-ns` processes. The rules and limits are in melt's `docs/design/deploy.md`, "Dev run checks".
+
 ## Limits
 
 - This guide starts each broker by hand. A broker started by hand is not restarted when it exits. A session that `ccsd-ctl session bind` binds is never renewed, so it ends after 60 seconds. A broker on it serves for that long only, so steps 4, 6 and 7 are repeated for each run.

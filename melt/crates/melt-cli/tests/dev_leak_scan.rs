@@ -1,0 +1,612 @@
+//! `melt dev scan` and `melt dev private-keys`: the built binary against temporary roots with planted values, keys,
+//! kept directories and child processes (`docs/design/deploy.md`, "Dev run checks").
+//!
+//! Every run of the binary is checked first: neither stream holds a secret value in any form. A failed assertion
+//! prints a stream only after that check, so no message of this file holds a value either.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use melt_test::password::{byte_forms, generate};
+use sha2::{Digest, Sha256};
+
+/// The variable that empties the value list of a debug build of `melt dev scan`.
+const HOOK: &str = "MELT_DEV_SCAN_TEST_EMPTY_VALUES";
+
+/// A runtime root of one test with a `secrets` directory in it, removed when dropped.
+struct Root(PathBuf);
+
+impl Root {
+    fn new(tag: &str) -> Root {
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("leak-{tag}-{}", generate(8)));
+        fs::create_dir_all(dir.join("secrets")).unwrap();
+        Root(fs::canonicalize(dir).unwrap())
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+
+    /// Write `content` to `relative`, making its directories.
+    fn put(&self, relative: &str, content: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.path(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// A fresh secret value of the run, in a file under `secrets`.
+    fn secret(&self, name: &str) -> String {
+        let value = generate(32);
+        self.put(&format!("secrets/{name}"), &value);
+        value
+    }
+
+    fn scan(&self, secrets: &[&str]) -> Run {
+        self.scan_with(secrets, &[])
+    }
+
+    fn scan_with(&self, secrets: &[&str], env: &[(&str, &str)]) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
+        command
+            .args(["dev", "scan", "--root"])
+            .arg(&self.0)
+            .arg("--secrets")
+            .arg(self.path("secrets"))
+            .envs(env.iter().copied());
+        Run::of(command, secrets)
+    }
+
+    fn private_keys(&self, allow: Option<&Path>) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
+        command.args(["dev", "private-keys", "--root"]).arg(&self.0);
+        if let Some(allow) = allow {
+            command.arg("--allow").arg(allow);
+        }
+        Run::of(command, &[])
+    }
+
+    /// The names directly under the root.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Fail when `text` holds `secret`: any of its encoded forms, in any case, or any 12 bytes of it. The message never
+/// holds the secret or the text.
+fn assert_hidden(stream: &str, text: &str, secret: &str) {
+    let lower = text.to_lowercase();
+    for (form, bytes) in byte_forms(secret.as_bytes()) {
+        let form_text = String::from_utf8(bytes).unwrap().to_lowercase();
+        assert!(
+            !lower.contains(&form_text),
+            "{stream} holds a secret value as {form}"
+        );
+    }
+    for part in secret.to_lowercase().as_bytes().windows(12) {
+        assert!(
+            !lower.contains(std::str::from_utf8(part).unwrap()),
+            "{stream} holds a part of a secret value"
+        );
+    }
+}
+
+/// One finished run of the binary.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn of(mut command: Command, secrets: &[&str]) -> Run {
+        let out = command.output().unwrap();
+        let run = Run {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        for secret in secrets {
+            assert_hidden("stdout", &run.stdout, secret);
+            assert_hidden("stderr", &run.stderr, secret);
+        }
+        run
+    }
+
+    /// Whether some line is `line`.
+    fn says(&self, line: &str) -> bool {
+        self.stderr.lines().any(|l| l == line)
+    }
+
+    /// The lines that report a secret.
+    fn hits(&self) -> Vec<&str> {
+        self.stderr
+            .lines()
+            .filter(|l| l.contains("a secret value is in"))
+            .collect()
+    }
+
+    fn expect(&self, code: i32) -> &Run {
+        assert_eq!(self.code, Some(code), "stderr:\n{}", self.stderr);
+        self
+    }
+}
+
+fn in_file(path: &Path) -> String {
+    format!(
+        "melt dev scan: a secret value is in the file {}",
+        path.display()
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn form(secret: &str, name: &str) -> Vec<u8> {
+    byte_forms(secret.as_bytes())
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn a_planted_value_is_found_by_path_and_never_printed() {
+    let root = Root::new("planted");
+    let secret = root.secret("token");
+    root.put("logs/clean.log", "nothing of the run\n");
+    root.scan(&[&secret]).expect(0);
+
+    let plain = root.put("logs/app.log", format!("start\ntoken={secret};\n"));
+    let in_hex = root.put("tmp/hex", form(&secret, "hex"));
+    let upper = root.put(
+        "tmp/upper",
+        String::from_utf8(form(&secret, "hex"))
+            .unwrap()
+            .to_uppercase(),
+    );
+    let in_base64 = root.put(
+        "tmp/base64",
+        [b"x ".as_slice(), &form(&secret, "base64"), b" y"].concat(),
+    );
+    let url = root.put("tmp/url", form(&secret, "base64url"));
+    // Far into a large file of bytes that are not text.
+    let mut large = vec![0u8; 3 << 20];
+    large.extend_from_slice(secret.as_bytes());
+    let far = root.put("tmp/large", large);
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    for path in [&plain, &in_hex, &upper, &in_base64, &url, &far] {
+        assert!(
+            run.says(&in_file(path)),
+            "{}:\n{}",
+            path.display(),
+            run.stderr
+        );
+    }
+    assert_eq!(run.hits().len(), 6, "{}", run.stderr);
+    assert!(!run.stderr.contains("clean.log"), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+}
+
+#[test]
+fn a_file_named_after_a_value_is_reported_with_the_value_blanked() {
+    let root = Root::new("named");
+    let secret = root.secret("token");
+    root.put(&format!("tmp/{secret}/note"), "nothing");
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    let tmp = root.path("tmp");
+    assert!(
+        run.says(&format!(
+            "melt dev scan: a secret value is in the name of {}/[redacted]",
+            tmp.display()
+        )),
+        "{}",
+        run.stderr
+    );
+    // The same for the file in it, whose path holds the value.
+    root.put(&format!("tmp/{secret}/copy"), &secret);
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    assert!(
+        run.says(&in_file(&tmp.join("[redacted]/copy"))),
+        "{}",
+        run.stderr
+    );
+}
+
+/// A child process, ended when dropped.
+struct Held(Child);
+
+impl Held {
+    fn spawn(command: &mut Command) -> Held {
+        Held(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_process_with_a_value_in_argv_or_environment_is_named_by_pid_and_part() {
+    let root = Root::new("processes");
+    let secret = root.secret("token");
+    let in_argv = Held::spawn(Command::new("sh").args([
+        "-c",
+        "while :; do sleep 1; done",
+        "holder",
+        &format!("--token={secret}"),
+    ]));
+    let in_environment = Held::spawn(Command::new("sleep").arg("600").env("DEV_TOKEN", &secret));
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    let (a, e) = (in_argv.0.id(), in_environment.0.id());
+    let held = [
+        format!("melt dev scan: a secret value is in the cmdline of process {a}"),
+        format!("melt dev scan: a secret value is in the environ of process {e}"),
+    ];
+    for line in &held {
+        assert!(run.says(line), "{line}:\n{}", run.stderr);
+    }
+    let mut hits = run.hits();
+    hits.sort_unstable();
+    let mut held: Vec<&str> = held.iter().map(String::as_str).collect();
+    held.sort_unstable();
+    assert_eq!(hits, held, "{}", run.stderr);
+    drop((in_argv, in_environment));
+    root.scan(&[&secret]).expect(0);
+}
+
+#[test]
+fn the_secrets_and_the_default_kept_directories_hold_values_and_the_record_does_not() {
+    let root = Root::new("kept");
+    let secret = root.secret("api/first.password");
+    let digest = hex(&Sha256::digest(secret.as_bytes()));
+    // melt's own copy of a secret file, beside its record: under the runtime root, or one level down.
+    root.put(&format!("native/shop.files/{digest}"), &secret);
+    root.put("native/shop.json", "{\"deployment\":\"shop\"}");
+    root.put(&format!("melt/native/api.files/{digest}"), &secret);
+    root.put("melt/native/api.json", "{}");
+    // fastenv's file store, in its state directory.
+    root.put(
+        &format!("fe-1/state/state/secret-files/scope/{digest}"),
+        &secret,
+    );
+    root.put("fe-1/state/state/journal/journal.log", "");
+    root.put("fe-1/state/state/specs/spec.json", "{}");
+    let run = root.scan(&[&secret]);
+    run.expect(0);
+    assert_eq!(run.hits(), Vec::<&str>::new(), "{}", run.stderr);
+
+    // The record is searched, and so is every other file beside the kept ones.
+    let record = root.put("native/shop.json", format!("{{\"content\":\"{secret}\"}}"));
+    let spec = root.put("fe-1/state/state/specs/spec.json", &secret);
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    assert!(run.says(&in_file(&record)), "{}", run.stderr);
+    assert!(run.says(&in_file(&spec)), "{}", run.stderr);
+    assert_eq!(run.hits().len(), 2, "{}", run.stderr);
+    root.put("native/shop.json", "{}");
+    root.put("fe-1/state/state/specs/spec.json", "{}");
+
+    // A directory with such a name that is not melt's or fastenv's is searched.
+    let no_record = root.put(&format!("native/other.files/{digest}"), &secret);
+    let no_journal = root.put(&format!("app/secret-files/{digest}"), &secret);
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    assert!(run.says(&in_file(&no_record)), "{}", run.stderr);
+    assert!(run.says(&in_file(&no_journal)), "{}", run.stderr);
+    assert_eq!(run.hits().len(), 2, "{}", run.stderr);
+
+    // `--keep` leaves out what the caller names, besides.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
+    command
+        .args(["dev", "scan", "--root"])
+        .arg(&root.0)
+        .arg("--secrets")
+        .arg(root.path("secrets"))
+        .arg("--keep")
+        .arg(root.path("native/other.files"))
+        .arg("--keep")
+        .arg(root.path("app"));
+    Run::of(command, &[&secret]).expect(0);
+}
+
+#[test]
+fn short_lines_pem_armor_and_certificates_are_not_searched_for() {
+    let root = Root::new("excluded");
+    let short = generate(15);
+    let floor = generate(16);
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+        .unwrap()
+        .cert
+        .pem();
+    let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+    let armor: Vec<&str> = key.lines().filter(|l| l.starts_with("-----")).collect();
+    assert_eq!(armor.len(), 2);
+    root.put("secrets/short", format!("{short}\n"));
+    root.put("secrets/floor", &floor);
+    root.put("secrets/tls.key", &key);
+    root.put("secrets/ca.pem", &certificate);
+    // Copies of all of them but the value of 16 bytes: a public certificate, armor lines, and the short value.
+    root.put("web/ca.pem", &certificate);
+    root.put("web/armor.txt", armor.join("\n"));
+    root.put("web/short.txt", &short);
+    let run = root.scan(&[&floor]);
+    run.expect(0);
+    assert_eq!(run.hits(), Vec::<&str>::new(), "{}", run.stderr);
+
+    let planted = root.put("web/floor.txt", &floor);
+    let body = key.lines().nth(1).unwrap();
+    let key_line = root.put("web/key-line.txt", body);
+    let run = root.scan(&[&floor, body]);
+    run.expect(1);
+    assert!(run.says(&in_file(&planted)), "{}", run.stderr);
+    assert!(run.says(&in_file(&key_line)), "{}", run.stderr);
+    assert_eq!(run.hits().len(), 2, "{}", run.stderr);
+}
+
+/// The base64 lines of a PEM key, joined.
+fn body(pem: &str) -> String {
+    pem.lines().filter(|l| !l.starts_with("-----")).collect()
+}
+
+#[test]
+fn private_keys_names_each_planted_key_and_passes_allowed_keys_and_program_constants() {
+    let root = Root::new("keys");
+    let keys: Vec<rcgen::KeyPair> = (0..5)
+        .map(|_| rcgen::KeyPair::generate().unwrap())
+        .collect();
+    let pem = keys[0].serialize_pem();
+    let planted = [
+        root.put("tmp/planted.pem", &pem),
+        // Base64 right after the armor.
+        root.put(
+            "tmp/one-line.conf",
+            format!(
+                "key = -----BEGIN RSA PRIVATE KEY-----{} -----END\n",
+                body(&keys[1].serialize_pem())
+            ),
+        ),
+        // The armor and an escaped newline, as a JSON string holds a key.
+        root.put(
+            "logs/request.json",
+            format!(
+                "{{\"key\":\"-----BEGIN PRIVATE KEY-----\\n{}\\n-----END PRIVATE KEY-----\"}}\n",
+                body(&keys[2].serialize_pem())
+            ),
+        ),
+        // A P-256 PKCS#8 DER key, inside other bytes.
+        root.put(
+            "tmp/planted.bin",
+            [
+                b"\x7fELF\0\n".as_slice(),
+                &keys[3].serialize_der(),
+                b"\0tail",
+            ]
+            .concat(),
+        ),
+    ];
+    // A key the run allows, by the digest of its file, and a copy of it.
+    let allowed = keys[4].serialize_pem();
+    root.put("secrets/api/queue.key", &allowed);
+    root.put("melt/copy.key", &allowed);
+    let list = Root::new("keys-allow");
+    let allow = list.put(
+        "tls-keys.sha256",
+        format!("{}\n", hex(&Sha256::digest(allowed.as_bytes()))),
+    );
+    // Program constants: an armor before a NUL byte or other text, and a DER prefix with no key bytes.
+    let der = keys[0].serialize_der();
+    let prefix_end = der.windows(2).position(|w| w == [0x04, 0x20]).unwrap() + 2;
+    root.put(
+        "image/program",
+        [
+            b"-----BEGIN PRIVATE KEY-----\0-----END PRIVATE KEY-----\0".as_slice(),
+            b"expected -----BEGIN PRIVATE KEY----- at the start\n",
+            &der[..prefix_end],
+            b"\xa1\x44\x03\x42\x00 more of the program",
+        ]
+        .concat(),
+    );
+
+    let run = root.private_keys(Some(&allow));
+    // No stream holds key bytes: a PEM body, or the private bytes of a DER key in any form.
+    for key in &keys {
+        for stream in [&run.stdout, &run.stderr] {
+            let pem = body(&key.serialize_pem());
+            for part in pem.as_bytes().windows(16) {
+                assert!(
+                    !stream.contains(std::str::from_utf8(part).unwrap()),
+                    "a stream holds key bytes as base64"
+                );
+            }
+            let private = &key.serialize_der()[prefix_end..prefix_end + 32];
+            assert!(
+                !stream.to_lowercase().contains(&hex(private)),
+                "a stream holds key bytes in hex"
+            );
+        }
+    }
+    run.expect(1);
+    let found: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|l| l.ends_with("holds a private key"))
+        .collect();
+    for path in &planted {
+        let line = format!(
+            "melt dev private-keys: the file {} holds a private key",
+            path.display()
+        );
+        assert!(run.says(&line), "{line}:\n{}", run.stderr);
+    }
+    assert_eq!(found.len(), planted.len(), "{}", run.stderr);
+
+    // Without the allow file, the run's own keys are hits too.
+    let run = root.private_keys(None);
+    run.expect(1);
+    for relative in ["secrets/api/queue.key", "melt/copy.key"] {
+        assert!(
+            run.stderr
+                .contains(&root.path(relative).display().to_string()),
+            "{relative}:\n{}",
+            run.stderr
+        );
+    }
+
+    for path in &planted {
+        fs::remove_file(path).unwrap();
+    }
+    let run = root.private_keys(Some(&allow));
+    run.expect(0);
+    assert!(
+        run.says("melt dev private-keys: 0 hits, 0 not checked"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(root.names(), ["image", "logs", "melt", "secrets", "tmp"]);
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_file_or_directory_that_cannot_be_read_cannot_be_checked() {
+    let root = Root::new("unreadable");
+    let secret = root.secret("token");
+    root.private_keys(None).expect(0);
+    let locked = root.put("tmp/locked", "bytes nobody reads");
+    set_mode(&locked, 0);
+    assert!(
+        fs::read(&locked).is_err(),
+        "this test needs a user a file mode binds, never root"
+    );
+    let line = |command: &str| {
+        format!(
+            "melt dev {command}: the file {} cannot be checked: ",
+            locked.display()
+        )
+    };
+
+    let run = root.private_keys(None);
+    run.expect(1);
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l.starts_with(&line("private-keys"))),
+        "{}",
+        run.stderr
+    );
+    let run = root.scan(&[&secret]);
+    run.expect(1);
+    assert!(
+        run.stderr.lines().any(|l| l.starts_with(&line("scan"))),
+        "{}",
+        run.stderr
+    );
+    set_mode(&locked, 0o600);
+
+    let closed = root.path("tmp/closed");
+    fs::create_dir(&closed).unwrap();
+    set_mode(&closed, 0);
+    for run in [root.private_keys(None), root.scan(&[&secret])] {
+        run.expect(1);
+        assert!(
+            run.stderr
+                .contains(&format!("{} cannot be checked: ", closed.display())),
+            "{}",
+            run.stderr
+        );
+    }
+    set_mode(&closed, 0o700);
+}
+
+#[test]
+fn a_scan_whose_values_are_emptied_misses_its_control_and_fails() {
+    let root = Root::new("control");
+    let secret = root.secret("token");
+    root.scan(&[&secret]).expect(0);
+    // With the hook the scan fails whether or not a value leaked.
+    for leaked in [false, true] {
+        if leaked {
+            root.put("leak", &secret);
+        }
+        let run = root.scan_with(&[&secret], &[(HOOK, "1")]);
+        run.expect(1);
+        assert!(
+            run.stderr.lines().any(|l| l.starts_with(
+                "melt dev scan: missed control: the value check did not find the planted control value in "
+            ) && l.contains("/.melt-dev-control-")),
+            "{}",
+            run.stderr
+        );
+    }
+    // The controls are removed, after a pass and after a failure.
+    assert_eq!(root.names(), ["leak", "secrets"]);
+}
+
+#[test]
+fn arguments_that_name_no_directory_are_refused_and_never_printed_back() {
+    let root = Root::new("refused");
+    let secret = root.secret("token");
+    let melt = || Command::new(env!("CARGO_BIN_EXE_melt"));
+    let missing = root.path("absent");
+    let mut no_root = melt();
+    no_root
+        .args(["dev", "scan", "--root"])
+        .arg(&missing)
+        .arg("--secrets")
+        .arg(root.path("secrets"));
+    let mut no_secrets = melt();
+    no_secrets
+        .args(["dev", "scan", "--root"])
+        .arg(&root.0)
+        .arg("--secrets")
+        .arg(&missing);
+    let mut no_keys_root = melt();
+    no_keys_root
+        .args(["dev", "private-keys", "--root"])
+        .arg(&missing);
+    let mut no_allow = melt();
+    no_allow
+        .args(["dev", "private-keys", "--root"])
+        .arg(&root.0)
+        .arg("--allow")
+        .arg(&missing);
+    // A secret passed by mistake is not echoed.
+    let mut mistake = melt();
+    mistake.args(["dev", "scan", "--token", &secret]);
+    for command in [no_root, no_secrets, no_keys_root, no_allow, mistake] {
+        let run = Run::of(command, &[&secret]);
+        run.expect(2);
+    }
+}
