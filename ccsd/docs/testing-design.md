@@ -537,3 +537,29 @@ One run, 30 November 2026, 06:17 to 06:24 UTC. The 1-minute load went from 3 to 
 - Evidence: `pg_broker_tests.rs` (`a_window_with_no_reauthorization_is_refused_by_name_when_it_ends`) and `tests/pg_broker_process.rs`.
 
 **Not changed, and still able to refuse on a slow disk.** The seal service holds its registry lock across its own fsync, so a seal or unseal can wait behind another core's registration. The brokers' 10 s call to core, the 10 s wait for new access, and the audit receipt's 60 s deadline are other bounds.
+
+### Ten runs under the profile, first count
+
+30 November 2026, 14:48:49 to 15:28:16 UTC, head `ded3ae2e6`, the new bounds, nine suites side by side, no other heavy run on the host. The 1-minute load went from 2 to 41. Each suite had 10 counted runs and kept looping until every suite had them.
+
+| Suite                          | Counted runs passed | All runs | Failed |
+| ------------------------------ | ------------------- | -------- | ------ |
+| `seal_wire_process`            | 10 of 10            | 426      | 0      |
+| `signing_key_process`          | 9 of 10             | 127      | 1      |
+| `seal_service_kek_rotation_process` | 10 of 10       | 47       | 0      |
+| `shard_recovery_process`       | 10 of 10            | 35       | 0      |
+| `fence_wire_process`           | 10 of 10            | 34       | 0      |
+| `key_rotation_failure_process` | 10 of 10            | 34       | 0      |
+| `fencing_partition_process`    | 10 of 10            | 31       | 0      |
+| `pg_broker` disk load test     | 9 of 10             | 22       | 1      |
+| `fastenv_renewal`              | 10 of 10            | 10       | 0      |
+
+Longest operations in this run: `ccsd-ctl` to core 24.3 s, two of 24,873 past the old 10 s. Seal client, reply after a write, 16.4 s, two of 10,643 past the old 5 s, so this run did pass the old seal bound. Seal client, reply from memory, 0.8 s. No call reached 60 s, 30 s or the kept 5 s of the seal client.
+
+Both failures fell in one stall, 14:51:48 to 14:52:30 UTC, in which single disk-bound operations took 10 to 24 s.
+
+**`signing_key_process`, run 10.** All 7 tests failed `no bind`: each `ccsd` was still running and had not listened when the test's own 30 s wait ended. None of the three bounds can expire there, because `ccsd` makes no `ccsd-ctl`, seal client or broker call before it listens, and a start that is refused ends the process. Before it listens `ccsd` creates its store and syncs it several times. The cause is that test wait. Not shown: which operation each `ccsd` was in, because its log went with the test directory. The process tests of the governed suites now share one 120 s wait for a program to listen (`tests/support/mod.rs`), and `signing_key_process` prints the `ccsd` log when it ends.
+
+**Disk load test, run 2.** Three held connections were cut. Each deciding reauthorization took 10.1 to 10.5 s, longer than the broker's 10 s call timeout, while the test also delays every fsync by 1 s. Each cut was a named refusal: the broker logged `the authorization window ended and the deciding reauthorization answered core unavailable (Reply)`, and the code sends the workload `FATAL`, `access ended: no reauthorization within the authorization window`, when the upstream stream is between messages. The test records only that the connection dropped, so the text the workload received was not captured.
+
+The decision to keep the broker's bounds holds. The window had already stopped the bytes, and the cut came from the call timeout. A longer window lets a revoked session move data for longer on every host. A longer call timeout keeps a revoked connection open longer while core is slow ([ADR 0013](adr/0013-postgres-static-key-broker.md) step 5: one call decides at the window's end, and anything but a grant closes). So this test still fails when a stall holds core's answer past 10 s. The same log shows a grant that arrived after its own window had ended resuming the relay, with the window ending again in the same millisecond. Whether a byte can move in that instant is not shown.
