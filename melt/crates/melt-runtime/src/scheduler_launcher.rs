@@ -247,10 +247,12 @@ pub enum LauncherDefeat {
     FirstViewOnly,
     /// Every stop of an incarnation is asked under one request ID, so a failed answer is read back for good.
     ReuseStopRequest,
-    /// A stop with no answer keeps its request ID and the provider's state is not read after it, and a name the
-    /// provider lists nothing under is not taken as stopped (the launcher before
-    /// `melt-replica-stop-unknown-answer-retry`).
+    /// A stop with no answer keeps its request ID and the provider's state is not read after it (the launcher
+    /// before `melt-replica-stop-unknown-answer-retry`).
     KeepUnansweredStop,
+    /// A name the provider lists nothing under is taken as a stopped incarnation, by `stop` and after a stop with no
+    /// answer.
+    ReadEmptyAsGone,
 }
 
 /// The stops asked for one incarnation that has not been seen to stop.
@@ -514,7 +516,8 @@ impl NativeLauncher {
                 1 => d == LauncherDefeat::DropEpochFence,
                 2 => d == LauncherDefeat::FirstViewOnly,
                 3 => d == LauncherDefeat::ReuseStopRequest,
-                _ => d == LauncherDefeat::KeepUnansweredStop,
+                4 => d == LauncherDefeat::KeepUnansweredStop,
+                _ => d == LauncherDefeat::ReadEmptyAsGone,
             };
         }
         #[allow(unreachable_code)]
@@ -598,7 +601,7 @@ impl NativeLauncher {
         let vs = self
             .views(scope)
             .map_err(|e| format!("{why}: the state of {inc} was not read: {e}"))?;
-        match Self::not_proven_gone(&vs, inc) {
+        match self.not_proven_gone(&vs, inc) {
             None => {
                 self.forget_stop(inc);
                 Ok(())
@@ -608,14 +611,19 @@ impl NativeLauncher {
     }
 
     /// What in the provider's views keeps `inc` from being proven gone. It is gone when it is listed as ended, or
-    /// when the name lists no incarnation at all. A name that lists another one and not `inc` proves nothing.
-    fn not_proven_gone(vs: &[ServiceView], inc: &IncarnationId) -> Option<String> {
+    /// when the name is listed with no incarnation at all. A name that lists another one and not `inc` proves
+    /// nothing. Neither does an empty answer: the provider keeps every service it was given and lists only the
+    /// asking principal's, so it means another principal's token or a lost journal.
+    fn not_proven_gone(&self, vs: &[ServiceView], inc: &IncarnationId) -> Option<String> {
         match vs.iter().find(|v| v.incarnation.as_ref() == Some(inc)) {
             Some(v) if Self::dead(v.lifecycle) => None,
             Some(v) => Some(format!(
                 "the provider still reports {inc} {:?}",
                 v.lifecycle
             )),
+            None if vs.is_empty() && !self.defeat_is(5) => {
+                Some("the provider lists nothing under the name".into())
+            }
             None => vs
                 .iter()
                 .find_map(|v| v.incarnation.as_ref())
@@ -1182,8 +1190,8 @@ impl Launcher for NativeLauncher {
         let replica = self.bound_replica(incarnation)?;
         let scope = self.scope_of(&replica)?;
         let vs = self.views(&scope).map_err(|e| e.to_string())?;
-        // The provider answered and holds nothing under the name: the incarnation is gone, as `liveness` reads it.
-        if vs.is_empty() && !self.defeat_is(4) {
+        // Defeat: an empty answer is taken as a stopped incarnation.
+        if vs.is_empty() && self.defeat_is(5) {
             self.forget_stop(incarnation);
             return self.revoke(&replica, incarnation);
         }

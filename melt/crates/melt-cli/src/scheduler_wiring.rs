@@ -1814,6 +1814,9 @@ pub(crate) mod tests {
         ReplyLost,
         /// As `ReplyLost`, reported as a backend error.
         ReplyLostAsError,
+        /// As `StillRunning`, and from then on the provider lists nothing under the name, as it does for another
+        /// principal's token or after it lost its journal.
+        ReplyLostThenUnlisted,
         /// The caller loses the reply while the server still runs the stop: the ID stays `pending` and the
         /// incarnation `stopping`. The server admits another ID beside it.
         StillRunning,
@@ -1883,7 +1886,8 @@ pub(crate) mod tests {
             stops.fault = Some(fault);
             stops.faults = n;
         }
-        /// The provider holds nothing under this incarnation's service name any more.
+        /// The provider lists nothing under this incarnation's service name, as it does for another principal's
+        /// token or after it lost its journal.
         pub(super) fn forget(&self, inc: &IncarnationId) {
             self.0
                 .lock()
@@ -2085,7 +2089,10 @@ pub(crate) mod tests {
                         let busy = fault.is_none() && stops.busy > 0;
                         i.lifecycle = Some(match fault {
                             Some(
-                                StopFault::Unknown | StopFault::StillRunning | StopFault::PollLost,
+                                StopFault::Unknown
+                                | StopFault::StillRunning
+                                | StopFault::PollLost
+                                | StopFault::ReplyLostThenUnlisted,
                             ) => Lifecycle::Stopping,
                             _ if busy => Lifecycle::Uncertain,
                             _ => Lifecycle::Exited,
@@ -2094,9 +2101,11 @@ pub(crate) mod tests {
                             Some(StopFault::Unknown) => OperationState::Unknown {
                                 reason: "the target cannot be ended".into(),
                             },
-                            Some(StopFault::StillRunning | StopFault::PollLost) => {
-                                OperationState::Pending
-                            }
+                            Some(
+                                StopFault::StillRunning
+                                | StopFault::PollLost
+                                | StopFault::ReplyLostThenUnlisted,
+                            ) => OperationState::Pending,
                             _ if busy => {
                                 stops.busy -= 1;
                                 OperationState::Failed {
@@ -2109,8 +2118,15 @@ pub(crate) mod tests {
                             }
                         };
                         stops.answered.insert(request, answer.clone());
+                        if fault == Some(StopFault::ReplyLostThenUnlisted) {
+                            g.remove(&name);
+                        }
                         match fault {
-                            Some(StopFault::ReplyLost | StopFault::StillRunning) => {
+                            Some(
+                                StopFault::ReplyLost
+                                | StopFault::StillRunning
+                                | StopFault::ReplyLostThenUnlisted,
+                            ) => {
                                 OperationState::Unknown {
                                     reason: "no reply after the request was sent: the peer closed before replying".into(),
                                 }
@@ -2616,6 +2632,18 @@ pub(crate) mod tests {
             self.wired.scheduler.held_replicas().unwrap()[0].state
         }
 
+        /// Ten passes in which nothing is stopped or released. Returns the lines that report the stop by name.
+        fn pass_held(&mut self) -> Vec<String> {
+            let mut lines = Vec::new();
+            for _ in 0..10 {
+                let r = self.pass();
+                assert!(r.stopped.is_empty() && r.released.is_empty(), "{r:?}");
+                lines.extend(event_lines("render", &r));
+            }
+            lines.retain(|l| l.contains("failed 3 times"));
+            lines
+        }
+
         /// Pass until a stop reaches the provider, and return that pass.
         fn pass_to_first_stop(&mut self) -> TickReport {
             for _ in 0..10 {
@@ -2890,18 +2918,75 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_replica_the_provider_no_longer_lists_is_stopped_and_its_slot_is_freed() {
+    fn a_replica_the_provider_lists_nothing_for_keeps_its_slot_and_is_reported_by_name() {
         let mut s = OneIdleReplica::new();
         s.dbl.forget(&s.incarnation);
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            seen.push(s.pass());
-            if s.held() == 0 {
-                break;
-            }
+        let reports = s.pass_held();
+        assert_eq!(reports.len(), 1, "reported once: {reports:?}");
+        let inc = s.incarnation.to_string();
+        for part in [
+            "render: stop of replica/shop/render/1 ",
+            inc.as_str(),
+            "not known to the provider",
+            "capacity held",
+        ] {
+            assert!(reports[0].contains(part), "{part}: {}", reports[0]);
         }
-        assert_eq!(s.held(), 0, "{seen:?}");
-        assert!(s.dbl.2.lock().unwrap().asked.is_empty(), "nothing to ask");
+        assert_eq!(s.held(), 1, "an empty answer proves nothing");
+        assert!(s.dbl.2.lock().unwrap().asked.is_empty(), "no stop is sent");
+    }
+
+    #[test]
+    fn an_empty_answer_after_a_lost_stop_reply_keeps_the_slot_and_is_reported_by_name() {
+        let mut s = OneIdleReplica::new();
+        s.dbl.fail_stops(StopFault::ReplyLostThenUnlisted, 1);
+        let r = s.pass_to_first_stop();
+        assert!(r.stopped.is_empty() && r.released.is_empty(), "{r:?}");
+        assert!(
+            r.observations
+                .iter()
+                .any(|o| o.contains("stop outcome unknown")
+                    && o.contains("the provider lists nothing under the name")),
+            "{r:?}"
+        );
+        let reports = s.pass_held();
+        assert_eq!(reports.len(), 1, "reported once: {reports:?}");
+        let inc = s.incarnation.to_string();
+        for part in [
+            "render: stop of replica/shop/render/1 ",
+            inc.as_str(),
+            "not known to the provider",
+            "capacity held",
+            "marked uncertain",
+        ] {
+            assert!(reports[0].contains(part), "{part}: {}", reports[0]);
+        }
+        assert_eq!(s.held(), 1, "an empty answer proves nothing");
+        assert_eq!(s.state(), ReplicaState::Uncertain);
+        assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1);
+    }
+
+    #[test]
+    fn defeat_run_reading_an_empty_answer_as_gone_frees_the_slot() {
+        for after_a_lost_reply in [false, true] {
+            let mut s = OneIdleReplica::new();
+            s.wired
+                .launcher
+                .set_defeat(melt_runtime::scheduler_launcher::LauncherDefeat::ReadEmptyAsGone);
+            if after_a_lost_reply {
+                s.dbl.fail_stops(StopFault::ReplyLostThenUnlisted, 1);
+            } else {
+                s.dbl.forget(&s.incarnation);
+            }
+            let mut seen = Vec::new();
+            for _ in 0..10 {
+                seen.push(s.pass());
+                if s.held() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(s.held(), 0, "lost reply {after_a_lost_reply}: {seen:?}");
+        }
     }
 
     #[test]
@@ -3110,13 +3195,6 @@ pub(crate) mod tests {
         s.dbl.fail_stops(StopFault::ReplyLost, 1);
         let r = s.pass_to_first_stop();
         assert!(r.released.is_empty(), "{r:?}");
-        // A name the provider lists nothing under holds its slot.
-        let mut s = defeated();
-        s.dbl.forget(&s.incarnation);
-        for _ in 0..10 {
-            s.pass();
-        }
-        assert_eq!(s.held(), 1);
     }
 
     #[test]
