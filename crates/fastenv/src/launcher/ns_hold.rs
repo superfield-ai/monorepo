@@ -66,6 +66,10 @@ pub struct NsHold {
     /// What the installed launcher printed for `features`, or why it could not be asked.
     features: Result<Vec<String>, String>,
     next: AtomicU64,
+    /// Start each launcher in a process group of its own, so a signal to the group of the process that
+    /// serves, such as a terminal's interrupt, reaches no job. The job still ends with that process
+    /// (`PR_SET_PDEATHSIG`). Off for `fastenv serve`. The throwaway server turns it on.
+    pub own_process_group: bool,
     /// The defeat run's switch. `None` everywhere else.
     #[cfg(debug_assertions)]
     pub defeat: Option<DeliveryDefeat>,
@@ -83,6 +87,7 @@ impl NsHold {
             host_binds: Vec::new(),
             features,
             next: AtomicU64::new(0),
+            own_process_group: false,
             #[cfg(debug_assertions)]
             defeat: None,
         }
@@ -102,6 +107,7 @@ impl NsHold {
             host_binds: Vec::new(),
             features: Ok(features.split_whitespace().map(str::to_owned).collect()),
             next: AtomicU64::new(0),
+            own_process_group: false,
             #[cfg(debug_assertions)]
             defeat: None,
         }
@@ -369,6 +375,9 @@ impl NsHold {
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null());
+        if self.own_process_group {
+            cmd.process_group(0);
+        }
         // One pipe carries the job's stdout and stderr. The launcher gives the job the write end as
         // descriptors 1 and 2, and the daemon keeps the read end as `Held::output`: it is the only reader.
         let (out_r, out_w) = capture_pipe()?;

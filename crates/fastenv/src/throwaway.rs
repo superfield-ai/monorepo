@@ -37,9 +37,18 @@
 //! [`ThrowawayServer::start_watchdog`] starts the next generation. The watchdog ends itself when the
 //! process that started it is gone, so it never outlives the server's own process.
 //!
+//! Signals. The watchdog and each job launcher run in a process group of their own, so a terminal's
+//! interrupt or hangup reaches only the process that serves. It decides what ends, and its death ends
+//! the watchdog and every job.
+//!
 //! Authority. The server enrolls nobody by itself. [`ThrowawayServer::enroll_self`] enrolls this process
 //! as a host controller, and [`ThrowawayServer::spawn_enrolled`] starts a command held behind `/bin/sh`
 //! until its process is enrolled and its token written, so the command's own pid is the pinned peer.
+//! [`ThrowawayServer::spawn_enrolled_renewing`] also keeps that command's token fresh while it runs.
+//!
+//! Volumes. [`ThrowawayServer::register_volume`] is `fastenv register-volume` in process: it acts for a
+//! controller [`Integrations::controllers`] records, with that record's ceilings, and refuses any other
+//! principal by name.
 //!
 //! A consumer crate uses it from its tests with `fastenv` as a dev-dependency at the same pinned tag as
 //! its Melt crates. Evidence tier: whatever the run reached; the helper itself proves nothing.
@@ -55,7 +64,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -65,7 +74,10 @@ use crate::journal::FaultHook;
 use crate::launcher::barrier::HoldLauncher;
 use crate::launcher::ns_hold::NsHold;
 use crate::socket_grant::{Enrollment, Grant, Peer};
-use crate::wire_serve::{CgroupPlacement, HostBind, ImagesConfig, OperatorConfig, VolumesConfig};
+use crate::watcher_token::{Record, RegisterVolumeRequest, Registered};
+use crate::wire_serve::{
+    CgroupPlacement, ControllerGrant, HostBind, ImagesConfig, OperatorConfig, VolumesConfig,
+};
 use crate::wire_server::{RecoveryView, Server};
 
 /// The launcher features the throwaway server needs: the barrier protocol, the relay a job's egress and
@@ -187,6 +199,11 @@ pub struct Integrations {
     /// Absent: the server advertises `native-worker` only.
     #[serde(default)]
     pub profile_evidence: Option<PathBuf>,
+    /// The operator-owned controllers record, as in the operator file: the principals
+    /// [`ThrowawayServer::register_volume`] acts for, each with its volume prefixes and ceilings.
+    /// Absent: no principal is recorded, and every registration is refused.
+    #[serde(default)]
+    pub controllers: BTreeMap<String, ControllerGrant>,
 }
 
 impl Integrations {
@@ -551,6 +568,32 @@ pub fn has_interpreter(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Whether this process is under a cgroup v2 subtree delegated to its uid.
+fn check_delegation() -> Result<(), Refusal> {
+    let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    match crate::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup")) {
+        Some(_) => Ok(()),
+        None => Err(Refusal::NoDelegation(
+            "this process is not under a cgroup v2 subtree delegated to its uid (user@UID.service)"
+                .into(),
+        )),
+    }
+}
+
+/// Every check a start makes of the host and the launcher, for a caller that must refuse before it
+/// makes anything of its own: not host root, a launcher that lists [`REQUIRED`] and is static, a
+/// delegated cgroup v2 subtree, and the launcher's probe. Returns the launcher's path.
+pub fn check_host(launcher: &Launcher) -> Result<PathBuf, Refusal> {
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return Err(Refusal::HostRoot);
+    }
+    let path = resolve_launcher(launcher)?;
+    check_delegation()?;
+    probe(&path)?;
+    Ok(path)
+}
+
 /// Run the launcher's own probe. It is the only process here that makes a namespace.
 fn probe(path: &Path) -> Result<(), Refusal> {
     let out = Command::new(path)
@@ -603,13 +646,7 @@ impl ThrowawayServer {
         if socket.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(Refusal::SocketPathTooLong(socket));
         }
-        let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        if crate::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup")).is_none() {
-            return Err(Refusal::NoDelegation(
-                "this process is not under a cgroup v2 subtree delegated to its uid (user@UID.service)"
-                    .into(),
-            ));
-        }
+        check_delegation()?;
         let launcher = match named {
             Some(p) => p,
             None => resolve_launcher(&opts.launcher)?,
@@ -667,21 +704,7 @@ impl ThrowawayServer {
         placement: &CgroupPlacement,
         hooks: &Hooks,
     ) -> Result<Live, Refusal> {
-        let cfg = OperatorConfig {
-            state_dir: root.join("state"),
-            launcher: Some(launcher.to_path_buf()),
-            workspace: None,
-            host_binds: opts.integrations.host_binds.clone(),
-            images: opts.integrations.images.clone(),
-            volumes: opts.integrations.volumes.clone(),
-            worker_max: opts.integrations.worker_max.clone(),
-            relay: opts.integrations.relay.clone(),
-            ccsd: None,
-            capture: None,
-            controllers: Default::default(),
-            cgroup_root: None,
-            profile_evidence: None,
-        };
+        let cfg = operator_config(&opts.integrations, root, launcher);
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
         let proven = match &opts.integrations.profile_evidence {
             None => None,
@@ -690,7 +713,10 @@ impl ThrowawayServer {
                     .map_err(|e| Refusal::ProfileEvidence(e.to_string()))?,
             ),
         };
-        let ns: Arc<dyn HoldLauncher> = Arc::new(crate::wire_serve::launcher_for(&cfg));
+        let mut launcher = crate::wire_serve::launcher_for(&cfg);
+        // This process is the caller's: its terminal's signals must not end a job the caller still stops.
+        launcher.own_process_group = true;
+        let ns: Arc<dyn HoldLauncher> = Arc::new(launcher);
         let ns = match &hooks.wrap_launcher {
             Some(wrap) => wrap(ns),
             None => ns,
@@ -812,6 +838,8 @@ impl ThrowawayServer {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
+            // A terminal's signal to the caller's group does not end it: it ends with the caller.
+            .process_group(0)
             .spawn()
             .map_err(|e| Refusal::Watchdog(format!("spawn the watchdog: {e}")))?;
         let pid = child.id();
@@ -892,7 +920,15 @@ impl ThrowawayServer {
         )
     }
 
-    fn enroll(&self, principal: &str, pid: u32, grant: &Grant) -> Result<String, Refusal> {
+    /// Enroll the process `pid` as `principal` and issue it a token of `ttl_ms`, the socket grant's
+    /// default when `None`. Returns the token and the peer it is pinned to.
+    fn enroll(
+        &self,
+        principal: &str,
+        pid: u32,
+        grant: &Grant,
+        ttl_ms: Option<u64>,
+    ) -> Result<(String, Peer), Refusal> {
         let seen = crate::recovery::observe_proc(Path::new("/proc"), pid)
             .map_err(|e| Refusal::Enroll(format!("observe pid {pid}: {e}")))?
             .ok_or_else(|| Refusal::Enroll(format!("pid {pid} is gone")))?;
@@ -909,14 +945,44 @@ impl ThrowawayServer {
         auth.enroll(Enrollment::controller(principal, &peer, &self.boot_id))
             .map_err(|e| Refusal::Enroll(format!("enroll {principal}: {e:?}")))?;
         let issued = auth
-            .issue_root(principal, principal, grant.clone(), None, None)
+            .issue_root(principal, principal, grant.clone(), ttl_ms, None)
             .map_err(|e| Refusal::Enroll(format!("issue a token to {principal}: {e:?}")))?;
-        Ok(issued.token.expose().to_owned())
+        Ok((issued.token.expose().to_owned(), peer))
     }
 
     /// Enroll this process as the host controller `principal` and return its token.
     pub fn enroll_self(&self, principal: &str, grant: &Grant) -> Result<String, Refusal> {
-        self.enroll(principal, std::process::id(), grant)
+        self.enroll(principal, std::process::id(), grant, None)
+            .map(|(token, _)| token)
+    }
+
+    /// [`ThrowawayServer::enroll_self`] with a token that lives `ttl`, at most the socket grant's
+    /// longest lifetime.
+    pub fn enroll_self_for(
+        &self,
+        principal: &str,
+        grant: &Grant,
+        ttl: Duration,
+    ) -> Result<String, Refusal> {
+        self.enroll(principal, std::process::id(), grant, Some(millis(ttl)))
+            .map(|(token, _)| token)
+    }
+
+    /// Register a volume on the server's live registry for a recorded, enrolled controller, as
+    /// `fastenv register-volume` does ([`crate::watcher_token::register_volume`]). A principal
+    /// [`Integrations::controllers`] does not record is refused `controller-not-recorded`.
+    pub fn register_volume(
+        &self,
+        req: &RegisterVolumeRequest,
+    ) -> Result<Registered, crate::backend::Refusal> {
+        let cfg = operator_config(&self.opts.integrations, &self.root, &self.launcher);
+        let record = Record {
+            watchers: Default::default(),
+            controllers: cfg.controller_grants(),
+            jobs: cfg.job_policies(),
+            volumes: cfg.volume_policies(),
+        };
+        crate::watcher_token::register_volume(&self.server(), &record, req)
     }
 
     /// Start `cmd` as the host controller `principal`. The command is held behind `/bin/sh` until its
@@ -930,6 +996,49 @@ impl ThrowawayServer {
         grant: &Grant,
         token_file: &Path,
     ) -> Result<Child, Refusal> {
+        self.spawn_held(cmd, principal, grant, token_file, None, false)
+            .map(|(child, _)| child)
+    }
+
+    /// [`ThrowawayServer::spawn_enrolled`] for a command that may outlive its token, such as
+    /// `melt deploy scheduler`. Each token lives `ttl`. When two thirds of that has passed, a new
+    /// token for the same principal and process replaces `token_file` in one rename, so the command
+    /// reads a live token before the old one expires, as `fastenv run-enrolled --renew` does. Nothing
+    /// is renewed once the command has ended, the principal was enrolled again, the server restarted,
+    /// or the returned [`Renewal`] was dropped. The command runs in a process group of its own, so a
+    /// terminal's interrupt reaches only the caller, which ends it.
+    pub fn spawn_enrolled_renewing(
+        &self,
+        cmd: &Command,
+        principal: &str,
+        grant: &Grant,
+        token_file: &Path,
+        ttl: Duration,
+    ) -> Result<(Child, Renewal), Refusal> {
+        let ttl_ms = millis(ttl);
+        let (child, peer) =
+            self.spawn_held(cmd, principal, grant, token_file, Some(ttl_ms), true)?;
+        let renewal = Renewal::start(Renew {
+            server: Arc::downgrade(&self.server()),
+            principal: principal.to_owned(),
+            peer,
+            grant: grant.clone(),
+            token_file: token_file.to_path_buf(),
+            ttl_ms,
+        });
+        Ok((child, renewal))
+    }
+
+    /// Start `cmd` held, enroll it, write its token and release it.
+    fn spawn_held(
+        &self,
+        cmd: &Command,
+        principal: &str,
+        grant: &Grant,
+        token_file: &Path,
+        ttl_ms: Option<u64>,
+        own_group: bool,
+    ) -> Result<(Child, Peer), Refusal> {
         let mut fds = [0i32; 2];
         // SAFETY: a valid two-element array.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -959,25 +1068,143 @@ impl ThrowawayServer {
             held.current_dir(d);
         }
         inherit_fd_as(&mut held, r.as_raw_fd(), 3);
+        if own_group {
+            held.process_group(0);
+        }
         let mut child = held
             .spawn()
             .map_err(|e| Refusal::Enroll(format!("spawn {:?}: {e}", cmd.get_program())))?;
         drop(r);
         let enrolled = self
-            .enroll(principal, child.id(), grant)
-            .and_then(|token| write_token(token_file, &token));
+            .enroll(principal, child.id(), grant, ttl_ms)
+            .and_then(|(token, peer)| write_token(token_file, &token).map(|()| peer));
         match enrolled {
-            Ok(()) => {
+            Ok(peer) => {
                 let mut w = std::fs::File::from(w);
                 w.write_all(b"go\n")
                     .map_err(|e| Refusal::Enroll(format!("release the held command: {e}")))?;
-                Ok(child)
+                Ok((child, peer))
             }
             Err(e) => {
                 drop(w);
                 let _ = child.wait();
                 Err(e)
             }
+        }
+    }
+}
+
+/// The operator configuration the server opens with.
+fn operator_config(integrations: &Integrations, root: &Path, launcher: &Path) -> OperatorConfig {
+    OperatorConfig {
+        state_dir: root.join("state"),
+        launcher: Some(launcher.to_path_buf()),
+        workspace: None,
+        host_binds: integrations.host_binds.clone(),
+        images: integrations.images.clone(),
+        volumes: integrations.volumes.clone(),
+        worker_max: integrations.worker_max.clone(),
+        relay: integrations.relay.clone(),
+        ccsd: None,
+        capture: None,
+        controllers: integrations.controllers.clone(),
+        cgroup_root: None,
+        profile_evidence: None,
+    }
+}
+
+/// A lifetime in milliseconds, as the token authority reads one.
+fn millis(ttl: Duration) -> u64 {
+    u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How often a renewal looks for the command's end and a due token.
+const RENEW_POLL: Duration = Duration::from_millis(50);
+
+/// What a renewal issues, and to whom.
+struct Renew {
+    server: Weak<Server>,
+    principal: String,
+    peer: Peer,
+    grant: Grant,
+    token_file: PathBuf,
+    ttl_ms: u64,
+}
+
+impl Renew {
+    /// Renew until the command ends, `stop` is set, or the server no longer holds the enrollment.
+    fn run(self, stop: &AtomicBool) {
+        let interval = Duration::from_millis(self.ttl_ms.saturating_mul(2) / 3);
+        let mut due = Instant::now() + interval;
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(RENEW_POLL);
+            let alive = matches!(
+                crate::recovery::observe_proc(Path::new("/proc"), self.peer.pid),
+                Ok(Some(o)) if o.start_time == self.peer.start_time
+            );
+            if !alive {
+                return;
+            }
+            if Instant::now() < due {
+                continue;
+            }
+            let Some(server) = self.server.upgrade() else {
+                return;
+            };
+            let auth = server.authority();
+            // A renewal never takes the principal back from a later enrollment.
+            if !auth.is_enrolled_as(&self.principal, &self.peer) {
+                return;
+            }
+            let written = auth
+                .issue_root(
+                    &self.principal,
+                    &self.principal,
+                    self.grant.clone(),
+                    Some(self.ttl_ms),
+                    None,
+                )
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|issued| {
+                    write_token(&self.token_file, issued.token.expose()).map_err(|e| e.to_string())
+                });
+            due = Instant::now()
+                + match written {
+                    Ok(()) => interval,
+                    Err(why) => {
+                        tracing::warn!(principal = %self.principal, %why, "a token was not renewed");
+                        // Tried again while the old token still lives.
+                        interval / 8
+                    }
+                };
+        }
+    }
+}
+
+/// Keeps the token of a [`ThrowawayServer::spawn_enrolled_renewing`] command fresh. Dropping it ends
+/// the renewal and leaves the command and its last token as they are.
+#[derive(Debug)]
+pub struct Renewal {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Renewal {
+    fn start(renew: Renew) -> Renewal {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        Renewal {
+            stop,
+            thread: Some(std::thread::spawn(move || renew.run(&flag))),
+        }
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -1163,6 +1390,46 @@ mod tests {
         }
         .to_string();
         assert!(installed.contains("operator's step"), "{installed}");
+    }
+
+    /// An integrations file written before the controllers record existed.
+    #[test]
+    fn integrations_without_the_new_fields_parse_to_the_same_value_as_before() {
+        let text = r#"{"host_binds":[{"source":"/usr","target":"/usr"}],
+            "volumes":{"dir":"/srv/volumes"},"worker_max":{"worker":2},
+            "profile_evidence":"/srv/run.native.json"}"#;
+        let read: Integrations = serde_json::from_str(text).expect("an older file parses");
+        assert_eq!(
+            read,
+            Integrations {
+                host_binds: vec![HostBind {
+                    source: PathBuf::from("/usr"),
+                    target: PathBuf::from("/usr"),
+                }],
+                images: None,
+                volumes: Some(VolumesConfig {
+                    dir: PathBuf::from("/srv/volumes"),
+                }),
+                worker_max: [("worker".to_owned(), 2)].into_iter().collect(),
+                relay: None,
+                profile_evidence: Some(PathBuf::from("/srv/run.native.json")),
+                controllers: BTreeMap::new(),
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<Integrations>("{}").unwrap(),
+            Integrations::default()
+        );
+    }
+
+    #[test]
+    fn integrations_with_a_controllers_record_name_each_grant() {
+        let read: Integrations = serde_json::from_str(
+            r#"{"controllers":{"melt-deploy":{"ops":["create"],"volume_prefixes":["pgdata"],
+                "volume_max_bytes":1,"volume_max_inodes":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(read.controllers["melt-deploy"].volume_prefixes, ["pgdata"]);
     }
 
     #[test]

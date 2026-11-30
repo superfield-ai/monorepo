@@ -33,7 +33,6 @@
 //! integrations, two single-layer images made from public images pinned by digest, fresh secret files, the volume
 //! registry and the queue PKI under `$HOME/tmp/mnr`, starts the registry stand-in, and runs this test.
 
-use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,6 +49,11 @@ use melt_queue::api::{ControllerBinding, WorkerApiHandler, WorkerApiServer};
 use melt_queue::{apply, Queue};
 use melt_quic::{Identity, Trust};
 use serde_json::Value;
+
+// The grant a deploy token of this spec carries is `melt dev`'s own derivation. The binary has no library target.
+#[allow(dead_code)]
+#[path = "../src/dev_plan.rs"]
+mod dev_plan;
 
 /// Every step of the real run, in order.
 const STEPS: [&str; 8] = [
@@ -129,86 +133,6 @@ fn helper_options() -> Result<Options, String> {
         parent,
         integrations,
     })
-}
-
-fn set(v: impl IntoIterator<Item = String>) -> BTreeSet<String> {
-    v.into_iter().collect()
-}
-
-/// The deploy token's grant, derived from the spec: its deployment, every service and job (and the replica
-/// names of a scaled service), every image digest, endpoint and volume it names.
-pub fn grant_for_spec(spec: &Value) -> Grant {
-    let mut services = BTreeSet::new();
-    let (mut images, mut endpoints, mut mounts) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for section in ["services", "jobs"] {
-        for w in spec[section].as_array().into_iter().flatten() {
-            let name = w["name"].as_str().unwrap_or_default().to_owned();
-            if let Some(max) = w["scale"]["max"].as_u64() {
-                for i in 1..=max.max(1) * 32 {
-                    services.insert(format!("{name}-r{i}"));
-                }
-            }
-            services.insert(name);
-            if let Some((_, d)) = w["image"].as_str().and_then(|i| i.split_once('@')) {
-                images.insert(d.to_owned());
-            }
-            for k in ["egress", "ingress"] {
-                for e in w[k].as_array().into_iter().flatten() {
-                    endpoints.insert(e.as_str().unwrap_or_default().to_owned());
-                }
-            }
-            if let Some(v) = w["volumes"].as_object() {
-                mounts.extend(v.keys().cloned());
-            }
-            // Each replica's create mounts the scaled service's lease volume read-only.
-            if let Some(v) = w["lease_volume"]["volume"].as_str() {
-                mounts.insert(v.to_owned());
-            }
-        }
-    }
-    if spec.get("queue_api").is_some() {
-        endpoints.insert("queue-api".into());
-    }
-    let ops = [
-        "capabilities",
-        "status",
-        "operation",
-        "pull",
-        "create",
-        "prepare",
-        "activate",
-        "replace",
-        "stop",
-        "signal",
-        "exec",
-        "remove",
-        "acquire_controller",
-        "renew_controller",
-        "reserve_replica",
-        "release_replica",
-    ];
-    Grant {
-        ops: set(ops.iter().map(|s| s.to_string())),
-        deployments: set(spec["fastenv"]["deployment"].as_str().map(str::to_owned)),
-        services,
-        images,
-        endpoints,
-        mounts,
-        tiers: set(["grant".to_string()]),
-        profiles: set(["native-service".to_string(), "native-worker".to_string()]),
-        ceilings: [
-            ("memory_bytes", 1u64 << 40),
-            ("cpus", 64_000),
-            ("pids", 65_536),
-            ("disk_bytes", 1 << 40),
-            ("wall_clock_secs", 86_400),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect(),
-        mutation_budget: None,
-    }
 }
 
 /// The spec with its api health check broken and a new release name: the defeat a rollback must survive.
@@ -504,7 +428,7 @@ fn run() -> (Run, Option<String>) {
                 return (r, None);
             }
         },
-        None => grant_for_spec(&parsed),
+        None => dev_plan::grant_for_spec(&parsed),
     };
     let spec = server.root().join("typical.yaml");
     let broken = server.root().join("typical-broken.yaml");
@@ -662,7 +586,7 @@ fn the_rollback_defeat_breaks_only_the_api_health_check_and_the_release() {
 
 #[test]
 fn the_deploy_grant_covers_every_name_the_typical_profile_sends() {
-    let g = grant_for_spec(&serde_saphyr::from_str(TYPICAL).unwrap());
+    let g = dev_plan::grant_for_spec(&serde_saphyr::from_str(TYPICAL).unwrap());
     assert!(g.deployments.contains("typical"));
     for s in [
         "postgres",

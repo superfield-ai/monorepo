@@ -7,19 +7,27 @@
 //! the built path), asks the server for its capabilities through its own socket, and checks that drop
 //! removes the root and the cgroup. Where the host does not allow it, it prints `not run:` with the
 //! refusal's name. Evidence tier: developer-host, advisory.
+//!
+//! The live tests of the controllers record (feature `melt-dev-run`) register a volume for a recorded controller
+//! and are refused for an unrecorded one, and keep a command's short token fresh until it ends. Where this host
+//! cannot start a server they print `not run:`. With `FASTENV_HOST_GRANT=1` they fail instead.
 
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[path = "support/launcher.rs"]
 mod launcher_rule;
 
 use fastenv::backend::{Backend, UnixTransport, WireBackend, PROTOCOL_VERSION};
 use fastenv::grant::GRANT_PATH;
-use fastenv::socket_grant::Grant;
+use fastenv::socket_grant::{Grant, GRANT_EXPIRED, NOT_ENROLLED};
 use fastenv::throwaway::{
     has_interpreter, resolve_launcher, Integrations, Launcher, Options, Refusal, ThrowawayServer,
 };
+use fastenv::watcher_token::{RegisterVolumeRequest, CONTROLLER_NOT_RECORDED, REGISTER_VOLUME};
+use fastenv::wire_serve::{ControllerGrant, VolumesConfig};
 
 fn scratch(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -137,6 +145,18 @@ fn throwaway_refuses_a_socket_path_too_long_for_a_unix_address() {
     assert_eq!(err.name(), "socket-path-too-long");
 }
 
+/// The process group of `pid`, from `/proc/<pid>/stat`.
+fn process_group(pid: u32) -> u32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("a live process");
+    let after = stat.rsplit_once(')').expect("a command name").1;
+    // After the name: state, parent, process group.
+    after
+        .split_whitespace()
+        .nth(2)
+        .and_then(|g| g.parse().ok())
+        .expect("a process group")
+}
+
 #[test]
 fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() {
     // A unix socket path is short, so the live root goes under FASTENV_THROWAWAY_PARENT or $HOME/tmp/ft.
@@ -155,6 +175,10 @@ fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() 
     let (root, cgroup) = (server.root().to_path_buf(), server.cgroup().to_path_buf());
     assert!(server.socket().exists());
     assert!(cgroup.exists());
+    // A terminal's interrupt goes to this process's group. The watchdog is not in it.
+    let watchdog = server.watchdog_pid().expect("a watchdog");
+    assert_eq!(process_group(watchdog), watchdog);
+    assert_ne!(process_group(watchdog), process_group(std::process::id()));
     let grant = Grant {
         ops: ["capabilities".to_string()].into_iter().collect(),
         ..Grant::default()
@@ -177,4 +201,198 @@ fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() 
     drop(server);
     assert!(!root.exists(), "drop removes the private root");
     assert!(!cgroup.exists(), "drop removes the private cgroup root");
+}
+
+// ---- the controllers record and the renewing enrolled spawn -------------------------------------
+
+/// A live server with `integrations`, under the short parent the live tests use. `None` where this host cannot start
+/// one, said by name on stderr. With `FASTENV_HOST_GRANT=1` the host is expected to, so a refusal fails the test.
+fn live(test: &str, integrations: Integrations) -> Option<ThrowawayServer> {
+    let parent = match std::env::var_os("FASTENV_THROWAWAY_PARENT") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp/ft"),
+    };
+    let mut options = opts(launcher_rule::launcher(), &parent);
+    options.integrations = integrations;
+    match ThrowawayServer::start(&options) {
+        Ok(server) => Some(server),
+        Err(e) => {
+            assert!(
+                std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1"),
+                "FASTENV_HOST_GRANT=1, yet {test} cannot start a server: {e}"
+            );
+            // The process's own stderr, which libtest does not capture.
+            let _ = writeln!(std::io::stderr(), "not run: throwaway_server::{test}: {e}");
+            None
+        }
+    }
+}
+
+fn capabilities_grant() -> Grant {
+    Grant {
+        ops: ["capabilities".to_string()].into_iter().collect(),
+        ..Grant::default()
+    }
+}
+
+fn volume(principal: &str, id: &str) -> RegisterVolumeRequest {
+    RegisterVolumeRequest {
+        verb: REGISTER_VOLUME.into(),
+        principal: principal.into(),
+        id: id.into(),
+        scope: "app/db".into(),
+        shared_readonly: false,
+        byte_budget: 1 << 20,
+        inode_budget: 100,
+    }
+}
+
+#[test]
+fn throwaway_registers_a_volume_for_a_recorded_controller_and_refuses_an_unrecorded_principal() {
+    let scratch = scratch("volumes");
+    let record = ControllerGrant {
+        ops: capabilities_grant().ops,
+        volume_prefixes: vec!["data".to_owned()],
+        volume_max_bytes: Some(1 << 30),
+        volume_max_inodes: Some(1000),
+        ..ControllerGrant::default()
+    };
+    let integrations = Integrations {
+        volumes: Some(VolumesConfig {
+            dir: scratch.join("volumes"),
+        }),
+        controllers: [("deployer".to_owned(), record)].into_iter().collect(),
+        ..Integrations::default()
+    };
+    let Some(server) = live("throwaway_registers_a_volume", integrations) else {
+        return;
+    };
+    // A recorded principal registers only once it is enrolled, as `fastenv register-volume` requires.
+    let early = server
+        .register_volume(&volume("deployer", "data"))
+        .expect_err("an enrollment is required");
+    assert_eq!(early.reason, NOT_ENROLLED, "{early}");
+    server
+        .enroll_self("deployer", &capabilities_grant())
+        .expect("enroll this process");
+    let registered = server
+        .register_volume(&volume("deployer", "data"))
+        .expect("a recorded controller registers its volume");
+    assert!(registered.created);
+    assert_eq!(registered.id, "data");
+    assert!(registered.data_dir.is_dir(), "{:?}", registered.data_dir);
+
+    let refused = server
+        .register_volume(&volume("stranger", "data-2"))
+        .expect_err("an unrecorded principal is refused");
+    assert_eq!(refused.field, "principal", "{refused}");
+    assert_eq!(refused.reason, CONTROLLER_NOT_RECORDED, "{refused}");
+    assert!(
+        !registered
+            .data_dir
+            .parent()
+            .unwrap()
+            .with_file_name("data-2")
+            .exists(),
+        "a refused registration makes nothing"
+    );
+}
+
+/// The lifetime of the renewed tokens of the test below.
+const SHORT_TTL: Duration = Duration::from_secs(6);
+const CHILD_SOCKET: &str = "FASTENV_TEST_RENEWING_SOCKET";
+const CHILD_TOKEN: &str = "FASTENV_TEST_RENEWING_TOKEN";
+
+fn connect(socket: &Path, token: &str) -> Result<(), String> {
+    let transport = UnixTransport::connect(socket).map_err(|e| e.to_string())?;
+    let backend = WireBackend::connect_with_token(transport, &[PROTOCOL_VERSION], token.trim())
+        .map_err(|e| e.to_string())?;
+    backend
+        .capabilities()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The command the renewing spawn runs: this test binary, filtered to this test. A token is pinned to the process
+/// that sends it, so only the command itself can show which of its tokens the server admits. Without the variables
+/// of the test below it does nothing.
+#[test]
+fn throwaway_renewing_child_role() {
+    let (Some(socket), Some(token_file)) = (
+        std::env::var_os(CHILD_SOCKET).map(PathBuf::from),
+        std::env::var_os(CHILD_TOKEN).map(PathBuf::from),
+    ) else {
+        return;
+    };
+    let first = std::fs::read_to_string(&token_file).expect("the first token");
+    connect(&socket, &first).expect("the first token is admitted");
+    // Past the first token's whole life.
+    std::thread::sleep(SHORT_TTL + Duration::from_secs(1));
+    let expired = connect(&socket, &first).expect_err("the first token has expired");
+    assert!(expired.contains(GRANT_EXPIRED), "{expired}");
+    let now = std::fs::read_to_string(&token_file).expect("the renewed token");
+    connect(&socket, &now).expect("the renewed token is admitted");
+    println!("ran: a renewed token was admitted after the first expired");
+}
+
+#[test]
+fn throwaway_spawn_enrolled_renewing_replaces_the_token_before_it_expires() {
+    let Some(server) = live("throwaway_spawn_enrolled_renewing", Integrations::default()) else {
+        return;
+    };
+    let token_file = scratch("renewing").join("token");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "throwaway_renewing_child_role",
+        "--nocapture",
+        "--test-threads",
+        "1",
+    ])
+    .env(CHILD_SOCKET, server.socket())
+    .env(CHILD_TOKEN, &token_file);
+    let started = Instant::now();
+    let (mut child, renewal) = server
+        .spawn_enrolled_renewing(
+            &cmd,
+            "renewed",
+            &capabilities_grant(),
+            &token_file,
+            SHORT_TTL,
+        )
+        .expect("spawn the command");
+    let first = std::fs::read_to_string(&token_file).expect("the first token");
+    let replaced = loop {
+        let now = std::fs::read_to_string(&token_file).expect("a token file at every moment");
+        if now != first {
+            break started.elapsed();
+        }
+        assert!(
+            started.elapsed() < SHORT_TTL,
+            "the token was not replaced before it expired"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(replaced < SHORT_TTL, "{replaced:?}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().expect("the command ends");
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the command failed: {text}");
+    assert!(
+        text.contains("ran: a renewed token was admitted after the first expired"),
+        "{text}"
+    );
+    // Nothing is renewed once the command has ended.
+    let last = std::fs::read_to_string(&token_file).unwrap();
+    std::thread::sleep(SHORT_TTL);
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap(), last);
+    drop(renewal);
 }

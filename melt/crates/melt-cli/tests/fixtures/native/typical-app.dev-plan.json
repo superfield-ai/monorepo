@@ -1,0 +1,411 @@
+{
+  "grant": {
+    "ops": [
+      "acquire_controller",
+      "activate",
+      "capabilities",
+      "create",
+      "exec",
+      "operation",
+      "prepare",
+      "pull",
+      "release_replica",
+      "remove",
+      "renew_controller",
+      "replace",
+      "reserve_replica",
+      "signal",
+      "status",
+      "stop"
+    ],
+    "deployments": [
+      "typical"
+    ],
+    "services": [
+      "api",
+      "initdb",
+      "postgres",
+      "seed",
+      "worker",
+      "worker-r1",
+      "worker-r10",
+      "worker-r11",
+      "worker-r12",
+      "worker-r13",
+      "worker-r14",
+      "worker-r15",
+      "worker-r16",
+      "worker-r17",
+      "worker-r18",
+      "worker-r19",
+      "worker-r2",
+      "worker-r20",
+      "worker-r21",
+      "worker-r22",
+      "worker-r23",
+      "worker-r24",
+      "worker-r25",
+      "worker-r26",
+      "worker-r27",
+      "worker-r28",
+      "worker-r29",
+      "worker-r3",
+      "worker-r30",
+      "worker-r31",
+      "worker-r32",
+      "worker-r33",
+      "worker-r34",
+      "worker-r35",
+      "worker-r36",
+      "worker-r37",
+      "worker-r38",
+      "worker-r39",
+      "worker-r4",
+      "worker-r40",
+      "worker-r41",
+      "worker-r42",
+      "worker-r43",
+      "worker-r44",
+      "worker-r45",
+      "worker-r46",
+      "worker-r47",
+      "worker-r48",
+      "worker-r49",
+      "worker-r5",
+      "worker-r50",
+      "worker-r51",
+      "worker-r52",
+      "worker-r53",
+      "worker-r54",
+      "worker-r55",
+      "worker-r56",
+      "worker-r57",
+      "worker-r58",
+      "worker-r59",
+      "worker-r6",
+      "worker-r60",
+      "worker-r61",
+      "worker-r62",
+      "worker-r63",
+      "worker-r64",
+      "worker-r7",
+      "worker-r8",
+      "worker-r9"
+    ],
+    "images": [
+      "sha256:00000000000000000000000000000000000000000000000000000000000000a1",
+      "sha256:00000000000000000000000000000000000000000000000000000000000000b2"
+    ],
+    "endpoints": [
+      "api",
+      "postgres",
+      "queue-api"
+    ],
+    "mounts": [
+      "pgdata",
+      "worker-lease"
+    ],
+    "tiers": [
+      "grant"
+    ],
+    "profiles": [
+      "native-service",
+      "native-worker"
+    ],
+    "ceilings": {
+      "memory_bytes": 1099511627776,
+      "cpus": 64000,
+      "pids": 65536,
+      "disk_bytes": 1099511627776,
+      "wall_clock_secs": 86400
+    },
+    "mutation_budget": null
+  },
+  "volumes": [
+    {
+      "name": "pgdata",
+      "owner": "melt-deploy",
+      "shared": false,
+      "workload": "postgres"
+    },
+    {
+      "name": "worker-lease",
+      "owner": "melt-scheduler",
+      "shared": true,
+      "workload": "worker"
+    }
+  ],
+  "controllers": {
+    "melt-deploy": {
+      "grant": {
+        "ops": [
+          "acquire_controller",
+          "activate",
+          "capabilities",
+          "create",
+          "exec",
+          "operation",
+          "prepare",
+          "pull",
+          "release_replica",
+          "remove",
+          "renew_controller",
+          "replace",
+          "reserve_replica",
+          "signal",
+          "status",
+          "stop"
+        ],
+        "deployments": [
+          "typical"
+        ],
+        "services": [
+          "api",
+          "initdb",
+          "postgres",
+          "seed",
+          "worker",
+          "worker-r1",
+          "worker-r10",
+          "worker-r11",
+          "worker-r12",
+          "worker-r13",
+          "worker-r14",
+          "worker-r15",
+          "worker-r16",
+          "worker-r17",
+          "worker-r18",
+          "worker-r19",
+          "worker-r2",
+          "worker-r20",
+          "worker-r21",
+          "worker-r22",
+          "worker-r23",
+          "worker-r24",
+          "worker-r25",
+          "worker-r26",
+          "worker-r27",
+          "worker-r28",
+          "worker-r29",
+          "worker-r3",
+          "worker-r30",
+          "worker-r31",
+          "worker-r32",
+          "worker-r33",
+          "worker-r34",
+          "worker-r35",
+          "worker-r36",
+          "worker-r37",
+          "worker-r38",
+          "worker-r39",
+          "worker-r4",
+          "worker-r40",
+          "worker-r41",
+          "worker-r42",
+          "worker-r43",
+          "worker-r44",
+          "worker-r45",
+          "worker-r46",
+          "worker-r47",
+          "worker-r48",
+          "worker-r49",
+          "worker-r5",
+          "worker-r50",
+          "worker-r51",
+          "worker-r52",
+          "worker-r53",
+          "worker-r54",
+          "worker-r55",
+          "worker-r56",
+          "worker-r57",
+          "worker-r58",
+          "worker-r59",
+          "worker-r6",
+          "worker-r60",
+          "worker-r61",
+          "worker-r62",
+          "worker-r63",
+          "worker-r64",
+          "worker-r7",
+          "worker-r8",
+          "worker-r9"
+        ],
+        "images": [
+          "sha256:00000000000000000000000000000000000000000000000000000000000000a1",
+          "sha256:00000000000000000000000000000000000000000000000000000000000000b2"
+        ],
+        "endpoints": [
+          "api",
+          "postgres",
+          "queue-api"
+        ],
+        "mounts": [
+          "pgdata",
+          "worker-lease"
+        ],
+        "tiers": [
+          "grant"
+        ],
+        "profiles": [
+          "native-service",
+          "native-worker"
+        ],
+        "ceilings": {
+          "memory_bytes": 1099511627776,
+          "cpus": 64000,
+          "pids": 65536,
+          "disk_bytes": 1099511627776,
+          "wall_clock_secs": 86400
+        },
+        "mutation_budget": null
+      },
+      "volume_prefixes": [
+        "pgdata"
+      ],
+      "volume_max_bytes": 4294967296,
+      "volume_max_inodes": 200000
+    },
+    "melt-scheduler": {
+      "grant": {
+        "ops": [
+          "acquire_controller",
+          "activate",
+          "capabilities",
+          "create",
+          "exec",
+          "operation",
+          "prepare",
+          "pull",
+          "release_replica",
+          "remove",
+          "renew_controller",
+          "replace",
+          "reserve_replica",
+          "signal",
+          "status",
+          "stop"
+        ],
+        "deployments": [
+          "typical"
+        ],
+        "services": [
+          "api",
+          "initdb",
+          "postgres",
+          "seed",
+          "worker",
+          "worker-r1",
+          "worker-r10",
+          "worker-r11",
+          "worker-r12",
+          "worker-r13",
+          "worker-r14",
+          "worker-r15",
+          "worker-r16",
+          "worker-r17",
+          "worker-r18",
+          "worker-r19",
+          "worker-r2",
+          "worker-r20",
+          "worker-r21",
+          "worker-r22",
+          "worker-r23",
+          "worker-r24",
+          "worker-r25",
+          "worker-r26",
+          "worker-r27",
+          "worker-r28",
+          "worker-r29",
+          "worker-r3",
+          "worker-r30",
+          "worker-r31",
+          "worker-r32",
+          "worker-r33",
+          "worker-r34",
+          "worker-r35",
+          "worker-r36",
+          "worker-r37",
+          "worker-r38",
+          "worker-r39",
+          "worker-r4",
+          "worker-r40",
+          "worker-r41",
+          "worker-r42",
+          "worker-r43",
+          "worker-r44",
+          "worker-r45",
+          "worker-r46",
+          "worker-r47",
+          "worker-r48",
+          "worker-r49",
+          "worker-r5",
+          "worker-r50",
+          "worker-r51",
+          "worker-r52",
+          "worker-r53",
+          "worker-r54",
+          "worker-r55",
+          "worker-r56",
+          "worker-r57",
+          "worker-r58",
+          "worker-r59",
+          "worker-r6",
+          "worker-r60",
+          "worker-r61",
+          "worker-r62",
+          "worker-r63",
+          "worker-r64",
+          "worker-r7",
+          "worker-r8",
+          "worker-r9"
+        ],
+        "images": [
+          "sha256:00000000000000000000000000000000000000000000000000000000000000a1",
+          "sha256:00000000000000000000000000000000000000000000000000000000000000b2"
+        ],
+        "endpoints": [
+          "api",
+          "postgres",
+          "queue-api"
+        ],
+        "mounts": [
+          "pgdata",
+          "worker-lease"
+        ],
+        "tiers": [
+          "grant"
+        ],
+        "profiles": [
+          "native-service",
+          "native-worker"
+        ],
+        "ceilings": {
+          "memory_bytes": 1099511627776,
+          "cpus": 64000,
+          "pids": 65536,
+          "disk_bytes": 1099511627776,
+          "wall_clock_secs": 86400
+        },
+        "mutation_budget": null
+      },
+      "volume_prefixes": [
+        "worker-lease"
+      ],
+      "volume_max_bytes": 4294967296,
+      "volume_max_inodes": 200000
+    }
+  },
+  "image_principals": {
+    "melt-deploy": [
+      "app",
+      "postgres"
+    ],
+    "melt-scheduler": [
+      "app",
+      "postgres"
+    ]
+  },
+  "worker_max": {
+    "worker": 2
+  }
+}
