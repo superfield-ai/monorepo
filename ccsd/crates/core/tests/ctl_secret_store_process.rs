@@ -1097,11 +1097,13 @@ fn a_dropped_terminal_stores_nothing() {
         for typed in [&b"SYNTH-part"[..], b"SYNTH-a\rSYNTH-b\r"] {
             let case = format!("controlling {controlling}, {} bytes", typed.len());
             let mut terminal = Terminal::new();
-            let prompted = Prompted::start(&ccsd, &terminal, controlling);
+            let mut prompted = Prompted::start(&ccsd, &terminal, controlling);
             terminal.type_in(typed);
             terminal.wait_until_read();
-            // Time for a wrong command to take what it holds.
-            let_it_react();
+            // With no Ctrl-D the command takes nothing, however long the
+            // silence. A pause shorter than the silence would not show it: the
+            // loss would still refuse a value a wrong command had ended.
+            prompted.assert_still_reading(&case);
             drop(terminal.controller.take());
             assert_lost(&case, &prompted.end(), controlling);
             assert_released(&ccsd, stored());
