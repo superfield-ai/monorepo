@@ -1,0 +1,18 @@
+[
+  {
+    "name": "api",
+    "class": "ingress",
+    "to": { "kind": "job_port", "port": 8080 },
+    "listen_port": 18080,
+    "slots": 8,
+    "max_buffer_bytes": 65536
+  },
+  {
+    "name": "server-health",
+    "class": "health",
+    "to": { "kind": "job_port", "port": 8080 },
+    "slots": 8,
+    "max_buffer_bytes": 65536,
+    "health_paths": ["/health"]
+  }
+]

@@ -1,6 +1,6 @@
 //! `melt runbook validate|emit` and `melt new-upgrade`. Running steps needs a key and a person, which arrive in the next slice.
 
-use melt_runbook::{check, exemplar, to_yaml};
+use melt_runbook::{check, exemplar, exemplar_of, to_yaml, Env, RunbookKind};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -26,10 +26,41 @@ pub fn emit(name: &str) -> Result<String, String> {
             "name must be lowercase letters, digits, and dashes, starting with a letter".into(),
         );
     }
-    let text = to_yaml(&exemplar(name))?;
-    // The emitter must never hand out a runbook its own validator refuses.
+    checked(to_yaml(&exemplar(name))?)
+}
+
+/// The emitter must never hand out a runbook its own validator refuses.
+fn checked(text: String) -> Result<String, String> {
     check(&text).map_err(|v| format!("internal error: exemplar is invalid: {}", v[0]))?;
     Ok(text)
+}
+
+/// `runbooks/deployment-dev.yaml` of the app `name`: the deployment exemplar on `env:dev` with the commands that
+/// bring the app up through `melt dev up` (`docs/design/runbooks.md`, "Runbook kinds"). Every command runs from the
+/// app root. The run root is outside the runbook state, so `melt dev stop` removes no record.
+pub fn emit_deployment_dev(name: &str) -> Result<String, String> {
+    if !valid_name(name) {
+        return Err(
+            "name must be lowercase letters, digits, and dashes, starting with a letter".into(),
+        );
+    }
+    let dir = format!("/var/tmp/melt-dev/{name}");
+    let mut flow = exemplar_of(RunbookKind::Deployment, Env::Dev, "deployment-dev");
+    for step in &mut flow.steps {
+        let command = match step.id.as_str() {
+            "dev:image-provenance" => format!("melt image verify {dir}/layouts/server"),
+            "dev:preflight" => {
+                "melt dev check deploy/dev.yaml --relay deploy/dev.relay.json".into()
+            }
+            "dev:deploy" => format!(
+                "melt dev up deploy/dev.yaml --root {dir}/run --relay deploy/dev.relay.json"
+            ),
+            "dev:verify-postflight" => format!("melt dev status {dir}/run"),
+            other => return Err(format!("internal error: no dev command for {other}")),
+        };
+        step.env.insert("MELT_CMD".into(), command);
+    }
+    checked(to_yaml(&flow)?)
 }
 
 /// Write `runbooks/<name>.yaml` under `root`. An existing file is never overwritten.
@@ -115,6 +146,45 @@ mod tests {
             Ok(())
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn emit_deployment_dev_sets_every_command() {
+        let text = emit_deployment_dev("demo").unwrap();
+        assert!(!text.contains("melt runbook todo"), "{text}");
+        let flow = check(&text).unwrap_or_else(|v| panic!("{v:?}"));
+        assert_eq!(flow.name, "deployment-dev");
+        assert_eq!(RunbookKind::of_runbook(&flow.name), RunbookKind::Deployment);
+        let steps: Vec<(&str, &str)> = flow
+            .steps
+            .iter()
+            .map(|s| {
+                assert_eq!(s.runs_on, ["env:dev"], "{}", s.id);
+                (s.id.as_str(), s.env["MELT_CMD"].as_str())
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    "dev:image-provenance",
+                    "melt image verify /var/tmp/melt-dev/demo/layouts/server"
+                ),
+                (
+                    "dev:preflight",
+                    "melt dev check deploy/dev.yaml --relay deploy/dev.relay.json"
+                ),
+                (
+                    "dev:deploy",
+                    "melt dev up deploy/dev.yaml --root /var/tmp/melt-dev/demo/run --relay deploy/dev.relay.json"
+                ),
+                (
+                    "dev:verify-postflight",
+                    "melt dev status /var/tmp/melt-dev/demo/run"
+                ),
+            ]
+        );
+        assert!(emit_deployment_dev("../x").is_err());
     }
 
     #[test]

@@ -43,6 +43,16 @@ Feature `melt-new-deploy-spec-scaffold`. Every app gets two deploy specs and a g
 
 Evidence: the `new::` unit tests of `melt-cli` parse the generated spec with `deploy::Spec::parse`, derive its order, and check its secrets, its `database` blocks and network. A defeat test removes each `after` edge in turn and expects the order check to fail. No `melt deploy` ran against a host.
 
+## The dev deployment runbook
+
+Feature `melt-new-deployment-runbook`. Every app gets three more files, with every CI mode and with `--backend-only`. They bring the server up on one developer host through `melt dev up` (`docs/design/runbooks.md`, "Runbook kinds"; `docs/design/deploy.md`, "Dev runs: `melt dev`").
+
+- `runbooks/deployment-dev.yaml` is the deployment runbook on `env:dev`. Its four steps run `melt image verify`, `melt dev check`, `melt dev up` and `melt dev status`.
+- `deploy/dev.yaml` is the spec of the dev run, from the template `deploy-dev.yaml`. It names `provider: fastenv` and one service, `server`, from the layout `/var/tmp/melt-dev/<app>/layouts/server`, with an http health check on port 8080 at `/health`. It has no database and no CCSD path, because a dev run starts no CCSD. Its image digest is the 64-zero placeholder.
+- `deploy/dev.relay.json` is the run's relay table, from `deploy-dev.relay.json`. `api` is the ingress, 127.0.0.1:18080 on the host to the server's port 8080. `server-health` is the health endpoint on that port, scoped to `/health`. The server refuses a readiness probe with no health endpoint (`crates/fastenv/docs/service-seam.md`).
+
+`--adopt` leaves each of the three unchanged when it is there. `docs/deploy.md`, "A dev deployment", is the operator's part. The run root, `/var/tmp/melt-dev/<app>/run`, must fit the 77 bytes `melt dev up` takes, so an app name longer than 55 characters is refused there.
+
 ## What the app gets
 
 - A self-contained workspace with `publish = false` and `unsafe_code = "forbid"` for every crate.
