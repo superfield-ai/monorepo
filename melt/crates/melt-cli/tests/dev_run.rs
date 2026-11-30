@@ -1694,8 +1694,15 @@ fn live_ccsd_up_and_stop() {
     let running = ccsd_processes(&root);
     let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
     let ccsd_log = std::fs::read_to_string(root.join("ccsd/ccsd.log")).unwrap_or_default();
+    // Held open, so the log of the teardown is read after the root is removed.
+    let mut dev_log = std::fs::File::open(root.join("dev.log")).ok();
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
     println!("{}", stopped.stderr);
+    let mut held = String::new();
+    if let Some(file) = dev_log.as_mut() {
+        file.read_to_string(&mut held).unwrap();
+    }
+    println!("{held}");
     assert_eq!(up.status.code(), Some(0), "{up:?}");
     assert_eq!(up.stdout, format!("{}\n", root.display()));
     assert!(
@@ -1721,6 +1728,20 @@ fn live_ccsd_up_and_stop() {
     assert_eq!(ccsd_processes(&root), Vec::<String>::new());
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(pgrep(&root), "", "processes name the root");
+    // The stage went after the deployment stopped and before the server, and ccsd closed its store.
+    let order = [
+        "dev: tearing down",
+        "dev: no process of the spec runs",
+        "dev: stopped the admin broker ",
+        "dev: stopped ccsd (pid ",
+        // `<root>/ccsd`, then the server.
+        "dev: removed ",
+        "dev: stopped the fastenv server",
+    ]
+    .map(|start| line_at(&held[held.find("dev: tearing down").unwrap_or(0)..], start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{held}");
+    assert!(held.contains("its store closed cleanly"), "{held}");
+    assert!(!held.contains("is still alive"), "{held}");
 
     // A `--ccsd-policy` file reaches the supervisor, and a stage that fails tears the run down. This one raises the
     // epoch, which a dev run does not take.
