@@ -100,10 +100,13 @@
 //!   (or `\r\n`) dropped. An empty value, a longer one and a NUL byte are
 //!   refused by name. Nothing is sent before the whole input is read and
 //!   checked. At a terminal an interrupt, a signal, a closed terminal, a
-//!   control character or input around the value also stores nothing, and no
-//!   line is left for the shell (`ccsd-ctl/secret_prompt.rs`). No argument,
-//!   file or environment variable takes the value, and nothing prints it. The
-//!   vault is created first when there is none. Core takes the store
+//!   control character or input around the value also stores nothing, and the
+//!   prompt reads on until the terminal is silent, so that pasted lines do not
+//!   reach the shell. What it does not cover is listed in
+//!   `ccsd/docs/architecture.md`, "The operator's command" (code:
+//!   `ccsd-ctl/secret_prompt.rs`). No argument, file or environment variable
+//!   takes the value, and the command never prints it. The vault is created
+//!   first when there is none. Core takes the store
 //!   only from an `--admin` UID, and refuses a path that holds a broker entry
 //!   (`BadName`). A refusal prints core's reason and `nothing changed`, except
 //!   `Unavailable` and `JournalFault`, after which the version may or may not

@@ -3,19 +3,27 @@
 //! 2026). The value is read to its end of input, as a pipe is, so a key of
 //! several lines can be pasted.
 //!
-//! While it reads, the terminal is not in line mode:
+//! While the prompt is open, the terminal is not in line mode:
 //!
-//! * Nothing is echoed, a newline included.
+//! * Nothing is echoed, a newline included. Input that arrives before the
+//!   prompt was echoed by the terminal when it arrived, and is then refused.
 //! * No line is cut. Line mode silently drops what passes 4095 bytes.
 //! * Ctrl-D is a byte, and the only end of input. A closed terminal therefore
 //!   never looks like the end of a value.
 //! * Ctrl-C, Ctrl-\ and Ctrl-Z are bytes too, and end the prompt with nothing
 //!   taken. Signals sent to the process are blocked and read from a signalfd,
 //!   so none arrives between a check and a blocking read.
-//! * Every path reads on until the terminal is silent, so no line is left for
-//!   the shell.
-//! * [`Prompt`] puts the settings back and discards queued input when it is
-//!   dropped, in a panic too.
+//! * Before it returns, the prompt reads on until the terminal is silent, for
+//!   at most 10 seconds after the input ended, so a line that arrives by then
+//!   is not left for the shell. A panic and a failed [`Prompt::open`] do not
+//!   wait.
+//! * Dropping [`Prompt`], in a panic too, puts the settings back and flushes
+//!   the terminal's input. A flush alone can leave part of a large paste
+//!   queued.
+//!
+//! A Ctrl-D byte inside a paste, with half a second of silence after it, ends
+//! the value there, and the cut value is taken. The architecture document,
+//! "The operator's command", lists what the prompt does not cover.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -214,9 +222,10 @@ impl Prompt {
 
 impl Drop for Prompt {
     fn drop(&mut self) {
-        // SAFETY: restores what `open` read. TCSAFLUSH discards queued input. A
-        // signal still pending is delivered when the mask is put back, before
-        // anything is sent.
+        // SAFETY: restores what `open` read. TCSAFLUSH discards the input the
+        // terminal's line discipline holds, not what still waits behind it, so
+        // only `Typed::finish` leaves nothing queued. A signal still pending is
+        // delivered when the mask is put back, before anything is sent.
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.saved);
             libc::pthread_sigmask(libc::SIG_SETMASK, &self.mask, std::ptr::null_mut());
@@ -243,7 +252,8 @@ impl Typed<'_> {
         self.ended = true;
     }
 
-    /// Reads on to the end of input, and then until the terminal is silent.
+    /// Reads on to the end of input, and then until the terminal is silent or
+    /// [`DRAIN_LIMIT`] passed.
     fn finish(&mut self) {
         let mut rest = Zeroizing::new([0u8; 4096]);
         while !self.ended {
