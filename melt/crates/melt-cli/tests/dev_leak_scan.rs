@@ -363,14 +363,17 @@ fn short_lines_pem_armor_and_certificates_are_not_searched_for() {
     root.put("web/ca.pem", &certificate);
     root.put("web/armor.txt", armor.join("\n"));
     root.put("web/short.txt", &short);
-    let run = root.scan(&[&floor]);
+    // The value of 16 bytes and every line of the key stay out of both streams, so no message below prints them.
+    let hidden: Vec<&str> = std::iter::once(floor.as_str())
+        .chain(key.lines().filter(|l| !l.starts_with("-----")))
+        .collect();
+    let run = root.scan(&hidden);
     run.expect(0);
     assert_eq!(run.hits(), Vec::<&str>::new(), "{}", run.stderr);
 
     let planted = root.put("web/floor.txt", &floor);
-    let body = key.lines().nth(1).unwrap();
-    let key_line = root.put("web/key-line.txt", body);
-    let run = root.scan(&[&floor, body]);
+    let key_line = root.put("web/key-line.txt", hidden[1]);
+    let run = root.scan(&hidden);
     run.expect(1);
     assert!(run.says(&in_file(&planted)), "{}", run.stderr);
     assert!(run.says(&in_file(&key_line)), "{}", run.stderr);
@@ -380,6 +383,35 @@ fn short_lines_pem_armor_and_certificates_are_not_searched_for() {
 /// The base64 lines of a PEM key, joined.
 fn body(pem: &str) -> String {
     pem.lines().filter(|l| !l.starts_with("-----")).collect()
+}
+
+/// Where the 32 private bytes of a P-256 DER key start: after its second octet string's header.
+fn der_key_bytes_at(der: &[u8]) -> usize {
+    der.windows(2).position(|w| w == [0x04, 0x20]).unwrap() + 2
+}
+
+/// Run `private-keys` and fail when a stream holds bytes of one of `keys`: 16 base64 bytes of its PEM body, or its
+/// private bytes in hex. No message holds a key or a stream, so every later message may print a stream.
+fn private_keys_hiding(root: &Root, allow: Option<&Path>, keys: &[rcgen::KeyPair]) -> Run {
+    let run = root.private_keys(allow);
+    for key in keys {
+        let pem = body(&key.serialize_pem());
+        let der = key.serialize_der();
+        let private = hex(&der[der_key_bytes_at(&der)..][..32]);
+        for stream in [&run.stdout, &run.stderr] {
+            for part in pem.as_bytes().windows(16) {
+                assert!(
+                    !stream.contains(std::str::from_utf8(part).unwrap()),
+                    "a stream holds key bytes as base64"
+                );
+            }
+            assert!(
+                !stream.to_lowercase().contains(&private),
+                "a stream holds key bytes in hex"
+            );
+        }
+    }
+    run
 }
 
 #[test]
@@ -429,36 +461,18 @@ fn private_keys_names_each_planted_key_and_passes_allowed_keys_and_program_const
     );
     // Program constants: an armor before a NUL byte or other text, and a DER prefix with no key bytes.
     let der = keys[0].serialize_der();
-    let prefix_end = der.windows(2).position(|w| w == [0x04, 0x20]).unwrap() + 2;
     root.put(
         "image/program",
         [
             b"-----BEGIN PRIVATE KEY-----\0-----END PRIVATE KEY-----\0".as_slice(),
             b"expected -----BEGIN PRIVATE KEY----- at the start\n",
-            &der[..prefix_end],
+            &der[..der_key_bytes_at(&der)],
             b"\xa1\x44\x03\x42\x00 more of the program",
         ]
         .concat(),
     );
 
-    let run = root.private_keys(Some(&allow));
-    // No stream holds key bytes: a PEM body, or the private bytes of a DER key in any form.
-    for key in &keys {
-        for stream in [&run.stdout, &run.stderr] {
-            let pem = body(&key.serialize_pem());
-            for part in pem.as_bytes().windows(16) {
-                assert!(
-                    !stream.contains(std::str::from_utf8(part).unwrap()),
-                    "a stream holds key bytes as base64"
-                );
-            }
-            let private = &key.serialize_der()[prefix_end..prefix_end + 32];
-            assert!(
-                !stream.to_lowercase().contains(&hex(private)),
-                "a stream holds key bytes in hex"
-            );
-        }
-    }
+    let run = private_keys_hiding(&root, Some(&allow), &keys);
     run.expect(1);
     let found: Vec<&str> = run
         .stderr
@@ -475,7 +489,7 @@ fn private_keys_names_each_planted_key_and_passes_allowed_keys_and_program_const
     assert_eq!(found.len(), planted.len(), "{}", run.stderr);
 
     // Without the allow file, the run's own keys are hits too.
-    let run = root.private_keys(None);
+    let run = private_keys_hiding(&root, None, &keys);
     run.expect(1);
     for relative in ["secrets/api/queue.key", "melt/copy.key"] {
         assert!(
@@ -489,7 +503,7 @@ fn private_keys_names_each_planted_key_and_passes_allowed_keys_and_program_const
     for path in &planted {
         fs::remove_file(path).unwrap();
     }
-    let run = root.private_keys(Some(&allow));
+    let run = private_keys_hiding(&root, Some(&allow), &keys);
     run.expect(0);
     assert!(
         run.says("melt dev private-keys: 0 hits, 0 not checked"),

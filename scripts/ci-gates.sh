@@ -103,6 +103,9 @@
 # code embeds a document, and fails if that set of readers changes. Its report
 # counts the checks it ran plus the tests it executed.
 set -euo pipefail
+# Only the docs mode names a row to ci/not-run-in-ci.sh, on the lines that use it. One inherited from the caller would
+# change what the run lists as not run.
+unset NOT_RUN_ALSO
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"

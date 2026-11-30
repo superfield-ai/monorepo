@@ -32,25 +32,47 @@ fn a_value_is_a_line_of_at_least_16_bytes_that_is_no_pem_armor() {
     );
 }
 
+const CERTIFICATE_BLOCK: &str =
+    "-----BEGIN CERTIFICATE-----\nMIIBcertificatebodyline0000\n-----END CERTIFICATE-----\n";
+
 #[test]
-fn a_pem_certificate_holds_no_value_and_a_pem_with_a_key_holds_its_key_lines() {
-    let certificate =
-        "-----BEGIN CERTIFICATE-----\nMIIBcertificatebodyline0000\n-----END CERTIFICATE-----\n";
-    assert_eq!(values("ca.pem", certificate), Vec::<String>::new());
+fn a_pem_file_leaves_out_its_certificate_blocks_and_nothing_else() {
+    let certificate = CERTIFICATE_BLOCK;
+    let none = Vec::<String>::new();
+    assert_eq!(values("ca.pem", certificate), none);
+    let trusted = "-----BEGIN TRUSTED CERTIFICATE-----  \r\nMIIBtrustedbodyline00000000\r\n\
+                   -----END TRUSTED CERTIFICATE-----\r\n";
     assert_eq!(
-        values("note.pem", "a line of text that is long enough\n"),
-        Vec::<String>::new()
+        values("chain.pem", &format!("{certificate}{trusted}")),
+        none
+    );
+    // Every other line is a value: text beside a block, a key, and a block of another kind.
+    let mixed = format!(
+        "a line before the certificate\n{certificate}a line after the certificate\n\
+         -----BEGIN PRIVATE KEY-----\nMIGHprivatekeybodyline00000\n-----END PRIVATE KEY-----\n\
+         -----BEGIN CERTIFICATE REQUEST-----\nMIIBrequestbodyline00000000\n-----END CERTIFICATE REQUEST-----\n"
+    );
+    assert_eq!(
+        values("mixed.pem", &mixed),
+        [
+            "a line before the certificate",
+            "a line after the certificate",
+            "MIGHprivatekeybodyline00000",
+            "MIIBrequestbodyline00000000"
+        ]
+    );
+    // A block with no END is not left out, at the end of the file or before another block.
+    let cut = "-----BEGIN CERTIFICATE-----\nMIIBunterminatedbodyline000\n";
+    assert_eq!(values("cut.pem", cut), ["MIIBunterminatedbodyline000"]);
+    assert_eq!(
+        values("cut.pem", &format!("{cut}{certificate}")),
+        ["MIIBunterminatedbodyline000"]
     );
     // The same lines in a file with another name are values.
     assert_eq!(
         values("ca.crt", certificate),
         ["MIIBcertificatebodyline0000"]
     );
-    // A `*.pem` file with a private key is no certificate: its key is searched for, its certificate is not.
-    let both = format!(
-        "{certificate}-----BEGIN PRIVATE KEY-----\nMIGHprivatekeybodyline00000\n-----END PRIVATE KEY-----\n"
-    );
-    assert_eq!(values("both.pem", &both), ["MIGHprivatekeybodyline00000"]);
 }
 
 const ARMOR_TEXT: &str = "-----BEGIN PRIVATE KEY-----";
@@ -136,12 +158,34 @@ fn a_p256_pkcs8_der_key_is_found_wherever_it_lies() {
 }
 
 #[test]
+fn a_der_key_that_starts_with_the_public_key_tag_is_a_key() {
+    // About one key in 65536. The tag is there again after its 32 bytes.
+    let mut key = [b'k'; 32];
+    key[..2].copy_from_slice(DER_PUBLIC_TAG);
+    for before in 0..300 {
+        for filler in *b"x\n" {
+            let mut file = vec![filler; before];
+            file.extend_from_slice(DER_PREFIX);
+            file.extend_from_slice(&key);
+            file.extend_from_slice(b"\xa1\x44\x03\x42\x00");
+            assert!(
+                holds_private_key(file.as_slice()).unwrap(),
+                "before {before}, filler {filler}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_der_prefix_with_no_key_bytes_is_a_program_constant() {
-    for before in [0, 1, 63, 64, 65, 500] {
+    for before in [0, 1, 63, 64, 65, 127, 128, 129, 500] {
         let mut constant = vec![b'\n'; before];
         constant.extend_from_slice(DER_PREFIX);
         constant.extend_from_slice(b"\xa1\x44\x03\x42\x00 and more of the program\n");
         constant.extend_from_slice(&[0; 200]);
+        assert!(!holds_private_key(constant.as_slice()).unwrap(), "{before}");
+        // At the end of a file too.
+        constant.truncate(before + DER_PREFIX.len() + DER_PUBLIC_TAG.len());
         assert!(!holds_private_key(constant.as_slice()).unwrap(), "{before}");
     }
     // Another curve's algorithm identifier is not this pattern.
@@ -457,9 +501,23 @@ fn a_clean_run_passes_and_leaves_no_control_behind() {
     assert!(report.passed, "{:?}", report.lines);
     assert_eq!(
         report.lines,
-        ["melt dev scan: 1 secret values, 0 hits, 0 not checked"]
+        ["melt dev scan: 1 secret values, 0 hits, 0 cannot be checked, 0 older processes passed over unchecked"]
     );
     assert_eq!(entries(&run.root), ["secrets"]);
+}
+
+#[test]
+fn the_summary_counts_each_older_process_passed_over() {
+    let (_tmp, proc, run) = a_run();
+    proc.process(7, "S", 600, b"agent\0", None);
+    proc.process(8, "S", 600, b"agent\0", None);
+    let report = run_scan(&proc, &run);
+    assert!(report.passed, "{:?}", report.lines);
+    assert_eq!(report.lines.len(), 3, "{:?}", report.lines);
+    assert_eq!(
+        report.lines[2],
+        "melt dev scan: 1 secret values, 0 hits, 0 cannot be checked, 2 older processes passed over unchecked"
+    );
 }
 
 #[test]

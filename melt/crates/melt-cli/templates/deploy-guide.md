@@ -172,21 +172,24 @@ A `database` block may name `credentials: ccsd-env-lower-security`, with `host`,
 
 ## Dev runs: check for leaks and leftovers
 
-A dev run of this app makes fresh secrets and keys. Give each run one runtime root that holds the marker file `.melt-dev-run`, keep every secret it makes under one directory of that root, and name each cgroup it makes `melt-dev-*`. Before the run ends, while its processes are up, check that nothing leaked. After it ends, check that nothing is left.
+A dev run of this app makes fresh secrets and keys. Give each run one runtime root that holds the marker file `.melt-dev-run`, keep every secret it makes under one directory of that root, and name each cgroup it makes `melt-dev-*`. Check the keys and the secrets before the root is removed, and check that nothing is left after.
 
 ```sh
 root=$HOME/tmp/melt-dev-__NAME__
-melt dev scan --root "$root" --secrets "$root/secrets" --keep "$root/ccsd/store"
+# While the run is up, or after it stops:
 melt dev private-keys --root "$root" --allow "$root/tls-keys.sha256" --keep "$root/ccsd/store"
-# Stop the run and remove its root, then:
+# After `melt deploy stop`, before the root is removed:
+melt dev scan --root "$root" --secrets "$root/secrets" --keep "$root/ccsd/store"
+# After the root is removed:
 melt dev check-clean --base "$HOME/tmp"
 ```
 
-- `melt dev scan` names each file under the root, and each of your processes, that holds a secret value outside `--secrets` and the copies melt and fastenv keep. It reads values from the files under `--secrets`, one on each line of at least 16 bytes.
 - `melt dev private-keys` names each private key file whose SHA-256 is not in the `--allow` file. List the digests of the TLS keys the run makes itself, with `sha256sum`.
+- `melt dev scan` names each file under the root, and each of your processes, that holds a secret value outside `--secrets` and the copies melt and fastenv keep. It reads values from the files under `--secrets`, one on each line of at least 16 bytes.
+- `melt dev scan` cannot pass while a fastenv job runs. It cannot read the environment of the job's `fastenv-ns` processes, so it exits 1 and names them. Run it after `melt deploy stop`. That scan searches no job's arguments or environment, because the jobs have ended.
 - `melt dev check-clean` names each runtime root, process, cgroup and socket of a dev run that is left.
 
-Each exits 0 only when it checked everything and found nothing, and none prints a secret. `melt dev scan` exits 1 while a fastenv job runs, because it cannot read the environment of the job's two `fastenv-ns` processes. The rules and limits are in melt's `docs/design/deploy.md`, "Dev run checks".
+Each exits 1 when it finds something or cannot check something. `melt dev scan` passes over processes older than the secrets whose environment Linux hides, and counts them in its last line. It prints no secret value. The other two print paths and never file contents. The rules and limits are in melt's `docs/design/deploy.md`, "Dev run checks".
 
 ## Limits
 

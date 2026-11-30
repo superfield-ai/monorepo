@@ -56,9 +56,15 @@ static DER_KEY: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// The bytes kept from one read to the next, for a DER key that runs across them. A key matches in 35 bytes, and 2
-/// more say whether it is one.
-const DER_TAIL: usize = 64;
+/// The tag of the public key that follows the 32 key bytes of a DER key.
+const DER_PUBLIC_TAG: &[u8] = &[0xa1, 0x44];
+
+/// The bytes after the prefix that say whether it is a key: 32 key bytes and the public key tag after them.
+const DER_AFTER: usize = 34;
+
+/// The bytes kept from one read to the next, for a DER key that runs across them: more than the 35 bytes the prefix
+/// matches in and the [`DER_AFTER`] that follow it.
+const DER_TAIL: usize = 128;
 
 fn constant(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a constant pattern")
@@ -67,26 +73,31 @@ fn constant(pattern: &str) -> Regex {
 // ---- the values ---------------------------------------------------------------------------------
 
 /// The values of one secrets file named `name`: each of its lines of at least [`MIN_VALUE_BYTES`] bytes but PEM
-/// armor. A `*.pem` file is a certificate, which is public, so it holds none. One that holds a private key is no
-/// certificate: then only the lines of its certificate blocks are left out.
+/// armor. In a `*.pem` file the lines of a certificate block, from its `BEGIN ... CERTIFICATE` armor to its `END`
+/// armor, are public and are left out too. A block with no `END` is not left out.
 pub fn values_in<'a>(name: &OsStr, content: &'a [u8]) -> Vec<&'a [u8]> {
     let pem = name.as_bytes().ends_with(b".pem");
-    let key_armor = b"PRIVATE KEY-----";
-    if pem && !content.windows(key_armor.len()).any(|w| w == key_armor) {
-        return Vec::new();
-    }
-    let mut certificate = false;
     let mut values = Vec::new();
+    // The lines of a certificate block that has not ended.
+    let mut block: Option<Vec<&[u8]>> = None;
     for line in content.split(|b| *b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if pem && line.ends_with(b"CERTIFICATE-----") {
-            certificate = line.starts_with(b"-----BEGIN ");
-            continue;
-        }
-        if !certificate && line.len() >= MIN_VALUE_BYTES && !line.starts_with(b"-----") {
-            values.push(line);
+        if line.starts_with(b"-----") {
+            let armor = line.trim_ascii_end();
+            let certificate = pem && armor.ends_with(b"CERTIFICATE-----");
+            if certificate && armor.starts_with(b"-----END ") {
+                block = None;
+            } else {
+                values.extend(block.take().into_iter().flatten());
+                if certificate && armor.starts_with(b"-----BEGIN ") {
+                    block = Some(Vec::new());
+                }
+            }
+        } else if line.len() >= MIN_VALUE_BYTES {
+            block.as_mut().unwrap_or(&mut values).push(line);
         }
     }
+    values.extend(block.into_iter().flatten());
     values
 }
 
@@ -130,12 +141,15 @@ impl Matcher {
 // ---- private keys -------------------------------------------------------------------------------
 
 /// Whether `bytes` hold a DER private key. A program that holds the prefix with no key bytes holds the public key tag
-/// at once after it. A match whose next two bytes are not read yet waits, unless these are the last bytes.
+/// at once after it. A key whose own first bytes are that tag still has it again after its 32 bytes, so it is a key.
+/// A match whose [`DER_AFTER`] bytes are not read yet waits, unless these are the last bytes.
 fn der_key(bytes: &[u8], at_end: bool) -> bool {
     let mut from = 0;
     while let Some(found) = DER_KEY.find_at(bytes, from) {
-        let rest = &bytes[found.end()..];
-        if (at_end || rest.len() >= 2) && !rest.starts_with(&[0xa1, 0x44]) {
+        let after = &bytes[found.end()..];
+        let constant = after.starts_with(DER_PUBLIC_TAG)
+            && after.get(DER_AFTER - 2..DER_AFTER) != Some(DER_PUBLIC_TAG);
+        if (at_end || after.len() >= DER_AFTER) && !constant {
             return true;
         }
         from = found.start() + 1;
@@ -204,6 +218,8 @@ struct Findings {
     lines: Vec<Vec<u8>>,
     hits: usize,
     unchecked: usize,
+    /// Processes whose environment was not read and does not fail the check.
+    passed_over: usize,
     failures: usize,
 }
 
@@ -214,6 +230,7 @@ impl Findings {
             lines: Vec::new(),
             hits: 0,
             unchecked: 0,
+            passed_over: 0,
             failures: 0,
         }
     }
@@ -519,8 +536,9 @@ pub(crate) fn ended(process: &Path, error: &io::Error) -> bool {
         }
 }
 
-/// True when the process surely started before every secret existed: its environment, set when its program started,
-/// can hold none of them. False whenever a time cannot be read.
+/// True when the process was made before every secret existed. False whenever a time cannot be read. Its environment
+/// is set when its program starts, so it holds no secret unless it ran another program since: Linux gives the time
+/// the process was made, never the time of its last program start, and that is the limit of passing it over.
 fn started_before(processes: &Processes, process: &Path, secrets_made: Option<SystemTime>) -> bool {
     let started = || {
         let (_, _, ticks) = stat_of(process).ok()?;
@@ -584,6 +602,7 @@ fn check_processes(
                 }
                 Err(e) if ended(&dir, &e) => {}
                 Err(_) if part == "environ" && started_before(processes, &dir, secrets_made) => {
+                    findings.passed_over += 1;
                     findings.text(&format!(
                         "not checked: the environ of process {pid} is unreadable, and the process started before \
                          the secrets"
@@ -767,8 +786,8 @@ pub fn scan(scan: &Scan, processes: &Processes) -> Result<Report, String> {
     });
     check_processes(processes, &search, secrets_made, &mut findings);
     findings.text(&format!(
-        "{secret_values} secret values, {} hits, {} not checked",
-        findings.hits, findings.unchecked
+        "{secret_values} secret values, {} hits, {} cannot be checked, {} older processes passed over unchecked",
+        findings.hits, findings.unchecked, findings.passed_over
     ));
     Ok(findings.report(&redaction))
 }
