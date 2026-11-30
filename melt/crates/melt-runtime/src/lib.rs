@@ -18,6 +18,7 @@
 //! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
 //! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
 //! `testreap` ties the processes a test starts, which are not its children, to the test process's life.
+//! `testimages` lists every image the tests pin, for the store a run with no egress takes them from.
 
 mod cgroup;
 mod error;
@@ -64,6 +65,7 @@ pub mod scheduler_controller;
 pub mod scheduler_launcher;
 
 pub mod testchild;
+pub mod testimages;
 pub mod testmail;
 pub mod testpg;
 pub mod testreap;
