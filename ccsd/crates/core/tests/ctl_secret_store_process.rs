@@ -811,7 +811,9 @@ fn a_65536_byte_line_typed_at_a_terminal_is_stored_whole() {
     let terminal = Terminal::new();
     let prompted = Prompted::start(&ccsd, &terminal, true);
     terminal.type_in(&long);
-    // A second Ctrl-D adds nothing.
+    // A second Ctrl-D adds nothing. Both go into an empty terminal, so they
+    // arrive together.
+    terminal.wait_until_read();
     terminal.type_in(b"\x04\x04");
 
     let o = prompted.end();
