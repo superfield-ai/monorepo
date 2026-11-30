@@ -2973,19 +2973,20 @@ pub(crate) mod tests {
             s.wired
                 .launcher
                 .set_defeat(melt_runtime::scheduler_launcher::LauncherDefeat::ReadEmptyAsGone);
-            if after_a_lost_reply {
+            let r = if after_a_lost_reply {
                 s.dbl.fail_stops(StopFault::ReplyLostThenUnlisted, 1);
+                // The pass that lost the reply: a later one would be freed by the guard in `stop` alone.
+                s.pass_to_first_stop()
             } else {
                 s.dbl.forget(&s.incarnation);
-            }
-            let mut seen = Vec::new();
-            for _ in 0..10 {
-                seen.push(s.pass());
-                if s.held() == 0 {
-                    break;
-                }
-            }
-            assert_eq!(s.held(), 0, "lost reply {after_a_lost_reply}: {seen:?}");
+                s.pass()
+            };
+            assert_eq!(
+                r.released,
+                [ONE_REPLICA],
+                "lost reply {after_a_lost_reply}: {r:?}"
+            );
+            assert_eq!(s.held(), 0, "lost reply {after_a_lost_reply}");
         }
     }
 
