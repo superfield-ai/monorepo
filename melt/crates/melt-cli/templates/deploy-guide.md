@@ -31,6 +31,8 @@ A database password always comes from CCSD, Superfield's credential manager. No 
 
 Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt`. You run them as yourself, CCSD's administrator, except each broker, which runs as the broker's UID.
 
+These hand steps are for the host that serves the release. A dev run of a `provider: fastenv` spec needs none of steps 1 to 4: `melt dev up <spec> --root <dir> --relay <file>` starts a CCSD of its own on a new store under `<dir>/ccsd`, applies a development policy, imports a generated admin password that no file, argument or environment variable ever holds, and starts the admin role's brokers. `melt dev stop <dir>` removes all of it. `melt dev run` and `melt dev hold` do the same. The spec's `root` and CCSD socket are then under `<dir>`, written as `@ROOT@/...`.
+
 1. Start CCSD with a store, with your UID as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`. Keep it running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`.
 
    ```sh
@@ -169,6 +171,27 @@ Every later release is step 9 alone, with new digests and a new `release` label,
 ## The lower-security opt-in
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.
+
+## Dev runs: check for leaks and leftovers
+
+A dev run of this app makes fresh secrets and keys. Give each run one runtime root that holds the marker file `.melt-dev-run`, keep every secret it makes under one directory of that root, and name each cgroup it makes `melt-dev-*`. Check the keys and the secrets before the root is removed, and check that nothing is left after.
+
+```sh
+root=$HOME/tmp/melt-dev-__NAME__
+# While the run is up, or after it stops:
+melt dev private-keys --root "$root" --allow "$root/tls-keys.sha256" --keep "$root/ccsd/store"
+# After `melt deploy stop`, before the root is removed:
+melt dev scan --root "$root" --secrets "$root/secrets" --keep "$root/ccsd/store"
+# After the root is removed:
+melt dev check-clean --base "$HOME/tmp"
+```
+
+- `melt dev private-keys` names each private key file whose SHA-256 is not in the `--allow` file. List the digests of the TLS keys the run makes itself, with `sha256sum`.
+- `melt dev scan` names each file under the root, and each of your processes, that holds a secret value outside `--secrets` and the copies melt and fastenv keep. It reads values from the files under `--secrets`, one on each line of at least 16 bytes.
+- `melt dev scan` cannot pass while a fastenv job runs. It cannot read the environment of the job's `fastenv-ns` processes, so it exits 1 and names them. Run it after `melt deploy stop`. That scan searches no job's arguments or environment, because the jobs have ended.
+- `melt dev check-clean` names each runtime root, process, cgroup and socket of a dev run that is left.
+
+Each exits 1 when it finds something or cannot check something. `melt dev scan` passes over processes older than the secrets whose environment Linux hides, and counts them in its last line. It prints no secret value. The other two print paths and never file contents. The rules and limits are in melt's `docs/design/deploy.md`, "Dev run checks".
 
 ## Limits
 

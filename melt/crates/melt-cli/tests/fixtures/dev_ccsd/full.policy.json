@@ -1,0 +1,81 @@
+{
+  "mode": "development",
+  "store_id": "000102030405060708090a0b0c0d0e0f",
+  "policy_epoch": 1,
+  "roster_epoch": 1,
+  "rules": [
+    {
+      "id": "melt-admin",
+      "kind": "allow",
+      "actions": ["authorize"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/db/postgres"],
+      "tiers": [1],
+      "max_local_lifetime_secs": 60,
+      "scopes": ["connect"],
+      "destinations": ["127.0.0.1:6543"],
+      "delivery_modes": ["ccsd-proxy"]
+    },
+    {
+      "id": "melt-db-bootstrap",
+      "kind": "allow",
+      "actions": ["release"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/db/postgres"],
+      "tiers": [1],
+      "delivery_modes": ["scram-verifier"]
+    },
+    {
+      "id": "melt-db",
+      "kind": "allow",
+      "actions": ["authorize"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/db/analytics_w", "/melt/db/audit_w"],
+      "tiers": [1],
+      "max_local_lifetime_secs": 60,
+      "scopes": ["connect"],
+      "destinations": ["127.0.0.1:6543"],
+      "delivery_modes": ["ccsd-proxy"]
+    },
+    {
+      "id": "melt-rotation-app_rw",
+      "kind": "allow",
+      "actions": ["authorize"],
+      "uids": ["@ME@"],
+      "paths": ["/melt/db/app_rw", "/melt/db/app_rw-rotation-admin"],
+      "tiers": [1],
+      "max_local_lifetime_secs": 60,
+      "scopes": ["connect"],
+      "destinations": ["127.0.0.1:6543"],
+      "delivery_modes": ["ccsd-proxy"]
+    },
+    {
+      "id": "melt-rotate-app_rw",
+      "kind": "allow",
+      "actions": ["rotate"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/db/app_rw"],
+      "tiers": [1]
+    },
+    {
+      "id": "melt-rotation-ingest",
+      "kind": "allow",
+      "actions": ["authorize"],
+      "uids": [4343],
+      "paths": ["/melt/rotated/ingest", "/melt/rotated/ingest-admin"],
+      "tiers": [1],
+      "max_local_lifetime_secs": 60,
+      "scopes": ["ingest"],
+      "destinations": ["127.0.0.1:6543"],
+      "delivery_modes": ["ccsd-proxy"]
+    },
+    {
+      "id": "melt-rotate-ingest",
+      "kind": "allow",
+      "actions": ["rotate"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/rotated/ingest"],
+      "tiers": [1]
+    }
+  ]
+}

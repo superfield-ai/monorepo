@@ -1819,6 +1819,50 @@ pub fn record_native_service(
     Ok((path, run))
 }
 
+/// Record the `native-service` run of the launcher at `launcher` into `out`, over scratch directories
+/// under `work` (a short path: a throwaway server's socket is under it), and return the run's path.
+/// `fastenv record-profile` and `melt dev` are its callers. The calling program answers as
+/// [`line_client`] when it is started under the name [`LINE_CLIENT`]: a second principal's process is
+/// this same executable under that name. The run is written whatever its verdict, `summary` is told
+/// its summary, and the path comes back only when the run passes the gate `serve` applies. `Err` names
+/// the cause.
+pub fn record_with_launcher(
+    launcher: &Path,
+    out: &Path,
+    work: &Path,
+    summary: impl FnOnce(&str),
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix("rp-")
+        .tempdir_in(work)
+        .map_err(|e| format!("cannot create a directory in {}: {e}", work.display()))?;
+    let volumes = scratch.path().join("volumes");
+    std::fs::create_dir(&volumes).map_err(|e| format!("{}: {e}", volumes.display()))?;
+    // A second principal sends from a process of its own: this binary, under the line client's name.
+    let client = scratch.path().join(LINE_CLIENT);
+    std::env::current_exe()
+        .and_then(|me| std::os::unix::fs::symlink(me, &client))
+        .map_err(|e| format!("{}: {e}", client.display()))?;
+    let opts = native_service_options(
+        throwaway::Launcher::Named(launcher.to_path_buf()),
+        work.to_path_buf(),
+        volumes,
+        client,
+    );
+    let (path, run) = record_native_service(&opts, out).map_err(|e| e.to_string())?;
+    summary(&run.report.summary());
+    if let Err(refusals) = crate::native_foundation::proven_profile(&run, Some(launcher)) {
+        let causes: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+        return Err(format!(
+            "profile-evidence: the run at {} does not prove native-service: {}",
+            path.display(),
+            causes.join("; ")
+        ));
+    }
+    Ok(path)
+}
+
 /// The program name a second principal's process runs under (`fastenv-line-client SOCKET REQUESTS`).
 pub const LINE_CLIENT: &str = "fastenv-line-client";
 

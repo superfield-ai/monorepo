@@ -1,0 +1,29 @@
+{
+  "mode": "development",
+  "store_id": "000102030405060708090a0b0c0d0e0f",
+  "policy_epoch": 1,
+  "roster_epoch": 1,
+  "rules": [
+    {
+      "id": "melt-admin",
+      "kind": "allow",
+      "actions": ["authorize"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/db/postgres"],
+      "tiers": [1],
+      "max_local_lifetime_secs": 60,
+      "scopes": ["connect"],
+      "destinations": ["127.0.0.1:6543"],
+      "delivery_modes": ["ccsd-proxy"]
+    },
+    {
+      "id": "melt-db-bootstrap",
+      "kind": "allow",
+      "actions": ["release"],
+      "uids": ["@UID@"],
+      "paths": ["/melt/db/postgres"],
+      "tiers": [1],
+      "delivery_modes": ["scram-verifier"]
+    }
+  ]
+}

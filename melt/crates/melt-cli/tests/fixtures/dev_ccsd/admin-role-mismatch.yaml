@@ -1,0 +1,32 @@
+# Refused by the CCSD stage of `melt dev`: the pg health check's broker user and a pg_rotation admin.role differ.
+release: dev-ccsd-1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: devccsd}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+jobs:
+  - name: initdb
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
+    entrypoint: [/initdb]
+    profile: native-service
+    scram_verifier: {ccsd_socket: "@ROOT@/ccsd.sock", path: /melt/db/postgres, destination: "127.0.0.1:@PG@"}
+services:
+  - name: postgres
+    image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b3
+    entrypoint: [/postgres]
+    profile: native-service
+    after: [initdb]
+    health: {kind: pg, port: @PG@, user: postgres, database: postgres, broker: {endpoint: "@ROOT@/pg/health", socket: 6551}}
+  - name: api
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app, serve]
+    profile: native-service
+    database: {role: app_rw, name: app, endpoint: "@ROOT@/pg/api", socket: 6571}
+    health: {kind: http, port: 8080, path: /healthz}
+pg_rotation:
+  - role: app_rw
+    database: app
+    broker: {endpoint: "@ROOT@/pg/api", socket: 6571}
+    admin: {role: app_admin, endpoint: "@ROOT@/pg/rotadm", socket: 6552}
+    ccsd_socket: "@ROOT@/ccsd.sock"
+    upstream: "127.0.0.1:@PG@"

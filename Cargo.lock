@@ -4936,6 +4936,7 @@ dependencies = [
 name = "melt-cli"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.23.1",
  "ccsd-core",
  "ccsd-protocol",
@@ -4963,6 +4964,7 @@ dependencies = [
  "melt-worker",
  "p256 0.14.0",
  "rcgen",
+ "regex",
  "rustls",
  "serde",
  "serde-saphyr",

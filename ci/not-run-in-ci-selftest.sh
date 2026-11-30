@@ -7,6 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 list=ci/not-run-in-ci.tsv
+unset NOT_RUN_ALSO
 # DEFEAT=1 adds a test that does not exist, DEFEAT=2 adds a plain fn that carries no test attribute, DEFEAT=3 adds
 # a `hand` row for a test with no guard, DEFEAT=4 drops the rows of a guarded test, DEFEAT=5 of a fastenv one.
 if [ -n "${DEFEAT:-}" ]; then
@@ -76,6 +77,24 @@ json=$(FORGE_DOCKER_API_CHILD=65534:65534 ci/not-run-in-ci.sh --json | python3 -
 # The job itself runs in the lane, so "outside" must unset the marker it inherits.
 [ -z "$(env -u FORGE_DOCKER_API_CHILD ci/not-run-in-ci.sh)" ] || { echo "outside the lane the list must be empty" >&2; exit 1; }
 [ "$(env -u FORGE_DOCKER_API_CHILD ci/not-run-in-ci.sh --json)" = '[]' ] || { echo "outside the lane the report must be []" >&2; exit 1; }
+# NOT_RUN_ALSO names the one row the docs mode of scripts/ci-gates.sh leaves out. Outside the lane the script prints
+# that row alone, in the lane it prints the whole list, and a name with no row is refused.
+also=$(sed -n 's/^  docs_not_run=//p' scripts/ci-gates.sh)
+[ -n "$also" ] || { echo "scripts/ci-gates.sh names no docs_not_run row" >&2; exit 1; }
+alone() { env -u FORGE_DOCKER_API_CHILD NOT_RUN_ALSO="$also" ci/not-run-in-ci.sh "$@"; }
+[ "$(alone | wc -l)" -eq 1 ] || { echo "outside the lane the docs mode row must be printed alone" >&2; exit 1; }
+[ "$(alone --skip-args)" = "$(printf -- '--skip\n%s' "${also##*.rs::}")" ] || { echo "the docs mode row must skip its one test" >&2; exit 1; }
+reported=$(alone --json)
+if [[ $reported != "[{\"test\":\"$also\",\"reason\":\""*"\"}]" ]] || [ "$(grep -o '"test":' <<<"$reported" | wc -l)" -ne 1 ]; then
+  echo "outside the lane the report must list the docs mode row alone, not: $reported" >&2
+  exit 1
+fi
+whole=$(FORGE_DOCKER_API_CHILD=65534:65534 NOT_RUN_ALSO="$also" ci/not-run-in-ci.sh | wc -l)
+[ "$whole" -eq "$entries" ] || { echo "in the lane the docs mode lists $whole of $entries" >&2; exit 1; }
+if env -u FORGE_DOCKER_API_CHILD NOT_RUN_ALSO=ci/no_such.rs::no_such_test ci/not-run-in-ci.sh >/dev/null 2>&1; then
+  echo "a NOT_RUN_ALSO name with no row was accepted" >&2
+  exit 1
+fi
 # Defeat runs, once, from the plain run: a missing test and a plain fn must each fail this check.
 if [ -z "${DEFEAT:-}" ]; then
   for d in 1 2 3 4 5; do

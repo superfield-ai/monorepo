@@ -49,6 +49,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The line `melt deploy scheduler` prints once every scaled service is wired and its loops start. A caller that
+/// starts the scheduler, as `melt dev` does, waits for it.
+pub const READY_LINE: &str = "scheduler: every scaled service is wired";
+
 /// The queue operations this adapter implements over the transport, by name.
 pub const SUPPORTED: [&str; 5] = [
     "pending",
@@ -490,6 +494,8 @@ pub trait ScaleDeps: Sync {
     /// One line the loop prints as it happens (the launch outcome of an initial task). The binary prints it. The
     /// default drops it, so a double that does not care sees no change.
     fn report(&self, _line: &str) {}
+    /// Every service is wired and the loops start now. The binary prints [`READY_LINE`].
+    fn ready(&self) {}
     /// How long ending the replicas of one scaled service may take. The tests shorten it.
     fn stop_bound(&self, scale: &ScaleConfig) -> Duration {
         replica_stop_bound(scale)
@@ -751,6 +757,7 @@ pub fn run_scaled(
     let left = Mutex::new(Vec::new());
     let refused = Mutex::new(None);
     let loops = AtomicUsize::new(wired.len());
+    deps.ready();
     std::thread::scope(|s| {
         s.spawn(|| watch_token(deps, every, &loops, stop, &refused));
         for (service, bound, w) in wired.iter_mut() {
@@ -1238,6 +1245,9 @@ impl ScaleDeps for ProductionDeps {
     }
     fn report(&self, line: &str) {
         println!("{line}");
+    }
+    fn ready(&self) {
+        println!("{READY_LINE}");
     }
     fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
         let record = Arc::new(ProviderRecord {

@@ -1,0 +1,13 @@
+# No CCSD fact: no scram_verifier, no pg_rotation and no ccsd_socket. The CCSD stage starts nothing.
+release: dev-ccsd-3
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: devccsd}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+services:
+  - name: api
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app, serve]
+    profile: native-service
+    database: {role: app_rw, name: app, endpoint: "@ROOT@/pg/api", socket: 6571}
+    health: {kind: http, port: 8080, path: /healthz}
