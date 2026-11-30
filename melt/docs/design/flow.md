@@ -67,7 +67,7 @@ On a first issue (no logged handle) of a batch or of a single call, a key that i
 |---|---|---|
 | first issue, key refused or not loaded | none | `request_not_sent` |
 | first issue, cap refusal or a request that fails the check | none | the client's own |
-| first issue, the record cannot be logged | none | the driver's log error |
+| first issue, the record cannot be logged | none, unless the log stored it and its reply was lost | the driver's log error |
 | key loaded, then a crash or a send failure | logged | the client's own |
 | reissue with a logged handle, key refused | already logged | the client's own, never `request_not_sent` |
 
