@@ -9,6 +9,7 @@
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
+//! ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
 //! ccsd-ctl --socket PATH signing-key create --name NAME --owner-uid UID [--tier 1]
 //! ccsd-ctl --socket PATH signing-key import --name NAME --owner-uid UID [--tier 1] < KEY.der
 //! ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
@@ -90,6 +91,20 @@
 //!   refused by name and nothing changes (wire type 70). It prints the path,
 //!   the version, the owner, the tier and the provider. Code:
 //!   `ccsd_core::operator_import`.
+//! * `secret store` sends one `SecretStore` (ADR 0012, "Store", wire type 58,
+//!   feature `ccsd-ctl-secret-store-from-stdin`): a static secret held for the
+//!   owner UID, which takes it with `SecretRelease`. The value is read once:
+//!   one line from a prompt with echo off when standard input is a terminal,
+//!   as for `vault import`, otherwise standard input to its end, up to 65536
+//!   bytes, with interior newlines kept and one trailing `\n` (or `\r\n`)
+//!   dropped. An empty value, a longer one and a NUL byte are refused by name.
+//!   No argument, file or environment variable takes it, and nothing prints
+//!   it. The vault is created first when there is none. Core takes the store
+//!   only from an `--admin` UID, and refuses a path that holds a broker entry
+//!   (`BadName`). A refusal prints core's reason and `nothing changed`, except
+//!   `Unavailable` and `JournalFault`, after which the version may or may not
+//!   be stored. It prints `stored PATH version N for UID U`. A second store of
+//!   the same path makes a new version and core crypto-erases the old one.
 //! * `signing-key create|import|public|delete` manages durable code-signing
 //!   keys (ADR 0040, wire types 214 to 217, `ccsd_core::signing_key_client`).
 //!   `create` makes a P-256 key inside core. `import` reads one PKCS#8 DER
@@ -233,12 +248,13 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ccsd_core::operator_import::{parse_import_args, ImportArgs};
+use ccsd_core::operator_import::{parse_import_args, parse_store_args, ImportArgs, StoreArgs};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
@@ -260,6 +276,10 @@ const USAGE: &str = "usage:
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
+  ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
+      (the value is read once from standard input to its end, up to 65536 bytes, or as one line from a
+       terminal prompt, never an argument; a second store of the same path makes a new version and core
+       crypto-erases the old one)
   ccsd-ctl --socket PATH signing-key create|import --name NAME --owner-uid UID [--tier 1]
       (import reads one PKCS#8 DER P-256 private key from standard input, never an argument)
   ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
@@ -839,6 +859,63 @@ fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
             }
             other => Err(refused(socket, other)),
         },
+    }
+}
+
+/// Reads the value of `secret store` once: standard input to its end, or, from
+/// a terminal, one line as `vault import` reads it. Never shown.
+fn read_secret(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    use ccsd_core::operator_import::{read_all, MAX_STATIC_SECRET_LEN};
+    // SAFETY: isatty has no preconditions.
+    if unsafe { libc::isatty(0) } == 1 {
+        return read_value(path);
+    }
+    // File descriptor 0 itself: std's buffered standard input would keep a
+    // copy of the value that nothing zeroizes.
+    let fd = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| Failure::Core(format!("cannot read standard input: {e}")))?;
+    let mut input = std::fs::File::from(fd);
+    read_all(&mut input, MAX_STATIC_SECRET_LEN).map_err(Failure::Usage)
+}
+
+fn secret_store(socket: &Path, a: StoreArgs) -> Result<(), Failure> {
+    use ccsd_core::operator_import::{store, ImportFailure};
+    let value = read_secret(&a.path)?;
+    match store(socket, &a, value, CORE_TIMEOUT) {
+        Ok(done) => {
+            if done.created_vault {
+                eprintln!(
+                    "ccsd-ctl: created the vault of the ccsd at {}",
+                    socket.display()
+                );
+            }
+            println!(
+                "stored {} version {} for UID {}",
+                a.path, done.version, a.owner_uid
+            );
+            Ok(())
+        }
+        Err(ImportFailure::Unreachable(e)) => Err(Failure::Core(e)),
+        Err(ImportFailure::Refused(reply)) => Err(store_refused(socket, *reply)),
+    }
+}
+
+/// The refusal of a store, and whether anything changed.
+fn store_refused(socket: &Path, reply: Message) -> Failure {
+    let after = match &reply {
+        // Core can answer these two after it journaled the new version.
+        Message::RuntimeRefused { reason, .. }
+            if reason == "Unavailable" || reason == "JournalFault" =>
+        {
+            "the new version may or may not be stored"
+        }
+        Message::RuntimeRefused { .. } | Message::Error(_) => "nothing changed",
+        _ => "the new version may or may not be stored",
+    };
+    match refused(socket, reply) {
+        Failure::Core(m) | Failure::Usage(m) => Failure::Core(format!("{m}; {after}")),
     }
 }
 
@@ -1442,6 +1519,11 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let a = parse_import_args(it).map_err(Failure::Usage)?;
             vault_import(&socket, a)
         }
+        (Some("secret"), Some("store")) => {
+            let socket = need_socket(socket)?;
+            let a = parse_store_args(it).map_err(Failure::Usage)?;
+            secret_store(&socket, a)
+        }
         (Some("signing-key"), Some(verb)) => {
             use ccsd_core::signing_key_client::{command, CommandError};
             let socket = need_socket(socket)?;
@@ -1569,8 +1651,21 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     }
 }
 
+/// The arguments after the program's name. `std::env::args` panics on one that
+/// is not UTF-8 and shows its bytes, which may be a value typed by mistake.
+fn arguments() -> Result<Vec<String>, Failure> {
+    std::env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(i, a)| {
+            a.into_string()
+                .map_err(|_| Failure::Usage(format!("argument {} is not UTF-8 (not shown)", i + 1)))
+        })
+        .collect()
+}
+
 fn main() -> ExitCode {
-    let code = match run(std::env::args().skip(1).collect()) {
+    let code = match arguments().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(e)) => {
             eprintln!("ccsd-ctl: {e}\n{USAGE}");
