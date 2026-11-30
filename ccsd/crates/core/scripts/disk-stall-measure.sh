@@ -3,7 +3,7 @@
 # run's result and how long each bounded operation took (ccsd/docs/testing-design.md, "Time bounds under disk
 # stall"). The profile of that section is one lane per suite:
 #
-#   bash scripts/ci-image-hand-run.sh bash ccsd/scripts/disk-stall-measure.sh ROUNDS LANE...
+#   bash scripts/ci-image-hand-run.sh bash ccsd/crates/core/scripts/disk-stall-measure.sh ROUNDS LANE...
 #
 #   ROUNDS  how many times each suite must run
 #   LANE    SUITE[,SUITE...]: suites run one after another. Lanes run side by side. A lane that has run its
@@ -18,8 +18,8 @@
 # Exit status: 0 only when every run of every suite passed and ran at least one test.
 set -uo pipefail
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-self=$root/ccsd/scripts/disk-stall-measure.sh
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+self=$root/ccsd/crates/core/scripts/disk-stall-measure.sh
 log=/dev/shm/ccsd-bound-timing.log
 max=${STALL_MAX_SECS:-5400}
 
@@ -131,7 +131,7 @@ for l in "$@"; do
 done
 
 : >"$log" || exit 1
-bash "$root/ccsd/scripts/disk-stall-profile.sh" bash "$self" --loop "$state" "$rounds" "$@"
+bash "$root/ccsd/crates/core/scripts/disk-stall-profile.sh" bash "$self" --loop "$state" "$rounds" "$@"
 status=$?
 
 # Percentiles per bound, program and operation (the wire message type or the seal operation).

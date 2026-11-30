@@ -480,12 +480,12 @@ Feature `ccsd-time-bounds-under-disk-stall`, 30 November 2026. CCSD fails closed
 
 ### The profile and how to run it
 
-- `ccsd/scripts/disk-stall-profile.sh COMMAND` runs a command under 20 busy-loop CPU burners and 3 disk writers. Each writer writes 256 MiB, fsyncs it, and starts again after 2 seconds. Every burner and writer ends by itself after `STALL_MAX_SECS`, and the script ends them all when it exits.
-- `ccsd/scripts/disk-stall-measure.sh ROUNDS LANE...` builds the test binaries and loops the named suites side by side under that profile, one lane for each argument. A lane that has finished its rounds keeps going until every lane has, so the load holds for every counted run. The profile of 28 November 2026, which found these failures, was the same burners and writers with seven suites side by side, at a 1-minute load of about 60.
+- `ccsd/crates/core/scripts/disk-stall-profile.sh COMMAND` runs a command under 20 busy-loop CPU burners and 3 disk writers. Each writer writes 256 MiB, fsyncs it, and starts again after 2 seconds. Every burner and writer ends by itself after `STALL_MAX_SECS`, and the script ends them all when it exits.
+- `ccsd/crates/core/scripts/disk-stall-measure.sh ROUNDS LANE...` builds the test binaries and loops the named suites side by side under that profile, one lane for each argument. A lane that has finished its rounds keeps going until every lane has, so the load holds for every counted run. The profile of 28 November 2026, which found these failures, was the same burners and writers with seven suites side by side, at a 1-minute load of about 60.
 - Both need no root. They slow everything else on the host, so run them when nothing else heavy does.
 
 ```sh
-bash scripts/ci-image-hand-run.sh env TMPDIR=/h/t bash ccsd/scripts/disk-stall-measure.sh 10 \
+bash scripts/ci-image-hand-run.sh env TMPDIR=/h/t bash ccsd/crates/core/scripts/disk-stall-measure.sh 10 \
   seal_wire_process signing_key_process seal_service_kek_rotation_process shard_recovery_process \
   fence_wire_process key_rotation_failure_process fencing_partition_process \
   lib=pg_broker::pg_broker_tests::group_commit_keeps_a_held_and_every_new_connection_under_disk_load \

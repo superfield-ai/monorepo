@@ -298,7 +298,7 @@ test-defeat-connect-retry = []
 # Test-only. Each fixed time bound (ccsd-ctl to core, the seal client, the
 # broker authorization window) appends one line per bounded operation to
 # `bound_timing::LOG` when that file exists, for the measurements of
-# `ccsd/scripts/disk-stall-measure.sh`. No default build has it.
+# `ccsd/crates/core/scripts/disk-stall-measure.sh`. No default build has it.
 test-bound-timing = []
 
 # Test-only. Adds the hooks of `tests/journal_group_process.rs`: three

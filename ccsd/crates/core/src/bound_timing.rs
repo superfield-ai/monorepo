@@ -12,7 +12,7 @@
 use std::fmt::Display;
 use std::time::Instant;
 
-/// The measurement file. `ccsd/scripts/disk-stall-measure.sh` creates it.
+/// The measurement file. `ccsd/crates/core/scripts/disk-stall-measure.sh` creates it.
 pub const LOG: &str = "/dev/shm/ccsd-bound-timing.log";
 
 /// Records that `op` of `bound`, begun at `started`, ended now.

@@ -3,7 +3,7 @@
 # (ccsd/docs/testing-design.md, "Time bounds under disk stall"): busy-loop CPU burners and disk writers,
 # each writing one file of 256 MiB and fsyncing it, again every 2 seconds.
 #
-#   ccsd/scripts/disk-stall-profile.sh COMMAND [ARG...]
+#   ccsd/crates/core/scripts/disk-stall-profile.sh COMMAND [ARG...]
 #
 #   STALL_CPU       CPU burners (default 20)
 #   STALL_IO        disk writers (default 3)
