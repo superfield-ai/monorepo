@@ -8,7 +8,8 @@
 #   ROUNDS  how many times each suite must run
 #   LANE    SUITE[,SUITE...]: suites run one after another. Lanes run side by side. A lane that has run its
 #           suites ROUNDS times keeps going until every lane has, so the load holds for every counted run.
-#   SUITE   a ccsd-core integration test (seal_wire_process), or lib=TEST_PATH for one ccsd-core unit test
+#   SUITE   a ccsd-core integration test (seal_wire_process), or lib=TEST_PATH for one ccsd-core unit test,
+#           or lib=MODULE:: for every unit test whose path holds it
 #
 # The STALL_ variables of disk-stall-profile.sh apply (STALL_CPU=0 STALL_IO=0 gives an unloaded run). Test data
 # and the writers go under TMPDIR, which must be on a disk, not on a memory file system.
@@ -34,6 +35,7 @@ if [ "${1:-}" = --loop ]; then
     run_one() {
         local suite=$1 n=$2 bin args=() out t0 s0 rc load0 hi sampler result
         case $suite in
+        lib=*::) bin=$(cat "$state/bin.lib") args=("${suite#lib=}") ;;
         lib=*) bin=$(cat "$state/bin.lib") args=(--exact "${suite#lib=}") ;;
         *) bin=$(cat "$state/bin.$suite") ;;
         esac

@@ -361,12 +361,14 @@ fn a_slow_mark_delays_a_rotation_and_holds_back_no_denial() {
     let e = env();
     let (svc, front) = slowable_service(&e);
     let rt = staged_rotation(&e, &front);
-    // Longer than the 5 s a call answered from memory may take.
-    let rotation = rotation_waiting_for_its_mark(&rt, &svc, Duration::from_secs(8));
+    // Longer than the 5 s a call answered from memory may take, and long
+    // beside the denial's own disk writes on a stalled disk.
+    let mark = Duration::from_secs(25);
+    let rotation = rotation_waiting_for_its_mark(&rt, &svc, mark);
     let asked = Instant::now();
     rt.deny(RESPONDER, Scope::Principal(APP)).unwrap();
     assert!(
-        asked.elapsed() < Duration::from_secs(5),
+        asked.elapsed() < mark - Duration::from_secs(5),
         "the denial took {:?}",
         asked.elapsed()
     );
