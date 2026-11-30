@@ -210,7 +210,7 @@ Every later release is step 9 alone, with new digests and a new `release` label,
 - A bring-up that fails by itself leaves no run. Fix the cause and run the four steps again. An interrupt of `melt runbook step` does not stop `melt dev up`, which can still bring the run up.
 - If the process that holds the run was killed, `melt dev stop` says it is gone and the root remains, and nothing tears it down. `melt dev check-clean --base /var/tmp/melt-dev/__NAME__` names the root, and the processes and sockets of the run that it finds. It removes nothing, and it does not look for the run's fastenv cgroup. `melt dev up` refuses the root while it is there.
 - `melt runbook step` shows only the last line a failed command printed. Run that step's command yourself to see the rest.
-- A passed `dev:deploy` does not run again for the same digest. After a stop, or to go back to a digest that already passed, put that digest in `deploy/dev.yaml`, run the command of `dev:deploy` from the runbook yourself, then run `dev:verify-postflight`. A new digest starts all four steps again.
+- A passed `dev:deploy` does not run again for the same digest. After a stop, or to go back to a digest that already passed, stop the current run first with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. Then put that digest in `deploy/dev.yaml`, export it again as `MELT_DIGEST`, run the command of `dev:deploy` from the runbook yourself, and run `dev:verify-postflight`. A new digest starts all four steps again.
 
 ## The lower-security opt-in
 

@@ -1003,7 +1003,7 @@ Feature `melt-dev-run`. Code: `crates/melt-cli/src/dev_run.rs` (the commands) an
 | `melt dev hold <spec> --relay <file>`                      | Brings it up, prints the runtime root on stdout, and waits. A signal or `melt dev stop` tears it down                                |
 | `melt dev up <spec> --root <dir> --relay <file>`           | Brings it up in `<dir>`, leaves it running under a supervisor process, prints `<dir>` on stdout, and exits 0                         |
 | `melt dev stop <root>`                                     | Ends a run `up` or `hold` started, and exits 0 once the root is gone and no process names it                                         |
-| `melt dev check <spec> --relay <file>`                     | Makes a run's refusals and the digest refusal below, and nothing else: exit 2 with the refusal, or `dev check: ready`               |
+| `melt dev check <spec> --relay <file>`                     | Makes a run's refusals and the digest refusal below: exit 2 with the refusal, or `dev check: ready` and exit 0                      |
 | `melt dev status <root>`                                   | Exits 0 when every unscaled service of the held run in `<root>` is ready, and 1 with the reason otherwise                           |
 
 `run`, `hold`, `up` and `check` also take `--ccsd-policy <file>` ("The CCSD stage of a dev run").
