@@ -285,6 +285,8 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
     let mut announce = true;
     // The wait after a bind that fails.
     let mut pause = RETRY;
+    // The first renewal since the last known extension that core may have answered with no reply reaching here.
+    let mut unanswered: Option<Instant> = None;
     let window = Duration::from_secs(k.lifetime_secs);
     loop {
         std::thread::sleep(TICK);
@@ -306,6 +308,7 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
         match renew(k, &held) {
             Answer::Extended(expires_at) => {
                 extended = asked;
+                unanswered = None;
                 said.clear();
                 if std::mem::take(&mut announce) {
                     say(format_args!(
@@ -315,14 +318,17 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
                     ));
                 }
             }
-            // Core extended it less than a renewal period ago, as when the reply of that renewal was lost.
+            // Core extended it less than a renewal period ago. When the reply of that renewal was lost, it was
+            // sent no earlier than the first one with no reply, so the next one is due a period after that.
             Answer::Alive => {
-                extended = asked
-                    .checked_sub(RENEW_EVERY)
-                    .map_or(extended, |t| t.max(extended));
+                let floor = unanswered.take().or_else(|| asked.checked_sub(RENEW_EVERY));
+                extended = floor.map_or(extended, |t| t.max(extended));
             }
             Answer::Over(why) => over = Some(why),
-            Answer::Later(why) => later = Some(why),
+            Answer::Later(why) => {
+                unanswered.get_or_insert(asked);
+                later = Some(why);
+            }
             Answer::Denied(why) => {
                 end(broker.take());
                 say(format_args!(
@@ -348,7 +354,7 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
                         end(broker.take());
                         (held, extended, announce) = (new, bound_at, true);
                         said.clear();
-                        pause = RETRY;
+                        (pause, unanswered) = (RETRY, None);
                     }
                     Err(e) => {
                         wait = pause;

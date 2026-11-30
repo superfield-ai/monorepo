@@ -12,9 +12,9 @@
 //! the bound, restart core, stop core for longer than the bound, and, as the defeat run, kill the supervisor.
 //!
 //! The administrator's broker runs under `ccsd-ctl session keep`, the operator's step (feature
-//! `ccsd-hand-bound-db-session-renewal`). One test holds a deployment for three session lifetimes and restarts core.
-//! One denies the rotation broker's session. One runs the runbook's upgrade and hung-lock steps, read from
-//! `platform/docs/operator-runbook.md`.
+//! `ccsd-hand-bound-db-session-renewal`). One test holds a deployment for three session lifetimes and restarts core,
+//! and its defeat run starts that broker with `session bind` alone. One denies the rotation broker's session. One runs
+//! the runbook's upgrade, recovery and hung-lock steps, read from `platform/docs/operator-runbook.md`.
 //!
 //! A host restart (feature `melt-pg-supervisor-survives-reboot`) is simulated by killing the supervisor, the broker,
 //! the deploy's service, the administrator's broker and core, and `melt deploy resume` is the startup path. Its
@@ -1816,17 +1816,99 @@ fn evidence(step: &Step, quoted: &str, output: &str, printed: &str) {
     assert!(output.contains(printed), "no {printed:?} in:\n{output}");
 }
 
+/// `(pid, mode)` of each row step 1's command lists for the deploy lock `lock`.
+fn lock_rows(sh: &Shell, command: &str, lock: &str) -> Vec<(i32, String)> {
+    // `grep` exits 1 when no row is left.
+    let o = sh.command(command).output().unwrap();
+    text(&o)
+        .0
+        .lines()
+        .filter(|l| l.split_whitespace().last() == Some(lock))
+        .map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w[0].parse().unwrap(), w[2].to_string())
+        })
+        .collect()
+}
+
+/// Steps 1 to 3 of the hung-lock procedure on the stopped `holder`: step 1 lists it as the one writer, step 2 shows
+/// it stopped and running `named`, and step 3's first command leaves it while its second ends it.
+fn end_hung_holder(sh: &mut Shell, hung: &[Step], lock: &str, holder: &mut Child, named: &str) {
+    let pid = holder.id() as i32;
+    let seen = lock_rows(sh, &hung[0].commands[0], lock);
+    let writers: Vec<i32> = seen
+        .iter()
+        .filter(|r| r.1 == "WRITE")
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(writers, [pid], "{seen:?}");
+    sh.set("HOLDER_PID", writers[0]);
+    let looked = sh.run(&hung[1].commands[0]);
+    let row: Vec<&str> = looked
+        .lines()
+        .nth(1)
+        .expect(&looked)
+        .split_whitespace()
+        .collect();
+    assert!(row[1].starts_with('T'), "not stopped: {looked}");
+    assert!(looked.contains(named), "no {named:?}: {looked}");
+    assert!(hung[2].text.contains("after 15 seconds"));
+    sh.run(&hung[2].commands[0]);
+    std::thread::sleep(Duration::from_secs(15));
+    assert!(
+        lock_rows(sh, &hung[0].commands[0], lock).contains(&(pid, "WRITE".into())),
+        "a stopped holder ended on the first command"
+    );
+    sh.run(&hung[2].commands[1]);
+    wait_until("ended the holder", 15, || {
+        holder.try_wait().unwrap().is_some()
+    });
+    assert!(Path::new(lock).exists());
+}
+
+/// Runs `command` while the deploy's process `slow` is stopped, so that `command` waits for it to end with the deploy
+/// lock held, and stops `command` there: a holder that hangs.
+fn hang(sh: &Shell, first_step: &str, lock: &str, command: &str, slow: i32) -> Child {
+    assert!(running(slow), "pid {slow} of this deploy does not run");
+    // SAFETY: a signal to a process this test's deploy started.
+    unsafe { libc::kill(slow, libc::SIGSTOP) };
+    let child = sh
+        .command(&format!("exec {command}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    wait_until("took the deploy lock", 60, || {
+        lock_rows(sh, first_step, lock).contains(&(pid, "WRITE".into()))
+    });
+    // SAFETY: kill on the pid of our own child.
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    child
+}
+
 /// Criterion 4: "Redeploy after an upgrade" and "Clear a hung deploy lock holder" run as the runbook writes them. The
-/// commands are read from `platform/docs/operator-runbook.md` and run in a shell that holds only its parameters. The
-/// upgrade's step 3 copies the same build over the installed programs. The hung holder is a `melt deploy resume`
-/// stopped with `SIGSTOP` while it holds the deploy lock, which needs the debug build's pause point.
+/// commands are read from `platform/docs/operator-runbook.md` and run in a shell that holds only its parameters.
+///
+/// The upgrade runs twice: with a clean stop of core, and with the branch of its step 4, where core ends uncleanly
+/// (`SIGKILL`) and the reconcile of "Recover after a host restart or a power loss" is confirmed. Step 3 copies the
+/// same build over the installed programs. The hung-lock steps run on three holders, each stopped with `SIGSTOP` while
+/// it holds the deploy lock: a `melt deploy resume` (at the debug build's pause point), a `melt deploy` and a `melt
+/// deploy stop`, and the last two are run again as step 4 says.
+///
+/// Not run: step 1 and step 6 for a spec that uses `melt deploy scheduler` or `melt deploy backup-worker`. Both run on
+/// the native provider alone, which the test checks they say of this spec, and the runbook gives no command for the
+/// operator's own process supervisor.
 #[test]
 fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
     let runbook = fs::read_to_string(RUNBOOK).unwrap();
     let upgrade = runbook_steps(&runbook, "Redeploy after an upgrade");
+    let recover = runbook_steps(&runbook, "Recover after a host restart or a power loss");
     let hung = runbook_steps(&runbook, "Clear a hung deploy lock holder");
     let shape = |s: &[Step]| s.iter().map(|s| s.commands.len()).collect::<Vec<_>>();
     assert_eq!(shape(&upgrade), [1, 2, 0, 0, 1, 2], "{upgrade:#?}");
+    assert_eq!(shape(&recover), [0, 0, 1, 1], "{recover:#?}");
     assert_eq!(shape(&hung), [1, 1, 2, 2], "{hung:#?}");
 
     let mut h = Host::new("runbook");
@@ -1878,62 +1960,102 @@ fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
         let line = format!("exec {}", step5.commands[0]);
         Proc::spawn_with_env(sh.command(&line), "listening on")
     };
-    let mut first_keep = keep(&sh);
+    h._adm_broker = Some(keep(&sh));
     sh.run(&upgrade[5].commands[0]);
 
-    // Step 1.
-    let out = sh.run(&upgrade[0].commands[0]);
-    assert!(out.contains("stopped the session supervisor"), "{out}");
-    assert!(h.rotation_processes().is_empty(), "{out}");
-    // Step 2.
-    let admin_socket = h.adm_ep.0.join(format!(".s.PGSQL.{SOCKET}"));
-    sh.set("KEEP_PID", first_keep.child.id());
-    sh.set("CCSD_PID", h.ccsd.as_ref().unwrap().child.id());
-    sh.run(&upgrade[1].commands[0]);
-    wait_until("ended the administrator's broker", 20, || {
-        first_keep.child.try_wait().unwrap().is_some()
-            && std::os::unix::net::UnixStream::connect(&admin_socket).is_err()
-    });
-    sh.run(&upgrade[1].commands[1]);
-    let mut core = h.ccsd.take().unwrap();
-    let mut status = None;
-    wait_until("stopped core", 30, || {
-        status = core.child.try_wait().unwrap();
-        status.is_some()
-    });
-    assert!(upgrade[1].text.contains("`ccsd` exits 0"));
-    assert_eq!(status.unwrap().code(), Some(0), "{}", core.log());
-    // Step 3, with the same build, and step 4.
-    install(&bin);
-    h.ccsd = Some(start_core(&h));
-    // Step 5.
-    let kept = keep(&sh);
-    wait_until("renewed the administrator's session", 40, || {
-        kept.log().contains("renewed session")
-    });
-    evidence(
-        step5,
-        "bound a 60-second session",
-        &kept.log(),
-        "bound a 60-second session",
-    );
-    evidence(step5, "renewed session", &kept.log(), "renewed session");
-    h._adm_broker = Some(kept);
-    // Step 6.
-    let deployed = sh.run(&upgrade[5].commands[0]);
-    for (quoted, printed) in [
-        ("so nothing was provisioned", "so nothing was provisioned"),
-        (
-            "started ccsd-pg-broker in rotation mode",
-            "started ccsd-pg-broker in rotation mode",
-        ),
-        ("release <label> is running", "release r1 is running"),
-    ] {
-        evidence(&upgrade[5], quoted, &deployed, printed);
+    // Steps 1 and 6 name the scheduler and the backup worker "if the spec uses them". This spec cannot: both commands
+    // run on the native provider alone, and say so.
+    assert!(upgrade[0].text.contains("if the spec uses them"));
+    for sub in ["scheduler", "backup-worker"] {
+        let o = sh
+            .command(&format!("melt deploy {sub} $SPEC"))
+            .output()
+            .unwrap();
+        let (out, err) = text(&o);
+        assert!(!o.status.success(), "{sub}: {out}{err}");
+        assert!(
+            format!("{out}{err}").contains("runs on the native provider"),
+            "{sub}: {out}{err}"
+        );
     }
-    let status = sh.run(&upgrade[5].commands[1]);
-    evidence(&upgrade[5], "broker serving", &status, "broker serving");
-    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+
+    let admin_socket = h.adm_ep.0.join(format!(".s.PGSQL.{SOCKET}"));
+    for unclean in [false, true] {
+        // Step 1.
+        let out = sh.run(&upgrade[0].commands[0]);
+        assert!(out.contains("stopped the session supervisor"), "{out}");
+        assert!(h.rotation_processes().is_empty(), "{out}");
+        // Step 2.
+        let mut keeper = h._adm_broker.take().expect("the administrator's command");
+        sh.set("KEEP_PID", keeper.child.id());
+        sh.set("CCSD_PID", h.ccsd.as_ref().unwrap().child.id());
+        sh.run(&upgrade[1].commands[0]);
+        wait_until("ended the administrator's broker", 20, || {
+            keeper.child.try_wait().unwrap().is_some()
+                && std::os::unix::net::UnixStream::connect(&admin_socket).is_err()
+        });
+        let mut core = h.ccsd.take().unwrap();
+        if unclean {
+            // Core ends with no clean stop, as in a power loss.
+            core.child.kill().unwrap();
+            core.child.wait().unwrap();
+        } else {
+            sh.run(&upgrade[1].commands[1]);
+            let mut status = None;
+            wait_until("stopped core", 30, || {
+                status = core.child.try_wait().unwrap();
+                status.is_some()
+            });
+            assert!(upgrade[1].text.contains("`ccsd` exits 0"));
+            assert_eq!(status.unwrap().code(), Some(0), "{}", core.log());
+        }
+        // Step 3, with the same build, and step 4.
+        install(&bin);
+        h.ccsd = Some(start_core(&h));
+        if unclean {
+            // "If it asks for a reconcile, follow steps 2 and 3" of the recovery.
+            assert!(upgrade[3].text.contains("follow steps 2 and 3 of"));
+            let asks = "a responder must run ccsd-ctl reconcile confirm";
+            let core = h.ccsd.as_ref().unwrap();
+            wait_until("asked for a reconcile", 30, || {
+                core.log().contains(asks) && core.log().contains("unclean shutdown")
+            });
+            evidence(&recover[0], asks, &core.log(), asks);
+            evidence(
+                &recover[0],
+                "unclean shutdown",
+                &core.log(),
+                "unclean shutdown",
+            );
+            let confirmed = sh.run(&recover[2].commands[0]);
+            let said = "reconcile confirmed. No session was revived and no denial was lifted.";
+            evidence(&recover[2], said, &confirmed, said);
+        }
+        // Step 5.
+        let kept = keep(&sh);
+        wait_until("renewed the administrator's session", 40, || {
+            kept.log().contains("renewed session")
+        });
+        for said in ["bound a 60-second session", "renewed session"] {
+            evidence(step5, said, &kept.log(), said);
+        }
+        h._adm_broker = Some(kept);
+        // Step 6.
+        let deployed = sh.run(&upgrade[5].commands[0]);
+        for (quoted, printed) in [
+            ("so nothing was provisioned", "so nothing was provisioned"),
+            (
+                "started ccsd-pg-broker in rotation mode",
+                "started ccsd-pg-broker in rotation mode",
+            ),
+            ("release <label> is running", "release r1 is running"),
+        ] {
+            evidence(&upgrade[5], quoted, &deployed, printed);
+        }
+        let status = sh.run(&upgrade[5].commands[1]);
+        evidence(&upgrade[5], "broker serving", &status, "broker serving");
+        assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    }
 
     // A holder that hangs: the supervisor and the broker die, as after a crash, and the `resume` that starts them
     // again is stopped while it holds the lock. The supervisor it started then waits for the lock.
@@ -1958,72 +2080,53 @@ fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
     wait_until("paused the resume", 30, || {
         go.with_extension("paused").exists()
     });
-    let holder = resume.id() as i32;
     // SAFETY: kill on the pid of our own child.
-    unsafe { libc::kill(holder, libc::SIGSTOP) };
+    unsafe { libc::kill(resume.id() as i32, libc::SIGSTOP) };
     fs::write(&go, "").unwrap();
-
-    // Step 1: `(pid, mode)` of each row for this runtime root's lock.
     let lock = h.root().join("pg-rotation.lock").display().to_string();
-    let rows = |sh: &Shell| -> Vec<(i32, String)> {
-        // `grep` exits 1 when no row is left.
-        let o = sh.command(&hung[0].commands[0]).output().unwrap();
-        text(&o)
-            .0
-            .lines()
-            .filter(|l| l.split_whitespace().last() == Some(lock.as_str()))
-            .map(|l| {
-                let w: Vec<&str> = l.split_whitespace().collect();
-                (w[0].parse().unwrap(), w[2].to_string())
-            })
-            .collect()
-    };
-    let mut seen = Vec::new();
-    wait_until("listed the holder and a waiter", 30, || {
-        seen = rows(&sh);
-        seen.iter().any(|r| r.1 == "WRITE*")
+    wait_until("listed a waiter", 30, || {
+        lock_rows(&sh, &hung[0].commands[0], &lock)
+            .iter()
+            .any(|r| r.1 == "WRITE*")
     });
-    let writers: Vec<i32> = seen
-        .iter()
-        .filter(|r| r.1 == "WRITE")
-        .map(|r| r.0)
-        .collect();
-    assert_eq!(writers, [holder], "{seen:?}");
-    sh.set("HOLDER_PID", writers[0]);
-    // Step 2.
-    let looked = sh.run(&hung[1].commands[0]);
-    let row: Vec<&str> = looked
-        .lines()
-        .nth(1)
-        .expect(&looked)
-        .split_whitespace()
-        .collect();
-    assert!(row[1].starts_with('T'), "not stopped: {looked}");
-    assert!(looked.contains("deploy resume"), "{looked}");
-    // Step 3: the first command leaves a stopped holder, and the second ends it.
-    assert!(hung[2].text.contains("after 15 seconds"));
-    sh.run(&hung[2].commands[0]);
-    std::thread::sleep(Duration::from_secs(15));
-    assert!(
-        rows(&sh).contains(&(holder, "WRITE".into())),
-        "a stopped holder ended on the first command"
-    );
-    sh.run(&hung[2].commands[1]);
-    wait_until("ended the holder", 15, || {
-        resume.try_wait().unwrap().is_some()
-    });
-    assert!(Path::new(&lock).exists());
-    // Step 4.
+    end_hung_holder(&mut sh, &hung, &lock, &mut resume, "deploy resume");
+    // Step 4: the waiter takes the lock, and `resume` is run again.
+    let ended = resume.id() as i32;
     wait_until("let the waiter take the lock", 60, || {
-        let now = rows(&sh);
-        now.iter().all(|r| r.0 != holder && r.1 != "WRITE*")
+        lock_rows(&sh, &hung[0].commands[0], &lock)
+            .iter()
+            .all(|r| r.0 != ended && r.1 != "WRITE*")
     });
+    let serves = |sh: &Shell, h: &Host| {
+        let mut status = String::new();
+        wait_until("served again", 60, || {
+            status = sh.run(&hung[3].commands[1]);
+            status.contains("broker serving")
+        });
+        evidence(&hung[3], "broker serving", &status, "broker serving");
+        assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    };
     sh.run(&hung[3].commands[0]);
-    let mut status = String::new();
-    wait_until("served again", 60, || {
-        status = sh.run(&hung[3].commands[1]);
-        status.contains("broker serving")
-    });
-    evidence(&hung[3], "broker serving", &status, "broker serving");
-    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    serves(&sh, &h);
+
+    // Step 4 for a `melt deploy` and a `melt deploy stop` that hang: each is ended by steps 1 to 3 and run again.
+    // The first waits for a supervisor that is stopped, the second for a broker that is.
+    assert!(hung[3].text.contains("run that command again"));
+    let first = &hung[0].commands[0];
+    let deploy = &upgrade[5].commands[0];
+    let mut hung_deploy = hang(&sh, first, &lock, deploy, h.supervisor_pid());
+    end_hung_holder(&mut sh, &hung, &lock, &mut hung_deploy, "deploy ");
+    let again = sh.run(deploy);
+    assert!(
+        again.contains("release r1: nothing to change, every service runs"),
+        "{again}"
+    );
+    serves(&sh, &h);
+    let stop = &upgrade[0].commands[0];
+    let mut hung_stop = hang(&sh, first, &lock, stop, h.broker_pid());
+    end_hung_holder(&mut sh, &hung, &lock, &mut hung_stop, "deploy stop");
+    let again = sh.run(stop);
+    assert!(again.contains("broker"), "{again}");
+    assert!(h.rotation_processes().is_empty(), "{again}");
+    assert!(h.through_broker().is_err(), "a stopped broker serves");
 }

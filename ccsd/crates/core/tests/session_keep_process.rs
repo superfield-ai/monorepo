@@ -12,7 +12,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -350,9 +350,14 @@ impl Host {
 
     /// Step 4 of the operator order: `session keep` with the broker command.
     fn keep_command(&self) -> Command {
+        self.keep_command_on(&self.socket())
+    }
+
+    /// [`Host::keep_command`] with the command's own calls on `socket`. The broker still asks core.
+    fn keep_command_on(&self, socket: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
         cmd.arg("--socket")
-            .arg(self.socket())
+            .arg(socket)
             .args(["session", "keep"])
             .args(self.session_flags())
             .arg("--")
@@ -792,13 +797,82 @@ fn a_core_away_past_the_session_window_stops_the_broker_and_the_command_binds_ag
     wait_for("stopped the broker", 80, log, || {
         keep.log().contains("the session's time is over") && !running(broker)
     });
-    // Not before the session's time was over, give or take the second core rounds to.
-    assert!(now() + 2 >= expiry, "stopped at {}, expiry {expiry}", now());
+    // Not before the session's time was over, give or take the second core rounds to, and soon after it.
+    let stopped = now();
+    assert!(
+        stopped + 2 >= expiry && stopped <= expiry + 15,
+        "stopped at {stopped}, expiry {expiry}"
+    );
     host.start_ccsd_again();
     wait_for("served on a new session", 40, log, || {
         bound(&keep.log()).len() == 2 && host.login() == Ok(USER.to_string())
     });
     assert_eq!(host.closed(first), [CloseReason::Expired]);
+}
+
+/// Serves `socket` by passing each request to core and each reply back, except the reply of the first renewal core
+/// takes, which is lost: core has extended the session and the caller never hears.
+fn lose_the_first_renewal_reply(socket: &Path, core: PathBuf) {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let mut lost = false;
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let Ok(request) = read_frame(&mut client) else {
+                continue;
+            };
+            let Ok(mut upstream) = UnixStream::connect(&core) else {
+                continue;
+            };
+            if write_frame(&mut upstream, &request).is_err() {
+                continue;
+            }
+            let Ok(reply) = read_frame(&mut upstream) else {
+                continue;
+            };
+            if !lost && matches!(reply.message, Message::SessionRenewed { .. }) {
+                lost = true;
+                continue;
+            }
+            let _ = write_frame(&mut client, &reply);
+        }
+    });
+}
+
+/// A renewal whose reply is lost has extended the session. The command asks again, hears that it is too early, and
+/// renews a period after the lost one: it does not ask each second until then, does not bind again and keeps the
+/// broker.
+#[test]
+fn a_lost_renewal_reply_neither_replaces_the_session_nor_makes_the_command_ask_each_second() {
+    let host = Host::new();
+    let proxy = host.sock_dir.path().join("lossy.sock");
+    lose_the_first_renewal_reply(&proxy, host.socket());
+    let bound_at = Instant::now();
+    let keep = Proc::spawn(host.keep_command_on(&proxy), "ccsd-pg-broker: listening on");
+    let session = bound(&keep.log())[0];
+    wait_for(
+        "renewed after the lost reply",
+        70,
+        || keep.log(),
+        || host.renewals(session).len() >= 2,
+    );
+    assert!(keep.log().contains("sent no reply"), "{}", keep.log());
+    std::thread::sleep(Duration::from_secs(65).saturating_sub(bound_at.elapsed()));
+    assert_eq!(host.login(), Ok(USER.to_string()), "{}", keep.log());
+    assert_eq!(bound(&keep.log()), [session], "{}", keep.log());
+    assert_eq!(brokers(&keep.log()).len(), 1, "{}", keep.log());
+    let refused: Vec<u16> = host
+        .audited(AuditAction::SessionRenew, session)
+        .iter()
+        .map(|(_, outcome)| *outcome)
+        .filter(|outcome| *outcome != OUTCOME_ALLOWED)
+        .collect();
+    // Core's too-early outcome, once or twice, where one try each second would make about nineteen.
+    assert!(
+        (1..=2).contains(&refused.len()) && refused.iter().all(|o| *o == OUTCOME_DENIED_BASE + 9),
+        "{refused:?}\n{}",
+        keep.log()
+    );
 }
 
 #[test]

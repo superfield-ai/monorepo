@@ -418,9 +418,9 @@ melt deploy status $SPEC
 
 Evidence: `melt deploy` prints `so nothing was provisioned`, `started ccsd-pg-broker in rotation mode` and `release <label> is running`. `status` prints `broker serving`.
 
-`melt/crates/melt-cli/tests/deploy_pg_rotation.rs` (`the_runbook_upgrade_and_hung_lock_steps_run_as_written`) reads this section and "Clear a hung deploy lock holder" from this file and runs their commands against a real `ccsd`, broker, Postgres and `melt`. A step 3 there copies one build over itself.
+`melt/crates/melt-cli/tests/deploy_pg_rotation.rs` (`the_runbook_upgrade_and_hung_lock_steps_run_as_written`) reads this section, "Recover after a host restart or a power loss" and "Clear a hung deploy lock holder" from this file and runs their commands against a real `ccsd`, broker, Postgres and `melt`. It runs this sequence twice: with a clean stop of `ccsd`, and with the branch of step 4, where `ccsd` is ended with `SIGKILL` and the reconcile is confirmed. Its step 3 copies one build over itself.
 
-**Not proven:** no test runs this sequence with two builds. Not run by any test: stopping and starting your supervisor of `melt deploy scheduler` and `melt deploy backup-worker` (steps 1 and 6), a reconcile asked for in step 4, and running an ended `melt deploy` or `melt deploy stop` again in step 4 of the next procedure. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
+**Not proven:** no test runs this sequence with two builds, or with a clean stop that `ccsd` refuses. Not run by any test: stopping and starting your supervisor of `melt deploy scheduler` and `melt deploy backup-worker` (steps 1 and 6). Those steps apply only if the spec uses them. They name your own process supervisor and give no command, and the test's spec cannot use either: both run on the native provider alone, and the test checks that they say so. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
 
 ### Clear a hung deploy lock holder
 
@@ -447,7 +447,7 @@ melt deploy resume $SPEC
 melt deploy status $SPEC
 ```
 
-Evidence: `status` prints `broker serving`. The session supervisor reads the session record again once it holds the lock. It keeps a newer broker that runs, and it ends if `melt deploy stop` removed the record. The test named in "Redeploy after an upgrade" stops a `resume` that holds the lock, then runs these commands. Evidence tier: advisory.
+Evidence: `status` prints `broker serving`. The session supervisor reads the session record again once it holds the lock. It keeps a newer broker that runs, and it ends if `melt deploy stop` removed the record. The test named in "Redeploy after an upgrade" runs these commands on a `melt deploy resume`, a `melt deploy` and a `melt deploy stop`, each stopped with `SIGSTOP` while it holds the lock, and runs the last two again. A hung session supervisor is not run. Evidence tier: advisory.
 
 ## Probe the edge from outside
 
