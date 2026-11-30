@@ -37,13 +37,14 @@
 //!
 //! It sends the administrator's `SecretStore` (ADR 0012, "Store"), wire type
 //! 58, for a static secret that its owner UID takes with `SecretRelease`. The
-//! value follows the rules above with one difference: from a pipe it is
-//! standard input to its end ([`read_all`]), at most
-//! [`MAX_STATIC_SECRET_LEN`] bytes, interior newlines kept, because a PEM key
-//! or a key file has several lines. The binary hands [`read_all`] file
-//! descriptor 0 itself, because std's buffered standard input keeps a copy that
-//! nothing zeroizes. Encoding the frame (`ccsd_protocol`) still makes copies
-//! that are freed without being zeroized.
+//! value follows the rules above with one difference: it is read to its end of
+//! input ([`read_all`]), at most [`MAX_STATIC_SECRET_LEN`] bytes, interior
+//! newlines kept, because a PEM key or a key file has several lines. From a
+//! pipe the binary hands [`read_all`] file descriptor 0 itself, because std's
+//! buffered standard input keeps a copy that nothing zeroizes. At a terminal it
+//! hands it what is typed up to Ctrl-D (`bin/ccsd-ctl/secret_prompt.rs`).
+//! Encoding the frame (`ccsd_protocol`) still makes copies that are freed
+//! without being zeroized.
 
 use std::io::Read;
 use std::os::unix::net::UnixStream;

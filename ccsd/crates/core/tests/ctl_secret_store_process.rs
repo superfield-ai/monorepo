@@ -2,7 +2,8 @@
 //! `ccsd-ctl-secret-store-from-stdin`, ADR 0012 "Store").
 //!
 //! Both commands are child processes with an empty environment, and the value
-//! reaches `ccsd-ctl` only through its standard input. Every value here is
+//! reaches `ccsd-ctl` only through its standard input, a pipe or a real
+//! pseudo-terminal. Every value here is
 //! synthetic and holds the word in [`MARKERS`], and no failure message shows a
 //! value or an output that was found to hold one.
 //!
@@ -17,15 +18,30 @@
 //!   bytes, a NUL byte, a value as an argument and a path that holds a broker
 //!   entry. 65536 bytes are then stored and released.
 //!
+//! At a pseudo-terminal, where the value is everything typed up to Ctrl-D:
+//!
+//! - `a_three_line_secret_typed_at_a_terminal_up_to_ctrl_d_is_released_byte_for_byte`:
+//!   nothing is stored before Ctrl-D, and nothing is echoed.
+//! - `a_65536_byte_line_typed_at_a_terminal_is_stored_whole`: no line is cut
+//!   at the 4095 bytes of line mode.
+//! - `a_refused_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell`,
+//!   `an_interrupted_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell`
+//!   and `a_dropped_terminal_stores_nothing`: the previous version is still
+//!   released. While the terminal exists, no input is left queued on it and
+//!   its settings are as before. A dropped terminal has neither to look at.
+//!
 //! Honest scope: the daemon, the operator and the owner are one host UID. The
-//! terminal prompt is the one `vault import` uses (`operator_cli.rs`), and no
-//! test here drives it.
+//! operator is this test writing to the controlling end, not a person or an
+//! SSH connection.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -428,6 +444,501 @@ fn refusals_name_the_fault_and_never_the_value() {
     assert!(o.status.success(), "65536 bytes: {}", text(&o.stderr));
     assert_released(&ccsd, longest);
 
+    ccsd.stop();
+    assert_no_store_file_holds_a_value(dir.path());
+}
+
+// ---- at a pseudo-terminal ---------------------------------------------------
+
+const CTRL_D: &str = "\x04";
+
+/// A pseudo-terminal. `controller` is the operator's end, and `line` the end
+/// the command reads, kept open to look at what the command left on it.
+struct Terminal {
+    controller: Option<File>,
+    line: File,
+    before: Settings,
+}
+
+type Settings = (
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    [libc::cc_t; libc::NCCS],
+);
+
+fn termios(f: &File) -> libc::termios {
+    // SAFETY: a zeroed termios is a valid out-parameter for tcgetattr.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` is valid for writing.
+    assert_eq!(unsafe { libc::tcgetattr(f.as_raw_fd(), &mut t) }, 0);
+    t
+}
+
+fn set_termios(f: &File, t: &libc::termios) {
+    // SAFETY: `t` is a valid termios.
+    let rc = unsafe { libc::tcsetattr(f.as_raw_fd(), libc::TCSANOW, t) };
+    assert_eq!(rc, 0);
+}
+
+fn settings(f: &File) -> Settings {
+    let t = termios(f);
+    (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag, t.c_cc)
+}
+
+/// Reads what arrives on `f` until it is silent for 300 ms.
+fn queued(mut f: &File) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut p = libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, 300) } <= 0 {
+            return out;
+        }
+        match f.read(&mut chunk) {
+            Ok(0) | Err(_) => return out,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+impl Terminal {
+    fn new() -> Terminal {
+        // SAFETY: plain libc calls on a descriptor this function owns. No
+        // child inherits it, so dropping it closes the terminal.
+        let (controller, path) = unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            assert!(fd >= 0, "posix_openpt");
+            assert_eq!(libc::grantpt(fd), 0);
+            assert_eq!(libc::unlockpt(fd), 0);
+            let mut name = [0 as libc::c_char; 128];
+            assert_eq!(libc::ptsname_r(fd, name.as_mut_ptr(), name.len()), 0);
+            let path = std::ffi::CStr::from_ptr(name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            (File::from_raw_fd(fd), path)
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let line = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .unwrap();
+        // A newline would still echo under ECHONL, so the command must clear
+        // it, and then put it back.
+        let mut t = termios(&line);
+        t.c_lflag |= libc::ECHONL;
+        set_termios(&line, &t);
+        let before = settings(&line);
+        Terminal {
+            controller: Some(controller),
+            line,
+            before,
+        }
+    }
+
+    fn type_in(&self, bytes: &[u8]) {
+        let mut c = self.controller.as_ref().expect("an open terminal");
+        c.write_all(bytes).unwrap();
+    }
+
+    /// What the operator's screen was sent: an echo, since the command writes
+    /// its own text to a pipe here.
+    fn echoed(&self) -> Vec<u8> {
+        queued(self.controller.as_ref().expect("an open terminal"))
+    }
+
+    /// The input still queued, a part line included. Changes the settings.
+    fn leftover(&self) -> Vec<u8> {
+        let mut t = termios(&self.line);
+        t.c_lflag &= !libc::ICANON;
+        t.c_cc[libc::VMIN] = 1;
+        t.c_cc[libc::VTIME] = 0;
+        set_termios(&self.line, &t);
+        queued(&self.line)
+    }
+
+    /// The settings are as before, and no input is left for a shell.
+    fn assert_given_back(&self, case: &str) {
+        assert!(settings(&self.line) == self.before, "{case}: the settings");
+        let left = self.leftover();
+        assert!(left.is_empty(), "{case}: {} bytes are left", left.len());
+    }
+}
+
+/// `ccsd-ctl secret store` running with a terminal as its standard input.
+struct Prompted {
+    child: Child,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Prompted {
+    /// Starts the store of [`PATH`] and returns once it prompts. With
+    /// `controlling`, the terminal is its controlling terminal, as under
+    /// `ssh -t`, so closing it also signals the command.
+    fn start(ccsd: &Ccsd, terminal: &Terminal, controlling: bool) -> Prompted {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        cmd.args(store_args(ccsd.sock(), PATH))
+            .env_clear()
+            .stdin(terminal.line.try_clone().unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if controlling {
+            // SAFETY: setsid and ioctl are async-signal-safe, and standard
+            // input is the terminal by the time this runs.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().expect("run ccsd-ctl");
+        let stdout: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let stderr: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let readers = vec![
+            collect(child.stdout.take().unwrap(), Arc::clone(&stdout)),
+            collect(child.stderr.take().unwrap(), Arc::clone(&stderr)),
+        ];
+        let prompted = Prompted {
+            child,
+            stdout,
+            stderr,
+            readers,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !text(&prompted.stderr.lock().unwrap()).contains("end it with Ctrl-D): ") {
+            assert!(Instant::now() < deadline, "no prompt");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        prompted
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: kill on the pid of our own child.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+
+    /// Waits for the command to end, and asserts that neither of its outputs
+    /// holds a value.
+    fn end(mut self) -> Output {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "ccsd-ctl did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for r in self.readers.drain(..) {
+            r.join().unwrap();
+        }
+        let stdout = self.stdout.lock().unwrap().clone();
+        let stderr = self.stderr.lock().unwrap().clone();
+        assert!(!holds_a_value(&stdout), "stdout holds a value");
+        assert!(!holds_a_value(&stderr), "stderr holds a value");
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl Drop for Prompted {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A daemon whose [`PATH`] already holds [`stored`], the previous version.
+fn ccsd_with_a_previous_version(dir: &Path) -> Ccsd {
+    let ccsd = Ccsd::start(dir, None, true);
+    apply_policy(&ccsd, dir, &ccsd.store_id());
+    let o = ctl(&store_args(ccsd.sock(), PATH), PIPED);
+    assert!(o.status.success(), "secret store: {}", text(&o.stderr));
+    ccsd
+}
+
+/// The command ended refusing with `fault`, stored nothing and gave the
+/// terminal back.
+fn assert_nothing_taken(
+    case: &str,
+    ccsd: &Ccsd,
+    terminal: &Terminal,
+    o: Output,
+    code: i32,
+    fault: &str,
+) {
+    let e = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(code), "{case}: {e}");
+    assert!(o.stdout.is_empty(), "{case}: {}", text(&o.stdout));
+    assert!(e.contains(fault), "{case}: no {fault:?} in {e}");
+    assert!(e.contains("nothing changed"), "{case}: {e}");
+    assert!(!e.contains("panicked"), "{case}: {e}");
+    terminal.assert_given_back(case);
+    // Still version 1, with the bytes it had.
+    assert_released(ccsd, stored());
+}
+
+#[test]
+fn a_three_line_secret_typed_at_a_terminal_up_to_ctrl_d_is_released_byte_for_byte() {
+    let dir = private_dir();
+    let ccsd = Ccsd::start(dir.path(), None, true);
+    apply_policy(&ccsd, dir.path(), &ccsd.store_id());
+    assert_eq!(call(&ccsd.socket, Message::VaultInit), Message::ControlOk);
+    let terminal = Terminal::new();
+    let mut prompted = Prompted::start(&ccsd, &terminal, true);
+    let quiet = termios(&terminal.line).c_lflag;
+    assert_eq!(
+        quiet & (libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG),
+        0
+    );
+    // A terminal sends a carriage return for each line break.
+    let typed: Vec<u8> = PIPED
+        .iter()
+        .map(|b| if *b == b'\n' { b'\r' } else { *b })
+        .collect();
+    terminal.type_in(&typed);
+    // Nothing is sent before the end of input.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(prompted.child.try_wait().unwrap().is_none(), "it ended");
+    assert_unknown_secret(&ccsd);
+    terminal.type_in(CTRL_D.as_bytes());
+
+    let o = prompted.end();
+    assert!(o.status.success(), "secret store: {}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout),
+        format!("stored {PATH} version 1 for UID {}\n", me())
+    );
+    assert!(terminal.echoed().is_empty(), "the terminal echoed");
+    terminal.assert_given_back("three lines");
+    assert_released(&ccsd, stored());
+
+    ccsd.stop();
+    assert_no_store_file_holds_a_value(dir.path());
+}
+
+#[test]
+fn a_65536_byte_line_typed_at_a_terminal_is_stored_whole() {
+    let dir = private_dir();
+    let ccsd = Ccsd::start(dir.path(), None, true);
+    apply_policy(&ccsd, dir.path(), &ccsd.store_id());
+    let long: Vec<u8> = b"SYNTH-long-"
+        .iter()
+        .copied()
+        .cycle()
+        .take(65_536)
+        .collect();
+    let terminal = Terminal::new();
+    let prompted = Prompted::start(&ccsd, &terminal, true);
+    terminal.type_in(&long);
+    // A second Ctrl-D adds nothing.
+    terminal.type_in(b"\x04\x04");
+
+    let o = prompted.end();
+    assert!(o.status.success(), "secret store: {}", text(&o.stderr));
+    assert!(terminal.echoed().is_empty(), "the terminal echoed");
+    terminal.assert_given_back("65536 bytes");
+    assert_released(&ccsd, &long);
+
+    ccsd.stop();
+    assert_no_store_file_holds_a_value(dir.path());
+}
+
+#[test]
+fn a_refused_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
+    let dir = private_dir();
+    let ccsd = ccsd_with_a_previous_version(dir.path());
+    // The check for queued input sees whole lines and a part line.
+    let probe = Terminal::new();
+    probe.type_in(b"SYNTH-queued\rSYNTH-part");
+    assert_eq!(probe.leftover().len(), "SYNTH-queued\nSYNTH-part".len());
+
+    let over: Vec<u8> = b"SYNTH-long-"
+        .iter()
+        .copied()
+        .cycle()
+        .take(65_537)
+        .collect();
+    // Many lines past the limit, all read before the refusal.
+    let far_over: Vec<u8> = b"SYNTH-line\r"
+        .iter()
+        .copied()
+        .cycle()
+        .take(200_000)
+        .collect();
+    let end = |input: &[u8]| [input, CTRL_D.as_bytes()].concat();
+    let cases: [(&str, Vec<u8>, i32, &str); 9] = [
+        ("empty", end(b""), 2, "no value on standard input"),
+        ("NUL", end(b"SYNTH-a\r\0SYNTH-b\rSYNTH-c\r"), 2, "NUL byte"),
+        ("65537 bytes", end(&over), 2, "longer than 65536 bytes"),
+        ("200000 bytes", end(&far_over), 2, "longer than 65536 bytes"),
+        (
+            "backspace",
+            end(b"SYNTH-a\x7f\rSYNTH-b\r"),
+            1,
+            "control character",
+        ),
+        (
+            "arrow key",
+            end(b"SYNTH-a\x1b[D\rSYNTH-b\r"),
+            1,
+            "control character",
+        ),
+        (
+            "Ctrl-D inside",
+            end(b"SYNTH-a\r\x04SYNTH-b\rSYNTH-part"),
+            1,
+            "input arrived after Ctrl-D",
+        ),
+        (
+            "a 5000 byte line, then more",
+            [&end(&over[..5000]), &b"SYNTH-b\r"[..]].concat(),
+            1,
+            "input arrived after Ctrl-D",
+        ),
+        (
+            "Ctrl-D, then a part line",
+            end(b"SYNTH-a\rSYNTH-b\r"),
+            1,
+            "input arrived after Ctrl-D",
+        ),
+    ];
+    for (case, input, code, fault) in cases {
+        let terminal = Terminal::new();
+        let prompted = Prompted::start(&ccsd, &terminal, true);
+        terminal.type_in(&input);
+        if case == "Ctrl-D, then a part line" {
+            // It arrives while the command waits for silence.
+            std::thread::sleep(Duration::from_millis(100));
+            terminal.type_in(b"SYNTH-late");
+        }
+        let o = prompted.end();
+        assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
+        assert_nothing_taken(case, &ccsd, &terminal, o, code, fault);
+    }
+
+    // Input typed before the prompt: the terminal itself echoes it then.
+    let terminal = Terminal::new();
+    terminal.type_in(b"SYNTH-early\r");
+    assert!(!terminal.echoed().is_empty());
+    let prompted = Prompted::start(&ccsd, &terminal, true);
+    terminal.type_in(&end(b"SYNTH-b\rSYNTH-c\r"));
+    let o = prompted.end();
+    assert!(terminal.echoed().is_empty(), "early: the terminal echoed");
+    assert_nothing_taken("early", &ccsd, &terminal, o, 1, "before the prompt");
+
+    ccsd.stop();
+    assert_no_store_file_holds_a_value(dir.path());
+}
+
+#[test]
+fn an_interrupted_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
+    let dir = private_dir();
+    let ccsd = ccsd_with_a_previous_version(dir.path());
+    // Keys, with the rest of a paste behind them.
+    for (case, key) in [
+        ("Ctrl-C", 0x03u8),
+        ("Ctrl-backslash", 0x1c),
+        ("Ctrl-Z", 0x1a),
+    ] {
+        let terminal = Terminal::new();
+        let prompted = Prompted::start(&ccsd, &terminal, true);
+        terminal.type_in(&[&b"SYNTH-a\r"[..], &[key], b"SYNTH-b\rSYNTH-part"].concat());
+        std::thread::sleep(Duration::from_millis(50));
+        terminal.type_in(b"\rSYNTH-late\r");
+        let o = prompted.end();
+        assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
+        assert_nothing_taken(case, &ccsd, &terminal, o, 1, "interrupted at the prompt");
+    }
+    // Signals, part way through a value.
+    for signal in [
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGTSTP,
+        libc::SIGUSR1,
+        // Stopped, then continued.
+        libc::SIGSTOP,
+    ] {
+        let case = format!("signal {signal}");
+        let terminal = Terminal::new();
+        let prompted = Prompted::start(&ccsd, &terminal, true);
+        terminal.type_in(b"SYNTH-a\rSYNTH-part");
+        std::thread::sleep(Duration::from_millis(100));
+        prompted.signal(signal);
+        let reported = if signal == libc::SIGSTOP {
+            std::thread::sleep(Duration::from_millis(100));
+            prompted.signal(libc::SIGCONT);
+            libc::SIGCONT
+        } else {
+            signal
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        terminal.type_in(b"\rSYNTH-late\r");
+        let o = prompted.end();
+        assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
+        let fault = format!("interrupted by signal {reported}");
+        assert_nothing_taken(&case, &ccsd, &terminal, o, 1, &fault);
+    }
+
+    ccsd.stop();
+    assert_no_store_file_holds_a_value(dir.path());
+}
+
+#[test]
+fn a_dropped_terminal_stores_nothing() {
+    let dir = private_dir();
+    let ccsd = ccsd_with_a_previous_version(dir.path());
+    for controlling in [true, false] {
+        // Part of a line, whole lines with no Ctrl-D, and a value whose
+        // Ctrl-D the loss follows at once.
+        for typed in [&b"SYNTH-part"[..], b"SYNTH-a\rSYNTH-b\r", b"SYNTH-a\r\x04"] {
+            let case = format!("controlling {controlling}, {} bytes", typed.len());
+            let mut terminal = Terminal::new();
+            let prompted = Prompted::start(&ccsd, &terminal, controlling);
+            terminal.type_in(typed);
+            std::thread::sleep(Duration::from_millis(100));
+            drop(terminal.controller.take());
+            let o = prompted.end();
+            let e = text(&o.stderr);
+            assert!(!o.status.success(), "{case}: it succeeded");
+            assert!(o.stdout.is_empty(), "{case}: {}", text(&o.stdout));
+            assert!(!e.contains("panicked"), "{case}: {e}");
+            // A second signal of the loss may end the command before it
+            // speaks.
+            match o.status.signal() {
+                Some(s) => assert!(
+                    controlling && s == libc::SIGHUP,
+                    "{case}: ended by signal {s}"
+                ),
+                None => assert!(
+                    e.contains("nothing changed")
+                        && (e.contains("the terminal closed")
+                            || e.contains("interrupted by signal")),
+                    "{case}: {e}"
+                ),
+            }
+            assert_released(&ccsd, stored());
+        }
+    }
     ccsd.stop();
     assert_no_store_file_holds_a_value(dir.path());
 }

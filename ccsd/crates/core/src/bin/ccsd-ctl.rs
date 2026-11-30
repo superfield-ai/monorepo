@@ -93,13 +93,17 @@
 //!   `ccsd_core::operator_import`.
 //! * `secret store` sends one `SecretStore` (ADR 0012, "Store", wire type 58,
 //!   feature `ccsd-ctl-secret-store-from-stdin`): a static secret held for the
-//!   owner UID, which takes it with `SecretRelease`. The value is read once:
-//!   one line from a prompt with echo off when standard input is a terminal,
-//!   as for `vault import`, otherwise standard input to its end, up to 65536
-//!   bytes, with interior newlines kept and one trailing `\n` (or `\r\n`)
-//!   dropped. An empty value, a longer one and a NUL byte are refused by name.
-//!   No argument, file or environment variable takes it, and nothing prints
-//!   it. The vault is created first when there is none. Core takes the store
+//!   owner UID, which takes it with `SecretRelease`. The value is read once,
+//!   to its end of input: standard input to its end from a pipe, or, when
+//!   standard input is a terminal, a prompt with echo off up to Ctrl-D. It is
+//!   at most 65536 bytes, with interior newlines kept and one trailing `\n`
+//!   (or `\r\n`) dropped. An empty value, a longer one and a NUL byte are
+//!   refused by name. Nothing is sent before the whole input is read and
+//!   checked. At a terminal an interrupt, a signal, a closed terminal, a
+//!   control character or input around the value also stores nothing, and no
+//!   line is left for the shell (`ccsd-ctl/secret_prompt.rs`). No argument,
+//!   file or environment variable takes the value, and nothing prints it. The
+//!   vault is created first when there is none. Core takes the store
 //!   only from an `--admin` UID, and refuses a path that holds a broker entry
 //!   (`BadName`). A refusal prints core's reason and `nothing changed`, except
 //!   `Unavailable` and `JournalFault`, after which the version may or may not
@@ -263,6 +267,9 @@ use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+#[path = "ccsd-ctl/secret_prompt.rs"]
+mod secret_prompt;
+
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
   ccsd-ctl release-key create FILE
@@ -277,8 +284,8 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
   ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
-      (the value is read once from standard input to its end, up to 65536 bytes, or as one line from a
-       terminal prompt, never an argument; a second store of the same path makes a new version and core
+      (the value is read once, up to 65536 bytes: standard input to its end, or at a terminal everything
+       typed up to Ctrl-D, never an argument; a second store of the same path makes a new version and core
        crypto-erases the old one)
   ccsd-ctl --socket PATH signing-key create|import --name NAME --owner-uid UID [--tier 1]
       (import reads one PKCS#8 DER P-256 private key from standard input, never an argument)
@@ -862,13 +869,13 @@ fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
     }
 }
 
-/// Reads the value of `secret store` once: standard input to its end, or, from
-/// a terminal, one line as `vault import` reads it. Never shown.
+/// Reads the value of `secret store` once, to its end of input: standard input
+/// from a pipe, or what is typed up to Ctrl-D at a terminal. Never shown.
 fn read_secret(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
     use ccsd_core::operator_import::{read_all, MAX_STATIC_SECRET_LEN};
     // SAFETY: isatty has no preconditions.
     if unsafe { libc::isatty(0) } == 1 {
-        return read_value(path);
+        return secret_prompt::read(path);
     }
     // File descriptor 0 itself: std's buffered standard input would keep a
     // copy of the value that nothing zeroizes.
@@ -1667,12 +1674,13 @@ fn arguments() -> Result<Vec<String>, Failure> {
 fn main() -> ExitCode {
     let code = match arguments().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
+        // `eprintln!` would panic on a terminal that closed at a prompt.
         Err(Failure::Usage(e)) => {
-            eprintln!("ccsd-ctl: {e}\n{USAGE}");
+            let _ = writeln!(std::io::stderr(), "ccsd-ctl: {e}\n{USAGE}");
             ExitCode::from(2)
         }
         Err(Failure::Core(e)) => {
-            eprintln!("ccsd-ctl: {e}");
+            let _ = writeln!(std::io::stderr(), "ccsd-ctl: {e}");
             ExitCode::FAILURE
         }
     };
