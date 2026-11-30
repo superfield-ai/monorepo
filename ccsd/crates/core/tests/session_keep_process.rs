@@ -234,19 +234,31 @@ impl Host {
             ],
             format!("{}\n", pg().password).as_bytes(),
         ));
+        h.apply_policy(1, PATH);
+        h
+    }
+
+    /// Step 3 of the operator order: this UID may reach `path` through a broker, from policy epoch `epoch`.
+    fn apply_policy(&self, epoch: u64, path: &str) {
         let policy = format!(
-            r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"admin","kind":"allow","actions":["authorize"],"uids":[{}],"paths":["{PATH}"],"tiers":[1],"max_local_lifetime_secs":{WINDOW},"scopes":["{SCOPE}"],"destinations":["{}"],"delivery_modes":["ccsd-proxy"]}}]}}"#,
-            hex(&h.store_id),
+            r#"{{"store_id":"{}","policy_epoch":{epoch},"roster_epoch":1,"rules":[{{"id":"admin","kind":"allow","actions":["authorize"],"uids":[{}],"paths":["{path}"],"tiers":[1],"max_local_lifetime_secs":{WINDOW},"scopes":["{SCOPE}"],"destinations":["{}"],"delivery_modes":["ccsd-proxy"]}}]}}"#,
+            hex(&self.store_id),
             me(),
             upstream()
         );
-        let file = h.store.path().join("policy.json");
+        let file = self.store.path().join("policy.json");
         std::fs::write(&file, policy).unwrap();
+        let socket = self.socket();
         ok(ctl(
-            &["--socket", s, "policy", "apply", file.to_str().unwrap()],
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "policy",
+                "apply",
+                file.to_str().unwrap(),
+            ],
             b"",
         ));
-        h
     }
 
     fn socket(&self) -> PathBuf {
@@ -631,8 +643,9 @@ fn defeat_run_a_session_nothing_renews_refuses_the_job_that_connects_90_seconds_
 #[test]
 fn a_renewal_never_extends_an_expired_or_a_denied_session() {
     let host = Host::new();
-    let expired = host.bind(&["--lifetime-secs", "1"]);
-    std::thread::sleep(Duration::from_secs(3));
+    // Long enough that a loaded host binds it before it ends, which a 1 second window did not always.
+    let expired = host.bind(&["--lifetime-secs", "5"]);
+    std::thread::sleep(Duration::from_secs(7));
     let denied = host.bind(&[]);
     host.deny(denied.0);
     for _ in 0..2 {
@@ -873,6 +886,95 @@ fn a_lost_renewal_reply_neither_replaces_the_session_nor_makes_the_command_ask_e
         "{refused:?}\n{}",
         keep.log()
     );
+}
+
+/// How many audit records of `action` core refused.
+fn refusals(host: &Host, action: AuditAction) -> usize {
+    host.replay()
+        .1
+        .iter()
+        .filter(|r| r.action == action as u8 && r.outcome != OUTCOME_ALLOWED)
+        .count()
+}
+
+/// A new policy ends the kept session and refuses a new one. The command asks less and less often, so the audit does
+/// not grow each second, and it still stops the broker when the old session's time is over, in the middle of a pause.
+#[test]
+fn binds_core_refuses_are_tried_less_often_and_the_broker_stops_when_the_time_is_over() {
+    let host = Host::new();
+    let bound_at = Instant::now();
+    let keep = host.keep();
+    let session = bound(&keep.log())[0];
+    let broker = brokers(&keep.log())[0];
+    // A policy that no longer names the path: the session's epoch has passed, and no new one is allowed.
+    host.apply_policy(2, "/melt/db/other");
+    let (events, _) = host.replay();
+    let expiry = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::SessionPrepared(r) if r.id == session => Some(r.expiry),
+            _ => None,
+        })
+        .max()
+        .expect("core journaled the session");
+    wait_for(
+        "asked for a new session",
+        40,
+        || keep.log(),
+        || keep.log().contains("refused the session bind"),
+    );
+    assert!(running(broker), "a refused bind ended the broker early");
+    wait_for("stopped the broker", 70, || keep.log(), || !running(broker));
+    let stopped = now();
+    assert!(
+        stopped + 2 >= expiry && stopped <= expiry + 10,
+        "stopped at {stopped}, expiry {expiry}: {}",
+        keep.log()
+    );
+    std::thread::sleep(Duration::from_secs(75).saturating_sub(bound_at.elapsed()));
+    // Waits of 1, 2, 4, 8 and 16 seconds from the first refusal at 20 seconds, then the end of the window: about
+    // seven tries, where one each second would make over fifty.
+    let (binds, renewals) = (
+        refusals(&host, AuditAction::SessionPrepare),
+        refusals(&host, AuditAction::SessionRenew),
+    );
+    assert!((3..=10).contains(&binds), "{binds} refused binds");
+    assert!((3..=10).contains(&renewals), "{renewals} refused renewals");
+    assert_eq!(bound(&keep.log()), [session], "{}", keep.log());
+}
+
+/// A broker that works once and then ends at every start is started less and less often.
+#[test]
+fn a_broker_that_keeps_ending_is_started_less_and_less_often() {
+    let host = Host::new();
+    let flag = host.store.path().join("worked-once");
+    // The first run lasts long enough for the command to go on. Every later run ends at once.
+    let script = r#"if [ -e "$0" ]; then exit 1; fi; /bin/sleep 6; : > "$0""#;
+    let socket = host.socket();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+    cmd.arg("--socket")
+        .arg(&socket)
+        .args(["session", "keep"])
+        .args(host.session_flags())
+        .args(["--", "/bin/sh", "-c", script])
+        .arg(&flag);
+    let begun = Instant::now();
+    let keep = Proc::spawn(cmd, "session keep: started ");
+    std::thread::sleep(Duration::from_secs(42).saturating_sub(begun.elapsed()));
+    // Starts at about 0, 6, 16 and 36 seconds, where one each 5 seconds would make nine.
+    let starts = brokers(&keep.log()).len();
+    assert!(
+        (3..=5).contains(&starts),
+        "{starts} starts:\n{}",
+        keep.log()
+    );
+    let renewals = refusals(&host, AuditAction::SessionRenew);
+    assert!(
+        renewals <= 6,
+        "{renewals} refused renewals:\n{}",
+        keep.log()
+    );
+    assert_eq!(bound(&keep.log()).len(), 1, "{}", keep.log());
 }
 
 #[test]

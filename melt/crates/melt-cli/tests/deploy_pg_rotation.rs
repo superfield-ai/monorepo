@@ -1631,11 +1631,14 @@ fn defeat_run_an_admin_broker_nothing_renews_refuses_the_login_and_the_deploy_af
     wait_until("ended the kept broker", 20, || {
         std::os::unix::net::UnixStream::connect(&socket).is_err()
     });
+    let bound = Instant::now();
     let _broker = h.start_unrenewed_admin_broker();
+    // The control, inside the session's first window: the broker serves.
+    assert_eq!(h.through_admin_broker(), Ok(USER.to_string()));
     let run = h.deploy(&h.spec("r1", "v1", true));
     assert_eq!(run.code, 0, "{}", run.text);
-    assert_eq!(h.through_admin_broker(), Ok(USER.to_string()));
-    std::thread::sleep(Duration::from_secs(75));
+    std::thread::sleep(Duration::from_secs(75).saturating_sub(bound.elapsed()));
+    assert!(bound.elapsed() >= Duration::from_secs(75));
     let login = h
         .through_admin_broker()
         .expect_err("the unrenewed session served");

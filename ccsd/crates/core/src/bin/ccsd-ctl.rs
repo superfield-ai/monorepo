@@ -79,7 +79,8 @@
 //!   session `session bind` binds is never renewed.
 //! * `session keep` binds the same session, runs the broker command after
 //!   `--` with `--session-id` and `--incarnation-id` added, and renews the
-//!   session every 20 seconds for as long as the command runs. It binds a new
+//!   session every 20 seconds for as long as the command runs and core's
+//!   journal, which is bounded, has room (ADR 0035). It binds a new
 //!   session and starts the broker again when core no longer holds the old
 //!   one, as after a restart of core. After a denial it ends the broker, binds
 //!   nothing more and waits to be stopped. `--uid` must be this process's UID,

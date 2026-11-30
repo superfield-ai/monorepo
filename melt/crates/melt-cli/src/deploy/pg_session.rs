@@ -823,18 +823,25 @@ mod tests {
     fn a_session_record_changed_while_waiting_for_the_lock_is_seen_after_it_is_taken() {
         let root = std::env::temp_dir().join(format!("pgrot-reread-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let spec = test_spec(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut spec = test_spec(&root);
+        spec.pg_rotation[0].ccsd_socket = root.join("core.sock");
         let d = &spec.pg_rotation[0];
         fs::create_dir_all(state_dir(&spec)).unwrap();
+        // A stand-in core that answers each session as over and refuses each bind, so a bind it is asked for is
+        // seen and no broker starts.
+        let core = FakeCore::start(&d.ccsd_socket, vec![], 14);
+        let binds = || core.binds.load(Ordering::SeqCst);
         let old: Session = ([0x11; 16], [0x22; 16]);
         let new: Session = ([0x33; 16], [0x44; 16]);
 
-        // Unchanged record: the rebind goes on to bind, and fails here because no core listens.
+        // Unchanged record: the rebind goes on to bind.
         write_session(&spec, d, old);
         let Err(e) = rebind_after(&spec, old, |_| {}) else {
             panic!("an unchanged record did not lead to a bind");
         };
-        assert!(e.contains("cannot reach the CCSD daemon"), "{e}");
+        assert!(e.contains("the session bind"), "{e}");
+        assert_eq!(binds(), 1);
 
         // Another command binds a new session and starts its broker while the rebind waits.
         let mut stand_in = None;
@@ -845,18 +852,21 @@ mod tests {
         .unwrap();
         assert!(matches!(seen, Rebound::Adopted(s) if s == new));
         assert!(broker_pid(&spec, d).is_some(), "the newer broker was ended");
+        assert_eq!(binds(), 1);
         drop(stand_in);
 
         // A newer record with no broker running is no reason to keep it: the rebind binds.
         write_session(&spec, d, old);
         let changed = rebind_after(&spec, old, |d| write_session(&spec, d, new));
-        assert!(changed.is_err_and(|e| e.contains("cannot reach the CCSD daemon")));
+        assert!(changed.is_err_and(|e| e.contains("the session bind")));
+        assert_eq!(binds(), 2);
 
         // `melt deploy stop` removes the record while the rebind waits: nothing is bound or started.
         write_session(&spec, d, old);
         let stopped = rebind_after(&spec, old, |d| forget(&spec, d)).unwrap();
         assert!(matches!(stopped, Rebound::Stopped));
         assert!(!session_file(&spec, d).exists());
+        assert_eq!(binds(), 2);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -939,6 +949,19 @@ mod tests {
             judge: Judge,
             owner_uid: u32,
         ) -> Supervised {
+            Supervised::start_after(tag, script, then, judge, owner_uid, |_| ()).0
+        }
+
+        /// [`Supervised::start_owned`] with `before` run on the deploy state before the supervisor starts. What it
+        /// returns is handed back.
+        fn start_after<T>(
+            tag: &str,
+            script: Vec<Message>,
+            then: u16,
+            judge: Judge,
+            owner_uid: u32,
+            before: impl FnOnce(&Spec) -> T,
+        ) -> (Supervised, T) {
             let root = std::env::temp_dir().join(format!("pgrot-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
@@ -952,14 +975,16 @@ mod tests {
             let held: Session = ([0x55; 16], [0x66; 16]);
             write_session(spec, d, held);
             let broker = StandIn::start(spec, d, held);
+            let made = before(spec);
             let supervisor = std::thread::spawn(move || supervise_with(spec, "app_rw", judge));
-            Supervised {
+            let supervised = Supervised {
                 root,
                 spec,
                 core,
                 broker,
                 supervisor,
-            }
+            };
+            (supervised, made)
         }
 
         fn until(&self, what: &str, done: impl Fn(&Supervised) -> bool) {
@@ -1031,16 +1056,23 @@ mod tests {
         s.end();
     }
 
-    /// The rebind waits for the deploy lock with no bound, so core answers for the session again under it. Here core
-    /// calls it over, then denies it while the rebind waits: nothing is bound.
+    /// The rebind waits for the deploy lock with no bound, so core answers for the session again under it. Here the
+    /// test holds the lock, core calls the session over, and then denies it while the rebind waits: nothing is bound.
     #[test]
     fn a_denial_that_arrives_while_the_rebind_waits_for_the_lock_binds_nothing() {
-        let s = Supervised::start(
-            "lockwait",
-            vec![refusal(14), refusal(13)],
-            13,
-            judge_renewal,
-        );
+        let (s, lock) =
+            Supervised::start_after("lockwait", vec![], 14, judge_renewal, me(), |spec| {
+                lock_state(spec).unwrap()
+            });
+        let file = s.spec.root.join("pg-rotation.lock");
+        s.until("waiting for the lock", |s| {
+            s.core.renews.load(Ordering::SeqCst) == 1 && waits_for(&file)
+        });
+        // Core is not asked a second time before the lock is taken.
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(s.core.renews.load(Ordering::SeqCst), 1);
+        s.core.then.store(13, Ordering::SeqCst);
+        drop(lock);
         s.until("recorded the denial", |s| {
             s.state().is_some_and(|r| r.state == "failed")
         });

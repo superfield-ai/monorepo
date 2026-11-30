@@ -12,9 +12,14 @@
 //!   replaced: a new session is bound, the old broker is ended after that bind succeeds, and the command starts
 //!   again. A bind core refuses is tried again after 1 second, then twice as long each time up to 30 seconds,
 //!   because core writes every try to its audit.
-//! * A broker that exits is started again, on the same session while core still holds it.
+//! * A broker that exits is started again, on the same session while core still holds it: no sooner than 5 seconds
+//!   after its last start, then twice as long each time up to 30 seconds while it keeps ending or not starting. A
+//!   broker that ran for 30 seconds starts the count again.
 //! * A denial ends the broker. Nothing is bound again, and the command stays up and does nothing more, so a service
 //!   manager does not start it again by itself.
+//!
+//! No session is served without limit: every renewal is a record in core's journal, which is bounded and never
+//! compacted (ADR 0035, "Consequences and limits").
 //!
 //! The broker is started with `PR_SET_PDEATHSIG` set to `SIGTERM`, so it ends with this process. No secret passes
 //! through here: the broker asks core for the password of every connection.
@@ -41,13 +46,14 @@ const RENEW_EVERY: Duration = Duration::from_secs(RENEW_MIN_INTERVAL_SECS);
 const TICK: Duration = Duration::from_millis(200);
 /// How soon a call core did not decide is made again.
 const RETRY: Duration = Duration::from_secs(1);
-/// The longest wait between two binds that fail one after the other.
+/// The longest wait between two binds that fail one after the other, and between two starts of a broker that keeps
+/// ending or not starting. A broker that ran this long is no longer counted as one that keeps ending.
 const BIND_PAUSE_MAX: Duration = Duration::from_secs(30);
 /// One call on core's socket gives up after this long, so a hung core costs less than the session's window.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A broker that exits sooner than this after its first start ends the command: its flags or its host are wrong.
 const FIRST_START: Duration = Duration::from_secs(5);
-/// The broker is started no sooner than this after its last start.
+/// The broker is started no sooner than this after its last start. The wait doubles while it keeps ending.
 const RESTART_SPACING: Duration = Duration::from_secs(5);
 /// How long the broker may take to end after `SIGTERM`.
 const END_GRACE: Duration = Duration::from_secs(10);
@@ -285,6 +291,9 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
     let mut announce = true;
     // The wait after a bind that fails.
     let mut pause = RETRY;
+    // A broker that ended or did not start is started again no sooner than `restart_after`.
+    let mut restart_after = started;
+    let mut restart_pause = RESTART_SPACING;
     // The first renewal since the last known extension that core may have answered with no reply reaching here.
     let mut unanswered: Option<Instant> = None;
     let window = Duration::from_secs(k.lifetime_secs);
@@ -296,7 +305,12 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
             }
             say(format_args!("the broker exited ({status})"));
             broker = None;
-            next = Instant::now();
+            if started.elapsed() >= BIND_PAUSE_MAX {
+                restart_pause = RESTART_SPACING;
+            }
+            restart_after = started + restart_pause;
+            restart_pause = (restart_pause * 2).min(BIND_PAUSE_MAX);
+            next = next.min(restart_after);
         }
         if Instant::now() < next {
             continue;
@@ -341,8 +355,15 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
             }
         }
         if later.is_none() && (over.is_some() || broker.is_none()) {
-            if started.elapsed() < RESTART_SPACING {
-                next = started + RESTART_SPACING;
+            // A replaced session restarts the broker after the spacing alone. A broker that ended waits its turn.
+            let may_start = if over.is_some() {
+                started + RESTART_SPACING
+            } else {
+                restart_after
+            };
+            let now = Instant::now();
+            if now < may_start {
+                next = may_start.min(extended + RENEW_EVERY).max(now + RETRY);
                 continue;
             }
             if let Some(why) = over {
@@ -370,7 +391,12 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
                         started = Instant::now();
                         first_start = false;
                     }
-                    Err(e) => later = Some(e),
+                    Err(e) => {
+                        wait = restart_pause;
+                        restart_after = Instant::now() + wait;
+                        restart_pause = (restart_pause * 2).min(BIND_PAUSE_MAX);
+                        later = Some(e);
+                    }
                 }
             }
         }

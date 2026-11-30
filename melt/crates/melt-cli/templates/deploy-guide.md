@@ -101,7 +101,7 @@ These hand steps are for the host that serves the release. A dev run of a `provi
 
    A later policy change raises `policy_epoch`. CCSD refuses the same or a lower epoch.
 
-4. Start the admin role's broker for the `postgres` health check, and leave it running. Run each broker in this guide as the broker's UID, with its `--socket-dir` already created and owned by that UID. `--digest` names the Postgres image in the specs. When you are also the broker's UID (`BROKER_UID` is `id -u`), run it under `ccsd-ctl session keep`. It binds a session whose principal is you, runs the broker with the two flags that name it, and renews the session until you stop it. Steps 6 and 7 take the same form for each session whose `--uid` is yours.
+4. Start the admin role's broker for the `postgres` health check, and leave it running. Run each broker in this guide as the broker's UID, with its `--socket-dir` already created and owned by that UID. `--digest` names the Postgres image in the specs. When you are also the broker's UID (`BROKER_UID` is `id -u`), run it under `ccsd-ctl session keep`. It binds a session whose principal is you, runs the broker with the two flags that name it, and renews the session until you stop it or CCSD refuses ("Limits" below). Steps 6 and 7 take the same form for each session whose `--uid` is yours.
 
    ```sh
    pg=sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
@@ -251,6 +251,7 @@ Each exits 1 when it finds something or cannot check something. `melt dev scan` 
 
 - This guide starts each broker by hand. A broker started by hand is not restarted when it exits. A session that `ccsd-ctl session bind` binds is never renewed, so it ends after 60 seconds. A broker on it serves for that long only, so steps 4, 6 and 7 are repeated for each run.
 - `ccsd-ctl session keep` lifts both limits for a broker that runs as your UID on a session whose `--uid` is yours (step 4). It renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). It cannot keep the session of a workload under another UID, such as 65532 in step 7.
+- A kept or supervised session is not served without limit. Every renewal is a record in CCSD's journal, which holds at most 64 MiB and is never compacted. By an estimate from one measurement (270 bytes each 20 seconds for each session), three sessions fill it in about 19 days, and other calls fill it sooner. CCSD then refuses every call (`JournalFault`). No command compacts it. Watch the size of `journal.log` in the store.
 - `ccsd --pg-workload FILE` makes CCSD's daemon start one broker for each session bound for that workload. The daemon starts it again when it exits (ccsd ADR 0013, "Broker supervision"). It does not renew a session that `ccsd-ctl session bind` binds. CCSD renews only a session its fastenv watcher bound (`ccsd --fastenv`).
 - A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor. It renews the broker's session and binds a new one when CCSD says the session is over, never after a denial (ccsd ADR 0035).
 - `ccsd-ctl session bind` states the workload's image digest. No lifecycle watcher observed the workload, so CCSD trusts the administrator's statement.
