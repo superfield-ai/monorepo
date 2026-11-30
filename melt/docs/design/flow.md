@@ -46,7 +46,8 @@ The product gives the handler a `RequestBuilder`. For each prompt step it return
 * A call answers `Finished`, `Refused`, or `Failed` in the task. A completion with `StopReason::Refused` is `Refused`: a conclusion, never retried. Spend is the usage tokens and the settled cost, and the driver's budget check reads it.
 * An `Items` step is a batch of many items keyed by custom id (see "Many items" below). The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
 * On the wake the driver reissues the step under its original attempt key with the logged handle. The port adopts the batch (`adopt_batch`), polls it, and answers `Pending` again with the same handle if it has not ended. When it has ended the port fetches the results and answers `Finished`, `Refused`, or `Failed`. It never submits a second batch for a step whose handle is on the log. A process keeps the handle it already holds, so a wake in the same process takes no new reservation.
-* A request error that a retry cannot fix fails the step. A cap refusal, rate limit, 5xx, timeout, or transport failure aborts the step: nothing is recorded and the task retries.
+* A request error that a retry cannot fix fails the step. A cap refusal, rate limit, 5xx, timeout, or transport failure aborts the step: nothing is recorded and the task retries. A sending record that was already logged stays on the log (see "A batch the log never recorded").
+* A key that is refused or cannot be loaded also aborts the step. On a first issue the error says that nothing was sent (see "A request that was never sent").
 
 ## Many items
 
@@ -54,7 +55,25 @@ The product gives the handler a `RequestBuilder`. For each prompt step it return
 
 ## A batch the log never recorded
 
-The provider names a batch only in its reply, and a batch has no key. The port puts a tag of the attempt key in every item's custom id (`{tag}_{id}`, so a host id is at most 47 characters) and, before it submits, logs a sending record on the execution's own event log: a `StepPending` whose looking handle carries the send time (`PortCall::log_sending`, made durable by the driver before anything is sent). A reissue with that handle lists the batches created since the send time, answers `Pending` while one is running, adopts the ended batch whose custom ids carry the tag, and submits only when none does. A reissue with no handle submits, because no submit began. The product keeps no intent record of its own: the `IntentStore` port is removed (`decisions.md`, 2026-11-13, the host logs the send intent). `tests/multi_batch.rs` covers it with its defeat runs, including a driver crash between the sending record and the batch's `StepPending`.
+The provider names a batch only in its reply, and a batch has no key. The port puts a tag of the attempt key in every item's custom id (`{tag}_{id}`, so a host id is at most 47 characters) and, before it sends, logs a sending record on the execution's own event log: a `StepPending` whose looking handle carries the send time (`PortCall::log_sending`, made durable by the driver before anything is sent). A reissue with that handle lists the batches created since the send time, answers `Pending` while one is running, adopts the ended batch whose custom ids carry the tag, and submits only when none does. A reissue with no handle submits, because no submit began. The product keeps no intent record of its own: the `IntentStore` port is removed (`decisions.md`, 2026-11-13, the host logs the send intent). `tests/multi_batch.rs` covers it with its defeat runs, including a driver crash between the sending record and the batch's `StepPending`, and one between the sending record and the send.
+
+## A request that was never sent
+
+Feature `melt-flow-no-spend-when-key-refused`, 30 November 2026. A sending record says that a request may have gone out. The port therefore checks the items, reserves their cost and loads the key (`InferenceClient::prepare_batch`) before it logs the record, then sends with that same key. A step that fails any of the three logs no record. A record that cannot be logged sends nothing and releases the reservation.
+
+On a first issue (no logged handle) of a batch or of a single call, a key that is refused or cannot be loaded answers `Aborted` with `prompt_port::RequestNotSent`. Nothing is recorded for the step, and the task retries under the queue's failure budget. The error's text starts `request_not_sent: ` and names the step. The task ends `Outcome::Retry` with exactly that text, so the queue keeps it as the task's last error. A product matches it with `RequestNotSent::matches`.
+
+| Case | Sending record | Error |
+|---|---|---|
+| first issue, key refused or not loaded | none | `request_not_sent` |
+| first issue, cap refusal or a request that fails the check | none | the client's own |
+| first issue, the record cannot be logged | none | the driver's log error |
+| key loaded, then a crash or a send failure | logged | the client's own |
+| reissue with a logged handle, key refused | already logged | the client's own, never `request_not_sent` |
+
+The error speaks for the issue that answered it. A single call leaves no record, so an earlier issue of that call may have sent a request and died before its reply was logged (next section). How a caller settles its own spend is the caller's rule.
+
+Tests: `tests/multi_batch.rs` (a batch, a single call, the one key load before the record, the reissues, and a defeat run that logs the record first) and `tests/host_flow.rs` (the task outcome and the `flow_events` log). Advisory, developer host.
 
 ## What the attempt key does not cover
 

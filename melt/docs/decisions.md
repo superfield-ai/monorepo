@@ -4,6 +4,17 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-30: a melt-flow step loads its key before it logs the sending record
+
+Status: engineering choice inside the strategy, for feature `melt-flow-no-spend-when-key-refused`. It changes no direction. The design is [design/flow.md](design/flow.md), "A request that was never sent".
+Reason: a consumer asked for a 300 second key lease, which Melt refuses. The port had already logged its sending record, so the consumer could not tell "never sent" from "sent, outcome unknown", and settled the full reservation for nothing.
+Choice:
+- `melt-inference` splits a batch submission: `prepare_batch` checks, reserves and loads the key, and `PreparedBatch::send` sends with that key. `melt-flow` logs the sending record between the two. A cap refusal or a bad request now leaves no record either.
+- A refused key on a first issue, batch or single call, is `RequestNotSent`, whose text starts `request_not_sent: `. It travels as the port's abort reason and as the task's retry text. A reissue with a logged handle never answers it.
+- The step still aborts and the task retries, as a credential error did before: a refused lease may clear.
+Alternatives: loading the key once to test it and again to send (refused: the second lease can be refused after the record, which is the same fault, and it breaks one load per submission); a hook that `submit_batch` runs before the send (refused: it would write the log from inside the client's runtime, and the log store drives its own); failing the step (refused: it ends the flow for a condition a retry can clear); a new `PortReply` variant in `forge-flow` (refused: the shared driver already carries the reason, and every port wrapper would change).
+Not covered: an earlier issue of a single call may have sent a request, because a single call leaves no record (design open question 1).
+
 ## 2026-11-28: `melt deploy stop` stays inside its principal, and a scheduler without a token ends
 
 Status: owner decisions of 28 November 2026, for feature `melt-deploy-stop-edge-cases`. They change no direction. The design is [design/deploy.md](design/deploy.md), "Stopping a deployment" and "Worker scaling".

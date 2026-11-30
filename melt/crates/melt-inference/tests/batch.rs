@@ -3,8 +3,14 @@
 
 mod common;
 
-use common::{client, Double, BIG_CAP};
-use melt_inference::{Document, InferenceRequest, ItemError, Provider, ReferenceProvider};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use common::{client, client_with, Double, BIG_CAP, SENTINEL_KEY};
+use melt_inference::{
+    ApiKey, CredentialError, CredentialSource, Document, InferenceError, InferenceRequest,
+    ItemError, Provider, ReferenceProvider,
+};
 use serde_json::json;
 
 fn items(n: usize) -> Vec<(String, InferenceRequest)> {
@@ -154,5 +160,89 @@ async fn an_item_with_an_image_or_a_container_upload_is_its_single_call_body() {
     c.wait_batch(&handle).await.unwrap();
     let results = c.fetch_batch(handle).await.unwrap();
     assert!(results.items.iter().all(|i| i.outcome.is_ok()));
+    double.stop();
+}
+
+/// A key source that counts its loads, and refuses every load when `refuses`.
+#[derive(Clone, Default)]
+struct CountedKey {
+    loads: Arc<AtomicUsize>,
+    refuses: bool,
+}
+
+impl CredentialSource for CountedKey {
+    fn load(&self) -> Result<ApiKey, CredentialError> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        if self.refuses {
+            return Err(CredentialError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the lease was refused",
+            )));
+        }
+        Ok(ApiKey::new(SENTINEL_KEY))
+    }
+}
+
+#[tokio::test]
+async fn a_prepared_batch_sends_nothing_until_sent_and_loads_the_key_once() {
+    let double = Double::start().await;
+    let key = CountedKey::default();
+    let (c, captured) = client_with(&double, ReferenceProvider::new(), key.clone(), BIG_CAP);
+    let prepared = c.prepare_batch(items(2)).await.unwrap();
+    assert_eq!(
+        key.loads.load(Ordering::SeqCst),
+        1,
+        "preparation loads the key"
+    );
+    assert_eq!(double.count(), 0, "preparation sends nothing");
+    let held = c.ledger().reserved_micros;
+    assert!(held > 0, "preparation reserves");
+    assert!(captured.spans().is_empty(), "the submission is not over");
+    let handle = prepared.send().await.unwrap();
+    assert_eq!(key.loads.load(Ordering::SeqCst), 1, "the send loads no key");
+    assert_eq!(double.count(), 1);
+    assert_eq!(c.ledger().reserved_micros, held);
+    assert_eq!(
+        c.outstanding_reservations()[0].batch_id.as_deref(),
+        Some(handle.batch_id())
+    );
+    let spans = captured.spans();
+    assert_eq!(spans.len(), 1, "one submit span");
+    assert_eq!(spans[0].name, "melt.inference.batch.submit");
+    double.stop();
+}
+
+#[tokio::test]
+async fn a_dropped_prepared_batch_releases_its_reservation_and_sends_nothing() {
+    let double = Double::start().await;
+    let (c, captured) = client(&double, BIG_CAP);
+    let prepared = c.prepare_batch(items(2)).await.unwrap();
+    assert!(c.ledger().reserved_micros > 0);
+    drop(prepared);
+    assert_eq!(c.ledger().reserved_micros, 0);
+    assert!(c.outstanding_reservations().is_empty());
+    assert_eq!(double.count(), 0);
+    assert!(captured.spans().is_empty());
+    double.stop();
+}
+
+#[tokio::test]
+async fn a_refused_key_fails_preparation_and_leaves_the_ledger_as_it_was() {
+    let double = Double::start().await;
+    let key = CountedKey {
+        refuses: true,
+        ..CountedKey::default()
+    };
+    let (c, captured) = client_with(&double, ReferenceProvider::new(), key, BIG_CAP);
+    let err = c.prepare_batch(items(2)).await.unwrap_err();
+    assert!(matches!(err, InferenceError::Credential(_)), "{err}");
+    assert_eq!(c.ledger().reserved_micros, 0);
+    assert!(c.outstanding_reservations().is_empty());
+    assert_eq!(double.count(), 0);
+    assert_eq!(
+        captured.spans().len(),
+        1,
+        "the failed submission has its span"
+    );
     double.stop();
 }

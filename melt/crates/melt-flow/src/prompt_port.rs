@@ -36,10 +36,17 @@
 //!
 //! The provider assigns the batch id in its reply, and a batch has no key of its own. A crash between the reply and
 //! the `StepPending` append would leave a reissue with no handle. The port closes that window on the execution's own
-//! event log: before it submits, it logs a sending record ([`PortCall::log_sending`]), a looking handle that carries
+//! event log: before it sends, it logs a sending record ([`PortCall::log_sending`]), a looking handle that carries
 //! the send time, `{"looking_for": "<attempt key>", "since": <unix seconds>}`. The driver makes it durable as a
-//! `StepPending` event before the port sends anything. A reissue with a looking handle lists the provider's batches
-//! created since that time (less a clock skew margin) and:
+//! `StepPending` event before the port sends anything.
+//!
+//! The record says a request may have gone out, so the port logs it only when it can send: it first checks the items,
+//! reserves their cost and loads the key (`InferenceClient::prepare_batch`), then logs the record, then sends with
+//! that same key. A step that fails any of those first steps logs no record. When the record cannot be logged,
+//! nothing is sent and the reservation is released.
+//!
+//! A reissue with a looking handle lists the provider's batches created since that time (less a clock skew margin)
+//! and:
 //!
 //! * answers `Pending` with the same handle while any of them is still running, because a running batch's custom ids
 //!   cannot be read, and the next wake looks again;
@@ -52,6 +59,19 @@
 //! reducer is unchanged and every build that reads `StepPending` replays the log. A looking handle from before the
 //! sending record (no `since`) lists the provider's whole batch history once. A caller that keeps no log (the
 //! `sending` hook is `None`) cannot close the window, and the port submits as it did before.
+//!
+//! # A request that was never sent
+//!
+//! A key load that is refused or fails sends nothing. On a first issue (no logged handle), of a batch or of a single
+//! call, the port then answers `Aborted` with a [`RequestNotSent`], whose text starts with
+//! [`RequestNotSent::CODE`]. Nothing is recorded for the step, so a later run issues it again. A caller matches the
+//! text with [`RequestNotSent::matches`]. [`crate::host::FlowHandler`] ends the task as a retry with that same text.
+//!
+//! A reissue with a logged handle never answers it: an earlier issue may have sent a request. A key refused there
+//! answers `Aborted` with the client's own error, as any other error that may clear does.
+//!
+//! The error speaks for the issue that answered it. A single call leaves no record, so an earlier issue of it may
+//! have sent a request and died before its reply was logged (below).
 //!
 //! # What the attempt key does not cover
 //!
@@ -132,6 +152,43 @@ impl From<String> for BuildError {
         BuildError::Other(reason)
     }
 }
+
+/// A step whose model key could not be loaded, so this issue of it sent no request (module docs, "A request that was
+/// never sent"). The port answers it as the text of [`PortReply::Aborted`], and the host ends the task with the same
+/// text. The text starts with [`RequestNotSent::CODE`] and a colon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestNotSent {
+    /// The step that sent nothing.
+    pub step: String,
+    /// Why the key was not loaded. It carries no key material.
+    pub why: String,
+}
+
+impl RequestNotSent {
+    /// The stable name of the error.
+    pub const CODE: &'static str = "request_not_sent";
+
+    /// Whether `message`, a port's abort reason or a flow task's retry reason, is this error.
+    pub fn matches(message: &str) -> bool {
+        message
+            .strip_prefix(Self::CODE)
+            .is_some_and(|rest| rest.starts_with(": "))
+    }
+}
+
+impl std::fmt::Display for RequestNotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: step {} could not load its model key, so no request was sent: {}",
+            Self::CODE,
+            self.step,
+            self.why
+        )
+    }
+}
+
+impl std::error::Error for RequestNotSent {}
 
 /// Batch handles this process already holds, by provider batch id. A wake in the same process reuses the handle, so
 /// a batch that is still running does not take a new reservation on every look.
@@ -270,9 +327,11 @@ impl<'a> InferencePromptPort<'a> {
         true
     }
 
-    fn call(&self, request: InferenceRequest) -> PortReply {
+    fn call(&self, call: &PortCall<'_>, request: InferenceRequest) -> PortReply {
         match self.runtime.block_on(self.client.call(request)) {
             Ok(done) => completed(done),
+            // A logged handle means an earlier issue may have sent, so only a first issue says nothing was sent.
+            Err(e) if call.handle.is_none() => unsent(&call.key.step_id, e),
             Err(e) => from_error(e),
         }
     }
@@ -294,18 +353,27 @@ impl<'a> InferencePromptPort<'a> {
         }
     }
 
-    /// No logged handle, so no submit began: log the sending record, then submit.
+    /// No logged handle, so no submit began: reserve and load the key, log the sending record, then send.
     fn first_send(&self, call: &PortCall<'_>, wire: Vec<(String, InferenceRequest)>) -> PortReply {
+        // The key comes before the record: a batch that cannot be sent leaves none.
+        // defeat-anchor: key-before-record
+        let prepared = match self.runtime.block_on(self.client.prepare_batch(wire)) {
+            Ok(prepared) => prepared,
+            Err(e) => return unsent(&call.key.step_id, e),
+        };
         let sending = PendingHandle::Looking {
             attempt_key: attempt_key_text(call.key),
             since: Some(now_secs()),
         };
+        // Outside `block_on`: the log store may drive a runtime of its own.
         if let Err(why) = call.log_sending(&sending.to_handle()) {
+            // Dropping `prepared` releases its reservation.
             return PortReply::Aborted {
                 reason: format!("the sending record was not logged, so nothing was sent: {why}"),
             };
         }
-        self.submit(wire)
+        let sent = self.runtime.block_on(prepared.send());
+        self.submitted(sent)
     }
 
     /// A sending record is on the log: find the batch it may have begun, wait for it, or submit.
@@ -355,7 +423,13 @@ impl<'a> InferencePromptPort<'a> {
     }
 
     fn submit(&self, items: Vec<(String, InferenceRequest)>) -> PortReply {
-        match self.runtime.block_on(self.client.submit_batch(items)) {
+        let sent = self.runtime.block_on(self.client.submit_batch(items));
+        self.submitted(sent)
+    }
+
+    /// A submitted batch parks the step on its handle.
+    fn submitted(&self, sent: Result<BatchHandle, InferenceError>) -> PortReply {
+        match sent {
             Ok(handle) => {
                 let logged = serde_json::to_string(&handle.record()).expect("a record serializes");
                 self.hold(handle);
@@ -425,7 +499,7 @@ impl PromptPort for InferencePromptPort<'_> {
         }
         match (self.build)(call.step, call.prompt) {
             Err(e) => e.reply(),
-            Ok(StepRequest::Call(request)) => self.call(request),
+            Ok(StepRequest::Call(request)) => self.call(call, request),
             Ok(StepRequest::Items(items)) => match check_ids(&items) {
                 Err(reason) => PortReply::Failed { reason },
                 Ok(()) => self.batch(call, items),
@@ -533,6 +607,23 @@ fn completed(done: Completion) -> PortReply {
         reply: done.text,
         spend,
         node: None,
+    }
+}
+
+/// The reply for an error from the part of a first issue that comes before any send: a single call, or a batch's
+/// preparation. A key that was not loaded is named [`RequestNotSent`] and aborts. Every other error maps as
+/// [`from_error`] does. Never use it for a reissue with a logged handle. In those two calls
+/// `InferenceError::Credential` comes only from the key load, which precedes the send.
+fn unsent(step: &str, e: InferenceError) -> PortReply {
+    match e {
+        InferenceError::Credential(_) => PortReply::Aborted {
+            reason: RequestNotSent {
+                step: step.to_string(),
+                why: e.to_string(),
+            }
+            .to_string(),
+        },
+        e => from_error(e),
     }
 }
 
