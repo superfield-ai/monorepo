@@ -461,6 +461,23 @@ pub(crate) fn plan_lines(spec: &Spec) -> Vec<String> {
         .collect()
 }
 
+/// The declarations whose `owner_uid` is not the deploying UID, which `melt deploy` and `melt deploy plan` refuse.
+/// Only a session's owner may renew it, so the session supervisor could not keep such a broker serving past its
+/// first session (ccsd ADR 0035).
+pub(crate) fn owner_refusals(spec: &Spec) -> Vec<String> {
+    let me = me();
+    spec.pg_rotation
+        .iter()
+        .filter(|d| d.owner_uid != me)
+        .map(|d| {
+            format!(
+                "pg_rotation {}: owner_uid {} is not the deploying UID {me}. Only a session's owner may renew it, so omit owner_uid or set it to {me}",
+                d.role, d.owner_uid
+            )
+        })
+        .collect()
+}
+
 /// The sockets the declarations will listen on, which a plan must not call missing.
 pub(crate) fn declared_sockets(spec: &Spec) -> Vec<PathBuf> {
     spec.pg_rotation.iter().map(|d| d.broker.path()).collect()
@@ -1123,6 +1140,33 @@ mod tests {
         assert!(e.contains("blue"), "{e}");
         let e = refused("pg_rotation: []\n");
         assert!(e.contains("pg_rotation is empty"), "{e}");
+    }
+
+    #[test]
+    fn an_owner_uid_other_than_the_deploying_uid_is_refused_by_name_at_deploy_and_plan() {
+        let other = me() + 1;
+        let root = std::env::temp_dir().join(format!("pgrot-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let named = |uid: u32| {
+            let text = spec_text(&format!("{ENTRY}    owner_uid: {uid}\n"));
+            let mut spec = Spec::parse(&text).unwrap();
+            spec.root = root.clone();
+            spec
+        };
+        let spec = named(other);
+        let deployed = super::super::deploy(&spec).unwrap();
+        let planned = super::super::plan::plan(&spec).unwrap();
+        for report in [deployed, planned] {
+            assert_eq!(report.code, 2, "{:?}", report.lines);
+            let why = format!("refused: pg_rotation app_rw: owner_uid {other} is not");
+            assert!(report.lines[0].starts_with(&why), "{:?}", report.lines);
+            assert_eq!(report.lines.last().unwrap(), "nothing was changed");
+        }
+        assert!(!state_dir(&spec).exists());
+        // The control: the deploying UID, named or not, is no refusal.
+        assert!(owner_refusals(&named(me())).is_empty());
+        assert!(owner_refusals(&Spec::parse(&spec_text(ENTRY)).unwrap()).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

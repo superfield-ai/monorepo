@@ -664,6 +664,7 @@ fn a_denied_kept_session_stops_the_broker_and_nothing_is_bound_again() {
         || keep.log().contains("CCSD denies session") && !running(broker),
     );
     assert!(host.login().is_err(), "a denied session still serves");
+    let renewed = host.renewals(session);
     // Longer than the retry and the restart spacing, with a restart of core in between.
     host.crash_ccsd();
     host.start_ccsd_again();
@@ -673,7 +674,11 @@ fn a_denied_kept_session_stops_the_broker_and_nothing_is_bound_again() {
     assert_eq!(bound(&keep.log()), [session], "{}", keep.log());
     assert_eq!(brokers(&keep.log()), [broker], "{}", keep.log());
     assert_eq!(host.binds(), binds, "something was bound after the denial");
-    assert_eq!(host.renewals(session), host.renewals(session));
+    assert_eq!(
+        host.renewals(session),
+        renewed,
+        "a denied session was extended"
+    );
     assert!(host.login().is_err());
     let audited = host.audited(AuditAction::SessionRenew, session);
     assert!(
@@ -769,7 +774,17 @@ fn a_core_away_past_the_session_window_stops_the_broker_and_the_command_binds_ag
     let first = bound(&keep.log())[0];
     let broker = brokers(&keep.log())[0];
     host.stop_ccsd();
-    let away = Instant::now();
+    // The deadline core journaled for the session: its last renewal, or its bind.
+    let (events, _) = host.replay();
+    let expiry = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::SessionPrepared(r) if r.id == first => Some(r.expiry),
+            Event::SessionRenewed { id, expiry, .. } if *id == first => Some(*expiry),
+            _ => None,
+        })
+        .max()
+        .expect("core journaled the session");
     wait_for("asked core while it is away", 40, log, || {
         keep.log().contains("cannot reach the ccsd")
     });
@@ -777,8 +792,8 @@ fn a_core_away_past_the_session_window_stops_the_broker_and_the_command_binds_ag
     wait_for("stopped the broker", 80, log, || {
         keep.log().contains("the session's time is over") && !running(broker)
     });
-    // The window runs from the bind, a moment before core went away.
-    assert!(away.elapsed() > Duration::from_secs(WINDOW - 20));
+    // Not before the session's time was over, give or take the second core rounds to.
+    assert!(now() + 2 >= expiry, "stopped at {}, expiry {expiry}", now());
     host.start_ccsd_again();
     wait_for("served on a new session", 40, log, || {
         bound(&keep.log()).len() == 2 && host.login() == Ok(USER.to_string())

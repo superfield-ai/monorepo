@@ -3261,6 +3261,10 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             ],
         });
     };
+    let owners = pg_rotation::owner_refusals(spec);
+    if !owners.is_empty() {
+        return Ok(plan::refused(owners));
+    }
     if spec.provider.is_some() {
         return crate::native_deploy::deploy(spec);
     }

@@ -757,16 +757,32 @@ impl Host {
             .args(["--destination", &upstream])
             .args(["--digest", &format!("sha256:{}", hex(&[7u8; 32]))])
             .args(["--scope", SCOPE, "--"])
-            .arg(ccsd_bin("ccsd-pg-broker"))
-            .arg("--core-socket")
+            .arg(ccsd_bin("ccsd-pg-broker"));
+        self.admin_broker_flags(&mut cmd);
+        Proc::spawn(cmd, "listening on")
+    }
+
+    /// The flags of the administrator's `ccsd-pg-broker`, without the two that name its session.
+    fn admin_broker_flags(&self, cmd: &mut Command) {
+        cmd.arg("--core-socket")
             .arg(self.socket())
             .args(["--broker-uid", &me().to_string()])
             .arg("--socket-dir")
             .arg(&self.adm_ep.0)
             .args(["--socket-number", &SOCKET.to_string()])
-            .args(["--upstream", &upstream])
+            .args(["--upstream", &format!("{}:{}", pg().host, pg().port)])
             .args(["--path", ADMIN_PATH, "--database", &self.n.db])
             .args(["--role", USER, "--scope", SCOPE]);
+    }
+
+    /// The administrator's broker as the operator started it before `session keep`: `session bind`, then the broker
+    /// with the two flags it printed. Nothing renews that session.
+    fn start_unrenewed_admin_broker(&self) -> Proc {
+        let (session, incarnation) = self.bind(ADMIN_PATH, "pg-admin");
+        let mut cmd = Command::new(ccsd_bin("ccsd-pg-broker"));
+        cmd.args(["--session-id", &hex(&session)])
+            .args(["--incarnation-id", &hex(&incarnation)]);
+        self.admin_broker_flags(&mut cmd);
         Proc::spawn(cmd, "listening on")
     }
 
@@ -1603,6 +1619,32 @@ fn a_deployment_held_for_three_session_lifetimes_keeps_serving_and_rebinds_after
     );
 }
 
+/// Defeat run for the held deployment above and the runbook's steps below: the administrator's broker started with
+/// `session bind`, which nothing renews. Past the session bound its login is refused and so is a deploy, which reaches
+/// Postgres through it. So those two tests pass because `session keep` renews the session.
+#[test]
+fn defeat_run_an_admin_broker_nothing_renews_refuses_the_login_and_the_deploy_after_the_bound() {
+    let mut h = Host::new("defeat_adm");
+    // The kept broker ends with its command, and its socket stops answering.
+    h._adm_broker = None;
+    let socket = h.adm_ep.0.join(format!(".s.PGSQL.{SOCKET}"));
+    wait_until("ended the kept broker", 20, || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    });
+    let _broker = h.start_unrenewed_admin_broker();
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.through_admin_broker(), Ok(USER.to_string()));
+    std::thread::sleep(Duration::from_secs(75));
+    let login = h
+        .through_admin_broker()
+        .expect_err("the unrenewed session served");
+    assert!(login.contains("refusal 14"), "{login}");
+    let again = h.deploy(&h.spec("r2", "v2", true));
+    assert_ne!(again.code, 0, "{}", again.text);
+    assert!(again.text.contains("cannot log in as"), "{}", again.text);
+}
+
 /// A responder's denial of the rotation broker's session ends the broker and is named by the status. Neither the
 /// supervisor, nor a `resume` after the supervisor was killed, binds a new session. A person who deploys again does.
 #[test]
@@ -1722,7 +1764,7 @@ struct Shell(BTreeMap<String, String>);
 impl Shell {
     fn command(&self, line: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-u", "-c", line]).envs(&self.0);
+        cmd.args(["-u", "-c", line]).env_clear().envs(&self.0);
         cmd
     }
 
@@ -1905,6 +1947,7 @@ fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
     let mut resume = Command::new(bin.join("melt"))
         .args(["deploy", "resume"])
         .arg(&spec_file)
+        .env_clear()
         .envs(&sh.0)
         .env("MELT_TEST_PG_RESUME_PAUSE", &go)
         .stdin(Stdio::null())

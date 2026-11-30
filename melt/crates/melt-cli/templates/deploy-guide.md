@@ -101,23 +101,23 @@ These hand steps are for the host that serves the release. A dev run of a `provi
 
    A later policy change raises `policy_epoch`. CCSD refuses the same or a lower epoch.
 
-4. Start the admin role's broker for the `postgres` health check. `ccsd-ctl session bind` binds a session whose principal is you, and prints the broker's `--session-id` and `--incarnation-id` flags. `--digest` names the Postgres image in the specs. Run each broker in this guide as the broker's UID, with its `--socket-dir` already created and owned by that UID.
+4. Start the admin role's broker for the `postgres` health check, and leave it running. Run each broker in this guide as the broker's UID, with its `--socket-dir` already created and owned by that UID. `--digest` names the Postgres image in the specs. When you are also the broker's UID (`BROKER_UID` is `id -u`), run it under `ccsd-ctl session keep`. It binds a session whose principal is you, runs the broker with the two flags that name it, and renews the session until you stop it. Steps 6 and 7 take the same form for each session whose `--uid` is yours.
 
    ```sh
    pg=sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
-   health=$(ccsd-ctl --socket "$sock" session bind --workload health --uid "$(id -u)" --path /melt/db/postgres \
-     --destination 127.0.0.1:5432 --scope connect --digest "$pg")
-   ccsd-pg-broker --core-socket "$sock" --broker-uid BROKER_UID $health \
+   ccsd-ctl --socket "$sock" session keep --workload health --uid "$(id -u)" --path /melt/db/postgres \
+     --destination 127.0.0.1:5432 --scope connect --digest "$pg" -- \
+     ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
      --socket-dir /var/lib/ccsd/__NAME__/pg/health --socket-number 5432 --upstream 127.0.0.1:5432 \
      --path /melt/db/postgres --database postgres --role postgres --scope connect &
    ```
 
-   That session ends after 60 seconds, and nothing renews it. When you are also the broker's UID (`BROKER_UID` is `id -u`), run this command in its place and leave it running. It binds the session, runs the broker and renews the session until you stop it. Steps 6 and 7 take the same form for each session whose `--uid` is yours.
+   When the broker runs under another UID, `session keep` cannot start it. `ccsd-ctl session bind` then prints the broker's `--session-id` and `--incarnation-id` flags. That session ends after 60 seconds, and nothing renews it.
 
    ```sh
-   ccsd-ctl --socket "$sock" session keep --workload health --uid "$(id -u)" --path /melt/db/postgres \
-     --destination 127.0.0.1:5432 --scope connect --digest "$pg" -- \
-     ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
+   health=$(ccsd-ctl --socket "$sock" session bind --workload health --uid "$(id -u)" --path /melt/db/postgres \
+     --destination 127.0.0.1:5432 --scope connect --digest "$pg")
+   ccsd-pg-broker --core-socket "$sock" --broker-uid BROKER_UID $health \
      --socket-dir /var/lib/ccsd/__NAME__/pg/health --socket-number 5432 --upstream 127.0.0.1:5432 \
      --path /melt/db/postgres --database postgres --role postgres --scope connect &
    ```

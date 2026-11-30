@@ -58,6 +58,8 @@ use super::Spec;
 pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(20);
 /// How often the supervisor wakes to check the broker, a due renewal, or a retry.
 const TICK: Duration = Duration::from_secs(1);
+/// The longest wait between two rebinds that fail one after the other.
+const REBIND_PAUSE_MAX: Duration = Duration::from_secs(30);
 /// A renewal call gives up after this long, so a hung core costs less than the session's 60 seconds.
 pub(crate) const RENEW_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -262,21 +264,35 @@ enum Rebound {
     Adopted(Session),
     /// The record is gone, as `melt deploy stop` leaves it. Nothing was bound or started.
     Stopped,
+    /// Core denies the session. Nothing was bound or started.
+    Denied(String),
 }
 
 /// Bind a new session and start the broker again, under the deploy lock. The wait for that lock has no bound, so the
 /// session record is read again once it is held: `held` is what the supervisor read before, and another command may
-/// have changed the record since. The lock lasts until the new broker and its record are in place, so a stop sees
-/// both or neither.
-fn rebind(spec: &Spec, d: &PgRotationSpec, held: Session) -> Result<Rebound, String> {
+/// have changed the record since. A denial can arrive during that wait too, so core answers for the session again
+/// under the lock, and for a recorded session that differs, and a new one is bound only when each answer is alive or
+/// over. The lock lasts until the new broker and its record are in place, so a stop sees both or neither.
+fn rebind(spec: &Spec, d: &PgRotationSpec, held: Session, judge: Judge) -> Result<Rebound, String> {
     let _lock = lock_state(spec)?;
     if matches!(session_file(spec, d).try_exists(), Ok(false)) {
         return Ok(Rebound::Stopped);
     }
     // A record that cannot be read is written again by the launch.
+    let mut asked = vec![held];
     if let Ok(now) = read_session(spec, d) {
-        if now != held && broker_pid(spec, d).is_some() {
-            return Ok(Rebound::Adopted(now));
+        if now != held {
+            if broker_pid(spec, d).is_some() {
+                return Ok(Rebound::Adopted(now));
+            }
+            asked.push(now);
+        }
+    }
+    for (session, incarnation) in asked {
+        match renew(d, session, incarnation, judge) {
+            Renewal::Renewed | Renewal::TooEarly | Renewal::Over(_) => {}
+            Renewal::Denied(e) => return Ok(Rebound::Denied(e)),
+            Renewal::Later(e) => return Err(e),
         }
     }
     let child = launch(spec, d, true)?;
@@ -317,6 +333,9 @@ fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
     let mut last_renew: Option<Instant> = None;
     // Core denies the session: nothing is renewed, bound or started again.
     let mut denied = false;
+    // A rebind core refused is tried again later each time, because every try is written to core's audit.
+    let mut pause = TICK;
+    let mut not_before = Instant::now();
     let mut child: Option<std::process::Child> = None;
     if restarting {
         write_status(
@@ -340,11 +359,15 @@ fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
             return Ok(());
         }
         let dead = !denied && broker_pid(spec, d).is_none();
-        let due = !denied && (dead || last_renew.is_none_or(|t| t.elapsed() >= RENEW_EVERY));
+        let due = !denied
+            && Instant::now() >= not_before
+            && (dead || last_renew.is_none_or(|t| t.elapsed() >= RENEW_EVERY));
         if due {
             let mut failure: Option<String> = None;
             // Why a new session is bound and the broker started on it.
             let mut over: Option<String> = None;
+            // Core's words when it denies the session.
+            let mut denial: Option<String> = None;
             match renew(d, session, incarnation, judge) {
                 // Core holds the session, so no denial stops a new one. A broker that serves nothing moves no
                 // time on, so a start that keeps failing is recorded as failed.
@@ -360,24 +383,11 @@ fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
                 }
                 Renewal::Over(e) => over = Some(e),
                 Renewal::Later(e) => failure = Some(e),
-                Renewal::Denied(e) => {
-                    // A rebind would give back what the denial took away.
-                    super::pg_rotation::kill_broker(spec, d);
-                    denied = true;
-                    let failed = if restarting {
-                        "the restart failed: "
-                    } else {
-                        ""
-                    };
-                    let why = format!(
-                        "{failed}CCSD denies the session, so the broker is stopped and no new session is bound: {e}. Check the denial, then run melt deploy <spec.yaml>"
-                    );
-                    eprintln!("pg_rotation {role}: {why}");
-                    write_status(spec, d, "failed", last_renewed, &why);
-                }
+                Renewal::Denied(e) => denial = Some(e),
             }
             if let Some(reason) = over {
-                match rebind(spec, d, (session, incarnation)) {
+                match rebind(spec, d, (session, incarnation), judge) {
+                    Ok(Rebound::Denied(e)) => denial = Some(e),
                     Ok(Rebound::Stopped) => {
                         ended_without_a_record(role);
                         return Ok(());
@@ -396,6 +406,7 @@ fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
                         );
                     }
                     Ok(Rebound::Started(c, now)) => {
+                        pause = TICK;
                         child = Some(c);
                         (session, incarnation) = now;
                         last_renew = Some(Instant::now());
@@ -410,8 +421,27 @@ fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
                             &format!("rebound a new session and restarted the broker ({reason})"),
                         );
                     }
-                    Err(e) => failure = Some(format!("{reason}; the rebind failed: {e}")),
+                    Err(e) => {
+                        not_before = Instant::now() + pause;
+                        pause = (pause * 2).min(REBIND_PAUSE_MAX);
+                        failure = Some(format!("{reason}; the rebind failed: {e}"));
+                    }
                 }
+            }
+            if let Some(e) = denial {
+                // A rebind would give back what the denial took away.
+                super::pg_rotation::kill_broker(spec, d);
+                denied = true;
+                let failed = if restarting {
+                    "the restart failed: "
+                } else {
+                    ""
+                };
+                let why = format!(
+                    "{failed}CCSD denies the session, so the broker is stopped and no new session is bound: {e}. Check the denial, then run melt deploy <spec.yaml>"
+                );
+                eprintln!("pg_rotation {role}: {why}");
+                write_status(spec, d, "failed", last_renewed, &why);
             }
             if let Some(f) = failure {
                 let (failed, retrying) = if restarting {
@@ -738,7 +768,7 @@ mod tests {
         let d = &spec.pg_rotation[0];
         let lock = lock_state(spec).unwrap();
         std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| rebind(spec, d, held));
+            let waiter = scope.spawn(|| rebind(spec, d, held, judge_renewal));
             let file = spec.root.join("pg-rotation.lock");
             let deadline = Instant::now() + Duration::from_secs(30);
             while !waits_for(&file) {
@@ -998,6 +1028,40 @@ mod tests {
         assert_eq!(s.core.binds.load(Ordering::SeqCst), 0, "{:?}", s.state());
         assert_eq!(s.state().unwrap().state, "degraded");
         // The record goes while the broker is not renewed, so end the thread by hand: nothing rebinds.
+        s.end();
+    }
+
+    /// The rebind waits for the deploy lock with no bound, so core answers for the session again under it. Here core
+    /// calls it over, then denies it while the rebind waits: nothing is bound.
+    #[test]
+    fn a_denial_that_arrives_while_the_rebind_waits_for_the_lock_binds_nothing() {
+        let s = Supervised::start(
+            "lockwait",
+            vec![refusal(14), refusal(13)],
+            13,
+            judge_renewal,
+        );
+        s.until("recorded the denial", |s| {
+            s.state().is_some_and(|r| r.state == "failed")
+        });
+        assert!(s.state().unwrap().detail.contains("scripted 13"));
+        assert_eq!(s.core.renews.load(Ordering::SeqCst), 2);
+        assert_eq!(s.core.binds.load(Ordering::SeqCst), 0);
+        assert!(!running(s.broker.0.id()), "the broker still runs");
+        s.end();
+    }
+
+    /// Binds core refuses are asked less and less often.
+    #[test]
+    fn a_refused_rebind_is_tried_again_less_and_less_often() {
+        let s = Supervised::start("backoff", vec![], 14, judge_renewal);
+        s.until("a new session asked for", |s| {
+            s.core.binds.load(Ordering::SeqCst) > 0
+        });
+        std::thread::sleep(Duration::from_secs(8));
+        // Waits of 1, 2 and 4 seconds, where one try each second would make nine.
+        let binds = s.core.binds.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&binds), "{binds} binds");
         s.end();
     }
 

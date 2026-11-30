@@ -10,7 +10,8 @@
 //!   second. The broker is stopped only once the session's time is over.
 //! * A session that is over with no denial (unknown after an unclean restart, expired, or of an older policy) is
 //!   replaced: a new session is bound, the old broker is ended after that bind succeeds, and the command starts
-//!   again.
+//!   again. A bind core refuses is tried again after 1 second, then twice as long each time up to 30 seconds,
+//!   because core writes every try to its audit.
 //! * A broker that exits is started again, on the same session while core still holds it.
 //! * A denial ends the broker. Nothing is bound again, and the command stays up and does nothing more, so a service
 //!   manager does not start it again by itself.
@@ -40,6 +41,8 @@ const RENEW_EVERY: Duration = Duration::from_secs(RENEW_MIN_INTERVAL_SECS);
 const TICK: Duration = Duration::from_millis(200);
 /// How soon a call core did not decide is made again.
 const RETRY: Duration = Duration::from_secs(1);
+/// The longest wait between two binds that fail one after the other.
+const BIND_PAUSE_MAX: Duration = Duration::from_secs(30);
 /// One call on core's socket gives up after this long, so a hung core costs less than the session's window.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A broker that exits sooner than this after its first start ends the command: its flags or its host are wrong.
@@ -157,10 +160,18 @@ fn bind(k: &Keep) -> Result<Held, String> {
                 incarnation,
             })
         }
-        Message::RuntimeRefused { code, reason } => Err(format!(
-            "the ccsd at {} refused the session bind (refusal {code}): {reason}. It needs this UID as an --admin",
-            k.socket.display()
-        )),
+        Message::RuntimeRefused { code, reason } => {
+            // Core's refusal 1 is `Unauthorized`: only an administrator binds.
+            let hint = if code == 1 {
+                ". It needs this UID as an --admin"
+            } else {
+                ""
+            };
+            Err(format!(
+                "the ccsd at {} refused the session bind (refusal {code}): {reason}{hint}",
+                k.socket.display()
+            ))
+        }
         other => Err(format!(
             "the session bind got an unexpected reply, message type {}",
             other.message_type()
@@ -272,6 +283,9 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
     let mut said = String::new();
     // The first renewal of each session is printed. Core's audit holds every one.
     let mut announce = true;
+    // The wait after a bind that fails.
+    let mut pause = RETRY;
+    let window = Duration::from_secs(k.lifetime_secs);
     loop {
         std::thread::sleep(TICK);
         if let Some(status) = broker.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
@@ -288,6 +302,7 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
         let asked = Instant::now();
         let mut over = None;
         let mut later = None;
+        let mut wait = RETRY;
         match renew(k, &held) {
             Answer::Extended(expires_at) => {
                 extended = asked;
@@ -300,7 +315,12 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
                     ));
                 }
             }
-            Answer::Alive => {}
+            // Core extended it less than a renewal period ago, as when the reply of that renewal was lost.
+            Answer::Alive => {
+                extended = asked
+                    .checked_sub(RENEW_EVERY)
+                    .map_or(extended, |t| t.max(extended));
+            }
             Answer::Over(why) => over = Some(why),
             Answer::Later(why) => later = Some(why),
             Answer::Denied(why) => {
@@ -328,8 +348,13 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
                         end(broker.take());
                         (held, extended, announce) = (new, bound_at, true);
                         said.clear();
+                        pause = RETRY;
                     }
-                    Err(e) => later = Some(format!("{why}; {e}")),
+                    Err(e) => {
+                        wait = pause;
+                        pause = (pause * 2).min(BIND_PAUSE_MAX);
+                        later = Some(format!("{why}; {e}"));
+                    }
                 }
             }
             if later.is_none() {
@@ -346,12 +371,19 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
         next = match later {
             Some(why) => {
                 note(&mut said, why);
-                if extended.elapsed() >= Duration::from_secs(k.lifetime_secs) && broker.is_some() {
+                if extended.elapsed() >= window && broker.is_some() {
                     // Past its window the session serves nothing, so the broker is not left listening.
                     end(broker.take());
                     say("the session's time is over, so the broker is stopped");
                 }
-                Instant::now() + RETRY
+                let now = Instant::now();
+                let at = now + wait;
+                if broker.is_some() {
+                    // A long pause still ends the broker when the session's time is over.
+                    at.min((extended + window).max(now + RETRY))
+                } else {
+                    at
+                }
             }
             None => (extended + RENEW_EVERY).max(Instant::now() + RETRY),
         };
