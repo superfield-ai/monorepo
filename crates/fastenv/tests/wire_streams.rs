@@ -664,6 +664,22 @@ fn run_service(
     lines: usize,
     per_line_ms: u64,
 ) -> (SessionId, IncarnationId, u32) {
+    run_spec(
+        d,
+        principal,
+        service,
+        first_request,
+        spec(lines, per_line_ms),
+    )
+}
+
+fn run_spec(
+    d: &Daemon,
+    principal: &str,
+    service: &str,
+    first_request: u64,
+    spec: ServiceSpec,
+) -> (SessionId, IncarnationId, u32) {
     let c = d.client(principal);
     let session = SessionId::parse(&uuid(first_request)).unwrap();
     let created = c
@@ -673,9 +689,7 @@ fn run_service(
             None,
             None,
             service,
-            Mutation::Create {
-                spec: spec(lines, per_line_ms),
-            },
+            Mutation::Create { spec },
         ))
         .expect("create");
     assert_eq!(succeeded(&created)["generation"], json!(1));
@@ -1331,6 +1345,83 @@ fn a_reader_resumes_its_durable_cursors_on_the_daemon_that_replaces_a_killed_one
     assert!(
         whole.contains("[fastenv: gap restart at segment") || after.contains("[fastenv: gap"),
         "the restart loss must be explicit in the public stream: {gaps:?} {after:?}"
+    );
+    d2.kill();
+}
+
+/// A job reads ended only once the output still in its pipe is in the spool: a daemon killed right
+/// after it reports the end has lost none of it. Here a child the fixture's simulated cgroup does not
+/// hold keeps the pipe and prints after the entrypoint exits.
+#[test]
+fn a_job_reported_ended_has_its_last_output_in_the_spool() {
+    last_output_survives_the_end("flush", "exit 0", false);
+}
+
+/// The same for a job a `stop` ends.
+#[test]
+fn a_stopped_job_has_its_last_output_in_the_spool() {
+    last_output_survives_the_end("flush-stop", "exec sleep 300", true);
+}
+
+fn last_output_survives_the_end(tag: &str, then: &str, stop: bool) {
+    let f = Fixture::new(tag);
+    let d = f.daemon(&[]);
+    let mut last_words = spec(0, 0);
+    last_words.command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("echo first; (sleep 2; echo the-last-words) & {then}"),
+    ];
+    let (session, inc, _pid) = run_spec(&d, CALLER, SERVICE, 1, last_words);
+    let c = d.client(CALLER);
+    if stop {
+        // The shell has started its child once it is the `sleep`.
+        std::thread::sleep(Duration::from_millis(300));
+        let stopped = c
+            .submit(&envelope(
+                &session,
+                9,
+                Some(1),
+                Some(&inc),
+                SERVICE,
+                Mutation::Stop { grace_secs: 0 },
+            ))
+            .expect("stop");
+        succeeded(&stopped);
+    }
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snapshot = c.snapshot(&scope_of(SERVICE)).expect("a snapshot");
+        let row = serde_json::to_value(&snapshot).expect("a snapshot value");
+        if row["services"][0]["lifecycle"] == json!("exited") {
+            break;
+        }
+        assert!(Instant::now() < until, "the job never read ended: {row}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    d.kill();
+
+    let d2 = f.daemon_gen("2", &[]);
+    let (logs, _) = d2
+        .client(CALLER)
+        .log_stream(
+            &inc,
+            LogCursor {
+                segment: 0,
+                offset: 0,
+            },
+            None,
+            StreamRequest {
+                buffer: 8,
+                deadline: Duration::from_secs(10),
+            },
+        )
+        .expect("open the log stream");
+    let (items, gaps) = drain_logs(&logs, Duration::from_secs(10));
+    let text = text_of(&items);
+    assert!(
+        text.contains("first\n") && text.contains("the-last-words\n"),
+        "{text:?} {gaps:?}"
     );
     d2.kill();
 }

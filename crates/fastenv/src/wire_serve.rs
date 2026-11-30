@@ -683,7 +683,11 @@ fn capture_for(
         .map_err(|e| OpenRefusal(format!("capture: no redaction key: {e}")))?;
     let mut settings = crate::log_pipeline::Settings::new(grant_node);
     settings.max_raw_bytes = cap.max_raw_bytes;
-    settings.max_public_bytes = cap.max_public_bytes.unwrap_or(cap.max_raw_bytes);
+    // The default leaves one segment above the raw bound for loss markers and what redaction adds, so
+    // they do not push the first output of a job that filled its spool out of the public stream.
+    settings.max_public_bytes = cap
+        .max_public_bytes
+        .unwrap_or_else(|| cap.max_raw_bytes.saturating_add(settings.max_segment_bytes));
     Ok(crate::wire_server::LogCapture {
         settings,
         monitoring: crate::log_pipeline::Monitoring::Declared,
@@ -1065,7 +1069,7 @@ mod tests {
         .unwrap();
         let c = server_config(&some, "boot", &p).unwrap().capture.unwrap();
         assert_eq!(c.settings.max_raw_bytes, 4096);
-        assert_eq!(c.settings.max_public_bytes, 4096);
+        assert_eq!(c.settings.max_public_bytes, 4096 + 64 * 1024);
         assert_eq!(c.spool_dir, Some("/spool".into()));
         for bad in [
             r#"{"state_dir":"/s","capture":{"max_raw_bytes":0}}"#,
