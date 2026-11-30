@@ -166,6 +166,48 @@ Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt
 
 Every later release is step 9 alone, with new digests and a new `release` label, and the health broker of step 4 and the brokers of step 7 running.
 
+## A dev deployment
+
+`runbooks/deployment-dev.yaml` brings the server up on one developer host through `melt dev up`, and records each step. It uses `deploy/dev.yaml` and `deploy/dev.relay.json`. There is no database and no CCSD. The host needs the fastenv host grant and a delegated cgroup v2 subtree, and you are not root.
+
+1. Build the server image into the layout the spec names, once for each new build:
+
+   ```sh
+   mkdir -p -m 700 /var/tmp/melt-dev/__NAME__
+   melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-server \
+     --out /var/tmp/melt-dev/__NAME__/layouts/server
+   ```
+
+2. Put the digest it prints on the `image:` line of `deploy/dev.yaml`, in place of the old one.
+
+3. Make the key that seals the runbook records, once. The command refuses to replace a key file:
+
+   ```sh
+   mkdir -p ~/.config/__NAME__
+   (umask 077 && set -C && printf '1:%s\n' "$(openssl rand -hex 32)" > ~/.config/__NAME__/dev-runbook.keys)
+   ```
+
+4. Run the four steps from the app root. `SERVER_DIGEST` is the digest of step 1:
+
+   ```sh
+   export MELT_ENV=dev
+   export MELT_RUNBOOK=runbooks/deployment-dev.yaml
+   export MELT_DIGEST=sha256:SERVER_DIGEST
+   export MELT_STATE_DIR=/var/tmp/melt-dev/__NAME__/runbook-state
+   export MELT_KEYFILE="$HOME/.config/__NAME__/dev-runbook.keys"
+   melt runbook step dev:image-provenance
+   melt runbook step dev:preflight
+   melt runbook step dev:deploy
+   melt runbook step dev:verify-postflight
+   melt runbook status
+   ```
+
+The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
+
+- A failed `dev:deploy` leaves no run. Fix the cause and run the four steps again.
+- `melt runbook step` shows only the last line a failed command printed. Run that step's command yourself to see the rest.
+- A passed `dev:deploy` does not run again for the same digest. After a stop, run its command from the runbook yourself, then `dev:verify-postflight`. A new digest starts all four steps again.
+
 ## The lower-security opt-in
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.

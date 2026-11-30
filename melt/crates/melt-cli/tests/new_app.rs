@@ -2,12 +2,20 @@
 //! The melt source is this checkout's committed HEAD, so the test checks the committed melt tree, not uncommitted edits.
 //! It needs the network for the crates.io index and `cargo-deny` on PATH, so it is ignored by default:
 //! `cargo test -p melt-cli --test new_app -- --ignored`.
-//! The `--backend-only` and `--adopt` tests run the real binary offline and are never ignored.
+//! The `--backend-only`, `--adopt` and dev deployment tests run the real binary offline and are never ignored. The
+//! last run the four steps of the scaffolded `runbooks/deployment-dev.yaml` through `melt runbook step`, with a
+//! `melt` stub on `PATH` in place of the commands the steps call (feature `melt-new-deployment-runbook`).
 
+use fastenv::relay::{Declarations, Declared};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+#[allow(dead_code)]
+#[path = "../src/dev_plan.rs"]
+mod dev_plan;
 
 fn git(args: &[&str]) -> String {
     let out = Command::new("git")
@@ -467,4 +475,262 @@ fn new_over_an_existing_dir_is_refused() {
     assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
     assert!(tree(&dir.join("demo")).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- the dev deployment runbook -----------------------------------------------------------------
+
+/// `melt new demo` under `dir`, and the app root.
+fn new_demo(dir: &Path) -> PathBuf {
+    let out = melt(dir, &["new", "demo"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    dir.join("demo")
+}
+
+#[test]
+fn scaffolded_dev_spec_plans_with_no_refusal() {
+    let dir = scratch("dev-spec");
+    let app = new_demo(&dir);
+    let read = |rel: &str| std::fs::read_to_string(app.join(rel)).unwrap();
+    let spec: Value = serde_saphyr::from_str(&read("deploy/dev.yaml")).unwrap();
+    let relay = read("deploy/dev.relay.json");
+    let declared: Vec<Declared> = serde_json::from_str(&relay).unwrap();
+    Declarations::load(declared.clone()).expect("the relay file is a table a server loads");
+    assert_eq!(spec["provider"], "fastenv");
+    dev_plan::plan(&spec, &declared).expect("a plan with no refusal");
+    // A readiness probe reaches a job only through a health endpoint on its port that scopes its path. The plan
+    // does not check that, and the server refuses the deploy without it.
+    let services = spec["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["name"], "server");
+    let health = &services[0]["health"];
+    let endpoints: Vec<Value> = serde_json::from_str(&relay).unwrap();
+    let probed: Vec<&Value> = endpoints
+        .iter()
+        .filter(|e| e["class"] == "health")
+        .collect();
+    assert_eq!(probed.len(), 1, "{relay}");
+    assert_eq!(probed[0]["to"]["port"], health["port"]);
+    assert_eq!(
+        probed[0]["health_paths"],
+        Value::from(vec![health["path"].clone()])
+    );
+    // The shipped command reads, renders and plans the two files too: its first refusal is the launcher, which is not
+    // there.
+    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        .current_dir(&app)
+        .args(["dev", "check", "deploy/dev.yaml", "--relay"])
+        .arg("deploy/dev.relay.json")
+        .env("FASTENV_THROWAWAY_NS", app.join("no-launcher"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("(launcher-unreadable)"),
+        "{}",
+        stderr(&out)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The steps of `runbooks/deployment-dev.yaml`, in order, each with the words its `melt` stub must get.
+const DEV_STEPS: [(&str, &[&str]); 4] = [
+    (
+        "dev:image-provenance",
+        &["image", "verify", "/var/tmp/melt-dev/demo/layouts/server"],
+    ),
+    (
+        "dev:preflight",
+        &[
+            "dev",
+            "check",
+            "deploy/dev.yaml",
+            "--relay",
+            "deploy/dev.relay.json",
+        ],
+    ),
+    (
+        "dev:deploy",
+        &[
+            "dev",
+            "up",
+            "deploy/dev.yaml",
+            "--root",
+            "/var/tmp/melt-dev/demo/run",
+            "--relay",
+            "deploy/dev.relay.json",
+        ],
+    ),
+    (
+        "dev:verify-postflight",
+        &["dev", "status", "/var/tmp/melt-dev/demo/run"],
+    ),
+];
+
+/// The line the stub records for the words of one call.
+fn call(words: &[&str]) -> String {
+    words.iter().map(|w| format!("{w}|")).collect()
+}
+
+/// A new app whose runbook steps run through the shipped `melt runbook`, with a `melt` on `PATH` that records its
+/// words and starts nothing. Nothing is made at the paths the runbook names.
+struct DevRun {
+    dir: PathBuf,
+    app: PathBuf,
+}
+
+impl DevRun {
+    fn new(tag: &str) -> DevRun {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        let app = new_demo(&dir);
+        // The state sits beside the root of a run, as in the guide, so a stopped run keeps its records.
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let key = dir.join("keys");
+        std::fs::write(&key, format!("1:{}\n", "5a".repeat(32))).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // The stub fails the call whose words start with the ones in `fail`. A step passes it `PATH` and no other
+        // variable of this test, so its files are named in it.
+        let at = dir.display();
+        let stub = format!(
+            "#!/bin/sh\nline=$(printf '%s|' \"$@\")\necho \"$line\" >> '{at}/calls'\n\
+             if [ -e '{at}/fail' ]; then\n  read -r failing < '{at}/fail'\n  \
+             case \"$line\" in \"$failing\"*) echo 'stub melt fails' >&2; exit 1 ;; esac\nfi\nexit 0\n"
+        );
+        // A child `sh` writes it, so this process never holds a write descriptor on a file another test runs.
+        let bin = dir.join("bin/melt");
+        let wrote = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\"", "sh", &stub])
+            .arg(&bin)
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        DevRun { dir, app }
+    }
+
+    /// `melt runbook <args>` from the app root, as the operator runs it.
+    fn runbook(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_melt"))
+            .current_dir(&self.app)
+            .arg("runbook")
+            .args(args)
+            .env_clear()
+            .env("PATH", self.dir.join("bin"))
+            .env("MELT_ENV", "dev")
+            .env("MELT_RUNBOOK", "runbooks/deployment-dev.yaml")
+            .env("MELT_DIGEST", format!("sha256:{}", "a".repeat(64)))
+            .env("MELT_KEYFILE", self.dir.join("keys"))
+            .env("MELT_STATE_DIR", self.dir.join("runbook-state"))
+            .output()
+            .unwrap()
+    }
+
+    /// Run the four steps in order. Each passes.
+    fn pass_every_step(&self) {
+        for (id, _) in DEV_STEPS {
+            let out = self.runbook(&["step", id]);
+            assert_eq!(out.status.code(), Some(0), "{id}: {}", stderr(&out));
+            assert_eq!(stdout(&out), "passed\n", "{id}");
+        }
+    }
+
+    /// The calls the stub got since the last time, one line each.
+    fn calls(&self) -> Vec<String> {
+        let path = self.dir.join("calls");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        text.lines().map(String::from).collect()
+    }
+
+    fn fail(&self, words: &[&str]) {
+        std::fs::write(self.dir.join("fail"), format!("{}\n", call(words))).unwrap();
+    }
+
+    /// `melt runbook status`, as the step and its state.
+    fn states(&self) -> Vec<(String, String)> {
+        let out = self.runbook(&["status"]);
+        stdout(&out)
+            .lines()
+            .map(|l| {
+                let (step, state) = l.split_once(' ').unwrap();
+                (step.to_string(), state.trim().to_string())
+            })
+            .collect()
+    }
+}
+
+impl Drop for DevRun {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn states(state: [&str; 4]) -> Vec<(String, String)> {
+    DEV_STEPS
+        .iter()
+        .zip(state)
+        .map(|((id, _), s)| (id.to_string(), s.to_string()))
+        .collect()
+}
+
+#[test]
+fn scaffolded_deployment_dev_runbook_runs_every_step_in_order() {
+    let run = DevRun::new("dev-steps");
+    assert_eq!(run.states(), states(["waiting"; 4]));
+    run.pass_every_step();
+    let expected: Vec<String> = DEV_STEPS.iter().map(|(_, words)| call(words)).collect();
+    assert_eq!(run.calls(), expected);
+    let status = run.runbook(&["status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    assert_eq!(run.states(), states(["passed"; 4]));
+}
+
+#[test]
+fn defeat_a_wrong_digest_fails_dev_image_provenance() {
+    let run = DevRun::new("dev-digest");
+    run.fail(&["image", "verify"]);
+    let out = run.runbook(&["step", "dev:image-provenance"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).starts_with("failed: ") && stderr(&out).contains("stub melt fails"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run.runbook(&["step", "dev:preflight"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        "refused: dev:image-provenance has not passed for this digest, so dev:preflight cannot start\n"
+    );
+    // The refused step ran nothing.
+    assert_eq!(run.calls(), [call(DEV_STEPS[0].1)]);
+}
+
+#[test]
+fn defeat_a_failing_dev_bring_up_stops_the_deployment_runbook_before_verify_postflight() {
+    let run = DevRun::new("dev-up");
+    run.fail(&["dev", "up"]);
+    for (id, code) in [
+        ("dev:image-provenance", 0),
+        ("dev:preflight", 0),
+        ("dev:deploy", 1),
+    ] {
+        let out = run.runbook(&["step", id]);
+        assert_eq!(out.status.code(), Some(code), "{id}: {}", stderr(&out));
+    }
+    let out = run.runbook(&["step", "dev:verify-postflight"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        "refused: dev:deploy has not passed for this digest, so dev:verify-postflight cannot start\n"
+    );
+    let tried: Vec<String> = DEV_STEPS[..3].iter().map(|(_, w)| call(w)).collect();
+    assert_eq!(run.calls(), tried, "verify-postflight ran");
+    // The bring-up works now. The rerun runs the two checks again, then the deploy.
+    std::fs::remove_file(run.dir.join("fail")).unwrap();
+    run.pass_every_step();
+    let expected: Vec<String> = DEV_STEPS.iter().map(|(_, words)| call(words)).collect();
+    assert_eq!(run.calls(), expected);
+    assert_eq!(run.states(), states(["passed"; 4]));
 }

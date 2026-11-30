@@ -15,7 +15,7 @@ Status: built by `melt-manifests-deploy`. Database passwords through CCSD built 
 - `melt deploy backup <spec.yaml>` takes one backup of the spec's database now, checks that it restores, and applies the retention ("Scheduled backup"). It runs on the legacy launcher and on the native provider. It exits 0 when the backup was taken, 1 when it failed (recorded), and 2 when it was refused before anything ran.
 - `melt deploy backup-worker <spec.yaml>` is the worker process that hosts the backup handler for a native spec ("Scheduled backup"). When it starts, it first ends any tool job that an earlier, killed worker left running under its provider principal ("Scheduled backup"). It runs until the API server closes its claim gate or `melt deploy stop` writes the stop request.
 - `melt deploy scheduler <spec.yaml>` is the scheduler process of a native spec's scaled services ("Worker scaling"). It runs one scheduler loop per scaled service until `melt deploy stop` writes the stop request. It then ends its replicas. It exits 0 when it stopped on that request and ended every replica, 1 when a loop could not be wired, a replica could not be ended, or the provider refused its job token as expired or revoked ("Worker scaling"), and 2 when the spec was refused before any loop started.
-- `melt dev run|hold|up|stop` brings up a whole native deployment of a spec on a private fastenv server and removes it ("Dev runs: `melt dev`").
+- `melt dev run|hold|up|stop` brings up a whole native deployment of a spec on a private fastenv server and removes it. `melt dev check` makes a run's refusals alone ("Dev runs: `melt dev`").
 - `melt deploy import-compose <compose.yaml>` and `melt deploy export-compose <spec.yaml>` convert between Compose and a spec, and print a mapping report ("Compose ramp, as implemented"). They touch no host.
 
 Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed, which includes a deploy started while a `melt deploy stop` of the runtime root runs. `melt deploy restore` exits 0 when the database is back at the snapshot, 1 when the restore started and failed (the database is the one it found), and 2 when it was refused before the database was touched, such as for a label that names no snapshot.
@@ -443,6 +443,7 @@ Neither file holds a secret.
 - An image melt does not build, such as an upstream one that `melt deploy` imports ("Native replacements"), must already hold its points. fastenv names a missing one.
 - The image deploys on the unprivileged tier. That tier runs the service as the invoking user, so the image user is a label there and the usual weak-isolation warning applies (`docs/design/runtime-unprivileged.md`).
 - The layer codec is `flate2` and `tar`, both inert, spec-bound imports (buy versus build, step 5). The layout writer is melt's own code over the layout `melt-runtime` reads.
+- `melt image verify <layout-dir>` (feature `melt-new-deployment-runbook`) takes `manifests[0]` of the layout's `index.json`, the digest `melt image build` printed, checks that blob against it, and compares it with `TARGET_DIGEST`. It exits 0 and prints `image verify: <layout> is <digest>` on a match. It exits 1 when the digests differ, naming both, and when the layout does not hold what its index names. It exits 2 when `TARGET_DIGEST` is unset or is not `sha256:` and 64 lowercase hex characters. It is the dev form of a runbook's `image-provenance` check (`docs/design/runbooks.md`, "Runbook kinds"). It reads no other layer and verifies no signature.
 
 ## Operator order for a new host
 
@@ -999,7 +1000,7 @@ Feature `melt-dev-run`. Code: `crates/melt-cli/src/dev_run.rs` (the commands) an
 | `melt dev hold <spec> --relay <file>`                      | Brings it up, prints the runtime root on stdout, and waits. A signal or `melt dev stop` tears it down                                |
 | `melt dev up <spec> --root <dir> --relay <file>`           | Brings it up in `<dir>`, leaves it running under a supervisor process, prints `<dir>` on stdout, and exits 0                         |
 | `melt dev stop <root>`                                     | Ends a run `up` or `hold` started, and exits 0 once the root is gone and no process names it                                         |
-
+| `melt dev check <spec> --relay <file>`                     | Makes a run's refusals and nothing else: exit 2 with the refusal, or `dev check: ready` and exit 0                                  |
 A runbook step must end with the deployment up ("Worker scaling"), so a step calls `up`. `run` tears down and `hold` blocks. Every line `melt dev` prints goes to stderr. Stdout holds the check's output, or the root alone.
 
 **Refusals.** Each is named, exits 2, and is made before anything exists, in this order:
@@ -1009,6 +1010,8 @@ A runbook step must end with the deployment up ("Worker scaling"), so a step cal
 3. `provider:`. The spec does not name `provider: fastenv`, or it does not parse.
 4. `relay:`. The relay file does not read or load as a relay table, or an `egress` or `ingress` entry names an endpoint it does not declare: `relay: undeclared endpoint <name>`. An outside entry is looked up with its host in lowercase, the name the deploy sends. A root that leaves no room for a replica's lease socket, `<root>/volumes/data/<volume>/<replica>.sock` within 107 bytes, is then refused as `root: socket-path-too-long`.
 5. The throwaway server's own host checks (`fastenv::throwaway::check_host`): `launcher-lacks-features` and the other launcher refusals, `no-cgroup-delegation`, and `no-host-grant`.
+
+**`check`** (feature `melt-new-deployment-runbook`) makes refusals 1, 3, 4 and 5, with the same text and exit 2, and nothing else. It takes no `--root`, so it makes no root refusal: not refusal 2, and not the lease socket length of 4. `up` makes those for the root it is given. It renders the spec with a stand-in root. It makes no file and no directory, and needs no `HOME`, which `melt runbook step` does not pass. It does not check that a service's readiness probe has a health endpoint in the relay file. The deploy refuses that.
 
 The launcher is the one `FASTENV_THROWAWAY_NS` names, else the installed `/usr/local/libexec/fastenv/fastenv-ns`, the path the host grant covers.
 

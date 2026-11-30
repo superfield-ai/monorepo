@@ -1,5 +1,6 @@
 //! `melt dev run|hold|up|stop`: a whole native deployment of one spec on a private fastenv server, removed
-//! afterwards.
+//! afterwards. `melt dev check` makes the refusals of a run and nothing else, and `melt dev status` asks a live run's
+//! server whether its services are ready.
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`, and "A throwaway server for tests" in
 //! `crates/fastenv/docs/service-seam.md`.
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use fastenv::backend::{Backend, HealthState, Lifecycle, Scope, ServiceId};
 use fastenv::conformance::native;
 use fastenv::relay::{Declarations, Declared};
 use fastenv::throwaway::{self, Integrations, Launcher, Options, Renewal, ThrowawayServer};
@@ -34,14 +36,20 @@ use crate::deploy::{self, Spec};
 use crate::dev_plan::{
     self, DevPlan, DEPLOY_PRINCIPAL, SCHEDULER_PRINCIPAL, VOLUME_BYTES, VOLUME_INODES,
 };
+use crate::native_deploy;
 use crate::scheduler_wiring::READY_LINE;
 
-const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> -- CHECK... | melt dev hold <spec.yaml> --relay <file> | melt dev up <spec.yaml> --root <dir> --relay <file> | melt dev stop <root>";
+const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> -- CHECK... | melt dev hold <spec.yaml> --relay <file> | melt dev up <spec.yaml> --root <dir> --relay <file> | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> | melt dev status <root>";
 
 /// The run record in the root: the process that holds the run, which `melt dev stop` ends.
 const RECORD: &str = ".melt-dev-run";
+/// The rendered spec of the run in its root, which the run deploys and `melt dev status` reads.
+const SPEC: &str = "dev.yaml";
 /// The log of the process `melt dev up` leaves running.
 const LOG: &str = "dev.log";
+/// The stand-in root of `melt dev check`, which is given none and makes nothing. It is as short and plain as a root
+/// can be, so no refusal comes of it: `melt dev up` makes the refusals of the root it is given.
+const NO_ROOT: &str = "/r";
 /// The longest runtime root. The longest socket a run binds under it, `<root>/rp/reg-<8>/registry.sock` of the
 /// profile run, must fit a unix address of 107 bytes.
 const MAX_ROOT: usize = 77;
@@ -145,6 +153,8 @@ enum Mode {
     Up,
     /// The process `up` leaves holding the run. Not for an operator.
     Supervise,
+    /// Make the refusals of a run, and nothing else.
+    Check,
 }
 
 #[derive(Debug)]
@@ -197,7 +207,9 @@ pub fn cli(args: &[String]) -> ExitCode {
         Some("hold") => Mode::Hold,
         Some("up") => Mode::Up,
         Some("supervise") => Mode::Supervise,
+        Some("check") => Mode::Check,
         Some("stop") if args.len() == 2 => return stop(Path::new(&args[1])),
+        Some("status") if args.len() == 2 => return status(Path::new(&args[1])),
         _ => return refused(USAGE),
     };
     // `up` starts its supervisor with the ending signals held, so one sent while the supervisor starts is not
@@ -220,8 +232,15 @@ pub fn cli(args: &[String]) -> ExitCode {
         Ok(c) => c,
         Err(e) => return refused(&e),
     };
-    catch_signals();
+    // A check starts nothing, so a signal may end it.
+    if mode != Mode::Check {
+        catch_signals();
+    }
     match mode {
+        Mode::Check => {
+            eprintln!("dev check: ready");
+            ExitCode::SUCCESS
+        }
         Mode::Up => up(&args, &root),
         Mode::Supervise => supervise(&root, inputs),
         Mode::Run | Mode::Hold => foreground(&args, &root, inputs),
@@ -239,6 +258,8 @@ fn refused(why: &str) -> ExitCode {
 fn runtime_root(args: &Args) -> Result<PathBuf, String> {
     let root = match &args.root {
         Some(dir) => named_root(dir)?,
+        // `check` takes no root, so it needs no `HOME`: the engine of a runbook step passes none.
+        None if args.mode == Mode::Check => return Ok(PathBuf::from(NO_ROOT)),
         None => {
             let home = std::env::var_os("HOME").ok_or("root: HOME is not set")?;
             let mut tag = [0u8; 4];
@@ -589,7 +610,7 @@ impl Dev {
         }
         let rendered = self.render_with(server, &deploy_token, &registry, &dirs)?;
         let for_scheduler = self.render_with(server, &scheduler_token, &registry, &dirs)?;
-        let spec_file = root.join("dev.yaml");
+        let spec_file = root.join(SPEC);
         let scheduler_file = root.join("scheduler.yaml");
         write_private(&spec_file, &rendered.to_string())?;
         write_private(&scheduler_file, &for_scheduler.to_string())?;
@@ -1005,16 +1026,12 @@ fn supervise(root: &Path, inputs: Inputs) -> ExitCode {
 
 /// `melt dev stop <root>`: end the process that holds the run, which tears it down, and check that it did.
 fn stop(root: &Path) -> ExitCode {
-    // With no trailing slash, as the processes of the run name it.
-    let root: PathBuf = match std::path::absolute(root) {
-        Ok(r) => r.components().collect(),
+    let root = match absolute_root(root) {
+        Ok(r) => r,
         Err(e) => return refused(&format!("stop: {}: {e}", root.display())),
     };
     let path = root.join(RECORD);
-    let record: Value = match fs::read_to_string(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-    {
+    let record = match read_record(&path) {
         Ok(r) => r,
         Err(e) => {
             return refused(&format!(
@@ -1024,13 +1041,10 @@ fn stop(root: &Path) -> ExitCode {
             ))
         }
     };
-    let (Some(pid), Some(start)) = (
-        record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
-        record["start_time"].as_u64(),
-    ) else {
+    let Some((pid, start)) = recorded_process(&record) else {
         return refused(&format!("stop: {} names no process", path.display()));
     };
-    let holds = || record["boot_id"] == json!(boot_id()) && start_time(pid) == Some(start);
+    let holds = || holds_run(&record, pid, start);
     if !holds() {
         eprintln!(
             "error: the process {pid} of the run is gone and {} remains: nothing tears it down",
@@ -1068,7 +1082,110 @@ fn stop(root: &Path) -> ExitCode {
     }
 }
 
+/// `melt dev status <root>`: ask the server of the live run in `root` for each unscaled service of the spec the run
+/// rendered. Exit 0 when each is ready. Exit 1 when one is not, naming each, and when the root holds no live run. It
+/// makes and changes nothing. Its one line is the whole answer, which `melt runbook step` reports on a failure.
+fn status(root: &Path) -> ExitCode {
+    let root = match absolute_root(root) {
+        Ok(r) => r,
+        Err(e) => return refused(&format!("status: {}: {e}", root.display())),
+    };
+    let live = read_record(&root.join(RECORD)).is_ok_and(|record| {
+        recorded_process(&record).is_some_and(|(pid, start)| holds_run(&record, pid, start))
+    });
+    if !live {
+        eprintln!("dev status: no run at {}", root.display());
+        return ExitCode::from(1);
+    }
+    match unready(&root) {
+        Ok(found) if found.is_empty() => {
+            eprintln!("dev status: ready");
+            ExitCode::SUCCESS
+        }
+        Ok(found) => {
+            eprintln!("dev status: not ready: {}", found.join(", "));
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("dev status: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Each unscaled service of the run's rendered spec that the provider does not report ready, with what it reports.
+/// It reads the spec and asks as `melt deploy status` does, with the token of the deploy that the spec names.
+fn unready(root: &Path) -> Result<Vec<String>, String> {
+    let path = root.join(SPEC);
+    let text = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "the run has no rendered spec yet: cannot read {}: {e}",
+            path.display()
+        )
+    })?;
+    let spec = Spec::parse(&text)?;
+    // A scaled service is no service of the deploy: its replicas are the scheduler's.
+    let want = native_deploy::desired(&spec).map_err(|why| why.join("; "))?;
+    if want.services.is_empty() {
+        return Ok(Vec::new());
+    }
+    let backend = native_deploy::connect(&spec)?;
+    let mut found = Vec::new();
+    for service in &want.services {
+        let name = &service.name;
+        let scope = Scope {
+            deployment_id: want.deployment.clone(),
+            service_id: ServiceId::parse(name).map_err(|e| format!("{name}: {e}"))?,
+        };
+        let seen = backend
+            .snapshot(&scope)
+            .map_err(|e| format!("snapshot of {name}: {e}"))?
+            .services
+            .into_iter()
+            .find(|v| v.scope.service_id == scope.service_id)
+            .map(|v| (v.lifecycle, v.health));
+        if let Some(why) = not_ready(seen, service.spec.readiness.is_some()) {
+            found.push(format!("{name} ({why})"));
+        }
+    }
+    Ok(found)
+}
+
+/// What the provider reports of a service that is not ready, and `None` for one that is. The rule is the one of the
+/// deploy's health gate: running and healthy, or running with no readiness probe declared and not seen unhealthy.
+fn not_ready(seen: Option<(Lifecycle, HealthState)>, probed: bool) -> Option<String> {
+    match seen {
+        Some((Lifecycle::Running, HealthState::Healthy)) => None,
+        Some((Lifecycle::Running, health)) if !probed && health != HealthState::Unhealthy => None,
+        Some((lifecycle, health)) => Some(format!("{lifecycle:?}/{health:?}")),
+        None => Some("the provider has no such service".into()),
+    }
+}
+
 // ---- files and processes ------------------------------------------------------------------------
+
+/// `root`, absolute and with no trailing slash, as the processes of a run name it.
+fn absolute_root(root: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(root)?.components().collect())
+}
+
+/// The run record at `path`.
+fn read_record(path: &Path) -> Result<Value, String> {
+    fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+}
+
+/// The process a run record names, as its pid and start time.
+fn recorded_process(record: &Value) -> Option<(u32, u64)> {
+    let pid = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok())?;
+    Some((pid, record["start_time"].as_u64()?))
+}
+
+/// Whether the process the record names still runs, in the boot that recorded it. Then the run is live.
+fn holds_run(record: &Value, pid: u32, start: u64) -> bool {
+    record["boot_id"] == json!(boot_id()) && start_time(pid) == Some(start)
+}
 
 /// The runtime root alone on stdout, for a caller that reads it.
 fn print_root(root: &Path) {
@@ -1328,5 +1445,36 @@ fn wait_gone(alive: impl Fn() -> Vec<(u32, String)>) -> BTreeMap<u32, String> {
             return found;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{not_ready, HealthState, Lifecycle};
+
+    /// The readiness rule of `melt dev status`. A live run proves the two answers a provider gives: `live_up_*` in
+    /// `tests/dev_run.rs`.
+    #[test]
+    fn status_is_ready_only_for_a_running_service_the_health_gate_would_pass() {
+        use HealthState::{Healthy, Starting, Unhealthy, Unobserved};
+        let running = |health, probed| not_ready(Some((Lifecycle::Running, health)), probed);
+        assert_eq!(running(Healthy, true), None);
+        assert_eq!(running(Healthy, false), None);
+        assert_eq!(running(Unobserved, false), None);
+        for health in [Starting, Unhealthy, Unobserved] {
+            assert!(running(health, true).is_some(), "{health:?}");
+        }
+        assert_eq!(
+            running(Unhealthy, false).as_deref(),
+            Some("Running/Unhealthy")
+        );
+        assert_eq!(
+            not_ready(Some((Lifecycle::Exited, Healthy)), true).as_deref(),
+            Some("Exited/Healthy")
+        );
+        assert_eq!(
+            not_ready(None, true).as_deref(),
+            Some("the provider has no such service")
+        );
     }
 }

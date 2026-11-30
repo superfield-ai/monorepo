@@ -74,6 +74,19 @@ Each approval runs its run steps. A person approves an operation each time, so a
 
 An operation has no per-run variables. `MELT_CMD` is split into words and run with no shell (WORKER-X-006), so nothing fills in an argument at run time. Before each run the operator writes the action's arguments into the runbook itself, such as the user in `app-admin user disable alice`, and a person approves that text at the gate.
 
+**A deployment on `dev` brings a native app up through `melt dev`** (feature `melt-new-deployment-runbook`). `melt new` writes it as `runbooks/deployment-dev.yaml` (`crate::runbook::emit_deployment_dev` in `melt-cli`). It has the catalog's four steps on `env:dev`, each run from the app root. A dev run makes a private fastenv server with no database, so the four commands are:
+
+| Step | `MELT_CMD` |
+|---|---|
+| `dev:image-provenance` | `melt image verify /var/tmp/melt-dev/<app>/layouts/server` |
+| `dev:preflight` | `melt dev check deploy/dev.yaml --relay deploy/dev.relay.json` |
+| `dev:deploy` | `melt dev up deploy/dev.yaml --root /var/tmp/melt-dev/<app>/run --relay deploy/dev.relay.json` |
+| `dev:verify-postflight` | `melt dev status /var/tmp/melt-dev/<app>/run` |
+
+The dev form of `image-provenance` is `melt image verify <layout-dir>`. A dev build is not signed, so the check is that the digest of the layout's manifest is `TARGET_DIGEST`, which the engine sets from `MELT_DIGEST`. It does not read `deploy/dev.yaml`, so the operator puts the same digest there.
+
+`MELT_STATE_DIR` is `/var/tmp/melt-dev/<app>/runbook-state`, outside the run root, so `melt dev stop` removes no record. A failed `dev:deploy` leaves no run root, because `melt dev up` tears down. A rerun runs the two checks again and then the deploy. A passed `dev:deploy` is a `run` step with a record, so it does not run again for the same digest, even after a stop.
+
 The step choices follow the upgrade catalog where they overlap: the same `baseline`, `backup-snapshot`, `image-provenance`, and `verify-postflight` probes, and the same 2-hour baseline life. A kind that overwrites data, `backup-restore` and `recovery`, waits for a person at a gate before it does. `melt runbook emit <name>` prints the exemplar of the kind its name declares. A kind other than an upgrade comes out on `env:dev`.
 
 ## Steps every upgrade runbook contains
@@ -230,7 +243,7 @@ Without a database, the file store keeps working for offline use. `MELT_STATE_DI
 | `melt runbook status` | one line per step: passed, attested, expired, or waiting |
 | `melt new-upgrade <name>` | write `runbooks/<name>.yaml` from the exemplar |
 
-Not built: `melt runbook preview`, a command that records a hand-followed runbook into the event log, dotted command names, and `melt new` writing the runbook files (the table in "What melt generates" is the target).
+Not built: `melt runbook preview`, a command that records a hand-followed runbook into the event log, dotted command names, and `melt new` writing a runbook file for each kind.
 
 ## Implementation status
 
@@ -238,4 +251,4 @@ Not built: `melt runbook preview`, a command that records a hand-followed runboo
 
 Built: the `dev` environment, ordered before `ci`, and the seven runbook kinds of "Runbook kinds", each with the required steps `validate` checks. The kind replaces `allow_production`: only an upgrade or an operation may have a prod step. `melt runbook emit` prints any kind's exemplar. A step with `MELT_TARGET: host` runs over ssh with the host and identity from the node's configuration (`engine::SshTarget`). `crates/melt-runbook/tests/operation.rs` checks the operation rules and runs a host step against an `ssh` stub on `PATH`, never a real host. It also runs disable, enable, and disable under three approvals and a resume after a failed step under one. `tests/engine.rs` checks that an upgrade still resumes by record after a new cutover approval.
 
-Not built, though the pattern source above describes it: the doc-drift test. `melt runbook preview` and the hand-followed recorder are not built either. `melt new` writes only `runbooks/upgrade.yaml`, not one file per kind.
+Not built, though the pattern source above describes it: the doc-drift test. `melt runbook preview` and the hand-followed recorder are not built either. `melt new` writes `runbooks/upgrade.yaml` and `runbooks/deployment-dev.yaml` ("Runbook kinds"), not one file per kind. `melt-cli` `tests/new_app.rs` runs the four steps of the scaffolded `deployment-dev` runbook through `melt runbook step` with a `melt` stub on `PATH`, so no run of it brought a server up.
