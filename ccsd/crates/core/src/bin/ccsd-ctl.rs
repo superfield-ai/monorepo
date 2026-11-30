@@ -236,12 +236,14 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::Instant;
 
+use ccsd_core::bound_timing;
 use ccsd_core::operator_import::{parse_import_args, ImportArgs};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
+use ccsd_core::provider_client::CTL_CORE_TIMEOUT;
 use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
@@ -292,8 +294,6 @@ const USAGE: &str = "usage:
   ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
   ccsd-ctl receipt-key create FILE";
 
-/// How long one exchange with core may take.
-const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest workload name.
 const MAX_NAME_LEN: usize = ccsd_core::broker_supervisor::MAX_WORKLOAD_NAME_LEN;
 
@@ -631,12 +631,13 @@ fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
             socket.display()
         ))
     };
+    let (op, started) = (message.message_type(), Instant::now());
     let mut stream = UnixStream::connect(socket).map_err(unreachable)?;
     stream
-        .set_read_timeout(Some(CORE_TIMEOUT))
+        .set_read_timeout(Some(CTL_CORE_TIMEOUT))
         .map_err(unreachable)?;
     stream
-        .set_write_timeout(Some(CORE_TIMEOUT))
+        .set_write_timeout(Some(CTL_CORE_TIMEOUT))
         .map_err(unreachable)?;
     let request_id = random16()?;
     write_frame(
@@ -647,7 +648,9 @@ fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
         },
     )
     .map_err(unreachable)?;
-    let frame = read_frame(&mut stream).map_err(|e| {
+    let reply = read_frame(&mut stream);
+    bound_timing::record("core-client", op, started, reply.is_ok());
+    let frame = reply.map_err(|e| {
         Failure::Core(format!(
             "the ccsd at {} sent no reply: {e:?}",
             socket.display()
@@ -813,7 +816,7 @@ fn read_value(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
 fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
     use ccsd_core::operator_import::{import, ImportFailure};
     let value = read_value(&a.path)?;
-    match import(socket, &a, value, CORE_TIMEOUT) {
+    match import(socket, &a, value, CTL_CORE_TIMEOUT) {
         Ok(done) => {
             if done.created_vault {
                 eprintln!(
@@ -867,7 +870,7 @@ fn rotation(
     mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
 ) -> Result<(), Failure> {
     use ccsd_core::rotation_client::{display_job, step_code};
-    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let client = ccsd_core::provider_client::ProviderClient::operator(socket);
     let core = |what: &str, e: ccsd_core::provider_client::WireError| {
         Failure::Core(match e {
             ccsd_core::provider_client::WireError::Refused(reason) => {
@@ -1018,7 +1021,7 @@ fn fence(
     mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
 ) -> Result<(), Failure> {
     use ccsd_core::fence_client::{display_status, submit_kind, takes_evidence};
-    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let client = ccsd_core::provider_client::ProviderClient::operator(socket);
     if verb == "status" {
         if let Some(extra) = it.next() {
             return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
@@ -1073,7 +1076,7 @@ fn team(
         display_outcome, display_roster, wire_text, write_new, write_request_files,
     };
     use ccsd_protocol::team_wire::TeamRequestWire;
-    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let client = ccsd_core::provider_client::ProviderClient::operator(socket);
     let usage = Failure::Usage;
     let core = |what: &str, e| Failure::Core(wire_text(what, e));
     // `--flag value` pairs after the positional arguments.
@@ -1448,7 +1451,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             // SAFETY: isatty has no preconditions.
             let terminal = unsafe { libc::isatty(0) } == 1;
             let mut stdin = std::io::stdin().lock();
-            match command(&socket, verb, it, &mut stdin, terminal, CORE_TIMEOUT) {
+            match command(&socket, verb, it, &mut stdin, terminal, CTL_CORE_TIMEOUT) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -1462,7 +1465,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             if let Some(extra) = it.next() {
                 return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
             }
-            let client = ccsd_core::provider_client::ProviderClient::new(&socket);
+            let client = ccsd_core::provider_client::ProviderClient::operator(&socket);
             let leases = client
                 .leases()
                 .map_err(|e| Failure::Core(format!("provider leases: {e:?}")))?;
@@ -1480,7 +1483,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
             }
             let op = hex16("operation id", &id).map_err(Failure::Usage)?;
-            ccsd_core::provider_client::ProviderClient::new(&socket)
+            ccsd_core::provider_client::ProviderClient::operator(&socket)
                 .request_revoke(op)
                 .map_err(|e| Failure::Core(format!("provider revoke: {e:?}")))?;
             println!("revocation ordered");
@@ -1503,7 +1506,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             if let Some(extra) = it.next() {
                 return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
             }
-            let reply = ccsd_core::provider_client::ProviderClient::new(&socket)
+            let reply = ccsd_core::provider_client::ProviderClient::operator(&socket)
                 .call(ccsd_protocol::Message::AuditKeyRotate)
                 .map_err(|e| Failure::Core(format!("audit rotate-key: {e:?}")))?;
             let ccsd_protocol::Message::AuditEpochs { epochs } = reply else {

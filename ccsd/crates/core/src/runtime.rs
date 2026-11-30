@@ -1136,6 +1136,10 @@ pub struct Runtime {
     /// the journal once. An earlier epoch never changes, so this saves a replay
     /// of the whole journal for every pull of 256 records.
     history_cache: Mutex<Option<(u64, Arc<Vec<SignedAudit>>)>>,
+    /// Held by a seal migration and a KEK rotation from first to last, the
+    /// seal service's mark included, which is sent without the state lock: no
+    /// second one starts before that mark is answered.
+    seal_steps: Mutex<()>,
 }
 
 /// The calls that keep access already granted alive (a reauthorization of an
@@ -1617,6 +1621,7 @@ impl Runtime {
         inner.flush_receipt_events(0)?;
         Ok(Runtime {
             history_cache: Mutex::new(None),
+            seal_steps: Mutex::new(()),
             mcp_peers: inner.cfg.mcp_peers.clone(),
             keep_alive: KeepAliveGate::new(&inner.cfg),
             durable: inner.journal.durability(),
@@ -1830,6 +1835,7 @@ impl Runtime {
         Ok((
             Runtime {
                 history_cache: Mutex::new(None),
+                seal_steps: Mutex::new(()),
                 mcp_peers: inner.cfg.mcp_peers.clone(),
                 keep_alive: KeepAliveGate::new(&inner.cfg),
                 durable: inner.journal.durability(),

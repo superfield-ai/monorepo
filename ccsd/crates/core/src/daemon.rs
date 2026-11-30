@@ -583,7 +583,11 @@ async fn serve_connection(
                     .await;
                     return;
                 };
-                rt.init_vault(peer.uid)
+                // Off the async worker: under a seal service it waits for
+                // the service's disk (`operator_seal`).
+                let uid = peer.uid;
+                off_worker(rt, move |rt| rt.init_vault(uid))
+                    .await
                     .map(|_| Message::ControlOk)
                     .map_err(DaemonOutcomeError::Refusal)
             }
