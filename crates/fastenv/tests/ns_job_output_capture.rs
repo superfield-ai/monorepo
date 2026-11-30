@@ -434,6 +434,29 @@ fn a_jobs_stdout_and_stderr_are_read_through_logs_by_its_own_token_and_no_other(
     assert_ne!(reply["ok"], json!(true), "{reply}");
 }
 
+/// The bytes of one line the bound script prints, without its newline.
+const LINE: usize = 96;
+
+/// The output a stream served with every loss marker taken out, and the bytes the markers count.
+fn kept_and_dropped(text: &str) -> (String, u64) {
+    let (mut kept, mut dropped) = (String::new(), 0);
+    for line in text.split_inclusive('\n') {
+        match line.find("[fastenv: gap spool-full") {
+            Some(at) => {
+                kept.push_str(&line[..at]);
+                let count = line
+                    .rsplit(", ")
+                    .next()
+                    .and_then(|t| t.split_whitespace().next())
+                    .and_then(|n| n.parse::<u64>().ok());
+                dropped += count.unwrap_or_else(|| panic!("a gap with no count: {line:?}"));
+            }
+            None => kept.push_str(line),
+        }
+    }
+    (kept, dropped)
+}
+
 #[test]
 fn output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally() {
     let name = "output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally";
@@ -450,40 +473,44 @@ fn output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally() {
         i=$((i+1)); done; echo BOUND-DONE >&2; exit 0";
     let began = Instant::now();
     let inc = start_job(&h, &ta, &a, script);
-    let (reply, frames) = read_logs(&h, &ta, &inc);
-    assert_eq!(reply["ok"], json!(true), "{reply}");
+    // One stream is open while the job runs, and one is opened only after it reads ended.
+    let live = read_logs(&h, &ta, &inc);
     let row = exited(&h, &ta, &a);
     assert!(
         began.elapsed() < Duration::from_secs(60),
         "the job was held up past the bound"
     );
-    let text = text_of(&frames);
-    assert!(
-        (text.len() as u64) < bound * 4,
-        "the public stream is bounded: {} bytes",
-        text.len()
-    );
-    assert!(
-        text.contains("xxxxxxxx"),
-        "the first bytes are kept: {text:?} {frames:?}"
-    );
-    // The gap record counts what was dropped.
-    let dropped: u64 = text
-        .lines()
-        .filter(|l| l.starts_with("[fastenv: gap spool-full"))
-        .filter_map(|l| {
-            let tail = l.split(", ").last()?;
-            tail.split_whitespace().next()?.parse::<u64>().ok()
-        })
-        .sum();
-    assert!(
-        dropped > 100_000,
-        "a gap record counts the dropped bytes: {dropped} in {:?}",
-        text.lines()
-            .filter(|l| l.starts_with("[fastenv"))
-            .take(5)
-            .collect::<Vec<_>>()
-    );
+    let after = read_logs(&h, &ta, &inc);
+    for (when, (reply, frames)) in [("live", live), ("after the end", after)] {
+        assert_eq!(reply["ok"], json!(true), "{when}: {reply}");
+        assert_eq!(ended_with(&frames), "closed", "{when}: {frames:?}");
+        let text = text_of(&frames);
+        assert!(
+            (text.len() as u64) < bound * 4,
+            "{when}: the public stream is bounded: {} bytes",
+            text.len()
+        );
+        let (kept, dropped) = kept_and_dropped(&text);
+        // Up to the bound: the first output, to within the line the cut fell in.
+        let line = "x".repeat(LINE) + "\n";
+        let whole = (bound as usize) / line.len();
+        assert!(
+            kept.starts_with(&line.repeat(whole)),
+            "{when}: the output up to the bound is kept: {} bytes in {text:?}",
+            kept.len()
+        );
+        assert!(
+            dropped > 100_000,
+            "{when}: a gap record counts the dropped bytes: {dropped}"
+        );
+        // Every byte the job printed is either served or counted as dropped.
+        assert_eq!(
+            kept.len() as u64 + dropped,
+            4000 * line.len() as u64 + "BOUND-DONE\n".len() as u64,
+            "{when}: {} bytes kept and {dropped} counted",
+            kept.len()
+        );
+    }
     // The job was not killed: it ran to its own exit 0.
     assert_eq!(
         row["result"]["services"][0]["exit"]["code"],

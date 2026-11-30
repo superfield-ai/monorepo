@@ -599,6 +599,9 @@ fn jobs_at_restart(launcher: &dyn HoldLauncher) -> recovery::JobsAtRestart {
 /// default, not an owner decision.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long an exit waits for the job's capture to take the rest of its output.
+const CAPTURE_FINISH_WAIT: Duration = Duration::from_secs(10);
+
 /// The lock one incarnation is ended under: by a `stop`, by the record of a job's own exit, or by
 /// a recheck after a restart. It holds the number of requests of this daemon that are ending the
 /// incarnation: while there is one, that request records the end. A `stop` holds the lock itself
@@ -3237,6 +3240,24 @@ impl Server {
             .ok();
     }
 
+    /// Wait for the job's capture to take the last of its output and close. The
+    /// wait is bounded, so a pipe something outside the job's cgroup still holds
+    /// cannot keep an ended job reading `running`. The logs stream of such a job
+    /// stays open until its capture closes.
+    fn finish_capture(&self, inc: &IncarnationId) {
+        let Some(pipeline) = &self.logs else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + CAPTURE_FINISH_WAIT;
+        while pipeline.capture(inc).is_some_and(|c| !c.closed) {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!(incarnation = %inc, "the job ended before its capture closed");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn do_activate(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
         let inc = ticket
             .incarnation
@@ -3517,6 +3538,9 @@ impl Server {
                 return;
             }
         };
+        // The cgroup is empty, so every writer is gone. The job is not reported ended
+        // before the output it left in the pipe is in the spool.
+        self.finish_capture(inc);
         let held = lock_gate(&gate);
         if !still_running()
             || self
@@ -3621,6 +3645,8 @@ impl Server {
                 })
             }
         };
+        // As for a job's own exit: the output is in the spool before the job reads ended.
+        self.finish_capture(&target);
         let _ = self.ledger.release(target.as_str(), &proof);
         // The cgroup was killed, reaped and read empty, so the writer is proven over and its
         // volumes detach. The data stays.
