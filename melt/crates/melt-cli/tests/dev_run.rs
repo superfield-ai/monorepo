@@ -20,8 +20,8 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastenv::relay::{Declarations, Declared};
@@ -213,8 +213,11 @@ fn entries(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The shipped `melt`, with no `TARGET_DIGEST` of this test's own environment.
 fn melt() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    cmd.env_remove("TARGET_DIGEST");
+    cmd
 }
 
 #[derive(Debug)]
@@ -820,6 +823,174 @@ fn status_exits_1_when_the_holder_never_answers() {
         format!("{}nothing ended within 40 s\n", no_answer(&root))
     );
     drop(socket);
+}
+
+// ---- TARGET_DIGEST ------------------------------------------------------------------------------
+
+/// The digest whose last two characters are `end`, as the typical app writes its images: `a1` is the api's and the
+/// worker's, and `b2` Postgres's.
+fn digest(end: &str) -> String {
+    format!("sha256:{end:0>64}")
+}
+
+/// The typical app with `..c3` pinned by the seed job alone, and `..d4` only as text: an env value of the api and a
+/// comment.
+fn target_spec() -> String {
+    let seed = |image: &str| format!("  - name: seed\n    image: registry.example/app:1@{image}\n");
+    let spec = swap(TYPICAL, &seed(&digest("a1")), &seed(&digest("c3")));
+    let spec = swap(
+        &spec,
+        "DATABASE_USER: app_api}",
+        &format!("DATABASE_USER: app_api, NOTE: \"{}\"}}", digest("d4")),
+    );
+    format!("# {}\n{spec}", digest("d4"))
+}
+
+/// Values of `TARGET_DIGEST` that no service of [`target_spec`] pins: a job's digest, one the spec holds only as
+/// text, another one, and values that are no digest, some of them part of a pinned one or holding it.
+fn unpinned() -> Vec<String> {
+    let api = digest("a1");
+    vec![
+        digest("c3"),
+        digest("d4"),
+        digest("e5"),
+        String::new(),
+        api.to_uppercase(),
+        api.replace("sha256:", ""),
+        api[..api.len() - 1].to_owned(),
+        format!("{api}0"),
+        format!("{api} "),
+        format!("registry.example/app:1@{api}"),
+        "a1".to_owned(),
+    ]
+}
+
+/// `melt dev <mode>` of [`target_spec`] with `TARGET_DIGEST` as given, and a launcher that is not there, so a spec
+/// that passes the digest is refused for the launcher next.
+fn asked_of_target(home: &Dir, mode: &str, target: Option<&str>) -> Ran {
+    let spec = home.write("typical-app.yaml", &target_spec());
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let mut cmd = melt();
+    cmd.args(["dev", mode])
+        .arg(spec)
+        .arg("--relay")
+        .arg(relay)
+        .env("HOME", &home.0)
+        .env("FASTENV_THROWAWAY_NS", home.0.join("no-launcher"));
+    if mode == "up" {
+        cmd.arg("--root").arg(home.0.join("up-root"));
+    }
+    if let Some(target) = target {
+        cmd.env("TARGET_DIGEST", target);
+    }
+    bounded(&mut cmd, Duration::from_secs(60))
+}
+
+/// A refusal of the launcher, the one after the digest's.
+fn refused_for_the_launcher(ran: &Ran) {
+    assert_eq!(ran.status.code(), Some(2), "{ran:?}");
+    assert!(ran.stderr.contains("(launcher-unreadable)"), "{ran:?}");
+    assert!(!ran.stderr.contains("TARGET_DIGEST"), "{ran:?}");
+}
+
+#[test]
+fn target_digest_check_passes_a_digest_a_service_pins_and_no_target() {
+    let home = Dir::new("mdt");
+    for target in [Some(digest("a1")), Some(digest("b2")), None] {
+        refused_for_the_launcher(&asked_of_target(&home, "check", target.as_deref()));
+    }
+}
+
+#[test]
+fn target_digest_check_refuses_a_digest_no_service_pins() {
+    let home = Dir::new("mdt");
+    for target in unpinned() {
+        let ran = asked_of_target(&home, "check", Some(&target));
+        assert_eq!(ran.status.code(), Some(2), "{target:?}: {ran:?}");
+        assert_eq!(
+            ran.stderr,
+            format!("error: digest: no service of the spec pins TARGET_DIGEST {target:?}\n")
+        );
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        assert!(entries(&home.0.join("tmp")).is_empty(), "{ran:?}");
+    }
+    // `up` asks nothing of the variable.
+    refused_for_the_launcher(&asked_of_target(&home, "up", Some(&digest("e5"))));
+}
+
+/// `melt dev status`, with `TARGET_DIGEST` as given, of a run this test holds, whose rendered spec is `spec` and
+/// whose holder answers `ready`. Returns the exit code, what the command printed, and whether the holder was asked.
+fn status_of_target(spec: Option<&str>, target: Option<&str>) -> (Option<i32>, String, bool) {
+    let home = Dir::new("mdt");
+    let (root, socket) = held_run(&home);
+    if let Some(spec) = spec {
+        let spec = spec.replace("@ROOT@", &root.display().to_string());
+        std::fs::write(root.join("dev.yaml"), spec).unwrap();
+    }
+    socket.set_nonblocking(true).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let holder = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            let mut asked = false;
+            while !done.load(Ordering::SeqCst) {
+                match socket.accept() {
+                    Ok((mut client, _)) => {
+                        asked = true;
+                        client.write_all(b"ready\n").unwrap();
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            asked
+        }
+    });
+    let mut cmd = melt();
+    cmd.args(["dev", "status"]).arg(&root);
+    if let Some(target) = target {
+        cmd.env("TARGET_DIGEST", target);
+    }
+    let ran = bounded(&mut cmd, Duration::from_secs(60));
+    done.store(true, Ordering::SeqCst);
+    let asked = holder.join().unwrap();
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    (ran.status.code(), ran.stderr, asked)
+}
+
+#[test]
+fn target_digest_status_asks_the_holder_for_a_pinned_digest_and_for_no_target() {
+    let spec = target_spec();
+    let ready = (Some(0), "dev status: ready\n".to_owned(), true);
+    for target in [digest("a1"), digest("b2")] {
+        assert_eq!(status_of_target(Some(&spec), Some(&target)), ready);
+    }
+    // With no target the rendered spec is not read.
+    assert_eq!(status_of_target(Some(&spec), None), ready);
+    assert_eq!(status_of_target(None, None), ready);
+}
+
+#[test]
+fn target_digest_status_exits_1_unless_a_service_of_the_rendered_spec_pins_it() {
+    let spec = target_spec();
+    for target in unpinned() {
+        let said = format!("dev status: no service of the spec pins TARGET_DIGEST {target:?}\n");
+        assert_eq!(
+            status_of_target(Some(&spec), Some(&target)),
+            (Some(1), said, false)
+        );
+    }
+    // A rendered spec that is not there or does not parse pins nothing.
+    for (spec, why) in [
+        (None, "dev status: cannot read the rendered spec "),
+        (Some("release: ["), "dev status: "),
+    ] {
+        let (code, said, asked) = status_of_target(spec, Some(&digest("a1")));
+        assert_eq!((code, asked), (Some(1), false), "{said}");
+        assert!(
+            said.starts_with(why) && said.matches('\n').count() == 1,
+            "{said}"
+        );
+    }
 }
 
 // ---- teardown under a stand-in launcher ---------------------------------------------------------

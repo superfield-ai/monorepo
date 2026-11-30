@@ -204,11 +204,13 @@ Every later release is step 9 alone, with new digests and a new `release` label,
    melt runbook status
    ```
 
-`dev:deploy` leaves a process that holds the run. `dev:verify-postflight` asks that process whether the server is ready, with `melt dev status /var/tmp/melt-dev/__NAME__/run`. The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
+`dev:preflight` fails when no service of `deploy/dev.yaml` pins `MELT_DIGEST`. `dev:deploy` leaves a process that holds the run. `dev:verify-postflight` asks that process whether the server is ready, with `melt dev status /var/tmp/melt-dev/__NAME__/run`, and fails when no service of the running spec pins `MELT_DIGEST`. The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
 
-- A failed `dev:deploy` leaves no run. Fix the cause and run the four steps again.
+- Run `melt dev stop /var/tmp/melt-dev/__NAME__/run` before you run the steps for a new digest, after an interrupt, and before the next `dev:deploy` whenever you ran `melt dev up` yourself. `melt dev up` refuses a run root that is not empty.
+- A bring-up that fails by itself leaves no run. Fix the cause and run the four steps again. An interrupt of `melt runbook step` does not stop `melt dev up`, which can still bring the run up.
+- If the process that holds the run was killed, `melt dev stop` says it is gone and the root remains, and nothing tears it down. `melt dev check-clean --base /var/tmp/melt-dev/__NAME__` names the root, and the processes and sockets of the run that it finds. It removes nothing, and it does not look for the run's fastenv cgroup. `melt dev up` refuses the root while it is there.
 - `melt runbook step` shows only the last line a failed command printed. Run that step's command yourself to see the rest.
-- A passed `dev:deploy` does not run again for the same digest. After a stop, run its command from the runbook yourself, then `dev:verify-postflight`. A new digest starts all four steps again.
+- A passed `dev:deploy` does not run again for the same digest. After a stop, or to go back to a digest that already passed, put that digest in `deploy/dev.yaml`, run the command of `dev:deploy` from the runbook yourself, then run `dev:verify-postflight`. A new digest starts all four steps again.
 
 ## The lower-security opt-in
 

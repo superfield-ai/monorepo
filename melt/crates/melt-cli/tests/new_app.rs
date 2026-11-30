@@ -521,6 +521,7 @@ fn scaffolded_dev_spec_plans_with_no_refusal() {
         .args(["dev", "check", "deploy/dev.yaml", "--relay"])
         .arg("deploy/dev.relay.json")
         .env("FASTENV_THROWAWAY_NS", app.join("no-launcher"))
+        .env_remove("TARGET_DIGEST")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));

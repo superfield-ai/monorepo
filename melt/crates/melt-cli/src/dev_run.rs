@@ -1,6 +1,7 @@
 //! `melt dev run|hold|up|stop`: a whole native deployment of one spec on a private fastenv server, removed
-//! afterwards. `melt dev check` makes the refusals of a run and nothing else. `melt dev status` asks the process that
-//! holds a run of `up` or `hold`, over a socket in the run's root, whether its services are ready.
+//! afterwards. `melt dev check` makes the refusals of a run, and refuses a `TARGET_DIGEST` the spec does not pin.
+//! It does nothing else. `melt dev status` asks the process that holds a run of `up` or `hold`, over a socket in the
+//! run's root, whether its services are ready.
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`, and "A throwaway server for tests" in
 //! `crates/fastenv/docs/service-seam.md`.
@@ -14,6 +15,7 @@
 //! run in process groups of their own, so the deployment still runs when it is stopped.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -32,6 +34,7 @@ use fastenv::relay::{Declarations, Declared};
 use fastenv::throwaway::{self, Integrations, Launcher, Options, Renewal, ThrowawayServer};
 use fastenv::watcher_token::{RegisterVolumeRequest, REGISTER_VOLUME};
 use fastenv::wire_serve::{ImagesConfig, VolumesConfig};
+use melt_runtime::{Digest, ImageRef};
 use serde_json::{json, Value};
 
 use crate::deploy::{self, Spec};
@@ -60,6 +63,8 @@ const STATUS_REPLY_WAIT: Duration = Duration::from_secs(40);
 const STATUS_WAITING: usize = 16;
 /// The most of an answer that is read.
 const STATUS_REPLY_MAX: u64 = 64 * 1024;
+/// The variable `melt runbook step` sets to the digest of its run, for the command of each step.
+const TARGET_DIGEST: &str = "TARGET_DIGEST";
 /// The log of the process `melt dev up` leaves running.
 const LOG: &str = "dev.log";
 /// The stand-in root of `melt dev check`, which is given none and makes nothing. It is as short and plain as a root
@@ -363,8 +368,9 @@ struct Inputs {
 }
 
 /// Refuse, by name and in this order: host root, a spec that is not `provider: fastenv` or does not parse, a plan
-/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), a launcher without the required features, and a host
-/// without a delegated cgroup or the launcher's grant.
+/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), for `check` alone a `TARGET_DIGEST` that no service
+/// pins ([`require_pinned`]), a launcher without the required features, and a host without a delegated cgroup or the
+/// launcher's grant.
 fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     // SAFETY: getuid cannot fail.
     if unsafe { libc::getuid() } == 0 {
@@ -397,6 +403,9 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     let ccsd = dev_ccsd::check(&parsed, root, args.ccsd_policy.as_deref())
         .map_err(|e| e.to_string())?
         .is_some();
+    if let (Mode::Check, Some(target)) = (args.mode, std::env::var_os(TARGET_DIGEST)) {
+        require_pinned(&parsed, &target).map_err(|e| format!("digest: {e}"))?;
+    }
     let native_service = ["jobs", "services"].iter().any(|section| {
         draft[*section]
             .as_array()
@@ -418,6 +427,24 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
         ccsd,
         ccsd_policy: args.ccsd_policy.clone(),
     })
+}
+
+/// Refuse a spec no service of which pins `target`, the digest of a runbook run: the runbook would record that its
+/// steps passed for a digest that does not run. A job's image pins nothing here, and a value that is no digest is
+/// pinned by no service. `check` and `status` ask this only when `TARGET_DIGEST` is set.
+fn require_pinned(spec: &Spec, target: &OsStr) -> Result<(), String> {
+    let digest = target.to_str().and_then(|t| Digest::parse(t).ok());
+    let pinned = digest.is_some_and(|digest| {
+        spec.services
+            .iter()
+            .any(|s| ImageRef::parse(&s.image).is_ok_and(|image| *image.digest() == digest))
+    });
+    if pinned {
+        return Ok(());
+    }
+    Err(format!(
+        "no service of the spec pins {TARGET_DIGEST} {target:?}"
+    ))
 }
 
 /// The scheduler binds each replica's socket in the lease volume's data directory, under the root:
@@ -871,7 +898,8 @@ impl Dev {
         }
     }
 
-    /// One turn of answering `melt dev status`. It never waits for a client or for the provider.
+    /// One turn of answering `melt dev status`. It waits for no client and not for the question about the services,
+    /// which a thread asks. The token is enrolled here, on the wait loop, with no time limit.
     fn answer_status(&mut self) {
         let (Some(socket), Some(server)) = (self.status.as_mut(), self.server.as_ref()) else {
             return;
@@ -1201,7 +1229,8 @@ fn stop(root: &Path) -> ExitCode {
 
 /// `melt dev status <root>`: ask the process that holds the live run in `root` whether each unscaled service of the
 /// spec the run rendered is ready. Exit 0 only when it answers that each is. Exit 1 when one is not, naming each, when
-/// the root holds no live run, and when no whole answer comes. It makes and changes nothing. Its one line is the whole
+/// the root holds no live run, and when no whole answer comes. With `TARGET_DIGEST` set, it exits 1 before it asks
+/// unless a service of the rendered spec pins that digest. It makes and changes nothing. Its one line is the whole
 /// answer, which `melt runbook step` reports on a failure.
 fn status(root: &Path) -> ExitCode {
     let root = match absolute_root(root) {
@@ -1214,6 +1243,12 @@ fn status(root: &Path) -> ExitCode {
     if !live {
         eprintln!("dev status: no run at {}", root.display());
         return ExitCode::from(1);
+    }
+    if let Some(target) = std::env::var_os(TARGET_DIGEST) {
+        if let Err(e) = rendered_spec(&root).and_then(|spec| require_pinned(&spec, &target)) {
+            eprintln!("dev status: {}", e.replace('\n', " "));
+            return ExitCode::from(1);
+        }
     }
     match ask_holder(root.join(STATUS_SOCKET), STATUS_REPLY_WAIT) {
         Ok(answer) => {
@@ -1278,7 +1313,7 @@ struct Question {
 
 /// The status socket of a run that `up` or `hold` holds. It is in the root, which only the run's user can enter. Only
 /// the holder can ask the provider, because fastenv pins its token to one process, so `melt dev status` connects,
-/// sends nothing, and reads one line. The holder never blocks on a client or on the provider.
+/// sends nothing, and reads one line. The holder blocks on no client and on no question about the services.
 struct StatusSocket {
     listener: UnixListener,
     /// The clients of the next question.
@@ -1357,14 +1392,19 @@ fn answer(clients: &mut Vec<UnixStream>, line: &str) {
     }
 }
 
+/// The spec the run in `root` rendered, which it deploys.
+fn rendered_spec(root: &Path) -> Result<Spec, String> {
+    let path = root.join(SPEC);
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read the rendered spec {}: {e}", path.display()))?;
+    Spec::parse(&text)
+}
+
 /// Each unscaled service of the run's rendered spec that the provider does not report ready, with what it reports.
 /// It reads the spec and asks as `melt deploy status` does, with the token of the deploy that the spec names, which
 /// the server takes only from the process that holds the run.
 fn unready(root: &Path) -> Found {
-    let path = root.join(SPEC);
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read the rendered spec {}: {e}", path.display()))?;
-    let spec = Spec::parse(&text)?;
+    let spec = rendered_spec(root)?;
     // A scaled service is no service of the deploy: its replicas are the scheduler's.
     let want = native_deploy::desired(&spec).map_err(|why| why.join("; "))?;
     if want.services.is_empty() {
