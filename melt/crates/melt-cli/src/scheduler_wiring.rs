@@ -847,14 +847,16 @@ fn scheduler_refusal(spec: &crate::deploy::Spec) -> Option<crate::deploy::Report
 }
 
 /// What the binary's scheduler process hands [`run_scaled`]: the operator's fastenv socket, recorded through
-/// [`SeenIncarnations`] under the deployment's scheduler directory, and the spec's `queue_api`.
+/// [`SeenIncarnations`] under the deployment's scheduler directory, and the spec's `queue_api`. The socket is
+/// dialled again after it fails ([`melt_runtime::native_job::RereadBackend::redialing`]).
 pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, String> {
     let seen_path = crate::native_deploy::stop_request(spec).with_file_name("incarnations.json");
     if let Some(dir) = seen_path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let backend = crate::native_deploy::connect(spec)?;
+    // The loops live as long as the deployment, so a connection that fails is dialled again.
+    let backend = crate::native_deploy::connect(spec)?.redialing();
     Ok(ProductionDeps {
         backend: Arc::new(RecordingBackend {
             inner: Arc::new(backend),
@@ -2502,10 +2504,60 @@ pub(crate) mod tests {
         }
 
         fn with_stop_retry_every(every: Duration) -> OneIdleReplica {
-            let f = fixture();
             let dir = tmp("melt-sched-busy-stop");
             let dbl = Dbl::default();
             let clock = StepClock::new();
+            // The provider and the release gate are the production ones over the double.
+            let seen = Arc::new(SeenIncarnations::open(&dir.0.join("incarnations.json")).unwrap());
+            let record = Arc::new(ProviderRecord {
+                backend: Arc::new(dbl.clone()),
+                seen: Arc::clone(&seen),
+            });
+            let authority = authority_over(&dir.0, record, Arc::clone(&clock) as Arc<dyn Clock>);
+            let backend = Arc::new(RecordingBackend {
+                inner: Arc::new(dbl.clone()),
+                seen,
+            });
+            let s = OneIdleReplica::wired(dir, dbl, clock, authority, backend);
+            s.wired.launcher.set_stop_retry_every(every);
+            s
+        }
+
+        /// The same replica with every provider call over a unix socket, through the backend and the release gate
+        /// `melt deploy scheduler` builds (`production_deps`). With `redial` off the backend is the one it built
+        /// before it dialled again.
+        fn over_socket(redial: bool) -> (OneIdleReplica, SocketProvider) {
+            // A short name: a unix socket path is bounded.
+            let dir = tmp("mss");
+            let dbl = Dbl::default();
+            let (socket, token_file) = (dir.0.join("s"), dir.0.join("token"));
+            let provider = SocketProvider::serve(&socket, dbl.clone());
+            std::fs::write(&token_file, "token").unwrap();
+            let mut spec = scaled_spec(&dir.0, "    scale: {max: 2}\n");
+            let c = spec.fastenv.as_mut().expect("a native spec");
+            c.socket = socket;
+            c.token_file = token_file;
+            let mut deps = production_deps(&spec).unwrap();
+            if !redial {
+                deps.backend = Arc::new(RecordingBackend {
+                    inner: Arc::new(crate::native_deploy::connect(&spec).unwrap()),
+                    seen: Arc::clone(&deps.backend.seen),
+                });
+            }
+            let authority = deps.authority(&wire_config(native(), &dir.0)).unwrap();
+            let backend = deps.backend();
+            let s = OneIdleReplica::wired(dir, dbl, StepClock::new(), authority, backend);
+            (s, provider)
+        }
+
+        fn wired(
+            dir: Dir,
+            dbl: Dbl,
+            clock: Arc<StepClock>,
+            authority: Arc<Reservations>,
+            backend: Arc<dyn Backend>,
+        ) -> OneIdleReplica {
+            let f = fixture();
             let client = QuicControllerClient::connect(
                 f.stub.server.local_addr(),
                 "localhost",
@@ -2514,25 +2566,15 @@ pub(crate) mod tests {
                 "tenant_a",
             )
             .unwrap();
-            // The provider and the release gate are the production ones over the double.
-            let seen = Arc::new(SeenIncarnations::open(&dir.0.join("incarnations.json")).unwrap());
-            let record = Arc::new(ProviderRecord {
-                backend: Arc::new(dbl.clone()),
-                seen: Arc::clone(&seen),
-            });
             let mut wired = wire(
                 wire_config(native(), &dir.0),
-                authority_over(&dir.0, record, Arc::clone(&clock) as Arc<dyn Clock>),
-                Arc::new(RecordingBackend {
-                    inner: Arc::new(dbl.clone()),
-                    seen,
-                }),
+                authority,
+                backend,
                 client,
                 Arc::clone(&clock) as Arc<dyn Clock>,
                 None,
             )
             .unwrap();
-            wired.launcher.set_stop_retry_every(every);
             f.stub.state.lock().unwrap().pending = 1;
             let first = wired.scheduler.tick();
             assert_eq!(first.started.len(), 1, "{first:?}");
@@ -2587,6 +2629,204 @@ pub(crate) mod tests {
     }
 
     const ONE_REPLICA: &str = "replica/shop/render/1";
+
+    /// What the socket provider does with the reply to the next stop, after the double has taken the stop.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReplyFault {
+        /// The connection is closed with no reply.
+        Closed,
+        /// As `Closed`, and the provider then answers nobody until `come_back`.
+        ClosedAndAway,
+        /// A reply over the frame bound: the client reads part of it, and the rest stays on the connection.
+        Oversize,
+    }
+
+    #[derive(Default)]
+    struct SocketState {
+        next_stop_reply: Option<ReplyFault>,
+        away: bool,
+        /// The next request is read and its connection closed, with nothing done.
+        hang_up: bool,
+    }
+
+    /// The double behind a unix socket, one line asked and one answered, as the real server frames it. The client
+    /// is the real `WireBackend` over `UnixTransport`.
+    struct SocketProvider(Arc<Mutex<SocketState>>);
+
+    impl SocketProvider {
+        fn serve(socket: &Path, dbl: Dbl) -> SocketProvider {
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            let state = Arc::new(Mutex::new(SocketState::default()));
+            let shared = Arc::clone(&state);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (dbl, state) = (dbl.clone(), Arc::clone(&shared));
+                    std::thread::spawn(move || serve_connection(stream, &dbl, &state));
+                }
+            });
+            SocketProvider(state)
+        }
+        fn lose_next_stop_reply(&self, fault: ReplyFault) {
+            self.0.lock().unwrap().next_stop_reply = Some(fault);
+        }
+        fn hang_up_on_the_next_request(&self) {
+            self.0.lock().unwrap().hang_up = true;
+        }
+        fn come_back(&self) {
+            self.0.lock().unwrap().away = false;
+        }
+    }
+
+    /// One connection, until it ends. Returning closes it.
+    fn serve_connection(
+        stream: std::os::unix::net::UnixStream,
+        dbl: &Dbl,
+        state: &Mutex<SocketState>,
+    ) {
+        use std::io::{BufRead as _, Write as _};
+        let mut out = stream.try_clone().unwrap();
+        for line in std::io::BufReader::new(stream).lines() {
+            let Ok(line) = line else { return };
+            {
+                let mut s = state.lock().unwrap();
+                if s.away || std::mem::take(&mut s.hang_up) {
+                    return;
+                }
+            }
+            let mut v: Value = serde_json::from_str(&line).unwrap();
+            v.as_object_mut().unwrap().remove("token");
+            let answer = if v.get("hello").is_some() {
+                Ok(
+                    json!({"version": PROTOCOL_VERSION, "capabilities": dbl.capabilities().unwrap()}),
+                )
+            } else if v["query"] == "snapshot" {
+                let scope = serde_json::from_value(v["scope"].take()).unwrap();
+                dbl.snapshot(&scope).map(|s| json!(s))
+            } else {
+                let env: Envelope = serde_json::from_value(v).unwrap();
+                let fault = match env.body {
+                    Mutation::Stop { .. } => state.lock().unwrap().next_stop_reply.take(),
+                    _ => None,
+                };
+                let answer = dbl.submit(&env).map(|op| json!(op));
+                match fault {
+                    None => answer,
+                    Some(ReplyFault::Closed) => return,
+                    Some(ReplyFault::ClosedAndAway) => {
+                        state.lock().unwrap().away = true;
+                        return;
+                    }
+                    Some(ReplyFault::Oversize) => {
+                        let _ = writeln!(out, "{}", "x".repeat(MAX_FRAME_BYTES + 64));
+                        continue;
+                    }
+                }
+            };
+            let reply = match answer {
+                Ok(result) => json!({"ok": true, "result": result}),
+                Err(BackendError::Refused(r)) => json!({"ok": false, "error":
+                    {"kind": "refused", "message": r.to_string(), "refusal": r}}),
+                Err(e) => {
+                    json!({"ok": false, "error": {"kind": "failed", "message": e.to_string()}})
+                }
+            };
+            if writeln!(out, "{reply}").is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_reply_lost_on_the_wire_frees_the_slot_of_a_gone_replica_in_that_pass() {
+        for fault in [ReplyFault::Closed, ReplyFault::Oversize] {
+            let (mut s, provider) = OneIdleReplica::over_socket(true);
+            provider.lose_next_stop_reply(fault);
+            let r = s.pass_to_first_stop();
+            assert_eq!(r.released, [ONE_REPLICA], "{fault:?}: {r:?}");
+            assert_eq!(s.held(), 0, "{fault:?}");
+            assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_reply_lost_on_the_wire_is_followed_by_a_fresh_id_on_a_new_connection() {
+        for fault in [ReplyFault::Closed, ReplyFault::Oversize] {
+            let (mut s, provider) = OneIdleReplica::over_socket(true);
+            s.dbl.fail_stops(StopFault::StillRunning, 1);
+            provider.lose_next_stop_reply(fault);
+            let r = s.pass_to_first_stop();
+            assert!(r.released.is_empty(), "{fault:?}: {r:?}");
+            assert!(
+                r.observations.iter().any(|o| o.contains("still reports")),
+                "{fault:?}: the state was read on a new connection: {r:?}"
+            );
+            let r = s.pass();
+            assert_eq!(r.released, [ONE_REPLICA], "{fault:?}: {r:?}");
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.asked.len(), 2, "{fault:?}");
+            assert_ne!(stops.asked[0], stops.asked[1], "{fault:?}: a fresh id");
+        }
+    }
+
+    #[test]
+    fn a_provider_away_after_a_lost_stop_reply_is_dialled_again_when_it_returns() {
+        let (mut s, provider) = OneIdleReplica::over_socket(true);
+        s.dbl.fail_stops(StopFault::StillRunning, 1);
+        provider.lose_next_stop_reply(ReplyFault::ClosedAndAway);
+        s.pass_to_first_stop();
+        for _ in 0..5 {
+            let r = s.pass();
+            assert!(r.released.is_empty(), "{r:?}");
+        }
+        assert_eq!(s.held(), 1, "nothing proves it gone");
+        assert_eq!(s.state(), ReplicaState::Uncertain);
+        provider.come_back();
+        let r = s.pass();
+        assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
+        assert_eq!(s.held(), 0);
+    }
+
+    #[test]
+    fn a_read_on_a_dropped_connection_is_made_again_on_a_new_one() {
+        let (s, provider) = OneIdleReplica::over_socket(true);
+        provider.hang_up_on_the_next_request();
+        let seen = s.wired.launcher.liveness(&s.incarnation);
+        assert!(matches!(seen, Observed::Known(true)), "{seen:?}");
+    }
+
+    #[test]
+    fn defeat_run_without_the_redial_a_lost_connection_holds_the_slot() {
+        // A dropped connection answers no later read.
+        let (s, provider) = OneIdleReplica::over_socket(false);
+        provider.hang_up_on_the_next_request();
+        for _ in 0..2 {
+            let seen = s.wired.launcher.liveness(&s.incarnation);
+            assert!(matches!(seen, Observed::Unknown { .. }), "{seen:?}");
+        }
+        // A gone replica is not seen to be gone, and a running one is asked nothing more.
+        for running in [false, true] {
+            let (mut s, provider) = OneIdleReplica::over_socket(false);
+            if running {
+                s.dbl.fail_stops(StopFault::StillRunning, 1);
+            }
+            provider.lose_next_stop_reply(ReplyFault::Closed);
+            s.pass_to_first_stop();
+            for _ in 0..10 {
+                s.pass();
+            }
+            assert_eq!(s.held(), 1, "running {running}");
+            assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1, "running {running}");
+        }
+        // After a reply over the frame bound the connection is out of step: the state is not read.
+        let (mut s, provider) = OneIdleReplica::over_socket(false);
+        provider.lose_next_stop_reply(ReplyFault::Oversize);
+        let r = s.pass_to_first_stop();
+        assert!(r.released.is_empty(), "{r:?}");
+        assert!(
+            r.observations.iter().any(|o| o.contains("was not read")),
+            "{r:?}"
+        );
+    }
 
     // ---- a stop that gets no answer (feature melt-replica-stop-unknown-answer-retry) -----------------------
 
