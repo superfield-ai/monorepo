@@ -352,6 +352,7 @@ impl FakeProc {
             proc_dir: self.dir.path().to_path_buf(),
             uid,
             own: 1,
+            only: None,
         };
         let mut findings = Findings::new("scan");
         let made = SystemTime::now() - Duration::from_secs(secrets_age);
@@ -426,6 +427,7 @@ fn with_no_time_for_the_secrets_every_unreadable_environment_fails() {
         proc_dir: proc.dir.path().to_path_buf(),
         uid: proc.uid,
         own: 1,
+        only: None,
     };
     let mut findings = Findings::new("scan");
     check_processes(&processes, &matcher(SECRET), None, &mut findings);
@@ -454,6 +456,7 @@ fn a_check_that_does_not_read_this_process_fails() {
         proc_dir: PathBuf::from("/nonexistent-proc"),
         uid: proc.uid,
         own: 1,
+        only: None,
     };
     let mut findings = Findings::new("scan");
     check_processes(&gone, &matcher(SECRET), None, &mut findings);
@@ -481,6 +484,7 @@ fn run_scan(proc: &FakeProc, run: &Scan) -> Report {
         proc_dir: proc.dir.path().to_path_buf(),
         uid: proc.uid,
         own: 1,
+        only: None,
     };
     scan(run, &processes).unwrap()
 }

@@ -3,11 +3,16 @@
 //!
 //! Every run of the binary is checked first: neither stream holds a secret value in any form. A failed assertion
 //! prints a stream only after that check, so no message of this file holds a value either.
+//!
+//! The tests run in parallel and start processes of their own. So each scan is narrowed to its own processes, but the
+//! one that asks for a real scan with [`Root::scan_command`].
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -16,6 +21,9 @@ use sha2::{Digest, Sha256};
 
 /// The variable that empties the value list of a debug build of `melt dev scan`.
 const HOOK: &str = "MELT_DEV_SCAN_TEST_EMPTY_VALUES";
+
+/// The variable that narrows the processes a debug build of `melt dev scan` reads.
+const PROCESSES_HOOK: &str = "MELT_DEV_SCAN_TEST_PROCESSES";
 
 /// A runtime root of one test with a `secrets` directory in it, removed when dropped.
 struct Root(PathBuf);
@@ -47,18 +55,37 @@ impl Root {
         value
     }
 
-    fn scan(&self, secrets: &[&str]) -> Run {
-        self.scan_with(secrets, &[])
-    }
-
-    fn scan_with(&self, secrets: &[&str], env: &[(&str, &str)]) -> Run {
+    /// `melt dev scan` of this root as a caller runs it: a real scan, which reads every process of the user.
+    fn scan_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
         command
             .args(["dev", "scan", "--root"])
             .arg(&self.0)
             .arg("--secrets")
             .arg(self.path("secrets"))
-            .envs(env.iter().copied());
+            .env_remove(PROCESSES_HOOK);
+        command
+    }
+
+    /// [`Root::scan_command`] narrowed to the scan itself, this test process and `children`, so that it never reads
+    /// the process of another test.
+    fn narrowed_scan_command(&self, children: &[&Held]) -> Command {
+        let ids: Vec<String> = std::iter::once(std::process::id())
+            .chain(children.iter().map(|child| child.0.id()))
+            .map(|id| id.to_string())
+            .collect();
+        let mut command = self.scan_command();
+        command.env(PROCESSES_HOOK, ids.join(","));
+        command
+    }
+
+    fn scan(&self, secrets: &[&str]) -> Run {
+        self.scan_with(secrets, &[])
+    }
+
+    fn scan_with(&self, secrets: &[&str], env: &[(&str, &str)]) -> Run {
+        let mut command = self.narrowed_scan_command(&[]);
+        command.envs(env.iter().copied());
         Run::of(command, secrets)
     }
 
@@ -239,15 +266,33 @@ fn a_file_named_after_a_value_is_reported_with_the_value_blanked() {
 struct Held(Child);
 
 impl Held {
+    /// Start `command` and wait until the child shows its own argv and no empty environment. `spawn` can return while
+    /// the child still shows the memory of this process, or none yet.
     fn spawn(command: &mut Command) -> Held {
-        Held(
+        let argv: Vec<u8> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .flat_map(|arg| arg.as_bytes().iter().copied().chain([0]))
+            .collect();
+        let held = Held(
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
-        )
+        );
+        let process = PathBuf::from(format!("/proc/{}", held.0.id()));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while fs::read(process.join("cmdline")).unwrap() != argv
+            || fs::read(process.join("environ")).is_ok_and(|environ| environ.is_empty())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the child did not start its program"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        held
     }
 }
 
@@ -269,7 +314,10 @@ fn a_process_with_a_value_in_argv_or_environment_is_named_by_pid_and_part() {
         &format!("--token={secret}"),
     ]));
     let in_environment = Held::spawn(Command::new("sleep").arg("600").env("DEV_TOKEN", &secret));
-    let run = root.scan(&[&secret]);
+    let run = Run::of(
+        root.narrowed_scan_command(&[&in_argv, &in_environment]),
+        &[&secret],
+    );
     run.expect(1);
     let (a, e) = (in_argv.0.id(), in_environment.0.id());
     let held = [
@@ -286,6 +334,95 @@ fn a_process_with_a_value_in_argv_or_environment_is_named_by_pid_and_part() {
     assert_eq!(hits, held, "{}", run.stderr);
     drop((in_argv, in_environment));
     root.scan(&[&secret]).expect(0);
+}
+
+/// A process whose environment its own user may not read: Linux makes a process non-dumpable when it runs a program
+/// the user may not read. The program is a copy of `sleep` in `dir`, which must be outside the scanned root. `cp`
+/// writes it, so that no child of another test inherits a write descriptor and makes it "Text file busy".
+fn unreadable_process(dir: &Root) -> Held {
+    let program = dir.path("sleep");
+    let copied = Command::new("cp")
+        .arg("/bin/sleep")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    set_mode(&program, 0o111);
+    let held = Held::spawn(Command::new(&program).arg("600"));
+    let read = fs::read(format!("/proc/{}/environ", held.0.id()));
+    assert_eq!(
+        read.map(|_| ()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "this test needs a user the kernel binds, never root"
+    );
+    held
+}
+
+#[test]
+fn a_narrowed_scan_passes_beside_an_unreadable_process_outside_its_set() {
+    let (root, programs) = (Root::new("outside"), Root::new("outside-program"));
+    let secret = root.secret("token");
+    // Made after the secrets, so no scan that reads it can pass it over as an older process.
+    let _outside = unreadable_process(&programs);
+    let run = root.scan(&[&secret]);
+    run.expect(0);
+    assert!(
+        run.stderr.lines().any(|l| l.starts_with(
+            "melt dev scan: NARROWED by the test hook MELT_DEV_SCAN_TEST_PROCESSES: "
+        )),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.says(
+            "melt dev scan: 1 secret values, 0 hits, 0 cannot be checked, 0 older processes passed over unchecked"
+        ),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_scan_fails_naming_an_unreadable_process_it_reads_that_was_made_after_the_secrets() {
+    let (root, programs) = (Root::new("inside"), Root::new("inside-program"));
+    let secret = root.secret("token");
+    let holder = unreadable_process(&programs);
+    let line = format!(
+        "melt dev scan: the environ of process {} cannot be checked: ",
+        holder.0.id()
+    );
+    // A real scan, and one narrowed to a set that holds the process.
+    for (command, narrowed) in [
+        (root.scan_command(), false),
+        (root.narrowed_scan_command(&[&holder]), true),
+    ] {
+        let run = Run::of(command, &[&secret]);
+        run.expect(1);
+        assert!(
+            run.stderr.lines().any(|l| l.starts_with(&line)),
+            "{line}:\n{}",
+            run.stderr
+        );
+        assert_eq!(run.stderr.contains("NARROWED"), narrowed, "{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_process_list_that_does_not_parse_refuses_the_scan() {
+    let root = Root::new("list");
+    let secret = root.secret("token");
+    for list in ["", "all", "1,", "1, 2", "-1"] {
+        let mut command = root.scan_command();
+        command.env(PROCESSES_HOOK, list);
+        let run = Run::of(command, &[&secret]);
+        run.expect(2);
+        assert_eq!(
+            run.stderr, "error: MELT_DEV_SCAN_TEST_PROCESSES: not a list of process ids\n",
+            "{list:?}"
+        );
+    }
+    // The refusal came before the scan, which planted nothing.
+    assert_eq!(root.names(), ["secrets"]);
 }
 
 #[test]
@@ -330,12 +467,8 @@ fn the_secrets_and_the_default_kept_directories_hold_values_and_the_record_does_
     assert_eq!(run.hits().len(), 2, "{}", run.stderr);
 
     // `--keep` leaves out what the caller names, besides.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut command = root.narrowed_scan_command(&[]);
     command
-        .args(["dev", "scan", "--root"])
-        .arg(&root.0)
-        .arg("--secrets")
-        .arg(root.path("secrets"))
         .arg("--keep")
         .arg(root.path("native/other.files"))
         .arg("--keep")
