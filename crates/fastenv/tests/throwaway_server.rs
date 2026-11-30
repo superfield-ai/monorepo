@@ -11,6 +11,9 @@
 //! The live tests of the controllers record (feature `melt-dev-run`) register a volume for a recorded controller
 //! and are refused for an unrecorded one, and keep a command's short token fresh until it ends. Where this host
 //! cannot start a server they print `not run:`. With `FASTENV_HOST_GRANT=1` they fail instead.
+//!
+//! CCSD's watcher (feature `melt-dev-ccsd-setup`). An integrations file without `watchers` parses as before, which runs
+//! everywhere. The live test issues a watcher token for a recorded watcher and is refused for an unrecorded one.
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -26,8 +29,11 @@ use fastenv::socket_grant::{Grant, GRANT_EXPIRED, NOT_ENROLLED};
 use fastenv::throwaway::{
     has_interpreter, resolve_launcher, Integrations, Launcher, Options, Refusal, ThrowawayServer,
 };
-use fastenv::watcher_token::{RegisterVolumeRequest, CONTROLLER_NOT_RECORDED, REGISTER_VOLUME};
-use fastenv::wire_serve::{ControllerGrant, VolumesConfig};
+use fastenv::watcher_token::{
+    IssueRequest, RegisterVolumeRequest, CONTROLLER_NOT_RECORDED, NO_RECEIPT_ISSUER,
+    REGISTER_VOLUME, WATCHER_NOT_RECORDED,
+};
+use fastenv::wire_serve::{CcsdConfig, ControllerGrant, VolumesConfig};
 
 fn scratch(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -296,6 +302,114 @@ fn throwaway_registers_a_volume_for_a_recorded_controller_and_refuses_an_unrecor
             .exists(),
         "a refused registration makes nothing"
     );
+}
+
+// ---- CCSD's watcher ------------------------------------------------------------------------------
+
+/// A `ccsd` record whose receipt key is a point of the curve, the generator, and whose one watcher is `ccsd`.
+fn ccsd_record() -> CcsdConfig {
+    CcsdConfig {
+        issuer_id: "07".repeat(16),
+        key_epoch: 1,
+        audience: "fastenv-test".into(),
+        domain: "test".into(),
+        public_key: "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
+                     4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+            .into(),
+        policy_epoch: 1,
+        slots: Vec::new(),
+        resources: Vec::new(),
+        prepare_ttl_ms: 60_000,
+        watchers: vec!["ccsd".into()],
+    }
+}
+
+#[test]
+fn throwaway_integrations_without_watchers_parse_to_the_same_value_as_before() {
+    let dir = scratch("integrations");
+    let file = dir.join("integrations.json");
+    // An integrations file written before the server took a watcher record.
+    std::fs::write(
+        &file,
+        r#"{"volumes":{"dir":"/srv/volumes"},"worker_max":{"worker":2},
+            "controllers":{"deployer":{"ops":["create"]}}}"#,
+    )
+    .unwrap();
+    let read = Integrations::read(&file).expect("a file without watchers parses");
+    assert_eq!(
+        read,
+        Integrations {
+            volumes: Some(VolumesConfig {
+                dir: PathBuf::from("/srv/volumes"),
+            }),
+            worker_max: [("worker".to_owned(), 2)].into_iter().collect(),
+            controllers: [(
+                "deployer".to_owned(),
+                ControllerGrant {
+                    ops: ["create".to_owned()].into_iter().collect(),
+                    ..ControllerGrant::default()
+                }
+            )]
+            .into_iter()
+            .collect(),
+            ..Integrations::default()
+        }
+    );
+    assert_eq!(read.ccsd, None);
+    // With the operator file's `ccsd` section, the file names the watchers.
+    std::fs::write(
+        &file,
+        format!(
+            r#"{{"ccsd":{{"issuer_id":"{}","key_epoch":1,"audience":"fastenv-test","domain":"test",
+                "public_key":"{}","policy_epoch":1,"prepare_ttl_ms":60000,"watchers":["ccsd"]}}}}"#,
+            ccsd_record().issuer_id,
+            ccsd_record().public_key
+        ),
+    )
+    .unwrap();
+    let read = Integrations::read(&file).expect("a file with watchers parses");
+    assert_eq!(read.ccsd, Some(ccsd_record()));
+}
+
+#[test]
+fn throwaway_issues_a_watcher_token_for_a_recorded_watcher_and_refuses_an_unrecorded_principal() {
+    let integrations = Integrations {
+        ccsd: Some(ccsd_record()),
+        ..Integrations::default()
+    };
+    let Some(server) = live("throwaway_issues_a_watcher_token", integrations) else {
+        return;
+    };
+    let request = |principal: &str| IssueRequest {
+        principal: principal.into(),
+        pid: std::process::id(),
+        ops: vec![
+            "attest".into(),
+            "attest_snapshot".into(),
+            "present_receipt".into(),
+        ],
+        ttl_secs: None,
+    };
+    let refused = server
+        .issue_watcher_token(&request("stranger"))
+        .expect_err("an unrecorded principal is refused");
+    assert_eq!(refused.field, "principal", "{refused}");
+    assert_eq!(refused.reason, WATCHER_NOT_RECORDED, "{refused}");
+    let issued = server
+        .issue_watcher_token(&request("ccsd"))
+        .expect("a recorded watcher gets its token");
+    assert!(!issued.token_id.is_empty());
+    assert!(issued.token.expose().starts_with("fgt1."));
+    drop(server);
+
+    // A server with no `ccsd` record issues nothing.
+    let Some(server) = live("throwaway_issues_a_watcher_token", Integrations::default()) else {
+        return;
+    };
+    let refused = server
+        .issue_watcher_token(&request("ccsd"))
+        .expect_err("no receipt issuer");
+    assert_eq!(refused.reason, NO_RECEIPT_ISSUER, "{refused}");
 }
 
 /// The lifetime of the renewed tokens of the test below.

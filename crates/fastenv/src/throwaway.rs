@@ -50,6 +50,10 @@
 //! controller [`Integrations::controllers`] records, with that record's ceilings, and refuses any other
 //! principal by name.
 //!
+//! CCSD's watcher. With [`Integrations::ccsd`], the server enrolls CCSD's receipt issuer as the operator file's
+//! `ccsd` section does, and [`ThrowawayServer::issue_watcher_token`] is `fastenv issue-watcher-token` in process: it
+//! issues a watcher token, bound to one process, to a principal that section records among its `watchers`.
+//!
 //! A consumer crate uses it from its tests with `fastenv` as a dev-dependency at the same pinned tag as
 //! its Melt crates. Evidence tier: whatever the run reached; the helper itself proves nothing.
 
@@ -74,9 +78,10 @@ use crate::journal::FaultHook;
 use crate::launcher::barrier::HoldLauncher;
 use crate::launcher::ns_hold::NsHold;
 use crate::socket_grant::{Enrollment, Grant, Peer};
-use crate::watcher_token::{Record, RegisterVolumeRequest, Registered};
+use crate::watcher_token::{IssueRequest, IssuedToken, Record, RegisterVolumeRequest, Registered};
 use crate::wire_serve::{
-    CgroupPlacement, ControllerGrant, HostBind, ImagesConfig, OperatorConfig, VolumesConfig,
+    CcsdConfig, CgroupPlacement, ControllerGrant, HostBind, ImagesConfig, OperatorConfig,
+    VolumesConfig,
 };
 use crate::wire_server::{RecoveryView, Server};
 
@@ -204,6 +209,11 @@ pub struct Integrations {
     /// Absent: no principal is recorded, and every registration is refused.
     #[serde(default)]
     pub controllers: BTreeMap<String, ControllerGrant>,
+    /// CCSD's enrolled receipt issuer and the record of its watcher principals, as the operator file's `ccsd`
+    /// section. Absent: no `ccsd-proxy` job is served, no principal is a recorded watcher, and no watcher token is
+    /// issued.
+    #[serde(default)]
+    pub ccsd: Option<CcsdConfig>,
 }
 
 impl Integrations {
@@ -985,6 +995,19 @@ impl ThrowawayServer {
         crate::watcher_token::register_volume(&self.server(), &record, req)
     }
 
+    /// Issue a watcher token on the server's live authority, as `fastenv issue-watcher-token` does
+    /// ([`crate::watcher_token::issue`]): for a principal [`Integrations::ccsd`] records among its `watchers`, bound
+    /// to the process `req.pid`. An unrecorded principal is refused `watcher-not-recorded`, and a server with no
+    /// `ccsd` record `no-receipt-issuer`.
+    pub fn issue_watcher_token(
+        &self,
+        req: &IssueRequest,
+    ) -> Result<IssuedToken, crate::backend::Refusal> {
+        let ccsd = self.opts.integrations.ccsd.as_ref();
+        let watchers = ccsd.map(CcsdConfig::watchers).unwrap_or_default();
+        crate::watcher_token::issue(&self.server(), &watchers, req)
+    }
+
     /// Start `cmd` as the host controller `principal`. The command is held behind `/bin/sh` until its
     /// process is enrolled and its token is written to `token_file` (mode 0600). `sh` then execs the
     /// command in place, so the enrolled pid is the command's own. Stdin is null; stdout and stderr are
@@ -1105,7 +1128,7 @@ fn operator_config(integrations: &Integrations, root: &Path, launcher: &Path) ->
         volumes: integrations.volumes.clone(),
         worker_max: integrations.worker_max.clone(),
         relay: integrations.relay.clone(),
-        ccsd: None,
+        ccsd: integrations.ccsd.clone(),
         capture: None,
         controllers: integrations.controllers.clone(),
         cgroup_root: None,
@@ -1414,6 +1437,7 @@ mod tests {
                 relay: None,
                 profile_evidence: Some(PathBuf::from("/srv/run.native.json")),
                 controllers: BTreeMap::new(),
+                ccsd: None,
             }
         );
         assert_eq!(

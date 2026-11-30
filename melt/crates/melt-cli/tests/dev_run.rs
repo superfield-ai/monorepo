@@ -99,10 +99,27 @@ fn plan_volumes_have_the_owner_scope_and_sharing_their_mounts_need() {
     .collect();
     assert_eq!(rows, expected);
     assert_eq!(plan.volumes.len(), expected.len(), "each volume once");
+    // A workload mounts its database broker volume, so the deploy's grant names it.
+    assert!(plan.grant.mounts.contains("api-broker") && plan.grant.mounts.contains("job-broker"));
     assert_eq!(
         plan.controllers[scheduler].volume_prefixes,
         ["scratch", "lease"]
     );
+}
+
+/// `melt deploy` reads a `scram_verifier` job's prepared record before it binds the job's CCSD session, so the deploy
+/// principal's grant holds `attest`. No other grant does, and a spec with no such job grants it to nobody.
+#[test]
+fn plan_a_scram_verifier_job_grants_attest_to_the_deploy_principal_alone() {
+    let mut spec = typical();
+    spec["jobs"][0]["scram_verifier"] = json!({"ccsd_socket": "/srv/run/ccsd.sock",
+        "path": "/melt/db/postgres", "destination": "127.0.0.1:6543"});
+    let plan = dev_plan::plan(&spec, &typical_relay()).expect("a plan");
+    let (deploy, scheduler) = (dev_plan::DEPLOY_PRINCIPAL, dev_plan::SCHEDULER_PRINCIPAL);
+    assert!(plan.grant.ops.contains("attest"));
+    assert!(plan.controllers[deploy].grant().ops.contains("attest"));
+    assert!(!plan.controllers[scheduler].grant().ops.contains("attest"));
+    assert!(!dev_plan::grant_for_spec(&typical()).ops.contains("attest"));
 }
 
 #[test]
@@ -484,6 +501,70 @@ fn refused_an_up_root_that_is_a_symlink_or_climbs() {
         assert!(entries(&target).is_empty(), "{root} wrote through the link");
         assert!(!home.0.join("absent").exists(), "{root} made a directory");
         assert!(spec.is_file(), "{root} removed the directory above");
+    }
+}
+
+/// The CCSD stage refuses before anything exists, before the launcher is asked for anything: a `--ccsd-policy` file of
+/// another mode than `development`, and a CCSD socket outside the run's root.
+#[test]
+fn refused_a_team_ccsd_policy_and_a_ccsd_socket_outside_the_root() {
+    let home = Dir::new("mdr");
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let policy = home.write(
+        "team-policy.json",
+        include_str!("fixtures/dev_ccsd/team-policy.json"),
+    );
+    // The typical profile with a scram_verifier job whose CCSD socket is where `socket` says.
+    let with_ccsd = |socket: &str| {
+        swap(
+            TYPICAL,
+            "    run_once: true\n",
+            &format!("    run_once: true\n    scram_verifier: {{ccsd_socket: '{socket}', path: /melt/db/postgres, destination: '127.0.0.1:6543'}}\n"),
+        )
+    };
+    // It lacks every feature, so a refusal of the CCSD stage is made before the launcher's.
+    let launcher = scripted_launcher(&home.0, "none");
+    for (spec, policy, why) in [
+        (
+            TYPICAL.to_owned(),
+            Some(&policy),
+            "error: ccsd policy: mode \"team\" is refused; a dev run applies only a development policy (ccsd ADR 0012)\n",
+        ),
+        (
+            with_ccsd("/srv/outside/ccsd.sock"),
+            None,
+            "error: ccsd: the CCSD socket /srv/outside/ccsd.sock is not under the dev run's root ",
+        ),
+    ] {
+        let spec = home.write("spec.yaml", &spec);
+        let up_root = home.0.join("up-root");
+        for mode in ["run", "hold", "up"] {
+            let mut cmd = melt();
+            cmd.args(["dev", mode])
+                .arg(&spec)
+                .arg("--relay")
+                .arg(&relay)
+                .env("HOME", &home.0)
+                .env("FASTENV_THROWAWAY_NS", &launcher);
+            if let Some(policy) = policy {
+                cmd.arg("--ccsd-policy").arg(policy);
+            }
+            match mode {
+                "run" => {
+                    cmd.args(["--", "true"]);
+                }
+                "up" => {
+                    cmd.arg("--root").arg(&up_root);
+                }
+                _ => {}
+            }
+            let ran = bounded(&mut cmd, Duration::from_secs(60));
+            assert_eq!(ran.status.code(), Some(2), "{mode}: {ran:?}");
+            assert!(ran.stderr.contains(why), "{mode}: {why}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "{mode}: {ran:?}");
+            assert!(entries(&home.0.join("tmp")).is_empty(), "{mode}: {ran:?}");
+            assert!(!up_root.exists(), "{mode} made the root");
+        }
     }
 }
 
@@ -980,6 +1061,16 @@ fn main() {
             serve(8080);
         }
         "worker" => std::thread::sleep(Duration::from_secs(1 << 30)),
+        // The live CCSD run: initdb gets CCSD's verifier of the admin password, and the api the rotated role's broker.
+        "ccsd-initdb" => {
+            let verifier = std::env::var("MELT_PG_ADMIN_VERIFIER").expect("the verifier");
+            assert!(verifier.starts_with("SCRAM-SHA-256$"));
+            std::fs::write(DATA, "16").expect("write the volume");
+        }
+        "ccsd-api" => {
+            assert_eq!(std::env::var("MELT_DB_USER").as_deref(), Ok("app_rw"));
+            serve(8080);
+        }
         // The check on the host: the api answers through the relay, then exit with the code asked for.
         "check" => {
             let port: u16 = args[2].parse().expect("a port");
@@ -1405,4 +1496,307 @@ fn live_up_returns_with_the_deployment_up_and_stop_removes_it() {
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(pgrep(&root), "", "processes name the root");
     assert!(!app.api_answers(), "the api still answers after the stop");
+}
+
+// ---- the live run with CCSD ---------------------------------------------------------------------
+
+/// A spec whose `initdb` gets CCSD's verifier of the admin password and whose api reaches Postgres through the broker
+/// of a rotated role. `@PG@` is the port of the database server, which is outside the spec: `melt deploy` provisions a
+/// `pg_rotation` entry before it starts any workload, so that server runs before the run.
+const CCSD_APP: &str = r#"release: ccsd-1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: ccsddev}
+runtime: {root: "@ROOT@/melt", cgroup: /sys/fs/cgroup/melt}
+jobs:
+  - name: initdb
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app/app, ccsd-initdb]
+    profile: native-service
+    volumes: {pgdata: /var/lib/postgresql/data}
+    run_once: true
+    scram_verifier: {ccsd_socket: "@ROOT@/ccsd.sock", path: /melt/db/postgres, destination: "127.0.0.1:@PG@"}
+    timeout_secs: 120
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 500, disk_mb: 256}
+services:
+  - name: api
+    image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
+    entrypoint: [/app/app, ccsd-api]
+    profile: native-service
+    database: {role: app_rw, name: app, endpoint: "@ROOT@/volumes/data/pg-app", socket: 6571, volume: pg-app}
+    health: {kind: http, port: 8080, path: /healthz}
+    after: [initdb]
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}
+pg_rotation:
+  - role: app_rw
+    database: app
+    broker: {endpoint: "@ROOT@/volumes/data/pg-app", socket: 6571}
+    admin: {role: postgres, endpoint: "@ROOT@/pg-admin", socket: 6572}
+    ccsd_socket: "@ROOT@/ccsd.sock"
+    upstream: "127.0.0.1:@PG@"
+"#;
+
+const CCSD_RELAY: &str = r#"[{"name": "api-health", "class": "health",
+    "to": {"kind": "job_port", "port": 8080}, "slots": 8, "max_buffer_bytes": 65536,
+    "health_paths": ["/healthz"]}]"#;
+
+/// The directory of `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built into the target directory of the `melt` under test,
+/// beside it.
+fn ccsd_bins() -> PathBuf {
+    let bins = Path::new(env!("CARGO_BIN_EXE_melt"))
+        .parent()
+        .expect("the directory of melt");
+    let target = bins.parent().expect("a target directory");
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "-q", "-p", "ccsd-core", "--bins", "--target-dir"])
+        .arg(target)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run cargo build for the ccsd programs");
+    assert!(status.success(), "cargo build -p ccsd-core --bins failed");
+    target.join("debug")
+}
+
+/// Every live `ccsd` or `ccsd-pg-broker` whose arguments name a path under `root`, by program name.
+fn ccsd_processes(root: &Path) -> Vec<String> {
+    let under = format!("{}/", root.display());
+    let mut found: Vec<String> = entries(Path::new("/proc"))
+        .into_iter()
+        .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+        .filter_map(|raw| {
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            let program = line.split('\0').next()?.rsplit('/').next()?.to_owned();
+            (["ccsd", "ccsd-pg-broker"].contains(&program.as_str()) && line.contains(&under))
+                .then_some(program)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A relay in front of the test Postgres, at the address the spec names as its database. Before it passes the first
+/// connection, the admin broker's, it gives the admin role CCSD's verifier of the run's admin password, as `initdb`
+/// would give a server of the run. Returns its port.
+fn postgres_with_the_runs_admin(pg: &melt_runtime::testpg::TestPg, root: &Path) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server, socket) = (pg.port, root.join("ccsd.sock"));
+    let superuser = melt_pg::ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: server,
+        user: "postgres".into(),
+        password: melt_core::Redacted::new(pg.password.clone()),
+        database: "postgres".into(),
+        timeout: Some(Duration::from_secs(60)),
+        statement_timeout: None,
+    };
+    std::thread::spawn(move || {
+        let mut given = false;
+        for client in listener.incoming() {
+            let Ok(client) = client else { continue };
+            if !given {
+                let (verifier, _) =
+                    melt_cred::ccsd::CcsdClient::connect(&socket, Duration::from_secs(30))
+                        .and_then(|mut c| c.scram_verifier_release("/melt/db/postgres"))
+                        .expect("CCSD's verifier of the admin password");
+                melt_pg::Connection::connect(&superuser)
+                    .and_then(|mut c| {
+                        c.batch_execute(&format!("alter role postgres password '{}'", *verifier))
+                            .map(|_| ())
+                    })
+                    .expect("give the admin role the verifier");
+                given = true;
+            }
+            let upstream = std::net::TcpStream::connect(("127.0.0.1", server)).unwrap();
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), upstream.try_clone().unwrap()),
+                (upstream, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    port
+}
+
+/// [`CCSD_APP`] with a real image of [`APP`] and its relay file, in `dir`.
+fn ccsd_app(dir: &Dir, pg: u16) -> (PathBuf, PathBuf) {
+    let binary = static_binary(&dir.0, "app", APP);
+    let layout = dir.0.join("layout-app");
+    let placeholder = "image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1\n";
+    let text = CCSD_APP.replace("@PG@", &pg.to_string());
+    let draft = swap(
+        &text,
+        placeholder,
+        &format!("{placeholder}    layout: {}\n", layout.display()),
+    );
+    let draft = swap(
+        &swap(&draft, "@ROOT@", "/srv/run"),
+        "deployment: ccsddev}",
+        "deployment: ccsddev, registry: 'http://127.0.0.1:1'}",
+    );
+    let draft = dir.write("draft.yaml", &draft);
+    let built = bounded(
+        melt()
+            .args(["image", "build", "--binary"])
+            .arg(&binary)
+            .arg("--out")
+            .arg(&layout)
+            .arg("--points-from")
+            .arg(&draft)
+            .args(["--repository", "registry.example/app"]),
+        Duration::from_secs(300),
+    );
+    assert!(built.status.success(), "{built:?}");
+    let image = format!(
+        "image: registry.example/app:1@{}\n    layout: {}\n",
+        after(&built.stdout, "digest: "),
+        layout.display()
+    );
+    let spec = dir.write("ccsd-app.yaml", &swap(&text, placeholder, &image));
+    (spec, dir.write("ccsd-relay.json", CCSD_RELAY))
+}
+
+#[test]
+fn live_ccsd_up_and_stop() {
+    if !live() {
+        return;
+    }
+    let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let bins = ccsd_bins();
+    let path = std::env::join_paths(std::iter::once(bins).chain(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    )))
+    .unwrap();
+    let pg = melt_runtime::testpg::start();
+    pg.psql("create database app").unwrap();
+    let dir = Dir::new("mdc");
+    let runs = Dir::new("mdu");
+    // Named as a dev run's root, so `melt dev check-clean` finds what it leaves even after it is gone.
+    let root = runs.0.join("melt-dev-ccsd");
+    let database = postgres_with_the_runs_admin(&pg, &root);
+    let (spec, relay) = ccsd_app(&dir, database);
+    let dev_up = |root: &Path| {
+        let mut cmd = melt();
+        cmd.args(["dev", "up"])
+            .arg(&spec)
+            .arg("--root")
+            .arg(root)
+            .arg("--relay")
+            .arg(&relay)
+            .env("PATH", &path);
+        cmd
+    };
+    let up = bounded(&mut dev_up(&root), LIVE_BOUND);
+    println!("{}", up.stderr);
+    let running = ccsd_processes(&root);
+    let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
+    let ccsd_log = std::fs::read_to_string(root.join("ccsd/ccsd.log")).unwrap_or_default();
+    // The lines of `melt dev check-clean` that name something under the runs' directory.
+    let left_under_runs = || {
+        let ran = bounded(
+            melt().args(["dev", "check-clean", "--base"]).arg(&runs.0),
+            LIVE_BOUND,
+        );
+        let under = format!("{}/", runs.0.display());
+        ran.stderr
+            .lines()
+            .filter(|l| l.contains(&under))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let held_up = left_under_runs();
+    // Held open, so the log of the teardown is read after the root is removed.
+    let mut dev_log = std::fs::File::open(root.join("dev.log")).ok();
+    let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
+    println!("{}", stopped.stderr);
+    let mut held = String::new();
+    if let Some(file) = dev_log.as_mut() {
+        file.read_to_string(&mut held).unwrap();
+    }
+    println!("{held}");
+    assert_eq!(up.status.code(), Some(0), "{up:?}");
+    assert_eq!(up.stdout, format!("{}\n", root.display()));
+    assert!(
+        ccsd_log.contains("--fastenv: adopted the new watcher token"),
+        "{ccsd_log}"
+    );
+    let order = [
+        "dev: started ccsd (pid ",
+        "dev: applied policy epoch 1, sha256 ",
+        "dev: started the admin broker ",
+        "dev: ccsd adopted its watcher token",
+        "dev: ccsd ready store_id=",
+        "dev: deploying ",
+        "dev: pg_rotation app_rw: provisioned rotation admin app_rw_rotadm",
+        "dev: job initdb: ran to exit 0",
+        "dev: api: healthy",
+    ]
+    .map(|start| line_at(&log, start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{log}");
+    // ccsd, the admin broker and the rotation broker.
+    assert_eq!(running, ["ccsd", "ccsd-pg-broker", "ccsd-pg-broker"]);
+    // While the run holds, the check names its root, its processes and the CCSD sockets.
+    for what in [
+        "leftover runtime root ",
+        " names the run root ",
+        "/ccsd.sock",
+    ] {
+        assert!(
+            held_up.iter().any(|l| l.contains(what)),
+            "{what}: {held_up:?}"
+        );
+    }
+    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(pgrep(&root), "", "processes name the root");
+    // The stage went after the deployment stopped and before the server, and ccsd closed its store.
+    let order = [
+        "dev: tearing down",
+        "dev: no process of the spec runs",
+        "dev: stopped the admin broker ",
+        "dev: stopped ccsd (pid ",
+        // `<root>/ccsd`, then the server.
+        "dev: removed ",
+        "dev: stopped the fastenv server",
+    ]
+    .map(|start| line_at(&held[held.find("dev: tearing down").unwrap_or(0)..], start));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{held}");
+    assert!(held.contains("its store closed cleanly"), "{held}");
+    assert!(!held.contains("is still alive"), "{held}");
+    assert_eq!(left_under_runs(), Vec::<String>::new());
+
+    // A `--ccsd-policy` file reaches the supervisor, and a stage that fails tears the run down. This one raises the
+    // epoch, which a dev run does not take.
+    let root = runs.0.join("melt-dev-again");
+    let policy = dir.write(
+        "epoch-two.json",
+        r#"{"store_id": "STORE_ID", "policy_epoch": 2, "roster_epoch": 1, "rules": [
+            {"id": "r", "kind": "allow", "actions": ["rotate"], "uids": [1], "paths": ["/p"], "tiers": [1]}]}"#,
+    );
+    let failed = bounded(dev_up(&root).arg("--ccsd-policy").arg(&policy), LIVE_BOUND);
+    println!("{}", failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let order = [
+        "dev: started ccsd (pid ",
+        "dev: stopped ccsd (pid ",
+        "dev: error: policy apply: ccsd-ctl did not apply policy epoch 1: applied policy epoch 2,",
+        "dev: tearing down",
+        "dev: stopped the fastenv server",
+        "dev: removed ",
+    ];
+    for start in order {
+        assert!(
+            failed.stderr.lines().any(|l| l.starts_with(start)),
+            "no line starts {start:?}: {failed:?}"
+        );
+    }
+    assert!(!failed.stderr.contains("dev: deploying "), "{failed:?}");
+    assert!(!root.exists(), "{} remains", root.display());
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
+    assert_eq!(left_under_runs(), Vec::<String>::new());
 }
