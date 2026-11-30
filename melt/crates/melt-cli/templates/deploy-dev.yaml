@@ -1,0 +1,26 @@
+# The dev run of __NAME__: `melt dev up deploy/dev.yaml --root <dir> --relay deploy/dev.relay.json`.
+# runbooks/deployment-dev.yaml runs it. docs/deploy.md, "A dev deployment", is the operator's part.
+# melt dev fills in the run root and fastenv's socket, token file and node registry.
+# It has no database and no CCSD path, because a dev run starts no CCSD.
+#
+# Replace the 64-zero digest with the digest `melt image build` prints before the first run.
+release: __NAME__-dev-1
+provider: fastenv
+tier: grant
+fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: "__NAME__"}
+runtime:
+  root: "@ROOT@/melt"
+  cgroup: /sys/fs/cgroup/melt
+services:
+  - name: server
+    image: registry.example/__NAME__-server:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    layout: /var/tmp/melt-dev/__NAME__/layouts/server
+    entrypoint: [/app/__NAME__-server]
+    # The one user a melt-built image names. A native spec names it without a group.
+    user: "65532"
+    profile: native-service
+    ingress: [api]
+    env:
+      LISTEN_ADDR: 127.0.0.1:8080
+    health: {kind: http, port: 8080, path: /health}
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}

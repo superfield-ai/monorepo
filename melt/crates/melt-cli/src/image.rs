@@ -10,11 +10,14 @@
 //!
 //! The output is reproducible: entries are sorted, every owner is 0:0, every time is 0, the gzip header carries no
 //! time, and the config has no `created` field. The same inputs give the same digest. See `docs/design/deploy.md`.
+//!
+//! `melt image verify` checks that a layout's image is the digest a runbook run names (`docs/design/runbooks.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use flate2::write::GzEncoder;
 use melt_runtime::{Digest, ImageRef};
@@ -573,7 +576,49 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
     Ok(Built { digest, entrypoint })
 }
 
-const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>]";
+const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image verify <layout-dir>";
+
+/// The manifest digest of the layout's image, the one [`build`] returns: `manifests[0]` of `index.json`, whose blob
+/// is read and checked against it.
+fn layout_digest(layout: &Path) -> Result<Digest, String> {
+    let path = layout.join("index.json");
+    let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let index: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
+    let digest = descriptor(&index["manifests"][0])?;
+    layout_blob(layout, &digest)?;
+    Ok(digest)
+}
+
+/// `melt image verify <layout-dir>`: the layout's image is the one `TARGET_DIGEST` names, which `melt runbook step`
+/// sets from `MELT_DIGEST`. It is the dev form of the runbook's `image-provenance` check: a dev build is not signed.
+/// Exit 0 on a match, 1 when the digests differ or the layout does not hold what it names, 2 on a usage error or a
+/// `TARGET_DIGEST` that is no digest.
+pub fn verify(args: &[String], target: Option<String>) -> ExitCode {
+    let [layout] = args else {
+        eprintln!("error: {USAGE}");
+        return ExitCode::from(2);
+    };
+    let hex = |h: &str| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let Some(target) = target.filter(|t| t.strip_prefix("sha256:").is_some_and(hex)) else {
+        eprintln!("error: image verify: TARGET_DIGEST must be set to sha256: followed by 64 lowercase hex characters");
+        return ExitCode::from(2);
+    };
+    match layout_digest(Path::new(layout)) {
+        Ok(digest) if digest.to_string() == target => {
+            println!("image verify: {layout} is {digest}");
+            ExitCode::SUCCESS
+        }
+        Ok(digest) => {
+            eprintln!("image verify: layout digest {digest} is not TARGET_DIGEST {target}");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("error: image verify: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
 
 /// `melt image build ...`. Prints the layout path and the digest to pin in a deploy spec.
 pub fn cli(args: &[String]) -> Result<String, String> {
