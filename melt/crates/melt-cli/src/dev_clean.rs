@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirEntryExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -185,14 +185,15 @@ impl Findings {
 /// Report each marked directory under the base, the base itself when it is one, and each socket named as a run's.
 fn check_roots(roots: &mut Roots, findings: &mut Findings) {
     let base = roots.base.clone();
-    let mut dirs = vec![(base.clone(), None)];
+    // Each directory to look into, after its inode number, and its name when it is under the base.
+    let mut dirs = vec![(0, base.clone(), None)];
     match fs::read_dir(&base).and_then(|entries| entries.collect::<io::Result<Vec<_>>>()) {
         Err(e) => findings.unchecked("the directory", &base, &e),
         Ok(entries) => {
             for entry in entries {
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => {
-                        dirs.push((entry.path(), Some(entry.file_name())));
+                        dirs.push((entry.ino(), entry.path(), Some(entry.file_name())));
                     }
                     Ok(kind) if kind.is_socket() && is_run_name(&entry.file_name()) => {
                         findings.left(format!("leftover socket {}", shown(&entry.path())));
@@ -204,16 +205,20 @@ fn check_roots(roots: &mut Roots, findings: &mut Findings) {
             }
         }
     }
+    // In inode order, which reads a base with very many directories with far fewer seeks.
     dirs.sort();
-    for (dir, name) in dirs {
+    let mut marked = Vec::new();
+    for (_, dir, name) in dirs {
         match is_marked(&dir) {
-            Ok(true) => {
-                findings.left(format!("leftover runtime root {}", shown(&dir)));
-                roots.marked.extend(name);
-            }
+            Ok(true) => marked.push((dir, name)),
             Ok(false) => {}
             Err(e) => findings.unchecked("the directory", &dir, &e),
         }
+    }
+    marked.sort();
+    for (dir, name) in marked {
+        findings.left(format!("leftover runtime root {}", shown(&dir)));
+        roots.marked.extend(name);
     }
 }
 
