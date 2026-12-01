@@ -1160,7 +1160,7 @@ impl Rotations {
         let log = std::fs::File::create(self.state(role, "supervisor.log")).unwrap();
         // The second command keeps the shell from replacing itself with `sleep`.
         let child = Command::new("/bin/sh")
-            .args(["-c", "sleep 120; :", "stand-in", "pg-supervise"])
+            .args(["-c", "sleep 3600; :", "stand-in", "pg-supervise"])
             .arg(self.root.join("dev.yaml"))
             .arg(role)
             .stdin(Stdio::null())
