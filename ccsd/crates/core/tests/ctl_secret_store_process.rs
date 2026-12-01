@@ -34,17 +34,26 @@
 //! operator is this test writing to the controlling end, not a person or an
 //! SSH connection.
 //!
-//! No correct command fails a test for being slow. A test waits until the
-//! command has read what was typed. Where it must act within the half second
-//! of silence the command waits for, it times the act, and an act that took
-//! too long proves nothing and is run again ([`until_in_time`]).
+//! How these tests meet time:
 //!
-//! Before a test does the next thing, it pauses ([`let_it_react`]), so a
-//! command that wrongly stopped waiting has restored the terminal or stored,
-//! and the next step shows it. Inside a timed act the pause is a lower bound
-//! of [`REACT`]: on a host too slow for that, such a defect can go unseen in
-//! that run. Where a correct command waits for Ctrl-D with no limit, the
-//! pause is longer than the silence ([`Prompted::assert_still_reading`]).
+//! * A test learns that the command read what was typed by asking the
+//!   terminal, not by waiting a set time.
+//! * Where a test must type, signal or drop the terminal within the half second
+//!   of silence the command waits for, it times that. An attempt that was too
+//!   slow asserts nothing about the command's answer and is run again
+//!   ([`until_in_time`]).
+//! * Some steps pause first, so that a command which wrongly stopped waiting
+//!   has restored the terminal or stored, and the next step shows it: more
+//!   input after an interrupt, a signal or a Ctrl-D, and a terminal dropped
+//!   after a Ctrl-D. Inside a timed attempt the pause is a lower bound
+//!   ([`REACT`], [`GAP`]), so on a host too slow for it such a defect can go
+//!   unseen in that run.
+//! * Where a test shows that the command still waits for Ctrl-D, which it does
+//!   with no limit, it pauses for longer than the silence
+//!   ([`Prompted::assert_still_reading`]).
+//! * A slow enough host can still fail a correct command: a wait that passes
+//!   30 seconds, a case that was too slow in all 50 attempts, or the 10
+//!   seconds that `ccsd-ctl`, and a test, wait for a reply from core.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -627,6 +636,28 @@ fn within_the_silence(act: impl FnOnce()) -> bool {
     start.elapsed() < SILENCE - Duration::from_millis(50)
 }
 
+/// The pause between inputs that each have to start the command's silence
+/// again. Short of [`SILENCE`] by enough for a busy host.
+const GAP: Duration = Duration::from_millis(300);
+
+/// Takes `steps` one after another, [`GAP`] apart, each typing more to a
+/// command that waits for silence. `since` is when the typing that began that
+/// wait started. False when a step reached the command too late to be sure the
+/// silence after the step before was not over, so what followed proves nothing.
+fn spaced_within_the_silence(terminal: &Terminal, mut since: Instant, steps: &[&dyn Fn()]) -> bool {
+    for step in steps {
+        std::thread::sleep(GAP);
+        let start = Instant::now();
+        step();
+        terminal.unread();
+        if since.elapsed() >= SILENCE - Duration::from_millis(50) {
+            return false;
+        }
+        since = start;
+    }
+    true
+}
+
 /// Runs `attempt` until one returns true, having acted in time.
 fn until_in_time(case: &str, mut attempt: impl FnMut() -> bool) {
     for n in 1..=50 {
@@ -923,46 +954,69 @@ fn a_refused_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
         assert_nothing_taken(case, &ccsd, &terminal, o, code, fault);
     }
 
-    // An input refused for what it holds is read to its Ctrl-D, however long
-    // that takes. The longest of these is past what the reader keeps.
-    let split: [(&str, &[u8], i32, &str); 3] = [
-        ("NUL, then a pause", b"SYNTH-a\r\0SYNTH-b\r", 2, "NUL byte"),
+    // An input refused for what it holds, or for holding nothing, is read to
+    // its Ctrl-D, however long that takes. The command then waits for silence,
+    // so a line that arrives after the Ctrl-D is not left. The longest of
+    // these is past what the reader keeps. A late line makes the answer the one
+    // for input after Ctrl-D, unless the input was refused as it was read.
+    let late = "input arrived after Ctrl-D";
+    let more: &[u8] = b"SYNTH-rest\rSYNTH-last\r";
+    let split: [(&str, &[u8], &[u8], &str); 4] = [
+        ("NUL, then a pause", b"SYNTH-a\r\0SYNTH-b\r", more, late),
+        ("nothing, then a pause", b"", b"", late),
         (
             "backspace, then a pause",
             b"SYNTH-a\x7f\r",
-            1,
+            more,
             "control character",
         ),
-        (
-            "too long, then a pause",
-            &far_over,
-            2,
-            "longer than 65536 bytes",
-        ),
+        ("too long, then a pause", &far_over, more, late),
     ];
-    for (case, first, code, fault) in split {
-        let terminal = Terminal::new();
-        let mut prompted = Prompted::start(&ccsd, &terminal, true);
-        terminal.type_in(first);
-        terminal.wait_until_read();
-        prompted.assert_still_reading(case);
-        terminal.type_in(&end(b"SYNTH-rest\rSYNTH-last\r"));
-        let o = prompted.end();
-        assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
-        assert_nothing_taken(case, &ccsd, &terminal, o, code, fault);
+    for (case, first, rest, fault) in split {
+        until_in_time(case, || {
+            let terminal = Terminal::new();
+            let mut prompted = Prompted::start(&ccsd, &terminal, true);
+            terminal.type_in(first);
+            terminal.wait_until_read();
+            prompted.assert_still_reading(case);
+            let since = Instant::now();
+            terminal.type_in(&end(rest));
+            terminal.wait_until_read();
+            let in_time = spaced_within_the_silence(
+                &terminal,
+                since,
+                &[&|| terminal.type_in(b"SYNTH-late\r")],
+            );
+            let o = prompted.end();
+            if in_time {
+                assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
+                assert_nothing_taken(case, &ccsd, &terminal, o, 1, fault);
+            }
+            in_time
+        });
     }
 
-    // Input typed before the prompt: the terminal itself echoes it then.
-    let terminal = Terminal::new();
-    terminal.type_in(b"SYNTH-early\r");
-    assert!(terminal.unread(), "the early line is not there");
-    assert!(!terminal.echoed().is_empty());
-    let mut prompted = Prompted::start(&ccsd, &terminal, true);
-    prompted.assert_still_reading("early");
-    terminal.type_in(&end(b"SYNTH-b\rSYNTH-c\r"));
-    let o = prompted.end();
-    assert!(terminal.echoed().is_empty(), "early: the terminal echoed");
-    assert_nothing_taken("early", &ccsd, &terminal, o, 1, "before the prompt");
+    // Input typed before the prompt: the terminal itself echoes it then. The
+    // command reads on to Ctrl-D, and then waits for silence.
+    until_in_time("early", || {
+        let terminal = Terminal::new();
+        terminal.type_in(b"SYNTH-early\r");
+        assert!(terminal.unread(), "the early line is not there");
+        assert!(!terminal.echoed().is_empty());
+        let mut prompted = Prompted::start(&ccsd, &terminal, true);
+        prompted.assert_still_reading("early");
+        let since = Instant::now();
+        terminal.type_in(&end(b"SYNTH-b\rSYNTH-c\r"));
+        terminal.wait_until_read();
+        let in_time =
+            spaced_within_the_silence(&terminal, since, &[&|| terminal.type_in(b"SYNTH-late\r")]);
+        let o = prompted.end();
+        if in_time {
+            assert!(terminal.echoed().is_empty(), "early: the terminal echoed");
+            assert_nothing_taken("early", &ccsd, &terminal, o, 1, "before the prompt");
+        }
+        in_time
+    });
 
     ccsd.stop();
     assert_no_store_file_holds_a_value(dir.path());
@@ -998,6 +1052,34 @@ fn a_refused_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
 fn an_interrupted_terminal_input_stores_nothing_and_leaves_nothing_for_the_shell() {
     let dir = private_dir();
     let ccsd = ccsd_with_a_previous_version(dir.path());
+    // Each late input starts the silence again, with a signal or a Ctrl-D
+    // among them: three arrive, each after a gap.
+    let case = "Ctrl-C, then late input";
+    until_in_time(case, || {
+        let terminal = Terminal::new();
+        let prompted = Prompted::start(&ccsd, &terminal, true);
+        let since = Instant::now();
+        terminal.type_in(b"SYNTH-a\r\x03");
+        terminal.wait_until_read();
+        let in_time = spaced_within_the_silence(
+            &terminal,
+            since,
+            &[
+                &|| terminal.type_in(b"SYNTH-late-1\r"),
+                &|| {
+                    prompted.signal(libc::SIGTERM);
+                    terminal.type_in(b"SYNTH-late-2\r\x04");
+                },
+                &|| terminal.type_in(b"SYNTH-late-3"),
+            ],
+        );
+        let o = prompted.end();
+        if in_time {
+            assert!(terminal.echoed().is_empty(), "{case}: the terminal echoed");
+            assert_nothing_taken(case, &ccsd, &terminal, o, 1, "interrupted at the prompt");
+        }
+        in_time
+    });
     // Keys, with the rest of a paste behind them.
     for (case, key) in [
         ("Ctrl-C", 0x03u8),
