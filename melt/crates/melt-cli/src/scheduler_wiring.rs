@@ -889,6 +889,9 @@ pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, St
     if let Some(r) = scheduler_refusal(spec) {
         return Ok(r);
     }
+    // The run begins before CCSD is asked for a key, which can wait: a `melt deploy stop` from here on is this
+    // run's, and waits for it.
+    let run = begin_run(spec)?;
     // CCSD releases each `*_ccsd` key here, once. A refusal ends the process before anything is wired.
     let keys = match QueueKeys::take(queue_api(spec)?) {
         Ok(keys) => keys,
@@ -903,13 +906,29 @@ pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, St
             println!("{svc}: orphan {o:?}");
         }
     };
-    scheduler_with(spec, &deps, &observe, |_| {})
+    scheduler_with(spec, run, &deps, &observe, |_| {})
 }
 
-/// [`scheduler`] over any [`ScaleDeps`]. The binary passes [`ProductionDeps`] and no `tune`. The tests pass the
-/// provider double and the stub queue API, and shorten the reconcile timings with `tune`.
+/// One run of the scheduler process, begun before it calls out ([`begin_run`]).
+pub struct Run {
+    /// A stop request written from this moment on is this run's.
+    started: std::time::SystemTime,
+    /// `melt deploy stop` waits until this lock is free.
+    _running: std::fs::File,
+}
+
+/// Mark this process as the deployment's scheduler and note the time. It waits while a `melt deploy stop` runs.
+fn begin_run(spec: &crate::deploy::Spec) -> Result<Run, String> {
+    let started = std::time::SystemTime::now();
+    let _running = crate::native_deploy::running(spec, crate::native_deploy::SCHEDULER_LOCK)?;
+    Ok(Run { started, _running })
+}
+
+/// [`scheduler`] over any [`ScaleDeps`], in a `run` already begun. The binary passes [`ProductionDeps`] and no
+/// `tune`. The tests pass the provider double and the stub queue API, and shorten the reconcile timings with `tune`.
 pub fn scheduler_with(
     spec: &crate::deploy::Spec,
+    run: Run,
     deps: &dyn ScaleDeps,
     observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
     tune: impl Fn(&mut WireConfig),
@@ -918,9 +937,6 @@ pub fn scheduler_with(
         return Ok(r);
     }
     let stop_file = crate::native_deploy::stop_request(spec);
-    let started = std::time::SystemTime::now();
-    // `melt deploy stop` waits until this lock is free.
-    let _running = crate::native_deploy::running(spec, crate::native_deploy::SCHEDULER_LOCK)?;
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let retire_replicas = AtomicBool::new(false);
@@ -929,17 +945,22 @@ pub fn scheduler_with(
     let end = !tests::TEST_KEEP_REPLICAS.with(|d| d.get());
     #[cfg(not(test))]
     let end = true;
+    let heed = || {
+        let asked = std::fs::metadata(&stop_file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= run.started);
+        if asked {
+            // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
+            retire_replicas.store(end, Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+        }
+    };
+    // A request written before now, such as during the key release, is heeded before any loop runs.
+    heed();
     let out = std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
-                let asked = std::fs::metadata(&stop_file)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t >= started);
-                if asked {
-                    // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
-                    retire_replicas.store(end, Ordering::SeqCst);
-                    stop.store(true, Ordering::SeqCst);
-                }
+                heed();
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
@@ -4376,7 +4397,8 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
-        let report = scheduler_with(&r.spec, &deps, &observe, fast).unwrap();
+        let run = begin_run(&r.spec).unwrap();
+        let report = scheduler_with(&r.spec, run, &deps, &observe, fast).unwrap();
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         assert_eq!(report.code, 0, "{:?}", report.lines);
@@ -4441,7 +4463,7 @@ pub(crate) mod tests {
                     ready.lock().unwrap().extend(t.ready.iter().cloned());
                     deps.clock.pass();
                 };
-                scheduler_with(spec, &deps, &observe, fast)
+                scheduler_with(spec, begin_run(spec)?, &deps, &observe, fast)
             });
             let until = std::time::Instant::now() + Duration::from_secs(60);
             while (ready.lock().unwrap().len() < 2 || dbl.running().len() < 2)
@@ -4670,7 +4692,7 @@ pub(crate) mod tests {
         };
         let run = QueueKeys::take(queue_api(&spec).unwrap())
             .and_then(|keys| production_deps(&spec, keys))
-            .and_then(|deps| scheduler_with(&spec, &deps, &|_, _, _| {}, tune));
+            .and_then(|deps| scheduler_with(&spec, begin_run(&spec)?, &deps, &|_, _, _| {}, tune));
         let code = match run {
             Ok(r) => {
                 if let Some(path) = &report {
@@ -5081,7 +5103,8 @@ pub(crate) mod tests {
     }
 
     /// The byte strings a copy of the private key `pem` would show: the PEM whole, its base64 body in one piece, each
-    /// of the two body lines that hold the private scalar, and the DER bytes.
+    /// of the two body lines that hold the private scalar, and the DER bytes, each line and the DER also as the list of
+    /// numbers a byte slice prints.
     fn key_needles(pem: &str) -> Vec<Vec<u8>> {
         use base64::Engine as _;
         let body: Vec<&str> = pem.lines().filter(|l| !l.starts_with("-----")).collect();
@@ -5090,11 +5113,19 @@ pub(crate) mod tests {
         let der = base64::engine::general_purpose::STANDARD
             .decode(&joined)
             .unwrap();
+        // A parser error that quotes bytes writes them as a list of numbers.
+        let numbers = |bytes: &[u8]| {
+            let list = format!("{bytes:?}");
+            list[1..list.len() - 1].as_bytes().to_vec()
+        };
         vec![
             pem.as_bytes().to_vec(),
             joined.into_bytes(),
             body[0].as_bytes().to_vec(),
             body[1].as_bytes().to_vec(),
+            numbers(body[0].as_bytes()),
+            numbers(body[1].as_bytes()),
+            numbers(&der),
             der,
         ]
     }
@@ -5103,16 +5134,28 @@ pub(crate) mod tests {
         hay.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// Every regular file under `dir` with its bytes. A file that cannot be read fails the test.
+    /// Every regular file under `dir` with its bytes. A file that cannot be read fails the test, unless a running
+    /// scheduler renamed or removed it since it was listed.
     fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let gone = |path: &Path, e: std::io::Error| {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{}: {e}",
+                path.display()
+            );
+        };
         let mut out = Vec::new();
         for e in std::fs::read_dir(dir).unwrap() {
-            let e = e.unwrap();
-            let kind = e.file_type().unwrap();
-            if kind.is_dir() {
-                out.extend(files_under(&e.path()));
-            } else if kind.is_file() {
-                out.push((e.path(), std::fs::read(e.path()).unwrap()));
+            let path = e.unwrap().path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => out.extend(files_under(&path)),
+                Ok(m) if m.is_file() => match std::fs::read(&path) {
+                    Ok(bytes) => out.push((path, bytes)),
+                    Err(e) => gone(&path, e),
+                },
+                Ok(_) => {}
+                Err(e) => gone(&path, e),
             }
         }
         out
@@ -5266,6 +5309,24 @@ pub(crate) mod tests {
             let spec = crate::deploy::Spec::parse(&text).unwrap();
             let words = format!("scheduler {}", path.display());
             (Process::melt_deploy(&words), spec)
+        }
+
+        /// How many releases of `path` CCSD's journal records, refused ones included.
+        fn releases(&self, path: &str) -> usize {
+            use ccsd_core::audit::{Action, AuditRecord};
+            let digest = ccsd_core::runtime::secret_name_digest(path);
+            let mut found = 0;
+            let journal = self.dir.0.join("ccsd-store/journal.log");
+            ccsd_core::journal::replay_readonly(&journal, |_, signed| {
+                if let Some(signed) = signed {
+                    let r = AuditRecord::decode(&signed.bytes).unwrap();
+                    found +=
+                        usize::from(r.action == Action::SecretRelease as u8 && r.detail == digest);
+                }
+                Ok(())
+            })
+            .unwrap();
+            found
         }
 
         /// Neither key is in `bytes`.
@@ -5471,6 +5532,13 @@ pub(crate) mod tests {
         }
         lease.revoke(&granted.id).unwrap();
 
+        // The files are scanned while the replica runs, and again once the scheduler has ended.
+        assert!(files_under(&d.join("melt"))
+            .iter()
+            .any(|(p, b)| p.ends_with("lease-audit.jsonl") && !b.is_empty()));
+        fx.assert_no_file_holds_a_key();
+        assert_eq!(fx.dbl.running().len(), 1);
+
         ask_to_stop(&spec);
         let (code, out) = process.finish(Duration::from_secs(90));
         done.store(true, Ordering::SeqCst);
@@ -5486,6 +5554,63 @@ pub(crate) mod tests {
             .find(|(p, _)| p.ends_with("lease-audit.jsonl"))
             .expect("the lease audit file is under the runtime root");
         assert!(!audit.1.is_empty());
+        fx.assert_no_file_holds_a_key();
+        // The scheduler opened the queue connection more than once, and CCSD released each key to it once.
+        for path in [CONTROLLER_KEY_PATH, WORKER_CA_KEY_PATH] {
+            assert_eq!(fx.releases(path), 1, "{path}");
+        }
+    }
+
+    /// A `melt deploy stop` asked while CCSD has not answered for a key waits for this scheduler, which heeds it and
+    /// starts no replica. A scheduler that asks for its keys before it takes its lock lets that stop return, then
+    /// reads the request as an earlier run's and keeps its replicas.
+    #[test]
+    fn a_stop_asked_during_the_key_release_waits_for_the_scheduler_and_starts_no_replica() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let fx = CcsdKeys::new("held", &[CONTROLLER_KEY_PATH, WORKER_CA_KEY_PATH]);
+        // CCSD behind a socket that passes nothing on until the test opens it.
+        let held = fx.dir.0.join("held.sock");
+        let listener = UnixListener::bind(&held).unwrap();
+        let (called, call) = std::sync::mpsc::channel();
+        let open = Arc::new(AtomicBool::new(false));
+        let (opened, daemon) = (Arc::clone(&open), fx.dir.0.join("ccsd.sock"));
+        std::thread::spawn(move || {
+            for caller in listener.incoming() {
+                let caller = caller.unwrap();
+                let _ = called.send(());
+                eventually(Duration::from_secs(30), || opened.load(Ordering::SeqCst));
+                let to = UnixStream::connect(&daemon).unwrap();
+                let back = (to.try_clone().unwrap(), caller.try_clone().unwrap());
+                for (mut from, mut to) in [(caller, to), back] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Write);
+                    });
+                }
+            }
+        });
+        let (process, spec) = fx.scheduler(&held);
+        call.recv_timeout(Duration::from_secs(30))
+            .expect("the scheduler asks CCSD for a key");
+        // A file's time is a few milliseconds coarse, so the request is made clearly after the run began.
+        std::thread::sleep(Duration::from_millis(200));
+        let asked = spec.clone();
+        let stop = std::thread::spawn(move || crate::native_deploy::stop(&asked).unwrap());
+        let returned = eventually(Duration::from_secs(2), || stop.is_finished());
+        open.store(true, Ordering::SeqCst);
+        let (code, out) = process.finish(Duration::from_secs(60));
+        let stopped = stop.join().unwrap();
+        assert!(
+            !returned,
+            "the stop returned while the scheduler still waited for CCSD: {:?}\n{out}",
+            stopped.lines
+        );
+        assert_eq!(code, Some(0), "{out}");
+        assert_eq!(stopped.code, 0, "{:?}", stopped.lines);
+        assert!(!out.contains("render: started"), "{out}");
+        assert!(fx.stb.state.lock().unwrap().enrolled.is_empty());
+        assert!(fx.dbl.running().is_empty(), "{:?}", fx.dbl.running());
+        fx.assert_no_key("the scheduler's output", out.as_bytes());
         fx.assert_no_file_holds_a_key();
     }
 

@@ -148,7 +148,8 @@ impl Enroller for QuicControllerClient {
     }
 }
 
-/// How long one read or write of a CCSD release may wait. A daemon that does not answer is a refusal.
+/// How long one read or write on CCSD's socket may wait, so a daemon that takes a request and does not answer is a
+/// refusal. The connect has no timeout: a daemon whose accept queue is full can block it.
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ask the CCSD daemon at `socket` to release the static secret `path` to this process (ccsd ADR 0012, socket
