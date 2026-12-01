@@ -1427,12 +1427,13 @@ fn stop(root: &Path) -> ExitCode {
 // ---- status -------------------------------------------------------------------------------------
 
 /// `melt dev status <root>`: ask the process that holds the live run in `root` whether each unscaled service of the
-/// spec the run rendered is ready, and say what each `pg_rotation` entry's broker does ([`rotation_lines`]). Exit 0
-/// only when the holder answers that each service is ready and each broker serves. Exit 1 when one is not, naming
-/// each, when the root holds no live run, and when no whole answer comes. With `TARGET_DIGEST` set, it exits 1 before
-/// it asks unless a service of the rendered spec pins that digest. It makes and changes nothing. The holder's answer
-/// is one line, and each entry adds one. The lines that fail come last, so the line `melt runbook step` reports on a
-/// failure, the last one, names a failure.
+/// spec the run rendered is ready, and print each `pg_rotation` entry's broker line ([`rotation_lines`]). Exit 0
+/// only when the holder answers that each service is ready and each of those lines says `broker serving`. That is no
+/// full health check: no query goes through a broker or to a database. Exit 1 when a service is not ready or a line
+/// says otherwise, when the root holds no live run, and when no whole answer comes. With `TARGET_DIGEST` set, it
+/// exits 1 before it asks unless a service of the rendered spec pins that digest. It makes and changes nothing. The
+/// holder's answer is one line, and each entry adds one. The lines that fail come last, so the line
+/// `melt runbook step` reports on a failure, the last one, names a failure.
 fn status(root: &Path) -> ExitCode {
     let root = match absolute_root(root) {
         Ok(r) => r,

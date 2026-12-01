@@ -1248,9 +1248,10 @@ fn status_pg_rotation_line_of_each_serving_broker_exits_0_after_the_answer() {
     );
 }
 
-/// The defeat run: an entry whose broker or session supervisor does not serve fails `status`, though the holder
-/// answers `ready`, and its `FAILED` line is the last, the one a runbook step reports. A line reports the broker and
-/// its supervisor alone. No database runs in this test or is asked, and a serving broker's line is `broker serving`.
+/// The defeat run: an entry whose broker does not listen, or whose session supervisor does not run, fails `status`,
+/// though the holder answers `ready`, and its `FAILED` line is the last, the one a runbook step reports. A line
+/// reports the broker and its supervisor alone. No database runs in this test or is asked, and the line of a broker
+/// that listens under a supervisor that renews is `broker serving`.
 #[test]
 fn status_pg_rotation_line_that_fails_exits_1_and_is_the_last_line() {
     let run = Rotations::new();
