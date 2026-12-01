@@ -9,7 +9,7 @@
 //!   hash release"). The plaintext never leaves CCSD, so it never reaches this process, a file, an argument, or an
 //!   environment variable: the call takes a [`CcsdClient`] and nothing else that could carry it. A PHC string that
 //!   is not Argon2id at or above the cost floor is refused by name. The socket release of the plaintext, the
-//!   development-only Tier 0 weak path (ccsd ADR 0008), is not used here (`docs/decisions.md`, 2026-11-07, the
+//!   Tier 0 weak path (ccsd ADR 0008), is not used here (`docs/decisions.md`, 2026-11-07, the
 //!   first administrator's hash release).
 //! - The administrator creates each subject with a one-time password ([`Passwords::create_user`], or
 //!   [`Passwords::create_user_in`] on the app's own transaction). Nothing else creates a subject: there is no self
