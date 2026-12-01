@@ -43,7 +43,8 @@ use sha2::{Digest, Sha256};
 use crate::deploy::plan::{broker_checks, not_planned, refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
 use crate::deploy::{
-    DbCredentials, Report, ScramVerifierSpec, Spec, Step, Workload, SCRAM_VERIFIER_ENV,
+    DbCredentials, Report, ScramVerifierSpec, SecretSource, Spec, Step, Workload,
+    CCSD_SECRET_NEEDS_SCALE, SCRAM_VERIFIER_ENV,
 };
 use crate::scheduler_wiring::{ScaleDeps, WireConfig};
 use melt_cred::ccsd::{CcsdClient, CcsdError, SessionRequest};
@@ -205,6 +206,27 @@ pub(crate) fn scram_verifier_socket_refusals(spec: &Spec) -> Vec<String> {
             })
         })
         .collect()
+}
+
+/// Every CCSD secret whose `ccsd_socket` accepts no connection, by name, before any change. It connects and sends
+/// nothing, so no secret is released here: `melt deploy scheduler` asks for each one, as its own UID.
+pub(crate) fn ccsd_secret_socket_refusals(spec: &Spec) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in &spec.services {
+        for (name, source) in &w.secrets {
+            let SecretSource::Ccsd { socket, .. } = source else {
+                continue;
+            };
+            if let Err(e) = CcsdClient::connect(socket, CCSD_CALL_TIMEOUT) {
+                out.push(format!(
+                    "services.{}.secrets.{name}.ccsd_socket: no CCSD daemon accepts a connection at {}: {e}",
+                    w.name,
+                    socket.display()
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Bind the `scram_verifier` job's prepared incarnation `inc` through CCSD with a SCRAM-SHA-256 verifier of the
@@ -502,7 +524,18 @@ pub fn map_job(
 /// host file now. The deployment record keeps only their digest (`melt_runtime::native::State`).
 fn secret_files(w: &Workload, section: &str, no: &mut Vec<String>) -> Vec<FileMount> {
     let mut out = Vec::new();
-    for (name, host) in &w.secrets {
+    for (name, source) in &w.secrets {
+        // A CCSD secret is never a file. `desired` maps a scaled service only to name what has no mapping and drops
+        // the result, so there is nothing to refuse. On any other workload the form is refused.
+        let Some(host) = source.host_file() else {
+            if w.native.scale.is_none() {
+                no.push(format!(
+                    "{section}.{}.secrets.{name}: {CCSD_SECRET_NEEDS_SCALE}",
+                    w.name
+                ));
+            }
+            continue;
+        };
         match fs::read(host) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(content) => out.push(FileMount {
@@ -1380,24 +1413,32 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
             refusals.extend(named);
             continue;
         }
-        // Each secret's contents count in the fingerprint, as for an unscaled service. The bytes are hashed here
+        // Each host file's contents count in the fingerprint, as for an unscaled service. The bytes are hashed here
         // and dropped: the template carries no file of them, and the scheduler reads the host file again each
-        // time it serves a replica.
-        let mut secret_digests = Vec::new();
-        for (name, host) in &w.secrets {
-            match fs::read(host) {
-                Ok(bytes) => {
-                    let bytes = zeroize::Zeroizing::new(bytes);
-                    secret_digests.push((name.clone(), hex(&Sha256::digest(bytes.as_slice()))));
-                }
-                Err(e) => refusals.push(format!(
-                    "services.{}.secrets.{name}: cannot read {}: {e}",
-                    w.name,
-                    host.display()
+        // time it serves a replica. A CCSD secret counts by its path and socket, never by its value, and its line
+        // starts with a word of its own, so no host file's digest can stand for it. Nothing here asks CCSD.
+        let mut secret_lines = Vec::new();
+        for (name, source) in &w.secrets {
+            match source {
+                SecretSource::File(host) => match fs::read(host) {
+                    Ok(bytes) => {
+                        let bytes = zeroize::Zeroizing::new(bytes);
+                        let digest = hex(&Sha256::digest(bytes.as_slice()));
+                        secret_lines.push(format!("secret {name} {digest}"));
+                    }
+                    Err(e) => refusals.push(format!(
+                        "services.{}.secrets.{name}: cannot read {}: {e}",
+                        w.name,
+                        host.display()
+                    )),
+                },
+                SecretSource::Ccsd { path, socket } => secret_lines.push(format!(
+                    "secret-ccsd {}",
+                    serde_json::json!([name, path, socket])
                 )),
             }
         }
-        if secret_digests.len() != w.secrets.len() {
+        if secret_lines.len() != w.secrets.len() {
             continue;
         }
         let mut leased = w.clone();
@@ -1407,8 +1448,8 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
                 let mut h = Sha256::new();
                 h.update(b"melt-scaled-service-fingerprint\n");
                 h.update(melt_runtime::native::spec_digest(&template).as_bytes());
-                for (name, d) in &secret_digests {
-                    h.update(format!("\nsecret {name} {d}").as_bytes());
+                for line in &secret_lines {
+                    h.update(format!("\n{line}").as_bytes());
                 }
                 h.update(
                     format!(
@@ -2237,6 +2278,7 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
     brokers.extend(scram_verifier_socket_refusals(spec));
+    brokers.extend(ccsd_secret_socket_refusals(spec));
     if !brokers.is_empty() {
         return Ok(refused(brokers));
     }
@@ -2391,6 +2433,7 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
     brokers.extend(scram_verifier_socket_refusals(spec));
+    brokers.extend(ccsd_secret_socket_refusals(spec));
     let (brokers, unplanned) = broker_checks(spec, brokers);
     if !brokers.is_empty() || !unplanned.is_empty() {
         return Ok(not_planned(brokers, unplanned));
@@ -5092,7 +5135,10 @@ mod tests {
             .iter_mut()
             .find(|w| w.name == "worker")
             .unwrap();
-        worker.secrets.insert("model-key".into(), secret.clone());
+        worker.secrets.insert(
+            "model-key".into(),
+            crate::deploy::SecretSource::File(secret.clone()),
+        );
         let brokered = Spec::parse(&points_text(
             POINTS_TOP,
             POINTS_DB,

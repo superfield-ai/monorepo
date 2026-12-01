@@ -216,6 +216,24 @@ Every later release is step 9 alone, with new digests and a new `release` label,
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.
 
+## Secrets of a scaled worker
+
+The specs `melt new` wrote run one worker and do not scale it. A service with `scale` (`provider: fastenv`) names each secret as a host file, or as a CCSD static secret, which no host file holds:
+
+```yaml
+secrets:
+  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/ccsd.sock }
+```
+
+- A CCSD administrator stores the value for the UID that runs `melt deploy scheduler`, with CCSD's `SecretStore` call. `ccsd-ctl` has no command for it yet.
+- The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
+- `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection. `melt deploy scheduler` stops before it is ready when CCSD refuses a release.
+- Each replica reads the secret from its own lease socket, with `ReplicaLease::read_secret`. A new version reaches the next replica the scheduler starts, with no restart.
+- Keep `ccsd_socket` outside every volume a replica mounts. Replicas run as the scheduler's UID, so one that reached the socket could ask for any secret that UID may release. Melt does not check this.
+- A service without `scale`, and a job, cannot name this form. Its secrets are host files.
+
+The rules are in melt's `docs/design/deploy.md`, "Secrets of a scaled service".
+
 ## Dev runs: check for leaks and leftovers
 
 A dev run of this app makes fresh secrets and keys. Give each run one runtime root that holds the marker file `.melt-dev-run`, keep every secret it makes under one directory of that root, and name each cgroup it makes `melt-dev-*`. Check the keys and the secrets before the root is removed, and check that nothing is left after.

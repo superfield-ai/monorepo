@@ -993,7 +993,8 @@ pub fn semantic(w: &Workload) -> Value {
         "cpu_millis": w.cpu_millis,
         "health": format!("{:?}", w.health),
         "stop_grace_secs": w.stop_grace_secs,
-        "secrets": w.secrets.iter().map(|(k, v)| (k.clone(), v.display().to_string())).collect::<BTreeMap<_, _>>(),
+        // A host file by its path. A CCSD secret by its path and socket, never a value.
+        "secrets": w.secrets.iter().map(|(k, v)| (k.clone(), v.host_file().map_or_else(|| format!("{v:?}"), |p| p.display().to_string()))).collect::<BTreeMap<_, _>>(),
         "volumes": w.volumes,
         "ports": w.ports,
     })
@@ -1212,7 +1213,14 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
         }
         if !w.secrets.is_empty() {
             let mut list = Vec::new();
-            for (s, path) in &w.secrets {
+            for (s, source) in &w.secrets {
+                let Some(path) = source.host_file() else {
+                    rep.refuse(
+                        &p(&format!("secrets.{s}")),
+                        "a CCSD secret. Compose mounts a secret from a host file, and no host file holds this one",
+                    );
+                    continue;
+                };
                 let path = path.display().to_string();
                 if let Some(prev) = top_secrets.insert(s.clone(), path.clone()) {
                     if prev != path {
@@ -1512,7 +1520,7 @@ mod tests {
         assert_eq!(db.volumes["data"], "/home/data/pg");
         assert_eq!(
             db.secrets["pgpass"],
-            PathBuf::from("/home/melt/secrets/pgpass")
+            crate::deploy::SecretSource::File(PathBuf::from("/home/melt/secrets/pgpass"))
         );
         assert!(matches!(
             db.health.as_ref().unwrap().probe,
