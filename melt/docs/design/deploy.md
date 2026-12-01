@@ -338,33 +338,59 @@ Feature `melt-init-host-keyring-rotation`. Code: `previous_keys_of` and `write_f
 
 The file is written atomically. The keys go to a temporary file in `kms/`, created at mode 0600 and synced, which is hard linked onto `master.keys` and then unlinked, and the directory is synced. A link never replaces a file, and `--out` must still be empty, so no key file is ever overwritten. A failure at any stage leaves neither `master.keys` nor the temporary file. Retiring an old version, re-encrypting old data under the new one, and rebuilding a lost key file from the phrase alone are not built.
 
-**Keys in CCSD, with no file** (feature `melt-init-host-master-keys-in-ccsd`). `melt init-host --kms-ccsd-path PATH` stores the master keys in CCSD and writes no file. It is for a host that may keep no key in a file.
+**Keys in CCSD, with no file** (feature `melt-init-host-master-keys-in-ccsd`). `melt init-host --kms-ccsd-path PATH --epoch N` stores the master keys in CCSD and writes no file. It is for a host that may keep no key in a file.
 
-- PATH is one static secret held for `--owner-uid`, at Tier 0 (ccsd ADR 0012). Keep PATH for the keyring alone. CCSD replaces any static secret that UID already holds there.
+- PATH is one static secret held for `--owner-uid`, at Tier 0 (ccsd ADR 0012). Keep PATH for the keyring alone.
 - Its text is the key file's text, so `melt_cred::keyfile::parse` reads it.
 - It holds every version from 1 to `--epoch`. Each is derived from the recovery phrase as the file form derives the key of that epoch.
+- `--epoch` is required. No flag but `--admin-broker` may be given twice.
 - To rotate, run the same command with the same phrase and `--epoch` one higher. CCSD keeps the new keyring as the next version of PATH and crypto-erases the one before.
-- The keyring is stored after every role is proven and its password stored. A refused store exits 1. It names `--kms-ccsd-path PATH` and the cause, never a key. The role passwords of that run stay stored, so fix the cause and run again. A failed `--generate` run shows no phrase, so run it again with `--generate`. One such cause is a PATH where CCSD already holds another UID's secret or a broker's entry. init-host does not look for that before the roles are set up.
 - The report prints `stored kms master keys at PATH version N for UID U (epochs 1 to E)` and no file line.
 - The app releases PATH itself (`CcsdClient::secret_release`). The CCSD policy needs an `allow` rule for it: action `release`, the owner UID, PATH, tier 0 and delivery mode `socket-release`. A `Team` policy grants the release only when the rule names `socket-release`.
+- Any workload that runs as the owner UID and can reach the CCSD core socket can release the keys.
 
-Refused by name before any Postgres or CCSD change:
+**What init-host records.** CCSD releases the keyring only to its owner UID. init-host is CCSD's administrator, so it cannot read the keyring to compare it with a new one. It records what it needs as entries of the provider `melt-kms-epoch`, which it only asks the existence of:
+
+- `/melt/kms-epoch/<SHA-256 of PATH>/<k>` for each epoch `k` it has used, made in ascending order after every role is proven and before the keyring is stored. The records are always 1 to the newest with no gap.
+- `/melt/kms-epoch/<SHA-256 of PATH>/phrase-<id>`, made with epoch 1. The id is 16 bytes derived from the phrase for this purpose alone. It gives back neither the phrase nor a key.
+
+The question changes nothing. It is `VaultImportNew` with no material, which CCSD refuses either way: `Vault(AlreadyImported)` where an active entry is held, and `Vault(TooLarge)` where none is (`CcsdClient::vault_holds`). Any other answer refuses the run. The vault must exist already, as it does once the admin password is imported. Each record uses one of the vault's 4096 entries for good, because CCSD keeps retired entries too. Each stored keyring uses one more.
+
+**Refused before any Postgres or CCSD change**, by name, with exit code 2:
 
 - `--out` or `--previous-keys` beside `--kms-ccsd-path`.
+- A missing `--epoch`, or any flag but `--admin-broker` given twice.
 - A PATH that does not start with `/`.
 - A PATH under `/melt/db/` or `/melt/db-env/`. Those paths hold database passwords.
-- A PATH CCSD cannot store. It takes at most 16 parts after the first `/`. Each part holds 1 to 128 letters, digits, `_` or `-`. A dot, an empty part and a trailing `/` are refused, so `/melt/kms/master-keys` works and `/melt/kms/master.keys` does not. The paths under `/ccsd/signing-keys/` are CCSD's own.
-- `--generate` above epoch 1. A new phrase holds no earlier key version.
+- A PATH under `/melt/kms-epoch/`. Those paths hold the records above.
+- A PATH CCSD cannot accept. It takes at most 128 bytes and 16 parts after the first `/`. Each part holds at least one character, and only letters, digits, `_` and `-`. So `/melt/kms/master-keys` works and `/melt/kms/master.keys` does not. The paths under `/ccsd/signing-keys/` are CCSD's own. CCSD stores a path over 128 bytes, but no release rule can name it.
+- A PATH where CCSD holds an entry that init-host did not record, such as another secret of any UID or a broker's entry.
+- An epoch that is not higher than the newest one recorded for PATH.
+- A phrase that matches no password of a declared role. When any declared role has a password, at least one must be the one the phrase derives for it at an epoch up to `--epoch`. When CCSD holds PATH or a record, one must match even if no role has a password. init-host reads each role's SCRAM verifier from `pg_authid` through the admin broker.
+- A phrase other than the one recorded for PATH. The file form with another phrase changes the role passwords, and this check still holds.
+- `--generate` above epoch 1. A new phrase holds no earlier key version. At epoch 1, the checks above refuse it on a host that has role passwords or a record.
 - An epoch above 950. Its keyring does not fit one CCSD static secret of 64 KiB.
 
-Known limits of the CCSD form:
+**Retry rules.**
 
-- init-host never reads the keyring CCSD holds. It acts as CCSD's administrator, and CCSD releases a static secret only to its owner UID. So it cannot compare a new keyring with the old one.
-- A run with another phrase, or with a lower epoch, replaces the keyring. Data sealed under a replaced or missing version no longer opens.
-- A run with the original phrase at the highest epoch restores the keyring. Data the app sealed under a wrong keyring in between does not open with the restored one.
+- A run refused with exit code 2 by a check above changed nothing. Fix the cause and run it again.
+- A run that failed after the checks may have changed role passwords and recorded its epoch. Run it again with the same phrase and `--epoch` one higher. That is also the rule when the reply of the keyring store was lost.
+- A refused keyring store exits 1. It names `--kms-ccsd-path PATH` and the cause, never a key.
+- A path another UID owns cannot be reused, even after its entry is retired, because CCSD never changes the owner of a path. Use another PATH. init-host refuses, before any change, an active entry it did not record. It finds a retired entry, or a wrong `--owner-uid` on a path it did record, only at the store, after the role passwords changed.
+- If the phrase record could not be made right after the record of epoch 1, every later run on that PATH is refused. Use the override below with a new phrase, or another PATH.
+
+**The override, `--recover-failed-generate`.** A run with `--generate` shows its phrase only when it succeeds. If it fails after the role passwords changed, nobody has the phrase, and every later run is refused. On a new host, run the command again with `--generate --recover-failed-generate --epoch 1`. It makes a new phrase. It skips the epoch and phrase checks and keeps the earlier records. It is refused without `--generate`, without `--kms-ccsd-path`, and when CCSD holds an active entry at PATH, so it never replaces a stored keyring. If the failed run did store its keyring, such as when the reply was lost, its phrase is still unknown. Use the override with another PATH. Never use the override on a host whose keys are already in a key file or at another path: data sealed under those keys does not open with the new ones.
+
+**Rotating with other rotations.** A rotation needs one declared role that still holds a password the phrase derives, not all of them. `pg_rotation` ("Rotating a database password") changes only the passwords of the blue and green roles its entry names. By default these are `<role>_blue` and `<role>_green`, which init-host does not create. An entry or a roles file that makes them the same role lets the rotation change a declared role. If every declared role's password was changed elsewhere, init-host refuses to rotate. The file form run with the same phrase sets them back, but it writes a key file.
+
+**How a stored key can still be lost.**
+
+- A CCSD administrator can replace or retire PATH or a record by hand, for example with `ccsd-ctl vault import --replace`. init-host trusts the records it finds.
+- Two runs at the same time on one PATH can end with the older keyring stored. The run whose store came last then exits 1. Run again with the same phrase and an `--epoch` above both, which stores every version again. Two runs with the override at the same time can leave the stored keyring and the role passwords from different phrases. Run one init-host at a time.
+- After CCSD is restored from a backup, its records can be older than the keys the app has used. Give an `--epoch` above every one used before.
 - A host whose key history came from more than one phrase stays on the file form.
 
-Code: `check_kms_target`, `ccsd_path_fault` and `store_keyring` in `crates/melt-cli/src/init_host.rs`, and `render` in `crates/melt-cred/src/keyfile.rs`. Tests (`init_host.rs`, against real Postgres and core behind its daemon socket): `the_master_keys_go_to_ccsd_and_no_file_is_written`, `a_second_epoch_replaces_the_ccsd_keyring_with_every_version`, `kms_ccsd_path_refuses_out_and_previous_keys_by_name`, `run_itself_refuses_previous_keys_and_a_relative_path_with_the_ccsd_target`, `a_generated_phrase_is_refused_for_a_ccsd_keyring_above_epoch_one`, `a_kms_ccsd_path_among_the_database_password_paths_is_refused`, `a_kms_ccsd_path_ccsd_cannot_store_is_refused_before_any_change`, `the_path_rules_match_what_a_real_ccsd_stores_and_refuses_at_each_edge`, `an_epoch_whose_keyring_does_not_fit_one_ccsd_secret_is_refused`, `the_report_names_the_ccsd_keyring_and_no_file_or_key` and `a_refused_ccsd_keyring_store_names_the_path_and_never_a_key`, and `render_and_write_atomic_give_the_same_bytes_for_one_keyring` (`keyfile.rs`).
+Code: `check_kms_target`, `ccsd_path_fault`, `check_no_key_is_lost`, `record_epochs`, `refuse_if_overtaken` and `store_keyring` in `crates/melt-cli/src/init_host.rs`, `render` in `crates/melt-cred/src/keyfile.rs`, `vault_holds` and `vault_import_new` in `crates/melt-cred/src/ccsd.rs`, and `scram_verifier_matches` in `crates/melt-pg/src/lib.rs`. Tests (`init_host.rs`, against real Postgres and core behind its daemon socket): `the_master_keys_go_to_ccsd_and_no_file_is_written`, `a_second_epoch_replaces_the_ccsd_keyring_with_every_version`, `init_host_never_loses_a_stored_key`, `a_ccsd_rotation_works_while_one_declared_role_holds_a_derived_password`, `a_run_that_another_run_overtook_fails`, `the_existence_probe_creates_and_changes_nothing`, `kms_ccsd_path_refuses_what_ccsd_refuses`, `the_path_rules_match_what_a_real_ccsd_stores_and_refuses_at_each_edge`, `kms_ccsd_path_refuses_out_and_previous_keys_by_name`, `run_itself_refuses_previous_keys_and_a_relative_path_with_the_ccsd_target`, `a_generated_phrase_is_refused_for_a_ccsd_keyring_above_epoch_one`, `a_kms_ccsd_path_among_the_database_password_paths_is_refused`, `an_epoch_whose_keyring_does_not_fit_one_ccsd_secret_is_refused`, `the_report_names_the_ccsd_keyring_and_no_file_or_key` and `a_refused_ccsd_keyring_store_names_the_path_and_never_a_key`. Also `render_and_write_atomic_give_the_same_bytes_for_one_keyring` (`keyfile.rs`), `golden_vault_import_new_is_type_70` (`ccsd.rs`) and `a_scram_verifier_matches_its_own_password_and_no_other` (`melt-pg`).
 
 ## Rotating a database password
 
@@ -487,7 +513,7 @@ This order is for the host that serves a release. On the dev path, `melt dev up`
 3. Apply the CCSD policy with `ccsd-ctl policy apply`: the workloads' UID may reach `/melt/db/postgres` and `/melt/db/app_rw` through a broker, the operator may reach `/melt/db/postgres` through a broker, and the operator may have a SCRAM verifier of `/melt/db/postgres` (delivery mode `scram-verifier`). The operator's rule on `/melt/db/postgres` is for the brokers and for the session `melt deploy` prepares for `initdb`. Both rules keep `destinations: ["127.0.0.1:5432"]`, so CCSD limits where the admin brokers may connect. The session of `initdb` names the `destination` of the job's `scram_verifier`. CCSD applies every rule that matches a request, so each `destinations` list that matches must hold that value. A session that names another is refused with `Policy(Destination)`. One that names none is refused with `Policy(MissingValue)`. `ccsd/crates/core/tests/scram_verifier_activation.rs` applies the guide's policy as written and prepares that session with melt's CCSD client.
 4. Bind a session for the operator with `ccsd-ctl session bind` and start the admin role's `ccsd-pg-broker` on the `postgres` database, for the health check.
 5. `melt deploy` a spec with the database alone. `initdb` gets CCSD's verifier of the admin password through `scram_verifier`, and the `pg` health check logs in through the broker of step 4. On the native provider the database's data volume is registered once, to the database service, and `initdb` runs before it ("A setup job writes its service's volume").
-6. Start one admin broker per database `melt init-host` touches, then run `melt init-host --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...` against that database. It creates the application roles through those brokers (the three defaults, or those `--roles FILE` declares), and stores every role password in CCSD. Name one place for the KMS master keys. `--out DIR` writes the key file (`kms/master.keys`), and a later epoch also takes `--previous-keys FILE` and carries every older master key version forward. `--kms-ccsd-path PATH` stores every version in CCSD instead and writes no file ("Rotating the master key"). It reads no admin password.
+6. Start one admin broker per database `melt init-host` touches, then run `melt init-host --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...` against that database. It creates the application roles through those brokers (the three defaults, or those `--roles FILE` declares), and stores every role password in CCSD. Name one place for the KMS master keys. `--out DIR` writes the key file (`kms/master.keys`), and a later epoch also takes `--previous-keys FILE` and carries every older master key version forward. `--kms-ccsd-path PATH`, which requires `--epoch`, stores every version in CCSD instead and writes no file ("Rotating the master key"). It reads no admin password.
 7. Bind a CCSD session for each workload with a `database` block with `ccsd-ctl session bind`, and start `ccsd-pg-broker` on its endpoint ("Database passwords", "What the operator still does by hand").
 8. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role through its own broker, once the database is healthy in the same run. Each service reaches Postgres through its own broker endpoint. The database is unchanged, so it is left alone.
 

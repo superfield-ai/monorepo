@@ -141,9 +141,13 @@ These hand steps are for the host that serves the release. A dev run of a `provi
 
    To rotate later with `--out`, run `melt init-host` again with the same phrase, `--epoch` one higher, an empty `--out`, and `--previous-keys` naming the `kms/master.keys` of the epoch before. Above epoch 1 `--previous-keys` is required. The new key file holds every older master key version plus the new one, so data sealed before the rotation still opens. init-host refuses, before any change, a previous key file that is missing, readable by other users, malformed, or already holding a version at or above the new epoch.
 
-   A host that may keep no key in a file passes `--kms-ccsd-path /melt/kms/master-keys` in place of `--out`. init-host then writes no file. It stores every master key version, 1 to `--epoch`, in CCSD at that path for `--owner-uid`. Each part of the path holds only letters, digits, `_` and `-`, so it has no dot. `--generate` works with it at epoch 1 only. To rotate, run it again with the same phrase on standard input and `--epoch` one higher. Another phrase or a lower epoch replaces the stored keys. See "Rotating the master key" in melt's `docs/design/deploy.md`.
+   A host that may keep no key in a file passes `--kms-ccsd-path /melt/kms/master-keys --epoch 1` in place of `--out`. init-host then writes no file. It stores every master key version, 1 to `--epoch`, in CCSD at that path for `--owner-uid`. The path holds at most 128 bytes, and each of its parts only letters, digits, `_` and `-`, so it has no dot. With this form `--epoch` is required and no flag but `--admin-broker` is given twice. `--generate` works at epoch 1 only, on a new host.
 
-   The app releases the keys from CCSD itself. Put this rule in the policy of step 3. If that policy is applied already, raise `policy_epoch` and apply it again:
+   To rotate, run it again with the same phrase on standard input and `--epoch` one higher. init-host refuses, before any change, an epoch it has already used for that path and a phrase other than the stored one. If a run fails after it started to change things, run it again with `--epoch` one higher. A path another UID owns cannot be reused.
+
+   If a first run with `--generate` fails, nobody saw its phrase. On a new host, run it again with `--generate --recover-failed-generate --epoch 1`. It is refused when CCSD already holds keys at the path. Then choose another path. Never use it on a host whose keys are already stored elsewhere. Read "Rotating the master key" in melt's `docs/design/deploy.md` first.
+
+   The app releases the keys from CCSD itself. Any workload that runs as the owner UID and can reach the CCSD core socket can release them too. Put this rule in the policy of step 3. If that policy is applied already, raise `policy_epoch` and apply it again:
 
    ```json
    {
