@@ -40,9 +40,14 @@
 //! `<state_dir>/cred/lease-audit.jsonl` before the reply (feature `melt-deploy-scheduler-lease-audit-durable-sink`,
 //! [`LeaseAuditLog`]). The file is mode 0600, each line is fsynced, and each names the SHA-256 of the line before
 //! it, across restarts. A line names no secret. When a line cannot be written the socket fails closed.
+//!
+//! The scheduler's own two private keys, the controller's and the worker CA's, come each from a host file or from
+//! CCSD ([`QueueKeys`], feature `melt-scheduler-queue-api-keys-from-ccsd`).
 
+use crate::deploy::{KeySource, QueueApiConn};
 use fastenv::backend::IncarnationId;
 use fastenv::reservations::Replica;
+use melt_cred::ccsd::{CcsdClient, CcsdError};
 use melt_cred::kms::{Kms, KEY_LEN};
 use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
 use melt_cred::socket::{AuditRecord, LeaseServer, ServerHandle, ServerOptions};
@@ -143,6 +148,79 @@ impl Enroller for QuicControllerClient {
     }
 }
 
+/// How long one read or write of a CCSD release may wait. A daemon that does not answer is a refusal.
+const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ask the CCSD daemon at `socket` to release the static secret `path` to this process (ccsd ADR 0012, socket
+/// release). CCSD decides from this process's UID and its policy. A refusal reads `<field>: ccsd <path>: <why>` and
+/// holds no byte of a secret.
+pub fn release_secret(
+    socket: &Path,
+    field: &str,
+    path: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    CcsdClient::connect(socket, CCSD_TIMEOUT)
+        .and_then(|mut c| c.secret_release(path))
+        .map(|(secret, _version)| secret)
+        .map_err(|e| {
+            let why = match e {
+                // CCSD's own text, which never holds a value.
+                CcsdError::RuntimeRefused { reason, .. } => reason,
+                other => other.to_string(),
+            };
+            format!("{field}: ccsd {path}: {why}")
+        })
+}
+
+/// One `queue_api` private key as the scheduler holds it. It has no `Debug`, so it cannot be printed.
+pub enum QueueKey {
+    /// The host file of a `*_file` field, read at each use.
+    File(PathBuf),
+    /// The PEM CCSD released when the scheduler started. It is in this process's memory only, zeroized on drop.
+    Released(Zeroizing<String>),
+}
+
+impl QueueKey {
+    /// A file source stays a path. A CCSD source is released now, and refused under `field` when CCSD refuses it or
+    /// `parses` says the secret is no private key. A refused CCSD key never falls back to a file.
+    fn take(source: &KeySource, field: &str, parses: fn(&str) -> bool) -> Result<QueueKey, String> {
+        match source {
+            KeySource::File(p) => Ok(QueueKey::File(p.clone())),
+            KeySource::Ccsd { socket, path } => {
+                let secret = release_secret(socket, field, path)?;
+                // A parser's own error can quote the bytes, so none is kept.
+                std::str::from_utf8(&secret)
+                    .ok()
+                    .filter(|pem| parses(pem))
+                    .map(|pem| QueueKey::Released(Zeroizing::new(pem.to_owned())))
+                    .ok_or_else(|| {
+                        format!("{field}: ccsd {path}: the secret is not a usable PEM private key")
+                    })
+            }
+        }
+    }
+}
+
+/// The two private keys of `queue_api`, as the scheduler holds them for its whole run.
+pub struct QueueKeys {
+    pub controller: QueueKey,
+    pub worker_ca: QueueKey,
+}
+
+impl QueueKeys {
+    /// Take each key from its source. Each `*_ccsd` key is released here, once, as this process's UID.
+    pub fn take(q: &QueueApiConn) -> Result<QueueKeys, String> {
+        Ok(QueueKeys {
+            controller: QueueKey::take(&q.key, "queue_api.key_ccsd", |pem| {
+                melt_quic::Identity::check_private_key(pem.as_bytes()).is_ok()
+            })?,
+            worker_ca: QueueKey::take(&q.worker_ca_key, "queue_api.worker_ca_key_ccsd", |pem| {
+                rcgen::KeyPair::from_pem(pem).is_ok()
+            })?,
+        })
+    }
+}
+
 /// The certificate authority the API server trusts for client certificates, as PEM.
 pub struct WorkerCa {
     cert_pem: String,
@@ -152,15 +230,19 @@ pub struct WorkerCa {
 }
 
 impl WorkerCa {
-    /// Read the spec's `queue_api` files. The key is checked now, so a bad key refuses the wiring, not a start.
-    pub fn from_files(q: &crate::deploy::QueueApiConn) -> Result<WorkerCa, String> {
+    /// Read the spec's `queue_api` certificate files and take the authority's key from `key`. The key is checked
+    /// now, so a bad key refuses the wiring, not a start.
+    pub fn from_spec(q: &QueueApiConn, key: &QueueKey) -> Result<WorkerCa, String> {
         let read = |p: &Path, what: &str| {
             std::fs::read_to_string(p)
                 .map_err(|e| format!("queue_api.{what}: cannot read {}: {e}", p.display()))
         };
         let ca = WorkerCa {
             cert_pem: read(&q.worker_ca_file, "worker_ca_file")?,
-            key_pem: Zeroizing::new(read(&q.worker_ca_key_file, "worker_ca_key_file")?),
+            key_pem: match key {
+                QueueKey::File(p) => Zeroizing::new(read(p, "worker_ca_key_file")?),
+                QueueKey::Released(pem) => pem.clone(),
+            },
             server_ca_pem: read(&q.ca_file, "ca_file")?,
         };
         ca.issuer()?;

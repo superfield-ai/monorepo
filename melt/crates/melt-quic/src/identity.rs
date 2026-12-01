@@ -26,6 +26,16 @@ impl Identity {
         Ok(Identity { chain, key })
     }
 
+    /// Whether `key_pem` holds a PEM private key a handshake can be signed with, such as a key a credential manager
+    /// released. The error holds no byte of it: the PEM parser's own error can quote a line of the key.
+    pub fn check_private_key(key_pem: &[u8]) -> Result<()> {
+        PrivateKeyDer::from_pem_slice(key_pem)
+            .ok()
+            .and_then(|key| provider().key_provider.load_private_key(key).ok())
+            .map(drop)
+            .ok_or_else(|| Error::Config("private key: not a usable PEM private key".into()))
+    }
+
     /// SHA-256 of the leaf certificate in this chain, lowercase hex, matching [`crate::Peer::fingerprint`].
     pub fn fingerprint(&self) -> String {
         crate::peer::fingerprint_der(self.chain[0].as_ref())
