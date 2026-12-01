@@ -78,7 +78,7 @@ Evidence: both exit 0 when the certificate lives at least seven more days. `cert
 
 ## Deploy
 
-1. Build the image. It prints the layout path and the manifest digest. The spec pins that digest.
+1. Build the image on a development or control host, never on a staging or production host. It prints the layout path and the manifest digest. The spec pins that digest.
 
 ```sh
 melt image build --binary <static-binary> --out <layout-dir>
@@ -86,7 +86,13 @@ melt image build --binary <static-binary> --out <layout-dir>
 
 Evidence: the command prints the layout path, the entrypoint, and a `sha256:` digest. The same inputs print the same digest.
 
+Copy the layout directory to the host, and check the copy there against the digest the spec pins: set `TARGET_DIGEST` to that digest and run `melt image verify <layout-dir>`.
+
+Evidence: exit 0, and a line `image verify: <layout-dir> is sha256:<digest>`. A copy that differs exits 1 and names both digests.
+
 2. Prepare the host once, in the order of `melt/docs/design/deploy.md` ("Operator order for a new host"). The password of the database is imported into CCSD and never written to a file.
+
+These steps are the one-account model: one Unix account runs CCSD, its brokers, `melt deploy` and the workloads. A workload that is taken over could ask CCSD for a database password, because CCSD tells callers apart only by Unix account. Use this model on a development or staging host only, never in production. Separate accounts need a Melt feature of their own (`melt/docs/design/deploy.md`, "Operator order for a new host", "The one-account model").
 
 ```sh
 ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator-uid> --tier 1 --provider melt-pg
@@ -260,7 +266,7 @@ Evidence: the next `superfield-platform backup` signs a manifest that the new pu
 
 5. The database password, through CCSD. Feature `platform-database-password-rotation-through-ccsd`. Platform holds no database password (`architecture.md`, "The database password comes from CCSD"). CCSD holds it, and the CCSD Postgres broker logs in with it. A Postgres role has one password, so CCSD rotates a blue and green pair of login roles that share one group role (CCSD ADR 0014). Rotation changes which login is active and its password, and retires the other. Platform's connection settings do not change.
 
-`melt deploy` sets this up (feature `melt-deploy-starts-pg-broker-in-rotation-mode`, `melt/docs/design/deploy.md`, "Rotating a database password"). Before the first deploy, the operator does what only the operator can do:
+`melt deploy` sets this up (feature `melt-deploy-starts-pg-broker-in-rotation-mode`, `melt/docs/design/deploy.md`, "Rotating a database password"). It is the one-account model of "Deploy", step 2, with its risk, and it is not for production. Before the first deploy, the operator does what only the operator can do:
 
 - Starts `ccsd` with the deploying UID as `--admin`, `--pg-broker UID=PROVIDER` and `--rotation-provider PROVIDER`.
 - Applies a policy with a `rotate` rule for the workload's UID on `$PATH_DB`, and an `authorize` rule for `/platform/**` (the login's path, the administrator's path and the Postgres administrator's own path).
@@ -381,7 +387,7 @@ Evidence: it prints `pg_rotation <role>: started the session supervisor`, and `m
 
 ### Redeploy after an upgrade
 
-Use this after you build a newer `melt` or CCSD. A plain `melt deploy` is not enough. It keeps a broker that already listens, so the old broker program keeps running. It also leaves an unchanged workload alone. This procedure stops the platform, so plan the downtime.
+Use this to put a newer `melt` or CCSD on the host. Build it on a development or control host, never on a staging or production host, and copy it to this host by digest. A plain `melt deploy` is not enough. It keeps a broker that already listens, so the old broker program keeps running. It also leaves an unchanged workload alone. This procedure stops the platform, so plan the downtime.
 
 1. Stop your own process supervisor of `melt deploy scheduler` and `melt deploy backup-worker`, if the spec uses them. Then stop the deployment, before you replace any program.
 
@@ -395,7 +401,7 @@ Evidence: exit 0. For each `pg_rotation` entry it prints that it stopped the ses
 
 Evidence: nothing answers on the administrator's broker socket. `ccsd` exits 0. Exit status 1 means the clean stop was refused, so the next start needs a reconcile.
 
-3. Replace `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` together. Do not downgrade CCSD past its store format version (see "Rollback").
+3. Install the copied `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` together, after each copy's SHA-256 matches the one from the build host. Do not downgrade CCSD past its store format version (see "Rollback").
 
 4. Start `ccsd` with the flags it had. If it asks for a reconcile, follow steps 2 and 3 of "Recover after a host restart or a power loss". Do not run `melt deploy resume`: `stop` removed the session record.
 
