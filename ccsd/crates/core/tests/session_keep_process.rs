@@ -13,6 +13,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -447,16 +448,7 @@ impl Host {
 
     /// Every journaled event and audit record, in order.
     fn replay(&self) -> (Vec<Event>, Vec<AuditRecord>) {
-        let (mut events, mut audit) = (Vec::new(), Vec::new());
-        ccsd_core::journal::replay_readonly(&self.journal(), |e, a| {
-            events.push(e.clone());
-            if let Some(sa) = a {
-                audit.push(AuditRecord::decode(&sa.bytes).unwrap());
-            }
-            Ok(())
-        })
-        .unwrap();
-        (events, audit)
+        replay(&self.journal())
     }
 
     /// The `(new expiry, time)` of every renewal core journaled for `session`.
@@ -504,6 +496,20 @@ impl Host {
     }
 }
 
+/// Every event and audit record of the journal at `path`, in order.
+fn replay(path: &Path) -> (Vec<Event>, Vec<AuditRecord>) {
+    let (mut events, mut audit) = (Vec::new(), Vec::new());
+    ccsd_core::journal::replay_readonly(path, |e, a| {
+        events.push(e.clone());
+        if let Some(sa) = a {
+            audit.push(AuditRecord::decode(&sa.bytes).unwrap());
+        }
+        Ok(())
+    })
+    .unwrap();
+    (events, audit)
+}
+
 /// The sessions `session keep` said it bound, in order.
 fn bound(log: &str) -> Vec<[u8; 16]> {
     log.lines()
@@ -524,6 +530,10 @@ fn brokers(log: &str) -> Vec<i32> {
 // ---- a minimal workload client, with no password anywhere ------------------
 
 fn login(socket: &Path) -> Result<String, String> {
+    login_as(socket, USER, "postgres")
+}
+
+fn login_as(socket: &Path, role: &str, database: &str) -> Result<String, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let mut buf = BytesMut::new();
@@ -541,7 +551,7 @@ fn login(socket: &Path) -> Result<String, String> {
         }
     };
     let mut out = BytesMut::new();
-    frontend::startup_message([("user", USER), ("database", "postgres")], &mut out).unwrap();
+    frontend::startup_message([("user", role), ("database", database)], &mut out).unwrap();
     s.write_all(&out).map_err(|e| e.to_string())?;
     loop {
         match next(&mut s)? {
@@ -1024,4 +1034,306 @@ fn session_keep_refuses_what_it_cannot_keep() {
     let (code, err) = run(keep(host.session_flags(), &["false"]));
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("exited at its first start"), "{err}");
+}
+
+// ---- the commands of the scaffold's deploy guide, as written -----------------
+
+/// `docs/deploy.md` of an app `melt new` writes.
+const GUIDE: &str = include_str!("../../../../melt/crates/melt-cli/templates/deploy-guide.md");
+
+/// Each broker the guide's steps start: its endpoint under `pg/`, and the role and database a login through it names.
+/// `health`, `seed` and `server` are the endpoints of the scaffold's deploy specs.
+const GUIDE_BROKERS: [(&str, &str, &str); 7] = [
+    ("health", USER, "postgres"),
+    ("init-postgres", USER, "postgres"),
+    ("init-superfield_app", USER, "superfield_app"),
+    ("init-superfield_analytics", USER, "superfield_analytics"),
+    ("init-superfield_audit", USER, "superfield_audit"),
+    ("seed", USER, "superfield_app"),
+    ("server", "app_rw", "superfield_app"),
+];
+
+/// The databases the guide's brokers name, and the password of the role `app_rw`, which `melt init-host` would make.
+fn app_databases() -> &'static str {
+    static PASSWORD: OnceLock<String> = OnceLock::new();
+    PASSWORD.get_or_init(|| {
+        let mut raw = [0u8; 24];
+        getrandom::fill(&mut raw).unwrap();
+        let password = hex(&raw);
+        for db in ["superfield_app", "superfield_analytics", "superfield_audit"] {
+            pg().psql(&format!("create database {db}")).unwrap();
+        }
+        pg().psql(&format!(
+            "create role app_rw login password '{password}'; \
+             grant connect on database superfield_app to app_rw"
+        ))
+        .unwrap();
+        password
+    })
+}
+
+/// The `sh` blocks of step `n` under "The first deploy", as written, without the list item's indent.
+fn guide_step(n: u32) -> String {
+    let (_, first) = GUIDE
+        .split_once("\n## The first deploy\n")
+        .expect("the section");
+    let first = first.split("\n## ").next().unwrap();
+    let (_, from) = first
+        .split_once(&format!("\n{n}. "))
+        .unwrap_or_else(|| panic!("no step {n}"));
+    let step = from.split(&format!("\n{}. ", n + 1)).next().unwrap();
+    let mut inside = false;
+    let mut script = String::new();
+    for line in step.lines() {
+        match line.trim() {
+            "```sh" => inside = true,
+            "```" => inside = false,
+            _ if inside => {
+                script.push_str(line.strip_prefix("   ").unwrap_or(line));
+                script.push('\n');
+            }
+            _ => {}
+        }
+    }
+    assert!(!script.is_empty(), "step {n} has no command");
+    script
+}
+
+/// A shell script in a process group of its own, its output in one file. Everything it started ends on drop.
+struct Shell {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Shell {
+    fn start(script: &str, path: &str, log: PathBuf) -> Shell {
+        let out = std::fs::File::create(&log).unwrap();
+        let child = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!("set -e\n{script}\nwait\n"))
+            .env_clear()
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .process_group(0)
+            .spawn()
+            .expect("run bash");
+        Shell { child, log }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let group = -(self.child.id() as i32);
+        // SAFETY: the group of our own child, which this test started and has not reaped.
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        std::thread::sleep(Duration::from_secs(2));
+        // SAFETY: as above.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+fn program(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `ccsd-ctl` with the renewal of `session keep` taken out: it binds as `session bind` does and runs the broker.
+fn ctl_without_renewal() -> String {
+    format!(
+        r#"#!/bin/bash
+set -e
+real={}
+if [[ "$3 $4" != "session keep" ]]; then exec "$real" "$@"; fi
+socket=$2
+shift 4
+flags=()
+while [[ "$1" != "--" ]]; do flags+=("$1"); shift; done
+shift
+ids=$("$real" --socket "$socket" session bind "${{flags[@]}}")
+exec "$@" $ids
+"#,
+        env!("CARGO_BIN_EXE_ccsd-ctl")
+    )
+}
+
+/// A new host after the commands of steps 1 to 4, the broker loop of step 6, and step 7 of the guide, run as written.
+/// Placeholders are filled in as the guide says, the paths move under a temporary directory, and `127.0.0.1:5432` is
+/// the test Postgres. Two things stand in. `openssl` prints that server's password, so step 2 imports it. `melt
+/// init-host`, which is not this crate's program, is replaced by the import of the one role password the server's
+/// broker reads, for the owner the guide gives it.
+struct GuideHost {
+    dir: tempfile::TempDir,
+    _ccsd: Shell,
+    steps: Shell,
+}
+
+impl GuideHost {
+    fn new(renewal: bool) -> GuideHost {
+        let password = app_databases();
+        let dir = private_dir();
+        let root = dir.path().to_str().unwrap().to_string();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        program(
+            &bin.join("openssl"),
+            &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", pg().password),
+        );
+        if !renewal {
+            program(&bin.join("ccsd-ctl"), &ctl_without_renewal());
+        }
+        let shipped = Path::new(env!("CARGO_BIN_EXE_ccsd")).parent().unwrap();
+        let path = format!("{}:{}:/usr/bin:/bin", bin.display(), shipped.display());
+        let uid = me().to_string();
+        let digest = format!("sha256:{}", hex(&DIGEST));
+        let fill = |text: String| {
+            text.replace("/var/lib/ccsd/__NAME__", &root)
+                .replace("__NAME__", "guide")
+                .replace("127.0.0.1:5432", &upstream())
+                .replace("OPERATOR_UID", &uid)
+                .replace("sha256:MIGRATE_DIGEST", &digest)
+                .replace("sha256:SERVER_DIGEST", &digest)
+        };
+
+        let ccsd = Shell::start(&fill(guide_step(1)), &path, dir.path().join("ccsd.log"));
+        wait_for(
+            "ran the guide's ccsd",
+            60,
+            || ccsd.log(),
+            || ccsd.log().contains("listening on"),
+        );
+        let log = ccsd.log();
+        let created = log
+            .lines()
+            .find(|l| l.contains("created store"))
+            .unwrap_or_else(|| panic!("no created store line: {log}"));
+        let store_id = created.rsplit(' ').next().unwrap().to_string();
+
+        let six = guide_step(6);
+        let (brokers, init_host) = six
+            .split_once("melt init-host ")
+            .expect("step 6 runs init-host");
+        let (_, owner) = init_host.split_once("--owner-uid ").expect("an owner");
+        let owner = owner.split(" --").next().unwrap();
+        let stand_in = format!(
+            "printf '%s\\n' '{password}' | ccsd-ctl --socket \"$sock\" vault import --path /melt/db/app_rw \
+             --owner-uid {owner} --tier 1 --provider melt-pg\n"
+        );
+        let script = [
+            guide_step(2),
+            guide_step(3).replace("STORE_ID", &store_id),
+            guide_step(4),
+            brokers.to_string(),
+            stand_in,
+            guide_step(7),
+        ]
+        .map(&fill)
+        .concat();
+        for placeholder in ["__", "STORE_ID", "_UID", "_DIGEST", "/var/lib/ccsd"] {
+            assert!(!script.contains(placeholder), "{placeholder}: {script}");
+        }
+        let steps = Shell::start(&script, &path, dir.path().join("steps.log"));
+        GuideHost {
+            dir,
+            _ccsd: ccsd,
+            steps,
+        }
+    }
+
+    fn socket_of(&self, broker: &str) -> PathBuf {
+        self.dir.path().join(format!("pg/{broker}/.s.PGSQL.5432"))
+    }
+
+    /// Waits until every broker of the guide listens, and returns the time then: every session is bound by it.
+    fn every_broker_listens(&self) -> Instant {
+        wait_for(
+            "started every broker of the guide",
+            60,
+            || self.steps.log(),
+            || {
+                GUIDE_BROKERS
+                    .iter()
+                    .all(|(b, _, _)| self.socket_of(b).exists())
+            },
+        );
+        Instant::now()
+    }
+
+    /// The job's login through each broker, 90 seconds after `bound_at`.
+    fn logins_90_seconds_after(&self, bound_at: Instant) -> Vec<(&str, Result<String, String>)> {
+        std::thread::sleep(Duration::from_secs(90).saturating_sub(bound_at.elapsed()));
+        assert!(bound_at.elapsed() >= Duration::from_secs(90));
+        GUIDE_BROKERS
+            .iter()
+            .map(|(b, role, db)| (*b, login_as(&self.socket_of(b), role, db)))
+            .collect()
+    }
+
+    /// Every session core journaled a renewal of, with the new expiry of each.
+    fn renewed(&self) -> std::collections::BTreeMap<[u8; 16], Vec<u64>> {
+        let (events, _) = replay(&self.dir.path().join("store/journal.log"));
+        let mut out = std::collections::BTreeMap::<[u8; 16], Vec<u64>>::new();
+        for e in events {
+            if let Event::SessionRenewed { id, expiry, .. } = e {
+                out.entry(id).or_default().push(expiry);
+            }
+        }
+        out
+    }
+}
+
+/// Criteria 1, 2 and 5 on the commands themselves: following the guide `melt new` writes, the seed job, the server and
+/// every administrator broker accept a login 90 seconds after the bind, and the signed audit holds one record for every
+/// renewal.
+#[test]
+fn following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind() {
+    let host = GuideHost::new(true);
+    let bound_at = host.every_broker_listens();
+
+    let logins = host.logins_90_seconds_after(bound_at);
+    let expected: Vec<(&str, Result<String, String>)> = GUIDE_BROKERS
+        .iter()
+        .map(|(b, role, _)| (*b, Ok(role.to_string())))
+        .collect();
+    assert_eq!(logins, expected, "{}", host.steps.log());
+
+    let renewed = host.renewed();
+    assert_eq!(renewed.len(), GUIDE_BROKERS.len(), "{renewed:?}");
+    let (_, audit) = replay(&host.dir.path().join("store/journal.log"));
+    for (session, expiries) in &renewed {
+        assert!(expiries.len() >= 3, "{expiries:?}");
+        let records: Vec<(u32, u16)> = audit
+            .iter()
+            .filter(|r| r.action == AuditAction::SessionRenew as u8 && r.session_id == *session)
+            .map(|r| (r.principal_uid, r.outcome))
+            .collect();
+        // A renewal may land between the two reads of the journal.
+        assert!(records.len() >= expiries.len(), "{records:?}");
+        assert!(
+            records.iter().all(|r| *r == (me(), OUTCOME_ALLOWED)),
+            "{records:?}"
+        );
+    }
+    let log = host.steps.log();
+    assert_eq!(bound(&log).len(), GUIDE_BROKERS.len(), "{log}");
+}
+
+/// Defeat run: the same commands with the renewal taken out of `session keep`. Every login, the seed job's included, is
+/// refused as expired 90 seconds after the bind.
+#[test]
+fn defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused() {
+    let host = GuideHost::new(false);
+    let bound_at = host.every_broker_listens();
+
+    for (broker, login) in host.logins_90_seconds_after(bound_at) {
+        let refused = login.expect_err(broker);
+        assert!(refused.contains("(refusal 14)"), "{broker}: {refused}");
+    }
+    assert!(host.renewed().is_empty(), "{:?}", host.renewed());
 }

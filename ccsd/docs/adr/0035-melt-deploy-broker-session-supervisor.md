@@ -38,6 +38,7 @@ A broker that `melt deploy` starts in rotation mode holds a session that lasts 6
 
 - The daemon's `--pg-workload` supervision: it starts a broker only on a bind and does not renew an operator-bound session.
 - Letting an administrator renew another UID's session, so `session keep` could serve a workload under its own UID: it widens renewal authority, which is the owner's alone.
+- A `session keep` that renews and leaves the broker to another UID: a rebind makes a new session, and the command cannot restart another account's broker on it. So the scaffold's new-host order runs the operator, the brokers and the workloads as one account, at the cost melt records (`melt/docs/design/deploy.md`, "Operator order for a new host", "One account").
 - A new refusal code for a restart-invalidated session: `UnknownSession` already says what the caller needs, and melt's client already documented it so.
 - A rebind after any `Denied` answer, with core telling the two apart elsewhere: a caller that does not know the difference would bind.
 - A longer session: the 60 second bound is policy (runtime chapter 7, step 2).
