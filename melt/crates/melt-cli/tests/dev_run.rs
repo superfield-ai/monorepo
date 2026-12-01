@@ -1311,6 +1311,7 @@ fn status_pg_rotation_line_is_not_broker_serving_until_the_supervisor_restarts_t
     let pid = |app: &Serving| app.supervisor.as_ref().expect("a supervisor").0.id();
     // The one line of `app_rw`, and the exit code, while the holder answers `ready` and `ingest` serves.
     let asked = |case: &str| -> (Option<i32>, String) {
+        run.record("ingest", "ok", "session renewed");
         let (code, lines) = run.status("ready\n");
         assert!(
             lines.iter().any(|l| l == "dev status: ready"),
