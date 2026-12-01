@@ -2,7 +2,7 @@
 
 This runbook is for the person who runs Platform on a host. It names deploy, rollback, backup, restore, secret rotation, recovery, upgrade, and a hung deploy lock. Each step has its exact command and the evidence that it worked.
 
-No production host is chosen, and by owner decision of 15 November 2026 it is an optional, swappable choice. The host, its DNS name, and its certificate authority are named parameters (see "Parameters"). The runbook fits any host that runs `melt-runtime`. `platform/tests/hosted_host_target.rs` runs these steps on a host target that is not the runner's default loopback address.
+No production host is chosen, and by owner decision of 15 November 2026 it is an optional, swappable choice. The host, its DNS name, and its certificate authority are named parameters (see "Parameters"). The runbook fits a development or staging host that runs `melt-runtime`. Its database steps are not for production ("Deploy", step 2). `platform/tests/hosted_host_target.rs` runs these steps on a host target that is not the runner's default loopback address.
 
 Every command in a `sh` block exists in this repository today. `scripts/check-operator-runbook.py` resolves each one to a real binary and subcommand, and fails the fast gate when one does not. A step with no command yet says **Not built** and names the plan feature or the gap. The facts behind each step live in [architecture.md](architecture.md) ("Running Platform on a host", "Repository backup and restore") and in `melt/docs/design/deploy.md`. This file holds the procedure only.
 
@@ -12,7 +12,7 @@ Set these once for the host. Nothing below names a real host.
 
 | Parameter           | Meaning                                                                                                   |
 | ------------------- | --------------------------------------------------------------------------------------------------------- |
-| `$HOST_NAME`        | The machine that runs `melt-runtime`. Any host that gives the tier the spec asks for.                     |
+| `$HOST_NAME`        | The machine that runs `melt-runtime`. A development or staging host with the tier the spec asks for.      |
 | `$DNS_NAME`         | The public name of the edge. It makes `PLATFORM_PUBLIC_ORIGIN=https://$DNS_NAME`, with no trailing slash. |
 | `$CA_BUNDLE`        | The certificate authority that signed the edge's certificate. Clients trust it through `SF_CA_FILE`.      |
 | `$TLS_CERT` / `$TLS_KEY` | The edge's chain and key, from that authority. They become `PLATFORM_TLS_CERT` and `PLATFORM_TLS_KEY`. |
@@ -92,7 +92,7 @@ Evidence: exit 0, and a line `image verify: <layout-dir> is sha256:<digest>`. A 
 
 2. Prepare the host once, in the order of `melt/docs/design/deploy.md` ("Operator order for a new host"). The password of the database is imported into CCSD and never written to a file.
 
-These steps are the one-account model: one Unix account runs CCSD, its brokers, `melt deploy` and the workloads. A workload that is taken over could ask CCSD for a database password, because CCSD tells callers apart only by Unix account. Use this model on a development or staging host only, never in production. Separate accounts need a Melt feature of their own (`melt/docs/design/deploy.md`, "Operator order for a new host", "The one-account model").
+These steps are the one-account model: one Unix account runs CCSD, its brokers, `melt deploy` and the workloads. A workload that is taken over could ask CCSD for a database password, because CCSD tells callers apart only by Unix account. The owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner has not yet accepted this wider risk. Use this model on a development or staging host only, never in production. Separate accounts need a Melt feature of their own (`melt/docs/design/deploy.md`, "Operator order for a new host", "The one-account model").
 
 ```sh
 ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator-uid> --tier 1 --provider melt-pg
@@ -266,7 +266,7 @@ Evidence: the next `superfield-platform backup` signs a manifest that the new pu
 
 5. The database password, through CCSD. Feature `platform-database-password-rotation-through-ccsd`. Platform holds no database password (`architecture.md`, "The database password comes from CCSD"). CCSD holds it, and the CCSD Postgres broker logs in with it. A Postgres role has one password, so CCSD rotates a blue and green pair of login roles that share one group role (CCSD ADR 0014). Rotation changes which login is active and its password, and retires the other. Platform's connection settings do not change.
 
-`melt deploy` sets this up (feature `melt-deploy-starts-pg-broker-in-rotation-mode`, `melt/docs/design/deploy.md`, "Rotating a database password"). It is the one-account model of "Deploy", step 2, with its risk, and it is not for production. Before the first deploy, the operator does what only the operator can do:
+`melt deploy` sets this up (feature `melt-deploy-starts-pg-broker-in-rotation-mode`, `melt/docs/design/deploy.md`, "Rotating a database password"). It is the one-account model of "Deploy", step 2, with its risks, and it is not for production. Before the first deploy, the operator does what only the operator can do:
 
 - Starts `ccsd` with the deploying UID as `--admin`, `--pg-broker UID=PROVIDER` and `--rotation-provider PROVIDER`.
 - Applies a policy with a `rotate` rule for the workload's UID on `$PATH_DB`, and an `authorize` rule for `/platform/**` (the login's path, the administrator's path and the Postgres administrator's own path).
@@ -438,7 +438,7 @@ Evidence: `melt deploy` prints `so nothing was provisioned`, `started ccsd-pg-br
 
 `melt/crates/melt-cli/tests/deploy_pg_rotation.rs` (`the_runbook_upgrade_and_hung_lock_steps_run_as_written`) reads this section, "Recover after a host restart or a power loss" and "Clear a hung deploy lock holder" from this file and runs their commands against a real `ccsd`, broker, Postgres and `melt`. It runs this sequence twice: with a clean stop of `ccsd`, and with the branch of step 4, where `ccsd` is ended with `SIGKILL` and the reconcile is confirmed. Of the recovery section it runs the command of step 3 only, and reads what `ccsd` prints for step 1. Its step 3 copies one build over itself.
 
-**Not proven:** no test runs this sequence with two builds, or with a clean stop that `ccsd` refuses. No test runs these steps on a spec with `provider: fastenv`, runs steps 1, 2 and 4 of the recovery section as written, or stops a command through a process supervisor (step 2). Not run by any test: stopping and starting your supervisor of `melt deploy scheduler` and `melt deploy backup-worker` (steps 1 and 6). Those steps apply only if the spec uses them. They name your own process supervisor and give no command, and the test's spec cannot use either: both run on the native provider alone, and the test checks that they say so. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
+**Not proven:** no test runs this sequence with two builds, or with a clean stop that `ccsd` refuses. No test runs these steps on a spec with `provider: fastenv`, runs steps 1, 2 and 4 of the recovery section as written, or stops a command through a process supervisor (step 2). No test compares the SHA-256 of upgrade step 3 with a build host's. Not run by any test: stopping and starting your supervisor of `melt deploy scheduler` and `melt deploy backup-worker` (steps 1 and 6). Those steps apply only if the spec uses them. They name your own process supervisor and give no command, and the test's spec cannot use either: both run on the native provider alone, and the test checks that they say so. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
 
 ### Clear a hung deploy lock holder
 
@@ -480,7 +480,7 @@ Evidence: the TLS handshake verifies against `$CA_BUNDLE`, `GET /health` over `h
 
 ## Values that change when the production host is chosen
 
-Nothing else changes. The same `melt deploy $SPEC` runs unchanged.
+The host values below change. This runbook is not yet an order for production. Its database steps use the one-account model, which production must not use. Separate accounts need a Melt feature of their own.
 
 | Value                                            | Where it is set                                              |
 | ------------------------------------------------ | ------------------------------------------------------------ |

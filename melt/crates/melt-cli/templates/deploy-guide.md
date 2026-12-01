@@ -15,6 +15,15 @@ The `after` edges in `deploy/deploy.yaml` fix this order:
 ## Before the first deploy
 
 - Build every binary and image on a development or control host. Never build one on a staging or production host. A step there only installs, verifies and runs what was built.
+- Have an administrator set up the host once. Superfield's tools need no root. These specs and steps use directories that only an administrator can make. On the serving host, the administrator makes `/var/lib/ccsd/__NAME__`, `/var/lib/melt/__NAME__`, `/etc/__NAME__` and `/srv/images`, owned by your user, mode 0700. On the build host, the administrator makes `/srv/images` the same way. `USER` and `GROUP` below are what `id -un` and `id -gn` print for you. The `cgroup:` line of the specs needs no setup, because only a root deploy uses it. melt takes its limits from your user's own cgroup. On a host that gives none, services run without limits, and `melt deploy` warns `no cgroup limits`.
+
+  ```sh
+  # Run once on the serving host, as the administrator.
+  install -d -m 0700 -o USER -g GROUP /var/lib/ccsd/__NAME__ /var/lib/melt/__NAME__ /etc/__NAME__ /srv/images
+  # Run once on the build host, as the administrator.
+  install -d -m 0700 -o USER -g GROUP /srv/images
+  ```
+
 - Add the binaries `__NAME__-server` and `__NAME__-worker`. Each must answer `GET /health` on its `LISTEN_ADDR`. Each reads every secret from the `_FILE` path its `env` names.
 - Build each binary static, for example with `--target x86_64-unknown-linux-musl`. `melt image build` refuses a dynamically linked binary.
 - Put the schema in `db/seed.json`, the master seed `melt migrate seed` applies. The image build below puts it at `/app/web/seed.json`.
@@ -27,9 +36,10 @@ melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-work
 melt image build --binary "$(command -v melt)" --assets db --out /srv/images/__NAME__-migrate
 ```
 
-When the host that serves the release is another host, copy each layout directory to the same path there, and install `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` there from a build host too. On the serving host, check each image against the digest on its `image:` line. `melt image verify` compares the layout's image with the digest in `TARGET_DIGEST`, and exits 1 when they differ.
+When the host that serves the release is another host, copy each layout directory to the same path there, and install `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` there from a build host too. Check that the SHA-256 of each installed program equals the one the build host has: run the `sha256sum` line below on both and compare. On the serving host, check each image against the digest on its `image:` line. `melt image verify` compares the layout's image with the digest in `TARGET_DIGEST`, and exits 1 when they differ.
 
 ```sh
+sha256sum "$(command -v melt)" "$(command -v ccsd)" "$(command -v ccsd-ctl)" "$(command -v ccsd-pg-broker)"
 TARGET_DIGEST=sha256:SERVER_DIGEST melt image verify /srv/images/__NAME__-server
 TARGET_DIGEST=sha256:WORKER_DIGEST melt image verify /srv/images/__NAME__-worker
 TARGET_DIGEST=sha256:MIGRATE_DIGEST melt image verify /srv/images/__NAME__-migrate
@@ -41,7 +51,7 @@ A database password always comes from CCSD, Superfield's credential manager. No 
 
 Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt`.
 
-**One account, for development and staging only.** These steps run CCSD, its brokers, `melt deploy` and every workload on one Unix account, yours. CCSD tells callers apart only by Unix account. So a workload that is taken over could ask CCSD for a database password. Do not use these steps for production. Separate accounts need a Melt feature that does not exist yet.
+**One account, for development and staging only.** These steps run CCSD, its brokers, `melt deploy` and every workload on one Unix account, yours. CCSD tells callers apart only by Unix account. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner has not yet accepted this wider risk. Do not use these steps for production. Separate accounts need a Melt feature that does not exist yet.
 
 You run every command as yourself, an ordinary user and not root, CCSD's administrator. `melt deploy` then runs every job and service as your UID too, and warns you that isolation is weak. So every CCSD session in these steps names your UID, every password is stored for your UID, and every broker runs as you under `ccsd-ctl session keep`, which renews its session.
 
@@ -268,7 +278,7 @@ Each exits 1 when it finds something or cannot check something. `melt dev scan` 
 ## Limits
 
 - Each broker of this guide runs under `ccsd-ctl session keep`. The command renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). Nothing starts the command itself again. After a reboot, start `ccsd` and then each broker of steps 4 and 7, or run them all under your host's process supervisor. When CCSD stopped without closing its store, as on a power loss, it first needs `--responder` and a reconcile (ccsd ADR 0010), and grants nothing until then.
-- One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. That risk is accepted for development and staging only, never for production. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
+- One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging only, never for production. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner has not yet accepted this wider risk. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
 - A workload that runs under another UID than yours gets no kept session, because only a session's owner may renew it. `ccsd-ctl session bind --uid` gives it 60 seconds, for a password stored for that UID.
 - These steps do not work as root. `ccsd-ctl` refuses root as a secret's owner and as a session's principal, and the broker refuses to run as root.
 - A kept or supervised session is not served without limit. Every renewal is a record in CCSD's journal, which holds at most 64 MiB and is never compacted. By an estimate from one measurement (270 bytes each 20 seconds for each session), the three sessions of steps 4 and 7 fill it in about 19 days, and the seven with those of step 6 in about 8 days. Other calls fill it sooner. CCSD then refuses every call (`JournalFault`). No command compacts it. Watch the size of `journal.log` in the store.

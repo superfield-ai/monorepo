@@ -513,7 +513,8 @@ fn replay(path: &Path) -> (Vec<Event>, Vec<AuditRecord>) {
 /// The sessions `session keep` said it bound, in order.
 fn bound(log: &str) -> Vec<[u8; 16]> {
     log.lines()
-        .filter_map(|l| l.split_once("bound a 60-second session "))
+        .filter_map(|l| l.split_once("session keep: bound a "))
+        .filter_map(|(_, rest)| rest.split_once("-second session "))
         .map(|(_, rest)| unhex16(rest.split(' ').next().unwrap()))
         .collect()
 }
@@ -985,6 +986,63 @@ fn a_broker_that_keeps_ending_is_started_less_and_less_often() {
         keep.log()
     );
     assert_eq!(bound(&keep.log()).len(), 1, "{}", keep.log());
+}
+
+/// A broker that cannot be started again waits its turn, and the renewals go on meanwhile. With the shortest window the
+/// command takes, 30 seconds, the session outlives the pauses between the starts, which grow to 30 seconds.
+#[test]
+fn a_broker_that_cannot_be_started_does_not_delay_the_renewals() {
+    const WINDOW_SECS: u64 = 30;
+    let host = Host::new();
+    // The broker command is a script that runs the shipped broker, so the test can take it away and put it back.
+    let script = host.store.path().join("broker.sh");
+    let away = host.store.path().join("broker.away");
+    program(
+        &script,
+        &format!(
+            "#!/bin/sh\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_ccsd-pg-broker")
+        ),
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+    cmd.arg("--socket")
+        .arg(host.socket())
+        .args(["session", "keep"])
+        .args(host.session_flags())
+        .args(["--lifetime-secs", &WINDOW_SECS.to_string(), "--"])
+        .arg(&script)
+        .args(host.broker_args());
+    let begun = Instant::now();
+    let keep = Proc::spawn(cmd, "ccsd-pg-broker: listening on");
+    assert_eq!(host.login(), Ok(USER.to_string()), "{}", keep.log());
+    let session = bound(&keep.log())[0];
+
+    // Past the first start's 5 seconds, the broker ends and cannot be started.
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(begun.elapsed()));
+    std::fs::rename(&script, &away).unwrap();
+    // SAFETY: kill on the pid the command printed for the broker it started.
+    unsafe { libc::kill(brokers(&keep.log())[0], libc::SIGKILL) };
+
+    // The starts fail at about 6, 16 and 36 seconds. The last pause is 30 seconds long.
+    std::thread::sleep(Duration::from_secs(50).saturating_sub(begun.elapsed()));
+    assert!(keep.log().contains("cannot start"), "{}", keep.log());
+    assert_eq!(brokers(&keep.log()).len(), 1, "{}", keep.log());
+    std::fs::rename(&away, &script).unwrap();
+    wait_for(
+        "started the broker again",
+        45,
+        || keep.log(),
+        || host.login() == Ok(USER.to_string()),
+    );
+
+    // The same session all along, never renewed later than its window allows.
+    assert_eq!(bound(&keep.log()), vec![session], "{}", keep.log());
+    let renewals = host.renewals(session);
+    assert!(renewals.len() >= 2, "{renewals:?}");
+    for pair in renewals.windows(2) {
+        let ((expiry, _), (_, next)) = (pair[0], pair[1]);
+        assert!(next < expiry, "{renewals:?}");
+    }
 }
 
 #[test]

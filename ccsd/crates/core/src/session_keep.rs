@@ -14,7 +14,7 @@
 //!   because core writes every try to its audit.
 //! * A broker that exits is started again, on the same session while core still holds it: no sooner than 5 seconds
 //!   after its last start, then twice as long each time up to 30 seconds while it keeps ending or not starting. A
-//!   broker that ran for 30 seconds starts the count again.
+//!   broker that ran for 30 seconds starts the count again. The session is renewed on time while a start waits.
 //! * A denial ends the broker. Nothing is bound again, and the command stays up and does nothing more, so a service
 //!   manager does not start it again by itself.
 //!
@@ -392,10 +392,14 @@ pub fn run(k: &Keep) -> Result<Infallible, String> {
                         first_start = false;
                     }
                     Err(e) => {
-                        wait = restart_pause;
-                        restart_after = Instant::now() + wait;
+                        // The start waits its turn. The renewal does not wait with it: the pause can be longer than
+                        // the session's window leaves.
+                        let now = Instant::now();
+                        restart_after = now + restart_pause;
                         restart_pause = (restart_pause * 2).min(BIND_PAUSE_MAX);
-                        later = Some(e);
+                        note(&mut said, e);
+                        next = restart_after.min(extended + RENEW_EVERY).max(now + RETRY);
+                        continue;
                     }
                 }
             }
