@@ -33,6 +33,7 @@ use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -524,8 +525,16 @@ impl CcsdClient {
 }
 
 /// A blocking connect to the Unix socket at `path` that gives up after `timeout`. Linux holds such a connect while
-/// the listener's backlog is full, for as long as the socket's `SO_SNDTIMEO` says.
+/// the listener's backlog is full, for as long as the socket's `SO_SNDTIMEO` says. A path with a NUL byte is
+/// refused, as `std` refuses it: `socket2` copies the bytes as they are, so the kernel would cut the path at the
+/// NUL, or take a leading one as an abstract socket's name.
 fn connect_within(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "paths must not contain null bytes",
+        ));
+    }
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.set_write_timeout(Some(timeout))?;
     socket.connect(&socket2::SockAddr::unix(path)?)?;
@@ -819,6 +828,38 @@ mod tests {
             matches!(&got, Err(CcsdError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock),
             "{got:?}"
         );
+    }
+
+    /// A NUL byte would cut the path to a socket that listens, or name an abstract socket. Both are refused, as
+    /// `std` refuses them, and neither listener gets a connection.
+    #[test]
+    fn a_path_with_a_nul_byte_is_refused_and_reaches_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = dir.path().join("s");
+        let name = format!("\0melt-ccsd-nul-{}", std::process::id());
+        let abstract_name = Path::new(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        let listen = |path: &Path| {
+            let s =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            s.bind(&socket2::SockAddr::unix(path).unwrap()).unwrap();
+            s.listen(4).unwrap();
+            s.set_nonblocking(true).unwrap();
+            s
+        };
+        let listeners = [listen(&cut), listen(abstract_name)];
+        let mut interior = cut.clone().into_os_string();
+        interior.push("\0x");
+        for path in [Path::new(&interior), abstract_name] {
+            match CcsdClient::connect(path, Duration::from_secs(5)) {
+                Err(CcsdError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+                Err(e) => panic!("{path:?}: unexpected {e}"),
+                Ok(_) => panic!("{path:?} connected"),
+            }
+        }
+        for listener in &listeners {
+            let got = listener.accept().map(|_| ());
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
     }
 
     #[test]

@@ -222,15 +222,34 @@ The specs `melt new` wrote run one worker and do not scale it. A service with `s
 
 ```yaml
 secrets:
-  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/ccsd.sock }
+  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/core.sock }
 ```
 
-- A CCSD administrator stores the value for the UID that runs `melt deploy scheduler`, with CCSD's `SecretStore` call. `ccsd-ctl` has no command for it yet.
+Set CCSD up before the scheduler starts:
+
+- The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
+- A CCSD administrator stores the value for that UID, with CCSD's `SecretStore` call. `ccsd-ctl` has no command for it yet.
 - The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
-- `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection. `melt deploy scheduler` stops before it is ready when CCSD refuses a release.
-- Each replica reads the secret from its own lease socket, with `ReplicaLease::read_secret`. A new version reaches the next replica the scheduler starts, with no restart.
-- Keep `ccsd_socket` outside every volume a replica mounts. Replicas run as the scheduler's UID, so one that reached the socket could ask for any secret that UID may release. Melt does not check this.
+- CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
+
+What to expect:
+
+- Each replica reads the secret from its own lease socket, with `ReplicaLease::read_secret`.
+- `melt deploy scheduler` exits 1, naming the secret, when it cannot reach CCSD, gets no answer in time or is refused at its start. Run it under a process supervisor that starts it again.
+- While it runs, a replica whose release fails is not started. The scheduler prints `released` and `failed` lines and no reason. It tries again after a growing delay of up to 5 minutes. Running replicas keep what they read.
+- A scheduler that cannot start revokes no certificate of an earlier one's replicas. Restore CCSD, or remove the CCSD `secrets` entries from the spec. Start the scheduler. Once it is ready, run `melt deploy stop`.
+
+Change a value or go back:
+
+- To change a value, store it again at the same path for the same UID. A new version reaches the next replica the scheduler starts. To replace every replica, run `melt deploy stop`, then `melt deploy`, then start the scheduler. `melt deploy stop` ends every workload of the spec.
+- To go back to a host file, put its path in the spec in place of the CCSD entry. Then run those same three steps.
+- An older `melt` rejects the CCSD form. Before a downgrade, run `melt deploy stop` with the current `melt`, then take the form out of the spec.
+
+Limits:
+
+- Keep `ccsd_socket` outside every volume any workload mounts. On the native provider every workload reaches CCSD as the same host UID as the scheduler. One that reached the socket could ask for any secret that UID may release. Melt does not check this.
 - A service without `scale`, and a job, cannot name this form. Its secrets are host files.
+- `melt dev` refuses a spec that names this form. A dev spec names host files.
 
 The rules are in melt's `docs/design/deploy.md`, "Secrets of a scaled service".
 
