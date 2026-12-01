@@ -339,40 +339,127 @@ fn the_password_never_reaches_a_file_audit_text_log_or_env() {
     }
 }
 
-// ---- development only (ADR 0008, ADR 0012 "Tier and exposure") ------------
+// ---- a team policy names the mode (ADR 0012 "Tier and exposure") ----------
 
-#[test]
-fn a_socket_release_outside_a_development_profile_is_refused_by_name() {
-    // `Team` cannot be applied without quorum today, so the mode is set in the
-    // applied policy directly: the check must hold for every mode that is not
-    // `Development`, whatever path set it.
-    let e = env();
-    let rt = e.stocked(e.cfg(), app_may_release());
+/// The rule of [`app_may_release`] with `delivery_modes` left unbounded.
+fn unbounded() -> Vec<Rule> {
+    let mut rules = app_may_release();
+    rules[0].constraints.delivery_modes = None;
+    rules
+}
+
+/// A stocked store whose applied policy is then `Team`. `Team` takes a quorum
+/// to apply, so the mode is set in the applied policy directly.
+/// `tests/team_process.rs` takes the quorum route.
+fn team(e: &Env, cfg: Config, rules: Vec<Rule>) -> Runtime {
+    let rt = e.stocked(cfg, rules);
     rt.inner.lock().unwrap().policy.as_mut().unwrap().mode = policy::Mode::Team;
-    let r = rt.release_static_secret(APP, ROLE).unwrap_err();
-    assert_eq!(r, Refusal::DevelopmentOnly);
-    let reason = release_refusal_reason(&r);
-    assert_eq!(reason, "DevelopmentOnly");
-    assert!(!contains(reason.as_bytes(), PW));
-    // The refusal is audited by the name digest, never as a release.
-    let last = audit_records(&e)
+    rt
+}
+
+fn last_release(e: &Env) -> AuditRecord {
+    audit_records(e)
         .into_iter()
         .rfind(|r| r.action == AuditAction::SecretRelease as u8)
-        .unwrap();
-    assert_eq!(last.detail, secret_name_digest(ROLE));
-    assert_ne!(last.outcome, OUTCOME_ALLOWED_WEAK_PATH);
-    assert_eq!(last.outcome, refusal_code(&Refusal::DevelopmentOnly));
+        .unwrap()
+}
+
+/// The journal's release events. Core opens a value only after it commits one.
+fn release_events(e: &Env) -> usize {
+    let mut n = 0;
+    crate::journal::replay_readonly(&e.dir.path().join("journal.log"), |event, _| {
+        if matches!(event, Event::SecretReleased { .. }) {
+            n += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    n
 }
 
 #[test]
-fn defeat_run_without_the_policy_check_a_team_profile_gets_the_plaintext() {
+fn a_team_policy_that_names_socket_release_releases_the_secret_as_a_weak_path() {
+    let e = env();
+    let rt = team(&e, e.cfg(), app_may_release());
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+    let last = last_release(&e);
+    assert_eq!(
+        (last.principal_uid, last.outcome, last.detail),
+        (APP, OUTCOME_ALLOWED_WEAK_PATH, secret_name_digest(ROLE))
+    );
+    assert_eq!(release_events(&e), 1);
+}
+
+#[test]
+fn a_team_policy_with_unbounded_delivery_modes_releases_nothing() {
+    let e = env();
+    let rt = team(&e, e.cfg(), unbounded());
+    let why = Refusal::Policy(Denial::DeliveryMode);
+    let r = rt.release_static_secret(APP, ROLE).unwrap_err();
+    assert_eq!(r, why);
+    let reason = release_refusal_reason(&r);
+    assert_eq!(reason, "unauthorized peer: policy DeliveryMode");
+    assert!(!contains(reason.as_bytes(), PW));
+    // The refusal is audited by the name digest, never as a release.
+    let last = last_release(&e);
+    assert_eq!(last.detail, secret_name_digest(ROLE));
+    assert_ne!(last.outcome, OUTCOME_ALLOWED_WEAK_PATH);
+    assert_eq!(last.outcome, refusal_code(&why));
+    // No release was journaled, so no value was opened.
+    assert_eq!(release_events(&e), 0);
+}
+
+#[test]
+fn defeat_run_without_the_explicit_mode_check_an_unbounded_team_rule_gets_the_plaintext() {
     let e = env();
     let mut cfg = e.cfg();
-    cfg.defeat_release_policy = true;
-    let rt = e.stocked(cfg, app_may_release());
-    rt.inner.lock().unwrap().policy.as_mut().unwrap().mode = policy::Mode::Team;
-    // Only the development-only check stood between the peer and the value.
+    cfg.defeat_release_explicit_mode = true;
+    let rt = team(&e, cfg, unbounded());
+    // The same store and request as the test above. Only the explicit-mode
+    // check stood between the peer and the value.
     assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+}
+
+/// An unbounded `Allow` rule beside a `Constrain` rule that names
+/// `socket-release`, so only the effective constraints name it.
+fn named_by_a_constrain_rule_only() -> Vec<Rule> {
+    let mut narrow = release_rule("narrow", policy::Action::Release, APP, ROLE);
+    narrow.kind = RuleKind::Constrain;
+    let mut rules = unbounded();
+    rules.push(narrow);
+    rules
+}
+
+#[test]
+fn a_team_constrain_rule_naming_socket_release_grants_nothing() {
+    let e = env();
+    let rt = team(&e, e.cfg(), named_by_a_constrain_rule_only());
+    let why = Refusal::Policy(Denial::DeliveryMode);
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap_err(), why);
+    let last = last_release(&e);
+    assert_eq!(
+        (last.outcome, last.detail),
+        (refusal_code(&why), secret_name_digest(ROLE))
+    );
+    assert_eq!(release_events(&e), 0);
+}
+
+#[test]
+fn defeat_run_without_the_explicit_mode_check_a_team_constrain_rule_yields_the_plaintext() {
+    let e = env();
+    let mut cfg = e.cfg();
+    cfg.defeat_release_explicit_mode = true;
+    let rt = team(&e, cfg, named_by_a_constrain_rule_only());
+    // The same store and request as the test above.
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+}
+
+#[test]
+fn a_development_policy_still_releases_on_an_unbounded_rule() {
+    let e = env();
+    let rt = e.stocked(e.cfg(), unbounded());
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+    assert_eq!(last_release(&e).outcome, OUTCOME_ALLOWED_WEAK_PATH);
 }
 
 // ---- explicit fallback (M2: strong mode fails closed, the weak path is named) --
