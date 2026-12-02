@@ -12,6 +12,7 @@ use std::os::unix::net::UnixListener;
 use std::sync::atomic::AtomicUsize;
 use std::sync::OnceLock;
 
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg;
 
@@ -22,7 +23,8 @@ thread_local! {
     static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The admin password, read before the stage zeroizes it.
     static PASSWORD: RefCell<Option<Zeroizing<Vec<u8>>>> = const { RefCell::new(None) };
-    /// The defeat of the password scan: the stage also writes the password to `<root>/leak`.
+    /// The defeat of the password scan: the stage also writes the password to `<root>/leak`, and the first
+    /// administrator's to `<root>/leak-first-admin`.
     static LEAK: Cell<bool> = const { Cell::new(false) };
     /// Each program the stage started, with its arguments and environment.
     static SPAWNED: RefCell<Vec<Spawned>> = const { RefCell::new(Vec::new()) };
@@ -48,6 +50,12 @@ pub(super) fn password_made(root: &Path, password: &[u8]) {
     PASSWORD.with(|p| *p.borrow_mut() = Some(Zeroizing::new(password.to_vec())));
     if LEAK.with(Cell::get) {
         fs::write(root.join("leak"), password).expect("write the leak");
+    }
+}
+
+pub(super) fn first_admin_held(root: &Path, password: &[u8]) {
+    if LEAK.with(Cell::get) {
+        fs::write(root.join("leak-first-admin"), password).expect("write the leak");
     }
 }
 
@@ -261,7 +269,7 @@ fn policy_for_golden() {
     let root = Path::new("/srv/dev");
     for name in ["admin-only", "full"] {
         let spec = spec(&format!("{name}.yaml"), root, GOLDEN_PORT);
-        let got = policy_for(&spec, STORE, UID).expect("a policy");
+        let got = policy_for(&spec, STORE, UID, None).expect("a policy");
         // `@ME@` is the parser's default `owner_uid` of a pg_rotation entry: the UID that runs melt.
         let golden = fixture(&format!("{name}.policy.json"))
             .replace("\"@UID@\"", &UID.to_string())
@@ -271,7 +279,7 @@ fn policy_for_golden() {
         assert_eq!(got["mode"], "development", "{name}");
     }
     assert_eq!(
-        policy_for(&spec("no-ccsd.yaml", root, GOLDEN_PORT), STORE, UID),
+        policy_for(&spec("no-ccsd.yaml", root, GOLDEN_PORT), STORE, UID, None),
         None
     );
     // With no pg health check the admin role is the pg_rotation's `admin.role`, so an entry of that role is no
@@ -289,7 +297,7 @@ fn policy_for_golden() {
         );
     let spec = filled(&text, root, GOLDEN_PORT);
     assert_eq!(admin_role(&spec), "app_admin");
-    let policy = policy_for(&spec, STORE, UID).expect("a policy");
+    let policy = policy_for(&spec, STORE, UID, None).expect("a policy");
     let ids: Vec<&str> = policy["rules"]
         .as_array()
         .expect("rules")
@@ -307,12 +315,107 @@ fn policy_for_golden() {
     );
 }
 
+/// The CCSD path of the first administrator in these tests.
+const FIRST_PATH: &str = "/carbonext/admin/first";
+
+/// `--first-admin <FIRST_PATH>=<file>` for a new file in `dir` that holds `lines`.
+fn first_admin_arg(dir: &Root, lines: &str) -> String {
+    let file = dir.0.join("first.password");
+    fs::write(&file, lines).expect("write the password file");
+    format!("{FIRST_PATH}={}", file.display())
+}
+
+fn first_admin(arg: &str) -> FirstAdmin {
+    FirstAdmin::read(arg).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// With `--first-admin` the derived policy gains the rule `melt-first-admin` and nothing else. Without it the policy
+/// is the one of the spec.
+#[test]
+fn policy_for_golden_first_admin() {
+    const UID: u32 = 4242;
+    let files = Root::new();
+    let spec = spec("admin-only.yaml", Path::new("/srv/dev"), GOLDEN_PORT);
+    let first = first_admin(&first_admin_arg(&files, "not-in-any-policy\n"));
+    for (name, path) in [
+        ("admin-only.first-admin", Some(first.path.as_str())),
+        ("admin-only", None),
+    ] {
+        let got = policy_for(&spec, STORE, UID, path).expect("a policy");
+        let golden = fixture(&format!("{name}.policy.json")).replace("\"@UID@\"", &UID.to_string());
+        let golden: Value = serde_json::from_str(&golden).expect("the golden parses");
+        assert_eq!(normalised(&got), normalised(&golden), "{name}");
+    }
+}
+
+/// The password is the first line of the file, its line ending dropped. Each refusal names what is wrong, and holds no
+/// line of the file.
+#[test]
+fn first_admin_is_the_first_line_of_its_file() {
+    let files = Root::new();
+    let longest = "x".repeat(MAX_PASSWORD);
+    for (lines, password) in [
+        ("first line\nsecond line\n", "first line"),
+        ("first line\r\n", "first line"),
+        ("first line", "first line"),
+        (&*format!("{longest}\r\nmore"), longest.as_str()),
+    ] {
+        let first = first_admin(&first_admin_arg(&files, lines));
+        assert_eq!(first.path, FIRST_PATH);
+        assert_eq!(first.password.as_slice(), password.as_bytes());
+    }
+    let refused = |arg: &str| match FirstAdmin::read(arg) {
+        Err(DevCcsdError::Refused(why)) => why,
+        Err(e) => panic!("not a refusal: {e}"),
+        Ok(_) => panic!("{arg} was not refused"),
+    };
+    let file = files.0.join("first.password");
+    let file = file.display();
+    for (lines, why) in [
+        ("", format!("the first line of {file} is empty")),
+        (
+            "\nsecret-line\n",
+            format!("the first line of {file} is empty"),
+        ),
+        (
+            "\r\nsecret-line\n",
+            format!("the first line of {file} is empty"),
+        ),
+        (
+            &*format!("{longest}y\n"),
+            format!("the first line of {file} is longer than 4096 bytes"),
+        ),
+        (
+            &*format!("{longest}yyyyyyyy"),
+            format!("the first line of {file} is longer than 4096 bytes"),
+        ),
+    ] {
+        assert_eq!(
+            refused(&first_admin_arg(&files, lines)),
+            format!("ccsd: --first-admin: {why}")
+        );
+    }
+    assert_eq!(
+        refused("typed-by-mistake"),
+        "ccsd: --first-admin takes <ccsd-path>=<file>, and its value holds no `=`"
+    );
+    assert_eq!(
+        refused(&format!("carbonext={file}")),
+        "ccsd: --first-admin: the CCSD path before `=` is not absolute"
+    );
+    for unread in [files.0.join("absent"), files.0.clone()] {
+        let why = refused(&format!("{FIRST_PATH}={}", unread.display()));
+        let start = format!("ccsd: --first-admin: cannot read {}: ", unread.display());
+        assert!(why.starts_with(&start), "{why}");
+    }
+}
+
 #[test]
 fn refuses_team_policy_file() {
     let root = Root::new();
     let spec = spec("admin-only.yaml", &root.0, GOLDEN_PORT);
     let file = fixtures().join("team-policy.json");
-    let why = refusal(setup_with(&spec, &root.0, me(), None, Some(&file)));
+    let why = refusal(setup_with(&spec, &root.0, me(), None, Some(&file), None));
     assert!(
         why.starts_with("ccsd policy: mode \"team\" is refused"),
         "{why}"
@@ -586,14 +689,14 @@ fn setup_full() {
     let root = Root::new();
     let admin = filled(&fixture("admin-only.yaml"), &root.0, pg.port);
     let file = root.0.join("mine.json");
-    let mut mine = policy_for(&admin, "STORE_ID", me()).expect("a policy");
+    let mut mine = policy_for(&admin, "STORE_ID", me(), None).expect("a policy");
     mine.as_object_mut().expect("an object").remove("mode");
     mine["rules"].as_array_mut().expect("rules").push(json!(
         {"id": "mine", "kind": "allow", "actions": ["rotate"], "uids": [me()], "paths": ["/mine"], "tiers": [1]}
     ));
     fs::write(&file, mine.to_string()).unwrap();
     SAID.with(|s| s.borrow_mut().clear());
-    let guard = setup_with(&admin, &root.0, me(), None, Some(&file))
+    let guard = setup_with(&admin, &root.0, me(), None, Some(&file), None)
         .unwrap_or_else(|e| panic!("{e}"))
         .expect("a stage");
     let applied = fs::read_to_string(root.0.join("ccsd/policy.json")).unwrap();
@@ -688,14 +791,28 @@ fn password_scan(root: &Path, password: &[u8]) -> Vec<String> {
     found
 }
 
-/// Stand the full spec's stage and scan for its password. No broker needs the database server to run.
-fn scanned(leak: bool) -> Vec<String> {
+/// Where each password of a stage shows: the admin's and the first administrator's.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    admin: Vec<String>,
+    first_admin: Vec<String>,
+}
+
+/// Stand the full spec's stage with a first administrator's password, and scan for both passwords. The first
+/// administrator's is in a file of the caller, outside the root. No broker needs the database server to run.
+fn scanned(leak: bool) -> Found {
     let root = Root::new();
     let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
+    let files = Root::new();
+    let planted = Zeroizing::new(random_password().expect("randomness"));
+    let first = first_admin(&first_admin_arg(&files, &format!("{}\n", *planted)));
     PASSWORD.with(|p| *p.borrow_mut() = None);
     SPAWNED.with(|s| s.borrow_mut().clear());
+    SAID.with(|s| s.borrow_mut().clear());
     LEAK.with(|l| l.set(leak));
-    let guard = stand(&spec, &root.0);
+    let guard = setup_with(&spec, &root.0, me(), None, None, Some(first))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("the spec names a CCSD socket");
     LEAK.with(|l| l.set(false));
     let password = PASSWORD
         .with(|p| p.borrow_mut().take())
@@ -715,23 +832,110 @@ fn scanned(leak: bool) -> Vec<String> {
         ]
     );
     assert_eq!(ccsd_processes(&root.0).len(), 4);
-    let found = password_scan(&root.0, &password);
+    // The first administrator's password is in the vault under the hash provider, and the derived policy releases its
+    // hash to this UID.
+    assert!(
+        vault_entries(&root.0).contains(&(FIRST_PATH.to_owned(), "ccsd-password-hash".to_owned()))
+    );
+    let (phc, _) = CcsdClient::connect(&root.0.join("ccsd.sock"), CALL_TIMEOUT)
+        .and_then(|mut client| client.password_hash_release(FIRST_PATH))
+        .expect("the hash of the first administrator's password");
+    assert!(phc.starts_with("$argon2id$"), "no Argon2id hash");
+    let parsed = PasswordHash::new(&phc).expect("a PHC string");
+    assert!(Argon2::default()
+        .verify_password(planted.as_bytes(), &parsed)
+        .is_ok());
+    for line in lines() {
+        for secret in [password.as_slice(), planted.as_bytes()] {
+            assert!(!holds(line.as_bytes(), secret), "a line holds a password");
+        }
+    }
+    let found = Found {
+        admin: password_scan(&root.0, &password),
+        first_admin: password_scan(&root.0, planted.as_bytes()),
+    };
     assert!(guard.teardown().is_empty());
     found
 }
 
 #[test]
 fn no_password_leaks() {
-    assert_eq!(scanned(false), Vec::<String>::new());
+    let none = Found {
+        admin: Vec::new(),
+        first_admin: Vec::new(),
+    };
+    assert_eq!(scanned(false), none);
 }
 
 #[test]
 fn leak_scan_defeat() {
     let found = scanned(true);
-    assert!(
-        found.len() == 1 && found[0].starts_with("file ") && found[0].ends_with("/leak"),
-        "{found:?}"
+    for (found, file) in [
+        (&found.admin, "/leak"),
+        (&found.first_admin, "/leak-first-admin"),
+    ] {
+        assert!(
+            found.len() == 1 && found[0].starts_with("file ") && found[0].ends_with(file),
+            "{found:?}"
+        );
+    }
+}
+
+// ---- the brokers of melt init-host ---------------------------------------------------------------
+
+#[test]
+fn init_brokers_start_for_each_database_init_host_touches_and_stop() {
+    let root = Root::new();
+    let spec = spec("admin-only.yaml", &root.0, GOLDEN_PORT);
+    let mut guard = stand(&spec, &root.0);
+    let out = Path::new("/srv/dev-host");
+    let config = guard
+        .start_init_brokers(out)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let databases = [
+        "postgres",
+        "superfield_analytics",
+        "superfield_app",
+        "superfield_audit",
+    ];
+    assert_eq!(config.admin.user, "postgres");
+    assert_eq!(config.admin.database, "postgres");
+    assert_eq!(
+        config.admin.brokers.keys().collect::<Vec<_>>(),
+        databases.iter().collect::<Vec<_>>()
     );
+    for (database, broker) in &config.admin.brokers {
+        assert_eq!(broker.endpoint, root.0.join("ccsd/init").join(database));
+        assert!(UnixStream::connect(broker.path()).is_ok(), "{database}");
+    }
+    assert_eq!(config.out_dir, out);
+    assert_eq!(
+        (config.epoch, config.roles, config.previous_keys),
+        (1, None, None)
+    );
+    assert_eq!(config.ccsd.socket, root.0.join("ccsd.sock"));
+    assert_eq!(config.ccsd.owner_uid, me());
+    assert_eq!(
+        config.ccsd.delivery,
+        Delivery::Broker {
+            provider: "melt-pg".into()
+        }
+    );
+    // ccsd, the stage's admin broker and one for each database.
+    assert_eq!(ccsd_processes(&root.0).len(), 6);
+    guard.stop_init_brokers().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ccsd_processes(&root.0).len(), 2, "the stage's own stay");
+    for broker in config.admin.brokers.values() {
+        assert!(UnixStream::connect(broker.path()).is_err());
+    }
+    let said = lines();
+    let stopped = said
+        .iter()
+        .filter(|l| l.starts_with("stopped the init broker "))
+        .count();
+    assert_eq!(stopped, 4, "{said:?}");
+    assert!(guard.teardown().is_empty());
+    assert!(ccsd_processes(&root.0).is_empty());
 }
 
 // ---- teardown ------------------------------------------------------------------------------------
