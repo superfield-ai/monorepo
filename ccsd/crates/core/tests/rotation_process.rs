@@ -58,6 +58,8 @@
 //!   `reconcile` section at the end of this file. The fixture's operation
 //!   lookup is a fixture, not a claim that any real provider has one.
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -68,6 +70,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
 use ccsd_core::journal::Event;
@@ -308,7 +311,7 @@ impl Proc {
                 line.clear();
             }
         });
-        if wants_ready && rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if wants_ready && rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("did not start: {}", stderr.lock().unwrap());

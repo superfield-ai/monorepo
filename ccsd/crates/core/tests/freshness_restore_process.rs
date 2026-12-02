@@ -37,13 +37,15 @@
 //! operator seal or with writer fencing from ctl, a daemon serving the restored
 //! store, a vault backup by wire message (there is none: the file is copied).
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Once;
-use std::time::Duration;
+use support::LISTEN_WAIT;
 
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
@@ -301,7 +303,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start");

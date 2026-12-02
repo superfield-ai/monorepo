@@ -105,7 +105,7 @@ fn get(f: &[(String, String)], name: &str) -> Option<String> {
 /// and `--bundle FILE` runs the step their bundle names.
 pub fn command(socket: &std::path::Path, args: Vec<String>) -> Result<String, CommandError> {
     use crate::team_client::{wire_text, write_request_files};
-    let client = ProviderClient::new(socket);
+    let client = ProviderClient::operator(socket);
     let mut it = args.into_iter();
     let verb = it
         .next()

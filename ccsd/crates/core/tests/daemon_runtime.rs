@@ -37,6 +37,8 @@
 //!   a workload whose broker UID is not this process's, with no `CAP_SETUID`
 //!   or `CAP_SETGID`, refuses to start naming both, before any store exists.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -45,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use bytes::BytesMut;
 use ccsd_core::audit::{
@@ -182,7 +185,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", stderr.lock().unwrap());
@@ -467,7 +470,7 @@ impl Broker {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(60)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the broker did not start: {}", stderr.lock().unwrap());
