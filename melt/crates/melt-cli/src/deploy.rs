@@ -103,8 +103,9 @@ pub struct Workload {
     pub stop_grace_secs: u64,
     /// Jobs only: how long the job may run.
     pub timeout_secs: u64,
-    /// File name under `/run/secrets` to the host file that holds the secret.
-    pub secrets: BTreeMap<String, PathBuf>,
+    /// File name under `/run/secrets` to where the secret comes from. Only a scaled service may name a CCSD static
+    /// secret ([`SecretSource::Ccsd`]). Every other workload's secrets are host files.
+    pub secrets: BTreeMap<String, SecretSource>,
     /// Volume name to the path where it appears in the container.
     pub volumes: BTreeMap<String, String>,
     /// TCP ports the service may bind and connect to besides its health check's port. The unprivileged tier
@@ -122,6 +123,49 @@ pub struct Workload {
     pub scram_verifier: Option<ScramVerifierSpec>,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
+}
+
+/// Where one entry of a workload's `secrets` comes from (`docs/design/deploy.md`, "Secrets of a scaled service").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretSource {
+    /// `<name>: <host file>`.
+    File(PathBuf),
+    /// `<name>: {ccsd: <path>, ccsd_socket: <socket>}`, a CCSD static secret (ccsd ADR 0012, socket release). Only a
+    /// scaled service names one: the scheduler releases it as its own UID and leases it to each replica, so no host
+    /// file holds it.
+    Ccsd { path: String, socket: PathBuf },
+}
+
+impl SecretSource {
+    /// The host file, or `None` for a CCSD secret.
+    pub fn host_file(&self) -> Option<&Path> {
+        match self {
+            SecretSource::File(p) => Some(p),
+            SecretSource::Ccsd { .. } => None,
+        }
+    }
+}
+
+/// The refusal of [`SecretSource::Ccsd`] on a workload that is not a scaled service.
+pub(crate) const CCSD_SECRET_NEEDS_SCALE: &str = "a CCSD secret is served only to a scaled service";
+
+/// The `{ccsd, ccsd_socket}` form of one `secrets` entry. `what` is `<section>.<name>.secrets.<secret>`.
+fn parse_ccsd_secret(what: &str, v: &Value) -> Result<SecretSource, String> {
+    let mut f = Fields::new(what, v)?;
+    let path = f.required("ccsd")?;
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(format!(
+            "{what}: ccsd must be a CCSD static secret path that starts with /, such as /app/api-key"
+        ));
+    }
+    let socket = PathBuf::from(f.required("ccsd_socket")?);
+    if !socket.is_absolute() {
+        return Err(format!(
+            "{what}: ccsd_socket must be the absolute path of the CCSD daemon's socket"
+        ));
+    }
+    f.done()?;
+    Ok(SecretSource::Ccsd { path, socket })
 }
 
 /// A job's `scram_verifier` block (feature `melt-postgres-admin-password-via-ccsd`, ccsd ADR 0013, "The server's own
@@ -1041,6 +1085,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if !job && timeout_secs.is_some() {
         return Err(format!("{what}: timeout_secs is for jobs"));
     }
+    let section = if job { "jobs" } else { "services" };
     let mut secrets = BTreeMap::new();
     match f.get("secrets") {
         None => {}
@@ -1051,14 +1096,18 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
                         "{what}: secret name {k:?} is not a plain file name"
                     ));
                 }
-                let path = v
-                    .as_str()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .ok_or_else(|| {
-                        format!("{what}: secret {k} must name an absolute path on the host")
-                    })?;
-                secrets.insert(k.clone(), path);
+                let source = if v.is_object() {
+                    parse_ccsd_secret(&format!("{section}.{name}.secrets.{k}"), v)?
+                } else {
+                    v.as_str()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .map(SecretSource::File)
+                        .ok_or_else(|| {
+                            format!("{what}: secret {k} must name an absolute path on the host")
+                        })?
+                };
+                secrets.insert(k.clone(), source);
             }
         }
         Some(_) => return Err(format!("{what}: secrets must be a mapping")),
@@ -1244,6 +1293,14 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         return Err(format!(
             "{what}: a job has no native provider fields but profile, credentials and egress"
         ));
+    }
+    // A job never scales, so this also refuses every job. Only the scheduler releases a CCSD secret.
+    if native.scale.is_none() {
+        if let Some((secret, _)) = secrets.iter().find(|(_, s)| s.host_file().is_none()) {
+            return Err(format!(
+                "{section}.{name}.secrets.{secret}: {CCSD_SECRET_NEEDS_SCALE}"
+            ));
+        }
     }
     f.done()?;
     if let Some(skip) = &skip_if_exists {
@@ -2563,8 +2620,12 @@ impl Workload {
     }
 
     /// The bytes of one secret file, checked as a deploy checks it: a regular file of at most
-    /// [`MAX_SECRET_BYTES`]. Reads only.
-    fn read_secret(&self, name: &str, from: &Path) -> Result<Vec<u8>, String> {
+    /// [`MAX_SECRET_BYTES`]. Reads only. A CCSD secret is refused: parsing admits one only on a scaled service, which
+    /// the legacy launcher refuses.
+    fn read_secret(&self, name: &str, source: &SecretSource) -> Result<Vec<u8>, String> {
+        let from = source
+            .host_file()
+            .ok_or_else(|| format!("{}: secret {name}: {CCSD_SECRET_NEEDS_SCALE}", self.name))?;
         let meta = fs::symlink_metadata(from).map_err(|e| {
             format!(
                 "{}: secret {name}: cannot read {}: {e}",

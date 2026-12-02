@@ -404,6 +404,16 @@ pub fn check(
     policy_file: Option<&Path>,
 ) -> Result<Option<Checked>, DevCcsdError> {
     let policy = policy_file.map(read_policy).transpose()?;
+    // A dev run stores no CCSD secret, and its scheduler would ask whatever answers the secret's socket, a host
+    // CCSD included. Refused here, before the return a spec with no other CCSD socket takes.
+    if let Some((service, secret)) = spec.services.iter().find_map(|w| {
+        let ccsd = w.secrets.iter().find(|(_, s)| s.host_file().is_none());
+        ccsd.map(|(secret, _)| (&w.name, secret))
+    }) {
+        return Err(refused(format!(
+            "ccsd: services.{service}.secrets.{secret}: a CCSD secret is refused in a dev run, which stores none. Name a host file in the dev spec"
+        )));
+    }
     let sockets = sockets(spec);
     if sockets.is_empty() {
         return Ok(None);

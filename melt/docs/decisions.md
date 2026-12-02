@@ -1618,3 +1618,10 @@ Status: implemented by feature `melt-dev-ccsd-setup`. Engineering choices inside
 - An admin session with no `pg` health check is bound to the image digest of the `scram_verifier` job. The native provider maps no `pg` health check, so a deployable dev spec has none.
 - The watcher token and the deploy token both live 3600 seconds, and neither is renewed. Alternative: renew the watcher token while the run holds (left out: no step after the deploy needs it).
 - A `pg_rotation` entry is provisioned before any workload starts, so the Postgres server of such a spec runs before the dev run does. Alternative: a two-phase deploy in `melt dev` (out of the feature's scope).
+
+## 2026-12-01: the CCSD client bounds its connect with `socket2`
+
+Status: engineering choice inside the strategy, for feature `melt-scheduler-scaled-secrets-from-ccsd`. It changes no direction. The design is [design/deploy.md](design/deploy.md), "Secrets of a scaled service".
+Reason: the scheduler asks CCSD inside a pass. Linux holds a Unix socket connect while the daemon's backlog is full, and `std` sets the timeout that bounds it only on a connected stream.
+Choice: `CcsdClient::connect` makes the socket with `socket2`, which `melt-http` already imports, sets its send timeout and then connects (buy versus build, step 5).
+Alternatives: connect on a helper thread and stop waiting (refused: a wedged daemon would leave one thread for each attempt); the same calls through `libc` (refused: unsafe code that a maintained crate already holds).

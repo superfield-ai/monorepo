@@ -406,6 +406,31 @@ fn refused_a_spec_that_is_not_provider_fastenv() {
     );
 }
 
+/// A dev run stores no CCSD secret, so a spec that names one is refused before anything exists, whether its socket
+/// is the host's or under the root. The spec names no other CCSD socket.
+#[test]
+fn refused_a_spec_with_a_ccsd_secret() {
+    let home = Dir::new("mdr");
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    // It lacks every feature, so a refusal of the CCSD stage is made before the launcher's.
+    let launcher = scripted_launcher(&home.0, "none");
+    for socket in ["/srv/outside/ccsd.sock", "@ROOT@/ccsd.sock"] {
+        let spec = swap(
+            TYPICAL,
+            "    scale: {max: 2}\n",
+            &format!("    scale: {{max: 2}}\n    secrets: {{model-key: {{ccsd: /app/model-key, ccsd_socket: '{socket}'}}}}\n"),
+        );
+        let spec = home.write("spec.yaml", &spec);
+        refused(
+            &home,
+            &spec,
+            &relay,
+            &launcher,
+            &["error: ccsd: services.worker.secrets.model-key: a CCSD secret is refused in a dev run"],
+        );
+    }
+}
+
 /// Feature `melt-scheduler-queue-api-keys-from-ccsd`: a dev run takes no queue API key from CCSD. Its
 /// `queue_api.ccsd_socket` outside the run's root is refused as every CCSD socket there is, so no dev run asks a
 /// daemon of the host for a key. One under the root is refused by the key's field. `run`, `hold`, `up` and `check`

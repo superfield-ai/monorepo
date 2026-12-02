@@ -253,16 +253,17 @@ pub struct WireConfig {
     pub template: ServiceSpec,
     pub orphans: OrphanPolicy,
     pub state_dir: std::path::PathBuf,
-    /// The service's secrets, name to host file. They are not in `template`: each replica leases them from its
-    /// own socket (`replica_credentials`, feature `melt-deploy-replica-leases-product-scopes`).
-    pub secrets: BTreeMap<String, std::path::PathBuf>,
+    /// The service's secrets, name to host file or CCSD static secret. They are not in `template`: each replica
+    /// leases them from its own socket (`replica_credentials`, feature `melt-deploy-replica-leases-product-scopes`).
+    pub secrets: BTreeMap<String, crate::deploy::SecretSource>,
     /// Where each replica reaches its lease socket inside its job: the scheduler binds the sockets in
     /// `volume_dir`, and each create mounts `volume` read-only at `path` (feature
     /// `melt-deploy-replica-lease-socket-on-provider-volume`). `None` keeps the host path under `state_dir` and
     /// adds no mount, for a provider that shares the host filesystem. `wire_configs` always sets it.
     pub lease_volume: Option<crate::deploy::LeaseVolume>,
-    /// A hash of the template and of each secret's contents, as an unscaled service's fingerprint covers its
-    /// configuration and its secrets. A changed secret file changes it.
+    /// A hash of the template, of each host file secret's contents and of each CCSD secret's path and socket, as an
+    /// unscaled service's fingerprint covers its configuration and its secrets. A changed secret file changes it. A
+    /// new CCSD version does not.
     pub fingerprint: String,
     /// The worker class's initial task option, from `scale.initial_task` (`melt-deploy-manifest-initial-task-key`).
     /// `None` is the default launch.
@@ -715,6 +716,9 @@ pub fn run_scaled(
         let credentials = deps
             .credentials(&cfg)
             .map_err(|e| format!("services.{service}: replica credentials: {e}"))?;
+        // CCSD is asked once for each CCSD secret before any loop runs, so a missing entry or a refusing policy
+        // stops the wiring. Each replica's start asks again.
+        crate::replica_credentials::check_ccsd_secrets(&service, &cfg.secrets)?;
         let initial = match cfg.initial_task.clone() {
             None => None,
             Some(option) => {
@@ -1356,7 +1360,7 @@ impl ScaleDeps for ProductionDeps {
                 seen: Arc::clone(&self.backend.seen),
             }));
         }
-        Ok(Arc::new(c.with_secrets(cfg.secrets.clone())?))
+        Ok(Arc::new(c.with_secrets(&cfg.service, cfg.secrets.clone())?))
     }
 }
 
@@ -2706,6 +2710,8 @@ pub(crate) mod tests {
         pub(super) refuse_stop: bool,
         /// When set, how long ending the replicas may take, in place of [`replica_stop_bound`].
         pub(super) stop_bound: Option<Duration>,
+        /// Set once the run reports every service wired ([`ScaleDeps::ready`]).
+        pub(super) ready: AtomicBool,
     }
 
     /// The double with a provider that refuses every stop.
@@ -2796,6 +2802,7 @@ pub(crate) mod tests {
             reported: Mutex::new(Vec::new()),
             refuse_stop: false,
             stop_bound: None,
+            ready: AtomicBool::new(false),
         }
     }
 
@@ -2887,6 +2894,9 @@ pub(crate) mod tests {
         fn report(&self, line: &str) {
             self.reported.lock().unwrap().push(line.to_owned());
         }
+        fn ready(&self) {
+            self.ready.store(true, Ordering::SeqCst);
+        }
         fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
             // The production authority, over the double's durable record.
             open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
@@ -2959,7 +2969,7 @@ pub(crate) mod tests {
                     None => Arc::clone(&self.binding)
                         as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
                 })
-                .with_secrets(cfg.secrets.clone())?;
+                .with_secrets(&cfg.service, cfg.secrets.clone())?;
             if self.skip_enrollment {
                 c.defeat_skip_enrollment();
             }
@@ -3402,7 +3412,7 @@ pub(crate) mod tests {
     }
 
     /// Every file under `root` whose bytes contain `needle`.
-    fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    pub(super) fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(d) = stack.pop() {
@@ -4117,9 +4127,11 @@ pub(crate) mod tests {
             &dir.0,
         )
         .unwrap();
-        let secrets =
-            std::collections::BTreeMap::from([("model-key".to_owned(), PathBuf::from("/x"))]);
-        let e = c.with_secrets(secrets).err().expect("refused");
+        let secrets = std::collections::BTreeMap::from([(
+            "model-key".to_owned(),
+            crate::deploy::SecretSource::File(PathBuf::from("/x")),
+        )]);
+        let e = c.with_secrets("render", secrets).err().expect("refused");
         assert!(
             e.contains("incarnation-root-pid") && e.contains("model-key"),
             "{e}"
@@ -6896,3 +6908,7 @@ mod manifest_key_on_real_queue {
 #[cfg(test)]
 #[path = "scheduler_real_recovery.rs"]
 mod real_recovery;
+
+#[cfg(test)]
+#[path = "scheduler_ccsd_secrets.rs"]
+mod ccsd_secrets;
