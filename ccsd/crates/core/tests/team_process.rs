@@ -22,6 +22,10 @@
 //!   pending request exists afterwards. There is no field to name one.
 //! - `a_peer_that_is_not_an_administrator_uses_no_team_call`: all four calls
 //!   are `Unauthorized`.
+//! - `a_team_policy_naming_socket_release_releases_a_stored_secret_over_the_socket`:
+//!   after the roster, a team policy approved 2 of 3 lets this UID release one
+//!   stored secret over the socket (ADR 0012). A second secret, whose rule
+//!   leaves `delivery_modes` unbounded, is refused.
 //!
 //! Honest scope: the approver keys are SOFTWARE keys in files, and the
 //! approvers, the operator and the daemon run as ONE host UID, so no
@@ -30,6 +34,8 @@
 //! available to this test, so "another UID cannot sign as the requester" is
 //! covered by the library test, not here.
 
+mod support;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -37,8 +43,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
-use ccsd_protocol::{read_frame, write_frame, Frame, Message};
+use ccsd_protocol::{read_frame, write_frame, Frame, Message, SecretBytes};
 
 fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -136,7 +143,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", stderr.lock().unwrap());
@@ -300,6 +307,30 @@ impl Team {
         args.extend(sigs.iter().map(String::as_str));
         ok(approver(&args));
         file
+    }
+
+    /// Requests the `kind` change in `file`, has `signers` approve it and
+    /// executes the bundle. Returns what `team execute` printed.
+    fn approve(&self, s: &str, kind: &str, file: &str, signers: &[&str]) -> String {
+        let sent = self.dir(&format!("{kind}-sent"));
+        let o = ok(ctl(&[
+            "--socket",
+            s,
+            "team",
+            "request",
+            kind,
+            file,
+            "--out-dir",
+            &sent,
+        ]));
+        let op = field(&o, "operation_id");
+        let fetched = self.dir(&format!("{kind}-fetched"));
+        ok(approver(&["fetch", "--socket", s, "--out-dir", &fetched]));
+        for id in signers {
+            ok(self.sign(id, &fetched, &op));
+        }
+        let bundle = self.bundle(&fetched, &op, signers, &format!("{kind}.bundle"));
+        ok(ctl(&["--socket", s, "team", "execute", &bundle]))
     }
 }
 
@@ -603,5 +634,79 @@ fn a_peer_that_is_not_an_administrator_uses_no_team_call() {
         "{}",
         err(&o)
     );
+    ccsd.stop();
+}
+
+#[test]
+fn a_team_policy_naming_socket_release_releases_a_stored_secret_over_the_socket() {
+    const NAMED: &str = "/staging/app/api-key";
+    const UNBOUNDED: &str = "/staging/app/other-key";
+    const VALUE: &[u8] = b"SYNTHETIC-API-KEY-team-4f7c19";
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = Ccsd::start(sock_dir.path(), store.path(), true);
+    let (s, sid) = (ccsd.sock(), ccsd.store_id());
+    let mut t = Team::new();
+    for id in ["alice", "bob", "carol"] {
+        t.keygen(id);
+    }
+    let roster = t.roster_file(&sid, 1, 2, "roster.bin");
+    // The first roster needs every approver.
+    t.approve(s, "roster", &roster, &["alice", "bob", "carol"]);
+
+    let rule = |id: &str, path: &str, modes: &str| {
+        format!(
+            r#"{{"id":"{id}","kind":"allow","actions":["release"],"uids":[{}],"paths":["{path}"],"tiers":[0]{modes}}}"#,
+            me()
+        )
+    };
+    let rules = [
+        rule("named", NAMED, r#","delivery_modes":["socket-release"]"#),
+        rule("unbounded", UNBOUNDED, ""),
+    ]
+    .join(",");
+    let policy = t.p("team-release-policy.json");
+    std::fs::write(
+        &policy,
+        format!(
+            r#"{{"mode":"team","store_id":"{sid}","policy_epoch":1,"roster_epoch":1,"rules":[{rules}]}}"#
+        ),
+    )
+    .unwrap();
+    let o = t.approve(s, "policy", &policy, &["alice", "bob"]);
+    assert_eq!(field(&o, "policy_epoch"), "1");
+    assert_eq!(field(&o, "signer_count"), "2");
+
+    assert_eq!(call(&ccsd.socket, Message::VaultInit), Message::ControlOk);
+    for path in [NAMED, UNBOUNDED] {
+        let stored = call(
+            &ccsd.socket,
+            Message::SecretStore {
+                owner_uid: me(),
+                path: path.into(),
+                secret: SecretBytes::new(VALUE.to_vec()),
+            },
+        );
+        assert_eq!(stored, Message::VaultVersion { version: 1 });
+    }
+    match call(&ccsd.socket, Message::SecretRelease { path: NAMED.into() }) {
+        Message::SecretReleased {
+            path,
+            version,
+            secret,
+        } => {
+            assert_eq!((path.as_str(), version), (NAMED, 1));
+            assert_eq!(secret.expose(), VALUE);
+        }
+        other => panic!("expected the release, got {other:?}"),
+    }
+    let unnamed = Message::SecretRelease {
+        path: UNBOUNDED.into(),
+    };
+    match call(&ccsd.socket, unnamed) {
+        Message::RuntimeRefused { reason, .. } => {
+            assert_eq!(reason, "unauthorized peer: policy DeliveryMode")
+        }
+        other => panic!("expected a delivery-mode refusal, got {other:?}"),
+    }
     ccsd.stop();
 }

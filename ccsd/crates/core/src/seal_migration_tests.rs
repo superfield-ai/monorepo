@@ -11,13 +11,14 @@
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::approval::{
     ApprovalAction, ApprovalFault, ApprovalRequest, Approver, ApproverTier, Bundle, Roster,
     RosterEntry, SoftwareApprover,
 };
-use crate::operator_seal::{spawn, SealService, ServiceHandle};
+use crate::operator_seal::{spawn, SealService, ServiceAdmin, ServiceHandle, OP_MARK, OP_REGISTER};
 use crate::policy::tests::{policy, rule};
 use crate::policy::{Constraints, DeliveryMode, RuleKind};
 use crate::runtime::TeamRequestSpec;
@@ -306,6 +307,130 @@ fn the_operator_service_down_refuses_and_changes_nothing() {
         .is_err());
     assert_eq!(std::fs::read(e.store(VAULT_FILE)).unwrap(), before);
     assert_eq!(readable(&rt), expected());
+}
+
+// ---- a slow seal service (testing-design.md, "Time bounds under disk stall") ----
+
+/// As [`service`], with the service itself, to slow one operation down.
+fn slowable_service(e: &Env) -> (Arc<SealService>, Service) {
+    let socket = e.dir.path().join("s.sock");
+    let svc = Arc::new(SealService::open_or_create(&e.dir.path().join("svc")).unwrap());
+    let uid = unsafe { libc::getuid() };
+    let handle = spawn(Arc::clone(&svc), &socket, uid).unwrap();
+    (
+        svc,
+        Service {
+            _handle: handle,
+            socket,
+        },
+    )
+}
+
+/// A store sealed by `front`'s service, with a next KEK staged there.
+fn staged_rotation(e: &Env, front: &Service) -> Arc<Runtime> {
+    let rt = e.stocked();
+    let target = SealTarget::Operator {
+        socket: front.socket.clone(),
+    };
+    rt.seal_migrate(ADMIN, &target).unwrap();
+    assert_eq!(ServiceAdmin::unix(&front.socket).stage(), Ok(2));
+    Arc::new(rt)
+}
+
+/// Starts a rotation whose mark the service holds back for `mark`, and returns
+/// once the service has that request.
+fn rotation_waiting_for_its_mark(
+    rt: &Arc<Runtime>,
+    svc: &SealService,
+    mark: Duration,
+) -> std::thread::JoinHandle<Result<SealMigrationReport, Refusal>> {
+    svc.stall(OP_MARK, mark);
+    let rt = Arc::clone(rt);
+    let rotation = std::thread::spawn(move || rt.seal_migrate(ADMIN, &SealTarget::RotateKek));
+    let begun = Instant::now();
+    while svc.stalls() == 0 {
+        assert!(!rotation.is_finished(), "the rotation ended with no mark");
+        assert!(begun.elapsed() < Duration::from_secs(60), "no mark");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rotation
+}
+
+#[test]
+fn a_slow_mark_delays_a_rotation_and_holds_back_no_denial() {
+    let e = env();
+    let (svc, front) = slowable_service(&e);
+    let rt = staged_rotation(&e, &front);
+    // Longer than the 5 s a call answered from memory may take, and long
+    // beside the denial's own disk writes on a stalled disk.
+    let mark = Duration::from_secs(25);
+    let rotation = rotation_waiting_for_its_mark(&rt, &svc, mark);
+    let asked = Instant::now();
+    rt.deny(RESPONDER, Scope::Principal(APP)).unwrap();
+    assert!(
+        asked.elapsed() < mark - Duration::from_secs(5),
+        "the denial took {:?}",
+        asked.elapsed()
+    );
+    assert!(!rotation.is_finished(), "the denial waited for the mark");
+    assert_eq!(rotation.join().unwrap().unwrap().to_epoch, 2);
+    // The service has the mark, so it promotes.
+    assert_eq!(ServiceAdmin::unix(&front.socket).promote(2), Ok(()));
+}
+
+#[test]
+fn a_mark_the_service_refuses_poisons_the_vault() {
+    let e = env();
+    let (svc, front) = slowable_service(&e);
+    let rt = staged_rotation(&e, &front);
+    let rotation = rotation_waiting_for_its_mark(&rt, &svc, Duration::from_secs(3));
+    // Revoked after the commit and before the mark is decided.
+    let id = operator_seal::load_instance(&e.store(""), false).unwrap();
+    OperatorSeal::connect_unix(&front.socket, id, unsafe { libc::getuid() })
+        .unwrap()
+        .revoke()
+        .unwrap();
+    assert_eq!(rotation.join().unwrap(), Err(Refusal::Unavailable));
+    let value = Zeroizing::new(MARK1.to_vec());
+    assert_eq!(
+        rt.import_secret(ADMIN, APP, "/app/four", 1, "prov-a", value),
+        Err(vf(VaultFault::Poisoned))
+    );
+}
+
+#[test]
+fn a_migration_of_a_live_vault_refuses_a_registration_over_five_seconds() {
+    let e = env();
+    let (svc, front) = slowable_service(&e);
+    let rt = e.stocked();
+    let before = std::fs::read(e.store(VAULT_FILE)).unwrap();
+    svc.stall(OP_REGISTER, Duration::from_secs(20));
+    let begun = Instant::now();
+    let target = SealTarget::Operator {
+        socket: front.socket.clone(),
+    };
+    assert_eq!(
+        rt.seal_migrate(ADMIN, &target),
+        Err(vf(VaultFault::Seal(SealError::Unavailable)))
+    );
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    assert_eq!(std::fs::read(e.store(VAULT_FILE)).unwrap(), before);
+    assert_eq!(readable(&rt), expected());
+}
+
+#[test]
+fn a_new_vault_waits_for_a_slow_registration() {
+    let e = env();
+    let (svc, front) = slowable_service(&e);
+    let dir = e.store("");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let rt = Runtime::bootstrap(e.operator_cfg(&front.socket)).unwrap();
+    rt.apply_policy(ADMIN, &std_policy().encode()).unwrap();
+    svc.stall(OP_REGISTER, Duration::from_secs(8));
+    let begun = Instant::now();
+    rt.init_vault(ADMIN).unwrap();
+    assert!(begun.elapsed() >= Duration::from_secs(8));
 }
 
 #[test]

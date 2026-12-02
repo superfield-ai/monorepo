@@ -30,6 +30,11 @@ pub const MIN_VALUE_BYTES: usize = 16;
 /// control and fails. It can make `scan` fail and do nothing else.
 pub const EMPTY_VALUES_HOOK: &str = "MELT_DEV_SCAN_TEST_EMPTY_VALUES";
 
+/// The other test hook of a debug build: with this variable set to process ids separated by commas, `scan` reads
+/// only its own process and those. It narrows the search, so a narrowed scan says so and proves nothing about a
+/// run. A value that is not such a list refuses the command. It keeps one test's processes out of another's scan.
+pub const PROCESSES_HOOK: &str = "MELT_DEV_SCAN_TEST_PROCESSES";
+
 const USAGE: &str = "usage: melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | \
                      melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]...";
 
@@ -491,6 +496,8 @@ pub struct Processes {
     pub uid: u32,
     /// This process, which must be among those read.
     pub own: u32,
+    /// `None`: every process of the user. `Some`: this process and these alone ([`PROCESSES_HOOK`]).
+    pub only: Option<BTreeSet<u32>>,
 }
 
 impl Processes {
@@ -500,8 +507,22 @@ impl Processes {
             // SAFETY: geteuid cannot fail.
             uid: unsafe { libc::geteuid() },
             own: std::process::id(),
+            only: None,
         }
     }
+
+    /// Whether the check reads the process `pid`.
+    fn takes(&self, pid: u32) -> bool {
+        pid == self.own || self.only.as_ref().is_none_or(|only| only.contains(&pid))
+    }
+}
+
+/// The process ids of a [`PROCESSES_HOOK`] value. `None` when it is not a list of them.
+fn process_ids(list: &OsStr) -> Option<BTreeSet<u32>> {
+    list.to_str()?
+        .split(',')
+        .map(|pid| pid.parse().ok())
+        .collect()
 }
 
 /// The state, the thread count and the start time, in clock ticks since boot, that `<proc>/<pid>/stat` gives.
@@ -577,6 +598,7 @@ fn check_processes(
     let mut pids: Vec<(u32, PathBuf)> = entries
         .iter()
         .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
+        .filter(|(pid, _)| processes.takes(*pid))
         .collect();
     pids.sort();
     let mut own_read = false;
@@ -693,6 +715,12 @@ pub fn scan(scan: &Scan, processes: &Processes) -> Result<Report, String> {
     let mut kept = kept_paths(&scan.keep);
     kept.push(secrets.clone());
     let mut findings = Findings::new("melt dev scan");
+    if processes.only.is_some() {
+        findings.text(&format!(
+            "NARROWED by the test hook {PROCESSES_HOOK}: only this process and the ones it names are searched, so \
+             this scan proves nothing about a run"
+        ));
+    }
     let (mut values, secrets_made) = read_values(&secrets, &mut findings);
     let secret_values = values.len();
     if secret_values == 0 {
@@ -896,21 +924,38 @@ fn flags(args: &[String]) -> Option<Flags> {
     Some(flags)
 }
 
+/// The processes the command's `scan` reads: all of the user's. Only a debug build takes [`PROCESSES_HOOK`].
+fn processes_of_the_command() -> Result<Processes, String> {
+    let mut processes = Processes::of_this_user();
+    if cfg!(debug_assertions) {
+        if let Some(list) = std::env::var_os(PROCESSES_HOOK) {
+            let refusal = || format!("{PROCESSES_HOOK}: not a list of process ids");
+            processes.only = Some(process_ids(&list).ok_or_else(refusal)?);
+        }
+    }
+    Ok(processes)
+}
+
 /// The check `args` ask for. `None` when they are not a call of either command.
 fn run(args: &[String]) -> Option<Result<Report, String>> {
     let (command, rest) = args.split_first()?;
     let flags = flags(rest)?;
     match (command.as_str(), flags.root, flags.secrets, flags.allow) {
-        ("scan", Some(root), Some(secrets), None) => Some(scan(
-            &Scan {
-                root,
-                secrets,
-                keep: flags.keep,
-                empty_values: cfg!(debug_assertions)
-                    && std::env::var_os(EMPTY_VALUES_HOOK).is_some(),
-            },
-            &Processes::of_this_user(),
-        )),
+        ("scan", Some(root), Some(secrets), None) => {
+            Some(processes_of_the_command().and_then(|processes| {
+                let empty_values =
+                    cfg!(debug_assertions) && std::env::var_os(EMPTY_VALUES_HOOK).is_some();
+                scan(
+                    &Scan {
+                        root,
+                        secrets,
+                        keep: flags.keep,
+                        empty_values,
+                    },
+                    &processes,
+                )
+            }))
+        }
         ("private-keys", Some(root), None, allow) => Some(private_keys(&KeyCheck {
             root,
             allow,

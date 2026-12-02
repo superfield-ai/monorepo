@@ -36,6 +36,8 @@
 //! - `a_kill_at_each_core_step_recovers_to_one_valid_state`
 //! - `defeat_run_promote_without_the_mark_wait_locks_out_the_unmarked_shard`
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -43,6 +45,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
@@ -134,7 +137,7 @@ impl Service {
             if let Some(s) = child.try_wait().unwrap() {
                 panic!("service exited before listening: {s}");
             }
-            assert!(start.elapsed() < Duration::from_secs(30), "no socket");
+            assert!(start.elapsed() < LISTEN_WAIT, "no socket");
             std::thread::sleep(Duration::from_millis(10));
         }
         Service {
@@ -295,7 +298,7 @@ impl Shard {
             }
             let _ = tx.send(Err(said));
         });
-        match rx.recv_timeout(Duration::from_secs(30)) {
+        match rx.recv_timeout(LISTEN_WAIT) {
             Ok(Ok(())) => {
                 self.child = Some(child);
                 // A killed daemon leaves an unclean store: a responder confirms it.

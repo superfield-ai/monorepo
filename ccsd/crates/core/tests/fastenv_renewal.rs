@@ -26,6 +26,8 @@
 //! - `without_an_enrolled_fastenv_the_daemon_answers_the_watcher_bind_unavailable`
 //! - `the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one_by_name`
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -34,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use bytes::BytesMut;
 use ccsd_core::binding::{ActivationReceipt, ReceiptSigner};
@@ -919,7 +922,7 @@ fn ccsd(args: &[String]) -> (Option<std::process::Child>, Arc<Mutex<String>>) {
         }
         let _ = tx.send(false);
     });
-    match rx.recv_timeout(Duration::from_secs(30)) {
+    match rx.recv_timeout(LISTEN_WAIT) {
         Ok(true) => (Some(child), err),
         _ => {
             let status = child.wait().unwrap();

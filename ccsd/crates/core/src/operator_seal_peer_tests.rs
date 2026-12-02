@@ -471,3 +471,91 @@ mod defeat {
         assert!(leak(true).iter().any(|f| contains(f, KEY)));
     }
 }
+
+// ---- the client's two reply bounds (testing-design.md, "Time bounds under disk stall") ----
+
+/// A real service on a socket, and a client registered with it.
+fn service_and_client(
+    root: &tempfile::TempDir,
+) -> (Arc<SealService>, ServiceHandle, PathBuf, OperatorSeal) {
+    let sock = root.path().join("s.sock");
+    let svc = Arc::new(SealService::open_or_create(&root.path().join("svc")).unwrap());
+    let handle = spawn(Arc::clone(&svc), &sock, me()).unwrap();
+    let seal = OperatorSeal::connect_unix(&sock, [1; 16], me()).unwrap();
+    seal.register(STORE, 1).unwrap();
+    (svc, handle, sock, seal)
+}
+
+#[test]
+fn only_the_operations_that_write_before_they_answer_get_the_durable_bound() {
+    assert_eq!(IO_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(DURABLE_TIMEOUT, Duration::from_secs(30));
+    let durable: Vec<u8> = (0..=u8::MAX).filter(|op| writes_first(*op)).collect();
+    assert_eq!(
+        durable,
+        [
+            OP_REGISTER,
+            OP_REBIND,
+            OP_REVOKE,
+            OP_REGISTER_RESTORE,
+            OP_STAGE,
+            OP_MARK,
+            OP_PROMOTE,
+            OP_ERASE_RETIRED
+        ]
+    );
+}
+
+#[test]
+fn a_reply_from_memory_that_takes_over_five_seconds_is_refused_by_name() {
+    let root = private_dir("slow-read");
+    let (svc, _handle, _sock, seal) = service_and_client(&root);
+    let b = binding(&seal);
+    svc.stall(OP_SEAL, Duration::from_secs(20));
+    let begun = Instant::now();
+    assert_eq!(seal.seal(KEY, &b), Err(SealError::Unavailable));
+    let waited = begun.elapsed();
+    assert!(
+        waited >= IO_TIMEOUT && waited < Duration::from_secs(20),
+        "refused after {waited:?}"
+    );
+}
+
+#[test]
+fn a_slow_durable_write_delays_the_answer_instead_of_refusing_it() {
+    let root = private_dir("slow-write");
+    let (svc, _handle, _sock, seal) = service_and_client(&root);
+    svc.stall(OP_REVOKE, Duration::from_secs(8));
+    let begun = Instant::now();
+    assert_eq!(seal.revoke(), Ok(()));
+    assert!(begun.elapsed() >= Duration::from_secs(8));
+}
+
+#[test]
+fn a_durable_write_past_thirty_seconds_is_refused_by_name() {
+    let root = private_dir("lost-write");
+    let (svc, _handle, _sock, seal) = service_and_client(&root);
+    svc.stall(OP_REVOKE, Duration::from_secs(60));
+    let begun = Instant::now();
+    assert_eq!(seal.revoke(), Err(SealError::Unavailable));
+    let waited = begun.elapsed();
+    assert!(
+        waited >= DURABLE_TIMEOUT && waited < Duration::from_secs(60),
+        "refused after {waited:?}"
+    );
+}
+
+#[test]
+fn under_a_live_vault_even_a_durable_write_is_refused_after_five_seconds() {
+    let root = private_dir("live");
+    let (svc, _handle, sock, _seal) = service_and_client(&root);
+    let live = OperatorSeal::connect_under_live_vault(&sock, [2; 16], &SealPeer::own()).unwrap();
+    svc.stall(OP_REGISTER, Duration::from_secs(20));
+    let begun = Instant::now();
+    assert_eq!(live.register(STORE, 2), Err(SealError::Unavailable));
+    let waited = begun.elapsed();
+    assert!(
+        waited >= IO_TIMEOUT && waited < Duration::from_secs(20),
+        "refused after {waited:?}"
+    );
+}

@@ -3,9 +3,9 @@
 //! "The administrator's hash release"; feature
 //! `melt-auth-admin-bootstrap-releases-only-a-hash`).
 //!
-//! ADR 0012 "Tier and exposure" calls a socket release of a static secret the
-//! Tier 0 weak path ADR 0008 keeps for development: the peer holds a copy of
-//! the plaintext. An app's first administrator needs only what its password
+//! ADR 0012 "Tier and exposure" gives a socket release of a static secret the
+//! label of ADR 0008's Tier 0 weak path: the peer holds a copy of the
+//! plaintext. An app's first administrator needs only what its password
 //! store keeps, the Argon2id PHC string. So core derives that string from the
 //! vault entry and sends only it, the same shape as the SCRAM verifier release
 //! of ADR 0013 step 10. The plaintext never leaves core. A child of
@@ -45,7 +45,7 @@
 //! guessing attack on the password at Argon2id's cost per guess, which a long
 //! random password defeats. It cannot sign in without a guess. The outcome is
 //! therefore `allowed`, not `allowed_weak_path`: no plaintext reached the
-//! peer, so the release is not development-only.
+//! peer, so this is not the weak path.
 
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};

@@ -168,9 +168,90 @@ These hand steps are for the host that serves the release. A dev run of a `provi
 
 Every later release is step 9 alone, with new digests and a new `release` label, and the health broker of step 4 and the brokers of step 7 running.
 
+## A dev deployment
+
+`runbooks/deployment-dev.yaml` brings the server up on one developer host through `melt dev up`, and records each step. It uses `deploy/dev.yaml` and `deploy/dev.relay.json`. There is no database and no CCSD. The host needs the fastenv host grant and a delegated cgroup v2 subtree, and you are not root.
+
+1. Build the server image into the layout the spec names, once for each new build:
+
+   ```sh
+   mkdir -p -m 700 /var/tmp/melt-dev/__NAME__
+   melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-server \
+     --out /var/tmp/melt-dev/__NAME__/layouts/server
+   ```
+
+2. Put the digest it prints on the `image:` line of `deploy/dev.yaml`, in place of the old one.
+
+3. Make the key that seals the runbook records, once. The command refuses to replace a key file:
+
+   ```sh
+   mkdir -p ~/.config/__NAME__
+   (umask 077 && set -C && printf '1:%s\n' "$(openssl rand -hex 32)" > ~/.config/__NAME__/dev-runbook.keys)
+   ```
+
+4. Run the four steps from the app root. `SERVER_DIGEST` is the digest of step 1:
+
+   ```sh
+   export MELT_ENV=dev
+   export MELT_RUNBOOK=runbooks/deployment-dev.yaml
+   export MELT_DIGEST=sha256:SERVER_DIGEST
+   export MELT_STATE_DIR=/var/tmp/melt-dev/__NAME__/runbook-state
+   export MELT_KEYFILE="$HOME/.config/__NAME__/dev-runbook.keys"
+   melt runbook step dev:image-provenance
+   melt runbook step dev:preflight
+   melt runbook step dev:deploy
+   melt runbook step dev:verify-postflight
+   melt runbook status
+   ```
+
+`dev:preflight` fails when no service of `deploy/dev.yaml` pins `MELT_DIGEST`. `dev:deploy` leaves a process that holds the run. `dev:verify-postflight` asks that process whether the server is ready, with `melt dev status /var/tmp/melt-dev/__NAME__/run`, and fails when no service of the running spec pins `MELT_DIGEST`. The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
+
+- Run `melt dev stop /var/tmp/melt-dev/__NAME__/run` before you run the steps for a new digest, after an interrupt, and before the next `dev:deploy` whenever you ran `melt dev up` yourself. `melt dev up` refuses a run root that is not empty.
+- A bring-up that fails by itself leaves no run. Fix the cause and run the four steps again. An interrupt of `melt runbook step` does not stop `melt dev up`, which can still bring the run up.
+- If the process that holds the run was killed, `melt dev stop` says it is gone and the root remains, and nothing tears it down. `melt dev check-clean --base /var/tmp/melt-dev/__NAME__` names the root, and the processes and sockets of the run that it finds. It removes nothing, and it does not look for the run's fastenv cgroup. `melt dev up` refuses the root while it is there.
+- `melt runbook step` shows only the last line a failed command printed. Run that step's command yourself to see the rest.
+- A passed `dev:deploy` does not run again for the same digest. After a stop, or to go back to a digest that already passed, stop the current run first with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. Then put that digest in `deploy/dev.yaml`, export it again as `MELT_DIGEST`, run the command of `dev:deploy` from the runbook yourself, and run `dev:verify-postflight`. A new digest starts all four steps again.
+
 ## The lower-security opt-in
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.
+
+## Secrets of a scaled worker
+
+The specs `melt new` wrote run one worker and do not scale it. A service with `scale` (`provider: fastenv`) names each secret as a host file, or as a CCSD static secret, which no host file holds:
+
+```yaml
+secrets:
+  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/core.sock }
+```
+
+Set CCSD up before the scheduler starts:
+
+- The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
+- A CCSD administrator stores the value for that UID, with CCSD's `SecretStore` call. `ccsd-ctl` has no command for it yet.
+- The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
+- CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
+
+What to expect:
+
+- Each replica reads the secret from its own lease socket, with `ReplicaLease::read_secret`.
+- `melt deploy scheduler` exits 1, naming the secret, when it cannot reach CCSD, gets no answer in time or is refused at its start. Run it under a process supervisor that starts it again.
+- While it runs, a replica whose release fails is not started. The scheduler prints `released` and `failed` lines and no reason. It tries again after a growing delay of up to 5 minutes. Running replicas keep what they read.
+- A scheduler that cannot start revokes no certificate of an earlier one's replicas. Restore CCSD, or remove the CCSD `secrets` entries from the spec. Start the scheduler. Once it is ready, run `melt deploy stop`.
+
+Change a value or go back:
+
+- To change a value, store it again at the same path for the same UID. A new version reaches the next replica the scheduler starts. To replace every replica, run `melt deploy stop`, then `melt deploy`, then start the scheduler. `melt deploy stop` ends every workload of the spec.
+- To go back to a host file, put its path in the spec in place of the CCSD entry. Then run those same three steps.
+- An older `melt` rejects the CCSD form. Before a downgrade, run `melt deploy stop` with the current `melt`, then take the form out of the spec.
+
+Limits:
+
+- Keep `ccsd_socket` outside every volume any workload mounts. On the native provider every workload reaches CCSD as the same host UID as the scheduler. One that reached the socket could ask for any secret that UID may release. Melt does not check this.
+- A service without `scale`, and a job, cannot name this form. Its secrets are host files.
+- `melt dev` refuses a spec that names this form. A dev spec names host files.
+
+The rules are in melt's `docs/design/deploy.md`, "Secrets of a scaled service".
 
 ## Dev runs: check for leaks and leftovers
 

@@ -55,9 +55,9 @@ use crate::approval::{
 use crate::audit::OUTCOME_ALLOWED_SOFTWARE_APPROVERS;
 use crate::codec::{self, array, bytes, text, uint};
 use crate::journal::VAULT_SEAL_MIGRATE;
-use crate::operator_seal::{self, OperatorSeal};
+use crate::operator_seal::{self, OperatorSeal, SealPeer};
 use crate::runtime::team_ops::{requester_of, Consumed, Pending, PendingRequest};
-use crate::seal::{DynSeal, SealBackend, SoftwareSeal};
+use crate::seal::{DynSeal, SealBackend, SealError, SoftwareSeal};
 use crate::vault::{self, VAULT_FILE, VAULT_NEW_FILE};
 
 const PAYLOAD_DOMAIN: &str = "ccsd-seal-migration-v1";
@@ -174,6 +174,28 @@ pub struct SealMigrationReport {
     pub to_epoch: u64,
     pub vault_counter: u64,
     pub manifest_hash: [u8; 32],
+}
+
+/// A migration core committed, and what it still owes the seal service.
+struct Migrated {
+    report: SealMigrationReport,
+    /// The mark of a rotation under the seal service, not yet sent.
+    mark: Option<OwedMark>,
+}
+
+/// The mark of a vault committed under the service's staged KEK (ADR 0037).
+/// Sending it needs no runtime state.
+struct OwedMark {
+    dir: PathBuf,
+    socket: PathBuf,
+    peer: SealPeer,
+}
+
+impl OwedMark {
+    fn send(&self) -> Result<(), SealError> {
+        let id = operator_seal::load_instance(&self.dir, false)?;
+        OperatorSeal::connect_staged(&self.socket, id, &self.peer)?.mark_rewrapped()
+    }
 }
 
 #[cfg(test)]
@@ -306,7 +328,7 @@ impl Inner {
         uid: u32,
         target: &SealTarget,
         outcome: u16,
-    ) -> Result<SealMigrationReport, Refusal> {
+    ) -> Result<Migrated, Refusal> {
         self.seal_migration_preconditions(target)?;
         let now = self.now()?;
         let dir = self.cfg.kek_dir.clone();
@@ -331,8 +353,12 @@ impl Inner {
                 Box::new(cur.create_next().map_err(|e| vf(VaultFault::Seal(e)))?)
             }
             SealTarget::Operator { socket } => {
+                // The vault is live and the state lock is held, so no reply
+                // here is waited for past the shorter bound.
                 let seal = operator_seal::load_instance(&self.cfg.dir, true)
-                    .and_then(|id| OperatorSeal::connect_peer(socket, id, &self.cfg.seal_peer))
+                    .and_then(|id| {
+                        OperatorSeal::connect_under_live_vault(socket, id, &self.cfg.seal_peer)
+                    })
                     .and_then(|s| s.register(self.cfg.store_id, self.incarnation).map(|_| s))
                     .map_err(|e| vf(VaultFault::Seal(e)))?;
                 Box::new(seal)
@@ -453,7 +479,8 @@ impl Inner {
         &mut self,
         target: &SealTarget,
         report: SealMigrationReport,
-    ) -> Result<SealMigrationReport, Refusal> {
+    ) -> Result<Migrated, Refusal> {
+        let mut mark = None;
         let poison = |g: &mut Inner| {
             g.vault_poisoned = true;
             Err(Refusal::Unavailable)
@@ -463,19 +490,14 @@ impl Inner {
         }
         match target {
             SealTarget::RotateKek if self.cfg.seal_service.is_some() => {
-                // The vault is committed under the staged KEK: tell the
-                // service. A failure poisons the vault, and the next start
-                // repeats the mark (`custody::open_seal`).
-                let marked = operator_seal::load_instance(&self.cfg.dir, false)
-                    .and_then(|id| {
-                        let sock = self.cfg.seal_service.as_deref().expect("checked");
-                        OperatorSeal::connect_staged(sock, id, &self.cfg.seal_peer)
-                    })
-                    .and_then(|s| s.mark_rewrapped());
-                if marked.is_err() {
-                    return poison(self);
-                }
-                let _ = crash("after_mark");
+                // The vault is committed under the staged KEK: the service
+                // is told once the state lock is let go
+                // (`Runtime::tell_seal_service`).
+                mark = Some(OwedMark {
+                    dir: self.cfg.dir.clone(),
+                    socket: self.cfg.seal_service.clone().expect("checked"),
+                    peer: self.cfg.seal_peer.clone(),
+                });
             }
             SealTarget::RotateKek => {
                 let dir = self.cfg.kek_dir.clone();
@@ -489,7 +511,7 @@ impl Inner {
             }
             SealTarget::Operator { socket } => self.cfg.seal_service = Some(socket.clone()),
         }
-        Ok(report)
+        Ok(Migrated { report, mark })
     }
 
     fn seal_quorum_request(
@@ -668,6 +690,41 @@ fn bundle_op(bundle: &[u8]) -> [u8; 16] {
 }
 
 impl Runtime {
+    fn seal_steps(&self) -> Result<MutexGuard<'_, ()>, Refusal> {
+        self.seal_steps.lock().map_err(|_| Refusal::Unavailable)
+    }
+
+    /// Ends a committed migration. A rotation under the seal service owes the
+    /// service its mark. It is sent with the state lock let go, because the
+    /// service answers only once the mark is on its disk: no grant and no
+    /// denial waits behind that. A mark that fails poisons the vault, and the
+    /// next start repeats it (`custody::open_seal_at`).
+    fn tell_seal_service(
+        &self,
+        g: MutexGuard<'_, Inner>,
+        uid: u32,
+        operation: [u8; 16],
+        done: Migrated,
+    ) -> Result<SealMigrationReport, Refusal> {
+        let Some(mark) = done.mark else {
+            return Ok(done.report);
+        };
+        drop(g);
+        if mark.send().is_ok() {
+            let _ = crash("after_mark");
+            return Ok(done.report);
+        }
+        let mut g = self.lock_state()?;
+        g.settle();
+        g.vault_poisoned = true;
+        g.refuse(
+            uid,
+            AuditAction::SealMigrate,
+            operation,
+            Refusal::Unavailable,
+        )
+    }
+
     /// Migrates the vault to `target` on an administrator's call. In team mode
     /// this is `QuorumRequired`: use [`Runtime::seal_migrate_approved`].
     pub fn seal_migrate(
@@ -675,6 +732,7 @@ impl Runtime {
         uid: u32,
         target: &SealTarget,
     ) -> Result<SealMigrationReport, Refusal> {
+        let _steps = self.seal_steps()?;
         let mut g = self.guard()?;
         let r = (|| {
             g.require_admin(uid)?;
@@ -684,7 +742,7 @@ impl Runtime {
             g.migrate_seal(uid, target, OUTCOME_ALLOWED)
         })();
         match r {
-            Ok(x) => Ok(x),
+            Ok(done) => self.tell_seal_service(g, uid, [0; 16], done),
             Err(e) => g.refuse(uid, AuditAction::SealMigrate, [0; 16], e),
         }
     }
@@ -712,12 +770,13 @@ impl Runtime {
         bundle: &[u8],
         target: &SealTarget,
     ) -> Result<SealMigrationReport, Refusal> {
+        let _steps = self.seal_steps()?;
         let mut g = self.guard()?;
         if let Err(e) = g.seal_quorum_consume(uid, bundle, SealStep::Migrate(target)) {
             return g.refuse(uid, AuditAction::TeamApproval, bundle_op(bundle), e);
         }
         match g.migrate_seal(uid, target, OUTCOME_ALLOWED_SOFTWARE_APPROVERS) {
-            Ok(x) => Ok(x),
+            Ok(done) => self.tell_seal_service(g, uid, bundle_op(bundle), done),
             Err(e) => g.refuse(uid, AuditAction::SealMigrate, bundle_op(bundle), e),
         }
     }

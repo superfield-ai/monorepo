@@ -9,6 +9,8 @@
 //! No monitor process runs, so no source is healthy: the test observes the
 //! freeze through the frozen-sources read, never through a grant.
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use support::LISTEN_WAIT;
 
 use ccsd_core::approval::{
     ApprovalAction, ApprovalRequest, Approver, ApproverTier, Bundle, Roster, RosterEntry,
@@ -154,7 +157,7 @@ impl Ccsd {
             child,
             socket: socket.to_path_buf(),
         };
-        if rx.recv_timeout(Duration::from_secs(60)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             ccsd.kill();
             panic!("ccsd did not start: {}", log.lock().unwrap());
         }
