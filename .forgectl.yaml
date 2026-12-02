@@ -88,6 +88,7 @@ ci:
   # `ci-local-oci-registry`: the node registry images testpg and testmail pull through FORGE_OCI_REGISTRY, by the
   # names this node's flowd config gives them under oci_registry.images (ctl's docs/technical/ci-node-oci-registry.md).
   # A node that lacks one refuses the run by name. The pins live in melt-runtime src/testpg.rs and src/testmail.rs.
+  # melt-runtime src/testimages.rs lists every pin, for the hand run's seed, and its test holds that list to these names.
   # pgvector/pgvector:pg16 is testpg's PGVECTOR_IMAGE, the cluster nexum's database tests run on
   # (nexum-architecture-and-test-harness).
   oci_registry:
