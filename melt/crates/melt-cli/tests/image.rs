@@ -407,3 +407,92 @@ fn points_do_not_depend_on_host_directories() {
         "a host path in the layer: {names:?}"
     );
 }
+
+/// `melt image verify <layout>` with `TARGET_DIGEST` set to `target`, or unset.
+fn verify(layout: &Path, target: Option<&str>) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    cmd.args(["image", "verify"])
+        .arg(layout)
+        .env_remove("TARGET_DIGEST");
+    if let Some(target) = target {
+        cmd.env("TARGET_DIGEST", target);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A built layout and the digest `melt image build` printed for it.
+fn built_layout(d: &Dirs) -> (PathBuf, String) {
+    let out = d.dir.join("layout");
+    let (code, so, se) = build(&["--binary", path(hello_binary()), "--out", path(&out)]);
+    assert_eq!(code, 0, "{so}{se}");
+    (out, digest_of(&so))
+}
+
+#[test]
+fn verify_exits_0_on_the_digest_the_build_printed() {
+    let d = Dirs::new("verify-match");
+    let (layout, digest) = built_layout(&d);
+    let (code, so, se) = verify(&layout, Some(&digest));
+    assert_eq!(code, 0, "{so}{se}");
+    assert_eq!(
+        so,
+        format!("image verify: {} is {digest}\n", layout.display())
+    );
+}
+
+#[test]
+fn verify_exits_1_naming_both_digests_on_a_mismatch() {
+    let d = Dirs::new("verify-differs");
+    let (layout, digest) = built_layout(&d);
+    let other = format!("sha256:{}", "a".repeat(64));
+    let (code, so, se) = verify(&layout, Some(&other));
+    assert_eq!(code, 1, "{so}{se}");
+    assert_eq!(
+        se,
+        format!("image verify: layout digest {digest} is not TARGET_DIGEST {other}\n")
+    );
+    assert!(so.is_empty(), "{so}");
+}
+
+#[test]
+fn verify_exits_2_when_the_target_digest_is_unset_or_no_digest() {
+    let d = Dirs::new("verify-unset");
+    let (layout, digest) = built_layout(&d);
+    let upper = format!("sha256:{}", "A".repeat(64));
+    let bare = digest.trim_start_matches("sha256:").to_owned();
+    for target in [
+        None,
+        Some(""),
+        Some("sha256:abc"),
+        Some(upper.as_str()),
+        Some(bare.as_str()),
+    ] {
+        let (code, so, se) = verify(&layout, target);
+        assert_eq!(code, 2, "{target:?}: {so}{se}");
+        assert!(se.contains("TARGET_DIGEST"), "{target:?}: {se}");
+        assert!(so.is_empty(), "{so}");
+    }
+}
+
+#[test]
+fn verify_exits_1_when_the_layout_does_not_hold_what_its_index_names() {
+    let d = Dirs::new("verify-tampered");
+    let (layout, digest) = built_layout(&d);
+    let manifest = layout
+        .join("blobs/sha256")
+        .join(digest.trim_start_matches("sha256:"));
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes.push(b'\n');
+    fs::write(&manifest, bytes).unwrap();
+    let (code, so, se) = verify(&layout, Some(&digest));
+    assert_eq!(code, 1, "{so}{se}");
+    assert!(se.contains("does not match its digest"), "{se}");
+    let (code, so, se) = verify(&d.dir.join("no-layout"), Some(&digest));
+    assert_eq!(code, 1, "{so}{se}");
+    assert!(se.contains("index.json"), "{se}");
+}

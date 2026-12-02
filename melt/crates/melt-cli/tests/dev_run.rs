@@ -2,8 +2,9 @@
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`.
 //!
-//! `plan_*` and `refused_*` run everywhere, the CI lane included: the plan is pure, and every refusal but the cgroup
-//! one is made before the host is asked for a cgroup. The refusal of a host with no delegated cgroup runs only on such
+//! `plan_*`, `refused_*` and `status_*` run everywhere, the CI lane included: the plan is pure, every refusal but the
+//! cgroup one is made before the host is asked for a cgroup, and `status_*` is answered by the test itself, with no
+//! server. The refusal of a host with no delegated cgroup runs only on such
 //! a host, as the CI image is. `teardown_*` fails a bring-up under a stand-in fastenv-ns that this test builds, so a
 //! real throwaway server starts and is torn down. It needs a delegated cgroup v2 subtree. `live_*` is the real thing:
 //! the shipped `melt`, the launcher `FASTENV_THROWAWAY_NS` names, the recorded `native-service` run, images this test
@@ -15,11 +16,12 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastenv::relay::{Declarations, Declared};
@@ -211,8 +213,11 @@ fn entries(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The shipped `melt`, with no `TARGET_DIGEST` of this test's own environment.
 fn melt() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    cmd.env_remove("TARGET_DIGEST");
+    cmd
 }
 
 #[derive(Debug)]
@@ -401,6 +406,31 @@ fn refused_a_spec_that_is_not_provider_fastenv() {
     );
 }
 
+/// A dev run stores no CCSD secret, so a spec that names one is refused before anything exists, whether its socket
+/// is the host's or under the root. The spec names no other CCSD socket.
+#[test]
+fn refused_a_spec_with_a_ccsd_secret() {
+    let home = Dir::new("mdr");
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    // It lacks every feature, so a refusal of the CCSD stage is made before the launcher's.
+    let launcher = scripted_launcher(&home.0, "none");
+    for socket in ["/srv/outside/ccsd.sock", "@ROOT@/ccsd.sock"] {
+        let spec = swap(
+            TYPICAL,
+            "    scale: {max: 2}\n",
+            &format!("    scale: {{max: 2}}\n    secrets: {{model-key: {{ccsd: /app/model-key, ccsd_socket: '{socket}'}}}}\n"),
+        );
+        let spec = home.write("spec.yaml", &spec);
+        refused(
+            &home,
+            &spec,
+            &relay,
+            &launcher,
+            &["error: ccsd: services.worker.secrets.model-key: a CCSD secret is refused in a dev run"],
+        );
+    }
+}
+
 /// The run binds sockets under its root: the profile run's, and each replica's lease socket in the lease volume.
 #[test]
 fn refused_a_root_too_long_for_the_sockets_under_it() {
@@ -585,6 +615,407 @@ fn refused_a_host_with_no_delegated_cgroup() {
     // It passes the launcher checks, so the cgroup check is the one that refuses.
     let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
     refused(&home, &spec, &relay, &launcher, &["(no-cgroup-delegation)"]);
+}
+
+// ---- melt dev check and melt dev status ---------------------------------------------------------
+
+/// `melt dev check` refuses what `melt dev up` refuses, with the same text. It exits 2, prints nothing on stdout and
+/// makes no path. It is asked as a runbook step asks it, with no `HOME`.
+fn refused_check(home: &Dir, spec: &Path, relay: &Path, launcher: &Path, why: &str) {
+    let held = || entries(&home.0).into_iter().collect::<BTreeSet<_>>();
+    let before = held();
+    let ask = |mode: &str, up_root: Option<&Path>| {
+        let mut cmd = melt();
+        cmd.args(["dev", mode])
+            .arg(spec)
+            .arg("--relay")
+            .arg(relay)
+            .current_dir(&home.0)
+            .env("FASTENV_THROWAWAY_NS", launcher);
+        match up_root {
+            Some(root) => cmd.arg("--root").arg(root).env("HOME", &home.0),
+            None => cmd.env_remove("HOME"),
+        };
+        bounded(&mut cmd, Duration::from_secs(60))
+    };
+    let check = ask("check", None);
+    assert_eq!(check.status.code(), Some(2), "{check:?}");
+    assert!(check.stderr.contains(why), "{why}: {check:?}");
+    assert!(check.stdout.is_empty(), "{check:?}");
+    assert_eq!(held(), before, "check made a path");
+    let up_root = home.0.join("up-root");
+    let up = ask("up", Some(&up_root));
+    assert_eq!(up.status.code(), Some(2), "{up:?}");
+    assert_eq!(check.stderr, up.stderr);
+    assert_eq!(held(), before, "up made a path");
+}
+
+#[test]
+fn refused_check_a_spec_endpoint_the_relay_file_does_not_declare() {
+    let home = Dir::new("mdc");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let mut relay: Vec<Value> = serde_json::from_str(TYPICAL_RELAY).unwrap();
+    relay.retain(|e| e["name"] != "api");
+    let relay = home.write("relay.json", &Value::from(relay).to_string());
+    let launcher = scripted_launcher(&home.0, "barrier relay pinned-root");
+    refused_check(
+        &home,
+        &spec,
+        &relay,
+        &launcher,
+        "error: relay: undeclared endpoint api\n",
+    );
+}
+
+#[test]
+fn refused_check_a_launcher_that_lacks_relay_or_pinned_root() {
+    for (listed, missing) in [
+        ("barrier map-user pinned-root", "lacks relay"),
+        ("barrier map-user relay", "lacks pinned-root"),
+    ] {
+        let home = Dir::new("mdc");
+        let spec = home.write("typical-app.yaml", TYPICAL);
+        let relay = home.write("relay.json", TYPICAL_RELAY);
+        let launcher = scripted_launcher(&home.0, listed);
+        refused_check(&home, &spec, &relay, &launcher, missing);
+    }
+}
+
+#[test]
+fn refused_check_a_spec_that_is_not_provider_fastenv() {
+    let home = Dir::new("mdc");
+    let legacy = "release: r1\nruntime: {root: \"@ROOT@/melt\", cgroup: /sys/fs/cgroup/melt}\n\
+                  services:\n  - name: web\n    image: registry.example/web:1@sha256:0000000000000000000000000000000000000000000000000000000000000001\n";
+    let spec = home.write("legacy.yaml", legacy);
+    let relay = home.write("relay.json", "[]");
+    let launcher = scripted_launcher(&home.0, "barrier relay pinned-root");
+    refused_check(
+        &home,
+        &spec,
+        &relay,
+        &launcher,
+        "error: provider: melt dev runs a spec with `provider: fastenv`",
+    );
+}
+
+/// As `refused_a_host_with_no_delegated_cgroup`: only a host with no delegation can show it, as the CI image is.
+#[test]
+fn refused_check_a_host_with_no_delegated_cgroup() {
+    if delegated().is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "not run: dev_run::refused_check_a_host_with_no_delegated_cgroup: needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image"
+        );
+        return;
+    }
+    let home = Dir::new("mdc");
+    let spec = home.write("typical-app.yaml", TYPICAL);
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let launcher = static_binary(&home.0, "stand-in-ns", STAND_IN);
+    refused_check(&home, &spec, &relay, &launcher, "(no-cgroup-delegation)");
+}
+
+/// The one line `melt dev status <root>` prints when it exits 1.
+fn status_failed(root: &Path) -> String {
+    let ran = bounded(
+        melt().args(["dev", "status"]).arg(root),
+        Duration::from_secs(60),
+    );
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    ran.stderr
+}
+
+/// The run record of this test process, which lives, as a run of the boot `boot` writes it.
+fn record_of_this_process(boot: &str) -> String {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    // After the command name, the start time is the twentieth field.
+    let after = stat.rsplit_once(')').unwrap().1;
+    let start: u64 = after.split_whitespace().nth(19).unwrap().parse().unwrap();
+    json!({"pid": std::process::id(), "start_time": start, "boot_id": boot}).to_string()
+}
+
+#[test]
+fn status_on_a_root_with_no_run_exits_1() {
+    let home = Dir::new("mds");
+    let root = home.0.join("run");
+    let none = format!("dev status: no run at {}\n", root.display());
+    assert_eq!(status_failed(&root), none);
+    assert!(!root.exists(), "status made the root");
+    std::fs::create_dir(&root).unwrap();
+    assert_eq!(status_failed(&root), none);
+    assert!(entries(&root).is_empty(), "status wrote in the root");
+    // A record of an earlier boot names no live run, whatever its pid names now.
+    std::fs::write(
+        root.join(".melt-dev-run"),
+        record_of_this_process("an earlier boot"),
+    )
+    .unwrap();
+    assert_eq!(status_failed(&root), none);
+}
+
+/// A root whose record names this test process, a live run, with the socket its holder would answer on.
+fn held_run(home: &Dir) -> (PathBuf, UnixListener) {
+    let root = home.0.join("run");
+    std::fs::create_dir(&root).unwrap();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    std::fs::write(
+        root.join(".melt-dev-run"),
+        record_of_this_process(boot.trim()),
+    )
+    .unwrap();
+    let socket = UnixListener::bind(root.join("status.sock")).unwrap();
+    (root, socket)
+}
+
+/// `melt dev status` of a run whose holder is this test, which answers the one connection with `reply` and closes
+/// it. Returns the exit code and what the command printed.
+fn status_answered(reply: &'static str) -> (Option<i32>, String, PathBuf) {
+    let home = Dir::new("mds");
+    let (root, socket) = held_run(&home);
+    let holder = std::thread::spawn(move || {
+        let (mut client, _) = socket.accept().unwrap();
+        client.write_all(reply.as_bytes()).unwrap();
+    });
+    let ran = bounded(
+        melt().args(["dev", "status"]).arg(&root),
+        Duration::from_secs(60),
+    );
+    holder.join().unwrap();
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    (ran.status.code(), ran.stderr, root)
+}
+
+/// What `melt dev status` prints for a run it got no answer from.
+fn no_answer(root: &Path) -> String {
+    format!("dev status: no answer from the run at {}: ", root.display())
+}
+
+#[test]
+fn status_exits_0_for_a_ready_answer() {
+    let (code, said, _) = status_answered("ready\n");
+    assert_eq!((code, said.as_str()), (Some(0), "dev status: ready\n"));
+}
+
+#[test]
+fn status_exits_1_with_the_holders_answer_for_a_run_that_is_not_ready() {
+    for reply in [
+        "not ready: server (Exited/Healthy), db (the provider has no such service)\n",
+        "error: snapshot of server: refused\n",
+        "readyx\n",
+        "ready \n",
+    ] {
+        let (code, said, _) = status_answered(reply);
+        assert_eq!((code, said), (Some(1), format!("dev status: {reply}")));
+    }
+}
+
+#[test]
+fn status_exits_1_on_a_lost_short_or_malformed_reply() {
+    for reply in ["", "ready", "ready\nready\n", "\n", "ready\nnot ready: a"] {
+        let (code, said, root) = status_answered(reply);
+        assert_eq!(code, Some(1), "{reply:?}: {said}");
+        assert!(said.starts_with(&no_answer(&root)), "{reply:?}: {said}");
+    }
+}
+
+/// A live run that has no socket, as one still coming up or tearing down, and one whose socket nobody serves.
+#[test]
+fn status_of_a_live_run_that_does_not_listen_exits_1() {
+    let home = Dir::new("mds");
+    let (root, socket) = held_run(&home);
+    drop(socket);
+    let said = status_failed(&root);
+    assert!(said.starts_with(&no_answer(&root)), "{said}");
+    std::fs::remove_file(root.join("status.sock")).unwrap();
+    let said = status_failed(&root);
+    assert!(said.starts_with(&no_answer(&root)), "{said}");
+    assert_eq!(
+        entries(&root),
+        [".melt-dev-run"],
+        "status wrote in the root"
+    );
+}
+
+#[test]
+fn status_exits_1_when_the_holder_never_answers() {
+    let home = Dir::new("mds");
+    let (root, socket) = held_run(&home);
+    // The listener takes no connection and answers none.
+    let said = status_failed(&root);
+    assert_eq!(
+        said,
+        format!("{}nothing ended within 40 s\n", no_answer(&root))
+    );
+    drop(socket);
+}
+
+// ---- TARGET_DIGEST ------------------------------------------------------------------------------
+
+/// The digest whose last two characters are `end`, as the typical app writes its images: `a1` is the api's and the
+/// worker's, and `b2` Postgres's.
+fn digest(end: &str) -> String {
+    format!("sha256:{end:0>64}")
+}
+
+/// The typical app with `..c3` pinned by the seed job alone, and `..d4` only as text: an env value of the api and a
+/// comment.
+fn target_spec() -> String {
+    let seed = |image: &str| format!("  - name: seed\n    image: registry.example/app:1@{image}\n");
+    let spec = swap(TYPICAL, &seed(&digest("a1")), &seed(&digest("c3")));
+    let spec = swap(
+        &spec,
+        "DATABASE_USER: app_api}",
+        &format!("DATABASE_USER: app_api, NOTE: \"{}\"}}", digest("d4")),
+    );
+    format!("# {}\n{spec}", digest("d4"))
+}
+
+/// Values of `TARGET_DIGEST` that no service of [`target_spec`] pins: a job's digest, one the spec holds only as
+/// text, another one, and values that are no digest, some of them part of a pinned one or holding it.
+fn unpinned() -> Vec<String> {
+    let api = digest("a1");
+    vec![
+        digest("c3"),
+        digest("d4"),
+        digest("e5"),
+        String::new(),
+        api.to_uppercase(),
+        api.replace("sha256:", ""),
+        api[..api.len() - 1].to_owned(),
+        format!("{api}0"),
+        format!("{api} "),
+        format!("registry.example/app:1@{api}"),
+        "a1".to_owned(),
+    ]
+}
+
+/// `melt dev <mode>` of [`target_spec`] with `TARGET_DIGEST` as given, and a launcher that is not there, so a spec
+/// that passes the digest is refused for the launcher next.
+fn asked_of_target(home: &Dir, mode: &str, target: Option<&str>) -> Ran {
+    let spec = home.write("typical-app.yaml", &target_spec());
+    let relay = home.write("relay.json", TYPICAL_RELAY);
+    let mut cmd = melt();
+    cmd.args(["dev", mode])
+        .arg(spec)
+        .arg("--relay")
+        .arg(relay)
+        .env("HOME", &home.0)
+        .env("FASTENV_THROWAWAY_NS", home.0.join("no-launcher"));
+    if mode == "up" {
+        cmd.arg("--root").arg(home.0.join("up-root"));
+    }
+    if let Some(target) = target {
+        cmd.env("TARGET_DIGEST", target);
+    }
+    bounded(&mut cmd, Duration::from_secs(60))
+}
+
+/// A refusal of the launcher, the one after the digest's.
+fn refused_for_the_launcher(ran: &Ran) {
+    assert_eq!(ran.status.code(), Some(2), "{ran:?}");
+    assert!(ran.stderr.contains("(launcher-unreadable)"), "{ran:?}");
+    assert!(!ran.stderr.contains("TARGET_DIGEST"), "{ran:?}");
+}
+
+#[test]
+fn target_digest_check_passes_a_digest_a_service_pins_and_no_target() {
+    let home = Dir::new("mdt");
+    for target in [Some(digest("a1")), Some(digest("b2")), None] {
+        refused_for_the_launcher(&asked_of_target(&home, "check", target.as_deref()));
+    }
+}
+
+#[test]
+fn target_digest_check_refuses_a_digest_no_service_pins() {
+    let home = Dir::new("mdt");
+    for target in unpinned() {
+        let ran = asked_of_target(&home, "check", Some(&target));
+        assert_eq!(ran.status.code(), Some(2), "{target:?}: {ran:?}");
+        assert_eq!(
+            ran.stderr,
+            format!("error: digest: no service of the spec pins TARGET_DIGEST {target:?}\n")
+        );
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        assert!(entries(&home.0.join("tmp")).is_empty(), "{ran:?}");
+    }
+    // `up` asks nothing of the variable.
+    refused_for_the_launcher(&asked_of_target(&home, "up", Some(&digest("e5"))));
+}
+
+/// `melt dev status`, with `TARGET_DIGEST` as given, of a run this test holds, whose rendered spec is `spec` and
+/// whose holder answers `ready`. Returns the exit code, what the command printed, and whether the holder was asked.
+fn status_of_target(spec: Option<&str>, target: Option<&str>) -> (Option<i32>, String, bool) {
+    let home = Dir::new("mdt");
+    let (root, socket) = held_run(&home);
+    if let Some(spec) = spec {
+        let spec = spec.replace("@ROOT@", &root.display().to_string());
+        std::fs::write(root.join("dev.yaml"), spec).unwrap();
+    }
+    socket.set_nonblocking(true).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let holder = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            let mut asked = false;
+            while !done.load(Ordering::SeqCst) {
+                match socket.accept() {
+                    Ok((mut client, _)) => {
+                        asked = true;
+                        client.write_all(b"ready\n").unwrap();
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            asked
+        }
+    });
+    let mut cmd = melt();
+    cmd.args(["dev", "status"]).arg(&root);
+    if let Some(target) = target {
+        cmd.env("TARGET_DIGEST", target);
+    }
+    let ran = bounded(&mut cmd, Duration::from_secs(60));
+    done.store(true, Ordering::SeqCst);
+    let asked = holder.join().unwrap();
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    (ran.status.code(), ran.stderr, asked)
+}
+
+#[test]
+fn target_digest_status_asks_the_holder_for_a_pinned_digest_and_for_no_target() {
+    let spec = target_spec();
+    let ready = (Some(0), "dev status: ready\n".to_owned(), true);
+    for target in [digest("a1"), digest("b2")] {
+        assert_eq!(status_of_target(Some(&spec), Some(&target)), ready);
+    }
+    // With no target the rendered spec is not read.
+    assert_eq!(status_of_target(Some(&spec), None), ready);
+    assert_eq!(status_of_target(None, None), ready);
+}
+
+#[test]
+fn target_digest_status_exits_1_unless_a_service_of_the_rendered_spec_pins_it() {
+    let spec = target_spec();
+    for target in unpinned() {
+        let said = format!("dev status: no service of the spec pins TARGET_DIGEST {target:?}\n");
+        assert_eq!(
+            status_of_target(Some(&spec), Some(&target)),
+            (Some(1), said, false)
+        );
+    }
+    // A rendered spec that is not there or does not parse pins nothing.
+    for (spec, why) in [
+        (None, "dev status: cannot read the rendered spec "),
+        (Some("release: ["), "dev status: "),
+    ] {
+        let (code, said, asked) = status_of_target(spec, Some(&digest("a1")));
+        assert_eq!((code, asked), (Some(1), false), "{said}");
+        assert!(
+            said.starts_with(why) && said.matches('\n').count() == 1,
+            "{said}"
+        );
+    }
 }
 
 // ---- teardown under a stand-in launcher ---------------------------------------------------------
@@ -1370,6 +1801,46 @@ impl Held {
     }
 }
 
+/// `melt dev status <root>`, asked as a runbook step asks it: with `PATH`, and no `HOME`.
+fn asked_status(root: &Path) -> Ran {
+    let mut cmd = melt();
+    cmd.args(["dev", "status"])
+        .arg(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap());
+    bounded(&mut cmd, Duration::from_secs(120))
+}
+
+/// The root processes of the held run's api jobs: those below the process the run record names whose arguments are
+/// the app's `serve`.
+fn api_jobs(root: &Path) -> Vec<u32> {
+    let record = std::fs::read_to_string(root.join(".melt-dev-run")).unwrap_or_default();
+    let record: Value = serde_json::from_str(&record).unwrap_or_default();
+    let Some(holder) = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
+        return Vec::new();
+    };
+    let all = processes();
+    let mut below = BTreeSet::from([holder]);
+    loop {
+        let found: Vec<u32> = all
+            .iter()
+            .filter(|p| below.contains(&p.1) && !below.contains(&p.0))
+            .map(|p| p.0)
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        below.extend(found);
+    }
+    below
+        .into_iter()
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|args| args == b"/app/app\0serve\0")
+        })
+        .collect()
+}
+
 #[test]
 fn live_hold_prints_the_root_and_stop_ends_it() {
     if !live() {
@@ -1381,12 +1852,15 @@ fn live_hold_prints_the_root_and_stop_ends_it() {
     let (pid, root) = (hold.child.id(), hold.root.clone());
     let held = root.is_dir();
     let answered = app.api_answers();
+    let ready = asked_status(&root);
     let running = hold.child.try_wait().unwrap();
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
     let status = wait_within(&mut hold.child, LIVE_BOUND, "melt dev hold after the stop");
     let stderr = hold.errors.join().unwrap();
     println!("{stderr}\n{}", stopped.stderr);
     assert!(held && answered, "held {held}, answered {answered}");
+    assert_eq!(ready.status.code(), Some(0), "{ready:?}");
+    assert_eq!(ready.stderr, "dev status: ready\n");
     assert_eq!(running, None, "hold ended before the stop");
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
     assert_eq!(status.code(), Some(0), "{stderr}");
@@ -1477,13 +1951,53 @@ fn live_up_returns_with_the_deployment_up_and_stop_removes_it() {
     let app = App::build();
     let runs = Dir::new("mdu");
     let root = runs.0.join("root");
+    // `check` is asked as a runbook step asks it: with `PATH`, and no `HOME`.
+    let checked = bounded(
+        app.dev("check")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env(
+                "FASTENV_THROWAWAY_NS",
+                std::env::var_os("FASTENV_THROWAWAY_NS").unwrap(),
+            ),
+        LIVE_BOUND,
+    );
     let up = bounded(app.dev("up").arg("--root").arg(&root), LIVE_BOUND);
     println!("{}", up.stderr);
     let answered = app.api_answers();
     let naming = pgrep(&root);
     let log = std::fs::read_to_string(root.join("dev.log")).unwrap_or_default();
+    let ready = asked_status(&root);
+    // The api dies under the run, which still holds: it is then not ready.
+    let jobs = api_jobs(&root);
+    for job in &jobs {
+        signal(*job as libc::pid_t, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut unready = asked_status(&root);
+    while unready.status.code() == Some(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        unready = asked_status(&root);
+    }
     let stopped = bounded(melt().args(["dev", "stop"]).arg(&root), LIVE_BOUND);
     println!("{}", stopped.stderr);
+    let gone = asked_status(&root);
+    assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+    assert_eq!(checked.stderr, "dev check: ready\n");
+    assert_eq!(ready.status.code(), Some(0), "{ready:?}");
+    assert_eq!(ready.stderr, "dev status: ready\n");
+    assert_eq!(jobs.len(), 1, "the api's job: {jobs:?}");
+    println!("{}", unready.stderr);
+    assert_eq!(unready.status.code(), Some(1), "{unready:?}");
+    assert!(
+        unready.stderr.starts_with("dev status: not ready: api ("),
+        "{unready:?}"
+    );
+    assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+    assert_eq!(
+        gone.stderr,
+        format!("dev status: no run at {}\n", root.display())
+    );
     assert_eq!(up.status.code(), Some(0), "{up:?}");
     assert_eq!(up.stdout, format!("{}\n", root.display()));
     assert!(answered, "the api did not answer through the relay");

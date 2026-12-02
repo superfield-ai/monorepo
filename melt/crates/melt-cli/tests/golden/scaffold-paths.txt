@@ -29,11 +29,14 @@ crates/worker/src/lib.rs
 deny.toml
 deploy/database.yaml
 deploy/deploy.yaml
+deploy/dev.relay.json
+deploy/dev.yaml
 docs/architecture.md
 docs/blueprint/conformance.yaml
 docs/dependencies.md
 docs/deploy.md
 docs/prd.md
+runbooks/deployment-dev.yaml
 runbooks/upgrade.yaml
 rust-toolchain.toml
 tests/e2e/.gitkeep

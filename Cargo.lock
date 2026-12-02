@@ -4996,6 +4996,7 @@ dependencies = [
  "melt-web-bundle",
  "p256 0.14.0",
  "sha2 0.11.0",
+ "socket2 0.6.4",
  "subtle",
  "tempfile",
  "zeroize",

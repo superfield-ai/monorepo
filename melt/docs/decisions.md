@@ -1238,6 +1238,8 @@ Choice: feature `melt-auth-admin-bootstrap-releases-only-a-hash`, decided from c
 
 Tests: `ccsd/crates/core/src/password_hash_tests.rs` (the hash verifies only the stored password, the cost, a fresh salt, refusals, `defeat_run_without_the_policy_check_an_unbounded_rule_yields_a_hash`, no other release serves the entry, audit by digest and no file holding the password or the hash); `static_secret_tests.rs` (`a_socket_release_outside_a_development_profile_is_refused_by_name` and `defeat_run_without_the_policy_check_a_team_profile_gets_the_plaintext`); the protocol round trip of 73 and 74, melt-cred's golden frame, and `ccsd-ctl`'s `argon2id-hash` name; `melt/crates/melt-auth/tests/password.rs` against a real CCSD core behind its real socket (the stored hash verifies the operator's password, the app's UID cannot get the plaintext, and neither the row nor the audit holds it) and `a_released_hash_below_the_cost_floor_or_not_argon2id_is_refused_by_name_and_stores_nothing`. That last test answers `bootstrap_admin` from a one-frame stand-in socket that speaks the real `ccsd-protocol` codec, because a real CCSD never releases a hash below the floor: TEST-P-001's narrow fake where the boundary cannot be exercised with the real system. It is a test file, not a double `bootstrap_admin` could accept in a binary.
 
+Superseded in part, 30 November 2026 (feature `ccsd-socket-release-in-team-mode`): CCSD no longer refuses a socket release `DevelopmentOnly`. A `Team` policy releases one only under an `allow` rule that names `socket-release` (ccsd ADR 0012, "Tier and exposure"). melt-auth still does not call `secret_release`. In `static_secret_tests.rs`, `a_team_policy_with_unbounded_delivery_modes_releases_nothing` replaces `a_socket_release_outside_a_development_profile_is_refused_by_name`, and `defeat_run_without_the_explicit_mode_check_an_unbounded_team_rule_gets_the_plaintext` replaces `defeat_run_without_the_policy_check_a_team_profile_gets_the_plaintext`.
+
 ## 2026-11-07: seed includes in a library, `melt-seed-includes`
 
 Status: an engineering choice decided from canon, for feature `melt-seed-includes-in-a-library`, with no owner question (the owner delegates technical calls). It changes no direction.
@@ -1615,3 +1617,10 @@ Status: implemented by feature `melt-dev-ccsd-setup`. Engineering choices inside
 - An admin session with no `pg` health check is bound to the image digest of the `scram_verifier` job. The native provider maps no `pg` health check, so a deployable dev spec has none.
 - The watcher token and the deploy token both live 3600 seconds, and neither is renewed. Alternative: renew the watcher token while the run holds (left out: no step after the deploy needs it).
 - A `pg_rotation` entry is provisioned before any workload starts, so the Postgres server of such a spec runs before the dev run does. Alternative: a two-phase deploy in `melt dev` (out of the feature's scope).
+
+## 2026-12-01: the CCSD client bounds its connect with `socket2`
+
+Status: engineering choice inside the strategy, for feature `melt-scheduler-scaled-secrets-from-ccsd`. It changes no direction. The design is [design/deploy.md](design/deploy.md), "Secrets of a scaled service".
+Reason: the scheduler asks CCSD inside a pass. Linux holds a Unix socket connect while the daemon's backlog is full, and `std` sets the timeout that bounds it only on a connected stream.
+Choice: `CcsdClient::connect` makes the socket with `socket2`, which `melt-http` already imports, sets its send timeout and then connects (buy versus build, step 5).
+Alternatives: connect on a helper thread and stop waiting (refused: a wedged daemon would leave one thread for each attempt); the same calls through `libc` (refused: unsafe code that a maintained crate already holds).

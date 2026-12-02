@@ -89,7 +89,9 @@ pub enum DeliveryMode {
     File = 1,
     CcsdProxy = 2,
     /// The plaintext goes over the core socket to the authorized peer that
-    /// consumes it (ADR 0012). A weak path: the peer holds a copy.
+    /// consumes it (ADR 0012). A weak path: the peer holds a copy. Under a
+    /// `Team` policy an unbounded `delivery_modes` never grants it: an
+    /// applicable `Allow` rule must name it (see [`names_socket_release`]).
     SocketRelease = 3,
     /// CCSD sets the plaintext as an environment variable in the authorized
     /// workload's container at activation, through fastenv's barrier release.
@@ -119,6 +121,25 @@ pub fn names_environment(c: &Constraints) -> bool {
     c.delivery_modes
         .as_ref()
         .is_some_and(|m| m.contains(&DeliveryMode::Environment))
+}
+
+/// Whether an `Allow` rule applying to `req` names the socket release delivery
+/// mode in its own `delivery_modes`. A `Team` policy grants a socket release
+/// only then. An unbounded `Allow` rule does not name it, and a `Constrain`
+/// rule that does grants nothing (ADR 0004). [`Policy::evaluate`] decides
+/// separately whether the effective constraints admit the mode.
+pub fn names_socket_release(policy: &Policy, req: &Request) -> bool {
+    let Some(path) = path_segments(&req.path) else {
+        return false;
+    };
+    policy.rules.iter().any(|r| {
+        r.kind == RuleKind::Allow
+            && r.selectors.applies(req, &path)
+            && r.constraints
+                .delivery_modes
+                .as_ref()
+                .is_some_and(|m| m.contains(&DeliveryMode::SocketRelease))
+    })
 }
 
 /// Whether effective constraints name the SCRAM verifier delivery mode
