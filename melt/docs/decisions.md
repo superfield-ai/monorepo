@@ -1637,3 +1637,10 @@ Consequence: a Melt app with melt-auth and `pg_rotation` comes up in dev with on
 
 Status: plan owner decision, 1 December 2026 (option A). It narrows what `melt dev status`, built by feature `melt-dev-first-deploy-order`, proves. [design/deploy.md](design/deploy.md), "Dev runs: `melt dev`", states both gaps.
 Choice: both gaps are accepted, and `status` is no full health check. It exits 0 when a database outside the spec dies. It exits 0, with the line still `broker serving`, when a rotation broker hangs or is stopped by a signal and its socket still takes a connection. `melt deploy status` prints the same lines and has the same gap. Both gaps are read from the code and were not run. The follow-up request `melt-status-probes-database-through-broker` is filed.
+
+## 2026-12-01: the CCSD client bounds its connect with `socket2`
+
+Status: engineering choice inside the strategy, for feature `melt-scheduler-scaled-secrets-from-ccsd`. It changes no direction. The design is [design/deploy.md](design/deploy.md), "Secrets of a scaled service".
+Reason: the scheduler asks CCSD inside a pass. Linux holds a Unix socket connect while the daemon's backlog is full, and `std` sets the timeout that bounds it only on a connected stream.
+Choice: `CcsdClient::connect` makes the socket with `socket2`, which `melt-http` already imports, sets its send timeout and then connects (buy versus build, step 5).
+Alternatives: connect on a helper thread and stop waiting (refused: a wedged daemon would leave one thread for each attempt); the same calls through `libc` (refused: unsafe code that a maintained crate already holds).

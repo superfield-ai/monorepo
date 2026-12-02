@@ -95,7 +95,7 @@ pub(super) fn search_path() -> OsString {
 }
 
 /// `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built once into the target directory this test binary is in.
-fn ccsd_bins() -> &'static Path {
+pub(crate) fn ccsd_bins() -> &'static Path {
     static BINS: OnceLock<PathBuf> = OnceLock::new();
     BINS.get_or_init(|| {
         // `<target>/<profile>/deps/melt-<hash>`.
