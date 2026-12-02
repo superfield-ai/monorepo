@@ -3,7 +3,8 @@
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`.
 //!
 //! The deploy grant, the volume registrations, the two recorded controllers, the repositories each may pull and the
-//! replica ceilings. It reads no file and no host: the same spec and relay table give the same plan.
+//! replica ceilings, and the spec of a run's first phase ([`database_phase`]). It reads no file and no host: the same
+//! spec and relay table give the same plan.
 //!
 //! This file imports nothing from the rest of the crate and uses only `std`, `serde_json` and `fastenv`, so the tests
 //! include it by `#[path]`. The crate stays binary only.
@@ -206,6 +207,39 @@ pub fn plan(spec: &Value, relay: &[Declared]) -> Result<DevPlan, PlanRefusal> {
         image_principals,
         worker_max,
     })
+}
+
+/// The spec of a run's first phase, the database alone: each `scram_verifier` job and each service that mounts a
+/// volume such a job mounts writable, with no `queue_api` and no `pg_rotation`. All else is `spec`'s. `None` when no
+/// service mounts such a volume, as for a spec with no `scram_verifier`: it then has no database of its own.
+pub fn database_phase(spec: &Value) -> Option<Value> {
+    let jobs: Vec<&Value> = section(spec, "jobs")
+        .filter(|w| !w["scram_verifier"].is_null())
+        .collect();
+    let written: BTreeSet<&String> = jobs
+        .iter()
+        .flat_map(|w| mounts(w))
+        .filter(|(_, at)| at["read_only"].as_bool() != Some(true))
+        .map(|(volume, _)| volume)
+        .collect();
+    let services: Vec<&Value> = section(spec, "services")
+        .filter(|w| mounts(w).any(|(volume, _)| written.contains(volume)))
+        .collect();
+    if services.is_empty() {
+        return None;
+    }
+    let mut cut = spec.clone();
+    let fields = cut.as_object_mut()?;
+    fields.insert("jobs".into(), json!(jobs));
+    fields.insert("services".into(), json!(services));
+    fields.remove("queue_api");
+    fields.remove("pg_rotation");
+    Some(cut)
+}
+
+/// The entries of a workload's `volumes` map.
+fn mounts(w: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    w["volumes"].as_object().into_iter().flatten()
 }
 
 /// The entries of the spec's `jobs` or `services`.

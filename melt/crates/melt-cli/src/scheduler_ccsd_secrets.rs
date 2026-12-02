@@ -382,7 +382,14 @@ fn a_scaled_worker_leases_a_ccsd_secret_and_no_host_file_holds_it_defeat_run_wit
         );
         h.deps.clock.pass();
     };
-    let report = scheduler_with(&h.spec, &h.deps, &observe, fast).unwrap();
+    let report = scheduler_with(
+        &h.spec,
+        begin_run(&h.spec).unwrap(),
+        &h.deps,
+        &observe,
+        fast,
+    )
+    .unwrap();
     stop.store(true, Ordering::SeqCst);
     w.join().unwrap();
 
