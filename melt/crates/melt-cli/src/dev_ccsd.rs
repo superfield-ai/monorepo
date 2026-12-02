@@ -11,12 +11,16 @@
 //! argument or environment variable: it is made in memory, sent over the socket and zeroized. The melt binary links no
 //! ccsd crate, so `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` are programs on `PATH`, and the policy's canonical encoding
 //! stays in `ccsd-ctl`. [`CcsdGuard`] ends every process and removes `<root>/ccsd`, on drop too.
+//!
+//! With `--first-admin` the stage also imports the first administrator's password ([`FirstAdmin`]), which only the
+//! caller's file holds, and the derived policy releases only its hash. With `--init-host` the guard starts the admin
+//! brokers `melt init-host` reaches Postgres through ([`CcsdGuard::start_init_brokers`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -33,6 +37,7 @@ use fastenv::watcher_token::IssueRequest;
 use fastenv::wire_serve::CcsdConfig;
 use melt_cred::ccsd::{CcsdClient, CcsdError};
 use melt_cred::policy::random_password;
+use melt_data::init::default_roles;
 use melt_runtime::Probe;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -40,8 +45,23 @@ use zeroize::Zeroizing;
 
 use crate::deploy::pg_session::{RENEW_EVERY, RENEW_TIMEOUT, TOO_EARLY};
 use crate::deploy::{DbCredentials, Spec, Workload};
-use crate::init_host::DEFAULT_PROVIDER as PROVIDER;
+use crate::init_host::{
+    AdminBrokers, BrokerEndpoint, CcsdTarget, Delivery, InitHost, DEFAULT_PROVIDER as PROVIDER,
+};
 
+/// The reserved provider identity of a password whose only release is its Argon2id hash (ccsd ADR 0012, "The
+/// administrator's hash release").
+const HASH_PROVIDER: &str = "ccsd-password-hash";
+/// The longest first administrator password, as `ccsd-ctl vault import` takes at most.
+const MAX_PASSWORD: usize = 4096;
+/// An admin broker of the stage, and one of `melt init-host`'s, as its failures and lines name it.
+const ADMIN_BROKER: &str = "admin broker";
+const INIT_BROKER: &str = "init broker";
+/// The admin role's own database, `melt init-host`'s default.
+const ADMIN_DATABASE: &str = "postgres";
+/// The socket number of each init broker. It names a file and opens no port, and the shortest one leaves a run's root
+/// the most room in a unix address.
+const INIT_BROKER_SOCKET: u16 = 1;
 /// The programs the stage runs, each found on `PATH`.
 const PROGRAMS: [&str; 3] = ["ccsd", "ccsd-ctl", "ccsd-pg-broker"];
 /// The scope of every session and rule of the admin role.
@@ -118,8 +138,22 @@ fn workloads(spec: &Spec) -> impl Iterator<Item = &Workload> {
     spec.jobs.iter().chain(&spec.services)
 }
 
-/// Every CCSD daemon socket the spec names: each `scram_verifier`, each `pg_rotation` entry, and each `ccsd_socket`
-/// of a `database` entry.
+/// Each `queue_api` private key the spec takes from CCSD: its field without the `_ccsd` suffix, and the daemon's
+/// socket.
+fn queue_keys(spec: &Spec) -> impl Iterator<Item = (&'static str, &Path)> {
+    spec.queue_api.iter().flat_map(|q| {
+        [("key", &q.key), ("worker_ca_key", &q.worker_ca_key)]
+            .into_iter()
+            .filter_map(|(name, source)| match source {
+                crate::deploy::KeySource::Ccsd { socket, .. } => Some((name, socket.as_path())),
+                crate::deploy::KeySource::File(_) => None,
+            })
+    })
+}
+
+/// Every CCSD daemon socket the spec names: each `scram_verifier`, each `pg_rotation` entry, each `ccsd_socket`
+/// of a `database` entry, and `queue_api.ccsd_socket` when a queue API key comes from CCSD. [`check`] refuses one
+/// outside the run's root, so no dev run reaches a host's CCSD, and then refuses such a key by name.
 fn sockets(spec: &Spec) -> BTreeSet<&Path> {
     let verifiers = workloads(spec)
         .filter_map(|w| w.scram_verifier.as_ref())
@@ -132,7 +166,12 @@ fn sockets(spec: &Spec) -> BTreeSet<&Path> {
                 DbCredentials::EnvLowerSecurity { ccsd_socket, .. } => ccsd_socket.as_deref(),
                 DbCredentials::Broker { .. } => None,
             });
-    verifiers.chain(rotations).chain(databases).collect()
+    let queue = queue_keys(spec).map(|(_, socket)| socket);
+    verifiers
+        .chain(rotations)
+        .chain(databases)
+        .chain(queue)
+        .collect()
 }
 
 /// The `(path, destination)` of the `scram_verifier` that names a destination: P and D of the policy.
@@ -174,8 +213,14 @@ fn admin_role(spec: &Spec) -> &str {
 
 /// The policy a dev run applies, a `ccsd-ctl` policy authoring file, derived from what the spec states. `None` when
 /// the spec names no CCSD socket. Every principal of a dev run is `uid`, its mode is always `development`, and no two
-/// authorize rules overlap in their paths. A rule whose spec fact is absent is not emitted.
-pub fn policy_for(spec: &Spec, store_id: &str, uid: u32) -> Option<Value> {
+/// authorize rules overlap in their paths. A rule whose spec fact is absent is not emitted. `first_admin` is the CCSD
+/// path of `--first-admin`, whose hash alone `uid` may have.
+pub fn policy_for(
+    spec: &Spec,
+    store_id: &str,
+    uid: u32,
+    first_admin: Option<&str>,
+) -> Option<Value> {
     if sockets(spec).is_empty() {
         return None;
     }
@@ -220,6 +265,12 @@ pub fn policy_for(spec: &Spec, store_id: &str, uid: u32) -> Option<Value> {
                           "uids": [uid], "paths": [d.path], "tiers": [TIER]}),
         );
     }
+    if let Some(path) = first_admin {
+        rules.push(
+            json!({"id": "melt-first-admin", "kind": "allow", "actions": ["release"], "uids": [uid],
+                          "paths": [path], "tiers": [TIER], "delivery_modes": ["argon2id-hash"]}),
+        );
+    }
     Some(
         json!({"mode": "development", "store_id": store_id, "policy_epoch": 1, "roster_epoch": 1,
                "rules": rules}),
@@ -240,6 +291,26 @@ impl AdminEndpoint {
     fn path(&self) -> PathBuf {
         self.endpoint.join(format!(".s.PGSQL.{}", self.socket))
     }
+}
+
+/// The admin brokers of `melt init-host` under `dir`, `<root>/ccsd`: one at `<dir>/init/<database>` for each database
+/// it touches, the admin's own and those of the three default roles.
+fn init_endpoints(dir: &Path) -> Vec<AdminEndpoint> {
+    let roles = default_roles();
+    std::iter::once(ADMIN_DATABASE)
+        .chain(roles.iter().map(|r| &*r.database))
+        .map(|database| AdminEndpoint {
+            endpoint: dir.join("init").join(database),
+            socket: INIT_BROKER_SOCKET,
+            database: database.to_owned(),
+        })
+        .collect()
+}
+
+/// The sockets the init brokers of a run in `root` bind, for the refusal of a root too long for them.
+pub fn init_sockets(root: &Path) -> Vec<PathBuf> {
+    let endpoints = init_endpoints(&root.join("ccsd"));
+    endpoints.iter().map(AdminEndpoint::path).collect()
 }
 
 /// One admin broker per distinct admin endpoint: each `pg` health check `broker`, each `pg_rotation` `admin`
@@ -385,6 +456,16 @@ pub fn check(
     policy_file: Option<&Path>,
 ) -> Result<Option<Checked>, DevCcsdError> {
     let policy = policy_file.map(read_policy).transpose()?;
+    // A dev run stores no CCSD secret, and its scheduler would ask whatever answers the secret's socket, a host
+    // CCSD included. Refused here, before the return a spec with no other CCSD socket takes.
+    if let Some((service, secret)) = spec.services.iter().find_map(|w| {
+        let ccsd = w.secrets.iter().find(|(_, s)| s.host_file().is_none());
+        ccsd.map(|(secret, _)| (&w.name, secret))
+    }) {
+        return Err(refused(format!(
+            "ccsd: services.{service}.secrets.{secret}: a CCSD secret is refused in a dev run, which stores none. Name a host file in the dev spec"
+        )));
+    }
     let sockets = sockets(spec);
     if sockets.is_empty() {
         return Ok(None);
@@ -403,6 +484,11 @@ pub fn check(
             "ccsd: the CCSD socket {} is not under the dev run's root {}",
             outside.display(),
             root.display()
+        )));
+    }
+    if let Some((key, _)) = queue_keys(spec).next() {
+        return Err(refused(format!(
+            "ccsd: queue_api.{key}_ccsd is refused in a dev run, whose new CCSD store holds no queue API key: name {key}_file"
         )));
     }
     let mut each = sockets.iter();
@@ -514,6 +600,73 @@ fn image_digest(image: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
+// ---- the first administrator ---------------------------------------------------------------------
+
+/// The first administrator's password of `--first-admin <ccsd-path>=<file>`: the first line of the file, read once,
+/// held until the stage imports it, and zeroized when dropped. No argument, environment variable, line, error or file
+/// under the run's root holds it.
+pub struct FirstAdmin {
+    path: String,
+    password: Zeroizing<Vec<u8>>,
+}
+
+impl FirstAdmin {
+    /// Read `arg`. Each refusal names what is wrong and never the password.
+    pub fn read(arg: &str) -> Result<FirstAdmin, DevCcsdError> {
+        let Some((path, file)) = arg.split_once('=') else {
+            return Err(refused(
+                "ccsd: --first-admin takes <ccsd-path>=<file>, and its value holds no `=`",
+            ));
+        };
+        if !path.starts_with('/') {
+            return Err(refused(
+                "ccsd: --first-admin: the CCSD path before `=` is not absolute",
+            ));
+        }
+        let unread = |why: &dyn fmt::Display| {
+            refused(format!("ccsd: --first-admin: cannot read {file}: {why}"))
+        };
+        // A pipe or a device could block or never end.
+        if !fs::metadata(file).map_err(|e| unread(&e))?.is_file() {
+            return Err(unread(&"not a regular file"));
+        }
+        let mut open = fs::File::open(file).map_err(|e| unread(&e))?;
+        // Read straight into a buffer that is zeroized and never grows, so no copy stays behind. It has room for the
+        // longest password and its line ending.
+        let mut password = Zeroizing::new(vec![0u8; MAX_PASSWORD + 2]);
+        let mut held = 0;
+        while held < password.len() && !password[..held].contains(&b'\n') {
+            match open.read(&mut password[held..]) {
+                Ok(0) => break,
+                Ok(n) => held += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(unread(&e)),
+            }
+        }
+        let newline = password[..held].iter().position(|b| *b == b'\n');
+        let mut end = newline.unwrap_or(held);
+        if password[..end].last() == Some(&b'\r') {
+            end -= 1;
+        }
+        let line = |why: &str| {
+            refused(format!(
+                "ccsd: --first-admin: the first line of {file} {why}"
+            ))
+        };
+        if end == 0 {
+            return Err(line("is empty"));
+        }
+        if end > MAX_PASSWORD {
+            return Err(line(&format!("is longer than {MAX_PASSWORD} bytes")));
+        }
+        password.truncate(end);
+        Ok(FirstAdmin {
+            path: path.to_owned(),
+            password,
+        })
+    }
+}
+
 // ---- the stage -----------------------------------------------------------------------------------
 
 /// Before the server of a run with CCSD starts: make `<root>/ccsd` and `ccsd`'s receipt key in it, and return the
@@ -558,21 +711,24 @@ pub fn setup(
     uid: u32,
     fastenv: Option<&ThrowawayServer>,
 ) -> Result<Option<CcsdGuard>, DevCcsdError> {
-    setup_with(spec, root, uid, fastenv, None)
+    setup_with(spec, root, uid, fastenv, None, None)
 }
 
 /// [`setup`], applying the policy file `policy_file` (`--ccsd-policy`) in place of [`policy_for`]'s, with its
-/// `"STORE_ID"` replaced.
+/// `"STORE_ID"` replaced, and importing the first administrator's password `first_admin` (`--first-admin`). A policy
+/// file is applied as given: it gets no rule for that password.
 pub fn setup_with(
     spec: &Spec,
     root: &Path,
     uid: u32,
     fastenv: Option<&ThrowawayServer>,
     policy_file: Option<&Path>,
+    first_admin: Option<FirstAdmin>,
 ) -> Result<Option<CcsdGuard>, DevCcsdError> {
     let Some(checked) = check(spec, root, policy_file)? else {
         return Ok(None);
     };
+    let checked = Arc::new(checked);
     let dir = checked.root.join("ccsd");
     // From here a failure drops the guard, which tears the stage down.
     let mut guard = CcsdGuard {
@@ -582,18 +738,24 @@ pub fn setup_with(
         ccsd: None,
         brokers: Vec::new(),
         down: false,
+        checked: Arc::clone(&checked),
+        uid,
     };
     let store_id = guard.start_ccsd(&checked, uid, fastenv)?;
+    let first_path = first_admin.as_ref().map(|f| f.path.as_str());
     let policy = match &checked.policy {
         Some(text) => text.replace("\"STORE_ID\"", &format!("\"{store_id}\"")),
-        None => policy_for(spec, &store_id, uid)
+        None => policy_for(spec, &store_id, uid, first_path)
             .map(|p| p.to_string())
             .ok_or_else(|| failed("policy apply", "the spec names no CCSD socket"))?,
     };
     guard.apply_policy(&checked.programs.ctl, &policy)?;
     guard.import_password(&checked, uid)?;
+    if let Some(first) = first_admin {
+        guard.import_first_admin(first, uid)?;
+    }
     for broker in &checked.brokers {
-        guard.start_broker(&checked, broker, uid)?;
+        guard.start_broker(&checked, ADMIN_BROKER, broker, uid)?;
     }
     if let Some(server) = fastenv {
         guard.watch(server)?;
@@ -606,6 +768,8 @@ pub fn setup_with(
 struct Broker {
     child: Child,
     socket: PathBuf,
+    /// [`ADMIN_BROKER`] or [`INIT_BROKER`].
+    what: &'static str,
     renewer: Option<Renewer>,
 }
 
@@ -618,6 +782,9 @@ pub struct CcsdGuard {
     /// In the order they started.
     brokers: Vec<Broker>,
     down: bool,
+    /// What the stage was set up from, for the brokers of `melt init-host`.
+    checked: Arc<Checked>,
+    uid: u32,
 }
 
 impl CcsdGuard {
@@ -721,15 +888,88 @@ impl CcsdGuard {
         Ok(())
     }
 
+    /// Import the first administrator's password over the daemon's socket, on a new connection, for `uid`, under the
+    /// provider whose only release is its hash. `first` is dropped, and so zeroized, on return.
+    fn import_first_admin(&self, first: FirstAdmin, uid: u32) -> Result<(), DevCcsdError> {
+        let part = |why: String| failed("first admin import", why);
+        #[cfg(test)]
+        tests::first_admin_held(&self.checked.root, &first.password);
+        CcsdClient::connect(&self.socket, CALL_TIMEOUT)
+            .and_then(|mut client| {
+                client.vault_import(uid, &first.path, TIER, HASH_PROVIDER, &first.password)
+            })
+            .map_err(|e| part(format!("{}: {e}", first.path)))?;
+        say(format_args!(
+            "imported the first administrator's password to {}",
+            first.path
+        ));
+        Ok(())
+    }
+
+    /// Start one admin broker for each database `melt init-host` touches, under `<root>/ccsd/init/<database>`, each
+    /// with a session bound as the stage binds its admin sessions. Returns how [`crate::init_host::run`] reaches
+    /// Postgres through them and CCSD, to make the three default roles and write its key file under `out`.
+    /// [`CcsdGuard::stop_init_brokers`] ends them.
+    pub fn start_init_brokers(&mut self, out: &Path) -> Result<InitHost, DevCcsdError> {
+        let c = Arc::clone(&self.checked);
+        let mut brokers = BTreeMap::new();
+        for at in init_endpoints(&self.dir) {
+            self.start_broker(&c, INIT_BROKER, &at, self.uid)?;
+            let broker = BrokerEndpoint {
+                endpoint: at.endpoint,
+                socket: at.socket,
+            };
+            brokers.insert(at.database, broker);
+        }
+        Ok(InitHost {
+            admin: AdminBrokers {
+                user: c.admin.clone(),
+                database: ADMIN_DATABASE.into(),
+                brokers,
+                timeout: CALL_TIMEOUT,
+            },
+            out_dir: out.to_path_buf(),
+            epoch: 1,
+            ccsd: CcsdTarget {
+                socket: self.socket.clone(),
+                owner_uid: self.uid,
+                delivery: Delivery::Broker {
+                    provider: PROVIDER.into(),
+                },
+                timeout: CALL_TIMEOUT,
+            },
+            roles: None,
+            previous_keys: None,
+            // melt dev keeps the file form.
+            kms_target: None,
+            recover_failed_generate: false,
+            generated_phrase: true,
+        })
+    }
+
+    /// Stop the brokers [`CcsdGuard::start_init_brokers`] started. One that stays alive is the error, and the teardown
+    /// tries it again.
+    pub fn stop_init_brokers(&mut self) -> Result<(), DevCcsdError> {
+        let Some(first) = self.brokers.iter().position(|b| b.what == INIT_BROKER) else {
+            return Ok(());
+        };
+        if let Some(what) = self.stop_brokers(first).first() {
+            return Err(failed(INIT_BROKER, format!("{what} is still alive")));
+        }
+        self.brokers.truncate(first);
+        Ok(())
+    }
+
     /// Bind a session for the operator, start the admin role's broker on `at` under it, and renew the session.
     fn start_broker(
         &mut self,
         c: &Checked,
+        what: &'static str,
         at: &AdminEndpoint,
         uid: u32,
     ) -> Result<(), DevCcsdError> {
         let socket = at.path();
-        let name = format!("admin broker {}", socket.display());
+        let name = format!("{what} {}", socket.display());
         let part = |why: String| failed(&name, why);
         let mut incarnation = [0u8; 16];
         getrandom::fill(&mut incarnation).map_err(|e| part(format!("no randomness: {e}")))?;
@@ -783,14 +1023,17 @@ impl CcsdGuard {
             "--scope".as_ref(),
             SCOPE.as_ref(),
         ];
-        let log = self
-            .dir
-            .join(format!("admin-broker-{}.log", self.brokers.len() + 1));
+        let log = self.dir.join(format!(
+            "{}-{}.log",
+            what.replace(' ', "-"),
+            self.brokers.len() + 1
+        ));
         let child = daemon(&c.programs.broker, &args, &log, libc::SIGTERM).map_err(part)?;
         let pid = child.id();
         self.brokers.push(Broker {
             child,
             socket: socket.clone(),
+            what,
             renewer: None,
         });
         let broker = self.brokers.last_mut().ok_or_else(|| part("lost".into()))?;
@@ -848,25 +1091,26 @@ impl CcsdGuard {
         self.stop()
     }
 
-    fn stop(&mut self) -> Vec<String> {
-        if std::mem::replace(&mut self.down, true) {
-            return Vec::new();
-        }
-        let mut left = Vec::new();
-        for broker in self.brokers.iter_mut().rev() {
+    /// Stop the renewals of the brokers from the `first` on, then the brokers, newest first. Returns the names of
+    /// those still alive.
+    fn stop_brokers(&mut self, first: usize) -> Vec<String> {
+        let brokers = &mut self.brokers[first..];
+        for broker in brokers.iter_mut().rev() {
             drop(broker.renewer.take());
         }
-        for broker in self.brokers.iter_mut().rev() {
+        for broker in brokers.iter_mut().rev() {
             if ended(&mut broker.child).is_none() {
                 signal(&broker.child, libc::SIGTERM);
             }
         }
+        let mut left = Vec::new();
         let deadline = Instant::now() + BROKER_GRACE;
-        for broker in self.brokers.iter_mut().rev() {
+        for broker in brokers.iter_mut().rev() {
             let pid = broker.child.id();
             if end(&mut broker.child, deadline) {
                 say(format_args!(
-                    "stopped the admin broker {} (pid {pid})",
+                    "stopped the {} {} (pid {pid})",
+                    broker.what,
                     broker.socket.display()
                 ));
             } else {
@@ -876,6 +1120,14 @@ impl CcsdGuard {
                 ));
             }
         }
+        left
+    }
+
+    fn stop(&mut self) -> Vec<String> {
+        if std::mem::replace(&mut self.down, true) {
+            return Vec::new();
+        }
+        let mut left = self.stop_brokers(0);
         if let Some(mut ccsd) = self.ccsd.take() {
             let pid = ccsd.id();
             if ended(&mut ccsd).is_none() {
@@ -1179,4 +1431,4 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

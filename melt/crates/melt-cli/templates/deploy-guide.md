@@ -145,7 +145,7 @@ These hand steps are for the host that serves the release. A dev run of a `provi
 
    To rotate, run it again with the same phrase on standard input and `--epoch` one higher. init-host refuses, before any change, an epoch it has already used for that path and a phrase other than the stored one. If a run fails after it started to change things, run it again with `--epoch` one higher. A path another UID owns cannot be reused.
 
-   If a first run with `--generate` fails, nobody saw its phrase. On a new host, run it again with `--generate --recover-failed-generate --epoch 1`. It is refused when CCSD already holds keys at the path. Then choose another path. Never use it on a host whose keys are already stored elsewhere. Read "Rotating the master key" in melt's `docs/design/deploy.md` first.
+   If a first run with `--generate` fails, nobody saw its phrase. On a new host, run it again with `--generate --recover-failed-generate --epoch 1`. It is refused unless CCSD records a `--generate` run at the path that stored no keyring. Never use it on a host whose keys are already stored elsewhere. Read "Rotating the master key" in melt's `docs/design/deploy.md` first.
 
    The app releases the keys from CCSD itself. Any workload that runs as the owner UID and can reach the CCSD core socket can release them too. Put this rule in the policy of step 3. If that policy is applied already, raise `policy_epoch` and apply it again:
 
@@ -235,6 +235,43 @@ Every later release is step 9 alone, with new digests and a new `release` label,
 ## The lower-security opt-in
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.
+
+## Secrets of a scaled worker
+
+The specs `melt new` wrote run one worker and do not scale it. A service with `scale` (`provider: fastenv`) names each secret as a host file, or as a CCSD static secret, which no host file holds:
+
+```yaml
+secrets:
+  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/core.sock }
+```
+
+Set CCSD up before the scheduler starts:
+
+- The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
+- A CCSD administrator stores the value for that UID, with CCSD's `SecretStore` call. `ccsd-ctl` has no command for it yet.
+- The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
+- CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
+
+What to expect:
+
+- Each replica reads the secret from its own lease socket, with `ReplicaLease::read_secret`.
+- `melt deploy scheduler` exits 1, naming the secret, when it cannot reach CCSD, gets no answer in time or is refused at its start. Run it under a process supervisor that starts it again.
+- While it runs, a replica whose release fails is not started. The scheduler prints `released` and `failed` lines and no reason. It tries again after a growing delay of up to 5 minutes. Running replicas keep what they read.
+- A scheduler that cannot start revokes no certificate of an earlier one's replicas. Restore CCSD, or remove the CCSD `secrets` entries from the spec. Start the scheduler. Once it is ready, run `melt deploy stop`.
+
+Change a value or go back:
+
+- To change a value, store it again at the same path for the same UID. A new version reaches the next replica the scheduler starts. To replace every replica, run `melt deploy stop`, then `melt deploy`, then start the scheduler. `melt deploy stop` ends every workload of the spec.
+- To go back to a host file, put its path in the spec in place of the CCSD entry. Then run those same three steps.
+- An older `melt` rejects the CCSD form. Before a downgrade, run `melt deploy stop` with the current `melt`, then take the form out of the spec.
+
+Limits:
+
+- Keep `ccsd_socket` outside every volume any workload mounts. On the native provider every workload reaches CCSD as the same host UID as the scheduler. One that reached the socket could ask for any secret that UID may release. Melt does not check this.
+- A service without `scale`, and a job, cannot name this form. Its secrets are host files.
+- `melt dev` refuses a spec that names this form. A dev spec names host files.
+
+The rules are in melt's `docs/design/deploy.md`, "Secrets of a scaled service".
 
 ## Dev runs: check for leaks and leftovers
 

@@ -5,6 +5,9 @@
 //!
 //! A step that fails releases what the earlier steps took, so a refused or failed call leaves the ledger as it was,
 //! apart from usage the provider reported.
+//!
+//! A batch submission can be taken in two parts: [`InferenceClient::prepare_batch`] stops after the key is loaded,
+//! and [`PreparedBatch::send`] does the rest. A caller writes its own record of a send between the two.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -170,6 +173,69 @@ impl fmt::Debug for InferenceClient {
 struct Sent {
     body: melt_http::Bytes,
     attempts: u32,
+}
+
+/// A reservation that is released when dropped, unless the batch goes out.
+struct Hold<'a> {
+    ledger: &'a Ledger,
+    reservation: ReservationId,
+    armed: bool,
+}
+
+impl Hold<'_> {
+    /// Keep the reservation: the send is about to begin.
+    fn keep(mut self) -> ReservationId {
+        self.armed = false;
+        self.reservation
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.release(self.reservation);
+        }
+    }
+}
+
+/// What a submission holds between its checks and its send.
+struct ReadyBatch<'a> {
+    items: Vec<(String, InferenceRequest)>,
+    wire: WireRequest,
+    reserved: BTreeMap<String, u64>,
+    hold: Hold<'a>,
+    key: ApiKey,
+}
+
+/// A batch that is checked, reserved and has its key, and is not sent yet ([`InferenceClient::prepare_batch`]).
+/// [`PreparedBatch::send`] sends it. Dropping it sends nothing and releases the reservation.
+#[must_use = "a prepared batch is sent only by `send`"]
+pub struct PreparedBatch<'a> {
+    client: &'a InferenceClient,
+    ready: ReadyBatch<'a>,
+    open: OpenSpan,
+}
+
+impl PreparedBatch<'_> {
+    /// Send the batch with the key loaded at preparation, and emit the submit span.
+    pub async fn send(self) -> Result<BatchHandle, InferenceError> {
+        let PreparedBatch {
+            client,
+            ready,
+            mut open,
+        } = self;
+        let result = client.send_ready(ready, &mut open).await;
+        client.emit(open, result.as_ref().err());
+        result
+    }
+}
+
+impl fmt::Debug for PreparedBatch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedBatch")
+            .field("items", &self.ready.items.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The Files API's published largest file, 500 MB (the claude-api Files API reference, read 21 November 2026).
@@ -662,27 +728,49 @@ impl InferenceClient {
         })
     }
 
-    /// Submit a batch. Every item is reserved in one step, or the submission is refused and nothing is sent.
+    /// Submit a batch. Every item is reserved in one step, or the submission is refused and nothing is sent. It is
+    /// [`InferenceClient::prepare_batch`] and then [`PreparedBatch::send`].
     pub async fn submit_batch(
         &self,
         items: Vec<(String, InferenceRequest)>,
     ) -> Result<BatchHandle, InferenceError> {
+        self.prepare_batch(items).await?.send().await
+    }
+
+    /// Every step of a submission that comes before the send: check each item, encode the batch, reserve its estimate
+    /// and load the key. It sends nothing. A caller that must record a send before it happens calls this, writes its
+    /// record, then calls [`PreparedBatch::send`], so a batch that cannot pass these steps (a bad item, a refused cap,
+    /// a refused key) leaves no record. The key is loaded here, once for the submission. Dropping the
+    /// [`PreparedBatch`] releases the reservation and emits no span. A failure here releases what it took and emits
+    /// the submit span.
+    pub async fn prepare_batch(
+        &self,
+        items: Vec<(String, InferenceRequest)>,
+    ) -> Result<PreparedBatch<'_>, InferenceError> {
         let mut open = self.open("melt.inference.batch.submit", "batch.submit");
         open.set(span::ITEMS, items.len() as u64);
         open.set(
             span::MODEL,
             span::batch_model(items.iter().map(|(_, r)| &r.model)),
         );
-        let result = self.submit_inner(items, &mut open).await;
-        self.emit(open, result.as_ref().err());
-        result
+        match self.ready_batch(items, &mut open) {
+            Ok(ready) => Ok(PreparedBatch {
+                client: self,
+                ready,
+                open,
+            }),
+            Err(e) => {
+                self.emit(open, Some(&e));
+                Err(e)
+            }
+        }
     }
 
-    async fn submit_inner(
+    fn ready_batch(
         &self,
         items: Vec<(String, InferenceRequest)>,
         open: &mut OpenSpan,
-    ) -> Result<BatchHandle, InferenceError> {
+    ) -> Result<ReadyBatch<'_>, InferenceError> {
         if !self.provider.capabilities().batches {
             return Err(InferenceError::UnsupportedMode {
                 provider: self.provider.name(),
@@ -712,15 +800,38 @@ impl InferenceClient {
         let wire = self.provider.encode_batch(&items)?;
         let reserved: BTreeMap<String, u64> = estimates.iter().cloned().collect();
         let total: u64 = reserved.values().sum();
-        let reservation = self.ledger.reserve(None, estimates)?;
-        open.set(span::RESERVED_MICROS, total);
-        let key = match self.credentials.load() {
-            Ok(k) => k,
-            Err(e) => {
-                self.ledger.release(reservation);
-                return Err(e.into());
-            }
+        let hold = Hold {
+            ledger: &self.ledger,
+            reservation: self.ledger.reserve(None, estimates)?,
+            armed: true,
         };
+        open.set(span::RESERVED_MICROS, total);
+        // A refused key returns here, and dropping `hold` releases the reservation.
+        let key = self.credentials.load()?;
+        Ok(ReadyBatch {
+            items,
+            wire,
+            reserved,
+            hold,
+            key,
+        })
+    }
+
+    /// Send a prepared batch. A send or decode failure releases the reservation.
+    async fn send_ready(
+        &self,
+        ready: ReadyBatch<'_>,
+        open: &mut OpenSpan,
+    ) -> Result<BatchHandle, InferenceError> {
+        let ReadyBatch {
+            items,
+            wire,
+            reserved,
+            hold,
+            key,
+        } = ready;
+        // From here the provider may hold the batch, so the reservation is released only on an answered failure.
+        let reservation = hold.keep();
         let ctx = Self::ctx(open);
         let status = match self.send(Method::POST, &wire, &key, &ctx).await {
             Ok(s) => {

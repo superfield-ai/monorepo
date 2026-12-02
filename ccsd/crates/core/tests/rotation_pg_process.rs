@@ -28,6 +28,8 @@
 //! (ADR 0014 section 3). The invariant every test checks is that the
 //! credential core would issue now logs in to Postgres directly.
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -38,6 +40,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use bytes::BytesMut;
 use ccsd_core::audit::{Action as AuditAction, AuditRecord};
@@ -347,7 +350,7 @@ impl Proc {
                 line.clear();
             }
         });
-        if wants_ready && rx.recv_timeout(Duration::from_secs(60)).is_err() {
+        if wants_ready && rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("did not start: {}", stderr.lock().unwrap());

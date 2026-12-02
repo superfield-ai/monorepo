@@ -41,7 +41,7 @@ args=(--rm --init --pull never --network none --user "$(id -u):$(id -g)"
 if [ -d "$images/blobs/sha256" ]; then
     args+=(-v "$images:/m/images:ro")
 else
-    echo "ci-image-hand-run: no melt image store at $images, so every Postgres test fails at its pull." \
+    echo "ci-image-hand-run: no melt image store at $images, so every test that needs an image fails at its pull." \
         "Fill it first: bash scripts/ci-image-hand-run.sh seed" >&2
 fi
 

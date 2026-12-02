@@ -16,6 +16,9 @@
 //!   approved a changed flow, finishes on the old flow and uses the batch result; a new task runs the new flow. A
 //!   product that no longer supplies the started flow ends the task with `started_flow_unavailable`, before any model
 //!   call. Defeat run: a source that answers only the current approved flow ends the woken task terminal.
+//! - A refused key lease ends a batch step's first attempt as a retry that starts `request_not_sent`, with no
+//!   `step_pending` row and no model request. A single call retries with the client's own error. The other cases that
+//!   keep the client's own error, and the defeat run of the record order, are in `tests/multi_batch.rs`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,13 +35,13 @@ use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_flow::host::{DonePayload, FlowHandler, FlowSource, FlowWanted};
 use melt_flow::log_store::{flow_digest, AppOps, OP_APPEND, OP_REPLAY};
-use melt_flow::prompt_port::{RequestBuilder, StepRequest};
+use melt_flow::prompt_port::{RequestBuilder, RequestNotSent, StepRequest};
 use melt_flow::reply_protection::{ReplyAt, ReplyProtection, ReplyVault};
 use std::collections::HashMap;
 // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
-    ApiKey, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider, RetryPolicy,
-    StaticKey,
+    ApiKey, ClientConfig, CredentialError, CredentialSource, InferenceClient, InferenceRequest,
+    Rates, ReferenceProvider, RetryPolicy, StaticKey,
 };
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::api::{WorkerApiHandler, WorkerApiServer, WorkerBinding};
@@ -374,6 +377,13 @@ impl Env {
 
     /// A client at the double, and the spans it emits.
     fn client(&self) -> (Arc<InferenceClient>, Arc<Mutex<Vec<SpanRow>>>) {
+        self.client_with(StaticKey(ApiKey::new("sk-test-key")))
+    }
+
+    fn client_with(
+        &self,
+        keys: impl CredentialSource + 'static,
+    ) -> (Arc<InferenceClient>, Arc<Mutex<Vec<SpanRow>>>) {
         let spans: Arc<Mutex<Vec<SpanRow>>> = Arc::default();
         let mut cfg = ClientConfig::new(
             self.double.url(),
@@ -391,12 +401,7 @@ impl Env {
         let http = melt_http::Client::builder()
             .timeout(Duration::from_secs(5))
             .build();
-        let client = InferenceClient::new(
-            http,
-            ReferenceProvider::new(),
-            StaticKey(ApiKey::new("sk-test-key")),
-            cfg,
-        );
+        let client = InferenceClient::new(http, ReferenceProvider::new(), keys, cfg);
         (Arc::new(client), spans)
     }
 
@@ -1000,4 +1005,53 @@ fn defeat_run_the_current_flow_load_ends_the_woken_task_terminal() {
     let outcome = second.handle(&woken);
     assert!(matches!(outcome, Outcome::Terminal(_)), "{outcome:?}");
     assert_eq!(batch_adopt_spans(&spans), 0, "the batch result is lost");
+}
+
+/// A lease service that refuses every lease, as Melt's refuses one asked for longer than its maximum.
+struct RefusedLease;
+
+impl CredentialSource for RefusedLease {
+    fn load(&self) -> Result<ApiKey, CredentialError> {
+        Err(CredentialError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the lease was refused",
+        )))
+    }
+}
+
+/// Run `yaml` under a lease that is refused. Returns the retry text, after checking that the task logged no
+/// `step_pending` row, reserved nothing and reached no model.
+fn refused_lease_retry(env: &Env, yaml: &'static str) -> String {
+    let (client, _) = env.client_with(RefusedLease);
+    let handler = env.handler(Arc::clone(&client), yaml);
+    let task = env.claimed();
+    let why = match handler.handle(&task) {
+        Outcome::Retry(why) => why,
+        other => panic!("expected a retry, got {other:?}"),
+    };
+    assert!(why.contains("the lease was refused"), "{why}");
+    let log = env.replayed(&task);
+    assert!(!log.is_empty(), "the flow began");
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r.entry, Entry::Event(Event::StepPending { .. }))),
+        "no step_pending record: {log:?}"
+    );
+    assert_eq!(client.ledger().reserved_micros, 0);
+    assert_eq!(env.double.count(), 0, "the model saw nothing");
+    why
+}
+
+#[test]
+fn a_refused_key_lease_ends_the_task_unsent_with_no_step_pending() {
+    let why = refused_lease_retry(&Env::new(), BATCH_THEN_CALL);
+    assert!(RequestNotSent::matches(&why), "{why}");
+    assert!(why.contains("step b1 "), "{why}");
+}
+
+#[test]
+fn a_refused_key_lease_on_a_single_call_retries_with_the_clients_own_error() {
+    let why = refused_lease_retry(&Env::new(), ONE_PROMPT);
+    assert!(!RequestNotSent::matches(&why), "{why}");
+    assert!(why.starts_with("step s1 aborted: credential: "), "{why}");
 }

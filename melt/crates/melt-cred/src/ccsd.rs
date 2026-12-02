@@ -35,6 +35,7 @@ use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -125,9 +126,9 @@ pub struct CcsdClient {
 }
 
 impl CcsdClient {
-    /// Connect to the daemon's socket. Every read and write gives up after `timeout`.
+    /// Connect to the daemon's socket. The connect, and every read and write, gives up after `timeout`.
     pub fn connect(socket: &Path, timeout: Duration) -> Result<CcsdClient, CcsdError> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = connect_within(socket, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         Ok(CcsdClient {
@@ -558,6 +559,23 @@ impl CcsdClient {
     }
 }
 
+/// A blocking connect to the Unix socket at `path` that gives up after `timeout`. Linux holds such a connect while
+/// the listener's backlog is full, for as long as the socket's `SO_SNDTIMEO` says. A path with a NUL byte is
+/// refused, as `std` refuses it: `socket2` copies the bytes as they are, so the kernel would cut the path at the
+/// NUL, or take a leading one as an abstract socket's name.
+fn connect_within(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "paths must not contain null bytes",
+        ));
+    }
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(UnixStream::from(std::os::fd::OwnedFd::from(socket)))
+}
+
 /// Whether `signature` is a low-S ES256 signature of the release manifest `manifest` by `public_key`, the 65-byte
 /// SEC1 point CCSD answers. The signed bytes are [`melt_web_bundle::signed_bytes`], the same the web bundle's own
 /// verifier rebuilds. It checks the signature only: parse the manifest before trusting a field of it.
@@ -843,6 +861,65 @@ mod tests {
                 }
                 Err(e) => panic!("unexpected {e}"),
             }
+        }
+    }
+
+    /// A daemon that accepts nothing and whose backlog is full holds a Unix connect. The client gives up at its
+    /// timeout. The connect runs on a thread of its own, so an unbounded one fails this test by name.
+    #[test]
+    fn a_connect_to_a_daemon_that_accepts_nothing_gives_up_at_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&path).unwrap())
+            .unwrap();
+        listener.listen(0).unwrap();
+        // With a backlog of 0, Linux queues one connection and holds the next.
+        let _queued = CcsdClient::connect(&path, Duration::from_millis(200)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(CcsdClient::connect(&path, Duration::from_millis(200)).map(|_| ()))
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the connect did not return");
+        assert!(
+            matches!(&got, Err(CcsdError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock),
+            "{got:?}"
+        );
+    }
+
+    /// A NUL byte would cut the path to a socket that listens, or name an abstract socket. Both are refused, as
+    /// `std` refuses them, and neither listener gets a connection.
+    #[test]
+    fn a_path_with_a_nul_byte_is_refused_and_reaches_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = dir.path().join("s");
+        let name = format!("\0melt-ccsd-nul-{}", std::process::id());
+        let abstract_name = Path::new(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        let listen = |path: &Path| {
+            let s =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            s.bind(&socket2::SockAddr::unix(path).unwrap()).unwrap();
+            s.listen(4).unwrap();
+            s.set_nonblocking(true).unwrap();
+            s
+        };
+        let listeners = [listen(&cut), listen(abstract_name)];
+        let mut interior = cut.clone().into_os_string();
+        interior.push("\0x");
+        for path in [Path::new(&interior), abstract_name] {
+            match CcsdClient::connect(path, Duration::from_secs(5)) {
+                Err(CcsdError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+                Err(e) => panic!("{path:?}: unexpected {e}"),
+                Ok(_) => panic!("{path:?} connected"),
+            }
+        }
+        for listener in &listeners {
+            let got = listener.accept().map(|_| ());
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         }
     }
 

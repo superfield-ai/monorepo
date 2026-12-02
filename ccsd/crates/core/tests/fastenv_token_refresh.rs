@@ -32,6 +32,8 @@
 //! connections to its version 1 socket and answer none ([`Fastenv::stall`]),
 //! as a host too busy to reply within ccsd's call timeout does.
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -41,6 +43,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use bytes::BytesMut;
 use ccsd_core::binding::{ActivationReceipt, LifecycleSource, ReceiptSigner};
@@ -723,7 +726,9 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
         token_file,
         endpoint,
     };
-    wait_for("ccsd listens", 30, || c.stderr().contains("listening on"));
+    wait_for("ccsd listens", LISTEN_WAIT.as_secs(), || {
+        c.stderr().contains("listening on")
+    });
     let err = c.stderr();
     assert!(err.contains("and an enrolled fastenv watcher"), "{err}");
     assert!(
