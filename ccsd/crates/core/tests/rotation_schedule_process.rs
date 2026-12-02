@@ -23,6 +23,8 @@
 //! - `an_unsupported_schedule_is_refused_shown_by_ctl_and_audited_once`
 //! - `the_daemon_refuses_a_bad_schedule_flag_at_start_naming_it`
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -32,6 +34,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::audit::{Action as AuditAction, AuditRecord};
 
@@ -161,7 +164,7 @@ impl Proc {
                 line.clear();
             }
         });
-        if wants && rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if wants && rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("did not start: {}", stderr.lock().unwrap());

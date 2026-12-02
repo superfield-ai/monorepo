@@ -21,6 +21,8 @@
 //! - `team_mode_needs_a_quorum_bundle_for_the_retired_seal_erase`
 //! - `defeat_the_erase_runs_without_the_quorum_bundle`
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -29,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::operator_seal::load_instance;
 use ccsd_core::policy::{
@@ -78,7 +81,7 @@ fn wait_for(path: &Path, child: &mut Child) {
         if let Some(s) = child.try_wait().unwrap() {
             panic!("process exited before listening: {s}");
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "no socket");
+        assert!(start.elapsed() < LISTEN_WAIT, "no socket");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -154,7 +157,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", log.lock().unwrap());
