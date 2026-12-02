@@ -245,6 +245,16 @@ impl WireCore {
     /// Sends one request and reads its reply. The reply's encoded bytes are
     /// zeroized once decoded, because a grant carries the password.
     fn call(&self, message: ccsd_protocol::Message) -> Result<ccsd_protocol::Message, Declined> {
+        let (op, started) = (message.message_type(), std::time::Instant::now());
+        let out = self.exchange(message);
+        crate::bound_timing::record("broker-call", op, started, out.is_ok());
+        out
+    }
+
+    fn exchange(
+        &self,
+        message: ccsd_protocol::Message,
+    ) -> Result<ccsd_protocol::Message, Declined> {
         use std::io::{Read, Write};
         let mut s = std::os::unix::net::UnixStream::connect(&self.socket)
             .map_err(failed(CallPhase::Connect))?;
@@ -1653,6 +1663,8 @@ const CUT_DRAIN: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy)]
 struct Window {
     ends: Instant,
+    /// When the broker asked for the grant that opened this window.
+    asked: Instant,
 }
 
 impl Window {
@@ -1660,6 +1672,7 @@ impl Window {
         let secs = auth.expires_at.saturating_sub(auth.authorized_at);
         Window {
             ends: asked + Duration::from_secs(secs),
+            asked,
         }
     }
 }
@@ -1870,6 +1883,8 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
                                 ));
                             }
                             paused = false;
+                            // How much of the window the next grant used.
+                            crate::bound_timing::record("broker-window", "grant", window.asked.into_std(), true);
                             window = Window::of(&auth, asked);
                             ends.as_mut().reset(window.ends);
                             last_ok = Instant::now();
@@ -1888,6 +1903,7 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
                                 took.as_millis(),
                                 last_ok.elapsed().as_millis(),
                             ));
+                            crate::bound_timing::record("broker-window", "cut", window.asked.into_std(), false);
                             break Some(window_over(format!("{why}")));
                         }
                         Err(why) if transient(why) => {

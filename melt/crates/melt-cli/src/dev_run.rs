@@ -1,5 +1,10 @@
 //! `melt dev run|hold|up|stop`: a whole native deployment of one spec on a private fastenv server, removed
-//! afterwards.
+//! afterwards. `melt dev check` makes the refusals of a run, and refuses a `TARGET_DIGEST` the spec does not pin.
+//! It does nothing else. `melt dev status` asks the process that holds a run of `up` or `hold`, over a socket in the
+//! run's root, whether its services are ready, and prints each `pg_rotation` entry's broker line.
+//!
+//! A spec with a `scram_verifier` job and a `pg_rotation` entry, or run with `--init-host`, deploys in two phases:
+//! the database alone ([`dev_plan::database_phase`]), then `melt init-host` with `--init-host`, then the whole spec.
 //!
 //! Canonical docs: "Dev runs: `melt dev`" in `melt/docs/design/deploy.md`, and "A throwaway server for tests" in
 //! `crates/fastenv/docs/service-seam.md`.
@@ -13,10 +18,12 @@
 //! run in process groups of their own, so the deployment still runs when it is stopped.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -24,26 +31,56 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use fastenv::backend::{Backend, HealthState, Lifecycle, Scope, ServiceId};
 use fastenv::conformance::native;
 use fastenv::relay::{Declarations, Declared};
 use fastenv::throwaway::{self, Integrations, Launcher, Options, Renewal, ThrowawayServer};
 use fastenv::watcher_token::{RegisterVolumeRequest, REGISTER_VOLUME};
 use fastenv::wire_serve::{ImagesConfig, VolumesConfig};
+use melt_auth::mnemonic;
+use melt_runtime::{Digest, ImageRef};
 use serde_json::{json, Value};
 
 use crate::deploy::{self, Spec};
-use crate::dev_ccsd::{self, CcsdGuard};
+use crate::dev_ccsd::{self, CcsdGuard, FirstAdmin};
 use crate::dev_plan::{
     self, DevPlan, DEPLOY_PRINCIPAL, SCHEDULER_PRINCIPAL, VOLUME_BYTES, VOLUME_INODES,
 };
+use crate::init_host;
+use crate::native_deploy;
 use crate::scheduler_wiring::READY_LINE;
 
-const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] | melt dev stop <root>";
+const USAGE: &str = "usage: melt dev run <spec.yaml> --relay <file> [flags] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [flags] | melt dev up <spec.yaml> --root <dir> --relay <file> [flags] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [flags] | melt dev status <root>. Flags: [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>]";
 
 /// The run record in the root: the process that holds the run, which `melt dev stop` ends.
 const RECORD: &str = ".melt-dev-run";
+/// The rendered spec of the run in its root, which the run deploys and asks about for `melt dev status`.
+const SPEC: &str = "dev.yaml";
+/// The spec of the first phase of a two-phase run in its root: the database alone.
+const DATABASE_SPEC: &str = "database.yaml";
+/// A debug build with this variable set skips the first phase and `melt init-host`, and then fails the run. For a
+/// test's defeat run: it can only make a run fail.
+#[cfg(debug_assertions)]
+const ONE_PHASE_HOOK: &str = "MELT_DEV_TEST_ONE_PHASE";
+/// The socket in the root on which the process that holds a run answers `melt dev status`.
+const STATUS_SOCKET: &str = "status.sock";
+/// The whole answer for a run whose every unscaled service is ready. No other answer exits 0.
+const READY: &str = "ready";
+/// How long the holder of a run waits for the provider before it answers that it did not.
+const STATUS_QUERY_WAIT: Duration = Duration::from_secs(30);
+/// How long `melt dev status` waits for the answer: longer than the holder waits, so the holder's error arrives.
+const STATUS_REPLY_WAIT: Duration = Duration::from_secs(40);
+/// The most `melt dev status` calls that wait for one question. A further one is closed with no answer.
+const STATUS_WAITING: usize = 16;
+/// The most of an answer that is read.
+const STATUS_REPLY_MAX: u64 = 64 * 1024;
+/// The variable `melt runbook step` sets to the digest of its run, for the command of each step.
+const TARGET_DIGEST: &str = "TARGET_DIGEST";
 /// The log of the process `melt dev up` leaves running.
 const LOG: &str = "dev.log";
+/// The stand-in root of `melt dev check`, which is given none and makes nothing. It is as short and plain as a root
+/// can be, so no refusal comes of it: `melt dev up` makes the refusals of the root it is given.
+const NO_ROOT: &str = "/r";
 /// The longest runtime root. The longest socket a run binds under it, `<root>/rp/reg-<8>/registry.sock` of the
 /// profile run, must fit a unix address of 107 bytes.
 const MAX_ROOT: usize = 77;
@@ -147,6 +184,8 @@ enum Mode {
     Up,
     /// The process `up` leaves holding the run. Not for an operator.
     Supervise,
+    /// Make the refusals of a run, and nothing else.
+    Check,
 }
 
 #[derive(Debug)]
@@ -157,12 +196,16 @@ struct Args {
     root: Option<PathBuf>,
     /// The `--ccsd-policy` file, applied in place of the policy derived from the spec.
     ccsd_policy: Option<PathBuf>,
+    /// The `--init-host` directory, where `melt init-host` writes its key file between the two phases.
+    init_host: Option<PathBuf>,
+    /// The value of `--first-admin`: `<ccsd-path>=<file>`.
+    first_admin: Option<String>,
     check: Vec<String>,
 }
 
 fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
     let (mut spec, mut relay, mut root, mut check) = (None, None, None, Vec::new());
-    let mut ccsd_policy = None;
+    let (mut ccsd_policy, mut init_host, mut first_admin) = (None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -175,6 +218,12 @@ fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
             "--relay" if relay.is_none() => relay = it.next().map(PathBuf::from),
             "--ccsd-policy" if ccsd_policy.is_none() => {
                 ccsd_policy = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
+            "--init-host" if init_host.is_none() => {
+                init_host = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
+            "--first-admin" if first_admin.is_none() => {
+                first_admin = Some(it.next().cloned().ok_or(USAGE)?)
             }
             "--root" if root.is_none() && matches!(mode, Mode::Up | Mode::Supervise) => {
                 root = it.next().map(PathBuf::from)
@@ -192,6 +241,8 @@ fn parse_args(mode: Mode, rest: &[String]) -> Result<Args, String> {
                 relay,
                 root,
                 ccsd_policy,
+                init_host,
+                first_admin,
                 check,
             })
         }
@@ -206,7 +257,9 @@ pub fn cli(args: &[String]) -> ExitCode {
         Some("hold") => Mode::Hold,
         Some("up") => Mode::Up,
         Some("supervise") => Mode::Supervise,
+        Some("check") => Mode::Check,
         Some("stop") if args.len() == 2 => return stop(Path::new(&args[1])),
+        Some("status") if args.len() == 2 => return status(Path::new(&args[1])),
         _ => return refused(USAGE),
     };
     // `up` starts its supervisor with the ending signals held, so one sent while the supervisor starts is not
@@ -229,9 +282,20 @@ pub fn cli(args: &[String]) -> ExitCode {
         Ok(c) => c,
         Err(e) => return refused(&e),
     };
-    catch_signals();
+    // A check starts nothing, so a signal may end it.
+    if mode != Mode::Check {
+        catch_signals();
+    }
     match mode {
-        Mode::Up => up(&args, &root),
+        Mode::Check => {
+            eprintln!("dev check: ready");
+            ExitCode::SUCCESS
+        }
+        Mode::Up => {
+            // The supervisor reads what it needs itself. This process keeps no first administrator password.
+            drop(inputs);
+            up(&args, &root)
+        }
         Mode::Supervise => supervise(&root, inputs),
         Mode::Run | Mode::Hold => foreground(&args, &root, inputs),
     }
@@ -248,6 +312,8 @@ fn refused(why: &str) -> ExitCode {
 fn runtime_root(args: &Args) -> Result<PathBuf, String> {
     let root = match &args.root {
         Some(dir) => named_root(dir)?,
+        // `check` takes no root, so it needs no `HOME`: the engine of a runbook step passes none.
+        None if args.mode == Mode::Check => return Ok(PathBuf::from(NO_ROOT)),
         None => {
             let home = std::env::var_os("HOME").ok_or("root: HOME is not set")?;
             let mut tag = [0u8; 4];
@@ -326,11 +392,15 @@ struct Inputs {
     /// The spec names a CCSD socket, so the run sets up a CCSD of its own.
     ccsd: bool,
     ccsd_policy: Option<PathBuf>,
+    init_host: Option<PathBuf>,
+    /// The password of `--first-admin`, until the CCSD stage takes it.
+    first_admin: Option<FirstAdmin>,
 }
 
 /// Refuse, by name and in this order: host root, a spec that is not `provider: fastenv` or does not parse, a plan
-/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), a launcher without the required features, and a host
-/// without a delegated cgroup or the launcher's grant.
+/// refusal, a refusal of the CCSD stage ([`dev_ccsd::check`]), then of `--init-host` and `--first-admin`
+/// ([`first_deploy`]), for `check` alone a `TARGET_DIGEST` that no service pins ([`require_pinned`]), a launcher
+/// without the required features, and a host without a delegated cgroup or the launcher's grant.
 fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     // SAFETY: getuid cannot fail.
     if unsafe { libc::getuid() } == 0 {
@@ -363,6 +433,10 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
     let ccsd = dev_ccsd::check(&parsed, root, args.ccsd_policy.as_deref())
         .map_err(|e| e.to_string())?
         .is_some();
+    let first_admin = first_deploy(args, root, ccsd)?;
+    if let (Mode::Check, Some(target)) = (args.mode, std::env::var_os(TARGET_DIGEST)) {
+        require_pinned(&parsed, &target).map_err(|e| format!("digest: {e}"))?;
+    }
     let native_service = ["jobs", "services"].iter().any(|section| {
         draft[*section]
             .as_array()
@@ -383,7 +457,125 @@ fn refusals(args: &Args, root: &Path) -> Result<Inputs, String> {
         native_service,
         ccsd,
         ccsd_policy: args.ccsd_policy.clone(),
+        init_host: args.init_host.clone(),
+        first_admin,
     })
+}
+
+/// The refusals of `--init-host` and `--first-admin`, made before anything exists: either with a spec that names no
+/// CCSD socket (`ccsd` false), then, with `--init-host`, a root too long for its brokers' sockets and its directory,
+/// then `--first-admin`, whose file is read here.
+fn first_deploy(args: &Args, root: &Path, ccsd: bool) -> Result<Option<FirstAdmin>, String> {
+    let given = [
+        ("--init-host", args.init_host.is_some()),
+        ("--first-admin", args.first_admin.is_some()),
+    ];
+    if let Some((flag, _)) = given.iter().find(|(_, given)| *given && !ccsd) {
+        return Err(format!(
+            "ccsd: {flag} needs a spec that names a CCSD socket"
+        ));
+    }
+    if let Some(dir) = &args.init_host {
+        check_init_sockets(root)?;
+        check_init_host(dir, root)
+            .map_err(|why| format!("ccsd: --init-host {} {why}", dir.display()))?;
+    }
+    args.first_admin
+        .as_deref()
+        .map(FirstAdmin::read)
+        .transpose()
+        .map_err(|e| e.to_string())
+}
+
+/// With `--init-host`, each init broker binds a socket under the root, `<root>/ccsd/init/<database>/.s.PGSQL.1`. A
+/// root that leaves no room for the longest is refused.
+fn check_init_sockets(root: &Path) -> Result<(), String> {
+    let longest = dev_ccsd::init_sockets(root)
+        .into_iter()
+        .max_by_key(|socket| socket.as_os_str().len());
+    match longest.filter(|s| s.as_os_str().len() > deploy::MAX_SOCKET_PATH) {
+        Some(socket) => Err(format!(
+            "root: socket-path-too-long: an init broker's socket {} would be longer than {} bytes; name a shorter root",
+            socket.display(),
+            deploy::MAX_SOCKET_PATH
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Why `dir` cannot be the directory of `--init-host`: it is relative, holds `..`, is a symlink, lies in the root,
+/// which the run removes, or is not new or empty, as one that holds the root is not.
+fn check_init_host(dir: &Path, root: &Path) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err("is not an absolute path".into());
+    }
+    if dir.components().any(|c| c == Component::ParentDir) {
+        return Err("holds `..`".into());
+    }
+    // With no trailing slash, which would follow a symlink.
+    let dir: PathBuf = dir.components().collect();
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("is a symlink".into());
+    }
+    let (real, real_root) = (resolved(&dir)?, resolved(root)?);
+    if real.starts_with(&real_root) {
+        return Err(format!(
+            "is inside the dev run's root {}, which the run removes",
+            root.display()
+        ));
+    }
+    if real_root.starts_with(&real) {
+        return Err(format!(
+            "holds the dev run's root {}, so it is not new or empty",
+            root.display()
+        ));
+    }
+    match fs::read_dir(&dir).map(|mut entries| entries.next()) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err("is not empty".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("is not a directory that can be read: {e}")),
+    }
+}
+
+/// `path`, absolute, with each symlink of the part of it that exists resolved.
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        match fs::canonicalize(at) {
+            Ok(real) => return Ok(missing.iter().rev().fold(real, |p, name| p.join(name))),
+            // Nothing is at the name, a symlink that leads nowhere included.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(at).is_err() => {
+                match (at.parent(), at.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        missing.push(name);
+                        at = parent;
+                    }
+                    _ => return Err(format!("cannot be resolved: {}: {e}", at.display())),
+                }
+            }
+            Err(e) => return Err(format!("cannot be resolved: {}: {e}", at.display())),
+        }
+    }
+}
+
+/// Refuse a spec no service of which pins `target`, the digest of a runbook run: the runbook would record that its
+/// steps passed for a digest that does not run. A job's image pins nothing here, and a value that is no digest is
+/// pinned by no service. `check` and `status` ask this only when `TARGET_DIGEST` is set.
+fn require_pinned(spec: &Spec, target: &OsStr) -> Result<(), String> {
+    let digest = target.to_str().and_then(|t| Digest::parse(t).ok());
+    let pinned = digest.is_some_and(|digest| {
+        spec.services
+            .iter()
+            .any(|s| ImageRef::parse(&s.image).is_ok_and(|image| *image.digest() == digest))
+    });
+    if pinned {
+        return Ok(());
+    }
+    Err(format!(
+        "no service of the spec pins {TARGET_DIGEST} {target:?}"
+    ))
 }
 
 /// The scheduler binds each replica's socket in the lease volume's data directory, under the root:
@@ -474,6 +666,8 @@ struct Dev {
     deployed: Option<Spec>,
     scheduler: Option<(Child, Renewal)>,
     check: Option<Child>,
+    /// Where `melt dev status` asks, while `up` or `hold` holds the run.
+    status: Option<StatusSocket>,
     down: bool,
 }
 
@@ -491,6 +685,7 @@ impl Dev {
             deployed: None,
             scheduler: None,
             check: None,
+            status: None,
             down: false,
         };
         // From here a failure drops `dev`, which removes the root.
@@ -617,7 +812,7 @@ impl Dev {
         }
         let rendered = self.render_with(server, &deploy_token, &registry, &dirs)?;
         let for_scheduler = self.render_with(server, &scheduler_token, &registry, &dirs)?;
-        let spec_file = root.join("dev.yaml");
+        let spec_file = root.join(SPEC);
         let scheduler_file = root.join("scheduler.yaml");
         write_private(&spec_file, &rendered.to_string())?;
         write_private(&scheduler_file, &for_scheduler.to_string())?;
@@ -627,13 +822,11 @@ impl Dev {
         // The session supervisor of a `pg_rotation` entry reads the spec this deploy runs.
         deploy::pg_session::remember_spec_file(Some(&spec_file.display().to_string()));
         interrupted()?;
+        let skipped = self.database_first(&rendered, !spec.pg_rotation.is_empty())?;
         say(format_args!("deploying {}", spec_file.display()));
-        let report = deploy::deploy(self.deployed.insert(spec))?;
-        for line in &report.lines {
-            say(line);
-        }
-        if report.code != 0 {
-            return Err(format!("melt deploy exited {}", report.code));
+        self.deploy(spec)?;
+        if skipped {
+            return Err("the first phase was skipped by a test hook, so the run fails".into());
         }
         interrupted()?;
         if !plan.worker_max.is_empty() {
@@ -642,19 +835,80 @@ impl Dev {
         Ok(())
     }
 
+    /// One `melt deploy` of `spec`, which teardown stops from the moment it is attempted.
+    fn deploy(&mut self, spec: Spec) -> Result<(), String> {
+        let report = deploy::deploy(self.deployed.insert(spec))?;
+        for line in &report.lines {
+            say(line);
+        }
+        if report.code != 0 {
+            return Err(format!("melt deploy exited {}", report.code));
+        }
+        Ok(())
+    }
+
+    /// What comes before the deploy of the whole spec, when it has a `pg_rotation` entry (`rotation`) or the run has
+    /// `--init-host`. First the database alone ([`dev_plan::database_phase`] of the rendered spec): `pg_rotation` is
+    /// provisioned on a server that runs. A spec with no database of its own has no such phase. Then, with
+    /// `--init-host`, `melt init-host`. True when the test hook skipped both.
+    fn database_first(&mut self, rendered: &Value, rotation: bool) -> Result<bool, String> {
+        let out = self.inputs.init_host.clone();
+        if !rotation && out.is_none() {
+            return Ok(false);
+        }
+        if let Some(database) = dev_plan::database_phase(rendered) {
+            #[cfg(debug_assertions)]
+            if std::env::var_os(ONE_PHASE_HOOK).is_some() {
+                return Ok(true);
+            }
+            let file = self.root.join(DATABASE_SPEC);
+            let text = database.to_string();
+            write_private(&file, &text)?;
+            say(format_args!("deploying {}", file.display()));
+            Spec::parse(&text)
+                .and_then(|spec| self.deploy(spec))
+                .map_err(|e| format!("database deploy: {e}"))?;
+            interrupted()?;
+        }
+        if let Some(out) = out {
+            self.init_host(&out)?;
+            interrupted()?;
+        }
+        Ok(false)
+    }
+
+    /// `melt init-host --out out` in this process, through admin brokers the run's CCSD stage starts for it and stops
+    /// again. The recovery phrase is made here and goes nowhere: it is not printed, written or passed on, and is
+    /// zeroized when dropped. The key file `out` gets is the caller's, and the run never removes it.
+    fn init_host(&mut self, out: &Path) -> Result<(), String> {
+        let ccsd = self.ccsd.as_mut().ok_or("init-host: the run has no CCSD")?;
+        let config = ccsd.start_init_brokers(out).map_err(|e| e.to_string())?;
+        let (phrase, _) = mnemonic::generate().map_err(|e| format!("init-host: {e}"))?;
+        let report = init_host::run(&config, &phrase).map_err(|e| format!("init-host: {e}"))?;
+        say(format_args!(
+            "init-host: made the roles {} and stored their passwords in CCSD",
+            report.roles.join(", ")
+        ));
+        for file in &report.files {
+            say(format_args!("init-host: wrote {}", file.display()));
+        }
+        ccsd.stop_init_brokers().map_err(|e| e.to_string())
+    }
+
     /// The CCSD stage, after the server started and before the deploy ([`dev_ccsd::setup`]).
     fn set_up_ccsd(&mut self, spec: &Spec) -> Result<(), String> {
+        let first_admin = self.inputs.first_admin.take();
         let server = self.server.as_ref();
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let stage = match &self.inputs.ccsd_policy {
-            None => dev_ccsd::setup(spec, &self.root, uid, server),
-            Some(file) if self.inputs.ccsd => {
-                dev_ccsd::setup_with(spec, &self.root, uid, server, Some(file))
-            }
-            Some(_) => {
+        let stage = match (self.inputs.ccsd_policy.as_deref(), first_admin) {
+            (None, None) => dev_ccsd::setup(spec, &self.root, uid, server),
+            (Some(_), _) if !self.inputs.ccsd => {
                 say("the spec names no CCSD socket, so --ccsd-policy is not applied");
                 Ok(None)
+            }
+            (file, first_admin) => {
+                dev_ccsd::setup_with(spec, &self.root, uid, server, file, first_admin)
             }
         };
         self.ccsd = stage.map_err(|e| e.to_string())?;
@@ -806,15 +1060,53 @@ impl Dev {
         }
     }
 
-    /// Wait until a signal asks the run to end.
+    /// Wait until a signal asks the run to end, answering `melt dev status` meanwhile.
     fn wait(&mut self) -> Result<(), String> {
-        while interrupted().is_ok() {
-            if let Some(why) = self.failure() {
-                return Err(why);
+        let ended = loop {
+            if interrupted().is_err() {
+                break Ok(());
             }
+            if let Some(why) = self.failure() {
+                break Err(why);
+            }
+            self.answer_status();
             std::thread::sleep(POLL);
+        };
+        // A run that is ending answers no more, so a `melt dev status` that waits exits 1.
+        self.status = None;
+        ended
+    }
+
+    /// Listen for `melt dev status`, before the run says it is up. A run that cannot listen still runs, and
+    /// `melt dev status` of it exits 1.
+    fn listen_for_status(&mut self) {
+        match StatusSocket::bind(&self.root, STATUS_QUERY_WAIT) {
+            Ok(socket) => self.status = Some(socket),
+            Err(e) => say(format_args!(
+                "melt dev status gets no answer from this run: {e}"
+            )),
         }
-        Ok(())
+    }
+
+    /// One turn of answering `melt dev status`. It waits for no client and not for the question about the services,
+    /// which a thread asks. The token is enrolled here, on the wait loop, with no time limit.
+    fn answer_status(&mut self) {
+        let (Some(socket), Some(server)) = (self.status.as_mut(), self.server.as_ref()) else {
+            return;
+        };
+        let (root, plan) = (&self.root, &self.inputs.plan);
+        socket.serve(|| {
+            // The server takes a token from this process alone, and the one of a long run has expired.
+            let token = root.join("secrets/fastenv/deploy.token");
+            let enrolled = enroll_deploy(server, plan, &token);
+            let root = root.clone();
+            let (tx, rx) = mpsc::channel();
+            // A thread that does not start drops `tx`, which the socket answers as an error.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(enrolled.and_then(|()| unready(&root)));
+            });
+            rx
+        });
     }
 
     /// Stop the deployment, then each process the run started, newest first, then the server, whose jobs end with
@@ -911,6 +1203,7 @@ fn foreground(args: &Args, root: &Path, inputs: Inputs) -> ExitCode {
         if args.mode == Mode::Run {
             return dev.check(&args.check);
         }
+        dev.listen_for_status();
         print_root(root);
         say("up. Ctrl-C or melt dev stop ends the run");
         dev.wait().map(|()| 0)
@@ -963,6 +1256,15 @@ fn start_supervisor(args: &Args, root: &Path) -> Result<bool, String> {
         .stderr(write);
     if let Some(file) = &args.ccsd_policy {
         cmd.arg("--ccsd-policy").arg(absolute(file)?);
+    }
+    if let Some(dir) = &args.init_host {
+        cmd.arg("--init-host").arg(dir);
+    }
+    // The CCSD path and the file's name. The refusals read the file, so the value holds a `=`.
+    if let Some((path, file)) = args.first_admin.as_deref().and_then(|a| a.split_once('=')) {
+        let mut value = std::ffi::OsString::from(format!("{path}="));
+        value.push(absolute(Path::new(file))?);
+        cmd.arg("--first-admin").arg(value);
     }
     // SAFETY: setsid and pthread_sigmask are async-signal-safe. The supervisor outlives this process and its
     // terminal, and starts with the ending signals held.
@@ -1044,6 +1346,7 @@ fn supervise(root: &Path, inputs: Inputs) -> ExitCode {
         }
     };
     let outcome = dev.bring_up().and_then(|()| {
+        dev.listen_for_status();
         say("up. melt dev stop ends the run");
         let mut status = status;
         status
@@ -1065,16 +1368,12 @@ fn supervise(root: &Path, inputs: Inputs) -> ExitCode {
 
 /// `melt dev stop <root>`: end the process that holds the run, which tears it down, and check that it did.
 fn stop(root: &Path) -> ExitCode {
-    // With no trailing slash, as the processes of the run name it.
-    let root: PathBuf = match std::path::absolute(root) {
-        Ok(r) => r.components().collect(),
+    let root = match absolute_root(root) {
+        Ok(r) => r,
         Err(e) => return refused(&format!("stop: {}: {e}", root.display())),
     };
     let path = root.join(RECORD);
-    let record: Value = match fs::read_to_string(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-    {
+    let record = match read_record(&path) {
         Ok(r) => r,
         Err(e) => {
             return refused(&format!(
@@ -1084,13 +1383,10 @@ fn stop(root: &Path) -> ExitCode {
             ))
         }
     };
-    let (Some(pid), Some(start)) = (
-        record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
-        record["start_time"].as_u64(),
-    ) else {
+    let Some((pid, start)) = recorded_process(&record) else {
         return refused(&format!("stop: {} names no process", path.display()));
     };
-    let holds = || record["boot_id"] == json!(boot_id()) && start_time(pid) == Some(start);
+    let holds = || holds_run(&record, pid, start);
     if !holds() {
         eprintln!(
             "error: the process {pid} of the run is gone and {} remains: nothing tears it down",
@@ -1128,7 +1424,276 @@ fn stop(root: &Path) -> ExitCode {
     }
 }
 
+// ---- status -------------------------------------------------------------------------------------
+
+/// `melt dev status <root>`: ask the process that holds the live run in `root` whether each unscaled service of the
+/// spec the run rendered is ready, and print each `pg_rotation` entry's broker line ([`rotation_lines`]). Exit 0
+/// only when the holder answers that each service is ready and each of those lines says `broker serving`. That is no
+/// full health check: no query goes through a broker or to a database. Exit 1 when a service is not ready or a line
+/// says otherwise, when the root holds no live run, and when no whole answer comes. With `TARGET_DIGEST` set, it
+/// exits 1 before it asks unless a service of the rendered spec pins that digest. It makes and changes nothing. The
+/// holder's answer is one line, and each entry adds one. The lines that fail come last, so the line
+/// `melt runbook step` reports on a failure, the last one, names a failure.
+fn status(root: &Path) -> ExitCode {
+    let root = match absolute_root(root) {
+        Ok(r) => r,
+        Err(e) => return refused(&format!("status: {}: {e}", root.display())),
+    };
+    let live = read_record(&root.join(RECORD)).is_ok_and(|record| {
+        recorded_process(&record).is_some_and(|(pid, start)| holds_run(&record, pid, start))
+    });
+    if !live {
+        eprintln!("dev status: no run at {}", root.display());
+        return ExitCode::from(1);
+    }
+    if let Some(target) = std::env::var_os(TARGET_DIGEST) {
+        if let Err(e) = rendered_spec(&root).and_then(|spec| require_pinned(&spec, &target)) {
+            eprintln!("dev status: {}", e.replace('\n', " "));
+            return ExitCode::from(1);
+        }
+    }
+    let answer = match ask_holder(root.join(STATUS_SOCKET), STATUS_REPLY_WAIT) {
+        Ok(answer) => (answer == READY, format!("dev status: {answer}")),
+        Err(e) => (
+            false,
+            format!(
+                "dev status: no answer from the run at {}: {e}",
+                root.display()
+            ),
+        ),
+    };
+    let mut lines = vec![answer];
+    lines.extend(rotation_lines(&root));
+    lines.sort_by_key(|(good, _)| !good);
+    for (_, line) in &lines {
+        eprintln!("{line}");
+    }
+    if lines.iter().all(|(good, _)| *good) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// One line for each `pg_rotation` entry of the spec the run in `root` rendered, the one `melt deploy status` prints,
+/// and whether it says the broker serves. They come from the run's own files and sockets, which any process of the
+/// user reads, so the holder is not asked. A run that rendered no spec yet has none.
+fn rotation_lines(root: &Path) -> Vec<(bool, String)> {
+    if !root.join(SPEC).exists() {
+        return Vec::new();
+    }
+    let spec = match rendered_spec(root) {
+        Ok(spec) => spec,
+        Err(e) => return vec![(false, format!("dev status: {}", e.replace('\n', " ")))],
+    };
+    spec.pg_rotation
+        .iter()
+        .zip(deploy::pg_rotation::status(&spec))
+        .map(|(entry, line)| {
+            let serving = format!("pg_rotation {}: broker serving,", entry.role);
+            (line.starts_with(&serving), line)
+        })
+        .collect()
+}
+
+/// The answer on `socket`: one whole line and then the end of the stream. Anything else is an error, and so is no end
+/// within `wait`, whatever blocks: the connection or a read.
+fn ask_holder(socket: PathBuf, wait: Duration) -> Result<String, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reply = Vec::new();
+        let read = UnixStream::connect(socket)
+            .and_then(|s| s.take(STATUS_REPLY_MAX).read_to_end(&mut reply));
+        let _ = tx.send(read.map(|_| reply));
+    });
+    let reply = rx
+        .recv_timeout(wait)
+        .map_err(|_| format!("nothing ended within {} s", wait.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    let reply = String::from_utf8_lossy(&reply);
+    match reply.strip_suffix('\n') {
+        Some(line) if !line.is_empty() && !line.contains('\n') => Ok(line.to_owned()),
+        _ => Err(format!("a reply that is not one whole line: {reply:?}")),
+    }
+}
+
+/// What a question to the provider finds: each unscaled service that is not ready, or why it could not be asked.
+type Found = Result<Vec<String>, String>;
+
+/// The one line that answers `melt dev status`.
+fn answer_line(found: Found) -> String {
+    let line = match found {
+        Ok(unready) if unready.is_empty() => READY.to_owned(),
+        Ok(unready) => format!("not ready: {}", unready.join(", ")),
+        Err(e) => format!("error: {e}"),
+    };
+    line.replace('\n', " ")
+}
+
+/// A question the provider has not answered.
+struct Question {
+    found: mpsc::Receiver<Found>,
+    /// When its clients stop waiting for it.
+    deadline: Instant,
+    clients: Vec<UnixStream>,
+}
+
+/// The status socket of a run that `up` or `hold` holds. It is in the root, which only the run's user can enter. Only
+/// the holder can ask the provider, because fastenv pins its token to one process, so `melt dev status` connects,
+/// sends nothing, and reads one line. The holder blocks on no client and on no question about the services.
+struct StatusSocket {
+    listener: UnixListener,
+    /// The clients of the next question.
+    next: Vec<UnixStream>,
+    asked: Option<Question>,
+    /// How long a question may take.
+    within: Duration,
+}
+
+impl StatusSocket {
+    fn bind(root: &Path, within: Duration) -> Result<StatusSocket, String> {
+        let path = root.join(STATUS_SOCKET);
+        let at = |e: io::Error| format!("{}: {e}", path.display());
+        let listener = UnixListener::bind(&path).map_err(at)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(at)?;
+        listener.set_nonblocking(true).map_err(at)?;
+        Ok(StatusSocket {
+            listener,
+            next: Vec::new(),
+            asked: None,
+            within,
+        })
+    }
+
+    /// One turn: take the clients that came, put one question to the provider for them with `ask`, and answer them
+    /// when it has. A client is answered only by a question put after it came. It never blocks, and at most one
+    /// question is out: while one is late, each client is told so.
+    fn serve(&mut self, ask: impl FnOnce() -> mpsc::Receiver<Found>) {
+        for _ in 0..STATUS_WAITING {
+            let Ok((client, _)) = self.listener.accept() else {
+                break;
+            };
+            // A write to a client that reads nothing fails at once instead of waiting for it.
+            if self.next.len() < STATUS_WAITING && client.set_nonblocking(true).is_ok() {
+                self.next.push(client);
+            }
+        }
+        if let Some(question) = &mut self.asked {
+            let late = Instant::now() >= question.deadline;
+            match question.found.try_recv() {
+                // An answer that comes late is dropped: its clients were told, or are closed with none.
+                Ok(found) => {
+                    if !late {
+                        answer(&mut question.clients, &answer_line(found));
+                    }
+                    self.asked = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let none = Err("the question to the provider ended with no answer".into());
+                    answer(&mut question.clients, &answer_line(none));
+                    self.asked = None;
+                }
+                Err(mpsc::TryRecvError::Empty) if late => {
+                    let within = self.within.as_secs();
+                    let silent = Err(format!("the provider did not answer within {within} s"));
+                    question.clients.append(&mut self.next);
+                    answer(&mut question.clients, &answer_line(silent));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.asked.is_none() && !self.next.is_empty() {
+            self.asked = Some(Question {
+                found: ask(),
+                deadline: Instant::now() + self.within,
+                clients: std::mem::take(&mut self.next),
+            });
+        }
+    }
+}
+
+/// Send `line` to each client and close it. A client that does not take it gets a short reply, which it reads as none.
+fn answer(clients: &mut Vec<UnixStream>, line: &str) {
+    for mut client in clients.drain(..) {
+        let _ = client.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// The spec the run in `root` rendered, which it deploys.
+fn rendered_spec(root: &Path) -> Result<Spec, String> {
+    let path = root.join(SPEC);
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read the rendered spec {}: {e}", path.display()))?;
+    Spec::parse(&text)
+}
+
+/// Each unscaled service of the run's rendered spec that the provider does not report ready, with what it reports.
+/// It reads the spec and asks as `melt deploy status` does, with the token of the deploy that the spec names, which
+/// the server takes only from the process that holds the run.
+fn unready(root: &Path) -> Found {
+    let spec = rendered_spec(root)?;
+    // A scaled service is no service of the deploy: its replicas are the scheduler's.
+    let want = native_deploy::desired(&spec).map_err(|why| why.join("; "))?;
+    if want.services.is_empty() {
+        return Ok(Vec::new());
+    }
+    let backend = native_deploy::connect(&spec)?;
+    let mut found = Vec::new();
+    for service in &want.services {
+        let name = &service.name;
+        let scope = Scope {
+            deployment_id: want.deployment.clone(),
+            service_id: ServiceId::parse(name).map_err(|e| format!("{name}: {e}"))?,
+        };
+        let seen = backend
+            .snapshot(&scope)
+            .map_err(|e| format!("snapshot of {name}: {e}"))?
+            .services
+            .into_iter()
+            .find(|v| v.scope.service_id == scope.service_id)
+            .map(|v| (v.lifecycle, v.health));
+        if let Some(why) = not_ready(seen, service.spec.readiness.is_some()) {
+            found.push(format!("{name} ({why})"));
+        }
+    }
+    Ok(found)
+}
+
+/// What the provider reports of a service that is not ready, and `None` for one that is. The rule is the one of the
+/// deploy's health gate: running and healthy, or running with no readiness probe declared and not seen unhealthy.
+fn not_ready(seen: Option<(Lifecycle, HealthState)>, probed: bool) -> Option<String> {
+    match seen {
+        Some((Lifecycle::Running, HealthState::Healthy)) => None,
+        Some((Lifecycle::Running, health)) if !probed && health != HealthState::Unhealthy => None,
+        Some((lifecycle, health)) => Some(format!("{lifecycle:?}/{health:?}")),
+        None => Some("the provider has no such service".into()),
+    }
+}
+
 // ---- files and processes ------------------------------------------------------------------------
+
+/// `root`, absolute and with no trailing slash, as the processes of a run name it.
+fn absolute_root(root: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(root)?.components().collect())
+}
+
+/// The run record at `path`.
+fn read_record(path: &Path) -> Result<Value, String> {
+    fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+}
+
+/// The process a run record names, as its pid and start time.
+fn recorded_process(record: &Value) -> Option<(u32, u64)> {
+    let pid = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok())?;
+    Some((pid, record["start_time"].as_u64()?))
+}
+
+/// Whether the process the record names still runs, in the boot that recorded it. Then the run is live.
+fn holds_run(record: &Value, pid: u32, start: u64) -> bool {
+    record["boot_id"] == json!(boot_id()) && start_time(pid) == Some(start)
+}
 
 /// The runtime root alone on stdout, for a caller that reads it.
 fn print_root(root: &Path) {
@@ -1388,5 +1953,172 @@ fn wait_gone(alive: impl Fn() -> Vec<(u32, String)>) -> BTreeMap<u32, String> {
             return found;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{not_ready, Found, HealthState, Lifecycle, StatusSocket, STATUS_SOCKET};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// The readiness rule of `melt dev status`. A live run proves what a provider reports: `live_up_*` in
+    /// `tests/dev_run.rs`.
+    #[test]
+    fn status_is_ready_only_for_a_running_service_the_health_gate_would_pass() {
+        use HealthState::{Healthy, Starting, Unhealthy, Unobserved};
+        let running = |health, probed| not_ready(Some((Lifecycle::Running, health)), probed);
+        assert_eq!(running(Healthy, true), None);
+        assert_eq!(running(Healthy, false), None);
+        assert_eq!(running(Unobserved, false), None);
+        for health in [Starting, Unhealthy, Unobserved] {
+            assert!(running(health, true).is_some(), "{health:?}");
+        }
+        assert_eq!(
+            running(Unhealthy, false).as_deref(),
+            Some("Running/Unhealthy")
+        );
+        assert_eq!(
+            not_ready(Some((Lifecycle::Exited, Healthy)), true).as_deref(),
+            Some("Exited/Healthy")
+        );
+        assert_eq!(
+            not_ready(None, true).as_deref(),
+            Some("the provider has no such service")
+        );
+    }
+
+    /// A private run root with a short path under `$HOME/tmp`, removed on drop.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            let dir = home
+                .join("tmp")
+                .join(format!("mdh-{tag}{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Root(dir)
+        }
+
+        fn client(&self) -> UnixStream {
+            let client = UnixStream::connect(self.0.join(STATUS_SOCKET)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            client
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// All the client is sent, to the end of the stream.
+    fn read(mut client: UnixStream) -> String {
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        reply
+    }
+
+    /// A question the provider has already answered.
+    fn answered(found: Found) -> mpsc::Receiver<Found> {
+        let (tx, rx) = mpsc::channel();
+        tx.send(found).unwrap();
+        rx
+    }
+
+    #[test]
+    fn status_holder_answers_each_waiting_client_with_one_whole_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Root::new("answers");
+        let mut socket = StatusSocket::bind(&root.0, Duration::from_secs(30)).unwrap();
+        let mode = std::fs::metadata(root.0.join(STATUS_SOCKET))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // No client, no question.
+        socket.serve(|| unreachable!("a question with no client"));
+        let unready = ["api (Exited/Healthy)", "db (gone)"].map(String::from);
+        let cases: [(Found, &str); 3] = [
+            (Ok(Vec::new()), "ready\n"),
+            (
+                Ok(unready.to_vec()),
+                "not ready: api (Exited/Healthy), db (gone)\n",
+            ),
+            (Err("refused:\nno".into()), "error: refused: no\n"),
+        ];
+        for (found, line) in cases {
+            let (first, second) = (root.client(), root.client());
+            let mut questions = 0;
+            for _ in 0..2 {
+                socket.serve(|| {
+                    questions += 1;
+                    answered(found.clone())
+                });
+            }
+            assert_eq!(questions, 1);
+            assert_eq!(read(first), line);
+            assert_eq!(read(second), line);
+        }
+    }
+
+    /// A client that sends and reads nothing, and a provider that answers nothing: each turn returns at once, the
+    /// clients are told the provider is late, one question is out at a time, and a late answer reaches no one.
+    #[test]
+    fn status_holder_never_waits_for_a_silent_client_or_a_hung_provider() {
+        let root = Root::new("late");
+        let within = Duration::from_millis(200);
+        let mut socket = StatusSocket::bind(&root.0, within).unwrap();
+        let (late, hung) = mpsc::channel();
+        let mut hung = Some(hung);
+        let mut turn = |socket: &mut StatusSocket| {
+            let before = Instant::now();
+            socket.serve(|| hung.take().expect("a second question while one is out"));
+            assert!(before.elapsed() < Duration::from_secs(5), "the turn waited");
+        };
+        let silent = root.client();
+        turn(&mut socket);
+        turn(&mut socket);
+        std::thread::sleep(within * 2);
+        turn(&mut socket);
+        let told = "error: the provider did not answer within 0 s\n";
+        assert_eq!(read(silent), told);
+        let next = root.client();
+        turn(&mut socket);
+        assert_eq!(read(next), told);
+        // The answer comes late. It is dropped, and the next client gets a question of its own.
+        late.send(Ok(Vec::new())).unwrap();
+        turn(&mut socket);
+        // The new question must not be late on a loaded host.
+        socket.within = Duration::from_secs(30);
+        let after = root.client();
+        for _ in 0..2 {
+            socket.serve(|| answered(Ok(vec!["api (gone)".into()])));
+        }
+        assert_eq!(read(after), "not ready: api (gone)\n");
+    }
+
+    #[test]
+    fn status_holder_that_ends_closes_a_waiting_client_with_no_answer() {
+        let root = Root::new("ends");
+        let mut socket = StatusSocket::bind(&root.0, Duration::from_secs(30)).unwrap();
+        let (_unanswered, rx) = mpsc::channel();
+        let mut client = root.client();
+        client.write_all(b"ignored").unwrap();
+        socket.serve(|| rx);
+        drop(socket);
+        let mut reply = String::new();
+        // Closed with unread bytes, the stream ends or is reset. Neither carries an answer.
+        let _ = client.read_to_string(&mut reply);
+        assert_eq!(reply, "");
+        assert!(UnixStream::connect(root.0.join(STATUS_SOCKET)).is_err());
     }
 }

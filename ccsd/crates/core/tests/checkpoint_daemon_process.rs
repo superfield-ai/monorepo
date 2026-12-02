@@ -7,6 +7,8 @@
 //! restore against them, are in `crates/audit/tests/checkpoint_process.rs`.
 //! One UID runs everything here. Local, advisory.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -14,7 +16,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use support::LISTEN_WAIT;
 
 use ccsd_core::checkpoint::{
     read_request, write_reply, CheckpointBody, OP_PUBLISH, ST_OK, ST_UNAVAILABLE,
@@ -132,7 +134,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start");

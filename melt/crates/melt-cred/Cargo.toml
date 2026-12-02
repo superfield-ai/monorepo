@@ -21,6 +21,8 @@ melt-web-bundle = { version = "0.1.0", path = "../melt-web-bundle" }
 # `verify_release_manifest`: ES256 verification with a public key. Nothing here makes or holds a private key.
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 sha2 = "0.11.0"
+# `CcsdClient::connect` bounds its connect: std sets `SO_SNDTIMEO` only on a connected stream.
+socket2 = "0.6"
 subtle = "2.6.1"
 zeroize = "1.9.0"
 blahaj = "0.6.0"

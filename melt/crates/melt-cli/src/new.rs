@@ -1,7 +1,8 @@
 //! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
 //! M0 scope: layout, docs stubs, toolchain pin, ledger. CI is GitHub Actions by default, or forgectl with `--ci forgectl`.
 //! The deploy specs for `melt deploy` (`deploy/database.yaml`, `deploy/deploy.yaml`) and the first-deploy guide
-//! (`docs/deploy.md`) are written too (`docs/design/new.md`, "The deploy spec").
+//! (`docs/deploy.md`) are written too (`docs/design/new.md`, "The deploy spec"), and so are the dev run's spec and
+//! relay table with the runbook that brings them up (`docs/design/new.md`, "The dev deployment runbook").
 
 use std::fs;
 use std::io;
@@ -90,6 +91,11 @@ const DEPLOY_SPEC: &str = include_str!("../templates/deploy.yaml");
 const DEPLOY_DATABASE: &str = include_str!("../templates/deploy-database.yaml");
 /// The app's `docs/deploy.md`: the first deploy end to end, `melt init-host` included.
 const DEPLOY_GUIDE: &str = include_str!("../templates/deploy-guide.md");
+/// The spec of a dev run, the one `runbooks/deployment-dev.yaml` brings up with `melt dev up`. `provider: fastenv`,
+/// one service, no database. `__NAME__` is the app name.
+const DEPLOY_DEV: &str = include_str!("../templates/deploy-dev.yaml");
+/// The relay table of that run: the api ingress, and the health endpoint the server's readiness probe needs.
+const DEPLOY_DEV_RELAY: &str = include_str!("../templates/deploy-dev.relay.json");
 
 /// Where a generated app runs its CI. `Github` writes `.github/` (workflows, ruleset, pull request template) and is the
 /// default. `Forgectl` writes `.forgectl.yaml` and `scripts/ci-gates.sh` and no `.github/` path.
@@ -467,11 +473,18 @@ fn files(
         DEPLOY_SPEC.replace("__NAME__", name),
     );
     add(
+        "deploy/dev.yaml".into(),
+        DEPLOY_DEV.replace("__NAME__", name),
+    );
+    add("deploy/dev.relay.json".into(), DEPLOY_DEV_RELAY.into());
+    add(
         "docs/deploy.md".into(),
         DEPLOY_GUIDE.replace("__NAME__", name),
     );
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
     add("runbooks/upgrade.yaml".into(), starter);
+    let dev = crate::runbook::emit_deployment_dev(name).map_err(io::Error::other)?;
+    add("runbooks/deployment-dev.yaml".into(), dev);
     Ok(out)
 }
 
@@ -598,6 +611,9 @@ mod tests {
             "docs/blueprint/conformance.yaml",
             "rust-toolchain.toml",
             "runbooks/upgrade.yaml",
+            "runbooks/deployment-dev.yaml",
+            "deploy/dev.yaml",
+            "deploy/dev.relay.json",
             ".github/ruleset.json",
             ".github/PULL_REQUEST_TEMPLATE.md",
             ".github/workflows/rust-build.yml",
@@ -606,6 +622,10 @@ mod tests {
         ] {
             assert!(root.join(p).exists(), "{p}");
         }
+        crate::runbook::validate_file(&root.join("runbooks/deployment-dev.yaml")).unwrap();
+        // The upgrade is no dev kind, so the deployment is the one runbook of a dev kind.
+        let runbooks: Vec<String> = walk(&root.join("runbooks"));
+        assert_eq!(runbooks, ["deployment-dev.yaml", "upgrade.yaml"]);
         let web = fs::read_to_string(root.join("crates/web/src/lib.rs")).unwrap();
         assert!(web.contains("wasm32"));
         let db = fs::read_to_string(root.join("crates/db/src/lib.rs")).unwrap();
@@ -614,6 +634,53 @@ mod tests {
         assert_eq!(crate::ledger::parse(&ledger).unwrap().len(), 1372);
         crate::runbook::validate_file(&root.join("runbooks/upgrade.yaml")).unwrap();
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The dev spec maps to the native provider as `melt dev up` renders it: the plan of `melt dev check` does not
+    /// map the spec, so a field the provider refuses would show only at the deploy. The layout is one built here from
+    /// a header-only static ELF, in place of the path the spec names.
+    #[test]
+    fn the_dev_spec_maps_to_the_native_provider() {
+        let base = scratch("dev-native");
+        let root = base.join("demo");
+        generate(&root, "demo", &MeltSource::default()).unwrap();
+        let mut elf = vec![0u8; 64 + 56];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x20] = 64;
+        elf[0x36] = 56;
+        elf[0x38] = 1;
+        elf[64] = 1;
+        fs::write(base.join("demo-server"), elf).unwrap();
+        let layout = base.join("layout");
+        let built = crate::image::build(
+            &crate::image::BuildSpec {
+                binary: base.join("demo-server"),
+                assets: None,
+                user: crate::image::DEFAULT_USER.to_string(),
+                env: Vec::new(),
+                mount_dirs: Vec::new(),
+                mount_files: Vec::new(),
+            },
+            &layout,
+        )
+        .unwrap();
+        let text = fs::read_to_string(root.join("deploy/dev.yaml")).unwrap();
+        let named = "/var/tmp/melt-dev/demo/layouts/server";
+        assert!(text.contains(named), "{text}");
+        let text = text
+            .replace(named, &layout.display().to_string())
+            .replace(&"0".repeat(64), built.digest.hex())
+            .replace("@ROOT@", "/srv/run")
+            .replace(
+                "deployment: \"demo\"}",
+                "deployment: \"demo\", registry: \"http://127.0.0.1:1\"}",
+            );
+        let spec = Spec::parse(&text).unwrap_or_else(|e| panic!("deploy/dev.yaml: {e}"));
+        let want = crate::native_deploy::desired(&spec).unwrap_or_else(|e| panic!("{e:?}"));
+        let services: Vec<&str> = want.services.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(services, ["server"]);
+        assert!(want.services[0].spec.readiness.is_some());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -856,8 +923,26 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
         fs::write(root.join("Cargo.toml"), "mine\n").unwrap();
         fs::write(root.join("docs/prd.md"), "my prd\n").unwrap();
+        let dev = [
+            ("deploy/dev.yaml", "my spec\n"),
+            ("deploy/dev.relay.json", "[]\n"),
+            ("runbooks/deployment-dev.yaml", "my runbook\n"),
+        ];
+        for (rel, body) in dev {
+            fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            fs::write(root.join(rel), body).unwrap();
+        }
         let skipped = adopt(&root, "acme", &MeltSource::default(), false, CiMode::Github).unwrap();
-        assert_eq!(skipped, ["Cargo.toml", "docs/prd.md"]);
+        assert_eq!(
+            skipped,
+            [
+                "Cargo.toml",
+                "docs/prd.md",
+                "deploy/dev.yaml",
+                "deploy/dev.relay.json",
+                "runbooks/deployment-dev.yaml"
+            ]
+        );
         assert_eq!(
             fs::read_to_string(root.join("Cargo.toml")).unwrap(),
             "mine\n"
@@ -866,6 +951,9 @@ mod tests {
             fs::read_to_string(root.join("docs/prd.md")).unwrap(),
             "my prd\n"
         );
+        for (rel, body) in dev {
+            assert_eq!(fs::read(root.join(rel)).unwrap(), body.as_bytes(), "{rel}");
+        }
         assert_eq!(walk(&root), scaffold_paths(false));
         assert!(!root.join("Cargo.lock").exists());
         let again = adopt(&root, "acme", &MeltSource::default(), false, CiMode::Github).unwrap();
@@ -917,6 +1005,9 @@ mod tests {
             "scripts/ci-gates.sh",
             "Cargo.toml",
             "runbooks/upgrade.yaml",
+            "runbooks/deployment-dev.yaml",
+            "deploy/dev.yaml",
+            "deploy/dev.relay.json",
         ] {
             assert!(root.join(p).exists(), "{p}");
         }
@@ -1359,7 +1450,8 @@ mod tests {
                     assert!(w.secrets.contains_key(name), "{}: {k} names {name}", w.name);
                 }
             }
-            for (name, host) in &w.secrets {
+            for (name, source) in &w.secrets {
+                let host = source.host_file().expect("a host file");
                 assert!(
                     host.is_absolute(),
                     "{}: secret {name} is not a host file path",
@@ -1406,7 +1498,7 @@ mod tests {
                 }
                 assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
                 for (name, host) in &w.secrets {
-                    let text = host.display().to_string();
+                    let text = host.host_file().expect("a host file").display().to_string();
                     assert!(
                         !text.contains("pgpass") && !text.contains(".password"),
                         "{}: secret {name} is a password file {text}",
@@ -1417,7 +1509,7 @@ mod tests {
             assert!(
                 w.secrets
                     .values()
-                    .all(|h| !h.display().to_string().contains("pgpass")),
+                    .all(|h| !format!("{h:?}").contains("pgpass")),
                 "{}: {:?}",
                 w.name,
                 w.secrets
