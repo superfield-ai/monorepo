@@ -44,6 +44,8 @@ Every call and every batch submission takes the same steps in this order:
 
 Nothing before step 4 touches the key, and nothing before step 5 touches the network.
 
+A batch submission can be taken in two parts. `prepare_batch(items)` runs steps 1 to 4 and returns a `PreparedBatch`, which holds the reservation and the key. `PreparedBatch::send` runs the rest with that key, so the submission still loads it once. `submit_batch` is the two calls in a row. A caller that keeps its own record of a send writes it between the two, and then a submission that can never be sent (a bad item, a refused cap, a refused key) leaves no record. A dropped `PreparedBatch` sends nothing, releases its reservation and emits no span. A failed preparation emits the submit span. `tests/batch.rs` holds this. `melt-flow` uses it (`flow.md`, "A request that was never sent").
+
 ## Providers
 
 A provider is a codec. It never sends anything. `encode_call` returns a path, headers without the key, and body bytes. `decode_call` reads a 2xx body. `auth` says where the client puts the key: `Bearer`, through `melt-http`'s bearer layer, or a named header marked sensitive. A bought crate therefore cannot bring its own HTTP client, TLS stack or retry policy.
