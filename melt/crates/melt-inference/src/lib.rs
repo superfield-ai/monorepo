@@ -12,6 +12,10 @@
 //! 4. The reservation is settled at the usage the provider reported, and the rest is released.
 //! 5. One span row is emitted, held to `anomaly::conventions`.
 //!
+//! A caller that must record a batch send before it happens takes the submission in two parts:
+//! [`InferenceClient::prepare_batch`] runs the steps up to and including the key load, and [`PreparedBatch::send`]
+//! sends.
+//!
 //! The key never appears in `Debug`, `Display`, an error, a span or a log. The ledger lives in process memory only:
 //! a restart loses reservations unless the app stores each [`BatchHandle`] record and calls
 //! [`InferenceClient::adopt_batch`].
@@ -46,7 +50,8 @@ pub use batch::{BatchHandle, BatchItemResult, BatchRecord, BatchResults, ItemErr
 pub use cap::{CapRefused, Ledger, LedgerSnapshot, OutstandingReservation, OverCap};
 pub use citations::{Citation, CitationLocation};
 pub use client::{
-    ClientConfig, Completion, GroundedOutput, InferenceClient, RetryPolicy, FILES_API_MAX_BYTES,
+    ClientConfig, Completion, GroundedOutput, InferenceClient, PreparedBatch, RetryPolicy,
+    FILES_API_MAX_BYTES,
 };
 pub use credential::{ApiKey, CredentialError, CredentialSource, SealedFileSource, StaticKey};
 pub use document::{
