@@ -5128,7 +5128,7 @@ pub(crate) mod tests {
         // A parser error that quotes bytes writes them as a list of numbers.
         let numbers = |bytes: &[u8]| {
             let list = format!("{bytes:?}");
-            list[1..list.len() - 1].as_bytes().to_vec()
+            list.as_bytes()[1..list.len() - 1].to_vec()
         };
         vec![
             pem.as_bytes().to_vec(),
