@@ -61,6 +61,8 @@
 //! window between the registration of a new host identity and the revoke of
 //! the old one outside the fencing path.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -69,6 +71,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use support::LISTEN_WAIT;
 
 use ccsd_core::audit::{verifying_key, SignedAudit};
 use ccsd_core::operator_seal::{load_instance, OperatorSeal};
@@ -212,7 +215,7 @@ impl Service {
             if let Some(s) = child.try_wait().unwrap() {
                 panic!("service exited before listening: {s}");
             }
-            assert!(start.elapsed() < Duration::from_secs(30), "no socket");
+            assert!(start.elapsed() < LISTEN_WAIT, "no socket");
             std::thread::sleep(Duration::from_millis(10));
         }
         Service { child }
@@ -418,7 +421,7 @@ impl Node {
                 std::thread::sleep(Duration::from_millis(100));
                 return Err(format!("exit {status}: {}", self.log.lock().unwrap()));
             }
-            if start.elapsed() > Duration::from_secs(30) {
+            if start.elapsed() > LISTEN_WAIT {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("timeout: {}", self.log.lock().unwrap()));

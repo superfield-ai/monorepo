@@ -80,7 +80,8 @@ impl fmt::Display for CredentialError {
 impl std::error::Error for CredentialError {}
 
 /// A source of the API key. The client calls `load` once per call or submission, after admission and before it
-/// sends, so a refused request never touches the key.
+/// sends, so a refused request never touches the key. For a batch taken in two parts, that one load is in
+/// `InferenceClient::prepare_batch`.
 pub trait CredentialSource: Send + Sync {
     fn load(&self) -> Result<ApiKey, CredentialError>;
 }

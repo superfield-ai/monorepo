@@ -13,6 +13,8 @@
 //! - `the_socket_gid_path_binds_0660_to_a_supplementary_group`
 //! - `a_socket_gid_the_service_cannot_set_leaves_no_socket`
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -21,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
@@ -90,7 +93,7 @@ impl Proc {
         });
         let mut stderr = String::new();
         while !stderr.contains("listening on") {
-            match rx.recv_timeout(Duration::from_secs(30)) {
+            match rx.recv_timeout(LISTEN_WAIT) {
                 Ok(line) => stderr.push_str(&line),
                 Err(e) => {
                     let _ = child.kill();

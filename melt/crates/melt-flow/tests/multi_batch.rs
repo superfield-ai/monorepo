@@ -3,10 +3,13 @@
 //!
 //! Each check is a function that returns `Err` when the behaviour is wrong. The real port must pass it. A
 //! deliberately broken port (`Broken`) must fail the matching check, which shows the check detects the defect (the
-//! defeat runs). The adopt defeat run uses `without_adopt_for_test()`.
+//! defeat runs). The adopt defeat run uses `without_adopt_for_test()`. A refused key lease has its own broken port,
+//! `RecordFirst`, which logs the sending record before the key is loaded. Only a batch step's first attempt with no
+//! logged handle, over a log, may say that it sent nothing; every other refused lease keeps the client's own error.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,17 +20,18 @@ use forge_flow::{
     SendingLog, Start,
 };
 use forge_flow_model::event_log::{decode_line, Entry, LogRecord};
-use forge_flow_model::reduce::{AttemptKey, Event};
+use forge_flow_model::reduce::{AttemptKey, Command, Event};
 use forge_flow_model::spend::Spend;
+use forge_flow_model::strategy::Strategy;
 use forge_flow_model::types::FlowStep;
 use melt_flow::prompt_port::{
     attempt_tag, BuildError, HeldBatches, InferencePromptPort, PendingHandle, RequestBuilder,
-    StepRequest,
+    RequestNotSent, StepRequest,
 };
 // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
-    ApiKey, BatchRecord, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider,
-    RetryPolicy, StaticKey,
+    ApiKey, BatchRecord, ClientConfig, CredentialError, CredentialSource, InferenceClient,
+    InferenceRequest, Rates, ReferenceProvider, RetryPolicy, StaticKey,
 };
 use melt_test::model::ModelDouble;
 use serde_json::{json, Value};
@@ -64,6 +68,18 @@ impl Rig {
     }
 
     fn client(&self) -> (InferenceClient, Spans) {
+        self.client_with(StaticKey(ApiKey::new("sk-test-key")))
+    }
+
+    fn client_with(&self, keys: impl CredentialSource + 'static) -> (InferenceClient, Spans) {
+        self.client_timed(keys, Duration::from_secs(5))
+    }
+
+    fn client_timed(
+        &self,
+        keys: impl CredentialSource + 'static,
+        timeout: Duration,
+    ) -> (InferenceClient, Spans) {
         let spans: Spans = Arc::default();
         let mut cfg = ClientConfig::new(
             self.double.url(),
@@ -78,15 +94,8 @@ impl Rig {
         };
         let sink = Arc::clone(&spans);
         cfg.on_span = Some(Arc::new(move |row| sink.lock().unwrap().push(row)));
-        let http = melt_http::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build();
-        let client = InferenceClient::new(
-            http,
-            ReferenceProvider::new(),
-            StaticKey(ApiKey::new("sk-test-key")),
-            cfg,
-        );
+        let http = melt_http::Client::builder().timeout(timeout).build();
+        let client = InferenceClient::new(http, ReferenceProvider::new(), keys, cfg);
         (client, spans)
     }
 
@@ -796,6 +805,320 @@ fn a_sending_record_that_fails_to_log_sends_nothing() {
         other => panic!("expected Aborted, got {other:?}"),
     }
     assert_eq!(rig.double.count(), 0, "no provider request");
+    assert_eq!(
+        client.ledger().reserved_micros,
+        0,
+        "the reservation is released"
+    );
+    assert!(client.outstanding_reservations().is_empty());
+    rig.stop();
+}
+
+// ---- the key comes before the sending record ----------------------------------------------------------------
+
+const LEASE_REFUSAL: &str = "the lease was refused: 300 s is over the 60 s maximum";
+
+/// A key source that grants its first `grants` loads and refuses every later one, as a lease service refuses a lease.
+#[derive(Clone)]
+struct Lease {
+    grants: usize,
+    loads: Arc<AtomicUsize>,
+}
+
+impl Lease {
+    fn granting(grants: usize) -> Lease {
+        Lease {
+            grants,
+            loads: Arc::default(),
+        }
+    }
+
+    fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+}
+
+impl CredentialSource for Lease {
+    fn load(&self) -> Result<ApiKey, CredentialError> {
+        if self.loads.fetch_add(1, Ordering::SeqCst) < self.grants {
+            return Ok(ApiKey::new("sk-test-key"));
+        }
+        Err(CredentialError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            LEASE_REFUSAL,
+        )))
+    }
+}
+
+/// A step that is one call, whatever its id.
+fn call_builder() -> Box<RequestBuilder> {
+    Box::new(|_, prompt| {
+        Ok(StepRequest::Call(InferenceRequest::new(
+            "model-a", prompt, 64,
+        )))
+    })
+}
+
+/// One claim under a refused lease. `Err` unless the step aborts with the not-sent error and the flow log holds no
+/// `step_pending` record.
+fn check_refused_lease(port: &mut dyn PromptPort, log: &mut CrashLog) -> Result<(), String> {
+    let flow = parse_flow_yaml(ONE_STEP).expect("the fixture parses");
+    let reason = match Driver::new(&flow, port, None, log).run(&start()) {
+        Err(DriverError::Aborted { step, reason }) if step == "i1" => reason,
+        other => {
+            return Err(format!(
+                "expected step i1 to abort, got {:?}",
+                other.map(|r| r.ended)
+            ))
+        }
+    };
+    assert!(
+        !log.records.is_empty(),
+        "the flow began and issued its step"
+    );
+    let pending: Vec<&str> = log.records.iter().filter_map(pending_handle).collect();
+    if !pending.is_empty() {
+        return Err(format!(
+            "the flow log holds step_pending records: {pending:?}"
+        ));
+    }
+    if !RequestNotSent::matches(&reason) || !reason.contains(LEASE_REFUSAL) {
+        return Err(format!("not the not-sent error: {reason}"));
+    }
+    Ok(())
+}
+
+/// The order this port replaced, for the defeat run: the sending record first, then the submit that loads the key.
+struct RecordFirst<'a> {
+    client: &'a InferenceClient,
+    runtime: &'a Runtime,
+}
+
+impl PromptPort for RecordFirst<'_> {
+    fn prompt(&mut self, call: &PortCall<'_>) -> PortReply {
+        call.log_sending(&sending_i1(now_secs())).expect("logged");
+        let items = items_of(call.prompt);
+        match self.runtime.block_on(self.client.submit_batch(items)) {
+            Ok(_) => panic!("the lease is refused"),
+            Err(e) => PortReply::Aborted {
+                reason: e.to_string(),
+            },
+        }
+    }
+}
+
+#[test]
+fn a_refused_key_lease_ends_the_step_unsent_and_logs_no_sending_record() {
+    let rig = Rig::new();
+    let build = builder();
+    let lease = Lease::granting(0);
+    let (client, _) = rig.client_with(lease.clone());
+    let held = HeldBatches::default();
+    let mut log = CrashLog::default();
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    check_refused_lease(&mut port, &mut log).expect("a refused lease sends and records nothing");
+    assert_eq!(lease.loads(), 1, "one key load per submission");
+    assert_eq!(rig.double.count(), 0, "no provider request");
+    assert_eq!(client.ledger().reserved_micros, 0);
+    assert!(client.outstanding_reservations().is_empty());
+
+    // A second refused claim is still the first attempt with no record, so it says the same.
+    let (client, _) = rig.client_with(Lease::granting(0));
+    let held = HeldBatches::default();
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    check_refused_lease(&mut port, &mut log).expect("still nothing sent");
+
+    // The retried task, with its lease granted, submits once as a first issue: nothing to look for.
+    assert!(matches!(
+        claim(&rig, &build, &mut log),
+        Ok(Ended::Done { outcome: None } | Ended::Waiting { .. })
+    ));
+    assert_eq!(rig.posts(), 1);
+    assert!(
+        rig.double
+            .requests()
+            .iter()
+            .all(|r| !(r.method == "GET" && r.path == BATCHES)),
+        "a step with no record lists nothing"
+    );
+    rig.stop();
+}
+
+#[test]
+fn defeat_run_with_the_record_before_the_key_a_refused_lease_leaves_a_record() {
+    let rig = Rig::new();
+    let (client, _) = rig.client_with(Lease::granting(0));
+    let mut port = RecordFirst {
+        client: &client,
+        runtime: &rig.port_rt,
+    };
+    let err = check_refused_lease(&mut port, &mut CrashLog::default())
+        .expect_err("the old order is detected");
+    assert!(err.contains("holds step_pending records"), "{err}");
+    assert_eq!(rig.double.count(), 0, "and yet nothing was ever sent");
+    rig.stop();
+}
+
+/// The reason is the client's own credential error, with no claim about what was sent.
+fn assert_own_error(reason: &str) {
+    assert!(reason.starts_with("credential: "), "{reason}");
+    assert!(reason.contains(LEASE_REFUSAL), "{reason}");
+    assert!(!RequestNotSent::matches(reason), "{reason}");
+}
+
+/// A single call logs no record, so no log can prove that it never sent. Even its first issue keeps the client's own
+/// error.
+#[test]
+fn a_refused_key_lease_on_a_single_call_keeps_the_clients_own_error() {
+    let rig = Rig::new();
+    let build = call_builder();
+    let lease = Lease::granting(0);
+    let (client, _) = rig.client_with(lease.clone());
+    let mut log = CrashLog::default();
+    let reason = aborted(claim_on(&rig, &client, &*build, &mut log, &start()));
+    assert_own_error(&reason);
+    assert!(log.records.iter().all(|r| pending_handle(r).is_none()));
+    assert_eq!(lease.loads(), 1);
+    assert_eq!(rig.double.count(), 0);
+    assert_eq!(client.ledger().reserved_micros, 0);
+    rig.stop();
+}
+
+/// A single call goes out, times out, and logs nothing. The next issue has no handle and its lease is refused. It
+/// must not say that nothing was sent: the provider may bill the first issue.
+#[test]
+fn a_single_call_that_timed_out_is_never_called_unsent_by_a_later_refused_lease() {
+    let rig = Rig::new();
+    rig.double
+        .with(|s| s.default_call = s.default_call.clone().delayed(Duration::from_secs(2)));
+    let build = call_builder();
+    let mut log = CrashLog::default();
+    let (slow, _) = rig.client_timed(Lease::granting(1), Duration::from_millis(200));
+    let first = aborted(claim_on(&rig, &slow, &*build, &mut log, &start()));
+    assert!(first.contains("timed out"), "{first}");
+    let sent = rig.double.count();
+    assert!(sent > 0, "the first issue went out");
+    assert!(log.records.iter().all(|r| pending_handle(r).is_none()));
+
+    let (client, _) = rig.client_with(Lease::granting(0));
+    let second = aborted(claim_on(&rig, &client, &*build, &mut log, &start()));
+    assert_own_error(&second);
+    assert_eq!(rig.double.count(), sent, "the refused issue sent nothing");
+    rig.stop();
+}
+
+/// A retry reissues the step under the next attempt number, with no handle. The earlier attempt sent its batch, so a
+/// refused lease on the new attempt must not say that nothing was sent.
+#[test]
+fn a_new_attempt_after_a_sent_batch_is_never_called_unsent() {
+    let rig = Rig::new();
+    let build = builder();
+    let mut log = CrashLog::default();
+    let retry = Start {
+        strategies: BTreeMap::from([("i1".to_string(), Strategy::Retry { max_attempts: 2 })]),
+        ..start()
+    };
+    let (good, _) = rig.client();
+    let waiting = claim_on(&rig, &good, &*build, &mut log, &retry).expect("submitted");
+    assert!(matches!(waiting, Ended::Waiting { .. }), "{waiting:?}");
+    // The provider no longer holds the batch: the next poll is answered 404, attempt 1 fails, and the step is retried.
+    rig.double.with(|s| s.batches.clear());
+    // One grant, for that poll. The new attempt's load is refused.
+    let lease = Lease::granting(1);
+    let (client, _) = rig.client_with(lease.clone());
+    let reason = aborted(claim_on(&rig, &client, &*build, &mut log, &retry));
+    assert_own_error(&reason);
+    assert_eq!(lease.loads(), 2);
+    assert!(
+        log.records.iter().any(|r| matches!(
+            &r.entry,
+            Entry::Command(Command::RunStep { key }) if key.attempt == 2
+        )),
+        "the refused issue was attempt 2"
+    );
+    assert_eq!(rig.posts(), 1, "attempt 1 sent one batch");
+    rig.stop();
+}
+
+/// A caller that keeps no log records no send, so a refused lease never says that nothing was sent.
+#[test]
+fn a_batch_with_no_log_is_never_called_unsent() {
+    let rig = Rig::new();
+    let build = builder();
+    let (good, _) = rig.client();
+    let held = HeldBatches::default();
+    let mut port = InferencePromptPort::new(&good, &*build, &rig.port_rt, &held);
+    pending(ask(&mut port, "i1", "a,b", None)).expect("sent, with no record kept");
+
+    let (client, _) = rig.client_with(Lease::granting(0));
+    let held = HeldBatches::default();
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    assert_own_error(&abort_reason(ask(&mut port, "i1", "a,b", None)));
+    assert_eq!(rig.posts(), 1);
+    rig.stop();
+}
+
+/// The key is loaded before the record is logged, and the send uses that key: one load for the submission.
+#[test]
+fn the_key_is_loaded_once_and_before_the_sending_record() {
+    let rig = Rig::new();
+    let lease = Lease::granting(1);
+    let (client, _) = rig.client_with(lease.clone());
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let at_record = RefCell::new(None);
+    let hook = |_: &str| {
+        *at_record.borrow_mut() = Some((lease.loads(), rig.double.count()));
+        Ok(())
+    };
+    pending(ask_logged(&mut port, "i1", "a,b", None, Some(&hook))).expect("submitted");
+    assert_eq!(
+        *at_record.borrow(),
+        Some((1, 0)),
+        "at the record: one load, nothing sent"
+    );
+    assert_eq!(lease.loads(), 1, "the send loads no second key");
+    assert_eq!(rig.posts(), 1);
+    rig.stop();
+}
+
+fn abort_reason(reply: PortReply) -> String {
+    match reply {
+        PortReply::Aborted { reason } => reason,
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+}
+
+/// A reissue with a logged handle may follow a send, so a refused lease there is never the not-sent error.
+#[test]
+fn a_reissue_with_a_logged_handle_never_claims_nothing_was_sent() {
+    let rig = Rig::new();
+    let (build, calls) = (builder(), call_builder());
+    // A batch the first claim submitted, for the resume case.
+    let (good, _) = rig.client();
+    let held = HeldBatches::default();
+    let mut port = InferencePromptPort::new(&good, &*build, &rig.port_rt, &held);
+    let batch = pending(ask(&mut port, "i1", "a,b", None)).unwrap();
+    // A sending record whose time is past every batch, so the lookup finds no candidate and goes on to submit.
+    let looking = sending_i1(now_secs() + 3_600);
+
+    let cases: [(&str, &RequestBuilder, &str, usize); 4] = [
+        ("a lookup that cannot list", &*build, &looking, 0),
+        ("a lookup that cannot submit", &*build, &looking, 1),
+        ("a resumed batch", &*build, &batch, 0),
+        ("a step the builder now makes a call", &*calls, &looking, 0),
+    ];
+    for (name, build, handle, grants) in cases {
+        let lease = Lease::granting(grants);
+        let (client, _) = rig.client_with(lease.clone());
+        let held = HeldBatches::default();
+        let mut port = InferencePromptPort::new(&client, build, &rig.port_rt, &held);
+        let reason = abort_reason(ask(&mut port, "i1", "a,b", Some(handle)));
+        assert!(reason.contains(LEASE_REFUSAL), "{name}: {reason}");
+        assert!(!RequestNotSent::matches(&reason), "{name}: {reason}");
+        assert_eq!(lease.loads(), grants + 1, "{name}");
+    }
+    assert_eq!(rig.posts(), 1, "only the first claim's batch was submitted");
     rig.stop();
 }
 
@@ -805,11 +1128,13 @@ const ONE_STEP: &str = "name: one\nsteps:\n  - id: i1\n    prompt: a,b,c\n";
 
 /// An event log shared by every driver built over it, as the product's Postgres is. `crash_at_batch` refuses the
 /// append of a batch handle's `StepPending`, which is the host dying after the submit and before that append.
-/// `skip_sending` acknowledges a sending record and keeps nothing (the defeat run).
+/// `crash_after_sending` stores a sending record and then fails the append, which is the host dying after the record
+/// and before the send. `skip_sending` acknowledges a sending record and keeps nothing (the defeat run).
 #[derive(Default)]
 struct CrashLog {
     records: Vec<LogRecord>,
     crash_at_batch: bool,
+    crash_after_sending: bool,
     skip_sending: bool,
 }
 
@@ -840,7 +1165,16 @@ impl LogStore for CrashLog {
             }
             let mut record = record.clone();
             record.seq = self.records.len() as u64;
+            let sending = pending_handle(&record).is_some_and(|handle| {
+                matches!(
+                    PendingHandle::parse(handle),
+                    Ok(PendingHandle::Looking { .. })
+                )
+            });
             self.records.push(record);
+            if sending && self.crash_after_sending {
+                return Err("the host died after the sending record".into());
+            }
         }
         Ok(())
     }
@@ -855,13 +1189,32 @@ fn start() -> Start {
 
 /// One claim: a new client, a new port and a new driver over `log`.
 fn claim(rig: &Rig, build: &RequestBuilder, log: &mut CrashLog) -> Result<Ended, DriverError> {
-    let flow = parse_flow_yaml(ONE_STEP).expect("the fixture parses");
     let (client, _) = rig.client();
+    claim_on(rig, &client, build, log, &start())
+}
+
+/// One claim with a chosen client and start: a new port and a new driver over `log`.
+fn claim_on(
+    rig: &Rig,
+    client: &InferenceClient,
+    build: &RequestBuilder,
+    log: &mut CrashLog,
+    start: &Start,
+) -> Result<Ended, DriverError> {
+    let flow = parse_flow_yaml(ONE_STEP).expect("the fixture parses");
     let held = HeldBatches::default();
-    let mut port = InferencePromptPort::new(&client, build, &rig.port_rt, &held);
+    let mut port = InferencePromptPort::new(client, build, &rig.port_rt, &held);
     Driver::new(&flow, &mut port, None, log)
-        .run(&start())
+        .run(start)
         .map(|r| r.ended)
+}
+
+/// The reason a claim ended with when step `i1` aborted.
+fn aborted(claimed: Result<Ended, DriverError>) -> String {
+    match claimed {
+        Err(DriverError::Aborted { step, reason }) if step == "i1" => reason,
+        other => panic!("expected step i1 to abort, got {other:?}"),
+    }
 }
 
 /// The host dies after the sending record and before the batch's `StepPending`. The next claim replays the log,
@@ -906,6 +1259,40 @@ fn a_crash_between_the_sending_record_and_step_pending_submits_once() {
 #[test]
 fn defeat_run_without_the_sending_record_the_crash_submits_twice() {
     assert_eq!(crash_then_claim(true), 2);
+}
+
+/// The host dies after the sending record and before the send. The next claim holds the record, so it lists the
+/// provider's batches, finds none, and submits once.
+#[test]
+fn a_crash_between_the_sending_record_and_the_send_lists_then_submits_once() {
+    let rig = Rig::new();
+    let build = builder();
+    let mut log = CrashLog {
+        crash_after_sending: true,
+        ..CrashLog::default()
+    };
+    match claim(&rig, &build, &mut log) {
+        Err(DriverError::Log(why)) => assert!(why.contains("host died"), "{why}"),
+        other => panic!("the first claim dies at the append, got {other:?}"),
+    }
+    assert_eq!(rig.double.count(), 0, "nothing was sent");
+    assert_eq!(log.records.iter().filter_map(pending_handle).count(), 1);
+    log.crash_after_sending = false;
+    let waiting = claim(&rig, &build, &mut log).expect("the next claim runs");
+    assert!(matches!(waiting, Ended::Waiting { .. }), "{waiting:?}");
+    let first = rig.double.requests().remove(0);
+    assert_eq!(
+        (first.method.as_str(), first.path.as_str()),
+        ("GET", BATCHES),
+        "it looks before it sends"
+    );
+    assert_eq!(rig.posts(), 1);
+    assert_eq!(
+        claim(&rig, &build, &mut log).expect("the batch ends"),
+        Ended::Done { outcome: None }
+    );
+    assert_eq!(rig.posts(), 1);
+    rig.stop();
 }
 
 /// A log written before the sending record existed replays. Its looking handle has no time, so the port lists the
