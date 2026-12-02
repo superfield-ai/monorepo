@@ -28,6 +28,7 @@
 //! never runs the loop: it reconciles the unscaled services and returns. [`ProductionDeps`] is what the binary hands
 //! it. The tests hand it the stateful provider double and the stub queue API.
 
+use crate::replica_credentials::{QueueKey, QueueKeys};
 use fastenv::backend::{Backend, DeploymentId, ServiceId, ServiceSpec, SessionId};
 use fastenv::journal::Clock;
 use fastenv::reservations::Reservations;
@@ -851,8 +852,11 @@ fn scheduler_refusal(spec: &crate::deploy::Spec) -> Option<crate::deploy::Report
 }
 
 /// What the binary's scheduler process hands [`run_scaled`]: the operator's fastenv socket, recorded through
-/// [`SeenIncarnations`] under the deployment's scheduler directory, and the spec's `queue_api`.
-pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, String> {
+/// [`SeenIncarnations`] under the deployment's scheduler directory, the spec's `queue_api` and its private `keys`.
+pub fn production_deps(
+    spec: &crate::deploy::Spec,
+    keys: QueueKeys,
+) -> Result<ProductionDeps, String> {
     let seen_path = crate::native_deploy::stop_request(spec).with_file_name("incarnations.json");
     if let Some(dir) = seen_path.parent() {
         std::fs::create_dir_all(dir)
@@ -865,10 +869,15 @@ pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, Str
             seen: Arc::new(SeenIncarnations::open(&seen_path)?),
         }),
         fastenv: spec.fastenv.clone().ok_or("fastenv: section missing")?,
-        queue_api: spec
-            .queue_api
-            .clone()
-            .ok_or("a scaled service needs queue_api: checked when the spec was parsed")?,
+        queue_api: queue_api(spec)?.clone(),
+        keys,
+    })
+}
+
+/// The `queue_api` section of a spec with a scaled service.
+fn queue_api(spec: &crate::deploy::Spec) -> Result<&crate::deploy::QueueApiConn, String> {
+    spec.queue_api.as_ref().ok_or_else(|| {
+        "a scaled service needs queue_api: checked when the spec was parsed".to_owned()
     })
 }
 
@@ -878,13 +887,21 @@ pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, Str
 /// one loop per scaled service and prints each loop event, until `melt deploy stop` writes the stop request. It then
 /// drains, stops and releases every replica and exits. A stop request written before this process started belongs to
 /// an earlier run and is ignored, as the backup worker ignores it. It exits 0 when it stopped on request and ended
-/// every replica, 1 when a loop could not be wired or a replica could not be ended, and 2 when the spec was refused
-/// before any loop started.
+/// every replica, 1 when CCSD gave no usable `queue_api` key, a loop could not be wired or a replica could not be
+/// ended, and 2 when the spec was refused before any loop started.
 pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, String> {
     if let Some(r) = scheduler_refusal(spec) {
         return Ok(r);
     }
-    let deps = production_deps(spec)?;
+    // The run begins before CCSD is asked for a key, which can wait: a `melt deploy stop` from here on is this
+    // run's, and waits for it.
+    let run = begin_run(spec)?;
+    // CCSD releases each `*_ccsd` key here, once. A refusal ends the process before anything is wired.
+    let keys = match QueueKeys::take(queue_api(spec)?) {
+        Ok(keys) => keys,
+        Err(e) => return Ok(failed(e)),
+    };
+    let deps = production_deps(spec, keys)?;
     let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
         for l in event_lines(svc, r) {
             println!("{l}");
@@ -893,13 +910,29 @@ pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, St
             println!("{svc}: orphan {o:?}");
         }
     };
-    scheduler_with(spec, &deps, &observe, |_| {})
+    scheduler_with(spec, run, &deps, &observe, |_| {})
 }
 
-/// [`scheduler`] over any [`ScaleDeps`]. The binary passes [`ProductionDeps`] and no `tune`. The tests pass the
-/// provider double and the stub queue API, and shorten the reconcile timings with `tune`.
+/// One run of the scheduler process, begun before it calls out ([`begin_run`]).
+pub struct Run {
+    /// A stop request written from this moment on is this run's.
+    started: std::time::SystemTime,
+    /// `melt deploy stop` waits until this lock is free.
+    _running: std::fs::File,
+}
+
+/// Mark this process as the deployment's scheduler and note the time. It waits while a `melt deploy stop` runs.
+fn begin_run(spec: &crate::deploy::Spec) -> Result<Run, String> {
+    let started = std::time::SystemTime::now();
+    let _running = crate::native_deploy::running(spec, crate::native_deploy::SCHEDULER_LOCK)?;
+    Ok(Run { started, _running })
+}
+
+/// [`scheduler`] over any [`ScaleDeps`], in a `run` already begun. The binary passes [`ProductionDeps`] and no
+/// `tune`. The tests pass the provider double and the stub queue API, and shorten the reconcile timings with `tune`.
 pub fn scheduler_with(
     spec: &crate::deploy::Spec,
+    run: Run,
     deps: &dyn ScaleDeps,
     observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
     tune: impl Fn(&mut WireConfig),
@@ -908,9 +941,6 @@ pub fn scheduler_with(
         return Ok(r);
     }
     let stop_file = crate::native_deploy::stop_request(spec);
-    let started = std::time::SystemTime::now();
-    // `melt deploy stop` waits until this lock is free.
-    let _running = crate::native_deploy::running(spec, crate::native_deploy::SCHEDULER_LOCK)?;
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let retire_replicas = AtomicBool::new(false);
@@ -919,17 +949,22 @@ pub fn scheduler_with(
     let end = !tests::TEST_KEEP_REPLICAS.with(|d| d.get());
     #[cfg(not(test))]
     let end = true;
+    let heed = || {
+        let asked = std::fs::metadata(&stop_file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= run.started);
+        if asked {
+            // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
+            retire_replicas.store(end, Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+        }
+    };
+    // A request written before now, such as during the key release, is heeded before any loop runs.
+    heed();
     let out = std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
-                let asked = std::fs::metadata(&stop_file)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t >= started);
-                if asked {
-                    // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
-                    retire_replicas.store(end, Ordering::SeqCst);
-                    stop.store(true, Ordering::SeqCst);
-                }
+                heed();
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
@@ -944,11 +979,16 @@ pub fn scheduler_with(
     });
     Ok(match out {
         Ok(lines) => crate::deploy::Report { code: 0, lines },
-        Err(e) => crate::deploy::Report {
-            code: 1,
-            lines: vec![format!("error: {e}")],
-        },
+        Err(e) => failed(e),
     })
+}
+
+/// The report of a scheduler that ends with 1.
+fn failed(why: String) -> crate::deploy::Report {
+    crate::deploy::Report {
+        code: 1,
+        lines: vec![format!("error: {why}")],
+    }
 }
 
 // ---- production wiring --------------------------------------------------------------------------------------
@@ -1225,6 +1265,8 @@ pub fn open_authority(
 pub struct ProductionDeps {
     pub backend: Arc<RecordingBackend>,
     pub queue_api: crate::deploy::QueueApiConn,
+    /// `queue_api`'s private keys, taken once when the process started.
+    pub keys: QueueKeys,
     /// The socket and token file the backend dials with.
     pub fastenv: crate::deploy::FastenvConn,
 }
@@ -1268,8 +1310,12 @@ impl ScaleDeps for ProductionDeps {
         let read = |p: &std::path::Path| {
             std::fs::read(p).map_err(|e| format!("queue_api: cannot read {}: {e}", p.display()))
         };
-        let identity = melt_quic::Identity::from_pem(&read(&q.cert_file)?, &read(&q.key_file)?)
-            .map_err(|e| format!("queue_api: controller identity: {e}"))?;
+        let cert = read(&q.cert_file)?;
+        let identity = match &self.keys.controller {
+            QueueKey::File(p) => melt_quic::Identity::from_pem(&cert, &read(p)?),
+            QueueKey::Released(pem) => melt_quic::Identity::from_pem(&cert, pem.as_bytes()),
+        }
+        .map_err(|e| format!("queue_api: controller identity: {e}"))?;
         let trust = melt_quic::Trust::from_ca_pem(&read(&q.ca_file)?)
             .map_err(|e| format!("queue_api: ca_file: {e}"))?;
         QuicControllerClient::connect(
@@ -1288,7 +1334,8 @@ impl ScaleDeps for ProductionDeps {
         &self,
         cfg: &WireConfig,
     ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String> {
-        let ca = crate::replica_credentials::WorkerCa::from_files(&self.queue_api)?;
+        let ca =
+            crate::replica_credentials::WorkerCa::from_spec(&self.queue_api, &self.keys.worker_ca)?;
         let enroller = Arc::new(self.queue()?);
         let mut c = crate::replica_credentials::QueueReplicaCredentials::new(
             ca,
@@ -1359,6 +1406,7 @@ pub(crate) mod tests {
     use std::process::Command;
     use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
+    use zeroize::Zeroizing;
 
     pub(crate) struct Dir(pub PathBuf);
     impl Drop for Dir {
@@ -4361,7 +4409,8 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
-        let report = scheduler_with(&r.spec, &deps, &observe, fast).unwrap();
+        let run = begin_run(&r.spec).unwrap();
+        let report = scheduler_with(&r.spec, run, &deps, &observe, fast).unwrap();
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         assert_eq!(report.code, 0, "{:?}", report.lines);
@@ -4426,7 +4475,7 @@ pub(crate) mod tests {
                     ready.lock().unwrap().extend(t.ready.iter().cloned());
                     deps.clock.pass();
                 };
-                scheduler_with(spec, &deps, &observe, fast)
+                scheduler_with(spec, begin_run(spec)?, &deps, &observe, fast)
             });
             let until = std::time::Instant::now() + Duration::from_secs(60);
             while (ready.lock().unwrap().len() < 2 || dbl.running().len() < 2)
@@ -4653,8 +4702,9 @@ pub(crate) mod tests {
                 c.scale.drain_grace_ms = 60_000;
             }
         };
-        let run = production_deps(&spec)
-            .and_then(|deps| scheduler_with(&spec, &deps, &|_, _, _| {}, tune));
+        let run = QueueKeys::take(queue_api(&spec).unwrap())
+            .and_then(|keys| production_deps(&spec, keys))
+            .and_then(|deps| scheduler_with(&spec, begin_run(&spec)?, &deps, &|_, _, _| {}, tune));
         let code = match run {
             Ok(r) => {
                 if let Some(path) = &report {
@@ -5015,6 +5065,645 @@ pub(crate) mod tests {
             false,
             Duration::from_secs(6)
         ));
+    }
+
+    // ---- the queue API keys come from CCSD (feature melt-scheduler-queue-api-keys-from-ccsd) --------------------
+    //
+    // Evidence class: ADVISORY (fixture). The scheduler is its own process, `melt deploy scheduler <spec.yaml>`
+    // ([`child_melt`]), with its production wiring. It asks the real `ccsd` for both private keys over its socket. The
+    // provider is the double, the queue API the stub. Both keys are made in this process's memory, reach CCSD over its
+    // socket, and are written to no file by these tests.
+
+    const CONTROLLER_KEY_PATH: &str = "/melt/queue/controller-key";
+    const WORKER_CA_KEY_PATH: &str = "/melt/queue/worker-ca-key";
+
+    /// A certificate authority made in memory: its certificate, its key, and what signs under it.
+    fn memory_ca(
+        name: &str,
+    ) -> (
+        String,
+        Zeroizing<String>,
+        rcgen::Issuer<'static, rcgen::KeyPair>,
+    ) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyUsagePurpose};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.distinguished_name.push(DnType::CommonName, name);
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let cert = p.self_signed(&key).unwrap().pem();
+        let pem = Zeroizing::new(key.serialize_pem());
+        (cert, pem, rcgen::Issuer::new(p, key))
+    }
+
+    /// A certificate and key `issuer` signs, in memory.
+    fn memory_leaf(
+        issuer: &rcgen::Issuer<'static, rcgen::KeyPair>,
+        name: &str,
+        usage: rcgen::ExtendedKeyUsagePurpose,
+    ) -> (String, Zeroizing<String>) {
+        use rcgen::{CertificateParams, DnType};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        p.distinguished_name.push(DnType::CommonName, name);
+        p.extended_key_usages = vec![usage];
+        let cert = p.signed_by(&key, issuer).unwrap().pem();
+        (cert, Zeroizing::new(key.serialize_pem()))
+    }
+
+    /// The byte strings a copy of the private key `pem` would show: the PEM whole, its base64 body in one piece, each
+    /// of the two body lines that hold the private scalar, and the DER bytes, each line and the DER also as the list of
+    /// numbers a byte slice prints.
+    fn key_needles(pem: &str) -> Vec<Vec<u8>> {
+        use base64::Engine as _;
+        let body: Vec<&str> = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        assert!(body.len() >= 2 && body[0].len() == 64 && body[1].len() == 64);
+        let joined = body.concat();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(&joined)
+            .unwrap();
+        // A parser error that quotes bytes writes them as a list of numbers.
+        let numbers = |bytes: &[u8]| {
+            let list = format!("{bytes:?}");
+            list.as_bytes()[1..list.len() - 1].to_vec()
+        };
+        vec![
+            pem.as_bytes().to_vec(),
+            joined.into_bytes(),
+            body[0].as_bytes().to_vec(),
+            body[1].as_bytes().to_vec(),
+            numbers(body[0].as_bytes()),
+            numbers(body[1].as_bytes()),
+            numbers(&der),
+            der,
+        ]
+    }
+
+    fn holds(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Every regular file under `dir` with its bytes. A file that cannot be read fails the test, unless a running
+    /// scheduler renamed or removed it since it was listed.
+    fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let gone = |path: &Path, e: std::io::Error| {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{}: {e}",
+                path.display()
+            );
+        };
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => out.extend(files_under(&path)),
+                Ok(m) if m.is_file() => match std::fs::read(&path) {
+                    Ok(bytes) => out.push((path, bytes)),
+                    Err(e) => gone(&path, e),
+                },
+                Ok(_) => {}
+                Err(e) => gone(&path, e),
+            }
+        }
+        out
+    }
+
+    /// A test directory with a stub queue API, the provider double on the socket the spec names, and the real `ccsd`
+    /// on a scratch store holding both private keys. Its policy releases only the paths in `released` to this UID.
+    /// Only certificates, which are public, are written beside them.
+    struct CcsdKeys {
+        dir: Dir,
+        ccsd: std::process::Child,
+        stb: Stub,
+        dbl: Dbl,
+        controller_key: Zeroizing<String>,
+        worker_ca_key: Zeroizing<String>,
+    }
+
+    impl Drop for CcsdKeys {
+        fn drop(&mut self) {
+            let _ = self.ccsd.kill();
+            let _ = self.ccsd.wait();
+        }
+    }
+
+    impl CcsdKeys {
+        fn new(tag: &str, released: &[&str]) -> CcsdKeys {
+            use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
+            use std::os::unix::fs::MetadataExt as _;
+            let me = std::fs::metadata("/proc/self").unwrap().uid();
+            let dir = tmp(&format!("mqk-{tag}"));
+            let d = dir.0.clone();
+            std::fs::create_dir_all(d.join("melt")).unwrap();
+            std::fs::create_dir_all(d.join("lease")).unwrap();
+            std::fs::write(d.join("fastenv.token"), "job-token\n").unwrap();
+
+            let (ca, _, issuer) = memory_ca("queue-ca");
+            let (worker_ca, worker_ca_key, _) = memory_ca("worker-ca");
+            let (server, server_key) = memory_leaf(&issuer, "server", ServerAuth);
+            let (controller, controller_key) = memory_leaf(&issuer, "controller", ClientAuth);
+            std::fs::write(d.join("ca.pem"), &ca).unwrap();
+            std::fs::write(d.join("worker-ca.pem"), worker_ca).unwrap();
+            std::fs::write(d.join("controller.pem"), &controller).unwrap();
+            let identity = |cert: &str, key: &str| {
+                Identity::from_pem(cert.as_bytes(), key.as_bytes()).unwrap()
+            };
+            let pki = Pki {
+                dir: Dir(d.join("pki")),
+                ca: ca.into_bytes(),
+            };
+            let stb = stub(
+                &pki,
+                &identity(&controller, &controller_key),
+                &identity(&server, &server_key),
+            );
+            let dbl = Dbl::default();
+            dbl.register_volume("render-lease", &d.join("lease"));
+            melt_runtime::native_job_fixture::serve(&d.join("fastenv.sock"), Arc::new(dbl.clone()))
+                .unwrap();
+
+            let programs = crate::dev_ccsd::tests::ccsd_bins();
+            let socket = d.join("ccsd.sock");
+            let log = std::fs::File::create(d.join("ccsd.log")).unwrap();
+            let ccsd = Command::new(programs.join("ccsd"))
+                .arg("--socket")
+                .arg(&socket)
+                .args(["--allow-uid", &me.to_string(), "--admin", &me.to_string()])
+                .arg("--store")
+                .arg(d.join("ccsd-store"))
+                .arg("--create-store")
+                .stdin(std::process::Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap();
+            let fx = CcsdKeys {
+                dir,
+                ccsd,
+                stb,
+                dbl,
+                controller_key,
+                worker_ca_key,
+            };
+            let mut log = String::new();
+            assert!(
+                eventually(Duration::from_secs(30), || {
+                    log = std::fs::read_to_string(d.join("ccsd.log")).unwrap();
+                    log.contains("ccsd: listening on ")
+                }),
+                "ccsd did not listen: {log}"
+            );
+            let store_id = log
+                .lines()
+                .find(|l| l.contains("created store "))
+                .and_then(|l| l.split_whitespace().next_back())
+                .unwrap_or_else(|| panic!("ccsd printed no store id: {log}"));
+            let rules: Vec<Value> = released
+                .iter()
+                .enumerate()
+                .map(|(n, path)| {
+                    json!({"id": format!("queue-key-{n}"), "kind": "allow", "actions": ["release"],
+                           "uids": [me], "paths": [path], "tiers": [0],
+                           "delivery_modes": ["socket-release"]})
+                })
+                .collect();
+            let policy = json!({"mode": "development", "store_id": store_id, "policy_epoch": 1,
+                                "roster_epoch": 1, "rules": rules});
+            std::fs::write(d.join("policy.json"), policy.to_string()).unwrap();
+            let applied = Command::new(programs.join("ccsd-ctl"))
+                .arg("--socket")
+                .arg(&socket)
+                .args(["policy", "apply"])
+                .arg(d.join("policy.json"))
+                .output()
+                .unwrap();
+            assert!(applied.status.success(), "{applied:?}");
+            fx.client().vault_init().unwrap();
+            fx.store(CONTROLLER_KEY_PATH, &fx.controller_key);
+            fx.store(WORKER_CA_KEY_PATH, &fx.worker_ca_key);
+            fx
+        }
+
+        fn client(&self) -> melt_cred::ccsd::CcsdClient {
+            melt_cred::ccsd::CcsdClient::connect(
+                &self.dir.0.join("ccsd.sock"),
+                Duration::from_secs(10),
+            )
+            .unwrap()
+        }
+
+        /// The administrator stores `secret` at `path` for this UID.
+        fn store(&self, path: &str, secret: &str) {
+            use std::os::unix::fs::MetadataExt as _;
+            let me = std::fs::metadata("/proc/self").unwrap().uid();
+            self.client()
+                .secret_store(me, path, secret.as_bytes())
+                .unwrap();
+        }
+
+        /// Write a spec of one scaled service whose `queue_api` takes both keys from the CCSD at `ccsd_socket`, and
+        /// start `melt deploy scheduler` for it.
+        fn scheduler(&self, ccsd_socket: &Path) -> (Process, crate::deploy::Spec) {
+            let d = self.dir.0.display().to_string();
+            let text = format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: scaled}}\nqueue_api: {{address: '{addr}', server_name: localhost, tenant: tenant_a, ca_file: {d}/ca.pem, cert_file: {d}/controller.pem, worker_ca_file: {d}/worker-ca.pem, ccsd_socket: {sock}, key_ccsd: {CONTROLLER_KEY_PATH}, worker_ca_key_ccsd: {WORKER_CA_KEY_PATH}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{h}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    scale: {{min: 1, max: 1}}\n    lease_volume: {{volume: render-lease, volume_dir: {d}/lease, path: /run/melt-lease}}\n",
+                addr = self.stb.server.local_addr(),
+                sock = ccsd_socket.display(),
+                h = "a".repeat(64),
+            );
+            let path = self.dir.0.join("spec.yaml");
+            std::fs::write(&path, &text).unwrap();
+            let spec = crate::deploy::Spec::parse(&text).unwrap();
+            let words = format!("scheduler {}", path.display());
+            (Process::melt_deploy(&words), spec)
+        }
+
+        /// How many releases of `path` CCSD's journal records, refused ones included.
+        fn releases(&self, path: &str) -> usize {
+            use ccsd_core::audit::{Action, AuditRecord};
+            let digest = ccsd_core::runtime::secret_name_digest(path);
+            let mut found = 0;
+            let journal = self.dir.0.join("ccsd-store/journal.log");
+            ccsd_core::journal::replay_readonly(&journal, |_, signed| {
+                if let Some(signed) = signed {
+                    let r = AuditRecord::decode(&signed.bytes).unwrap();
+                    found +=
+                        usize::from(r.action == Action::SecretRelease as u8 && r.detail == digest);
+                }
+                Ok(())
+            })
+            .unwrap();
+            found
+        }
+
+        /// Neither key is in `bytes`.
+        fn assert_no_key(&self, what: &str, bytes: &[u8]) {
+            for (name, key) in [
+                ("controller", &self.controller_key),
+                ("worker CA", &self.worker_ca_key),
+            ] {
+                for needle in key_needles(key) {
+                    assert!(!holds(bytes, &needle), "the {name} key is in {what}");
+                }
+            }
+        }
+
+        /// No file under the test's directory, the runtime root and CCSD's store in it, holds either key. The scan
+        /// is shown to read those files and to find a body line of a certificate that is there.
+        fn assert_no_file_holds_a_key(&self) {
+            let d = &self.dir.0;
+            let files = files_under(d);
+            for (path, bytes) in &files {
+                self.assert_no_key(&path.display().to_string(), bytes);
+            }
+            let cert = std::fs::read_to_string(d.join("controller.pem")).unwrap();
+            let line = cert.lines().nth(1).unwrap().as_bytes();
+            assert!(files
+                .iter()
+                .any(|(p, b)| p.ends_with("controller.pem") && holds(b, line)));
+            for under in ["spec.yaml", "ccsd.log"] {
+                assert!(files.iter().any(|(p, _)| p == &d.join(under)), "{under}");
+            }
+            assert!(
+                files
+                    .iter()
+                    .any(|(p, _)| p.starts_with(d.join("ccsd-store"))),
+                "CCSD's store was not scanned"
+            );
+        }
+    }
+
+    fn eventually(limit: Duration, mut what: impl FnMut() -> bool) -> bool {
+        let until = std::time::Instant::now() + limit;
+        while !what() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A `melt deploy` process: this binary re-executed as [`child_melt`], with its standard output and error kept in
+    /// memory. It is killed on drop.
+    struct Process {
+        child: std::process::Child,
+        out: Arc<Mutex<String>>,
+        readers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Process {
+        fn melt_deploy(words: &str) -> Process {
+            use std::io::BufRead as _;
+            use std::process::Stdio;
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &child_melt_name(), "--nocapture"])
+                .env("CHILD_MELT_ARGS", words)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let out = Arc::new(Mutex::new(String::new()));
+            let pipes: [Box<dyn std::io::Read + Send>; 2] = [
+                Box::new(child.stdout.take().unwrap()),
+                Box::new(child.stderr.take().unwrap()),
+            ];
+            let readers = pipes
+                .into_iter()
+                .map(|pipe| {
+                    let out = Arc::clone(&out);
+                    std::thread::spawn(move || {
+                        for line in std::io::BufReader::new(pipe).lines() {
+                            let mut out = out.lock().unwrap();
+                            out.push_str(&line.unwrap());
+                            out.push('\n');
+                        }
+                    })
+                })
+                .collect();
+            Process {
+                child,
+                out,
+                readers,
+            }
+        }
+
+        fn output(&self) -> String {
+            self.out.lock().unwrap().clone()
+        }
+
+        fn exited(&mut self) -> bool {
+            self.child.try_wait().unwrap().is_some()
+        }
+
+        /// The exit code and the whole output. A process still running after `limit` is killed: no exit code.
+        fn finish(mut self, limit: Duration) -> (Option<i32>, String) {
+            if !eventually(limit, || self.exited()) {
+                let _ = self.child.kill();
+            }
+            let code = self.child.wait().unwrap().code();
+            for r in self.readers.drain(..) {
+                r.join().unwrap();
+            }
+            (code, self.output())
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn the_scheduler_takes_its_queue_api_keys_from_ccsd_and_reads_no_key_file() {
+        use melt_cred::socket::LeaseClient;
+        let fx = CcsdKeys::new("keys", &[CONTROLLER_KEY_PATH, WORKER_CA_KEY_PATH]);
+        let d = fx.dir.0.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&fx.stb.state),
+            fx.dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&done),
+        );
+        let (mut process, spec) = fx.scheduler(&d.join("ccsd.sock"));
+        // A running replica was enrolled and its lease socket served before its activation.
+        let started = eventually(Duration::from_secs(60), || {
+            process.exited()
+                || (process.output().lines().any(|l| l == READY_LINE)
+                    && fx.dbl.running().len() == 1)
+        });
+        assert!(
+            started && !process.exited(),
+            "no replica of a ready scheduler: {}",
+            process.output()
+        );
+        let pid = process.child.id();
+        for file in ["cmdline", "environ"] {
+            let bytes = std::fs::read(format!("/proc/{pid}/{file}")).unwrap();
+            assert!(!bytes.is_empty(), "{file}");
+            fx.assert_no_key(&format!("the scheduler's {file}"), &bytes);
+        }
+
+        // This test is the replica's process, so its lease socket answers it.
+        let (worker_id, incarnation) = fx.dbl.running().remove(0);
+        fx.dbl.set_root_pid(&incarnation, std::process::id());
+        let env = fx.dbl.env_of(&incarnation);
+        fx.assert_no_key("the replica's environment", format!("{env:?}").as_bytes());
+        let mut lease =
+            LeaseClient::connect(Path::new(&env[crate::replica_credentials::ENV_CRED_SOCKET]))
+                .unwrap();
+        let granted = lease
+            .issue(
+                crate::replica_credentials::CRED_SCOPE,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        let bundle: Value =
+            serde_json::from_slice(lease.read(&granted.id).unwrap().expose()).unwrap();
+        fx.assert_no_key("the replica's bundle", bundle.to_string().as_bytes());
+        let cert = bundle["cert_pem"].as_str().unwrap();
+        // The worker CA signed it: `openssl` checks the signature, and refuses it under the other authority.
+        std::fs::write(d.join("replica.pem"), cert).unwrap();
+        let verify = ["verify", "-purpose", "sslclient", "-CAfile"];
+        openssl(
+            &d,
+            &[&verify[..], &["worker-ca.pem", "replica.pem"][..]].concat(),
+        );
+        let other = Command::new("openssl")
+            .args(verify)
+            .args(["ca.pem", "replica.pem"])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        assert!(!other.status.success(), "{other:?}");
+        // And it is the certificate the one enrollment names. The enrollment came from the controller whose key CCSD
+        // released: the stub refuses every other caller.
+        let fingerprint = Identity::from_pem(
+            cert.as_bytes(),
+            bundle["key_pem"].as_str().unwrap().as_bytes(),
+        )
+        .unwrap()
+        .fingerprint();
+        {
+            let g = fx.stb.state.lock().unwrap();
+            assert_eq!(g.enrolled.len(), 1, "{:?}", g.enrolled);
+            assert_eq!(g.enrolled[&fingerprint]["worker_id"], worker_id.as_str());
+            assert_eq!(
+                g.enrolled[&fingerprint]["incarnation"],
+                incarnation.as_str()
+            );
+        }
+        lease.revoke(&granted.id).unwrap();
+
+        // The files are scanned while the replica runs, and again once the scheduler has ended.
+        assert!(files_under(&d.join("melt"))
+            .iter()
+            .any(|(p, b)| p.ends_with("lease-audit.jsonl") && !b.is_empty()));
+        fx.assert_no_file_holds_a_key();
+        assert_eq!(fx.dbl.running().len(), 1);
+
+        ask_to_stop(&spec);
+        let (code, out) = process.finish(Duration::from_secs(90));
+        done.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        assert_eq!(code, Some(0), "{out}");
+        assert!(
+            out.contains("render: every replica is stopped and released"),
+            "{out}"
+        );
+        fx.assert_no_key("the scheduler's output", out.as_bytes());
+        let audit = files_under(&d.join("melt"))
+            .into_iter()
+            .find(|(p, _)| p.ends_with("lease-audit.jsonl"))
+            .expect("the lease audit file is under the runtime root");
+        assert!(!audit.1.is_empty());
+        fx.assert_no_file_holds_a_key();
+        // The scheduler opened the queue connection more than once, and CCSD released each key to it once.
+        for path in [CONTROLLER_KEY_PATH, WORKER_CA_KEY_PATH] {
+            assert_eq!(fx.releases(path), 1, "{path}");
+        }
+    }
+
+    /// A `melt deploy stop` asked while CCSD has not answered for a key waits for this scheduler, which heeds it and
+    /// starts no replica. A scheduler that asks for its keys before it takes its lock lets that stop return, then
+    /// reads the request as an earlier run's and keeps its replicas.
+    #[test]
+    fn a_stop_asked_during_the_key_release_waits_for_the_scheduler_and_starts_no_replica() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let fx = CcsdKeys::new("held", &[CONTROLLER_KEY_PATH, WORKER_CA_KEY_PATH]);
+        // CCSD behind a socket that passes nothing on until the test opens it.
+        let held = fx.dir.0.join("held.sock");
+        let listener = UnixListener::bind(&held).unwrap();
+        let (called, call) = std::sync::mpsc::channel();
+        let open = Arc::new(AtomicBool::new(false));
+        let (opened, daemon) = (Arc::clone(&open), fx.dir.0.join("ccsd.sock"));
+        std::thread::spawn(move || {
+            for caller in listener.incoming() {
+                let caller = caller.unwrap();
+                let _ = called.send(());
+                eventually(Duration::from_secs(30), || opened.load(Ordering::SeqCst));
+                let to = UnixStream::connect(&daemon).unwrap();
+                let back = (to.try_clone().unwrap(), caller.try_clone().unwrap());
+                for (mut from, mut to) in [(caller, to), back] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Write);
+                    });
+                }
+            }
+        });
+        let (process, spec) = fx.scheduler(&held);
+        call.recv_timeout(Duration::from_secs(30))
+            .expect("the scheduler asks CCSD for a key");
+        // A file's time is a few milliseconds coarse, so the request is made clearly after the run began.
+        std::thread::sleep(Duration::from_millis(200));
+        let asked = spec.clone();
+        let stop = std::thread::spawn(move || crate::native_deploy::stop(&asked).unwrap());
+        let returned = eventually(Duration::from_secs(2), || stop.is_finished());
+        open.store(true, Ordering::SeqCst);
+        let (code, out) = process.finish(Duration::from_secs(60));
+        let stopped = stop.join().unwrap();
+        assert!(
+            !returned,
+            "the stop returned while the scheduler still waited for CCSD: {:?}\n{out}",
+            stopped.lines
+        );
+        assert_eq!(code, Some(0), "{out}");
+        assert_eq!(stopped.code, 0, "{:?}", stopped.lines);
+        assert!(!out.contains("render: started"), "{out}");
+        assert!(fx.stb.state.lock().unwrap().enrolled.is_empty());
+        assert!(fx.dbl.running().is_empty(), "{:?}", fx.dbl.running());
+        fx.assert_no_key("the scheduler's output", out.as_bytes());
+        fx.assert_no_file_holds_a_key();
+    }
+
+    #[test]
+    fn defeat_run_without_the_worker_ca_release_rule_the_scheduler_refuses_that_key_by_name() {
+        let fx = CcsdKeys::new("norule", &[CONTROLLER_KEY_PATH]);
+        let (process, _) = fx.scheduler(&fx.dir.0.join("ccsd.sock"));
+        let (code, out) = process.finish(Duration::from_secs(60));
+        assert_eq!(code, Some(1), "{out}");
+        assert!(
+            out.contains(&format!(
+                "queue_api.worker_ca_key_ccsd: ccsd {WORKER_CA_KEY_PATH}: unauthorized peer"
+            )),
+            "{out}"
+        );
+        assert!(!out.contains(READY_LINE), "{out}");
+        assert!(fx.stb.state.lock().unwrap().calls.is_empty());
+        assert!(fx.dbl.running().is_empty(), "{:?}", fx.dbl.running());
+        fx.assert_no_key("the refusal", out.as_bytes());
+        fx.assert_no_file_holds_a_key();
+    }
+
+    /// A secret that is no usable private key is refused by the exact line, so no byte of it follows. The two chosen
+    /// shapes make the PEM parsers quote the key in their own errors: the controller's on one line, and the worker
+    /// CA's with a blank line after its first body line. A CCSD that never answers is refused too.
+    #[test]
+    fn a_queue_api_key_ccsd_cannot_give_is_refused_by_field_name_with_no_key_byte() {
+        let fx = CcsdKeys::new("badkey", &[CONTROLLER_KEY_PATH, WORKER_CA_KEY_PATH]);
+        let refused = |socket: &Path, want: &str| {
+            let (process, _) = fx.scheduler(socket);
+            let (code, out) = process.finish(Duration::from_secs(60));
+            assert_eq!(code, Some(1), "{want}: {out}");
+            assert!(out.lines().any(|l| l.starts_with(want)), "{want}: {out}");
+            assert!(!out.contains(READY_LINE), "{out}");
+            fx.assert_no_key("the refusal", out.as_bytes());
+            out
+        };
+        let no_key = "the secret is not a usable PEM private key";
+        let one_line = fx.controller_key.lines().collect::<Vec<_>>().join(" ");
+        let mut split: Vec<&str> = fx.worker_ca_key.lines().collect();
+        split.insert(2, "");
+        let split = split.join("\n");
+        // The parser the worker CA's key goes to does quote the line in its own error.
+        let quoted = rcgen::KeyPair::from_pem(&split).unwrap_err().to_string();
+        assert!(
+            quoted.contains(fx.worker_ca_key.lines().nth(1).unwrap()),
+            "the parser no longer quotes the key, so pick another shape"
+        );
+        let garbage = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        for (path, field, good, bad) in [
+            (
+                CONTROLLER_KEY_PATH,
+                "key_ccsd",
+                &fx.controller_key,
+                [one_line.as_str(), garbage],
+            ),
+            (
+                WORKER_CA_KEY_PATH,
+                "worker_ca_key_ccsd",
+                &fx.worker_ca_key,
+                [split.as_str(), garbage],
+            ),
+        ] {
+            for secret in bad {
+                fx.store(path, secret);
+                let want = format!("error: queue_api.{field}: ccsd {path}: {no_key}");
+                let out = refused(&fx.dir.0.join("ccsd.sock"), &want);
+                assert!(out.lines().any(|l| l == want), "{out}");
+            }
+            fx.store(path, good);
+        }
+
+        let silent = fx.dir.0.join("silent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&silent).unwrap();
+        refused(
+            &silent,
+            &format!("error: queue_api.key_ccsd: ccsd {CONTROLLER_KEY_PATH}: ccsd socket: "),
+        );
+        assert!(fx.stb.state.lock().unwrap().calls.is_empty());
+        assert!(fx.dbl.running().is_empty(), "{:?}", fx.dbl.running());
+        fx.assert_no_file_holds_a_key();
     }
 
     // ---- the runbook kinds run verify-postflight after `melt deploy` of a scaled spec ---------------------------

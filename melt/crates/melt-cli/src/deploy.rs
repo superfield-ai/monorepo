@@ -601,12 +601,24 @@ pub struct QueueApiConn {
     pub tenant: String,
     pub ca_file: PathBuf,
     pub cert_file: PathBuf,
-    pub key_file: PathBuf,
+    /// The controller's private key: `key_file` or `key_ccsd`.
+    pub key: KeySource,
     /// The certificate authority the API server trusts for client certificates, and its key. The scheduler signs
     /// one certificate per replica incarnation with it (feature `melt-deploy-scaled-worker-credentials`,
     /// `docs/design/deploy.md`, "Replica credentials"). The key stays with the scheduler. No replica sees it.
     pub worker_ca_file: PathBuf,
-    pub worker_ca_key_file: PathBuf,
+    /// `worker_ca_key_file` or `worker_ca_key_ccsd`.
+    pub worker_ca_key: KeySource,
+}
+
+/// Where one private key of `queue_api` comes from. A spec names exactly one source for each key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// `*_file`: a host file, read when the scheduler uses the key.
+    File(PathBuf),
+    /// `*_ccsd`: the CCSD static secret `path`, which the CCSD daemon at `queue_api.ccsd_socket` releases to the
+    /// scheduler once, when it starts (ccsd ADR 0012, socket release).
+    Ccsd { socket: PathBuf, path: String },
 }
 
 /// Where the native provider's service listens, and who this client is.
@@ -1408,6 +1420,12 @@ fn parse_initial_task(
 fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
     let mut qf = Fields::new("queue_api", v)?;
     let address = qf.required("address")?;
+    let socket = qf.string("ccsd_socket")?.map(PathBuf::from);
+    if socket.as_ref().is_some_and(|p| !p.is_absolute()) {
+        return Err(
+            "queue_api: ccsd_socket must be the absolute path of the CCSD daemon's socket".into(),
+        );
+    }
     let c = QueueApiConn {
         address: address.parse().map_err(|_| {
             format!("queue_api: address {address:?} must be an IP address and port")
@@ -1416,24 +1434,57 @@ fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
         tenant: qf.required("tenant")?,
         ca_file: PathBuf::from(qf.required("ca_file")?),
         cert_file: PathBuf::from(qf.required("cert_file")?),
-        key_file: PathBuf::from(qf.required("key_file")?),
+        key: parse_key_source(&mut qf, "key_file", "key_ccsd", socket.as_deref())?,
         worker_ca_file: PathBuf::from(qf.required("worker_ca_file")?),
-        worker_ca_key_file: PathBuf::from(qf.required("worker_ca_key_file")?),
+        worker_ca_key: parse_key_source(
+            &mut qf,
+            "worker_ca_key_file",
+            "worker_ca_key_ccsd",
+            socket.as_deref(),
+        )?,
     };
     qf.done()?;
-    if ![
-        &c.ca_file,
-        &c.cert_file,
-        &c.key_file,
-        &c.worker_ca_file,
-        &c.worker_ca_key_file,
-    ]
-    .iter()
-    .all(|p| p.is_absolute())
+    let key_files = [&c.key, &c.worker_ca_key].map(|k| match k {
+        KeySource::File(p) => Some(p),
+        KeySource::Ccsd { .. } => None,
+    });
+    if ![&c.ca_file, &c.cert_file, &c.worker_ca_file]
+        .into_iter()
+        .chain(key_files.into_iter().flatten())
+        .all(|p| p.is_absolute())
     {
         return Err("queue_api: ca_file, cert_file, key_file, worker_ca_file and worker_ca_key_file must be absolute paths".into());
     }
     Ok(c)
+}
+
+/// The source of one `queue_api` private key: exactly one of the fields `file` and `ccsd`. A `ccsd` field needs
+/// `ccsd_socket` and names a CCSD path.
+fn parse_key_source(
+    qf: &mut Fields,
+    file: &'static str,
+    ccsd: &'static str,
+    socket: Option<&Path>,
+) -> Result<KeySource, String> {
+    match (qf.string(file)?, qf.string(ccsd)?) {
+        (Some(_), Some(_)) => Err(format!("queue_api: name {file} or {ccsd}, not both")),
+        (None, None) => Err(format!("queue_api: name {file} or {ccsd}")),
+        (Some(host), None) => Ok(KeySource::File(PathBuf::from(host))),
+        (None, Some(path)) => {
+            let socket = socket.ok_or_else(|| {
+                format!("queue_api: {ccsd} needs ccsd_socket, the absolute path of the CCSD daemon's socket")
+            })?;
+            if !path.starts_with('/') {
+                return Err(format!(
+                    "queue_api: {ccsd} must be the CCSD path of a static secret, starting with /"
+                ));
+            }
+            Ok(KeySource::Ccsd {
+                socket: socket.to_owned(),
+                path,
+            })
+        }
+    }
 }
 
 /// The `snapshot:` section. Unknown keys are refused by name.
@@ -2084,7 +2135,7 @@ impl Spec {
         }
         let scaled = services.iter().any(|w| w.native.scale.is_some());
         if scaled && queue_api.is_none() {
-            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file, worker_ca_file, worker_ca_key_file), where the scheduler reads the queue".into());
+            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file or key_ccsd, worker_ca_file, worker_ca_key_file or worker_ca_key_ccsd), where the scheduler reads the queue".into());
         }
         if !scaled && queue_api.is_some() {
             return Err("deploy spec: a queue_api section needs a service with scale".into());
@@ -4640,6 +4691,89 @@ mod tests {
         ))
         .unwrap_err();
         assert!(e.contains("a job has no native provider fields"), "{e}");
+    }
+
+    /// Feature `melt-scheduler-queue-api-keys-from-ccsd`: each private key of `queue_api` has exactly one source, a
+    /// host file or a CCSD static secret over an absolute `ccsd_socket`.
+    #[test]
+    fn a_queue_api_with_both_or_neither_key_source_is_refused_by_name() {
+        const SOCKET: &str = "ccsd_socket: /run/ccsd/core.sock";
+        const KEY: &str = "key_file: /srv/ctl.key";
+        const WCA_KEY: &str = "worker_ca_key_file: /srv/wca.key";
+        const KEY_CCSD: &str = "key_ccsd: /melt/queue/controller-key";
+        const WCA_KEY_CCSD: &str = "worker_ca_key_ccsd: /melt/queue/worker-ca-key";
+        // The spec with the controller key's fields replaced by `key`, and the worker CA key's by `wca`.
+        let parse = |key: &[&str], wca: &[&str]| {
+            let text = native_top()
+                .replace(&format!("{KEY}, "), &format!("{}@, ", key.join(", ")))
+                .replace(&format!(", {WCA_KEY}"), &format!(", {}@", wca.join(", ")))
+                // An empty list takes its separator with it.
+                .replace(", @", "")
+                .replace('@', "");
+            Spec::parse(&scaled_text(
+                &text,
+                "    profile: native-worker\n    scale: {max: 2}\n",
+            ))
+            .map(|s| s.queue_api.unwrap())
+        };
+        let refused = |key: &[&str], wca: &[&str]| parse(key, wca).unwrap_err();
+
+        assert_eq!(
+            refused(&[KEY, KEY_CCSD, SOCKET], &[WCA_KEY]),
+            "queue_api: name key_file or key_ccsd, not both"
+        );
+        assert_eq!(
+            refused(&[KEY], &[WCA_KEY, WCA_KEY_CCSD, SOCKET]),
+            "queue_api: name worker_ca_key_file or worker_ca_key_ccsd, not both"
+        );
+        assert_eq!(
+            refused(&[], &[WCA_KEY]),
+            "queue_api: name key_file or key_ccsd"
+        );
+        assert_eq!(
+            refused(&[KEY], &[]),
+            "queue_api: name worker_ca_key_file or worker_ca_key_ccsd"
+        );
+        let needs = "needs ccsd_socket, the absolute path of the CCSD daemon's socket";
+        assert_eq!(
+            refused(&[KEY_CCSD], &[WCA_KEY]),
+            format!("queue_api: key_ccsd {needs}")
+        );
+        assert_eq!(
+            refused(&[KEY], &[WCA_KEY_CCSD]),
+            format!("queue_api: worker_ca_key_ccsd {needs}")
+        );
+        let relative =
+            "queue_api: ccsd_socket must be the absolute path of the CCSD daemon's socket";
+        assert_eq!(
+            refused(&[KEY_CCSD, "ccsd_socket: core.sock"], &[WCA_KEY_CCSD]),
+            relative
+        );
+        assert_eq!(
+            refused(&["key_ccsd: melt/queue/key", SOCKET], &[WCA_KEY]),
+            "queue_api: key_ccsd must be the CCSD path of a static secret, starting with /"
+        );
+        assert_eq!(
+            refused(&[KEY, SOCKET], &["worker_ca_key_ccsd: wca"]),
+            "queue_api: worker_ca_key_ccsd must be the CCSD path of a static secret, starting with /"
+        );
+        let host = refused(&["key_file: ctl.key"], &[WCA_KEY]);
+        assert!(host.contains("must be absolute paths"), "{host}");
+
+        // The accepted forms: both keys from files, both from CCSD, and one of each.
+        let ccsd = |path: &str| KeySource::Ccsd {
+            socket: "/run/ccsd/core.sock".into(),
+            path: path.into(),
+        };
+        let q = parse(&[KEY], &[WCA_KEY]).unwrap();
+        assert_eq!(q.key, KeySource::File("/srv/ctl.key".into()));
+        assert_eq!(q.worker_ca_key, KeySource::File("/srv/wca.key".into()));
+        let q = parse(&[KEY_CCSD, SOCKET], &[WCA_KEY_CCSD]).unwrap();
+        assert_eq!(q.key, ccsd("/melt/queue/controller-key"));
+        assert_eq!(q.worker_ca_key, ccsd("/melt/queue/worker-ca-key"));
+        let q = parse(&[KEY], &[WCA_KEY_CCSD, SOCKET]).unwrap();
+        assert_eq!(q.key, KeySource::File("/srv/ctl.key".into()));
+        assert_eq!(q.worker_ca_key, ccsd("/melt/queue/worker-ca-key"));
     }
 
     #[test]

@@ -214,6 +214,7 @@ Alternatives: mount the certificate as a file through the native mapping's `file
 Reason: enrollment is the queue API's identity model, and the scheduler is the one process that knows the incarnation before the replica starts. A socket per replica keeps the key in the scheduler's memory and out of every file and environment.
 Tests: `crates/melt-runtime/tests/scheduler_launcher.rs` (ordering, removal on a failed enrollment, a failed revocation), `scheduler_wiring.rs` (the loop over the double and the stub, the real `WorkerApiServer` run, and the defeat run `defeat_run_skipping_enrollment_the_replicas_first_queue_api_call_is_refused`). Evidence is advisory: a developer host. Buy versus build: `rcgen` signs the certificates (step 5, `docs/deps.md`).
 Outstanding: no replica ran on a real fastenv server, which mounts no job path yet, so the socket inside a real job is unobserved. The API server keeps enrollments in memory.
+Superseded in part, 1 December 2026 (feature `melt-scheduler-queue-api-keys-from-ccsd`): the two worker CA files are no longer both required. `queue_api.worker_ca_key_ccsd` may replace `worker_ca_key_file`, and `key_ccsd` may replace `key_file`, so CCSD releases the key to the scheduler. `melt dev` refuses both `_ccsd` forms by name ([design/deploy.md](design/deploy.md), "Worker scaling" and "The CCSD stage of a dev run").
 
 
 ## 2026-11-05: workers export spans and logs through the queue API with `worker.telemetry`, never into the store

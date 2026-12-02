@@ -118,8 +118,22 @@ fn workloads(spec: &Spec) -> impl Iterator<Item = &Workload> {
     spec.jobs.iter().chain(&spec.services)
 }
 
-/// Every CCSD daemon socket the spec names: each `scram_verifier`, each `pg_rotation` entry, and each `ccsd_socket`
-/// of a `database` entry.
+/// Each `queue_api` private key the spec takes from CCSD: its field without the `_ccsd` suffix, and the daemon's
+/// socket.
+fn queue_keys(spec: &Spec) -> impl Iterator<Item = (&'static str, &Path)> {
+    spec.queue_api.iter().flat_map(|q| {
+        [("key", &q.key), ("worker_ca_key", &q.worker_ca_key)]
+            .into_iter()
+            .filter_map(|(name, source)| match source {
+                crate::deploy::KeySource::Ccsd { socket, .. } => Some((name, socket.as_path())),
+                crate::deploy::KeySource::File(_) => None,
+            })
+    })
+}
+
+/// Every CCSD daemon socket the spec names: each `scram_verifier`, each `pg_rotation` entry, each `ccsd_socket`
+/// of a `database` entry, and `queue_api.ccsd_socket` when a queue API key comes from CCSD. [`check`] refuses one
+/// outside the run's root, so no dev run reaches a host's CCSD, and then refuses such a key by name.
 fn sockets(spec: &Spec) -> BTreeSet<&Path> {
     let verifiers = workloads(spec)
         .filter_map(|w| w.scram_verifier.as_ref())
@@ -132,7 +146,12 @@ fn sockets(spec: &Spec) -> BTreeSet<&Path> {
                 DbCredentials::EnvLowerSecurity { ccsd_socket, .. } => ccsd_socket.as_deref(),
                 DbCredentials::Broker { .. } => None,
             });
-    verifiers.chain(rotations).chain(databases).collect()
+    let queue = queue_keys(spec).map(|(_, socket)| socket);
+    verifiers
+        .chain(rotations)
+        .chain(databases)
+        .chain(queue)
+        .collect()
 }
 
 /// The `(path, destination)` of the `scram_verifier` that names a destination: P and D of the policy.
@@ -413,6 +432,11 @@ pub fn check(
             "ccsd: the CCSD socket {} is not under the dev run's root {}",
             outside.display(),
             root.display()
+        )));
+    }
+    if let Some((key, _)) = queue_keys(spec).next() {
+        return Err(refused(format!(
+            "ccsd: queue_api.{key}_ccsd is refused in a dev run, whose new CCSD store holds no queue API key: name {key}_file"
         )));
     }
     let mut each = sockets.iter();
