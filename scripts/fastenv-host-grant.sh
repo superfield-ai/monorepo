@@ -13,6 +13,7 @@
 #
 #   bash fastenv-host-grant.sh --launcher FILE --sha256 HEX
 #       install FILE, whose sha256 is HEX. Take HEX from the build host, never from the copied directory.
+#       Check this script's own digest against the build host's too: nothing here verifies the script itself.
 #   bash fastenv-host-grant.sh --installed-sha256 HEX
 #       without sudo: exit 0 if the installed launcher's sha256 is HEX, else print it (or "none") and exit 1
 #
@@ -111,18 +112,26 @@ else
     echo "fastenv-host-grant: refused: $launcher is not a regular file" >&2
     exit 1
   fi
+  # Root must never re-open the operator's path: whoever can write it could swap the file after the checks.
+  # So copy it once into a private directory, then hash, check and install only that copy.
+  private=$(mktemp -d)
+  trap 'rm -rf -- "$private"' EXIT
+  cp -- "$launcher" "$private/fastenv-ns"
+  launcher=$private/fastenv-ns
   got=$(sha256_of "$launcher")
   if [ "$got" != "$want" ]; then
-    echo "fastenv-host-grant: refused: $launcher has sha256 $got, not the --sha256 $want" >&2
+    echo "fastenv-host-grant: refused: the file has sha256 $got, not the --sha256 $want" >&2
     exit 1
   fi
-  # The rule of scripts/build-fastenv-ns.sh: no dynamic loader (G-5). A file readelf cannot read is refused too.
-  if ! headers=$(LC_ALL=C readelf -l "$launcher" 2>&1); then
-    echo "fastenv-host-grant: refused: readelf cannot read $launcher: $headers" >&2
+  # The rule of scripts/build-fastenv-ns.sh: no dynamic loader (G-5). A file readelf cannot read is refused too,
+  # and so is one with no loadable segment, because readelf exits 0 on a truncated file.
+  if ! headers=$(LC_ALL=C readelf -l "$launcher" 2>&1) || [[ $headers == *'readelf: Error'* ]] ||
+    [[ $headers != *LOAD* ]]; then
+    echo "fastenv-host-grant: refused: readelf cannot read a loadable ELF file: $headers" >&2
     exit 1
   fi
-  if [[ $headers == *'Requesting program interpreter'* ]]; then
-    echo "fastenv-host-grant: refused: $launcher has a dynamic loader" >&2
+  if [[ $headers == *'Requesting program interpreter'* || $headers == *INTERP* ]]; then
+    echo "fastenv-host-grant: refused: the file has a dynamic loader" >&2
     exit 1
   fi
 fi

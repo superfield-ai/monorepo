@@ -11,8 +11,8 @@
 # The stubs record their arguments and never run a real command with them.
 #
 # Cases:
-#   prebuilt      — --launcher in a directory holding only the script and a static launcher installs that file,
-#                   calls no cargo, and a file name that starts with "-" is not read as an option;
+#   prebuilt      — --launcher in a directory holding only the script and a static launcher installs that file
+#                   from a private copy that is removed afterwards, calls no cargo, and a file name that starts with "-" is not read as an option;
 #   refusals      — a wrong digest, a dynamic file, a file readelf cannot read, no readelf, a missing or
 #                   non-regular file, and bad arguments all stop before any sudo call;
 #   tamper        — an installed file with another digest is removed and no profile is loaded;
@@ -57,9 +57,9 @@ installed="$tmp/installed-launcher" # what the stub sudo "installs", in place of
 sudo_log="$tmp/sudo.log"
 cargo_log="$tmp/cargo.log"
 build_log="$tmp/build.log"
-mkdir -p "$bin" "$tmp/home"
+mkdir -p "$bin" "$tmp/home" "$tmp/tmpdir"
 
-for tool in bash cat id dirname tail sha256sum readelf; do
+for tool in bash cat id dirname tail sha256sum readelf mktemp cp rm; do
   path=$(command -v "$tool") || die "$tool is not installed"
   [[ $path == /* ]] || die "$tool resolves to $path, not a file"
   ln -s "$path" "$bin/$tool"
@@ -127,8 +127,13 @@ run_script() {
   : >"$cargo_log"
   : >"$build_log"
   status=0
-  out=$(cd "$dir" && setpriv --no-new-privs env -i HOME="$tmp/home" PATH="$bin" \
+  out=$(cd "$dir" && setpriv --no-new-privs env -i HOME="$tmp/home" TMPDIR="$tmp/tmpdir" PATH="$bin" \
     FASTENV_GRANT_SELFTEST_ONLY_READ_PATH="$installed" "$bin/bash" "$script" "$@" 2>&1) || status=$?
+  # A prebuilt launcher is installed from a private copy, never from the operator's path. Name it <private>.
+  normalize_sudo_log
+}
+normalize_sudo_log() {
+  sed -i -E "s#$tmp/tmpdir/tmp\\.[A-Za-z0-9]+/fastenv-ns#<private>#g" "$sudo_log"
 }
 
 failures=0
@@ -188,8 +193,9 @@ install_calls() {
 listing=$(ls -A "$alone")
 [ "$listing" = $'fastenv-host-grant.sh\nfastenv-ns' ] || die "the empty directory holds: $listing"
 run_script "$alone" fastenv-host-grant.sh --launcher fastenv-ns --sha256 "$static_sha"
-if [ "$status" = 0 ] && [ "$(cat "$sudo_log")" = "$(install_calls fastenv-ns)" ] && [ ! -s "$cargo_log" ] &&
-  [ "${out##*$'\n'}" = "$next_line" ] && [ "$(ls -A "$alone")" = "$listing" ]; then
+if [ "$status" = 0 ] && [ "$(cat "$sudo_log")" = "$(install_calls "<private>")" ] && [ ! -s "$cargo_log" ] &&
+  [ "${out##*$'\n'}" = "$next_line" ] && [ "$(ls -A "$alone")" = "$listing" ] &&
+  [ "$(sha "$installed")" = "$static_sha" ] && [ -z "$(ls -A "$tmp/tmpdir")" ]; then
   pass "prebuilt: installs the given file from a directory with no repository, with no cargo"
 else
   fail "prebuilt: expected exit 0, the install argv, no cargo call and the next: line"
@@ -197,7 +203,7 @@ fi
 
 cp "$alone/fastenv-ns" "$files/-launcher"
 run_script "$files" "$alone/fastenv-host-grant.sh" --launcher -launcher --sha256 "$static_sha"
-if [ "$status" = 0 ] && [ "$(cat "$sudo_log")" = "$(install_calls ./-launcher)" ]; then
+if [ "$status" = 0 ] && [ "$(cat "$sudo_log")" = "$(install_calls "<private>")" ]; then
   pass "prebuilt: a file name that starts with - is passed to install as ./-launcher"
 else
   fail "prebuilt: a file name that starts with - must reach install as a path"
@@ -251,7 +257,7 @@ refused "an empty first argument" 2 "" --launcher
 run_script "$alone" fastenv-host-grant.sh --launcher fastenv-ns --sha256 "$static_sha"
 rm "$tmp/tamper"
 if [ "$status" = 1 ] &&
-  [ "$(cat "$sudo_log")" = "install -D -o root -g root -m 0755 fastenv-ns $dest"$'\n'"rm -f -- $dest" ] &&
+  [ "$(cat "$sudo_log")" = "install -D -o root -g root -m 0755 <private> $dest"$'\n'"rm -f -- $dest" ] &&
   [ ! -e "$installed" ] && [[ $out != *next:* ]]; then
   pass "tamper: an installed file with another digest is removed and no profile is loaded"
 else
