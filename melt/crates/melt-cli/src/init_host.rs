@@ -566,6 +566,12 @@ fn generate_marker(path: &str) -> String {
     format!("{}/generate-started", marker_dir(path))
 }
 
+/// The record that a run with a phrase its operator gave started on the keyring at `path`. It closes the override:
+/// such a run's phrase is known, whatever an older `--generate` run left behind.
+fn given_marker(path: &str) -> String {
+    format!("{}/given-phrase-started", marker_dir(path))
+}
+
 /// The record that a keyring has been stored at `path`. It stays when the keyring is retired.
 fn stored_marker(path: &str) -> String {
     format!("{}/keyring-stored", marker_dir(path))
@@ -622,6 +628,11 @@ fn check_no_key_is_lost(
         if !holds(&generate_marker(path))? {
             return refuse(format!(
                 "--recover-failed-generate is refused: CCSD records no --generate run on --kms-ccsd-path {path}, and the override recovers only such a run"
+            ));
+        }
+        if holds(&given_marker(path))? {
+            return refuse(format!(
+                "--recover-failed-generate is refused: CCSD records a run with a given phrase on {path}, so the roles hold passwords of a phrase its operator has. Run again with that phrase and a higher --epoch"
             ));
         }
         if holds(&stored_marker(path))? {
@@ -1092,14 +1103,18 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     // The last check before the first change.
     if let Some(path) = &cfg.kms_target {
         check_no_key_is_lost(cfg, path, &specs, &entropy)?;
-        // Recorded before any password changes: only a run that left this record can be recovered.
-        if cfg.generated_phrase {
-            make_marker(cfg, &generate_marker(path), b"1").map_err(|e| {
-                InitHostError::KmsTarget(format!(
-                    "--kms-ccsd-path {path} is refused, and no password was changed: {e}"
-                ))
-            })?;
-        }
+        // Recorded before any password changes: only a run that left the first record can be recovered, and a run
+        // that left the second ends that.
+        let started = if cfg.generated_phrase {
+            generate_marker(path)
+        } else {
+            given_marker(path)
+        };
+        make_marker(cfg, &started, b"1").map_err(|e| {
+            InitHostError::KmsTarget(format!(
+                "--kms-ccsd-path {path} is refused, and no password was changed: {e}"
+            ))
+        })?;
     }
     let per_database: BTreeMap<String, ConnectOptions> = cfg
         .admin
@@ -3588,6 +3603,34 @@ mod tests {
             Some(("/melt/kms/second".to_string(), 1))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `--generate` run that stopped before it changed anything leaves its record. A later run with a given phrase
+    /// that fails after it changed the roles closes the override: its operator has the phrase.
+    #[test]
+    fn an_older_failed_generate_does_not_open_the_override_after_a_run_with_a_given_phrase() {
+        let fx = fx_releasing();
+        let p = phrase();
+        let dir = scratch("kms-older-generate");
+        assert!(make_marker(&kms_host(&fx, &dir, 1), &generate_marker(KMS_PATH), b"1").unwrap());
+        let with = |more: &[&str]| {
+            let mut v = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "1"]);
+            v.extend(a(more));
+            v
+        };
+        before_the_keyring_store(end_the_lock_session(&fx.pg));
+        let e = cli(&with(&[]), &format!("{}\n", p.as_str())).unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert_refused_untouched(
+            &fx,
+            "the override after a failed run with a given phrase",
+            &with(&["--generate", "--recover-failed-generate"]),
+            "",
+            "records a run with a given phrase",
+        );
+        let again = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "2"]);
+        cli(&again, &format!("{}\n", p.as_str())).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=2));
     }
 
     /// A rotation needs one declared role that still holds a password the phrase derives, not every one. The server's
