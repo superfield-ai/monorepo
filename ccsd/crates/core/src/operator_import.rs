@@ -49,7 +49,7 @@
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ccsd_protocol::{read_frame, write_frame, Frame, Message, SecretBytes};
 use zeroize::Zeroizing;
@@ -293,6 +293,7 @@ pub fn call(socket: &Path, message: Message, timeout: Duration) -> Result<Messag
             socket.display()
         ))
     };
+    let (op, started) = (message.message_type(), Instant::now());
     let mut stream = UnixStream::connect(socket).map_err(|e| unreachable(e.to_string()))?;
     stream
         .set_read_timeout(Some(timeout))
@@ -308,7 +309,9 @@ pub fn call(socket: &Path, message: Message, timeout: Duration) -> Result<Messag
         },
     )
     .map_err(|e| unreachable(e.to_string()))?;
-    let frame = read_frame(&mut stream).map_err(|e| {
+    let reply = read_frame(&mut stream);
+    crate::bound_timing::record("core-client", op, started, reply.is_ok());
+    let frame = reply.map_err(|e| {
         ImportFailure::Unreachable(format!(
             "the ccsd at {} sent no reply: {e:?}",
             socket.display()

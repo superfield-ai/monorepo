@@ -39,6 +39,8 @@
 //! wire (no wire message carries them: they go through `Runtime::admit_incarnation`
 //! on B's reopened store).
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -47,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_audit::sink::{RemoteSink, StreamId};
 use ccsd_audit::verifier::{Alarm, Verifier};
@@ -211,7 +214,7 @@ impl Proc {
                 }
             });
         }
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("process did not start: {}", log.lock().unwrap());
