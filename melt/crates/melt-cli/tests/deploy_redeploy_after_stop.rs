@@ -21,6 +21,10 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+use melt_core::Redacted;
+use melt_pg::{ConnectOptions, Connection};
 
 use melt_runtime::{testreap, Digest, TIER_CAP};
 use support::*;
@@ -228,6 +232,43 @@ impl Host {
         self.adm_broker = Some(Proc::spawn(cmd, "listening on"));
     }
 
+    /// A new admin broker session, once Postgres takes a login through it. The database service's TCP health check
+    /// passes as soon as the port listens, and Postgres still refuses logins while it starts, which the broker
+    /// answers as `upstream authentication failed`. The session lasts 60 seconds, so a long wait binds a new one.
+    fn admin_broker_with_a_ready_database(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        loop {
+            self.rebind_admin_broker();
+            let bound = Instant::now();
+            while bound.elapsed() < Duration::from_secs(15) {
+                let login = Connection::connect(&ConnectOptions {
+                    host: self.adm_ep.0.display().to_string(),
+                    port: SOCKET,
+                    user: "postgres".into(),
+                    password: Redacted::new(String::new()),
+                    database: "postgres".into(),
+                    timeout: Some(Duration::from_secs(10)),
+                    statement_timeout: None,
+                });
+                match login {
+                    Ok(_) => {
+                        // The deploy gets a session with its whole life ahead of it.
+                        self.rebind_admin_broker();
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("waiting for Postgres to take a login: {e}");
+                        assert!(
+                            Instant::now() < deadline,
+                            "Postgres never took a login through the administrator's broker: {e}"
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+
     /// Writes `database.yaml`, the database-alone spec (the `initdb` job and the `postgres` service), and
     /// `full.yaml`: the same two, a job that logs in as the rotated role and a service behind it, and `pg_rotation:`.
     fn write_specs(&self) {
@@ -332,7 +373,7 @@ fn a_full_redeploy_after_stop_names_the_database_alone_step_and_that_order_succe
 
     // The order for a new host: the database alone, then the full spec.
     h.deploy_ok("database.yaml");
-    h.rebind_admin_broker();
+    h.admin_broker_with_a_ready_database();
     let first = h.deploy_ok("full.yaml");
     assert!(first.contains("pg_rotation app_rw: provisioned"), "{first}");
 
@@ -360,7 +401,7 @@ fn a_full_redeploy_after_stop_names_the_database_alone_step_and_that_order_succe
 
     // The order the section documents.
     h.deploy_ok("database.yaml");
-    h.rebind_admin_broker();
+    h.admin_broker_with_a_ready_database();
     let again = h.deploy_ok("full.yaml");
     assert!(again.contains("so nothing was provisioned"), "{again}");
     assert!(again.contains("job login: done"), "{again}");

@@ -507,7 +507,7 @@ Redeploy a stopped release in this order. Every broker you started by hand holds
 
 1. Start CCSD, the provider and the registry if they do not run. Stop never ends them.
 2. `melt deploy` the database-alone spec: the database service and its setup jobs, and no `pg_rotation:` (`deploy/database.yaml` from `melt new`). It uses the same runtime root and volumes. On the native provider it also names the same `fastenv.deployment`, because the deployment record is kept per deployment. A `run_once` or `skip_if_exists` job that already ran is skipped.
-3. Make sure the administrator's broker each `pg_rotation:` entry names, and each broker you start by hand for a workload of the full spec, holds a live session.
+3. Make sure the administrator's broker each `pg_rotation:` entry names, and each broker you start by hand for a workload of the full spec, holds a live session. Wait until the database takes a login. A `tcp` health check passes while Postgres is still starting, and a full deploy in that window can be refused with `ccsd broker: upstream authentication failed`. A `pg` health check waits for the login. If step 4 is refused this way, give the broker a new session if its own has ended. Then run step 4 again.
 4. `melt deploy` the full spec. It finds the rotation roles, changes no password, starts the rotation brokers, and starts the release.
 
 | Request | Outcome | Evidence (advisory) |
