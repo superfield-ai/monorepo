@@ -462,7 +462,7 @@ The operator still starts `ccsd` with the deployer as `--admin`, `--pg-broker UI
 
 Feature `melt-deploy-stop-ends-every-native-workload`. This section is the one description of `melt deploy stop`. Code: `stop` in `crates/melt-cli/src/deploy.rs`, `crates/melt-cli/src/native_deploy/stop.rs` for the native provider, `retire` in `crates/melt-cli/src/scheduler_wiring.rs` and `Scheduler::retire_tick`.
 
-`melt deploy stop <spec.yaml>` ends the processes the deployment of that spec started. Volumes, secrets and records stay, so the next `melt deploy` starts the release again. It never ends what the operator started: the provider and registry servers, `ccsd`, and every database broker no `pg_rotation:` entry started, the administrator's broker included. A workload the spec no longer names is not touched. "Limits" names that, and what a native stop does not see.
+`melt deploy stop <spec.yaml>` ends the processes the deployment of that spec started. Volumes, secrets and records stay, so the next `melt deploy` starts the release again. A spec with `pg_rotation:` needs its database up first ("Redeploy after stop"). It never ends what the operator started: the provider and registry servers, `ccsd`, and every database broker no `pg_rotation:` entry started, the administrator's broker included. A workload the spec no longer names is not touched. "Limits" names that, and what a native stop does not see.
 
 A running stop and a deploy of one runtime root never overlap, on either launcher. `stop` holds `<root>/deploy.lock` alone from its start until it returns, the drain included, and first waits for every deploy that runs. `melt deploy` holds it shared. A deploy started while a stop holds it is refused with exit 2, naming the stop and the lock, and changes nothing. It never waits and then starts what the stop ended. This lock is not `<root>/pg-rotation.lock` ("Rotating a database password"), which the stop takes only for its last step, so a database broker that dies during the drain is still started again.
 
@@ -496,6 +496,23 @@ It exits 0 when no process of the spec that its token sees runs ("What stop guar
 | The scheduler ends and releases every replica on the request | Built, double and stub queue API. Defeat run: a scheduler that keeps its replicas makes the stop name each and exit 1 | `melt_deploy_stop_ends_the_replicas_through_the_scheduler_and_leaves_none_held`, `defeat_a_scheduler_that_keeps_its_replicas_makes_the_stop_name_each_and_exit_1` (`scheduler_wiring.rs`) |
 | A retiring pass waits `drain_grace` under a claim and starts nothing. An unregistered replica, an unanswered drain and a queue API that never answers each end with no replica held | Built, double with the registry's drain rules | `a_retiring_pass_waits_the_drain_grace_for_a_live_claim_then_stops_every_replica_and_starts_none`, `a_retiring_pass_stops_a_replica_that_never_registered`, `a_retiring_pass_asks_again_after_the_queue_did_not_answer_a_drain`, `a_retiring_pass_stops_every_replica_after_the_grace_when_the_queue_never_answers` (`melt-runtime/tests/scheduler_controller.rs`) |
 | On the shipped servers, no process of the spec remains | See "The reference app on the native provider" | `grant_host_the_reference_app_deploys_serves_scales_and_stops` |
+
+## Redeploy after stop
+
+Feature `melt-deploy-after-stop-starts-database-before-rotation`. Code: `admin_connection` in `crates/melt-cli/src/deploy/pg_rotation.rs`.
+
+`melt deploy` provisions every `pg_rotation:` entry before it starts any service, through the administrator's broker. After `melt deploy stop` the database does not run. A `melt deploy` of the full spec is then refused, with nothing changed. The refusal says that the administrator's broker cannot reach its Postgres, and it names the database-alone step. It does not start the database itself. A new host is the same case ("Operator order for a new host", step 5).
+
+Redeploy a stopped release in this order. Every broker you started by hand holds a session of at most 60 seconds, and nothing renews it. Before a step that uses such a broker, bind it a new session and start it again if its session has ended ("Database passwords", "What the operator still does by hand"). Stop ends the `pg_rotation` brokers, and the next deploy starts them again.
+
+1. Start CCSD, the provider and the registry if they do not run. Stop never ends them.
+2. `melt deploy` the database-alone spec: the database service and its setup jobs, and no `pg_rotation:` (`deploy/database.yaml` from `melt new`). It uses the same runtime root and volumes. On the native provider it also names the same `fastenv.deployment`, because the deployment record is kept per deployment. A `run_once` or `skip_if_exists` job that already ran is skipped.
+3. Make sure the administrator's broker each `pg_rotation:` entry names, and each broker you start by hand for a workload of the full spec, holds a live session. Wait until the database takes a login. A `tcp` health check passes while Postgres is still starting, and a full deploy in that window can be refused with `ccsd broker: upstream authentication failed`. A `pg` health check waits for the login. If step 4 is refused this way, give the broker a new session if its own has ended. Then run step 4 again.
+4. `melt deploy` the full spec. It finds the rotation roles, changes no password, starts the rotation brokers, and starts the release.
+
+| Request | Outcome | Evidence (advisory) |
+| --- | --- | --- |
+| A full redeploy after stop is refused naming the database-alone step, and the order above then succeeds | Built, advisory: unprivileged tier, real Postgres as a workload of the spec, the shipped `ccsd` and brokers, one UID. The native provider shares the refusing code and is not run here | `a_full_redeploy_after_stop_names_the_database_alone_step_and_that_order_succeeds` (`tests/deploy_redeploy_after_stop.rs`) |
 
 ## One run
 
