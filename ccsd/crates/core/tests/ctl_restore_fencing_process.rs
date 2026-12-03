@@ -24,6 +24,8 @@
 //! activation of the restored store (the partition test submits evidence), a
 //! real provider.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::checkpoint::{CheckpointSetup, CheckpointSigner, RemoteCheckpointStore};
 use ccsd_core::fencing::FenceSigner;
@@ -128,7 +131,7 @@ fn spawn_ready(mut cmd: Command) -> (Proc, Vec<String>) {
 }
 
 fn wait_for(p: &Path) {
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + LISTEN_WAIT;
     while !p.exists() {
         assert!(Instant::now() < end, "no {}", p.display());
         std::thread::sleep(Duration::from_millis(30));
@@ -246,7 +249,7 @@ impl World {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start");

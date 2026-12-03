@@ -173,7 +173,16 @@ fn main() -> ExitCode {
                 eprintln!("error: could not read standard input");
                 return ExitCode::from(2);
             }
-            done(init_host::cli(&args[1..], &input), |text| print!("{text}"))
+            match init_host::cli(&args[1..], &input) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(failure) => {
+                    eprintln!("error: {}", failure.message);
+                    ExitCode::from(failure.code)
+                }
+            }
         }
         Some("image") if args.get(1).map(String::as_str) == Some("verify") => {
             image::verify(&args[2..], std::env::var("TARGET_DIGEST").ok())
@@ -336,7 +345,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] | melt dev status <root> | melt image build [flags] | melt image verify <layout-dir> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host (--out DIR | --kms-ccsd-path PATH) --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev status <root> | melt image build [flags] | melt image verify <layout-dir> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }

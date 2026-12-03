@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ccsd_protocol::{
     self as p, read_frame, write_frame, Frame, Message, PROVIDER_OUTCOME_AMBIGUOUS,
@@ -79,6 +79,13 @@ pub struct ProviderClient {
     pub timeout: Duration,
 }
 
+/// How long `ccsd-ctl` waits for core's reply before it refuses by name
+/// (`ccsd/docs/testing-design.md`, "Time bounds under disk stall"). The wait
+/// grants nothing: core decides and journals a request whether or not its
+/// caller still waits, so a slow disk delays the answer instead of leaving the
+/// operator with an outcome nobody read.
+pub const CTL_CORE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The reservation a broker asks for.
 pub struct WireMint<'a> {
     pub session_id: [u8; 16],
@@ -98,7 +105,24 @@ impl ProviderClient {
         }
     }
 
+    /// The client of an operator's command, `ccsd-ctl`: it waits
+    /// [`CTL_CORE_TIMEOUT`]. A broker keeps the shorter wait of [`Self::new`].
+    pub fn operator(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            timeout: CTL_CORE_TIMEOUT,
+            ..Self::new(socket)
+        }
+    }
+
     pub fn call(&self, message: Message) -> Result<Message, WireError> {
+        let (op, started) = (message.message_type(), Instant::now());
+        let out = self.exchange(message);
+        let answered = !matches!(out, Err(WireError::Transport));
+        crate::bound_timing::record("core-client", op, started, answered);
+        out
+    }
+
+    fn exchange(&self, message: Message) -> Result<Message, WireError> {
         let mut s = UnixStream::connect(&self.socket).map_err(|_| WireError::Transport)?;
         s.set_read_timeout(Some(self.timeout))
             .and_then(|_| s.set_write_timeout(Some(self.timeout)))

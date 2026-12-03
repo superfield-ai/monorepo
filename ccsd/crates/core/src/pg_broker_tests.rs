@@ -2250,6 +2250,32 @@ fn defeat_run_closing_on_the_first_miss_cuts_the_held_connection() {
     );
 }
 
+/// The authorization window's expiry: with no reauthorization answered, the
+/// held connection works until the 5 s window ends, then is refused by name.
+#[test]
+fn a_window_with_no_reauthorization_is_refused_by_name_when_it_ends() {
+    assert_eq!(STREAM_REAUTH_SECS, 5, "ccsd/docs/testing-design.md");
+    let e = env();
+    let miss = Step::Miss(Declined::Unavailable(CallPhase::Reply));
+    // More misses than one window holds retries.
+    let (b, _) = scripted_broker(&e, &[miss; 100], None, |b| b);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    let opened = Instant::now();
+    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+    let (_, err) = hold_for(&mut c, 30).expect("a connection outlived its window");
+    let open = opened.elapsed();
+    println!("cut {open:?} after it opened: {err}");
+    assert!(
+        err.contains("access ended: no reauthorization within the authorization window"),
+        "the workload got no reason, but {err:?}"
+    );
+    // The window is counted from when the broker asked, just before `opened`.
+    assert!(
+        open >= Duration::from_secs(STREAM_REAUTH_SECS - 1),
+        "cut {open:?} after it opened, inside its window"
+    );
+}
+
 #[test]
 fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
     let e = env();

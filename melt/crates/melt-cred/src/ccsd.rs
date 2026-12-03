@@ -1,6 +1,8 @@
 //! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket, and the
 //! administrator's vault calls `melt init-host` stores database role passwords with (`VaultInit`,
-//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), and the
+//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), the import of a
+//! path's first version only (`VaultImportNew`, wire type 70), which `melt init-host` records epochs with and asks
+//! whether a path is held with, and the
 //! SCRAM verifier release that bootstraps a Postgres server without its admin password (`ScramVerifierRelease`),
 //! and the static secret release (`SecretRelease`, ccsd's Tier 0 weak path), and the
 //! Argon2id hash release (`PasswordHashRelease`) that hands melt-auth its first administrator's credential without the
@@ -33,6 +35,7 @@ use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -123,9 +126,9 @@ pub struct CcsdClient {
 }
 
 impl CcsdClient {
-    /// Connect to the daemon's socket. Every read and write gives up after `timeout`.
+    /// Connect to the daemon's socket. The connect, and every read and write, gives up after `timeout`.
     pub fn connect(socket: &Path, timeout: Duration) -> Result<CcsdClient, CcsdError> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = connect_within(socket, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         Ok(CcsdClient {
@@ -258,6 +261,39 @@ impl CcsdClient {
             material: material.to_vec(),
         })?;
         version(reply, "VaultImport")
+    }
+
+    /// As [`CcsdClient::vault_import`], for the first version of `path` only (wire type 70). A path
+    /// that holds an active version is refused, with nothing changed, and [`CcsdError::is_already_imported`] reads that
+    /// refusal. CCSD makes the check and the commit under one lock, so of two callers one creates the path.
+    /// Administrators only. Returns the version.
+    pub fn vault_import_new(
+        &mut self,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        material: &[u8],
+    ) -> Result<u64, CcsdError> {
+        let reply = self.call(import_new(owner_uid, path, tier, provider, material))?;
+        version(reply, "VaultImportNew")
+    }
+
+    /// Whether `path` holds an active vault entry, of any owner and kind. It changes nothing. It sends `VaultImportNew`
+    /// with no material, which CCSD refuses either way: `Vault(AlreadyImported)` when the path holds an active version,
+    /// and otherwise `Vault(TooLarge)`, because CCSD stores no empty value. Any other answer is an error, so a caller
+    /// never takes a refusal it does not know for an absent path. A path whose every version was retired holds no
+    /// active entry. Administrators only. A refusal closes the client.
+    pub fn vault_holds(&mut self, path: &str) -> Result<bool, CcsdError> {
+        // No entry is made, so the owner, tier and provider name nothing. CCSD only requires a tier it serves.
+        match self.vault_import_new(0, path, 1, "melt-probe", &[]) {
+            Err(e) if e.is_already_imported() => Ok(true),
+            Err(CcsdError::RuntimeRefused { reason, .. }) if reason == "Vault(TooLarge)" => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+            Ok(_) => Err(protocol("CCSD stored a version with no material")),
+        }
     }
 
     /// Store `secret` as a static secret CCSD releases only to `owner_uid` (ccsd ADR 0012), the store the
@@ -523,6 +559,23 @@ impl CcsdClient {
     }
 }
 
+/// A blocking connect to the Unix socket at `path` that gives up after `timeout`. Linux holds such a connect while
+/// the listener's backlog is full, for as long as the socket's `SO_SNDTIMEO` says. A path with a NUL byte is
+/// refused, as `std` refuses it: `socket2` copies the bytes as they are, so the kernel would cut the path at the
+/// NUL, or take a leading one as an abstract socket's name.
+fn connect_within(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "paths must not contain null bytes",
+        ));
+    }
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(UnixStream::from(std::os::fd::OwnedFd::from(socket)))
+}
+
 /// Whether `signature` is a low-S ES256 signature of the release manifest `manifest` by `public_key`, the 65-byte
 /// SEC1 point CCSD answers. The signed bytes are [`melt_web_bundle::signed_bytes`], the same the web bundle's own
 /// verifier rebuilds. It checks the signature only: parse the manifest before trusting a field of it.
@@ -612,6 +665,21 @@ impl CcsdError {
     pub fn is_vault_exists(&self) -> bool {
         matches!(self, CcsdError::RuntimeRefused { reason, .. } if reason.contains("Exists"))
     }
+
+    /// The refusal CCSD gives `VaultImportNew` when the path holds an active version.
+    pub fn is_already_imported(&self) -> bool {
+        matches!(self, CcsdError::RuntimeRefused { reason, .. } if reason == "Vault(AlreadyImported)")
+    }
+}
+
+fn import_new(owner_uid: u32, path: &str, tier: u8, provider: &str, material: &[u8]) -> Message {
+    Message::VaultImportNew {
+        owner_uid,
+        path: path.to_string(),
+        tier,
+        provider: provider.to_string(),
+        material: ccsd_protocol::SecretBytes::new(material.to_vec()),
+    }
 }
 
 fn key_info(reply: Message) -> Result<KeyInfo, CcsdError> {
@@ -680,6 +748,17 @@ mod tests {
         let mut expected = vec![0x84, 0x01, 0x18, 0x49, 0x50];
         expected.extend(0u8..16);
         expected.extend([0x81, 0x62, b'/', b'p']);
+        assert_eq!(&frame[4..], &expected[..]);
+    }
+
+    /// The first-import request is ccsd wire type 70: the owner, path, tier, provider and material, in that order.
+    #[test]
+    fn golden_vault_import_new_is_type_70() {
+        let frame = request(rid(), import_new(7, "/p", 1, "q", b"")).encode();
+        // array(4), 1, uint 70, bytes(16) request ID, array(5) [7, text "/p", 1, text "q", bytes(0)]
+        let mut expected = vec![0x84, 0x01, 0x18, 0x46, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x85, 0x07, 0x62, b'/', b'p', 0x01, 0x61, b'q', 0x40]);
         assert_eq!(&frame[4..], &expected[..]);
     }
 
@@ -782,6 +861,65 @@ mod tests {
                 }
                 Err(e) => panic!("unexpected {e}"),
             }
+        }
+    }
+
+    /// A daemon that accepts nothing and whose backlog is full holds a Unix connect. The client gives up at its
+    /// timeout. The connect runs on a thread of its own, so an unbounded one fails this test by name.
+    #[test]
+    fn a_connect_to_a_daemon_that_accepts_nothing_gives_up_at_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&path).unwrap())
+            .unwrap();
+        listener.listen(0).unwrap();
+        // With a backlog of 0, Linux queues one connection and holds the next.
+        let _queued = CcsdClient::connect(&path, Duration::from_millis(200)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(CcsdClient::connect(&path, Duration::from_millis(200)).map(|_| ()))
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the connect did not return");
+        assert!(
+            matches!(&got, Err(CcsdError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock),
+            "{got:?}"
+        );
+    }
+
+    /// A NUL byte would cut the path to a socket that listens, or name an abstract socket. Both are refused, as
+    /// `std` refuses them, and neither listener gets a connection.
+    #[test]
+    fn a_path_with_a_nul_byte_is_refused_and_reaches_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = dir.path().join("s");
+        let name = format!("\0melt-ccsd-nul-{}", std::process::id());
+        let abstract_name = Path::new(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        let listen = |path: &Path| {
+            let s =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            s.bind(&socket2::SockAddr::unix(path).unwrap()).unwrap();
+            s.listen(4).unwrap();
+            s.set_nonblocking(true).unwrap();
+            s
+        };
+        let listeners = [listen(&cut), listen(abstract_name)];
+        let mut interior = cut.clone().into_os_string();
+        interior.push("\0x");
+        for path in [Path::new(&interior), abstract_name] {
+            match CcsdClient::connect(path, Duration::from_secs(5)) {
+                Err(CcsdError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+                Err(e) => panic!("{path:?}: unexpected {e}"),
+                Ok(_) => panic!("{path:?} connected"),
+            }
+        }
+        for listener in &listeners {
+            let got = listener.accept().map(|_| ());
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         }
     }
 

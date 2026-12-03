@@ -12,6 +12,10 @@
 //!   with a looking handle and the send time). A crash before the batch's handle is logged leaves that record, and
 //!   the next claim finds the batch at the provider instead of submitting again. A product keeps no intent record of
 //!   its own (`crate::prompt_port`, "Finding a batch the log never recorded").
+//! * The key is loaded before that record, so a refused key adds none. A batch step on its first attempt, with no
+//!   record on the log, has then sent nothing: the task ends [`Outcome::Retry`] with a text that starts
+//!   `request_not_sent` ([`crate::prompt_port::RequestNotSent`]). Every other refused key, a single call's included,
+//!   ends the retry with the client's own error (`crate::prompt_port`, "A request that was never sent").
 //! * A flow with a `run` or `wait` step is refused by step id before any event is logged and before any model call. A
 //!   product never runs a shell.
 //! * A refusal by the model is a conclusion. It ends the flow as refused and the step is not retried.
@@ -47,7 +51,7 @@ use melt_worker::{current_trace, Handler, Outcome, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::log_store::{flow_digest, AppOpLogStore, AppOps, LogRefusal};
-use crate::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder};
+use crate::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder, RequestNotSent};
 
 /// Which flow the host asks the product for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,7 +286,12 @@ impl FlowHandler {
             },
             Err(DriverError::Stalled(why)) => Outcome::Terminal(format!("flow stalled: {why}")),
             Err(DriverError::Aborted { step, reason }) => {
-                Outcome::Retry(format!("step {step} aborted: {reason}"))
+                // A step that sent nothing names itself, and its code stays first so a caller can match it.
+                if RequestNotSent::matches(&reason) {
+                    Outcome::Retry(reason)
+                } else {
+                    Outcome::Retry(format!("step {step} aborted: {reason}"))
+                }
             }
         }
     }
