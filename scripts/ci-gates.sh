@@ -539,6 +539,7 @@ if [ "$mode" = "docs" ]; then
   expected_readers="ccsd/crates/core/src/capture_source_monitor_tests.rs
 ccsd/crates/core/src/pg_rotation.rs
 ccsd/crates/core/tests/scram_verifier_activation.rs
+ccsd/crates/core/tests/session_keep_process.rs
 melt/crates/melt-cli/src/new.rs"
   readers=$(grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules \
     --exclude-dir=.git 'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . |
@@ -595,6 +596,20 @@ melt/crates/melt-cli/src/new.rs"
   cargo test --no-fail-fast -p ccsd-core --test scram_verifier_activation -- --exact "${guide_tests[@]}" 2>&1 |
     tee -a "$test_log"
   for t in "${guide_tests[@]}"; do
+    if ! grep -q "^test $t \.\.\. ok$" "$test_log"; then
+      echo "the docs mode did not run $t" >&2
+      exit 1
+    fi
+  done
+
+  # ccsd-core runs the commands of the same guide, with and without the renewal (session_keep_process.rs).
+  keep_tests=(
+    following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind
+    defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused
+  )
+  cargo test --no-fail-fast -p ccsd-core --test session_keep_process -- --exact "${keep_tests[@]}" 2>&1 |
+    tee -a "$test_log"
+  for t in "${keep_tests[@]}"; do
     if ! grep -q "^test $t \.\.\. ok$" "$test_log"; then
       echo "the docs mode did not run $t" >&2
       exit 1
