@@ -118,7 +118,7 @@ These hand steps are for the host that serves the release. A dev run of a `provi
    melt deploy deploy/database.yaml
    ```
 
-6. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reaches Postgres only as the admin role through that role's CCSD brokers, one per database it touches, and reads no admin password. It creates the application roles and databases, and stores every role password in CCSD for the workloads' UID. It writes one file under `--out`, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
+6. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reaches Postgres only as the admin role through that role's CCSD brokers, one per database it touches, and reads no admin password. It creates the application roles and databases, and stores every role password in CCSD for the workloads' UID. With `--out` it writes one file there, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
 
    First start one admin broker for each database init-host touches: `postgres`, `superfield_app`, `superfield_analytics` and `superfield_audit`. Each session's principal is you, because you run `melt init-host`.
 
@@ -139,7 +139,27 @@ These hand steps are for the host that serves the release. A dev run of a `provi
 
    `melt init-host` refuses by name, before any change, a database with no broker, a broker with nothing listening, and anything on standard input with `--generate`.
 
-   To rotate later, run `melt init-host` again with the same phrase, `--epoch` one higher, an empty `--out`, and `--previous-keys` naming the `kms/master.keys` of the epoch before. Above epoch 1 `--previous-keys` is required. The new key file holds every older master key version plus the new one, so data sealed before the rotation still opens. init-host refuses, before any change, a previous key file that is missing, readable by other users, malformed, or already holding a version at or above the new epoch.
+   To rotate later with `--out`, run `melt init-host` again with the same phrase, `--epoch` one higher, an empty `--out`, and `--previous-keys` naming the `kms/master.keys` of the epoch before. Above epoch 1 `--previous-keys` is required. The new key file holds every older master key version plus the new one, so data sealed before the rotation still opens. init-host refuses, before any change, a previous key file that is missing, readable by other users, malformed, or already holding a version at or above the new epoch.
+
+   A host that may keep no key in a file passes `--kms-ccsd-path /melt/kms/master-keys --epoch 1` in place of `--out`. init-host then writes no file. It stores every master key version, 1 to `--epoch`, in CCSD at that path for `--owner-uid`. The path holds at most 128 bytes, and each of its parts only letters, digits, `_` and `-`, so it has no dot. With this form `--epoch` is required and no flag but `--admin-broker` is given twice. `--generate` works at epoch 1 only, on a new host.
+
+   To rotate, run it again with the same phrase on standard input and `--epoch` one higher. init-host refuses, before any change, an epoch it has already used for that path and a phrase other than the stored one. If a run fails after it started to change things, run it again with `--epoch` one higher. A path another UID owns cannot be reused.
+
+   If a first run with `--generate` fails, nobody saw its phrase. On a new host, run it again with `--generate --recover-failed-generate --epoch 1`. It is refused unless CCSD records a `--generate` run at the path that stored no keyring and no run with a given phrase. After a run with a given phrase, `--generate` is refused at that path: use that phrase or another path. Never use it on a host whose keys are already stored elsewhere. Read "Rotating the master key" in melt's `docs/design/deploy.md` first.
+
+   The app releases the keys from CCSD itself. Any workload that runs as the owner UID and can reach the CCSD core socket can release them too. Put this rule in the policy of step 3. If that policy is applied already, raise `policy_epoch` and apply it again:
+
+   ```json
+   {
+     "id": "melt-kms",
+     "kind": "allow",
+     "actions": ["release"],
+     "uids": [65532],
+     "paths": ["/melt/kms/master-keys"],
+     "tiers": [0],
+     "delivery_modes": ["socket-release"]
+   }
+   ```
 
 7. Bind a CCSD session for each workload with a `database` block, then start its `ccsd-pg-broker` on the endpoint the block names. The session's principal is the workload's UID, 65532, and CCSD checks the policy for that UID. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload.
 

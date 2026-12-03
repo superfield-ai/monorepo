@@ -940,6 +940,10 @@ impl CcsdGuard {
             },
             roles: None,
             previous_keys: None,
+            // melt dev keeps the file form.
+            kms_target: None,
+            recover_failed_generate: false,
+            generated_phrase: true,
         })
     }
 

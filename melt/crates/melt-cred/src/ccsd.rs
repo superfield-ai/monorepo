@@ -1,6 +1,8 @@
 //! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket, and the
 //! administrator's vault calls `melt init-host` stores database role passwords with (`VaultInit`,
-//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), and the
+//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), the import of a
+//! path's first version only (`VaultImportNew`, wire type 70), which `melt init-host` records epochs with and asks
+//! whether a path is held with, and the
 //! SCRAM verifier release that bootstraps a Postgres server without its admin password (`ScramVerifierRelease`),
 //! and the static secret release (`SecretRelease`, ccsd's Tier 0 weak path), and the
 //! Argon2id hash release (`PasswordHashRelease`) that hands melt-auth its first administrator's credential without the
@@ -259,6 +261,39 @@ impl CcsdClient {
             material: material.to_vec(),
         })?;
         version(reply, "VaultImport")
+    }
+
+    /// As [`CcsdClient::vault_import`], for the first version of `path` only (wire type 70). A path
+    /// that holds an active version is refused, with nothing changed, and [`CcsdError::is_already_imported`] reads that
+    /// refusal. CCSD makes the check and the commit under one lock, so of two callers one creates the path.
+    /// Administrators only. Returns the version.
+    pub fn vault_import_new(
+        &mut self,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        material: &[u8],
+    ) -> Result<u64, CcsdError> {
+        let reply = self.call(import_new(owner_uid, path, tier, provider, material))?;
+        version(reply, "VaultImportNew")
+    }
+
+    /// Whether `path` holds an active vault entry, of any owner and kind. It changes nothing. It sends `VaultImportNew`
+    /// with no material, which CCSD refuses either way: `Vault(AlreadyImported)` when the path holds an active version,
+    /// and otherwise `Vault(TooLarge)`, because CCSD stores no empty value. Any other answer is an error, so a caller
+    /// never takes a refusal it does not know for an absent path. A path whose every version was retired holds no
+    /// active entry. Administrators only. A refusal closes the client.
+    pub fn vault_holds(&mut self, path: &str) -> Result<bool, CcsdError> {
+        // No entry is made, so the owner, tier and provider name nothing. CCSD only requires a tier it serves.
+        match self.vault_import_new(0, path, 1, "melt-probe", &[]) {
+            Err(e) if e.is_already_imported() => Ok(true),
+            Err(CcsdError::RuntimeRefused { reason, .. }) if reason == "Vault(TooLarge)" => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+            Ok(_) => Err(protocol("CCSD stored a version with no material")),
+        }
     }
 
     /// Store `secret` as a static secret CCSD releases only to `owner_uid` (ccsd ADR 0012), the store the
@@ -630,6 +665,21 @@ impl CcsdError {
     pub fn is_vault_exists(&self) -> bool {
         matches!(self, CcsdError::RuntimeRefused { reason, .. } if reason.contains("Exists"))
     }
+
+    /// The refusal CCSD gives `VaultImportNew` when the path holds an active version.
+    pub fn is_already_imported(&self) -> bool {
+        matches!(self, CcsdError::RuntimeRefused { reason, .. } if reason == "Vault(AlreadyImported)")
+    }
+}
+
+fn import_new(owner_uid: u32, path: &str, tier: u8, provider: &str, material: &[u8]) -> Message {
+    Message::VaultImportNew {
+        owner_uid,
+        path: path.to_string(),
+        tier,
+        provider: provider.to_string(),
+        material: ccsd_protocol::SecretBytes::new(material.to_vec()),
+    }
 }
 
 fn key_info(reply: Message) -> Result<KeyInfo, CcsdError> {
@@ -698,6 +748,17 @@ mod tests {
         let mut expected = vec![0x84, 0x01, 0x18, 0x49, 0x50];
         expected.extend(0u8..16);
         expected.extend([0x81, 0x62, b'/', b'p']);
+        assert_eq!(&frame[4..], &expected[..]);
+    }
+
+    /// The first-import request is ccsd wire type 70: the owner, path, tier, provider and material, in that order.
+    #[test]
+    fn golden_vault_import_new_is_type_70() {
+        let frame = request(rid(), import_new(7, "/p", 1, "q", b"")).encode();
+        // array(4), 1, uint 70, bytes(16) request ID, array(5) [7, text "/p", 1, text "q", bytes(0)]
+        let mut expected = vec![0x84, 0x01, 0x18, 0x46, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x85, 0x07, 0x62, b'/', b'p', 0x01, 0x61, b'q', 0x40]);
         assert_eq!(&frame[4..], &expected[..]);
     }
 
