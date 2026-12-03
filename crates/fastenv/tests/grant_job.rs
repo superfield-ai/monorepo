@@ -22,6 +22,7 @@
 // - `defeat_run_granting_the_recorded_name_list_lets_a_token_start_another_job`
 // - `the_fastenv_command_writes_the_job_token_private_and_names_its_refusals`
 // - `the_shipped_serve_grants_one_job_and_denies_another`
+// - `a_job_token_holds_no_replica_family`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -700,4 +701,26 @@ fn the_shipped_serve_grants_one_job_and_denies_another() {
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }
+}
+
+/// A recorded replica family reaches the controller's own token and no job token (feature
+/// `fastenv-grant-token-fits-long-holds`).
+#[test]
+fn a_job_token_holds_no_replica_family() {
+    let mut rec = record(&[]);
+    rec.controllers.get_mut(WORKER).unwrap().replica_families = set(&["worker"]);
+    let r = rig("family", rec);
+    // The control: the principal's own token, of the same record, holds the family.
+    let own = watcher_token::request_enroll(&r.operator, WORKER, std::process::id(), None)
+        .expect("enroll the worker again");
+    let v = r.snap(own.token.expose(), "worker-r1");
+    assert_eq!(v["ok"], json!(true), "{v}");
+
+    let job = op(1);
+    let t = r.grant(WORKER, &job, 30).expect("grant the job");
+    assert_eq!(r.snap(t.token.expose(), &job)["ok"], json!(true));
+    let v = r.snap(t.token.expose(), "worker-r1");
+    assert!(scope_denied(&v), "{v}");
+    let held = r.server.authority().usable_tokens_of_job(&job);
+    assert!(held[0].1.replica_families.is_empty());
 }

@@ -247,6 +247,7 @@ fn grant(deployment: &str, image: &str) -> Grant {
         ]),
         deployments: set(&[deployment]),
         services: set(&["db", "migrate", "db-snapshot"]),
+        replica_families: Default::default(),
         images: set(&[digest]),
         endpoints: BTreeSet::new(),
         mounts: set(&["snaps", "pgb"]),

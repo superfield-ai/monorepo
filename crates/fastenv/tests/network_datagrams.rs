@@ -1704,6 +1704,7 @@ fn a_launcher_without_datagram_ingress_is_refused_by_name() {
             ops: set(&["capabilities", "create", "replace", "prepare"]),
             deployments: set(&["shop"]),
             services: set(&["queue"]),
+            replica_families: Default::default(),
             images: set(&[&digest]),
             endpoints: set(&["queue-in"]),
             mounts: BTreeSet::new(),

@@ -106,6 +106,10 @@ pub struct ControllerGrant {
     pub deployments: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub services: std::collections::BTreeSet<String>,
+    /// Replica families: `F` admits the service names `F-r<seq>` and no other
+    /// (`socket_grant::Grant::admits_service`). An older `fastenv serve` refuses a file that holds it.
+    #[serde(default)]
+    pub replica_families: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub images: std::collections::BTreeSet<String>,
     #[serde(default)]
@@ -147,6 +151,7 @@ impl ControllerGrant {
             ops: self.ops.clone(),
             deployments: self.deployments.clone(),
             services: self.services.clone(),
+            replica_families: self.replica_families.clone(),
             images: self.images.clone(),
             endpoints: self.endpoints.clone(),
             mounts: self.mounts.clone(),
