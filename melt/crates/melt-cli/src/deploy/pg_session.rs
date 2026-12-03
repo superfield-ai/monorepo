@@ -525,7 +525,7 @@ pub(super) fn ensure_supervisor(
 ) -> Result<Vec<String>, String> {
     if !session_file(spec, d).exists() {
         return Ok(vec![format!(
-            "pg_rotation {}: the broker was not started by this deploy, so its session is not renewed",
+            "pg_rotation {}: the broker was not started by this deploy, so melt does not renew its session",
             d.role
         )]);
     }
