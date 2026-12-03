@@ -301,6 +301,7 @@
 //!
 //! The `golden_ping_encoding` test pins these bytes.
 
+pub mod renewal;
 pub mod request;
 
 use std::fmt;

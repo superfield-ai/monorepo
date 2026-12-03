@@ -69,8 +69,13 @@ pub struct Proc {
 
 impl Proc {
     pub fn spawn(mut cmd: Command, ready: &str) -> Proc {
+        cmd.env_clear();
+        Proc::spawn_with_env(cmd, ready)
+    }
+
+    /// [`Proc::spawn`] with the environment `cmd` already has.
+    pub fn spawn_with_env(mut cmd: Command, ready: &str) -> Proc {
         let mut child = cmd
-            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

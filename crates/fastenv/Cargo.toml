@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 description = "OCI-native copy-on-write workspace forking for AI agent orchestration"
 repository = "https://github.com/superfield-ai/superfield-monorepo"
+default-run = "fastenv"
 
 # The grant-host datagram ingress test (tests/network_datagrams.rs) runs
 # `cargo build -p melt-quic --example relay_peer` for the server and client its jobs run. It is

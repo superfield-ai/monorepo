@@ -517,6 +517,7 @@ One run, 30 November 2026, 06:17 to 06:24 UTC. The 1-minute load went from 3 to 
 - Still holds: on expiry `ccsd-ctl` exits non-zero and names it (`sent no reply`, or `<command>: Transport`), prints no result, and the operator reads core's status to learn the outcome. No authority, check or lifetime in core depends on this wait.
 - Cost: `ccsd-ctl vault import` and `signing-key import` hold the value in their own memory for up to 60 s instead of 10 s.
 - Unchanged: the brokers' and the other processes' calls to core keep their own waits, and `ccsd-approver` keeps 10 s.
+- `ccsd-ctl session keep` (feature `ccsd-hand-bound-db-session-renewal`) waits the 60 s for its bind. Its renewal waits 5 s and is asked again, so a core that does not answer cannot hold the command past the session's window with its broker listening. Evidence for the bind: `a_slow_bind_is_waited_for_and_binds_once` (`tests/session_keep_process.rs`), which failed with the renewal's wait on the bind. No test hangs a renewal.
 - Evidence: `tests/ctl_core_timeout_process.rs`.
 
 **2. The seal client waits 30 s for a reply that follows a disk write, was 5 s. A reply from memory keeps 5 s** (`DURABLE_TIMEOUT` and `IO_TIMEOUT` in `operator_seal.rs`).

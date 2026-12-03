@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, appliance removal gate, formatting, clippy, fastenv release build, fastenv manifest gate, melt check (default)
-#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, the fastenv release build, and the fastenv manifest gate, plus the tests that read documents
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, appliance removal gate, formatting, clippy, fastenv release build, fastenv manifest gate, fastenv host grant selftest, melt check (default)
+#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, the fastenv release build, the fastenv manifest gate, and the fastenv host grant selftest, plus the tests that read documents
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
 #   scripts/ci-gates.sh platform  fast, plus Platform's tests, git round trip and smoke only (the platform CI profile)
-#   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, the fastenv release build, and the fastenv manifest gate (the blueprint CI profile)
+#   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, the fastenv release build, the fastenv manifest gate, and the fastenv host grant selftest (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace and the fastenv redesign-pending feature (developer host)
 #   scripts/ci-gates.sh wham   fast, plus clippy and tests for Wham's packages and melt/examples/wham-demo, the one mode that builds them (opt in)
@@ -465,6 +465,12 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   # build: `manifest` and its static gate (`manifest_lint`) stay out of the `redesign-pending` feature
   # (docs/engineering-strategy.md section 8, "Orphan code decisions").
   cargo run -q -p fastenv --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
+
+  step "fastenv host grant selftest"
+  # scripts/fastenv-host-grant.sh under stub sudo, cargo and apparmor_parser, with no_new_privs, so no case touches
+  # the host (`fastenv-host-grant-installs-a-prebuilt-launcher`). Its last case asks the real fastenv for its commands,
+  # so it runs after the builds above.
+  check bash tests/fastenv-host-grant-selftest.sh
 fi
 
 step "seccomp profile"
@@ -539,6 +545,7 @@ if [ "$mode" = "docs" ]; then
   expected_readers="ccsd/crates/core/src/capture_source_monitor_tests.rs
 ccsd/crates/core/src/pg_rotation.rs
 ccsd/crates/core/tests/scram_verifier_activation.rs
+ccsd/crates/core/tests/session_keep_process.rs
 melt/crates/melt-cli/src/new.rs"
   readers=$(grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules \
     --exclude-dir=.git 'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . |
@@ -595,6 +602,20 @@ melt/crates/melt-cli/src/new.rs"
   cargo test --no-fail-fast -p ccsd-core --test scram_verifier_activation -- --exact "${guide_tests[@]}" 2>&1 |
     tee -a "$test_log"
   for t in "${guide_tests[@]}"; do
+    if ! grep -q "^test $t \.\.\. ok$" "$test_log"; then
+      echo "the docs mode did not run $t" >&2
+      exit 1
+    fi
+  done
+
+  # ccsd-core runs the commands of the same guide, with and without the renewal (session_keep_process.rs).
+  keep_tests=(
+    following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind
+    defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused
+  )
+  cargo test --no-fail-fast -p ccsd-core --test session_keep_process -- --exact "${keep_tests[@]}" 2>&1 |
+    tee -a "$test_log"
+  for t in "${keep_tests[@]}"; do
     if ! grep -q "^test $t \.\.\. ok$" "$test_log"; then
       echo "the docs mode did not run $t" >&2
       exit 1

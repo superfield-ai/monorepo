@@ -131,6 +131,26 @@ setuid binary, no `/etc/subuid` or `/etc/subgid` range, no `newuidmap`, no
 group membership, no daemon, no `/dev/kvm`, no `/dev/fuse`, no BPF. Every
 other binary on the host keeps the restriction of H-1.
 
+`scripts/fastenv-host-grant.sh` is how the operator does both steps. The
+operator runs it as their own user, and it uses `sudo` for the root writes
+only. By default it builds the launcher from the repository. On a host where
+nothing is built, the operator copies the script and a launcher built on
+another host, and runs
+`bash fastenv-host-grant.sh --launcher FILE --sha256 HEX` from any directory,
+with no source tree and no cargo. Before any `sudo` call it refuses a file
+whose sha256 is not HEX, a file `readelf` cannot read, and a dynamically
+linked file. After the install it hashes the installed file again. On a
+mismatch it removes that file and writes no profile. HEX is the only binding
+between the build and the install, so the operator takes it from the build
+host, never from the copied directory. Nothing on the target host verifies the
+copied script itself, so the operator checks its digest against the build
+host's too.
+`bash fastenv-host-grant.sh --installed-sha256 HEX` runs without `sudo` and
+exits 0 only when the installed launcher's sha256 is HEX. The target host needs
+bash and `sha256sum`. An install there also needs `readelf` and `sudo`, plus
+`apparmor_parser` under the AppArmor restriction. `fastenv probe` then checks
+the grant.
+
 fastenv itself never performs the grant. It never runs `sudo` and never
 writes under `/etc` ([prd.md](prd.md) N-1, N-9). The grant is written down
 for the operator and checked by fastenv.
@@ -220,8 +240,9 @@ section 3). fastenv does not run jobs in a weaker mode.
 The step and errno in the second line are the ones the probe saw. With
 `fastenv-ns` installed and no AppArmor profile, the launcher's probe hits H-2
 and the line reads `(uid_map write: EPERM)`. `fastenv probe` exits 3 on a
-missing grant, distinct from 1 for any other error. `fastenv doctor` prints
-the same lines. On this host the probe refuses at the lookup (verified:
+missing grant, distinct from 1 for any other error. `fastenv doctor`, which is
+not in the shipped binary yet ([architecture.md](architecture.md) section 9),
+prints the same lines. On this host the probe refuses at the lookup (verified:
 tests/probe_refusal.rs, defeat run 1).
 
 ### Hosts out of scope
