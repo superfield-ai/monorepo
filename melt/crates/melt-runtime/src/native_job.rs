@@ -30,6 +30,7 @@
 //! - A dropped connection is dialed again (`connect` knows the socket and the token). A read that was never
 //!   written is repeated. A mutation whose reply was lost is reconciled by asking the provider for the stored
 //!   operation under the same request ID, and is resent with that same ID only if the provider holds none.
+//!   A [`RereadBackend`] on its own dials again only where it is asked to ([`RereadBackend::redialing`]).
 //!
 //! Evidence: `tests/native_job.rs` runs it against a stateful provider double (advisory). No real container ran.
 
@@ -44,6 +45,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -278,9 +280,18 @@ type Wire = WireBackend<UnixTransport>;
 /// refused `grant-expired` was refused before any effect. The client then reads the token file again,
 /// dials, and makes the same call once more. A second `grant-expired` is the call's answer. So is the
 /// first one when no new connection can be made.
+///
+/// With [`RereadBackend::redialing`] it outlives its connection too (feature
+/// `melt-replica-stop-unknown-answer-retry`). A connection that answered `NotSent`, or lost the reply to a
+/// submit, is not used again: the next call dials first, and is `NotSent` while that fails. `NotSent` is a request
+/// never written, or a read, which has no effect, so such a call is made once more on the new connection. A submit
+/// whose reply was lost is never sent again.
 pub struct RereadBackend {
     dial: Box<dyn Fn() -> Result<Wire, String> + Send + Sync>,
     current: RwLock<Arc<Wire>>,
+    redial: bool,
+    /// The current connection failed. It is dialled again before it would be used.
+    broken: AtomicBool,
 }
 
 impl RereadBackend {
@@ -292,26 +303,66 @@ impl RereadBackend {
         Ok(RereadBackend {
             dial: Box::new(dial),
             current,
+            redial: false,
+            broken: AtomicBool::new(false),
         })
     }
 
-    fn call<T>(&self, f: impl Fn(&Wire) -> Result<T, BackendError>) -> Result<T, BackendError> {
-        let used = self
+    /// Dial again after the connection failed, for a caller that outlives it and does not reconnect itself.
+    pub fn redialing(mut self) -> RereadBackend {
+        self.redial = true;
+        self
+    }
+
+    fn use_connection(&self, fresh: Arc<Wire>) {
+        *self.current.write().unwrap_or_else(|p| p.into_inner()) = fresh;
+        self.broken.store(false, Ordering::SeqCst);
+    }
+
+    fn drop_connection(&self) {
+        if self.redial {
+            self.broken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The connection the next call is made on.
+    fn live(&self) -> Result<Arc<Wire>, BackendError> {
+        if self.broken.load(Ordering::SeqCst) {
+            let fresh = Arc::new((self.dial)().map_err(BackendError::NotSent)?);
+            self.use_connection(fresh.clone());
+            return Ok(fresh);
+        }
+        Ok(self
             .current
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        match f(&used) {
+            .clone())
+    }
+
+    fn call<T>(&self, f: impl Fn(&Wire) -> Result<T, BackendError>) -> Result<T, BackendError> {
+        match self.once(&f) {
+            Err(BackendError::NotSent(_)) if self.redial => self.once(&f),
+            other => other,
+        }
+    }
+
+    fn once<T>(&self, f: &impl Fn(&Wire) -> Result<T, BackendError>) -> Result<T, BackendError> {
+        let used = self.live()?;
+        let answer = match f(&used) {
             Err(e) if token_expired(&e) => {
                 let Ok(fresh) = (self.dial)() else {
                     return Err(e);
                 };
                 let fresh = Arc::new(fresh);
-                *self.current.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+                self.use_connection(fresh.clone());
                 f(&fresh)
             }
             other => other,
+        };
+        if matches!(answer, Err(BackendError::NotSent(_))) {
+            self.drop_connection();
         }
+        answer
     }
 
     /// [`WireBackend::attest`], under the same rule.
@@ -323,6 +374,12 @@ impl RereadBackend {
     }
 }
 
+/// A submit that was written and got no reply: the socket client reports it `unknown`, in these words.
+fn reply_lost(op: &Operation) -> bool {
+    matches!(&op.state, OperationState::Unknown { reason }
+        if reason.starts_with("no reply after the request was sent"))
+}
+
 fn token_expired(e: &BackendError) -> bool {
     matches!(e, BackendError::Refused(r) if r.reason == fastenv::socket_grant::GRANT_EXPIRED)
 }
@@ -332,7 +389,12 @@ impl Backend for RereadBackend {
         self.call(|b| b.capabilities())
     }
     fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
-        self.call(|b| b.submit(env))
+        let op = self.call(|b| b.submit(env))?;
+        // The connection is closed, or out of step with the replies on it.
+        if reply_lost(&op) {
+            self.drop_connection();
+        }
+        Ok(op)
     }
     fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
         self.call(|b| b.operation(s, r))
@@ -665,15 +727,13 @@ impl NativeJobs {
             other => other,
         }
         .map_err(from_backend)?;
-        if let OperationState::Unknown { reason } = &first.state {
-            if reason.starts_with("no reply after the request was sent") && self.reconnect() {
-                match self.be().operation(&self.session, &env.request) {
-                    Ok(op) => return Ok(op),
-                    Err(BackendError::Refused(_)) => {
-                        return self.be().submit(env).map_err(from_backend)
-                    }
-                    Err(_) => {}
+        if reply_lost(&first) && self.reconnect() {
+            match self.be().operation(&self.session, &env.request) {
+                Ok(op) => return Ok(op),
+                Err(BackendError::Refused(_)) => {
+                    return self.be().submit(env).map_err(from_backend)
                 }
+                Err(_) => {}
             }
         }
         Ok(first)

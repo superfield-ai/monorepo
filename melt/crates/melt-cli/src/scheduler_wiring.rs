@@ -853,6 +853,7 @@ fn scheduler_refusal(spec: &crate::deploy::Spec) -> Option<crate::deploy::Report
 
 /// What the binary's scheduler process hands [`run_scaled`]: the operator's fastenv socket, recorded through
 /// [`SeenIncarnations`] under the deployment's scheduler directory, the spec's `queue_api` and its private `keys`.
+/// The socket is dialled again after it fails ([`melt_runtime::native_job::RereadBackend::redialing`]).
 pub fn production_deps(
     spec: &crate::deploy::Spec,
     keys: QueueKeys,
@@ -862,7 +863,8 @@ pub fn production_deps(
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let backend = crate::native_deploy::connect(spec)?;
+    // The loops live as long as the deployment, so a connection that fails is dialled again.
+    let backend = crate::native_deploy::connect(spec)?.redialing();
     Ok(ProductionDeps {
         backend: Arc::new(RecordingBackend {
             inner: Arc::new(backend),
@@ -1397,7 +1399,7 @@ pub(crate) mod tests {
     use super::*;
     use fastenv::backend::*;
     use fastenv::quota::admission::{DomainConfig, Ledger, Resources, DOMAIN};
-    use fastenv::reservations::{DurableRecord, Liveness, Settings};
+    use fastenv::reservations::{DurableRecord, Liveness, ReplicaState, Settings};
     use melt_quic::{BlockingServer, Identity, Trust};
     use melt_runtime::scheduler_controller::Launcher as _;
     use serde_json::{json, Value};
@@ -1845,6 +1847,35 @@ pub(crate) mod tests {
         pub(super) answered: BTreeMap<String, OperationState>,
         /// How many stops ended a process.
         pub(super) ended: u32,
+        /// The fault the next `faults` new request IDs meet.
+        pub(super) fault: Option<StopFault>,
+        pub(super) faults: u32,
+        /// The request ID of every stop submitted, in order, repeats included.
+        pub(super) asked: Vec<String>,
+    }
+
+    /// A stop the caller gets no answer to, as the real server and its socket client behave (`wire_server.rs`,
+    /// `journal.rs`, `WireBackend`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum StopFault {
+        /// The server cannot tell whether it ended the process. It records `unknown` for the request ID, for good,
+        /// and the incarnation stays `stopping` with its process running.
+        Unknown,
+        /// The server ends the process and records `succeeded`. The caller never reads the reply, which the socket
+        /// client reports as `unknown`.
+        ReplyLost,
+        /// As `ReplyLost`, reported as a backend error.
+        ReplyLostAsError,
+        /// As `StillRunning`, and from then on the provider lists nothing under the name, as it does for another
+        /// principal's token or after it lost its journal.
+        ReplyLostThenUnlisted,
+        /// The caller loses the reply while the server still runs the stop: the ID stays `pending` and the
+        /// incarnation `stopping`. The server admits another ID beside it.
+        StillRunning,
+        /// The ID is answered `pending`, and the query that reads it back loses its reply.
+        PollLost,
+        /// The request is never written: nothing is recorded and nothing happens.
+        NotSent,
     }
 
     impl Dbl {
@@ -1901,6 +1932,20 @@ pub(crate) mod tests {
                 i.root_pid = Some(pid);
             }
         }
+        /// The next `n` new stop request IDs meet `fault`.
+        pub(super) fn fail_stops(&self, fault: StopFault, n: u32) {
+            let mut stops = self.2.lock().unwrap();
+            stops.fault = Some(fault);
+            stops.faults = n;
+        }
+        /// The provider lists nothing under this incarnation's service name, as it does for another principal's
+        /// token or after it lost its journal.
+        pub(super) fn forget(&self, inc: &IncarnationId) {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|_, (_, incs)| incs.iter().all(|i| i.id.as_ref() != Some(inc)));
+        }
         /// The process of this incarnation dies.
         pub(super) fn crash(&self, inc: &IncarnationId) {
             let mut g = self.0.lock().unwrap();
@@ -1939,9 +1984,17 @@ pub(crate) mod tests {
                 .flat_map(|(_, v)| v.iter())
                 .find(|i| i.id.as_ref() == Some(inc))
             {
-                Some(i) if i.lifecycle == Some(Lifecycle::Running) => Liveness::Live,
-                Some(i) if i.lifecycle == Some(Lifecycle::Uncertain) => Liveness::Live,
-                Some(_) => Liveness::Gone,
+                // As the real journal: only an ended incarnation is gone.
+                Some(i)
+                    if matches!(
+                        i.lifecycle,
+                        Some(Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Removed)
+                    ) =>
+                {
+                    Liveness::Gone
+                }
+                Some(i) if i.lifecycle == Some(Lifecycle::Uncertain) => Liveness::Unknown,
+                Some(_) => Liveness::Live,
                 None => Liveness::Unknown,
             }
         }
@@ -2047,35 +2100,94 @@ pub(crate) mod tests {
                 Mutation::Stop { .. } => {
                     let mut stops = self.2.lock().unwrap();
                     let request = env.request.to_string();
+                    stops.asked.push(request.clone());
                     if let Some(answer) = stops.answered.get(&request) {
                         answer.clone()
                     } else {
-                        let busy = stops.busy > 0;
-                        let want = env.incarnation.clone().unwrap();
-                        for i in g
-                            .get_mut(&name)
-                            .unwrap()
-                            .1
-                            .iter_mut()
-                            .filter(|i| i.id.as_ref() == Some(&want))
-                        {
-                            i.lifecycle = Some(if busy {
-                                Lifecycle::Uncertain
-                            } else {
-                                Lifecycle::Exited
-                            });
-                        }
-                        let answer = if busy {
-                            stops.busy -= 1;
-                            OperationState::Failed {
-                                reason: format!("cleanup-pending: inc-{want} could not be killed: Device or resource busy (os error 16)"),
-                            }
+                        let fault = if stops.faults > 0 {
+                            stops.faults -= 1;
+                            stops.fault
                         } else {
-                            stops.ended += 1;
-                            OperationState::Succeeded { result: json!({}) }
+                            None
+                        };
+                        if fault == Some(StopFault::NotSent) {
+                            return Err(BackendError::NotSent("the socket is closed".into()));
+                        }
+                        let want = env.incarnation.clone().unwrap();
+                        let i = g
+                            .get_mut(&name)
+                            .and_then(|(_, incs)| {
+                                incs.iter_mut().find(|i| i.id.as_ref() == Some(&want))
+                            })
+                            .ok_or_else(|| {
+                                BackendError::Refused(Refusal::new(
+                                    "incarnation",
+                                    "unknown-incarnation",
+                                    None,
+                                ))
+                            })?;
+                        // As the real journal: an ended incarnation takes no stop. One that is `stopping` or
+                        // `uncertain` takes another, whatever became of the earlier one.
+                        if matches!(
+                            i.lifecycle,
+                            Some(Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Removed)
+                        ) {
+                            return Err(BackendError::Refused(Refusal::new(
+                                "incarnation",
+                                "incarnation-state",
+                                None,
+                            )));
+                        }
+                        let busy = fault.is_none() && stops.busy > 0;
+                        i.lifecycle = Some(match fault {
+                            Some(
+                                StopFault::Unknown
+                                | StopFault::StillRunning
+                                | StopFault::PollLost
+                                | StopFault::ReplyLostThenUnlisted,
+                            ) => Lifecycle::Stopping,
+                            _ if busy => Lifecycle::Uncertain,
+                            _ => Lifecycle::Exited,
+                        });
+                        let answer = match fault {
+                            Some(StopFault::Unknown) => OperationState::Unknown {
+                                reason: "the target cannot be ended".into(),
+                            },
+                            Some(
+                                StopFault::StillRunning
+                                | StopFault::PollLost
+                                | StopFault::ReplyLostThenUnlisted,
+                            ) => OperationState::Pending,
+                            _ if busy => {
+                                stops.busy -= 1;
+                                OperationState::Failed {
+                                    reason: format!("cleanup-pending: inc-{want} could not be killed: Device or resource busy (os error 16)"),
+                                }
+                            }
+                            _ => {
+                                stops.ended += 1;
+                                OperationState::Succeeded { result: json!({}) }
+                            }
                         };
                         stops.answered.insert(request, answer.clone());
-                        answer
+                        if fault == Some(StopFault::ReplyLostThenUnlisted) {
+                            g.remove(&name);
+                        }
+                        match fault {
+                            Some(
+                                StopFault::ReplyLost
+                                | StopFault::StillRunning
+                                | StopFault::ReplyLostThenUnlisted,
+                            ) => {
+                                OperationState::Unknown {
+                                    reason: "no reply after the request was sent: the peer closed before replying".into(),
+                                }
+                            }
+                            Some(StopFault::ReplyLostAsError) => {
+                                return Err(BackendError::Backend("the reply was lost".into()))
+                            }
+                            _ => answer,
+                        }
                     }
                 }
                 Mutation::Remove => {
@@ -2102,8 +2214,10 @@ pub(crate) mod tests {
             })
         }
         fn operation(&self, _: &SessionId, _: &RequestId) -> Result<Operation, BackendError> {
-            Err(BackendError::Backend(
-                "double keeps no operation log".into(),
+            // Only a stop is ever answered `pending`, and the query for it loses its reply, as the socket client
+            // reports that.
+            Err(BackendError::NotSent(
+                "the peer closed before replying".into(),
             ))
         }
         fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
@@ -2208,6 +2322,14 @@ pub(crate) mod tests {
     }
 
     fn authority(dir: &Path, dbl: &Dbl, clock: Arc<dyn Clock>) -> Arc<Reservations> {
+        authority_over(dir, Arc::new(dbl.clone()) as Arc<dyn DurableRecord>, clock)
+    }
+
+    fn authority_over(
+        dir: &Path,
+        record: Arc<dyn DurableRecord>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Reservations> {
         let config = DomainConfig {
             capacity: resources(true),
             control_plane: resources(false),
@@ -2227,7 +2349,7 @@ pub(crate) mod tests {
         let (r, _) = Reservations::open(
             &dir.join("controllers"),
             Arc::new(ledger),
-            Arc::new(dbl.clone()) as Arc<dyn DurableRecord>,
+            record,
             clock,
             settings,
         )
@@ -2450,10 +2572,61 @@ pub(crate) mod tests {
         }
 
         fn with_stop_retry_every(every: Duration) -> OneIdleReplica {
-            let f = fixture();
             let dir = tmp("melt-sched-busy-stop");
             let dbl = Dbl::default();
             let clock = StepClock::new();
+            // The provider and the release gate are the production ones over the double.
+            let seen = Arc::new(SeenIncarnations::open(&dir.0.join("incarnations.json")).unwrap());
+            let record = Arc::new(ProviderRecord {
+                backend: Arc::new(dbl.clone()),
+                seen: Arc::clone(&seen),
+            });
+            let authority = authority_over(&dir.0, record, Arc::clone(&clock) as Arc<dyn Clock>);
+            let backend = Arc::new(RecordingBackend {
+                inner: Arc::new(dbl.clone()),
+                seen,
+            });
+            let s = OneIdleReplica::wired(dir, dbl, clock, authority, backend);
+            s.wired.launcher.set_stop_retry_every(every);
+            s
+        }
+
+        /// The same replica with every provider call over a unix socket, through the backend and the release gate
+        /// `melt deploy scheduler` builds (`production_deps`). With `redial` off the backend is the one it built
+        /// before it dialled again.
+        fn over_socket(redial: bool) -> (OneIdleReplica, SocketProvider) {
+            // A short name: a unix socket path is bounded.
+            let dir = tmp("mss");
+            let dbl = Dbl::default();
+            let (socket, token_file) = (dir.0.join("s"), dir.0.join("token"));
+            let provider = SocketProvider::serve(&socket, dbl.clone());
+            std::fs::write(&token_file, "token").unwrap();
+            let mut spec = scaled_spec(&dir.0, "    scale: {max: 2}\n");
+            let c = spec.fastenv.as_mut().expect("a native spec");
+            c.socket = socket;
+            c.token_file = token_file;
+            let keys = QueueKeys::take(queue_api(&spec).unwrap()).unwrap();
+            let mut deps = production_deps(&spec, keys).unwrap();
+            if !redial {
+                deps.backend = Arc::new(RecordingBackend {
+                    inner: Arc::new(crate::native_deploy::connect(&spec).unwrap()),
+                    seen: Arc::clone(&deps.backend.seen),
+                });
+            }
+            let authority = deps.authority(&wire_config(native(), &dir.0)).unwrap();
+            let backend = deps.backend();
+            let s = OneIdleReplica::wired(dir, dbl, StepClock::new(), authority, backend);
+            (s, provider)
+        }
+
+        fn wired(
+            dir: Dir,
+            dbl: Dbl,
+            clock: Arc<StepClock>,
+            authority: Arc<Reservations>,
+            backend: Arc<dyn Backend>,
+        ) -> OneIdleReplica {
+            let f = fixture();
             let client = QuicControllerClient::connect(
                 f.stub.server.local_addr(),
                 "localhost",
@@ -2464,14 +2637,13 @@ pub(crate) mod tests {
             .unwrap();
             let mut wired = wire(
                 wire_config(native(), &dir.0),
-                authority(&dir.0, &dbl, Arc::clone(&clock) as Arc<dyn Clock>),
-                Arc::new(dbl.clone()),
+                authority,
+                backend,
                 client,
                 Arc::clone(&clock) as Arc<dyn Clock>,
                 None,
             )
             .unwrap();
-            wired.launcher.set_stop_retry_every(every);
             f.stub.state.lock().unwrap().pending = 1;
             let first = wired.scheduler.tick();
             assert_eq!(first.started.len(), 1, "{first:?}");
@@ -2508,6 +2680,438 @@ pub(crate) mod tests {
         fn held(&self) -> usize {
             self.wired.scheduler.held_replicas().unwrap().len()
         }
+
+        fn state(&self) -> ReplicaState {
+            self.wired.scheduler.held_replicas().unwrap()[0].state
+        }
+
+        /// Ten passes in which nothing is stopped or released. Returns the lines that report the stop by name.
+        fn pass_held(&mut self) -> Vec<String> {
+            let mut lines = Vec::new();
+            for _ in 0..10 {
+                let r = self.pass();
+                assert!(r.stopped.is_empty() && r.released.is_empty(), "{r:?}");
+                lines.extend(event_lines("render", &r));
+            }
+            lines.retain(|l| l.contains("failed 3 times"));
+            lines
+        }
+
+        /// Pass until a stop reaches the provider, and return that pass.
+        fn pass_to_first_stop(&mut self) -> TickReport {
+            for _ in 0..10 {
+                let r = self.pass();
+                if !self.dbl.2.lock().unwrap().asked.is_empty() {
+                    return r;
+                }
+            }
+            panic!("no stop was asked in 10 passes");
+        }
+    }
+
+    const ONE_REPLICA: &str = "replica/shop/render/1";
+
+    /// What the socket provider does with the reply to the next stop, after the double has taken the stop.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReplyFault {
+        /// The connection is closed with no reply.
+        Closed,
+        /// As `Closed`, and the provider then answers nobody until `come_back`.
+        ClosedAndAway,
+        /// A reply over the frame bound: the client reads part of it, and the rest stays on the connection.
+        Oversize,
+    }
+
+    #[derive(Default)]
+    struct SocketState {
+        next_stop_reply: Option<ReplyFault>,
+        away: bool,
+        /// The next request is read and its connection closed, with nothing done.
+        hang_up: bool,
+    }
+
+    /// The double behind a unix socket, one line asked and one answered, as the real server frames it. The client
+    /// is the real `WireBackend` over `UnixTransport`.
+    struct SocketProvider(Arc<Mutex<SocketState>>);
+
+    impl SocketProvider {
+        fn serve(socket: &Path, dbl: Dbl) -> SocketProvider {
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            let state = Arc::new(Mutex::new(SocketState::default()));
+            let shared = Arc::clone(&state);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (dbl, state) = (dbl.clone(), Arc::clone(&shared));
+                    std::thread::spawn(move || serve_connection(stream, &dbl, &state));
+                }
+            });
+            SocketProvider(state)
+        }
+        fn lose_next_stop_reply(&self, fault: ReplyFault) {
+            self.0.lock().unwrap().next_stop_reply = Some(fault);
+        }
+        fn hang_up_on_the_next_request(&self) {
+            self.0.lock().unwrap().hang_up = true;
+        }
+        fn come_back(&self) {
+            self.0.lock().unwrap().away = false;
+        }
+    }
+
+    /// One connection, until it ends. Returning closes it.
+    fn serve_connection(
+        stream: std::os::unix::net::UnixStream,
+        dbl: &Dbl,
+        state: &Mutex<SocketState>,
+    ) {
+        use std::io::{BufRead as _, Write as _};
+        let mut out = stream.try_clone().unwrap();
+        for line in std::io::BufReader::new(stream).lines() {
+            let Ok(line) = line else { return };
+            {
+                let mut s = state.lock().unwrap();
+                if s.away || std::mem::take(&mut s.hang_up) {
+                    return;
+                }
+            }
+            let mut v: Value = serde_json::from_str(&line).unwrap();
+            v.as_object_mut().unwrap().remove("token");
+            let answer = if v.get("hello").is_some() {
+                Ok(
+                    json!({"version": PROTOCOL_VERSION, "capabilities": dbl.capabilities().unwrap()}),
+                )
+            } else if v["query"] == "snapshot" {
+                let scope = serde_json::from_value(v["scope"].take()).unwrap();
+                dbl.snapshot(&scope).map(|s| json!(s))
+            } else {
+                let env: Envelope = serde_json::from_value(v).unwrap();
+                let fault = match env.body {
+                    Mutation::Stop { .. } => state.lock().unwrap().next_stop_reply.take(),
+                    _ => None,
+                };
+                let answer = dbl.submit(&env).map(|op| json!(op));
+                match fault {
+                    None => answer,
+                    Some(ReplyFault::Closed) => return,
+                    Some(ReplyFault::ClosedAndAway) => {
+                        state.lock().unwrap().away = true;
+                        return;
+                    }
+                    Some(ReplyFault::Oversize) => {
+                        let _ = writeln!(out, "{}", "x".repeat(MAX_FRAME_BYTES + 64));
+                        continue;
+                    }
+                }
+            };
+            let reply = match answer {
+                Ok(result) => json!({"ok": true, "result": result}),
+                Err(BackendError::Refused(r)) => json!({"ok": false, "error":
+                    {"kind": "refused", "message": r.to_string(), "refusal": r}}),
+                Err(e) => {
+                    json!({"ok": false, "error": {"kind": "failed", "message": e.to_string()}})
+                }
+            };
+            if writeln!(out, "{reply}").is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_reply_lost_on_the_wire_frees_the_slot_of_a_gone_replica_in_that_pass() {
+        for fault in [ReplyFault::Closed, ReplyFault::Oversize] {
+            let (mut s, provider) = OneIdleReplica::over_socket(true);
+            provider.lose_next_stop_reply(fault);
+            let r = s.pass_to_first_stop();
+            assert_eq!(r.released, [ONE_REPLICA], "{fault:?}: {r:?}");
+            assert_eq!(s.held(), 0, "{fault:?}");
+            assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_reply_lost_on_the_wire_is_followed_by_a_fresh_id_on_a_new_connection() {
+        for fault in [ReplyFault::Closed, ReplyFault::Oversize] {
+            let (mut s, provider) = OneIdleReplica::over_socket(true);
+            s.dbl.fail_stops(StopFault::StillRunning, 1);
+            provider.lose_next_stop_reply(fault);
+            let r = s.pass_to_first_stop();
+            assert!(r.released.is_empty(), "{fault:?}: {r:?}");
+            assert!(
+                r.observations.iter().any(|o| o.contains("still reports")),
+                "{fault:?}: the state was read on a new connection: {r:?}"
+            );
+            let r = s.pass();
+            assert_eq!(r.released, [ONE_REPLICA], "{fault:?}: {r:?}");
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.asked.len(), 2, "{fault:?}");
+            assert_ne!(stops.asked[0], stops.asked[1], "{fault:?}: a fresh id");
+        }
+    }
+
+    #[test]
+    fn a_provider_away_after_a_lost_stop_reply_is_dialled_again_when_it_returns() {
+        let (mut s, provider) = OneIdleReplica::over_socket(true);
+        s.dbl.fail_stops(StopFault::StillRunning, 1);
+        provider.lose_next_stop_reply(ReplyFault::ClosedAndAway);
+        s.pass_to_first_stop();
+        for _ in 0..5 {
+            let r = s.pass();
+            assert!(r.released.is_empty(), "{r:?}");
+        }
+        assert_eq!(s.held(), 1, "nothing proves it gone");
+        assert_eq!(s.state(), ReplicaState::Uncertain);
+        provider.come_back();
+        let r = s.pass();
+        assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
+        assert_eq!(s.held(), 0);
+    }
+
+    #[test]
+    fn a_read_on_a_dropped_connection_is_made_again_on_a_new_one() {
+        let (s, provider) = OneIdleReplica::over_socket(true);
+        provider.hang_up_on_the_next_request();
+        let seen = s.wired.launcher.liveness(&s.incarnation);
+        assert!(matches!(seen, Observed::Known(true)), "{seen:?}");
+    }
+
+    #[test]
+    fn defeat_run_without_the_redial_a_lost_connection_holds_the_slot() {
+        // A dropped connection answers no later read.
+        let (s, provider) = OneIdleReplica::over_socket(false);
+        provider.hang_up_on_the_next_request();
+        for _ in 0..2 {
+            let seen = s.wired.launcher.liveness(&s.incarnation);
+            assert!(matches!(seen, Observed::Unknown { .. }), "{seen:?}");
+        }
+        // A gone replica is not seen to be gone, and a running one is asked nothing more.
+        for running in [false, true] {
+            let (mut s, provider) = OneIdleReplica::over_socket(false);
+            if running {
+                s.dbl.fail_stops(StopFault::StillRunning, 1);
+            }
+            provider.lose_next_stop_reply(ReplyFault::Closed);
+            s.pass_to_first_stop();
+            for _ in 0..10 {
+                s.pass();
+            }
+            assert_eq!(s.held(), 1, "running {running}");
+            assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1, "running {running}");
+        }
+        // After a reply over the frame bound the connection is out of step: the state is not read.
+        let (mut s, provider) = OneIdleReplica::over_socket(false);
+        provider.lose_next_stop_reply(ReplyFault::Oversize);
+        let r = s.pass_to_first_stop();
+        assert!(r.released.is_empty(), "{r:?}");
+        assert!(
+            r.observations.iter().any(|o| o.contains("was not read")),
+            "{r:?}"
+        );
+    }
+
+    // ---- a stop that gets no answer (feature melt-replica-stop-unknown-answer-retry) -----------------------
+
+    #[test]
+    fn a_stop_whose_reply_is_lost_frees_the_slot_in_that_pass_when_the_replica_is_gone() {
+        for fault in [StopFault::ReplyLost, StopFault::ReplyLostAsError] {
+            let mut s = OneIdleReplica::new();
+            s.dbl.fail_stops(fault, 1);
+            let r = s.pass_to_first_stop();
+            assert_eq!(r.stopped, [ONE_REPLICA], "{fault:?}: {r:?}");
+            assert_eq!(r.released, [ONE_REPLICA], "{fault:?}: {r:?}");
+            assert_eq!(s.held(), 0, "{fault:?}");
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.asked.len(), 1, "{fault:?}: one stop ended it");
+            assert_eq!(stops.ended, 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_whose_reply_is_lost_is_asked_again_under_a_fresh_id_while_the_replica_runs() {
+        for fault in [
+            StopFault::Unknown,
+            StopFault::StillRunning,
+            StopFault::PollLost,
+        ] {
+            let mut s = OneIdleReplica::new();
+            s.dbl.fail_stops(fault, 1);
+            let r = s.pass_to_first_stop();
+            assert!(r.released.is_empty(), "{fault:?}: {r:?}");
+            assert!(
+                r.observations
+                    .iter()
+                    .any(|o| o.contains("stop outcome unknown")
+                        && o.contains("still reports")
+                        && o.contains("Stopping")),
+                "{fault:?}: the state was read: {r:?}"
+            );
+            assert_eq!(s.held(), 1, "{fault:?}: it runs, so its slot is held");
+            assert_eq!(s.state(), ReplicaState::Draining, "{fault:?}: one try");
+            let r = s.pass();
+            assert_eq!(r.released, [ONE_REPLICA], "{fault:?}: {r:?}");
+            assert_eq!(s.held(), 0, "{fault:?}");
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.asked.len(), 2, "{fault:?}");
+            assert_ne!(stops.asked[0], stops.asked[1], "{fault:?}: a fresh id");
+            assert_eq!(stops.ended, 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_that_was_never_written_is_repeated_under_the_same_id() {
+        let mut s = OneIdleReplica::new();
+        s.dbl.fail_stops(StopFault::NotSent, 1);
+        let r = s.pass_to_first_stop();
+        assert!(r.released.is_empty(), "{r:?}");
+        let r = s.pass();
+        assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
+        let stops = s.dbl.2.lock().unwrap();
+        assert_eq!(stops.asked.len(), 2);
+        assert_eq!(stops.asked[0], stops.asked[1]);
+    }
+
+    #[test]
+    fn a_replica_the_provider_lists_nothing_for_keeps_its_slot_and_is_reported_by_name() {
+        let mut s = OneIdleReplica::new();
+        s.dbl.forget(&s.incarnation);
+        let reports = s.pass_held();
+        assert_eq!(reports.len(), 1, "reported once: {reports:?}");
+        let inc = s.incarnation.to_string();
+        for part in [
+            "render: stop of replica/shop/render/1 ",
+            inc.as_str(),
+            "not known to the provider",
+            "capacity held",
+        ] {
+            assert!(reports[0].contains(part), "{part}: {}", reports[0]);
+        }
+        assert_eq!(s.held(), 1, "an empty answer proves nothing");
+        assert!(s.dbl.2.lock().unwrap().asked.is_empty(), "no stop is sent");
+    }
+
+    #[test]
+    fn an_empty_answer_after_a_lost_stop_reply_keeps_the_slot_and_is_reported_by_name() {
+        let mut s = OneIdleReplica::new();
+        s.dbl.fail_stops(StopFault::ReplyLostThenUnlisted, 1);
+        let r = s.pass_to_first_stop();
+        assert!(r.stopped.is_empty() && r.released.is_empty(), "{r:?}");
+        assert!(
+            r.observations
+                .iter()
+                .any(|o| o.contains("stop outcome unknown")
+                    && o.contains("the provider lists nothing under the name")),
+            "{r:?}"
+        );
+        let reports = s.pass_held();
+        assert_eq!(reports.len(), 1, "reported once: {reports:?}");
+        let inc = s.incarnation.to_string();
+        for part in [
+            "render: stop of replica/shop/render/1 ",
+            inc.as_str(),
+            "not known to the provider",
+            "capacity held",
+            "marked uncertain",
+        ] {
+            assert!(reports[0].contains(part), "{part}: {}", reports[0]);
+        }
+        assert_eq!(s.held(), 1, "an empty answer proves nothing");
+        assert_eq!(s.state(), ReplicaState::Uncertain);
+        assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1);
+    }
+
+    #[test]
+    fn defeat_run_reading_an_empty_answer_as_gone_frees_the_slot() {
+        for after_a_lost_reply in [false, true] {
+            let mut s = OneIdleReplica::new();
+            s.wired
+                .launcher
+                .set_defeat(melt_runtime::scheduler_launcher::LauncherDefeat::ReadEmptyAsGone);
+            let r = if after_a_lost_reply {
+                s.dbl.fail_stops(StopFault::ReplyLostThenUnlisted, 1);
+                // The pass that lost the reply: a later one would be freed by the guard in `stop` alone.
+                s.pass_to_first_stop()
+            } else {
+                s.dbl.forget(&s.incarnation);
+                s.pass()
+            };
+            assert_eq!(
+                r.released,
+                [ONE_REPLICA],
+                "lost reply {after_a_lost_reply}: {r:?}"
+            );
+            assert_eq!(s.held(), 0, "lost reply {after_a_lost_reply}");
+        }
+    }
+
+    #[test]
+    fn a_stop_unknown_after_three_tries_is_named_and_marked_uncertain() {
+        // The interval is out of reach, so only the first tries can ask the provider, however slow the host.
+        let mut s = OneIdleReplica::with_stop_retry_every(Duration::from_secs(86_400));
+        s.dbl.fail_stops(StopFault::Unknown, u32::MAX);
+        let mut lines = Vec::new();
+        let mut asked_at_report = None;
+        for _ in 0..20 {
+            let r = s.pass();
+            let said = event_lines("render", &r);
+            let ids = s.dbl.2.lock().unwrap().answered.len();
+            if said.iter().any(|l| l.contains("failed 3 times")) {
+                asked_at_report = Some(ids);
+            }
+            if ids < 3 {
+                assert_ne!(s.state(), ReplicaState::Uncertain, "marked too early");
+            }
+            lines.extend(said);
+        }
+        let reports: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("failed 3 times"))
+            .collect();
+        assert_eq!(reports.len(), 1, "reported once: {lines:?}");
+        let inc = s.incarnation.to_string();
+        for part in [
+            "render: stop of replica/shop/render/1 ",
+            inc.as_str(),
+            "stop outcome unknown",
+            "capacity held",
+            "marked uncertain",
+        ] {
+            assert!(reports[0].contains(part), "{part}: {}", reports[0]);
+        }
+        assert_eq!(
+            asked_at_report,
+            Some(3),
+            "three new requests, then the report"
+        );
+        assert_eq!(
+            s.dbl.2.lock().unwrap().answered.len(),
+            3,
+            "no further request before the retry interval"
+        );
+        assert_eq!(s.held(), 1, "the replica runs, so its slot is held");
+        assert_eq!(s.state(), ReplicaState::Uncertain, "and it is marked");
+        // The replica goes by other means: the next pass sees it gone and frees the slot.
+        s.dbl.crash(&s.incarnation);
+        let r = s.pass();
+        assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
+        assert_eq!(s.held(), 0);
+    }
+
+    #[test]
+    fn after_three_unknown_tries_a_later_fresh_stop_frees_the_marked_replicas_slot() {
+        let mut s = OneIdleReplica::with_stop_retry_every(Duration::from_millis(1));
+        s.dbl.fail_stops(StopFault::Unknown, 5);
+        let mut marked = false;
+        for _ in 0..40 {
+            s.pass();
+            if s.held() == 0 {
+                break;
+            }
+            marked |= s.state() == ReplicaState::Uncertain;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(marked, "marked on the way");
+        assert_eq!(s.held(), 0, "the sixth request succeeds and frees the slot");
+        assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 6);
     }
 
     #[test]
@@ -2589,6 +3193,11 @@ pub(crate) mod tests {
             "no further request before the retry interval"
         );
         assert_eq!(s.held(), 1, "the replica is not gone, so its slot is held");
+        assert_eq!(
+            s.state(),
+            ReplicaState::Draining,
+            "a busy answer is an answer: the replica is not marked uncertain"
+        );
         // The replica goes by other means: the next pass sees it gone and frees the slot.
         s.dbl.crash(&s.incarnation);
         let r = s.pass();
@@ -2609,6 +3218,37 @@ pub(crate) mod tests {
         }
         assert_eq!(s.held(), 0, "the sixth request succeeds and frees the slot");
         assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 6);
+    }
+
+    #[test]
+    fn defeat_run_without_the_unknown_stop_handling_the_slot_is_held() {
+        let defeated = || {
+            let s = OneIdleReplica::new();
+            s.wired
+                .launcher
+                .set_defeat(melt_runtime::scheduler_launcher::LauncherDefeat::KeepUnansweredStop);
+            s
+        };
+        // An unknown answer is read back under its one ID for good, and the replica is not marked.
+        for fault in [
+            StopFault::Unknown,
+            StopFault::StillRunning,
+            StopFault::PollLost,
+        ] {
+            let mut s = defeated();
+            s.dbl.fail_stops(fault, 1);
+            for _ in 0..10 {
+                s.pass();
+            }
+            assert_eq!(s.held(), 1, "{fault:?}");
+            assert_eq!(s.state(), ReplicaState::Draining, "{fault:?}");
+            assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 1, "{fault:?}");
+        }
+        // A lost reply does not free the slot in its own pass.
+        let mut s = defeated();
+        s.dbl.fail_stops(StopFault::ReplyLost, 1);
+        let r = s.pass_to_first_stop();
+        assert!(r.released.is_empty(), "{r:?}");
     }
 
     #[test]
