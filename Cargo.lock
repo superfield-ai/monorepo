@@ -5161,14 +5161,17 @@ dependencies = [
 name = "melt-pg"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "fallible-iterator",
  "getrandom 0.4.3",
+ "hmac 0.13.0",
  "melt-core",
  "melt-runtime",
  "melt-test",
  "postgres-protocol",
  "rustls",
+ "sha2 0.11.0",
  "tokio",
 ]
 
