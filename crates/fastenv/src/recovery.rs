@@ -45,6 +45,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::backend::{ExitView, IncarnationId, Lifecycle};
+use crate::containment::SubtreeState;
 use crate::journal::{cgroup_name, IncarnationView, Journal, JournalError, ProcessIdentity};
 
 /// What the host says about one process.
@@ -86,6 +87,16 @@ pub trait ProcessProbe {
     fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>>;
     /// Kill every process in a daemon-owned cgroup, by its name.
     fn kill_cgroup(&self, name: &str) -> io::Result<()>;
+    /// Whether a daemon-owned cgroup and everything below it is empty. The
+    /// default reads the members alone, for a probe that owns no cgroup
+    /// directory.
+    fn observe_cgroup(&self, name: &str) -> io::Result<SubtreeState> {
+        let members = self.cgroup_pids(name)?.len() as u64;
+        Ok(match std::num::NonZeroU64::new(members) {
+            Some(processes) => SubtreeState::Live { processes },
+            None => SubtreeState::RecursivelyEmpty,
+        })
+    }
     /// Remove an empty daemon-owned cgroup, by its name. The default does
     /// nothing, for a probe that owns no cgroup directory.
     fn remove_cgroup(&self, _name: &str) -> io::Result<()> {
@@ -100,35 +111,67 @@ pub struct Adopted {
     pub pin: Box<dyn Pin>,
 }
 
-/// How long cleanup waits for a killed cgroup to empty. A kill is asynchronous:
-/// the kernel ends the members and the parent reaps them, neither instantly.
+/// How long cleanup waits for a killed cgroup to empty and be removed. A kill is
+/// asynchronous: the kernel ends the members, none instantly, and `cgroup.procs`
+/// can stop listing a process while one of its threads is still in the cgroup.
 pub const CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Kill every process in a daemon-owned cgroup, wait, bounded, until it holds
-/// no member, then remove the empty directory. `false` means a member outlived
-/// the grace and the directory was left: nothing is ever forced out from under
-/// a live process.
-pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool> {
-    if !kill_and_wait(probe, name)? {
-        return Ok(false);
-    }
-    probe.remove_cgroup(name)?;
-    Ok(true)
+/// How often cleanup looks again while it waits.
+const CLEANUP_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Which step of a cleanup failed.
+#[derive(Debug)]
+pub enum CleanupError {
+    /// The kill, or reading whether it landed.
+    Kill(io::Error),
+    /// The rmdir of the emptied cgroup.
+    Remove(io::Error),
 }
 
-/// Kill every process in a daemon-owned cgroup and wait, bounded, until it
-/// holds no member. The directory stays. `false` means a member outlived the
-/// grace.
-fn kill_and_wait(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool> {
-    probe.kill_cgroup(name)?;
+/// Kill every process in a daemon-owned cgroup, wait, bounded, until its whole
+/// subtree is empty, then remove the directory, asking again while the kernel
+/// answers busy. The wait and the rmdir share one [`CLEANUP_GRACE`]. `false`
+/// means a member outlived the grace and the directory was left: nothing is ever
+/// forced out from under a live process.
+pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> Result<bool, CleanupError> {
     let until = std::time::Instant::now() + CLEANUP_GRACE;
-    while !probe.cgroup_pids(name)?.is_empty() {
-        if std::time::Instant::now() >= until {
-            return Ok(false);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    if !kill_and_wait(probe, name, until).map_err(CleanupError::Kill)? {
+        return Ok(false);
     }
-    Ok(true)
+    loop {
+        match probe.remove_cgroup(name) {
+            Ok(()) => return Ok(true),
+            Err(e)
+                if e.raw_os_error() == Some(libc::EBUSY) && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(CLEANUP_POLL)
+            }
+            Err(e) => return Err(CleanupError::Remove(e)),
+        }
+    }
+}
+
+/// Kill every process in a daemon-owned cgroup and wait until `until` for its
+/// whole subtree to be empty. The directory stays. `false` means a member
+/// outlived the wait.
+fn kill_and_wait(
+    probe: &dyn ProcessProbe,
+    name: &str,
+    until: std::time::Instant,
+) -> io::Result<bool> {
+    probe.kill_cgroup(name)?;
+    loop {
+        match probe.observe_cgroup(name)? {
+            SubtreeState::RecursivelyEmpty => return Ok(true),
+            state if std::time::Instant::now() >= until => {
+                return match state {
+                    SubtreeState::Unknown(why) => Err(io::Error::other(why)),
+                    _ => Ok(false),
+                }
+            }
+            _ => std::thread::sleep(CLEANUP_POLL),
+        }
+    }
 }
 
 /// The proof that a daemon-owned cgroup was killed and then read empty. Only
@@ -167,8 +210,8 @@ impl Cleanup {
 
 /// The one cleanup every incarnation release goes through. `Confirmed` only
 /// when `kill_and_remove` returned `Ok(true)` and a fresh read finds the cgroup
-/// empty. A kill error, an `Ok(false)` and a kill that left members all come
-/// back `Pending`, so no caller can drop the result and free capacity: the
+/// empty. A kill or rmdir error, an `Ok(false)` and a kill that left members all
+/// come back `Pending`, so no caller can drop the result and free capacity: the
 /// ledger release and the volume detach take the [`CleanupProof`] only
 /// `Confirmed` carries.
 pub fn confirm_cleanup(probe: &dyn ProcessProbe, name: &str) -> Cleanup {
@@ -179,10 +222,12 @@ pub fn confirm_cleanup(probe: &dyn ProcessProbe, name: &str) -> Cleanup {
 /// exited on its own: the directory is what `agent_inventory` reads until
 /// `remove`, which confirms again and removes it.
 pub fn confirm_members_gone(probe: &dyn ProcessProbe, name: &str) -> Cleanup {
-    confirm(probe, name, kill_and_wait(probe, name))
+    let until = std::time::Instant::now() + CLEANUP_GRACE;
+    let killed = kill_and_wait(probe, name, until).map_err(CleanupError::Kill);
+    confirm(probe, name, killed)
 }
 
-fn confirm(probe: &dyn ProcessProbe, name: &str, killed: io::Result<bool>) -> Cleanup {
+fn confirm(probe: &dyn ProcessProbe, name: &str, killed: Result<bool, CleanupError>) -> Cleanup {
     match killed {
         Ok(true) => match probe.cgroup_pids(name) {
             Ok(left) if left.is_empty() => Cleanup::Confirmed(CleanupProof(())),
@@ -197,7 +242,12 @@ fn confirm(probe: &dyn ProcessProbe, name: &str, killed: io::Result<bool>) -> Cl
         Ok(false) => Cleanup::Pending(format!(
             "cleanup-pending: a member of {name} outlived the grace"
         )),
-        Err(e) => Cleanup::Pending(format!("cleanup-pending: {name} could not be killed: {e}")),
+        Err(CleanupError::Kill(e)) => {
+            Cleanup::Pending(format!("cleanup-pending: {name} could not be killed: {e}"))
+        }
+        Err(CleanupError::Remove(e)) => {
+            Cleanup::Pending(format!("cleanup-pending: {name} could not be removed: {e}"))
+        }
     }
 }
 
@@ -775,6 +825,12 @@ impl ProcessProbe for LinuxProbe {
         f.write_all(b"1")
     }
 
+    fn observe_cgroup(&self, name: &str) -> io::Result<SubtreeState> {
+        Ok(crate::ns::nest::cgroups::observe_subtree(
+            &self.dir_of(name)?,
+        ))
+    }
+
     fn remove_cgroup(&self, name: &str) -> io::Result<()> {
         // A cgroup directory holds only kernel interface files, so an empty one
         // is removed with rmdir. A cgroup with members refuses, which is the
@@ -797,5 +853,311 @@ impl ProcessProbe for LinuxProbe {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::time::Instant;
+
+    use super::*;
+    use crate::ns::nest::cgroups::observe_subtree;
+
+    const CGROUP_FS: &str = "/sys/fs/cgroup";
+    const INC: &str = "inc-00000000-0000-4000-8000-00000000f5c5";
+    /// How many times a stop looks at the cgroup (a read of it, or an rmdir) before the test ends
+    /// the member it holds there.
+    const LOOKS_BEFORE_THE_END: u32 = 5;
+
+    /// A [`LinuxProbe`] that records every rmdir a stop makes, with what the subtree held at that
+    /// moment, and ends the held member only after the stop has looked [`LOOKS_BEFORE_THE_END`]
+    /// times.
+    struct Watched {
+        inner: LinuxProbe,
+        end_member: Box<dyn Fn()>,
+        rmdir: fn(&LinuxProbe, &str) -> io::Result<()>,
+        looks: Cell<u32>,
+        rmdirs: RefCell<Vec<(SubtreeState, Option<String>)>>,
+    }
+
+    impl Watched {
+        fn look(&self) {
+            self.looks.set(self.looks.get() + 1);
+            if self.looks.get() == LOOKS_BEFORE_THE_END {
+                (self.end_member)();
+            }
+        }
+    }
+
+    impl ProcessProbe for Watched {
+        fn boot_id(&self) -> io::Result<String> {
+            self.inner.boot_id()
+        }
+        fn observe(&self, pid: u32) -> io::Result<Option<Observed>> {
+            self.inner.observe(pid)
+        }
+        fn pin(&self, pid: u32) -> io::Result<Option<Box<dyn Pin>>> {
+            self.inner.pin(pid)
+        }
+        fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>> {
+            self.look();
+            self.inner.cgroup_pids(name)
+        }
+        fn kill_cgroup(&self, name: &str) -> io::Result<()> {
+            self.inner.kill_cgroup(name)
+        }
+        fn observe_cgroup(&self, name: &str) -> io::Result<SubtreeState> {
+            self.look();
+            self.inner.observe_cgroup(name)
+        }
+        fn remove_cgroup(&self, name: &str) -> io::Result<()> {
+            let held = observe_subtree(&self.inner.dir_of(name)?);
+            let done = (self.rmdir)(&self.inner, name);
+            let refused = done.as_ref().err().map(ToString::to_string);
+            self.rmdirs.borrow_mut().push((held, refused));
+            self.look();
+            done
+        }
+        fn list_reserved(&self) -> io::Result<Vec<String>> {
+            self.inner.list_reserved()
+        }
+    }
+
+    /// Stop the incarnation, and check that the stop waited for the held member and made its one
+    /// rmdir only once the subtree was empty.
+    fn assert_the_stop_waits(
+        inner: LinuxProbe,
+        rmdir: fn(&LinuxProbe, &str) -> io::Result<()>,
+        end_member: Box<dyn Fn()>,
+    ) {
+        let probe = Watched {
+            inner,
+            end_member,
+            rmdir,
+            looks: Cell::new(0),
+            rmdirs: RefCell::default(),
+        };
+        let verdict = confirm_cleanup(&probe, INC);
+        let rmdirs = probe.rmdirs.borrow();
+        assert!(
+            rmdirs
+                .iter()
+                .all(|(held, _)| *held == SubtreeState::RecursivelyEmpty),
+            "an rmdir ran before the subtree was empty: {rmdirs:?}; the stop answered {verdict:?}"
+        );
+        assert!(verdict.is_confirmed(), "{verdict:?}");
+        assert_eq!(*rmdirs, [(SubtreeState::RecursivelyEmpty, None)]);
+        assert!(probe.looks.get() >= LOOKS_BEFORE_THE_END);
+        assert!(!probe.inner.dir_of(INC).unwrap().exists());
+    }
+
+    /// A cgroup directory this test made. Removed when dropped.
+    struct Made(PathBuf);
+
+    impl Made {
+        fn new(dir: PathBuf) -> Made {
+            std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
+            Made(dir)
+        }
+    }
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            let until = Instant::now() + CLEANUP_GRACE;
+            while std::fs::remove_dir(&self.0).is_err() && self.0.exists() && Instant::now() < until
+            {
+                std::thread::sleep(CLEANUP_POLL);
+            }
+        }
+    }
+
+    /// A live process whose first thread has exited: a second thread runs on. Killed and reaped
+    /// when dropped.
+    struct FirstThreadExited(libc::pid_t);
+
+    /// The second thread of [`FirstThreadExited`]. It sleeps until it is killed.
+    extern "C" fn sleep_until_killed(_: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: raw system calls with no pointer arguments: die with the test thread that forked
+        // this process, then ppoll on no descriptor with no timeout.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            loop {
+                libc::syscall(libc::SYS_ppoll, 0usize, 0usize, 0usize, 0usize, 8usize);
+            }
+        }
+    }
+
+    impl FirstThreadExited {
+        fn start() -> FirstThreadExited {
+            let mut stack = vec![0u128; 4096];
+            // SAFETY: the forked child of this threaded process only makes system calls: it
+            // clones one thread onto its own copy of `stack`, then ends its first thread alone
+            // (`SYS_exit`, not `exit_group`).
+            let pid = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    let flags = libc::CLONE_VM | libc::CLONE_SIGHAND | libc::CLONE_THREAD;
+                    let top = stack.as_mut_ptr().add(stack.len()).cast();
+                    if libc::clone(sleep_until_killed, top, flags, std::ptr::null_mut()) < 0 {
+                        libc::_exit(1);
+                    }
+                    libc::syscall(libc::SYS_exit, 0);
+                }
+                pid
+            };
+            assert!(pid > 0, "fork: {}", io::Error::last_os_error());
+            let child = FirstThreadExited(pid);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            // `/proc/<pid>/stat` is the first thread's: `Z` once it has exited.
+            while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')))
+            {
+                assert!(Instant::now() < until, "the first thread did not exit");
+                std::thread::sleep(CLEANUP_POLL);
+            }
+            child
+        }
+    }
+
+    impl Drop for FirstThreadExited {
+        fn drop(&mut self) {
+            // SAFETY: the PID is this value's own unreaped child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// The real kernel. A thread that `cgroup.procs` does not list keeps the incarnation's cgroup
+    /// populated, as a killed multi-threaded job does while it exits. Moving the process in after
+    /// its first thread exited holds that state still.
+    #[test]
+    fn a_stop_waits_for_a_thread_cgroup_procs_does_not_list() {
+        let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let delegated = crate::run_cgroup::delegation_root(&mine, Path::new(CGROUP_FS));
+        crate::not_run_without!(
+            delegated.is_some(),
+            "a cgroup v2 subtree delegated to this uid (a process under user@UID.service)"
+        );
+        let reserved = Made::new(
+            delegated
+                .unwrap()
+                .join(format!("fscs-recovery-test-{}", std::process::id())),
+        );
+        let incarnation = Made::new(reserved.0.join(INC));
+        // Declared last, so it is dropped first: the cgroups empty before they are removed.
+        let member = FirstThreadExited::start();
+        let pid = member.0;
+        std::fs::write(incarnation.0.join("cgroup.procs"), pid.to_string()).unwrap();
+
+        let read = |file: &str| std::fs::read_to_string(incarnation.0.join(file)).unwrap();
+        assert_eq!(read("cgroup.procs"), "", "no process is listed");
+        assert!(read("cgroup.events").starts_with("populated 1\n"));
+        let threads = read("cgroup.threads");
+        assert_eq!(threads.lines().count(), 1, "{threads:?}");
+        assert_ne!(threads.trim(), pid.to_string(), "the second thread");
+        let early = std::fs::remove_dir(&incarnation.0).unwrap_err();
+        assert_eq!(early.raw_os_error(), Some(libc::EBUSY), "{early}");
+
+        let root = reserved.0.strip_prefix(CGROUP_FS).unwrap();
+        assert_the_stop_waits(
+            LinuxProbe::new(Path::new(CGROUP_FS), root.to_str().unwrap()),
+            |probe, name| probe.remove_cgroup(name),
+            // `cgroup.kill` does not reach a process whose first thread is outside the cgroup, so
+            // the test ends it.
+            Box::new(move || {
+                // SAFETY: the PID is the test's own unreaped child.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            }),
+        );
+    }
+
+    /// The same state on plain files, for a host that delegates no cgroup. The rmdir is the
+    /// kernel's answer as the real test observes it: busy while the group reads populated.
+    #[test]
+    fn a_stop_waits_while_a_populated_cgroup_lists_no_process() {
+        let fs = tempfile::tempdir().unwrap();
+        let dir = fs.path().join("reserved").join(INC);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "").unwrap();
+        std::fs::write(dir.join("cgroup.kill"), "").unwrap();
+        let events = dir.join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert_the_stop_waits(
+            LinuxProbe::new(fs.path(), "reserved"),
+            |probe, name| {
+                let dir = probe.dir_of(name)?;
+                if std::fs::read_to_string(dir.join("cgroup.events"))?.starts_with("populated 1") {
+                    return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                std::fs::remove_dir_all(dir)
+            },
+            Box::new(move || std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap()),
+        );
+    }
+
+    /// A cgroup that reads empty and answers busy to its first `busy` rmdirs.
+    struct BusyRmdir {
+        busy: u32,
+        asked: Cell<u32>,
+    }
+
+    impl ProcessProbe for BusyRmdir {
+        fn boot_id(&self) -> io::Result<String> {
+            Ok(String::new())
+        }
+        fn observe(&self, _pid: u32) -> io::Result<Option<Observed>> {
+            Ok(None)
+        }
+        fn pin(&self, _pid: u32) -> io::Result<Option<Box<dyn Pin>>> {
+            Ok(None)
+        }
+        fn cgroup_pids(&self, _name: &str) -> io::Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+        fn kill_cgroup(&self, _name: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove_cgroup(&self, _name: &str) -> io::Result<()> {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() > self.busy {
+                return Ok(());
+            }
+            Err(io::Error::from_raw_os_error(libc::EBUSY))
+        }
+        fn list_reserved(&self) -> io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn an_rmdir_answered_busy_is_asked_again_within_the_grace() {
+        let probe = BusyRmdir {
+            busy: 3,
+            asked: Cell::new(0),
+        };
+        assert!(confirm_cleanup(&probe, INC).is_confirmed());
+        assert_eq!(probe.asked.get(), 4);
+    }
+
+    #[test]
+    fn an_rmdir_still_busy_after_the_grace_is_reported_as_could_not_be_removed() {
+        let probe = BusyRmdir {
+            busy: u32::MAX,
+            asked: Cell::new(0),
+        };
+        let started = Instant::now();
+        let verdict = confirm_cleanup(&probe, INC);
+        assert!(started.elapsed() >= CLEANUP_GRACE);
+        assert!(probe.asked.get() > 1, "the rmdir was asked again");
+        let busy = io::Error::from_raw_os_error(libc::EBUSY);
+        assert_eq!(
+            verdict,
+            Cleanup::Pending(format!(
+                "cleanup-pending: {INC} could not be removed: {busy}"
+            ))
+        );
     }
 }

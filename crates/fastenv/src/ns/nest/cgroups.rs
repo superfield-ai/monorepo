@@ -199,7 +199,8 @@ pub fn observe_subtree(aggregate: &Path) -> SubtreeState {
     let mut populated = false;
     match walk(aggregate, &mut live, &mut populated) {
         Err(e) => SubtreeState::Unknown(e.to_string()),
-        // A zombie keeps a group populated while it lists no process; that is one live member, not none.
+        // A thread still exiting after its process's first thread keeps a group populated while it lists no
+        // process; that is one live member, not none. A zombie alone leaves it unpopulated.
         Ok(()) => match NonZeroU64::new(if live == 0 && populated { 1 } else { live }) {
             Some(processes) => SubtreeState::Live { processes },
             None => SubtreeState::RecursivelyEmpty,
