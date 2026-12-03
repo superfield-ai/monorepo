@@ -142,7 +142,9 @@ whose sha256 is not HEX, a file `readelf` cannot read, and a dynamically
 linked file. After the install it hashes the installed file again. On a
 mismatch it removes that file and writes no profile. HEX is the only binding
 between the build and the install, so the operator takes it from the build
-host, never from the copied directory.
+host, never from the copied directory. Nothing on the target host verifies the
+copied script itself, so the operator checks its digest against the build
+host's too.
 `bash fastenv-host-grant.sh --installed-sha256 HEX` runs without `sudo` and
 exits 0 only when the installed launcher's sha256 is HEX. The target host needs
 bash and `sha256sum`. An install there also needs `readelf` and `sudo`, plus
