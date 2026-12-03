@@ -90,6 +90,9 @@ regex = "1"
 
 
 [dev-dependencies]
+# The `--first-admin` tests of `melt dev` verify the Argon2id hash CCSD releases against the password. Tests only,
+# the version and features `melt-auth` links.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 # The tests that run the real queue registry (`scheduler_real_recovery`, `tests/migrate.rs`). `melt migrate` reaches
 # `QUEUE_DDL` through `melt-seed-includes`, so the binary needs no direct link.
 melt-queue = { version = "0.1.0", path = "../melt-queue" }

@@ -47,6 +47,8 @@
 //!   above use finds the value when it is planted in a store file and in a
 //!   log line, so it is not blind.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -55,6 +57,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
 use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
@@ -258,7 +261,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", stderr.lock().unwrap());

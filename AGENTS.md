@@ -32,7 +32,7 @@ bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
-bash scripts/ci-image-hand-run.sh seed   # once per host, with network: puts the pinned Postgres images in your melt store
+bash scripts/ci-image-hand-run.sh seed   # once per host and after an image pin changes, with network: puts the pinned test images in your melt store
 bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh <mode>
 ```
 

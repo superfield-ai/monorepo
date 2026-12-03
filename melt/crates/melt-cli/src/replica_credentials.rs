@@ -17,11 +17,12 @@
 //! - Once the incarnation is stopped: it revokes the fingerprint (`worker.revoke`), forgets the record, and
 //!   stops the socket. A revocation that fails keeps the record, and the launcher's next stop retries it.
 //!
-//! - Each secret the scaled service names (`secrets: {<name>: <host file>}`, feature
-//!   `melt-deploy-replica-leases-product-scopes`) is served on the same socket under its own scope,
-//!   `secret/<name>`, and the replica's environment names that scope in `MELT_SECRET_SCOPE_<NAME>`. The scheduler
-//!   reads the host file when it serves the replica. The bytes never become a file, an environment value or part
-//!   of the create.
+//! - Each secret the scaled service names (feature `melt-deploy-replica-leases-product-scopes`) is served on the
+//!   same socket under its own scope, `secret/<name>`, and the replica's environment names that scope in
+//!   `MELT_SECRET_SCOPE_<NAME>`. When the scheduler serves the replica it reads the host file
+//!   (`<name>: <host file>`), or asks CCSD for the active version of a static secret as its own UID
+//!   (`<name>: {ccsd, ccsd_socket}`, feature `melt-scheduler-scaled-secrets-from-ccsd`, [`release_ccsd_secret`]).
+//!   The bytes never become a file, an environment value or part of the create.
 //!
 //! The socket serves one replica. Its file is mode 0600 and the lease policy admits only this process's uid, the
 //! uid a native replica runs as (the spec's `user` is not mapped on the native provider), so the uid cannot tell
@@ -40,9 +41,14 @@
 //! `<state_dir>/cred/lease-audit.jsonl` before the reply (feature `melt-deploy-scheduler-lease-audit-durable-sink`,
 //! [`LeaseAuditLog`]). The file is mode 0600, each line is fsynced, and each names the SHA-256 of the line before
 //! it, across restarts. A line names no secret. When a line cannot be written the socket fails closed.
+//!
+//! The scheduler's own two private keys, the controller's and the worker CA's, come each from a host file or from
+//! CCSD ([`QueueKeys`], feature `melt-scheduler-queue-api-keys-from-ccsd`).
 
+use crate::deploy::{KeySource, QueueApiConn, SecretSource};
 use fastenv::backend::IncarnationId;
 use fastenv::reservations::Replica;
+use melt_cred::ccsd::{CcsdClient, CcsdError};
 use melt_cred::kms::{Kms, KEY_LEN};
 use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
 use melt_cred::socket::{AuditRecord, LeaseServer, ServerHandle, ServerOptions};
@@ -118,6 +124,44 @@ pub fn secret_name_refusals<'a>(names: impl IntoIterator<Item = &'a String>) -> 
     out
 }
 
+/// How long a connect, a read or a write on CCSD's socket may take.
+const CCSD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ask CCSD at `socket` for the active version of the static secret `path`, as this process's UID (ccsd ADR 0012,
+/// socket release). The bytes are zeroized on drop. A refusal names the service, the secret, the path and CCSD's
+/// reason, never a value.
+fn release_ccsd_secret(
+    service: &str,
+    name: &str,
+    path: &str,
+    socket: &Path,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    CcsdClient::connect(socket, CCSD_CALL_TIMEOUT)
+        .and_then(|mut c| c.secret_release(path))
+        .map(|(secret, _version)| secret)
+        .map_err(|e| {
+            let why = match e {
+                CcsdError::RuntimeRefused { reason, .. } => reason,
+                other => other.to_string(),
+            };
+            format!("services.{service}.secrets.{name}: ccsd {path}: {why}")
+        })
+}
+
+/// Release each CCSD secret of one scaled service once and drop it. The scheduler calls this while it wires the
+/// service, so a secret CCSD will not release stops the scheduler before any replica starts.
+pub fn check_ccsd_secrets(
+    service: &str,
+    secrets: &BTreeMap<String, SecretSource>,
+) -> Result<(), String> {
+    for (name, source) in secrets {
+        if let SecretSource::Ccsd { path, socket } = source {
+            release_ccsd_secret(service, name, path, socket)?;
+        }
+    }
+    Ok(())
+}
+
 /// The longest lease a replica may take on its credential.
 pub const MAX_LEASE: Duration = Duration::from_secs(60);
 /// How long a replica certificate is valid. Enrollment is the control: it is revoked when the incarnation stops.
@@ -143,6 +187,80 @@ impl Enroller for QuicControllerClient {
     }
 }
 
+/// How long one read or write on CCSD's socket may wait, so a daemon that takes a request and does not answer is a
+/// refusal. The connect has no timeout: a daemon whose accept queue is full can block it.
+const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ask the CCSD daemon at `socket` to release the static secret `path` to this process (ccsd ADR 0012, socket
+/// release). CCSD decides from this process's UID and its policy. A refusal reads `<field>: ccsd <path>: <why>` and
+/// holds no byte of a secret.
+pub fn release_secret(
+    socket: &Path,
+    field: &str,
+    path: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    CcsdClient::connect(socket, CCSD_TIMEOUT)
+        .and_then(|mut c| c.secret_release(path))
+        .map(|(secret, _version)| secret)
+        .map_err(|e| {
+            let why = match e {
+                // CCSD's own text, which never holds a value.
+                CcsdError::RuntimeRefused { reason, .. } => reason,
+                other => other.to_string(),
+            };
+            format!("{field}: ccsd {path}: {why}")
+        })
+}
+
+/// One `queue_api` private key as the scheduler holds it. It has no `Debug`, so it cannot be printed.
+pub enum QueueKey {
+    /// The host file of a `*_file` field, read at each use.
+    File(PathBuf),
+    /// The PEM CCSD released when the scheduler started. It is in this process's memory only, zeroized on drop.
+    Released(Zeroizing<String>),
+}
+
+impl QueueKey {
+    /// A file source stays a path. A CCSD source is released now, and refused under `field` when CCSD refuses it or
+    /// `parses` says the secret is no private key. A refused CCSD key never falls back to a file.
+    fn take(source: &KeySource, field: &str, parses: fn(&str) -> bool) -> Result<QueueKey, String> {
+        match source {
+            KeySource::File(p) => Ok(QueueKey::File(p.clone())),
+            KeySource::Ccsd { socket, path } => {
+                let secret = release_secret(socket, field, path)?;
+                // A parser's own error can quote the bytes, so none is kept.
+                std::str::from_utf8(&secret)
+                    .ok()
+                    .filter(|pem| parses(pem))
+                    .map(|pem| QueueKey::Released(Zeroizing::new(pem.to_owned())))
+                    .ok_or_else(|| {
+                        format!("{field}: ccsd {path}: the secret is not a usable PEM private key")
+                    })
+            }
+        }
+    }
+}
+
+/// The two private keys of `queue_api`, as the scheduler holds them for its whole run.
+pub struct QueueKeys {
+    pub controller: QueueKey,
+    pub worker_ca: QueueKey,
+}
+
+impl QueueKeys {
+    /// Take each key from its source. Each `*_ccsd` key is released here, once, as this process's UID.
+    pub fn take(q: &QueueApiConn) -> Result<QueueKeys, String> {
+        Ok(QueueKeys {
+            controller: QueueKey::take(&q.key, "queue_api.key_ccsd", |pem| {
+                melt_quic::Identity::check_private_key(pem.as_bytes()).is_ok()
+            })?,
+            worker_ca: QueueKey::take(&q.worker_ca_key, "queue_api.worker_ca_key_ccsd", |pem| {
+                rcgen::KeyPair::from_pem(pem).is_ok()
+            })?,
+        })
+    }
+}
+
 /// The certificate authority the API server trusts for client certificates, as PEM.
 pub struct WorkerCa {
     cert_pem: String,
@@ -152,15 +270,19 @@ pub struct WorkerCa {
 }
 
 impl WorkerCa {
-    /// Read the spec's `queue_api` files. The key is checked now, so a bad key refuses the wiring, not a start.
-    pub fn from_files(q: &crate::deploy::QueueApiConn) -> Result<WorkerCa, String> {
+    /// Read the spec's `queue_api` certificate files and take the authority's key from `key`. The key is checked
+    /// now, so a bad key refuses the wiring, not a start.
+    pub fn from_spec(q: &QueueApiConn, key: &QueueKey) -> Result<WorkerCa, String> {
         let read = |p: &Path, what: &str| {
             std::fs::read_to_string(p)
                 .map_err(|e| format!("queue_api.{what}: cannot read {}: {e}", p.display()))
         };
         let ca = WorkerCa {
             cert_pem: read(&q.worker_ca_file, "worker_ca_file")?,
-            key_pem: Zeroizing::new(read(&q.worker_ca_key_file, "worker_ca_key_file")?),
+            key_pem: match key {
+                QueueKey::File(p) => Zeroizing::new(read(p, "worker_ca_key_file")?),
+                QueueKey::Released(pem) => pem.clone(),
+            },
             server_ca_pem: read(&q.ca_file, "ca_file")?,
         };
         ca.issuer()?;
@@ -398,8 +520,11 @@ pub struct QueueReplicaCredentials {
     uid: u32,
     /// Names the process each incarnation's socket admits. `None` on a provider that cannot, which refuses secrets.
     binding: Option<Arc<dyn ReplicaProcessBinding>>,
-    /// The scaled service's secrets: name to host file. Read each time a replica is served.
-    secrets: BTreeMap<String, PathBuf>,
+    /// The scaled service's name, which a refused CCSD release names. Set with `secrets`.
+    service: String,
+    /// The scaled service's secrets: name to host file or CCSD static secret. Read or released each time a replica
+    /// is served.
+    secrets: BTreeMap<String, SecretSource>,
     /// Incarnation to enrollment, mirrored in `record`.
     enrolled: Mutex<BTreeMap<String, Enrolled>>,
     /// The socket each replica is served on, by replica ID, with the incarnation it serves.
@@ -461,6 +586,7 @@ impl QueueReplicaCredentials {
             audit,
             uid: own_uid()?,
             binding: None,
+            service: String::new(),
             secrets: BTreeMap::new(),
             enrolled: Mutex::new(enrolled),
             served: Mutex::new(BTreeMap::new()),
@@ -481,12 +607,13 @@ impl QueueReplicaCredentials {
         self
     }
 
-    /// Serve each of `secrets` (name to host file) on every replica's socket under its own scope. Refused by name
-    /// when there are secrets and the provider gives no process binding: every native replica runs as the
-    /// scheduler's uid, so without the binding a replica could lease another's secrets from its socket.
+    /// Serve each of the secrets of the scaled service `service` on every replica's socket under its own scope.
+    /// Refused by name when there are secrets and the provider gives no process binding: every native replica runs
+    /// as the scheduler's uid, so without the binding a replica could lease another's secrets from its socket.
     pub fn with_secrets(
         mut self,
-        secrets: BTreeMap<String, PathBuf>,
+        service: &str,
+        secrets: BTreeMap<String, SecretSource>,
     ) -> Result<QueueReplicaCredentials, String> {
         if !secrets.is_empty() && self.binding.is_none() {
             return Err(format!(
@@ -497,6 +624,7 @@ impl QueueReplicaCredentials {
                 secrets.keys().collect::<Vec<_>>()
             ));
         }
+        self.service = service.to_owned();
         self.secrets = secrets;
         Ok(self)
     }
@@ -601,12 +729,19 @@ impl QueueReplicaCredentials {
         store
             .put(CRED_SCOPE, bundle)
             .map_err(|e| format!("lease store: {e:?}"))?;
-        // Each secret is read from its host file now and sealed in the store. The bytes stay in this process.
-        for (name, host) in &self.secrets {
-            let bytes = Zeroizing::new(
-                std::fs::read(host)
-                    .map_err(|e| format!("secret {name}: cannot read {}: {e}", host.display()))?,
-            );
+        // Each secret is read from its host file, or released by CCSD, now and sealed in the store. The bytes stay in
+        // this process and are zeroized once the store holds them.
+        for (name, source) in &self.secrets {
+            let bytes = match source {
+                SecretSource::File(host) => {
+                    Zeroizing::new(std::fs::read(host).map_err(|e| {
+                        format!("secret {name}: cannot read {}: {e}", host.display())
+                    })?)
+                }
+                SecretSource::Ccsd { path, socket } => {
+                    release_ccsd_secret(&self.service, name, path, socket)?
+                }
+            };
             store
                 .put(&secret_scope(name), &bytes)
                 .map_err(|e| format!("secret {name}: lease store: {e:?}"))?;
@@ -818,7 +953,13 @@ mod tests {
         QueueReplicaCredentials::new(worker_ca(), Arc::new(NoEnroll), "tenant_a", "render", state)
             .unwrap()
             .with_process_binding(Arc::new(ThisProcess))
-            .with_secrets(BTreeMap::from([("model-key".to_owned(), host)]))
+            .with_secrets(
+                "render",
+                BTreeMap::from([(
+                    "model-key".to_owned(),
+                    crate::deploy::SecretSource::File(host),
+                )]),
+            )
             .unwrap()
     }
 

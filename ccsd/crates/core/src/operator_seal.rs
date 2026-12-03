@@ -31,7 +31,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ciborium::Value;
 use sha2::{Digest, Sha256};
@@ -48,10 +48,18 @@ pub const PROFILE: &str = "operator-seal-local";
 pub const INSTANCE_FILE: &str = "seal-instance";
 const REGISTRY_FILE: &str = "registry.cbor";
 const MAX_FRAME: usize = MAX_PLAINTEXT + 4096;
+/// How long the client waits for a reply the service gives without writing to
+/// its disk, and how long the service waits for a request and for its reply to
+/// be taken.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the client waits for a reply the service gives only once a write of
+/// its own is on disk ([`writes_first`]), so a slow disk delays that answer
+/// instead of refusing it. An expiry is `Unavailable`, as at [`IO_TIMEOUT`]
+/// (`ccsd/docs/testing-design.md`, "Time bounds under disk stall").
+const DURABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const OP_INFO: u8 = 1;
-const OP_REGISTER: u8 = 2;
+pub(crate) const OP_REGISTER: u8 = 2;
 const OP_REBIND: u8 = 3;
 const OP_REVOKE: u8 = 4;
 const OP_SEAL: u8 = 5;
@@ -65,10 +73,25 @@ const HELLO_CONTEXT: &[u8] = b"ccsd-seal-hello-v1\0";
 // The service's own KEK rotation (ADR 0037). Operator steps: stage, promote,
 // erase the retired KEK, read the status. Core's step: mark one instance.
 const OP_STAGE: u8 = 9;
-const OP_MARK: u8 = 10;
+pub(crate) const OP_MARK: u8 = 10;
 const OP_PROMOTE: u8 = 11;
 const OP_ERASE_RETIRED: u8 = 12;
 const OP_STATUS: u8 = 13;
+
+/// Whether the service writes to its disk before it answers `op`.
+fn writes_first(op: u8) -> bool {
+    matches!(
+        op,
+        OP_REGISTER
+            | OP_REBIND
+            | OP_REVOKE
+            | OP_REGISTER_RESTORE
+            | OP_STAGE
+            | OP_MARK
+            | OP_PROMOTE
+            | OP_ERASE_RETIRED
+    )
+}
 
 fn status_of(e: SealError) -> u8 {
     match e {
@@ -165,9 +188,38 @@ pub struct SealService {
     /// Test-only: skip the registry check, to show what it prevents.
     #[cfg(feature = "test-defeat-seal-service-binding")]
     pub defeat_binding_check: bool,
+    /// Test-only: the operation whose answers are held back, for how long, and
+    /// how many requests were held so far. See [`SealService::stall`].
+    #[cfg(test)]
+    stalled: Mutex<Option<(u8, Duration, usize)>>,
 }
 
 impl SealService {
+    /// Test-only: holds back every later answer to `op` by `delay`, as a
+    /// service whose disk is slow.
+    #[cfg(test)]
+    pub(crate) fn stall(&self, op: u8, delay: Duration) {
+        *self.stalled.lock().unwrap() = Some((op, delay, 0));
+    }
+
+    /// Test-only: how many requests [`SealService::stall`] has held back.
+    #[cfg(test)]
+    pub(crate) fn stalls(&self) -> usize {
+        self.stalled.lock().unwrap().map_or(0, |s| s.2)
+    }
+
+    #[cfg(test)]
+    fn wait_if_stalled(&self, request: &[u8]) {
+        let delay = match self.stalled.lock().unwrap().as_mut() {
+            Some((op, delay, held)) if op_of(request) == Some(*op) => {
+                *held += 1;
+                *delay
+            }
+            _ => return,
+        };
+        std::thread::sleep(delay);
+    }
+
     /// Opens the KEK and registry in `dir`, creating both on the first start.
     /// `dir` must be mode 0700. A KEK or registry that is unreadable or
     /// malformed is an error, never silently replaced.
@@ -198,6 +250,8 @@ impl SealService {
             identity,
             #[cfg(feature = "test-defeat-seal-service-binding")]
             defeat_binding_check: false,
+            #[cfg(test)]
+            stalled: Mutex::new(None),
         })
     }
 
@@ -255,6 +309,8 @@ impl SealService {
 
     /// Answers one request body with one response body. Never panics on input.
     pub fn handle(&self, request: &[u8]) -> Vec<u8> {
+        #[cfg(test)]
+        self.wait_if_stalled(request);
         let resp = match self.dispatch(request) {
             Ok(fields) => {
                 let mut v = vec![codec::uint(0)];
@@ -622,10 +678,13 @@ fn instance_of(request: &[u8]) -> Result<[u8; 16], SealError> {
 }
 
 fn is_hello(request: &[u8]) -> bool {
+    op_of(request) == Some(OP_HELLO)
+}
+
+fn op_of(request: &[u8]) -> Option<u8> {
     codec::decode_canonical(request, MAX_FRAME)
         .ok()
         .and_then(|v| Fields::new(&v).ok().and_then(|mut f| f.u8().ok()))
-        == Some(OP_HELLO)
 }
 
 /// Opens the socket to a group (ADR 0038): owner and group may connect, the
@@ -714,6 +773,8 @@ pub trait Transport: Send + Sync {
 pub struct UnixTransport {
     socket: PathBuf,
     peer: SealPeer,
+    /// How long a reply that waits for the service's disk is waited for.
+    durable_timeout: Duration,
     /// Test-only: skip the peer UID and key checks, to show what they prevent.
     #[cfg(feature = "test-defeat-seal-peer-check")]
     pub defeat_peer_check: bool,
@@ -744,6 +805,7 @@ impl UnixTransport {
         UnixTransport {
             socket: socket.to_path_buf(),
             peer,
+            durable_timeout: DURABLE_TIMEOUT,
             #[cfg(feature = "test-defeat-seal-peer-check")]
             defeat_peer_check: false,
         }
@@ -779,6 +841,16 @@ impl UnixTransport {
 
 impl Transport for UnixTransport {
     fn call(&self, request: &[u8]) -> Result<Vec<u8>, SealError> {
+        let started = Instant::now();
+        let out = self.exchange(request);
+        let op = op_of(request).unwrap_or(0);
+        crate::bound_timing::record("seal-client", op, started, out.is_ok());
+        out
+    }
+}
+
+impl UnixTransport {
+    fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, SealError> {
         let mut s = UnixStream::connect(&self.socket).map_err(|_| SealError::Unavailable)?;
         s.set_read_timeout(Some(IO_TIMEOUT))
             .and_then(|_| s.set_write_timeout(Some(IO_TIMEOUT)))
@@ -795,6 +867,10 @@ impl Transport for UnixTransport {
             _ => return Err(SealError::ServiceNotAuthenticated),
         }
         self.authenticate(&mut s, request)?;
+        if op_of(request).is_some_and(writes_first) {
+            s.set_read_timeout(Some(self.durable_timeout))
+                .map_err(|_| SealError::Unavailable)?;
+        }
         write_frame(&mut s, request).map_err(|_| SealError::Unavailable)?;
         read_frame(&mut s).map_err(|_| SealError::Unavailable)
     }
@@ -848,6 +924,20 @@ impl OperatorSeal {
             return Err(SealError::Unavailable);
         }
         Ok(s)
+    }
+
+    /// As [`Self::connect_peer`], for a call core makes while it holds the
+    /// state lock of a store whose vault is live: even a reply that waits for
+    /// the service's disk is given up after [`IO_TIMEOUT`], so a stalled
+    /// service holds back a waiting denial no longer than that.
+    pub(crate) fn connect_under_live_vault(
+        socket: &Path,
+        instance: [u8; 16],
+        peer: &SealPeer,
+    ) -> Result<OperatorSeal, SealError> {
+        let mut transport = UnixTransport::new(socket, peer.clone());
+        transport.durable_timeout = IO_TIMEOUT;
+        OperatorSeal::connect(Box::new(transport), instance)
     }
 
     /// Connects over a Unix socket held by `service_uid`. A socket whose kernel

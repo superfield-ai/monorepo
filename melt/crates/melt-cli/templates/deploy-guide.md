@@ -51,7 +51,7 @@ A database password always comes from CCSD, Superfield's credential manager. No 
 
 Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt`.
 
-**One account, for development and staging only.** These steps run CCSD, its brokers, `melt deploy` and every workload on one Unix account, yours. CCSD tells callers apart only by Unix account. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner has not yet accepted this wider risk. Do not use these steps for production. Separate accounts need a Melt feature that does not exist yet.
+**One account, for development and staging only.** These steps run CCSD, its brokers, `melt deploy` and every workload on one Unix account, yours. CCSD tells callers apart only by Unix account. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). Superfield's owner accepted this wider risk on 3 December 2026 for carbonext staging and for development hosts, not for production. Do not use these steps for production. Separate accounts need a Melt feature that does not exist yet.
 
 You run every command as yourself, an ordinary user and not root, CCSD's administrator. `melt deploy` then runs every job and service as your UID too, and warns you that isolation is weak. So every CCSD session in these steps names your UID, every password is stored for your UID, and every broker runs as you under `ccsd-ctl session keep`, which renews its session.
 
@@ -143,7 +143,7 @@ These hand steps are for a development or staging host that serves the release. 
    melt deploy deploy/database.yaml
    ```
 
-6. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reaches Postgres only as the admin role through that role's CCSD brokers, one per database it touches, and reads no admin password. It creates the application roles and databases, and stores every role password in CCSD for your UID, the UID the server runs as. It writes one file under `--out`, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
+6. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reaches Postgres only as the admin role through that role's CCSD brokers, one per database it touches, and reads no admin password. It creates the application roles and databases, and stores every role password in CCSD for your UID, the UID the server runs as. With `--out` it writes one file there, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
 
    First start one admin broker for each database init-host touches: `postgres`, `superfield_app`, `superfield_analytics` and `superfield_audit`. Each session's principal is you, because you run `melt init-host`. Wait until each prints `ccsd-pg-broker: listening on`, then run `melt init-host`.
 
@@ -177,6 +177,26 @@ These hand steps are for a development or staging host that serves the release. 
    `melt init-host` refuses by name, before any change, a database with no broker, a broker with nothing listening, and anything on standard input with `--generate`.
 
    To rotate later, start the four brokers again and run `melt init-host` again with the same phrase, `--epoch` one higher, an empty `--out`, and `--previous-keys` naming the `kms/master.keys` of the epoch before. Above epoch 1 `--previous-keys` is required. The new key file holds every older master key version plus the new one, so data sealed before the rotation still opens. init-host refuses, before any change, a previous key file that is missing, readable by other users, malformed, or already holding a version at or above the new epoch.
+
+   A host that may keep no key in a file passes `--kms-ccsd-path /melt/kms/master-keys --epoch 1` in place of `--out`. init-host then writes no file. It stores every master key version, 1 to `--epoch`, in CCSD at that path for `--owner-uid`. The path holds at most 128 bytes, and each of its parts only letters, digits, `_` and `-`, so it has no dot. With this form `--epoch` is required and no flag but `--admin-broker` is given twice. `--generate` works at epoch 1 only, on a new host.
+
+   To rotate, start the four brokers again and run it again with the same phrase on standard input and `--epoch` one higher. init-host refuses, before any change, an epoch it has already used for that path and a phrase other than the stored one. If a run fails after it started to change things, run it again with `--epoch` one higher. A path another UID owns cannot be reused.
+
+   If a first run with `--generate` fails, nobody saw its phrase. On a new host, run it again with `--generate --recover-failed-generate --epoch 1`. It is refused unless CCSD records a `--generate` run at the path that stored no keyring and no run with a given phrase. After a run with a given phrase, `--generate` is refused at that path: use that phrase or another path. Never use it on a host whose keys are already stored elsewhere. Read "Rotating the master key" in melt's `docs/design/deploy.md` first.
+
+   The app releases the keys from CCSD itself. Any workload that runs as the owner UID and can reach the CCSD core socket can release them too. In these steps that is every workload, because each runs as you. Put this rule in the policy of step 3, with your UID in place of `OPERATOR_UID`. If that policy is applied already, raise `policy_epoch` and apply it again:
+
+   ```json
+   {
+     "id": "melt-kms",
+     "kind": "allow",
+     "actions": ["release"],
+     "uids": [OPERATOR_UID],
+     "paths": ["/melt/kms/master-keys"],
+     "tiers": [0],
+     "delivery_modes": ["socket-release"]
+   }
+   ```
 
 7. Start the broker of each workload with a `database` block, on the endpoint the block names, and leave both running. The principal of each session is you, because each workload runs as your UID, and CCSD admits a login only from that UID. The `seed` job connects minutes after this step, and the server for as long as it runs. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload.
 
@@ -254,6 +274,43 @@ Every later release is step 9 alone, with new images built, copied and checked a
 
 A `database` block may name `credentials: ccsd-env-lower-security`, with `host`, `port` and `ccsd_socket` in place of `endpoint`. It is a lower-security option for development only. The broker stays the default. CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload holds the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. Only the native provider (`provider: fastenv`) delivers it: `melt deploy` binds the workload's CCSD session between prepare and activate. CCSD refuses it by name unless its policy is a Development profile, and the legacy launcher refuses it by name before any change.
 
+## Secrets of a scaled worker
+
+The specs `melt new` wrote run one worker and do not scale it. A service with `scale` (`provider: fastenv`) names each secret as a host file, or as a CCSD static secret, which no host file holds:
+
+```yaml
+secrets:
+  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/core.sock }
+```
+
+Set CCSD up before the scheduler starts:
+
+- The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
+- A CCSD administrator stores the value for that UID, with CCSD's `SecretStore` call. `ccsd-ctl` has no command for it yet.
+- The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
+- CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
+
+What to expect:
+
+- Each replica reads the secret from its own lease socket, with `ReplicaLease::read_secret`.
+- `melt deploy scheduler` exits 1, naming the secret, when it cannot reach CCSD, gets no answer in time or is refused at its start. Run it under a process supervisor that starts it again.
+- While it runs, a replica whose release fails is not started. The scheduler prints `released` and `failed` lines and no reason. It tries again after a growing delay of up to 5 minutes. Running replicas keep what they read.
+- A scheduler that cannot start revokes no certificate of an earlier one's replicas. Restore CCSD, or remove the CCSD `secrets` entries from the spec. Start the scheduler. Once it is ready, run `melt deploy stop`.
+
+Change a value or go back:
+
+- To change a value, store it again at the same path for the same UID. A new version reaches the next replica the scheduler starts. To replace every replica, run `melt deploy stop`, then `melt deploy`, then start the scheduler. `melt deploy stop` ends every workload of the spec.
+- To go back to a host file, put its path in the spec in place of the CCSD entry. Then run those same three steps.
+- An older `melt` rejects the CCSD form. Before a downgrade, run `melt deploy stop` with the current `melt`, then take the form out of the spec.
+
+Limits:
+
+- Keep `ccsd_socket` outside every volume any workload mounts. On the native provider every workload reaches CCSD as the same host UID as the scheduler. One that reached the socket could ask for any secret that UID may release. Melt does not check this.
+- A service without `scale`, and a job, cannot name this form. Its secrets are host files.
+- `melt dev` refuses a spec that names this form. A dev spec names host files.
+
+The rules are in melt's `docs/design/deploy.md`, "Secrets of a scaled service".
+
 ## Dev runs: check for leaks and leftovers
 
 A dev run of this app makes fresh secrets and keys. Give each run one runtime root that holds the marker file `.melt-dev-run`, keep every secret it makes under one directory of that root, and name each cgroup it makes `melt-dev-*`. Check the keys and the secrets before the root is removed, and check that nothing is left after.
@@ -278,7 +335,7 @@ Each exits 1 when it finds something or cannot check something. `melt dev scan` 
 ## Limits
 
 - Each broker of this guide runs under `ccsd-ctl session keep`. The command renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). Nothing starts the command itself again. After a reboot, start `ccsd` and then each broker of steps 4 and 7, or run them all under your host's process supervisor. When CCSD stopped without closing its store, as on a power loss, it first needs `--responder` and a reconcile (ccsd ADR 0010), and grants nothing until then.
-- One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging only, never for production. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner has not yet accepted this wider risk. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
+- One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging only, never for production. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). Superfield's owner accepted this wider risk on 3 December 2026 for carbonext staging and for development hosts, not for production. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
 - A workload that runs under another UID than yours gets no kept session, because only a session's owner may renew it. `ccsd-ctl session bind --uid` gives it 60 seconds, for a password stored for that UID.
 - These steps do not work as root. `ccsd-ctl` refuses root as a secret's owner and as a session's principal, and the broker refuses to run as root.
 - A kept or supervised session is not served without limit. Every renewal is a record in CCSD's journal, which holds at most 64 MiB and is never compacted. By an estimate from one measurement (270 bytes each 20 seconds for each session), the three sessions of steps 4 and 7 fill it in about 19 days, and the seven with those of step 6 in about 8 days. Other calls fill it sooner. CCSD then refuses every call (`JournalFault`). No command compacts it. Watch the size of `journal.log` in the store.

@@ -8,6 +8,8 @@
 //! tier: advisory, local, ONE UID. A second responder UID is only named by a
 //! flag, so the test's own UID can be refused as a non-responder.
 
+mod support;
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -15,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED, OUTCOME_DENIED_BASE};
 use ccsd_protocol::{read_frame, write_frame, Frame, Message};
@@ -209,7 +212,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", stderr.lock().unwrap());

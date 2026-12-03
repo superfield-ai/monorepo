@@ -9,12 +9,15 @@
 //! - `delete_erases_the_key_for_good`
 //! - `a_start_with_an_unopenable_key_names_it`
 
+mod support;
+
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use base64::Engine as _;
 use ccsd_protocol::{read_frame, write_frame, Frame, KeyId, Message, TYPED_SIGN_DOMAIN};
@@ -137,7 +140,7 @@ impl Site {
             if let Some(s) = child.try_wait().unwrap() {
                 panic!("ccsd exited before listening: {s}\n{}", self.log());
             }
-            assert!(started.elapsed() < Duration::from_secs(30), "no bind");
+            assert!(started.elapsed() < LISTEN_WAIT, "no bind\n{}", self.log());
             std::thread::sleep(Duration::from_millis(10));
         }
         Daemon { child, socket }

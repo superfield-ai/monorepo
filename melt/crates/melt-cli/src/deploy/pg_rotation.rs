@@ -524,6 +524,10 @@ fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
         statement_timeout: None,
     })
     .map_err(|e| {
+        let e = e.to_string();
+        if e.contains(UPSTREAM_UNREACHABLE) {
+            return database_not_running(d, &p);
+        }
         format!(
             "pg_rotation {}: cannot log in as {} through its broker at {}: {e}",
             d.role,
@@ -531,6 +535,23 @@ fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
             p.display()
         )
     })
+}
+
+/// What `ccsd-pg-broker` answers when it cannot connect to its upstream (`ccsd/crates/core/src/pg_broker.rs`,
+/// `open_upstream`). melt links no ccsd crate, so `tests/deploy_redeploy_after_stop.rs` holds the two together
+/// against the shipped broker.
+const UPSTREAM_UNREACHABLE: &str = "ccsd broker: upstream unreachable";
+
+/// The refusal when the database itself is not there. Provisioning runs before `melt deploy` starts any service, so a
+/// spec that holds the database cannot start it first. The message names the step that does
+/// (`docs/design/deploy.md`, "Redeploy after stop").
+fn database_not_running(d: &PgRotationSpec, broker: &Path) -> String {
+    format!(
+        "pg_rotation {}: the administrator's broker at {} cannot reach its Postgres (this entry's upstream is {}). The database is most likely not running, as after melt deploy stop or on a new host: pg_rotation provisions before melt deploy starts any service. Run the database-alone step first: melt deploy a spec with only the database service and its setup jobs (deploy/database.yaml from melt new). Then give the broker a new session if its own has ended, and run melt deploy on this spec again. If the database does run, check the broker's --upstream. See melt/docs/design/deploy.md, \"Redeploy after stop\"",
+        d.role,
+        broker.display(),
+        d.upstream
+    )
 }
 
 /// The one setting every admin session of this module makes first (ccsd ADR 0014, "Search path"). The application

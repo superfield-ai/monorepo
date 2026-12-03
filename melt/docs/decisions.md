@@ -4,6 +4,28 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-03: carbonext staging and development hosts run on one account, with the full risk accepted
+
+Status: owner decisions of 1 and 3 December 2026, for feature `ccsd-hand-bound-db-session-renewal`. The rules and the limits are in [design/deploy.md](design/deploy.md), "Operator order for a new host", "The one-account model".
+Choice:
+- On carbonext staging and on development hosts, one Unix account runs CCSD, its brokers, `melt deploy` and the workloads.
+- The owner accepts that a taken-over workload there could control CCSD's policy, replace its secrets, bind sessions, get released secrets and read the vault files with their key. A taken-over workload asking for a database password is part of that.
+- Production must not use this model.
+- Separate accounts need a feature of their own.
+Alternatives: separate accounts for CCSD's administrator, the brokers and the workloads (not taken now: no melt tier runs the scaffold's database deploy with a workload under another user); holding the feature until separate accounts exist (refused: a hand-bound session then ends after 60 seconds and the documented setup fails).
+
+## 2026-11-30: a melt-flow step loads its key before it logs the sending record
+
+Status: engineering choice inside the strategy, for feature `melt-flow-no-spend-when-key-refused`. It changes no direction. The design is [design/flow.md](design/flow.md), "A request that was never sent".
+Reason: a consumer asked for a 300 second key lease, which Melt refuses. The port had already logged its sending record, so the consumer could not tell "never sent" from "sent, outcome unknown", and settled the full reservation for nothing.
+Choice:
+- `melt-inference` splits a batch submission: `prepare_batch` checks, reserves and loads the key, and `PreparedBatch::send` sends with that key. `melt-flow` logs the sending record between the two. A cap refusal or a bad request now leaves no record either.
+- `RequestNotSent`, whose text starts `request_not_sent: `, is answered only where the log proves that no earlier issue or attempt of the step sent: a batch step, its first attempt, no logged handle, and a log to hold the record. It travels as the port's abort reason and as the task's retry text. A caller may settle money on it, so a case without that proof never answers it.
+- Every other refused key keeps the client's own credential error: a single call, a later attempt (a retry or a revisit), a reissue with a logged handle, and a caller with no log. A refused key on a single call therefore carries no `request_not_sent`.
+- The step still aborts and the task retries, as a credential error did before: a refused lease may clear.
+Alternatives: logging a sending record for single calls after the key load, so that they could answer `request_not_sent` too (refused: it adds a log record a single call does not have today and a rule for a reissue that finds one, with no provider-side name to look the call up by, and single-call idempotency is out of scope, design open question 1); answering it on any issue with no logged handle (refused: a single call that timed out, or a retry attempt after a sent batch, would claim that nothing was sent); loading the key once to test it and again to send (refused: the second lease can be refused after the record, which is the same fault, and it breaks one load per submission); a hook that `submit_batch` runs before the send (refused: it would write the log from inside the client's runtime, and the log store drives its own); failing the step (refused: it ends the flow for a condition a retry can clear); a new `PortReply` variant in `forge-flow` (refused: the shared driver already carries the reason, and every port wrapper would change).
+Assumes: the request builder keeps a batch step a batch step on every issue, and every earlier issue wrote to the same log from a build that logs the sending record before it sends (the drain of 2026-11-13).
+
 ## 2026-11-28: `melt deploy stop` stays inside its principal, and a scheduler without a token ends
 
 Status: owner decisions of 28 November 2026, for feature `melt-deploy-stop-edge-cases`. They change no direction. The design is [design/deploy.md](design/deploy.md), "Stopping a deployment" and "Worker scaling".
@@ -214,6 +236,7 @@ Alternatives: mount the certificate as a file through the native mapping's `file
 Reason: enrollment is the queue API's identity model, and the scheduler is the one process that knows the incarnation before the replica starts. A socket per replica keeps the key in the scheduler's memory and out of every file and environment.
 Tests: `crates/melt-runtime/tests/scheduler_launcher.rs` (ordering, removal on a failed enrollment, a failed revocation), `scheduler_wiring.rs` (the loop over the double and the stub, the real `WorkerApiServer` run, and the defeat run `defeat_run_skipping_enrollment_the_replicas_first_queue_api_call_is_refused`). Evidence is advisory: a developer host. Buy versus build: `rcgen` signs the certificates (step 5, `docs/deps.md`).
 Outstanding: no replica ran on a real fastenv server, which mounts no job path yet, so the socket inside a real job is unobserved. The API server keeps enrollments in memory.
+Superseded in part, 1 December 2026 (feature `melt-scheduler-queue-api-keys-from-ccsd`): the two worker CA files are no longer both required. `queue_api.worker_ca_key_ccsd` may replace `worker_ca_key_file`, and `key_ccsd` may replace `key_file`, so CCSD releases the key to the scheduler. `melt dev` refuses both `_ccsd` forms by name ([design/deploy.md](design/deploy.md), "Worker scaling" and "The CCSD stage of a dev run").
 
 
 ## 2026-11-05: workers export spans and logs through the queue API with `worker.telemetry`, never into the store
@@ -1617,3 +1640,30 @@ Status: implemented by feature `melt-dev-ccsd-setup`. Engineering choices inside
 - An admin session with no `pg` health check is bound to the image digest of the `scram_verifier` job. The native provider maps no `pg` health check, so a deployable dev spec has none.
 - The watcher token and the deploy token both live 3600 seconds, and neither is renewed. Alternative: renew the watcher token while the run holds (left out: no step after the deploy needs it).
 - A `pg_rotation` entry is provisioned before any workload starts, so the Postgres server of such a spec runs before the dev run does. Alternative: a two-phase deploy in `melt dev` (out of the feature's scope).
+
+## 2026-11-30: a dev run deploys the database first, then runs init-host and imports the first administrator
+
+Status: implemented by feature `melt-dev-first-deploy-order`. The consumer is carbonext-infra. Engineering choices inside that feature's scope. [design/deploy.md](design/deploy.md), "The two phases of a dev run", is the contract.
+Choice:
+
+- `melt dev up`, `run` and `hold` deploy a spec with a `scram_verifier` job in two phases when it has a `pg_rotation` entry or the run has `--init-host`. This takes the alternative the entry "a dev run sets up and removes its own CCSD" left out. A spec with its own Postgres service and a `pg_rotation` entry could not come up in one pass, and no caller can deploy in between, because the run's deploy token is bound to the `melt dev` process.
+- The first phase is the cut carbonext-infra made by hand: the `scram_verifier` job, each service that mounts a volume it writes, no `queue_api` and no `pg_rotation`. A spec whose job writes no volume a service mounts has its database server outside it, and deploys in one pass as before, after init-host when `--init-host` is given.
+- `--init-host <dir>` runs `init_host::run` in process with a generated phrase that nothing keeps, so each dev run has new role passwords and a new master key.
+- `--first-admin <ccsd-path>=<file>` reads a password from a file, in dev only. The developer signs in with it, so the file is the developer's. Production keeps the hand steps, and no password is a file at any step there.
+- `melt dev status` prints the `pg_rotation` lines of `melt deploy status`, which the caller cannot run against a held run. It adds no check of its own, so a line says whether the broker listens and its session supervisor renews the session, not whether the database answers. The plan owner kept it so on 30 November 2026: a dead database fails `status` only through the readiness of a database service the spec holds.
+- Each init broker's socket number is 1, so the longest socket path leaves a root of 65 bytes. `--init-host` with a longer root is refused before anything exists.
+
+Alternatives: let the caller deploy the database itself before `up` (refused: the run owns its server and its token); a flag that runs a command of the caller between the two deploys (refused: it cannot use the run's deploy token, and every Melt app needs the same order); take the first password from standard input (refused: `up` passes no input to the process that holds the run, and the developer needs the password afterwards); refuse a spec with no database service under `--init-host` (refused: an outside server is a supported dev setup).
+Consequence: a Melt app with melt-auth and `pg_rotation` comes up in dev with one `melt dev up`.
+
+## 2026-12-01: `melt dev status` asks no query of a database or a rotation broker
+
+Status: plan owner decision, 1 December 2026 (option A). It narrows what `melt dev status`, built by feature `melt-dev-first-deploy-order`, proves. [design/deploy.md](design/deploy.md), "Dev runs: `melt dev`", states both gaps.
+Choice: both gaps are accepted, and `status` is no full health check. It exits 0 when a database outside the spec dies. It exits 0, with the line still `broker serving`, when a rotation broker hangs or is stopped by a signal and its socket still takes a connection. `melt deploy status` prints the same lines and has the same gap. Both gaps are read from the code and were not run. The follow-up request `melt-status-probes-database-through-broker` is filed.
+
+## 2026-12-01: the CCSD client bounds its connect with `socket2`
+
+Status: engineering choice inside the strategy, for feature `melt-scheduler-scaled-secrets-from-ccsd`. It changes no direction. The design is [design/deploy.md](design/deploy.md), "Secrets of a scaled service".
+Reason: the scheduler asks CCSD inside a pass. Linux holds a Unix socket connect while the daemon's backlog is full, and `std` sets the timeout that bounds it only on a connected stream.
+Choice: `CcsdClient::connect` makes the socket with `socket2`, which `melt-http` already imports, sets its send timeout and then connects (buy versus build, step 5).
+Alternatives: connect on a helper thread and stop waiting (refused: a wedged daemon would leave one thread for each attempt); the same calls through `libc` (refused: unsafe code that a maintained crate already holds).

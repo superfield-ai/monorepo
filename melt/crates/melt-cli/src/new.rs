@@ -1450,7 +1450,8 @@ mod tests {
                     assert!(w.secrets.contains_key(name), "{}: {k} names {name}", w.name);
                 }
             }
-            for (name, host) in &w.secrets {
+            for (name, source) in &w.secrets {
+                let host = source.host_file().expect("a host file");
                 assert!(
                     host.is_absolute(),
                     "{}: secret {name} is not a host file path",
@@ -1497,7 +1498,7 @@ mod tests {
                 }
                 assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
                 for (name, host) in &w.secrets {
-                    let text = host.display().to_string();
+                    let text = host.host_file().expect("a host file").display().to_string();
                     assert!(
                         !text.contains("pgpass") && !text.contains(".password"),
                         "{}: secret {name} is a password file {text}",
@@ -1508,7 +1509,7 @@ mod tests {
             assert!(
                 w.secrets
                     .values()
-                    .all(|h| !h.display().to_string().contains("pgpass")),
+                    .all(|h| !format!("{h:?}").contains("pgpass")),
                 "{}: {:?}",
                 w.name,
                 w.secrets

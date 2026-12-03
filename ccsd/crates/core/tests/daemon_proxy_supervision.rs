@@ -29,6 +29,8 @@
 //!   `--pg-broker` and no adapter ends in `NoAdapter` with nothing upstream.
 //! - `a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name`.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
@@ -39,6 +41,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::LISTEN_WAIT;
 
 use ccsd_core::broker_supervisor::{workload_service_id, Programs, Supervisor, Target};
 use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
@@ -132,7 +135,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(LISTEN_WAIT).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", stderr.lock().unwrap());

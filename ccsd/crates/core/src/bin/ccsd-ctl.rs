@@ -10,6 +10,7 @@
 //! ccsd-ctl --socket PATH session keep (the flags of session bind) -- BROKER_COMMAND [ARG ...]
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
+//! ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
 //! ccsd-ctl --socket PATH signing-key create --name NAME --owner-uid UID [--tier 1]
 //! ccsd-ctl --socket PATH signing-key import --name NAME --owner-uid UID [--tier 1] < KEY.der
 //! ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
@@ -102,6 +103,27 @@
 //!   refused by name and nothing changes (wire type 70). It prints the path,
 //!   the version, the owner, the tier and the provider. Code:
 //!   `ccsd_core::operator_import`.
+//! * `secret store` sends one `SecretStore` (ADR 0012, "Store", wire type 58,
+//!   feature `ccsd-ctl-secret-store-from-stdin`): a static secret held for the
+//!   owner UID, which takes it with `SecretRelease`. The value is read once,
+//!   to its end of input: standard input to its end from a pipe, or, when
+//!   standard input is a terminal, a prompt with echo off up to Ctrl-D. It is
+//!   at most 65536 bytes, with interior newlines kept and one trailing `\n`
+//!   (or `\r\n`) dropped. An empty value, a longer one and a NUL byte are
+//!   refused by name. Nothing is sent before the whole input is read and
+//!   checked. While the prompt is open, an interrupt, a signal, a closed
+//!   terminal, a control character or input around the value also stores
+//!   nothing, and the prompt reads on until the terminal is silent, so that
+//!   pasted lines do not reach the shell. What it does not cover is listed in
+//!   `ccsd/docs/architecture.md`, "The operator's command" (code:
+//!   `ccsd-ctl/secret_prompt.rs`). No argument, file or environment variable
+//!   takes the value, and the command never prints it. The vault is created
+//!   first when there is none. Core takes the store
+//!   only from an `--admin` UID, and refuses a path that holds a broker entry
+//!   (`BadName`). A refusal prints core's reason and `nothing changed`, except
+//!   `Unavailable` and `JournalFault`, after which the version may or may not
+//!   be stored. It prints `stored PATH version N for UID U`. A second store of
+//!   the same path makes a new version and core crypto-erases the old one.
 //! * `signing-key create|import|public|delete` manages durable code-signing
 //!   keys (ADR 0040, wire types 214 to 217, `ccsd_core::signing_key_client`).
 //!   `create` makes a P-256 key inside core. `import` reads one PKCS#8 DER
@@ -245,20 +267,26 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::Instant;
 
-use ccsd_core::operator_import::{parse_import_args, ImportArgs};
+use ccsd_core::bound_timing;
+use ccsd_core::operator_import::{parse_import_args, parse_store_args, ImportArgs, StoreArgs};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
+use ccsd_core::provider_client::CTL_CORE_TIMEOUT;
 use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
 use ccsd_core::session_keep::{Keep, KEEP_MIN_LIFETIME_SECS};
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
 use zeroize::Zeroizing;
+
+#[path = "ccsd-ctl/secret_prompt.rs"]
+mod secret_prompt;
 
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
@@ -275,6 +303,10 @@ const USAGE: &str = "usage:
       (runs the broker on the session and renews it until stopped; --uid is this UID)
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
+  ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
+      (the value is read once, up to 65536 bytes: standard input to its end, or at a terminal everything
+       typed up to Ctrl-D, never an argument; a second store of the same path makes a new version and core
+       crypto-erases the old one)
   ccsd-ctl --socket PATH signing-key create|import --name NAME --owner-uid UID [--tier 1]
       (import reads one PKCS#8 DER P-256 private key from standard input, never an argument)
   ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
@@ -307,8 +339,6 @@ const USAGE: &str = "usage:
   ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
   ccsd-ctl receipt-key create FILE";
 
-/// How long one exchange with core may take.
-const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest workload name.
 const MAX_NAME_LEN: usize = ccsd_core::broker_supervisor::MAX_WORKLOAD_NAME_LEN;
 
@@ -694,12 +724,13 @@ fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
             socket.display()
         ))
     };
+    let (op, started) = (message.message_type(), Instant::now());
     let mut stream = UnixStream::connect(socket).map_err(unreachable)?;
     stream
-        .set_read_timeout(Some(CORE_TIMEOUT))
+        .set_read_timeout(Some(CTL_CORE_TIMEOUT))
         .map_err(unreachable)?;
     stream
-        .set_write_timeout(Some(CORE_TIMEOUT))
+        .set_write_timeout(Some(CTL_CORE_TIMEOUT))
         .map_err(unreachable)?;
     let request_id = random16()?;
     write_frame(
@@ -710,7 +741,9 @@ fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
         },
     )
     .map_err(unreachable)?;
-    let frame = read_frame(&mut stream).map_err(|e| {
+    let reply = read_frame(&mut stream);
+    bound_timing::record("core-client", op, started, reply.is_ok());
+    let frame = reply.map_err(|e| {
         Failure::Core(format!(
             "the ccsd at {} sent no reply: {e:?}",
             socket.display()
@@ -876,7 +909,7 @@ fn read_value(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
 fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
     use ccsd_core::operator_import::{import, ImportFailure};
     let value = read_value(&a.path)?;
-    match import(socket, &a, value, CORE_TIMEOUT) {
+    match import(socket, &a, value, CTL_CORE_TIMEOUT) {
         Ok(done) => {
             if done.created_vault {
                 eprintln!(
@@ -905,6 +938,63 @@ fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
     }
 }
 
+/// Reads the value of `secret store` once, to its end of input: standard input
+/// from a pipe, or what is typed up to Ctrl-D at a terminal. Never shown.
+fn read_secret(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    use ccsd_core::operator_import::{read_all, MAX_STATIC_SECRET_LEN};
+    // SAFETY: isatty has no preconditions.
+    if unsafe { libc::isatty(0) } == 1 {
+        return secret_prompt::read(path);
+    }
+    // File descriptor 0 itself: std's buffered standard input would keep a
+    // copy of the value that nothing zeroizes.
+    let fd = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| Failure::Core(format!("cannot read standard input: {e}")))?;
+    let mut input = std::fs::File::from(fd);
+    read_all(&mut input, MAX_STATIC_SECRET_LEN).map_err(Failure::Usage)
+}
+
+fn secret_store(socket: &Path, a: StoreArgs) -> Result<(), Failure> {
+    use ccsd_core::operator_import::{store, ImportFailure};
+    let value = read_secret(&a.path)?;
+    match store(socket, &a, value, CTL_CORE_TIMEOUT) {
+        Ok(done) => {
+            if done.created_vault {
+                eprintln!(
+                    "ccsd-ctl: created the vault of the ccsd at {}",
+                    socket.display()
+                );
+            }
+            println!(
+                "stored {} version {} for UID {}",
+                a.path, done.version, a.owner_uid
+            );
+            Ok(())
+        }
+        Err(ImportFailure::Unreachable(e)) => Err(Failure::Core(e)),
+        Err(ImportFailure::Refused(reply)) => Err(store_refused(socket, *reply)),
+    }
+}
+
+/// The refusal of a store, and whether anything changed.
+fn store_refused(socket: &Path, reply: Message) -> Failure {
+    let after = match &reply {
+        // Core can answer these two after it journaled the new version.
+        Message::RuntimeRefused { reason, .. }
+            if reason == "Unavailable" || reason == "JournalFault" =>
+        {
+            "the new version may or may not be stored"
+        }
+        Message::RuntimeRefused { .. } | Message::Error(_) => "nothing changed",
+        _ => "the new version may or may not be stored",
+    };
+    match refused(socket, reply) {
+        Failure::Core(m) | Failure::Usage(m) => Failure::Core(format!("{m}; {after}")),
+    }
+}
+
 /// Writes a new receipt issuer key to `file`, which must not exist, with
 /// mode 0600, and returns its public key.
 fn receipt_key_create(file: &Path) -> Result<[u8; 65], Failure> {
@@ -930,7 +1020,7 @@ fn rotation(
     mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
 ) -> Result<(), Failure> {
     use ccsd_core::rotation_client::{display_job, step_code};
-    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let client = ccsd_core::provider_client::ProviderClient::operator(socket);
     let core = |what: &str, e: ccsd_core::provider_client::WireError| {
         Failure::Core(match e {
             ccsd_core::provider_client::WireError::Refused(reason) => {
@@ -1081,7 +1171,7 @@ fn fence(
     mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
 ) -> Result<(), Failure> {
     use ccsd_core::fence_client::{display_status, submit_kind, takes_evidence};
-    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let client = ccsd_core::provider_client::ProviderClient::operator(socket);
     if verb == "status" {
         if let Some(extra) = it.next() {
             return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
@@ -1136,7 +1226,7 @@ fn team(
         display_outcome, display_roster, wire_text, write_new, write_request_files,
     };
     use ccsd_protocol::team_wire::TeamRequestWire;
-    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let client = ccsd_core::provider_client::ProviderClient::operator(socket);
     let usage = Failure::Usage;
     let core = |what: &str, e| Failure::Core(wire_text(what, e));
     // `--flag value` pairs after the positional arguments.
@@ -1505,13 +1595,18 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let a = parse_import_args(it).map_err(Failure::Usage)?;
             vault_import(&socket, a)
         }
+        (Some("secret"), Some("store")) => {
+            let socket = need_socket(socket)?;
+            let a = parse_store_args(it).map_err(Failure::Usage)?;
+            secret_store(&socket, a)
+        }
         (Some("signing-key"), Some(verb)) => {
             use ccsd_core::signing_key_client::{command, CommandError};
             let socket = need_socket(socket)?;
             // SAFETY: isatty has no preconditions.
             let terminal = unsafe { libc::isatty(0) } == 1;
             let mut stdin = std::io::stdin().lock();
-            match command(&socket, verb, it, &mut stdin, terminal, CORE_TIMEOUT) {
+            match command(&socket, verb, it, &mut stdin, terminal, CTL_CORE_TIMEOUT) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -1525,7 +1620,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             if let Some(extra) = it.next() {
                 return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
             }
-            let client = ccsd_core::provider_client::ProviderClient::new(&socket);
+            let client = ccsd_core::provider_client::ProviderClient::operator(&socket);
             let leases = client
                 .leases()
                 .map_err(|e| Failure::Core(format!("provider leases: {e:?}")))?;
@@ -1543,7 +1638,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
             }
             let op = hex16("operation id", &id).map_err(Failure::Usage)?;
-            ccsd_core::provider_client::ProviderClient::new(&socket)
+            ccsd_core::provider_client::ProviderClient::operator(&socket)
                 .request_revoke(op)
                 .map_err(|e| Failure::Core(format!("provider revoke: {e:?}")))?;
             println!("revocation ordered");
@@ -1566,7 +1661,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             if let Some(extra) = it.next() {
                 return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
             }
-            let reply = ccsd_core::provider_client::ProviderClient::new(&socket)
+            let reply = ccsd_core::provider_client::ProviderClient::operator(&socket)
                 .call(ccsd_protocol::Message::AuditKeyRotate)
                 .map_err(|e| Failure::Core(format!("audit rotate-key: {e:?}")))?;
             let ccsd_protocol::Message::AuditEpochs { epochs } = reply else {
@@ -1637,15 +1732,29 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     }
 }
 
+/// The arguments after the program's name. `std::env::args` panics on one that
+/// is not UTF-8 and shows its bytes, which may be a value typed by mistake.
+fn arguments() -> Result<Vec<String>, Failure> {
+    std::env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(i, a)| {
+            a.into_string()
+                .map_err(|_| Failure::Usage(format!("argument {} is not UTF-8 (not shown)", i + 1)))
+        })
+        .collect()
+}
+
 fn main() -> ExitCode {
-    let code = match run(std::env::args().skip(1).collect()) {
+    let code = match arguments().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
+        // `eprintln!` would panic on a terminal that closed at a prompt.
         Err(Failure::Usage(e)) => {
-            eprintln!("ccsd-ctl: {e}\n{USAGE}");
+            let _ = writeln!(std::io::stderr(), "ccsd-ctl: {e}\n{USAGE}");
             ExitCode::from(2)
         }
         Err(Failure::Core(e)) => {
-            eprintln!("ccsd-ctl: {e}");
+            let _ = writeln!(std::io::stderr(), "ccsd-ctl: {e}");
             ExitCode::FAILURE
         }
     };

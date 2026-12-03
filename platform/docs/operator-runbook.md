@@ -92,7 +92,7 @@ Evidence: exit 0, and a line `image verify: <layout-dir> is sha256:<digest>`. A 
 
 2. Prepare the host once, in the order of `melt/docs/design/deploy.md` ("Operator order for a new host"). The password of the database is imported into CCSD and never written to a file.
 
-These steps are the one-account model: one Unix account runs CCSD, its brokers, `melt deploy` and the workloads. A workload that is taken over could ask CCSD for a database password, because CCSD tells callers apart only by Unix account. The owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner has not yet accepted this wider risk. Use this model on a development or staging host only, never in production. Separate accounts need a Melt feature of their own (`melt/docs/design/deploy.md`, "Operator order for a new host", "The one-account model").
+These steps are the one-account model: one Unix account runs CCSD, its brokers, `melt deploy` and the workloads. A workload that is taken over could ask CCSD for a database password, because CCSD tells callers apart only by Unix account. The owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). The owner accepted this wider risk on 3 December 2026 for carbonext staging and for development hosts, not for production. Use this model on a development or staging host only, never in production. Separate accounts need a Melt feature of their own (`melt/docs/design/deploy.md`, "Operator order for a new host", "The one-account model").
 
 ```sh
 ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator-uid> --tier 1 --provider melt-pg
@@ -427,7 +427,15 @@ The four values that name the session:
 
 Evidence: the command prints `bound a 60-second session`, then `listening on` and the socket of the `admin:` entry, and about 20 seconds later `renewed session`.
 
-6. Deploy, check, and start your scheduler and backup worker supervisor again.
+6. If `$SPEC` runs the database itself, `stop` ended it, and a deploy of `$SPEC` is refused until it runs. Deploy the database alone first. `$DATABASE_SPEC` is a copy of `$SPEC` that keeps every host setting (`runtime:`, and on the native provider `provider`, `tier` and `fastenv`), the database service and its setup jobs, and has no `pg_rotation:` (`melt/docs/design/deploy.md`, "Redeploy after stop"). It keeps `release:` too. A broker you start by hand for that service, such as one its `pg` health check uses, needs a live session before the command: run it under `ccsd-ctl session keep`, as in step 5. Skip this step when the database runs outside the spec.
+
+```sh
+melt deploy $DATABASE_SPEC
+```
+
+Evidence: exit 0, and the database service is running. The `session keep` command of step 5 keeps the administrator's session meanwhile.
+
+7. Deploy, check, and start your scheduler and backup worker supervisor again.
 
 ```sh
 melt deploy $SPEC
@@ -438,7 +446,7 @@ Evidence: `melt deploy` prints `so nothing was provisioned`, `started ccsd-pg-br
 
 `melt/crates/melt-cli/tests/deploy_pg_rotation.rs` (`the_runbook_upgrade_and_hung_lock_steps_run_as_written`) reads this section, "Recover after a host restart or a power loss" and "Clear a hung deploy lock holder" from this file and runs their commands against a real `ccsd`, broker, Postgres and `melt`. It runs this sequence twice: with a clean stop of `ccsd`, and with the branch of step 4, where `ccsd` is ended with `SIGKILL` and the reconcile is confirmed. Of the recovery section it runs the command of step 3 only, and reads what `ccsd` prints for step 1. Its step 3 copies one build over itself.
 
-**Not proven:** no test runs this sequence with two builds, or with a clean stop that `ccsd` refuses. No test runs these steps on a spec with `provider: fastenv`, runs steps 1, 2 and 4 of the recovery section as written, or stops a command through a process supervisor (step 2). No test compares the SHA-256 of upgrade step 3 with a build host's. Not run by any test: stopping and starting your supervisor of `melt deploy scheduler` and `melt deploy backup-worker` (steps 1 and 6). Those steps apply only if the spec uses them. They name your own process supervisor and give no command, and the test's spec cannot use either: both run on the native provider alone, and the test checks that they say so. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
+**Not proven:** no test runs this sequence with two builds, or with a clean stop that `ccsd` refuses. No test runs these steps on a spec with `provider: fastenv`, runs steps 1, 2 and 4 of the recovery section as written, or stops a command through a process supervisor (step 2). No test compares the SHA-256 of upgrade step 3 with a build host's. The test's database runs outside the spec, so it skips step 6, and no test runs step 6 as written. `a_full_redeploy_after_stop_names_the_database_alone_step_and_that_order_succeeds` runs that order with its own specs and `session bind`. Not run by any test: stopping and starting your supervisor of `melt deploy scheduler` and `melt deploy backup-worker` (steps 1 and 7). Those steps apply only if the spec uses them. They name your own process supervisor and give no command, and the test's spec cannot use either: both run on the native provider alone, and the test checks that they say so. The rule that a redeploy starts stopped workloads again is proven against a fixture provider (`melt/docs/design/deploy.md`, "Stopping a deployment"). Evidence tier: advisory.
 
 ### Clear a hung deploy lock holder
 

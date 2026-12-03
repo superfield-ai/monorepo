@@ -473,3 +473,132 @@ This draft selects PostgreSQL, OpenSSH, an EVM local chain, and an HTTP paid-ser
 Before enabling the relevant capability, write detailed ADRs for typed blockchain transaction signing/nonce management, database and SSH issuance/session termination, GitHub OIDC job identity binding, and shard enrollment/migration wire formats. The shard model and key-role matrix here are the first proposed specification and must be reconciled with ADRs 0001/0003/0005 when those wire formats are finalized. Until then the associated product cases remain unsupported.
 
 Universal financial spend caps, threshold blockchain signing, automatic fleet secret distribution, and replicated multi-writer shards remain outside scope. This draft tests bounded authority and independent provisioning of stores; it does not claim complete protection from compromised core hosts, malicious quorums, or authorized billable abuse.
+
+## 14. Time bounds under disk stall
+
+Feature `ccsd-time-bounds-under-disk-stall`, 30 November 2026. CCSD fails closed when one of its fixed time bounds expires. This section records what the three bounds time on a host with a stalled disk, and what was decided for each. Evidence is advisory: one development host (16 cores, 62 GB, NVMe), the CI image, one UID.
+
+### The profile and how to run it
+
+- `ccsd/crates/core/scripts/disk-stall-profile.sh COMMAND` runs a command under 20 busy-loop CPU burners and 3 disk writers. Each writer writes 256 MiB, fsyncs it, and starts again after 2 seconds. Every burner and writer ends by itself after `STALL_MAX_SECS`, and the script ends them all when it exits.
+- `ccsd/crates/core/scripts/disk-stall-measure.sh ROUNDS LANE...` builds the test binaries and loops the named suites side by side under that profile, one lane for each argument. A lane that has finished its rounds keeps going until every lane has, so the load holds for every counted run. The profile of 28 November 2026, which found these failures, was the same burners and writers with seven suites side by side, at a 1-minute load of about 60.
+- Both need no root. They slow everything else on the host, so run them when nothing else heavy does.
+
+```sh
+bash scripts/ci-image-hand-run.sh env TMPDIR=/h/t bash ccsd/crates/core/scripts/disk-stall-measure.sh 10 \
+  seal_wire_process signing_key_process seal_service_kek_rotation_process shard_recovery_process \
+  fence_wire_process key_rotation_failure_process fencing_partition_process \
+  lib=pg_broker::pg_broker_tests::group_commit_keeps_a_held_and_every_new_connection_under_disk_load \
+  fastenv_renewal
+```
+
+**How an operation is timed.** The test-only feature `test-bound-timing` is in every `ccsd-core` test build and in no default build. With it, `ccsd-ctl`'s exchange with core, each seal client call, each broker call to core and each broker authorization window write one line to `/dev/shm/ccsd-bound-timing.log` when the measure script has created that file. A time is the whole operation as its caller saw it. The script prints the percentiles and every line.
+
+### Measurement of the old bounds
+
+One run, 30 November 2026, 06:17 to 06:24 UTC. The 1-minute load went from 3 to 56 and the share of time some task waited for I/O reached 38 percent over 10 seconds. To see whole operations, this run raised the three call timeouts (`ccsd-ctl`, seal client, broker to core) to 120 seconds. The 5 second window was not changed. Sixteen suites ran and all passed.
+
+| Bound before this feature                 | Operation timed                                                     | Samples | Median | 99th percentile | Longest | Past the old bound        |
+| ----------------------------------------- | ------------------------------------------------------------------- | ------- | ------ | --------------- | ------- | ------------------------- |
+| `ccsd-ctl` to core, 10 s                  | one request and its reply                                           | 6,390   | 13 ms  | 4.1 s           | 12.2 s  | 11 over 10 s              |
+| seal client, 5 s, reply from memory       | info, seal, unseal, status                                          | 7,936   | 5 ms   | 16 ms           | 1.6 s   | none                      |
+| seal client, 5 s, reply after a write     | register, restore, revoke, stage, mark, promote, erase              | 1,152   | 27 ms  | 2.4 s           | 4.8 s   | none                      |
+| broker, 5 s window: the real broker       | a reauthorization call                                              | 104     | 0.8 s  | 4.8 s           | 4.85 s  | none                      |
+| broker, 5 s window: the real broker       | from asking for one grant to receiving the next                     | 101     | 3.3 s  | 8.3 s           | 9.3 s   | 22 over 5 s, none cut     |
+| broker, 5 s window: the disk load test    | a reauthorization call, with the test's 1 s delay on every fsync    | 183     | 3.2 s  | 9.5 s           | 9.55 s  | 48 calls over 5 s, none cut |
+
+**Reproduced and not reproduced.** Operations ran longer than the 10 second `ccsd-ctl` bound in this run. None ran longer than the 5 second seal bound: the longest took 4.8 s. The seal bound did expire on 28 November 2026 under the same burners and writers: `VaultInit` was refused `Vault(Seal(Unavailable))` in `shard_recovery_process` and `key_rotation_failure_process`, and `ccsd-ctl seal-service ... promote` was refused `Unavailable` in `seal_service_kek_rotation_process`. No held database connection was cut in this run. On 28 November held connections were cut when the deciding call took 10.2 s, longer than the broker's 10 s call timeout. How slow the disk gets depends on the host's other work, which the profile does not control.
+
+### Decisions
+
+**1. `ccsd-ctl` waits 60 s for core, was 10 s** (`CTL_CORE_TIMEOUT` in `provider_client.rs`; every `ccsd-ctl` command that talks to core).
+
+- Reason: the wait grants nothing. Core decides, journals and applies a request whether or not its caller still waits, so a short wait refuses nothing: it leaves the operator without the outcome of a change that may have happened. One command can need several journal fsyncs and seal calls.
+- Still holds: on expiry `ccsd-ctl` exits non-zero and names it (`sent no reply`, or `<command>: Transport`), prints no result, and the operator reads core's status to learn the outcome. No authority, check or lifetime in core depends on this wait.
+- Cost: `ccsd-ctl vault import` and `signing-key import` hold the value in their own memory for up to 60 s instead of 10 s.
+- Unchanged: the brokers' and the other processes' calls to core keep their own waits, and `ccsd-approver` keeps 10 s.
+- Evidence: `tests/ctl_core_timeout_process.rs`.
+
+**2. The seal client waits 30 s for a reply that follows a disk write, was 5 s. A reply from memory keeps 5 s** (`DURABLE_TIMEOUT` and `IO_TIMEOUT` in `operator_seal.rs`).
+
+- 30 s: register, register-restore, rebind, revoke, stage, mark, promote and erase-retired. The service answers each only after its fsync. A refusal at 5 s did not stop the write, so the caller did not know the outcome.
+- 5 s, kept: info, seal, unseal, ping, status and the service's hello. They write nothing, and every grant unseals a key while core holds its state lock, so a longer wait would let a stalled service hold back an emergency denial for longer.
+- 5 s, kept: the registration that `ccsd-ctl seal migrate` makes. The vault is live and core holds its state lock across it, for the same reason. On a slow disk this one call is still refused, and the administrator runs it again.
+- Moved out of the window that mattered: after `seal rotate-kek` commits, core now lets its state lock go and then sends the mark. A slow mark delays the rotation's answer and no grant or denial. A failed mark still poisons the vault, and the next start repeats it. Rotations and migrations run one at a time.
+- Still holds: expiry is `Unavailable` and nothing falls back to a local key. On a store with a live vault, a denial waits no longer for the seal service than before. The other durable calls core makes under its state lock are on a store that releases nothing at that moment: the first `VaultInit` (no vault yet), fencing item 1 (a fenced store), the erase of a migrated source (already fenced), and the repeated mark at a start (not serving yet). A restore runs in `ccsd-ctl`, with no daemon lock, and the operator's `seal-service` steps hold no core lock. The service still waits 5 s for a request.
+- Evidence: `operator_seal_peer_tests.rs` (each bound refuses by name, a slow write is waited for), `seal_migration_tests.rs` (the denial during a slow mark, the poisoned vault, the live migration, the new vault).
+
+**3. The broker's authorization window stays 5 s** (`STREAM_REAUTH_SECS`).
+
+- Reason: the window is how long a relayed connection may keep moving bytes on one grant, so it bounds how long a revoked session keeps access ([ADR 0013](adr/0013-postgres-static-key-broker.md) step 5). A longer window lengthens that for every revocation, on a quiet host too.
+- The slow part inside it is core's journal fsync before it answers. It cannot move out: core would grant before the grant's record is durable.
+- A slow disk already delays before it refuses: at the window's end the relay stops and waits for the deciding call, and resumes on a grant. It cuts when core refuses, or when that call is not answered within the broker's call timeout (`--core-timeout`, 10 s), which is not one of these three bounds and is unchanged.
+- Still holds: a connection with no grant is refused by name, `access ended: no reauthorization within the authorization window`.
+- Evidence: `pg_broker_tests.rs` (`a_window_with_no_reauthorization_is_refused_by_name_when_it_ends`) and `tests/pg_broker_process.rs`.
+
+**Not changed, and still able to refuse on a slow disk.** The seal service holds its registry lock across its own fsync, so a seal or unseal can wait behind another core's registration. The brokers' 10 s call to core, the 10 s wait for new access, and the audit receipt's 60 s deadline are other bounds.
+
+### Ten runs under the profile, first count
+
+30 November 2026, 14:48:49 to 15:28:16 UTC, head `ded3ae2e6`, the new bounds, nine suites side by side, no other heavy run active when it started. The 1-minute load went from 2 to 41. Each suite had 10 counted runs and kept looping until every suite had them.
+
+| Suite                          | Counted runs passed | All runs | Failed |
+| ------------------------------ | ------------------- | -------- | ------ |
+| `seal_wire_process`            | 10 of 10            | 426      | 0      |
+| `signing_key_process`          | 9 of 10             | 127      | 1      |
+| `seal_service_kek_rotation_process` | 10 of 10       | 47       | 0      |
+| `shard_recovery_process`       | 10 of 10            | 35       | 0      |
+| `fence_wire_process`           | 10 of 10            | 34       | 0      |
+| `key_rotation_failure_process` | 10 of 10            | 34       | 0      |
+| `fencing_partition_process`    | 10 of 10            | 31       | 0      |
+| `pg_broker` disk load test     | 9 of 10             | 22       | 1      |
+| `fastenv_renewal`              | 10 of 10            | 10       | 0      |
+
+Longest operations in this run: `ccsd-ctl` to core 24.3 s, two of 24,873 past the old 10 s. Seal client, reply after a write, 16.4 s, two of 10,643 past the old 5 s, so this run did pass the old seal bound. Seal client, reply from memory, 0.8 s. No call reached 60 s, 30 s or the kept 5 s of the seal client.
+
+Both failures fell in one stall, 14:51:48 to 14:52:30 UTC, in which single disk-bound operations took 10 to 24 s.
+
+**`signing_key_process`, run 10.** All 7 tests failed `no bind`: each `ccsd` was still running and had not listened when the test's own 30 s wait ended. None of the three bounds can expire there, because `ccsd` makes no `ccsd-ctl`, seal client or broker call before it listens, and a start that is refused ends the process. Before it listens `ccsd` creates its store and syncs it several times. The cause is that test wait. Not shown: which operation each `ccsd` was in, because its log went with the test directory. The process tests of the governed suites now share one 120 s wait for a program to listen (`tests/support/mod.rs`), and `signing_key_process` prints the `ccsd` log when it ends.
+
+**Disk load test, run 2.** Three held connections were cut. Each deciding reauthorization took 10.1 to 10.5 s, longer than the broker's 10 s call timeout, while the test also delays every fsync by 1 s. Each cut was a named refusal: the broker logged `the authorization window ended and the deciding reauthorization answered core unavailable (Reply)`, and the code sends the workload `FATAL`, `access ended: no reauthorization within the authorization window`, when the upstream stream is between messages. The test records only that the connection dropped, so the text the workload received was not captured.
+
+The decision to keep the broker's bounds holds. The window had already stopped the bytes, and the cut came from the call timeout. A longer window lets a revoked session move data for longer on every host. A longer call timeout keeps a revoked connection open longer while core is slow ([ADR 0013](adr/0013-postgres-static-key-broker.md) step 5: one call decides at the window's end, and anything but a grant closes). So this test still fails when a stall holds core's answer past 10 s. The same log shows a grant that arrived after its own window had ended resuming the relay, with the window ending again in the same millisecond. Whether a byte can move in that instant is not shown.
+
+### Ten runs under the profile, the other governed suites
+
+30 November 2026, 15:37:39 to 16:19:58 UTC, head `50452690e`, the new bounds, 24 suites in seven lanes, no other heavy run active when it started. The 1-minute load went from 5 to 56. These are the other suites that run `ccsd-ctl` or the seal client, and the seal library tests. The feature record names none of them. 21 passed 10 of 10: `operator_cli`, `operator_seal_process`, `seal_migration_process`, `ctl_seal_service_peer_process`, `seal_service_socket_group_process`, `fencing_process`, `ctl_core_timeout_process`, `checkpoint_daemon_process`, `freshness_restore_process`, `shard_access_enrollment_process`, `ctl_restore_fencing_process`, `reconcile_confirm_process`, `install_process`, `team_process`, `rotation_process`, `rotation_schedule_process`, `scram_verifier_activation`, `rotation_pg_process`, `daemon_proxy_supervision`, `incident_clear_process` and the `operator_seal` library tests. `daemon_runtime`, `fastenv_token_refresh` and the `seal_migration` library tests passed 9 of 10.
+
+Outside the tests that let a bound expire on purpose, the longest `ccsd-ctl` exchange was 13.2 s (two past the old 10 s), and no `ccsd-ctl` or seal client call reached 60 s or 30 s.
+
+### The signing key suite after its fix
+
+30 November 2026, 16:25:10 to 16:39:19 UTC, head `50452690e`, seven suites side by side, load 3 to 46. `signing_key_process` passed 10 of 10 counted runs and 39 of 39 in all, against 9 of 10 and 126 of 127 in the first count. `seal_wire_process`, `seal_service_kek_rotation_process`, `shard_recovery_process`, `fence_wire_process`, `key_rotation_failure_process` and `fencing_partition_process` each passed 10 of 10 again, with no failed run. The longest `ccsd-ctl` exchange was 15.8 s and the longest seal reply after a write 11.9 s, both past the old bounds and both answered.
+
+### Every failed run
+
+| Test | Head | Run | What it said | What fired | Named by the feature record |
+| ---- | ---- | --- | ------------ | ---------- | --------------------------- |
+| `signing_key_process`, all 7 tests | `ded3ae2e6` | 10, counted | `no bind` | the test's own 30 s wait, no product bound (fixed) | no (only its 29 November handoff note) |
+| disk load test, `group_commit_keeps_a_held_and_every_new_connection_under_disk_load` | `ded3ae2e6` | 2, counted | `the held connection dropped under load`; `... the deciding reauthorization answered core unavailable (Reply), call took 10475 ms` | the broker's 10 s call timeout at the end of its 5 s window (kept) | yes |
+| `fastenv_token_refresh`, `the_shipped_ccsd_renews_from_a_separate_fastenv_across_token_refreshes_and_loses_access_after_revoke` | `50452690e` | 1, counted | `a new connection failed at +97 s: ccsd broker: access ended: no reauthorization within the authorization window (core unavailable (Reply))` | the same kept broker bounds | no |
+| `daemon_runtime`, `the_daemon_starts_the_broker_of_a_bound_workload_and_restarts_it_when_killed` | `50452690e` | 5, counted | `session bind: ccsd-ctl: refused ...: StaleLiveness` | the 5 s liveness bound, not one of the three | no |
+| `daemon_runtime`, `the_real_daemon_and_broker_serve_a_workload_with_no_password_and_a_revoke_cuts_it` | `50452690e` | 5, counted | `Io(Os { code: 11, kind: WouldBlock, ... })` at `daemon_runtime.rs:230` | the test client's own 10 s socket read | no |
+| `seal_migration` library, `a_crash_at_each_step_of_an_operator_migration_leaves_one_valid_vault` | `50452690e` | 3, counted | `rewrap_half`: `Err(Vault(Seal(Unavailable)))` where the test crashes the step | the seal client's 5 s on the registration of a live vault (kept); the timing log shows a registration refused after 5.4 s then | no |
+| `reconcile_confirm_process`, `reconcile_confirm_finishes_a_power_loss_recovery_and_the_audit_shows_it` | `50452690e` | 18 | `session bind failed: ccsd-ctl: refused ...: StaleLiveness` | the 5 s liveness bound | no |
+| `rotation_pg_process`, `defeat_run_a_retire_that_skips_nologin_leaves_the_old_password_working` | `50452690e` | 35 | `left: "complete" right: "retiring"` at `rotation_pg_process.rs:863` | no bound: the job had completed before the retire reply was read (from the code, not reproduced) | no |
+| `daemon_runtime`, `a_missing_or_invalid_configuration_refuses_to_start_by_name` | `50452690e` | 22, 34, 39, 41 | `ccsd exited signal: 15 (SIGTERM)` | no bound: `ccsd` prints `listening on` before it installs its signal handlers | no |
+
+### The old bounds under the same profile
+
+30 November 2026, 17:04:18 to 17:17:52 UTC, head `50452690e` with only `CTL_CORE_TIMEOUT` put back to 10 s and `DURABLE_TIMEOUT` to 5 s, the nine profile suites, 3 counted runs each. Another project's tests started on the host during this run, and the 1-minute load reached 86, so it was harsher than the runs above.
+
+| Suite                               | Run | What it said                                                        |
+| ----------------------------------- | --- | ------------------------------------------------------------------- |
+| `fence_wire_process`                | 3   | `ccsd-ctl: fence expiry-wait: Transport`                            |
+| `seal_wire_process`                 | 99  | `ccsd-ctl: seal migrate: Transport`, and `team execute: Transport` twice |
+| `seal_service_kek_rotation_process` | 11  | `ccsd-ctl: seal-service stage: Unavailable`                         |
+| disk load test (a kept bound)       | 2   | held connections cut after deciding calls of 10.2 to 10.5 s         |
+
+The timing log has four `ccsd-ctl` exchanges refused at 10 s and one seal reply after a write refused at 5 s. With the new bounds, the three runs above had no refusal at 60 s or 30 s outside the tests that let a bound expire on purpose.
+
+**Left for later work, none changed here.** The 5 s liveness bound refuses a session bind when core answers late. The registration `seal migrate` makes on a live vault is still refused past 5 s. The broker's 10 s call timeout still cuts a connection when a stall holds core's answer longer. `ccsd` handles no `SIGTERM` between its `listening on` line and its signal handlers.

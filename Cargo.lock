@@ -4937,6 +4937,7 @@ name = "melt-cli"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "argon2",
  "base64 0.23.1",
  "ccsd-core",
  "ccsd-protocol",
@@ -4996,6 +4997,7 @@ dependencies = [
  "melt-web-bundle",
  "p256 0.14.0",
  "sha2 0.11.0",
+ "socket2 0.6.4",
  "subtle",
  "tempfile",
  "zeroize",
@@ -5159,14 +5161,17 @@ dependencies = [
 name = "melt-pg"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "fallible-iterator",
  "getrandom 0.4.3",
+ "hmac 0.13.0",
  "melt-core",
  "melt-runtime",
  "melt-test",
  "postgres-protocol",
  "rustls",
+ "sha2 0.11.0",
  "tokio",
 ]
 

@@ -38,6 +38,7 @@ pub mod approval;
 pub mod artifacts;
 pub mod audit;
 pub mod binding;
+pub mod bound_timing;
 pub mod broker;
 pub mod broker_identity;
 pub mod broker_supervisor;
