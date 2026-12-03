@@ -3303,7 +3303,7 @@ pub(crate) mod tests {
     #[test]
     fn a_silent_provider_ends_the_pass_with_an_unknown_answer() {
         let (mut s, provider) =
-            OneIdleReplica::over_socket_timed(true, Duration::from_millis(10), |_| {}, |_| {});
+            OneIdleReplica::over_socket_timed(true, Duration::from_millis(25), |_| {}, |_| {});
         s.dbl.fail_stops(StopFault::StillRunning, 1);
         provider.fall_silent_at_the_next_stop();
         let (done, returned) = std::sync::mpsc::channel();
