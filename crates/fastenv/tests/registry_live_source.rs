@@ -599,6 +599,7 @@ impl Gate {
             ops: set(&["prepare", "create", "activate", "status"]),
             deployments: set(&["shop"]),
             services: set(&["w1"]),
+            replica_families: Default::default(),
             images,
             endpoints: BTreeSet::new(),
             mounts: BTreeSet::new(),

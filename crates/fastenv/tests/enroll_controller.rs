@@ -21,6 +21,12 @@
 // - `the_fastenv_command_writes_the_token_private_and_refuses_an_unrecorded_principal`
 // - `the_shipped_serve_enrolls_a_worker_that_started_first`
 //
+// Replica families and the token cap (feature `fastenv-grant-token-fits-long-holds`), through the
+// shipped commands and the real operator file loader.
+//
+// - `an_oversized_controller_grant_is_refused_at_enrollment_by_size`
+// - `a_controllers_entry_with_a_replica_family_admits_its_replicas`
+//
 // The native deploy token (feature `fastenv-operator-native-deploy-token`). REAL as above, plus the
 // shipped `fastenv run-enrolled` and `fastenv unenroll-controller` binaries and, for the grant-tier job, the
 // fixture launcher of `support/agent_rig.rs` (`CapturingHold`: a forked child held at the barrier, no
@@ -1350,4 +1356,98 @@ fn defeat_run_renewal_writing_in_place_exposes_a_torn_token() {
         0,
         "the rename never shows one"
     );
+}
+
+// ---- replica families and the token cap -------------------------------------------------------
+
+/// A server whose operator record is what the real loader reads from `controllers`, and the operator
+/// file the shipped commands are given.
+fn rig_from_file(tag: &str, controllers: Value) -> (Rig, PathBuf) {
+    let file = |state: &Path| json!({"state_dir": state, "controllers": controllers}).to_string();
+    let parsed = fastenv::wire_serve::OperatorConfig::parse(&file(Path::new("/nonexistent")))
+        .expect("the operator file loads");
+    let mut rec = record();
+    rec.controllers = parsed
+        .controllers
+        .iter()
+        .map(|(p, c)| (p.clone(), c.grant()))
+        .collect();
+    let r = rig_full(
+        tag,
+        |_| {},
+        |dir| Arc::new(PlainHold { dir, defeat: None }),
+        rec,
+    );
+    let cfg = r.root.path().join("operator.json");
+    std::fs::write(&cfg, file(&r.root.path().join("op"))).unwrap();
+    (r, cfg)
+}
+
+#[test]
+fn an_oversized_controller_grant_is_refused_at_enrollment_by_size() {
+    let names: Vec<String> = (0..400)
+        .map(|i| format!("scheduled-worker-service-r{i:05}"))
+        .collect();
+    assert!(names.iter().all(|n| n.len() >= 30));
+    let (r, cfg) = rig_from_file(
+        "oversized",
+        json!({
+            WORKER: {"ops": ["operation"], "services": names},
+            OTHER: {"ops": ["operation"]},
+        }),
+    );
+    let mut worker = Worker::start(&r.v1);
+    let out = r.root.path().join("worker.token");
+    let refused = |o: std::process::Output| {
+        assert_eq!(o.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        for want in ["token-too-large", "16384", "replica_families"] {
+            assert!(stderr.contains(want), "{want}: {stderr}");
+        }
+    };
+    refused(run_cli(&cfg, WORKER, worker.pid(), &out));
+    assert!(!out.exists(), "a refusal writes no token");
+    assert!(
+        !r.server.authority().is_enrolled(WORKER),
+        "a refused enrollment enrolls nothing"
+    );
+    let marker = r.root.path().join("ran");
+    let argv: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        r#"echo ran > "$1""#.into(),
+        "sh".into(),
+        marker.display().to_string(),
+    ];
+    refused(run_enrolled_cli(&cfg, WORKER, &out, &argv));
+    assert!(!marker.exists(), "the command never ran");
+    assert!(!out.exists());
+    // The control: another principal of the same file enrolls.
+    let o = run_cli(&cfg, OTHER, worker.pid(), &out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(admitted(&worker.ask(&out)["operation"]));
+}
+
+#[test]
+fn a_controllers_entry_with_a_replica_family_admits_its_replicas() {
+    let (r, cfg) = rig_from_file(
+        "family",
+        json!({WORKER: {"ops": ["status"], "deployments": ["d"], "replica_families": ["worker"]}}),
+    );
+    // This process is the controller.
+    let out = r.root.path().join("controller.token");
+    let o = run_cli(&cfg, WORKER, std::process::id(), &out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let token = std::fs::read_to_string(&out).unwrap();
+    let snap = |service: &str| {
+        call_on(
+            &r.v1,
+            token.trim(),
+            json!({"query": "snapshot", "scope": {"deployment_id": "d", "service_id": service}}),
+        )
+    };
+    let v = snap("worker-r92");
+    assert_eq!(v["ok"], json!(true), "{v}");
+    let v = snap("worker-r092");
+    assert!(text(&v).contains("scope-denied"), "{v}");
 }

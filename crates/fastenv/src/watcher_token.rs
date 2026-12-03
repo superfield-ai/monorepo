@@ -548,6 +548,8 @@ fn enroll_controller_impl(
         grant.tiers.clear();
     }
     let auth = server.authority();
+    // A grant whose token cannot fit is refused before the enrollment changes.
+    auth.controller_token_fits(&req.principal, &grant)?;
     // No unenroll first: `enroll` replaces this principal's own enrollment only when it succeeds, so a
     // refused re-enrollment never leaves a live principal with none. Another principal is untouched.
     if !req.renew {
@@ -598,7 +600,7 @@ pub fn unenroll_controller(
 /// Issue a token for exactly one job to the enrolled controller `req.principal`. Each check in order,
 /// the first that fails is the refusal and nothing is issued. The principal's enrollment is not touched,
 /// so every other job's token stays as it was. The grant is the principal's recorded grant with
-/// `services` replaced by `[job]`.
+/// `services` replaced by `[job]` and no `replica_families`.
 pub fn grant_job(
     server: &Server,
     record: &Record,
@@ -700,6 +702,8 @@ fn grant_job_impl(
         grant.services.insert(req.job.clone());
     } else {
         grant.services = BTreeSet::from([req.job.clone()]);
+        // A family names services other than the job.
+        grant.replica_families.clear();
     }
     let _one = GRANT_JOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if auth.job_has_tokens(&req.job) {
@@ -954,7 +958,12 @@ pub fn revoke_job(
 }
 
 fn refusal_value(r: &Refusal) -> Value {
-    json!({"ok": false, "error": {"kind": "refused", "field": r.field, "reason": r.reason}})
+    let mut v =
+        json!({"ok": false, "error": {"kind": "refused", "field": r.field, "reason": r.reason}});
+    if let Some(d) = &r.detail {
+        v["error"]["detail"] = json!(d.as_str());
+    }
+    v
 }
 
 /// Answer one connection on the operator socket for a watchers-only record.
@@ -1366,8 +1375,12 @@ fn send_raw(socket: &Path, line: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(&out)
         .map_err(|_| "the operator socket's reply is not JSON".to_owned())?;
     if v["ok"] != json!(true) {
+        let detail = v["error"]["detail"]
+            .as_str()
+            .map(|d| format!(": {d}"))
+            .unwrap_or_default();
         return Err(format!(
-            "refused {}: {}",
+            "refused {}: {}{detail}",
             v["error"]["field"].as_str().unwrap_or("?"),
             v["error"]["reason"].as_str().unwrap_or("refused")
         ));

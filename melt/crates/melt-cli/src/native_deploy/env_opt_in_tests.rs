@@ -434,6 +434,7 @@ pub(super) fn fastenv_for(dir: &Path, services: &[&str]) -> Fastenv {
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(services),
+        replica_families: Default::default(),
         images: set(&[DIGEST]),
         endpoints: set(&["web-health"]),
         mounts: BTreeSet::new(),

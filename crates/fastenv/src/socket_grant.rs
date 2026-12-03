@@ -65,6 +65,8 @@ pub const SCOPE_REQUIRED: &str = "scope-required";
 pub const POLICY_FENCED: &str = "policy-fenced";
 pub const NOT_GRANTED: &str = "not-granted";
 pub const GRANT_WIDER_THAN_PARENT: &str = "grant-wider-than-parent";
+/// The grant's token would be longer than [`MAX_TOKEN_BYTES`], so no gate would ever read it.
+pub const TOKEN_TOO_LARGE: &str = "token-too-large";
 pub const TTL_INVALID: &str = "ttl-invalid";
 pub const BUDGET_EXHAUSTED: &str = "budget-exhausted";
 pub const RESERVED_ATTRIBUTE: &str = "reserved-attribute";
@@ -86,6 +88,8 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const REFUSALS_BEFORE_CLOSE: u32 = 3;
 
 const TOKEN_PREFIX: &str = "fgt1";
+/// The length of the token's last part: an HMAC-SHA256 in hex.
+const MAC_HEX: usize = 64;
 const SERVICE: &str = "fastenv";
 
 fn refuse(field: &str, reason: &str) -> Refusal {
@@ -116,6 +120,11 @@ pub struct Grant {
     pub ops: BTreeSet<String>,
     pub deployments: BTreeSet<String>,
     pub services: BTreeSet<String>,
+    /// Replica families. A family `F` admits exactly the service names `F-r<seq>`
+    /// ([`Grant::admits_service`]). Left out of the claims when empty, so a grant without families
+    /// signs to the bytes it signed to before the field existed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replica_families: BTreeSet<String>,
     /// Image digests (`sha256:<hex>`) or operator-catalogued CLI names.
     pub images: BTreeSet<String>,
     /// Operator-declared endpoint IDs, such as `queue-api` or `collector`.
@@ -132,12 +141,32 @@ pub struct Grant {
     pub mutation_budget: Option<u64>,
 }
 
+/// Whether `name` is `family`, then `-r`, then a replica sequence: 1 to 10 ASCII digits, the first
+/// not `0`.
+fn in_family(name: &str, family: &str) -> bool {
+    name.strip_prefix(family)
+        .and_then(|rest| rest.strip_prefix("-r"))
+        .is_some_and(|seq| {
+            (1..=10).contains(&seq.len())
+                && !seq.starts_with('0')
+                && seq.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 impl Grant {
+    /// Whether the grant holds the service `name`: listed in `services`, or admitted by a family of
+    /// `replica_families`. Every scope check asks this and nothing else.
+    pub fn admits_service(&self, name: &str) -> bool {
+        self.services.contains(name) || self.replica_families.iter().any(|f| in_family(name, f))
+    }
+
     /// Whether `self` asks for nothing `parent` does not already hold.
     pub fn within(&self, parent: &Grant) -> bool {
         self.ops.is_subset(&parent.ops)
             && self.deployments.is_subset(&parent.deployments)
-            && self.services.is_subset(&parent.services)
+            && self.services.iter().all(|s| parent.admits_service(s))
+            // A family is covered only by the same family: no list of names covers every sequence.
+            && self.replica_families.is_subset(&parent.replica_families)
             && self.images.is_subset(&parent.images)
             && self.endpoints.is_subset(&parent.endpoints)
             && self.mounts.is_subset(&parent.mounts)
@@ -717,6 +746,8 @@ impl Authority {
             iat_ms: now,
             exp_ms: exp,
         };
+        // Before anything is recorded: a token the gate would refuse unread is never issued.
+        let body = self.body_that_fits(&claims)?;
         // The issue is durable before the token leaves this function.
         self.journal
             .record_delegation(
@@ -727,7 +758,7 @@ impl Authority {
                 exp,
             )
             .map_err(|_| refuse("journal", PERSISTENCE_FAILED))?;
-        let token = self.sign(&claims)?;
+        let token = self.sign(&body);
         self.lock()
             .tokens
             .insert(tid.clone(), TokenRec { claims, spent: 0 });
@@ -738,17 +769,59 @@ impl Authority {
         })
     }
 
-    fn sign(&self, claims: &Claims) -> Result<Token, Refusal> {
+    /// Whether a controller token carrying `grant` would fit under [`MAX_TOKEN_BYTES`], refused as
+    /// `issue` refuses it. `enroll-controller` asks before it changes an enrollment. The token ID and
+    /// the times stand in with values of the same length.
+    pub(crate) fn controller_token_fits(
+        &self,
+        principal: &str,
+        grant: &Grant,
+    ) -> Result<(), Refusal> {
+        let now = self.clock.now_ms();
+        let claims = Claims {
+            v: 1,
+            tid: fresh_uuid().map_err(|_| refuse("token", TOKEN_INVALID))?,
+            aud_service: SERVICE.into(),
+            aud_principal: principal.to_owned(),
+            svc_gen: self.svc_gen.clone(),
+            incarnation: String::new(),
+            job: principal.to_owned(),
+            ancestors: vec![],
+            grant: grant.clone(),
+            iat_ms: now,
+            exp_ms: now.saturating_add(DEFAULT_TTL_MS),
+        };
+        self.body_that_fits(&claims).map(drop)
+    }
+
+    /// The serialized claims, or `token-too-large` when the token that would carry them is longer
+    /// than [`MAX_TOKEN_BYTES`].
+    fn body_that_fits(&self, claims: &Claims) -> Result<Vec<u8>, Refusal> {
         let body = serde_json::to_vec(claims).map_err(|_| refuse("token", TOKEN_INVALID))?;
-        let mac = token_mac(&self.key, &mac_input(&self.svc_gen, &body))
+        // `fgt1.<generation>.<hex claims>.<hex MAC>`, as `sign` writes it.
+        let len = TOKEN_PREFIX.len() + 1 + self.svc_gen.len() + 1 + 2 * body.len() + 1 + MAC_HEX;
+        if len > MAX_TOKEN_BYTES {
+            return Err(Refusal {
+                detail: Some(Box::new(format!(
+                    "token would be {len} bytes, over the {MAX_TOKEN_BYTES} byte cap; name \
+                     scaled services' replicas with replica_families"
+                ))),
+                ..refuse("grant", TOKEN_TOO_LARGE)
+            });
+        }
+        Ok(body)
+    }
+
+    fn sign(&self, body: &[u8]) -> Token {
+        let mac = token_mac(&self.key, &mac_input(&self.svc_gen, body))
             .finalize()
             .into_bytes();
-        Ok(Token(format!(
+        Token(format!(
             "{TOKEN_PREFIX}.{}.{}.{}",
             self.svc_gen,
-            hex::encode(&body),
+            hex::encode(body),
             hex::encode(mac)
-        )))
+        ))
     }
 
     // ---- revoking --------------------------------------------------------------
@@ -1577,11 +1650,11 @@ fn v1_view(top: &serde_json::Map<String, Value>, verb: Verb) -> Result<View, Ref
 fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusal> {
     let grant = &claims.grant;
     if let Some((d, s)) = &v.scope {
-        if !grant.deployments.contains(d) || !grant.services.contains(s) {
+        if !grant.deployments.contains(d) || !grant.admits_service(s) {
             return Err(refuse("scope", SCOPE_DENIED));
         }
     }
-    if v.hand_overs.iter().any(|s| !grant.services.contains(s)) {
+    if v.hand_overs.iter().any(|s| !grant.admits_service(s)) {
         return Err(refuse("volumes", SCOPE_DENIED));
     }
     // An operation of [`INCARNATION_SCOPED`] may name its incarnation instead
@@ -1606,7 +1679,7 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
                 view.scope.deployment_id.to_string(),
                 view.scope.service_id.to_string(),
             );
-            if !grant.deployments.contains(&d) || !grant.services.contains(&s) {
+            if !grant.deployments.contains(&d) || !grant.admits_service(&s) {
                 return Err(refuse("scope", SCOPE_DENIED));
             }
             Some((d, s))
@@ -2255,5 +2328,354 @@ mod image_identity_gate_tests {
             let bad = json!({"body": {"spec": {"image_user": {key: 999}}}});
             assert_eq!(scan(&bad, 0).unwrap_err().reason, HOST_ACCOUNT_UNAUTHORIZED);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{
+        Envelope, Generation, ImageRef, Mutation, NetworkSpec, RequestId, Scope, ServiceSpec,
+        SessionId,
+    };
+    use crate::journal::{Begin, Options};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const P: &str = "deploy";
+    const OTHER: &str = "child";
+    const BOOT: &str = "boot-1";
+
+    struct Clk(AtomicU64);
+    impl Clock for Clk {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Fake(Peer);
+    impl PeerProof for Fake {
+        fn now(&self) -> io::Result<Option<Peer>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    struct World {
+        dir: tempfile::TempDir,
+        j: Arc<Journal>,
+        a: Arc<Authority>,
+    }
+
+    fn peer(principal: &str) -> Peer {
+        let pid = if principal == P { 100 } else { 200 };
+        Peer {
+            // SAFETY: getuid has no preconditions.
+            uid: unsafe { libc::getuid() },
+            pid,
+            start_time: u64::from(pid),
+            cgroup: "/host".into(),
+        }
+    }
+
+    fn uuid(n: u64) -> String {
+        format!("00000000-0000-4000-8000-{n:012x}")
+    }
+
+    /// A real journal and authority with two enrolled host controllers.
+    fn world() -> World {
+        let base = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("fe-sg-lib-")
+            .tempdir_in(base)
+            .unwrap();
+        let clk = Arc::new(Clk(AtomicU64::new(1_000_000)));
+        let mut opts = Options::new(BOOT, "/fastenv");
+        opts.clock = clk.clone();
+        opts.reserve_bytes = 4096;
+        let (j, _) = Journal::open(dir.path(), opts).unwrap();
+        let j = Arc::new(j);
+        // SAFETY: getuid has no preconditions.
+        let a = Authority::new(j.clone(), clk, unsafe { libc::getuid() }).unwrap();
+        for p in [P, OTHER] {
+            a.enroll(Enrollment::controller(p, &peer(p), BOOT)).unwrap();
+        }
+        a.mark_recovered();
+        World { dir, j, a }
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn grant(services: &[&str], families: &[&str]) -> Grant {
+        Grant {
+            ops: set(&["status", "logs", "create"]),
+            deployments: set(&["d"]),
+            services: set(services),
+            replica_families: set(families),
+            mounts: set(&["vol"]),
+            ..Grant::default()
+        }
+    }
+
+    /// The gate's answer to `line` presented with `token` by `P`: `admitted`, or the reason.
+    fn answer(w: &World, token: &Token, mut line: Value) -> String {
+        line["token"] = json!(token.expose());
+        let mut conn = w.a.connect(Box::new(Fake(peer(P))), None);
+        match conn.admit(&line.to_string()) {
+            Admit::Admitted(_) => "admitted".into(),
+            Admit::Reply(v) => v["error"]["message"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    fn snapshot(service: &str) -> Value {
+        json!({"query": "snapshot", "scope": {"deployment_id": "d", "service_id": service}})
+    }
+
+    /// A create in the admitted scope `worker-r1` that hands the volume to `service`.
+    fn hand_over(service: &str) -> Value {
+        json!({
+            "scope": {"deployment_id": "d", "service_id": "worker-r1"},
+            "body": {"op": "create", "spec": {"volumes": [{"name": "vol", "before_service": service}]}},
+        })
+    }
+
+    /// A prepared incarnation of `service`, owned by `P`.
+    fn incarnation(w: &World, service: &str, n: u64) -> String {
+        let session = SessionId::parse(&uuid(1)).unwrap();
+        w.j.open_session(P, &session).unwrap();
+        let spec = ServiceSpec {
+            image: ImageRef {
+                repository: "acme/render".into(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+            },
+            command: vec!["/bin/a".into()],
+            env: Default::default(),
+            network: NetworkSpec::default(),
+            limits: Default::default(),
+            tier: "grant".into(),
+            profile: "native-worker".into(),
+            credentials: crate::backend::Credentials {
+                mode: "none".into(),
+            },
+            volumes: vec![],
+            files: vec![],
+            readiness: None,
+            incarnation_env: None,
+            image_user: None,
+        };
+        let envelope = |request: u64, gen: Option<u64>, body: Mutation| Envelope {
+            protocol: 1,
+            session: session.clone(),
+            request: RequestId::parse(&uuid(request)).unwrap(),
+            scope: Scope {
+                deployment_id: "d".to_owned().try_into().unwrap(),
+                service_id: service.to_owned().try_into().unwrap(),
+            },
+            expected_generation: gen.and_then(Generation::new),
+            incarnation: None,
+            body,
+        };
+        let fresh = |b: Begin| match b {
+            Begin::Fresh(t) => t,
+            other => panic!("expected a fresh operation, got {other:?}"),
+        };
+        let create = Mutation::Create { spec: spec.clone() };
+        let t = fresh(w.j.begin(P, &envelope(10 * n, None, create)).unwrap());
+        w.j.allocate_generation(&t, &spec).unwrap();
+        w.j.complete(&t, crate::journal::Outcome::Succeeded(json!({})), None)
+            .unwrap();
+        let t = fresh(
+            w.j.begin(P, &envelope(10 * n + 1, Some(1), Mutation::Prepare))
+                .unwrap(),
+        );
+        w.j.allocate_incarnation(&t).unwrap().as_str().to_owned()
+    }
+
+    #[test]
+    fn a_replica_family_admits_every_sequence_and_nothing_else() {
+        let w = world();
+        let t =
+            w.a.issue_root(P, "job", grant(&[], &["worker"]), None, None);
+        let t = t.unwrap().token;
+        let cases = [
+            ("worker-r1", true),
+            ("worker-r92", true),
+            ("worker-r4000000000", true),
+            ("worker", false),
+            ("worker-r0", false),
+            ("worker-r01", false),
+            ("worker-rx", false),
+            ("worker-r12345678901", false),
+            ("other-r1", false),
+        ];
+        for (n, (name, held)) in cases.into_iter().enumerate() {
+            let want = if held { "admitted" } else { SCOPE_DENIED };
+            assert_eq!(answer(&w, &t, snapshot(name)), want, "scope check: {name}");
+            assert_eq!(answer(&w, &t, hand_over(name)), want, "hand-over: {name}");
+            let id = incarnation(&w, name, n as u64 + 1);
+            let logs = json!({"query": "logs", "incarnation": id});
+            assert_eq!(answer(&w, &t, logs), want, "incarnation scope: {name}");
+        }
+    }
+
+    #[test]
+    fn a_child_grant_is_within_a_family_only_when_its_names_are() {
+        let w = world();
+        let family =
+            w.a.issue_root(P, "job", grant(&[], &["worker"]), None, None)
+                .unwrap();
+        let child = |parent: &str, g: Grant| w.a.issue_child(parent, OTHER, g, None);
+        child(&family.token_id, grant(&["worker-r7"], &[])).expect("a name of the family");
+        child(&family.token_id, grant(&[], &["worker"])).expect("the family");
+        let listed =
+            w.a.issue_root(P, "job", grant(&["worker-r1"], &[]), None, None)
+                .unwrap();
+        child(&listed.token_id, grant(&["worker-r1"], &[])).expect("the listed name");
+        for (parent, g) in [
+            (&listed.token_id, grant(&[], &["worker"])),
+            (&family.token_id, grant(&["worker"], &[])),
+            (&family.token_id, grant(&["worker-r0"], &[])),
+            (&family.token_id, grant(&[], &["other"])),
+            // A family of a replica name admits names the parent's family does not.
+            (&family.token_id, grant(&[], &["worker-r1"])),
+        ] {
+            let r = child(parent, g.clone()).expect_err("wider than the parent");
+            assert_eq!(r.reason, GRANT_WIDER_THAN_PARENT, "{g:?}");
+        }
+    }
+
+    /// A grant of `n` exact service names of 30 characters or more.
+    fn listed(n: usize) -> Grant {
+        let mut g = grant(&[], &[]);
+        g.services = (0..n)
+            .map(|i| format!("scheduled-worker-service-r{i:05}"))
+            .collect();
+        assert!(g.services.iter().all(|s| s.len() >= 30));
+        g
+    }
+
+    /// Whether any file of the journal names `job`.
+    fn journal_names(w: &World, job: &str) -> bool {
+        std::fs::read_dir(w.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .any(|p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).contains(job))
+    }
+
+    #[test]
+    fn a_grant_whose_token_exceeds_the_cap_is_refused_at_issue() {
+        let w = world();
+        let r = match w.a.issue_root(P, "job-oversized", listed(400), None, None) {
+            Err(r) => r,
+            Ok(issued) => panic!(
+                "issued a token of {} bytes, and its first request answers {}",
+                issued.token.expose().len(),
+                answer(
+                    &w,
+                    &issued.token,
+                    snapshot("scheduled-worker-service-r00000")
+                ),
+            ),
+        };
+        assert_eq!(
+            (r.field.as_str(), r.reason.as_str()),
+            ("grant", TOKEN_TOO_LARGE)
+        );
+        let detail = r.detail.clone().expect("a detail");
+        let len: usize = detail
+            .strip_prefix("token would be ")
+            .and_then(|d| d.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no length in {detail:?}"));
+        assert!(len > MAX_TOKEN_BYTES, "{detail}");
+        assert!(detail.contains("over the 16384 byte cap"), "{detail}");
+        assert!(r.to_string().contains(detail.as_str()), "{r}");
+        assert!(!journal_names(&w, "job-oversized"), "a delegation record");
+
+        // The boundary: the most names that fit are issued and admitted, one more is refused. The
+        // length the refusal names is the length of the token that one name fewer, and one name more
+        // of hex, would be.
+        let (mut fits, mut over) = (0usize, 400usize);
+        while over - fits > 1 {
+            let mid = (fits + over) / 2;
+            match w.a.issue_root(P, "job-search", listed(mid), None, None) {
+                Ok(_) => fits = mid,
+                Err(r) => {
+                    assert_eq!(r.reason, TOKEN_TOO_LARGE);
+                    over = mid;
+                }
+            }
+        }
+        let last =
+            w.a.issue_root(P, "job-fitting", listed(fits), None, None)
+                .unwrap();
+        assert!(last.token.expose().len() <= MAX_TOKEN_BYTES);
+        assert_eq!(
+            answer(&w, &last.token, snapshot("scheduled-worker-service-r00000")),
+            "admitted"
+        );
+        assert!(journal_names(&w, "job-fitting"), "the control");
+        let r =
+            w.a.issue_root(P, "job-over000", listed(over), None, None)
+                .expect_err("one name more");
+        // One more name is `"<32 bytes>",` of claims, two token bytes each. The job label is two
+        // claims bytes longer than the fitting one.
+        let name = listed(1).services.pop_first().unwrap();
+        let grown = last.token.expose().len() + 2 * (name.len() + 3);
+        assert_eq!("job-over000".len(), "job-fitting".len());
+        assert!(
+            r.detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with(&format!("token would be {grown} bytes"))),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_family_grant_token_does_not_grow_with_the_hold() {
+        let w = world();
+        let families = ["indexer", "mailer", "scheduler-worker", "renderer"];
+        let t =
+            w.a.issue_root(P, "job", grant(&[], &families), None, None)
+                .unwrap()
+                .token;
+        assert!(t.expose().len() < 4096, "{}", t.expose().len());
+        // The token names no sequence, so the highest one a long run reaches is admitted by it.
+        for f in families {
+            assert_eq!(
+                answer(&w, &t, snapshot(&format!("{f}-r9999999999"))),
+                "admitted"
+            );
+        }
+
+        // The claims of a grant without families, as the code before the field serialized them.
+        const BEFORE: &str = r#"{"v":1,"tid":"00000000-0000-4000-8000-000000000001","aud_service":"fastenv","aud_principal":"deploy","svc_gen":"gen","incarnation":"","job":"deploy","ancestors":[],"grant":{"ops":["status"],"deployments":["d"],"services":["api"],"images":[],"endpoints":[],"mounts":[],"tiers":[],"profiles":[],"ceilings":{},"mutation_budget":null},"iat_ms":1000,"exp_ms":2000}"#;
+        let claims = Claims {
+            v: 1,
+            tid: uuid(1),
+            aud_service: SERVICE.into(),
+            aud_principal: P.into(),
+            svc_gen: "gen".into(),
+            incarnation: String::new(),
+            job: P.into(),
+            ancestors: vec![],
+            grant: Grant {
+                ops: set(&["status"]),
+                deployments: set(&["d"]),
+                services: set(&["api"]),
+                ..Grant::default()
+            },
+            iat_ms: 1000,
+            exp_ms: 2000,
+        };
+        let signed = w.a.sign(&w.a.body_that_fits(&claims).unwrap());
+        let body = hex::decode(signed.expose().split('.').nth(2).unwrap()).unwrap();
+        assert_eq!(String::from_utf8(body).unwrap(), BEFORE);
+        let parsed: Claims = serde_json::from_str(BEFORE).unwrap();
+        assert_eq!(parsed, claims);
     }
 }

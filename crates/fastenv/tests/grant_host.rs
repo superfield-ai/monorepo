@@ -2048,6 +2048,7 @@ fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
         ]),
         deployments: set(&["shop"]),
         services: set(&["render"]),
+        replica_families: Default::default(),
         images: set(&[&digest]),
         endpoints: BTreeSet::new(),
         mounts: BTreeSet::new(),

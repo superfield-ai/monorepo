@@ -290,6 +290,7 @@ pub fn rig_full(agent: bool, agent_volumes: bool, mounts: &[&str], no_natural_ex
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[JOB]),
+        replica_families: Default::default(),
         images: set(&[&digest()]),
         endpoints: BTreeSet::new(),
         mounts: set(mounts),
