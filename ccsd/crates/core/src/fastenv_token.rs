@@ -66,9 +66,10 @@ const TOKEN_PREFIX: &str = "fgt1";
 /// The grant fields fastenv's `socket_grant::Grant` has. Each but `ops` must
 /// grant nothing. A field ccsd does not know is refused: its meaning is
 /// unknown, so the token may grant more.
-const EMPTY_SET_FIELDS: [&str; 7] = [
+const EMPTY_SET_FIELDS: [&str; 8] = [
     "deployments",
     "services",
+    "replica_families",
     "images",
     "endpoints",
     "mounts",

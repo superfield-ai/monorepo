@@ -876,6 +876,7 @@ fn grant() -> Grant {
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[SERVICE, SAME_PORT_S, SAME_PORT_W]),
+        replica_families: Default::default(),
         images: set(&[&digest()]),
         // The grant also names two endpoints the provider does not declare,
         // so that the provider's own refusal is reachable and is not masked by

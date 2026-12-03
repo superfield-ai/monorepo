@@ -486,6 +486,11 @@ pub struct Refusal {
     pub field: String,
     pub reason: String,
     pub missing_capability: Option<String>,
+    /// What the reason alone does not say, such as a size and its cap. Absent from the wire form
+    /// when empty. Boxed, so that a `Result` carrying a refusal stays small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(clippy::box_collection)]
+    pub detail: Option<Box<String>>,
 }
 
 impl Refusal {
@@ -494,6 +499,7 @@ impl Refusal {
             field: field.to_owned(),
             reason: reason.to_owned(),
             missing_capability: missing.map(str::to_owned),
+            detail: None,
         }
     }
 }
@@ -503,6 +509,9 @@ impl fmt::Display for Refusal {
         write!(f, "refused {}: {}", self.field, self.reason)?;
         if let Some(c) = &self.missing_capability {
             write!(f, " (missing capability {c})")?;
+        }
+        if let Some(d) = &self.detail {
+            write!(f, ": {d}")?;
         }
         Ok(())
     }

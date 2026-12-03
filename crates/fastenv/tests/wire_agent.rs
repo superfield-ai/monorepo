@@ -107,6 +107,7 @@ fn rig(agent: bool, granted: &[&str]) -> Rig {
         ops: set(granted),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[JOB]),
+        replica_families: Default::default(),
         images: BTreeSet::new(),
         endpoints: BTreeSet::new(),
         mounts: BTreeSet::new(),

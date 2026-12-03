@@ -1709,6 +1709,7 @@ fn preflight_scaled(backend: &dyn Backend, configs: &[WireConfig]) -> Result<Vec
                         field: format!("services.{}.{}", c.service, r.field),
                         reason: r.reason,
                         missing_capability: r.missing_capability,
+                        detail: r.detail,
                     }
                     .to_string(),
                 );

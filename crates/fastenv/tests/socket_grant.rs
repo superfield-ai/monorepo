@@ -236,6 +236,7 @@ fn grant() -> Grant {
         ]),
         deployments: set(&["shop"]),
         services: set(&["w1"]),
+        replica_families: Default::default(),
         images: set(&["claude"]),
         endpoints: set(&["queue-api"]),
         mounts: set(&["vol-1"]),

@@ -60,6 +60,7 @@ fn grant_of(granted: &[&str]) -> Grant {
         ops: set(granted),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[JOB]),
+        replica_families: Default::default(),
         images: BTreeSet::new(),
         endpoints: BTreeSet::new(),
         mounts: BTreeSet::new(),

@@ -979,6 +979,7 @@ impl<'a> Deployer<'a> {
                         field: format!("services.{}.{}", p.name, r.field),
                         reason: r.reason,
                         missing_capability: r.missing_capability,
+                        detail: r.detail,
                     });
                 }
             }
@@ -1004,6 +1005,7 @@ impl<'a> Deployer<'a> {
                         field: format!("jobs.{}.{}", job.name, r.field),
                         reason: r.reason,
                         missing_capability: r.missing_capability,
+                        detail: r.detail,
                     });
                 }
             }
