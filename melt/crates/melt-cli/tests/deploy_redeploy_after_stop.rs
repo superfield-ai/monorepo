@@ -68,7 +68,7 @@ fn stop_run(dir: &Path) {
 /// One host: CCSD holding the Postgres administrator's password, and a deploy directory. No Postgres runs until
 /// `melt deploy` starts the spec's own.
 struct Host {
-    /// First, so the deploy is stopped while CCSD still answers.
+    /// `Drop` stops the deploy before any field goes, so CCSD still answers then.
     dir: PathBuf,
     port: u16,
     sock_dir: Dir,
@@ -85,7 +85,8 @@ impl Host {
         fs::create_dir_all(&runs).unwrap();
         testreap::sweep(&runs, stop_run);
         testreap::guard(&runs);
-        let dir = runs.join(format!("{}", std::process::id()));
+        // `<pid>-<tag>`, the name `testreap` sweeps and its watchdog matches.
+        let dir = runs.join(format!("{}-redeploy", std::process::id()));
         testreap::remove_tree(&dir);
         for d in ["cache", "layout", "src"] {
             fs::create_dir_all(dir.join(d)).unwrap();
@@ -345,22 +346,22 @@ fn a_full_redeploy_after_stop_names_the_database_alone_step_and_that_order_succe
         !out.contains("upstream unreachable"),
         "the redeploy ends in the broker's own answer:\n{out}"
     );
-    if code != 0 {
-        for want in [
-            "pg_rotation app_rw:",
-            "cannot reach Postgres at 127.0.0.1:",
-            "database-alone",
-            "Redeploy after stop",
-        ] {
-            assert!(out.contains(want), "no {want:?} in:\n{out}");
-        }
-        assert!(!out.contains("postgres: running"), "{out}");
-
-        // The order the section documents.
-        h.deploy_ok("database.yaml");
-        h.rebind_admin_broker();
-        let again = h.deploy_ok("full.yaml");
-        assert!(again.contains("so nothing was provisioned"), "{again}");
-        assert!(again.contains("job login: done"), "{again}");
+    // The legacy launcher cannot start the database first, so it refuses, and it starts nothing.
+    assert_ne!(code, 0, "the database was still running after stop:\n{out}");
+    for want in [
+        "pg_rotation app_rw:",
+        "cannot reach its Postgres",
+        "database-alone",
+        "Redeploy after stop",
+    ] {
+        assert!(out.contains(want), "no {want:?} in:\n{out}");
     }
+    assert!(!out.contains("postgres: running"), "{out}");
+
+    // The order the section documents.
+    h.deploy_ok("database.yaml");
+    h.rebind_admin_broker();
+    let again = h.deploy_ok("full.yaml");
+    assert!(again.contains("so nothing was provisioned"), "{again}");
+    assert!(again.contains("job login: done"), "{again}");
 }

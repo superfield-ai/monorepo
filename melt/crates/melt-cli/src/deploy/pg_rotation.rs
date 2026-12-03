@@ -530,7 +530,7 @@ const UPSTREAM_UNREACHABLE: &str = "ccsd broker: upstream unreachable";
 /// (`docs/design/deploy.md`, "Redeploy after stop").
 fn database_not_running(d: &PgRotationSpec, broker: &Path) -> String {
     format!(
-        "pg_rotation {}: the administrator's broker at {} cannot reach Postgres at {}. The database is not running, as after melt deploy stop or on a new host, and pg_rotation provisions before melt deploy starts any service. Run the database-alone step first: melt deploy a spec with only the database service and its setup jobs (deploy/database.yaml from melt new). Then run melt deploy on this spec again. See melt/docs/design/deploy.md, \"Redeploy after stop\"",
+        "pg_rotation {}: the administrator's broker at {} cannot reach its Postgres (this entry's upstream is {}). The database is most likely not running, as after melt deploy stop or on a new host: pg_rotation provisions before melt deploy starts any service. Run the database-alone step first: melt deploy a spec with only the database service and its setup jobs (deploy/database.yaml from melt new). Then give the broker a new session if its own has ended, and run melt deploy on this spec again. If the database does run, check the broker's --upstream. See melt/docs/design/deploy.md, \"Redeploy after stop\"",
         d.role,
         broker.display(),
         d.upstream

@@ -424,12 +424,12 @@ It exits 0 when no process of the spec that its token sees runs ("What stop guar
 
 Feature `melt-deploy-after-stop-starts-database-before-rotation`. Code: `admin_connection` in `crates/melt-cli/src/deploy/pg_rotation.rs`.
 
-`melt deploy` provisions every `pg_rotation:` entry before it starts any service, through the administrator's broker. After `melt deploy stop` the database does not run. A `melt deploy` of the full spec is then refused, with nothing changed. The refusal says that the administrator's broker cannot reach Postgres, and it names the database-alone step. It does not start the database itself. A new host is the same case ("Operator order for a new host", step 5).
+`melt deploy` provisions every `pg_rotation:` entry before it starts any service, through the administrator's broker. After `melt deploy stop` the database does not run. A `melt deploy` of the full spec is then refused, with nothing changed. The refusal says that the administrator's broker cannot reach its Postgres, and it names the database-alone step. It does not start the database itself. A new host is the same case ("Operator order for a new host", step 5).
 
 Redeploy a stopped release in this order. Every broker you started by hand holds a session of at most 60 seconds, and nothing renews it. Before a step that uses such a broker, bind it a new session and start it again if its session has ended ("Database passwords", "What the operator still does by hand"). Stop ends the `pg_rotation` brokers, and the next deploy starts them again.
 
 1. Start CCSD, the provider and the registry if they do not run. Stop never ends them.
-2. `melt deploy` the database-alone spec: the database service and its setup jobs, and no `pg_rotation:` (`deploy/database.yaml` from `melt new`). It uses the same runtime root and volumes. A `run_once` or `skip_if_exists` job that already ran is skipped.
+2. `melt deploy` the database-alone spec: the database service and its setup jobs, and no `pg_rotation:` (`deploy/database.yaml` from `melt new`). It uses the same runtime root and volumes. On the native provider it also names the same `fastenv.deployment`, because the deployment record is kept per deployment. A `run_once` or `skip_if_exists` job that already ran is skipped.
 3. Make sure the administrator's broker each `pg_rotation:` entry names, and each broker you start by hand for a workload of the full spec, holds a live session.
 4. `melt deploy` the full spec. It finds the rotation roles, changes no password, starts the rotation brokers, and starts the release.
 
