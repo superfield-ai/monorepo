@@ -2622,8 +2622,8 @@ mod tests {
         let r =
             w.a.issue_root(P, "job-over000", listed(over), None, None)
                 .expect_err("one name more");
-        // One more name is `"<32 bytes>",` of claims, two token bytes each. The job label is two
-        // claims bytes longer than the fitting one.
+        // One more name is `"<31 bytes>",` of claims, two token bytes each. The two job labels are
+        // the same length.
         let name = listed(1).services.pop_first().unwrap();
         let grown = last.token.expose().len() + 2 * (name.len() + 3);
         assert_eq!("job-over000".len(), "job-fitting".len());
