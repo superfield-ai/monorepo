@@ -65,6 +65,8 @@ struct Inner {
     /// record). Off, the double lists one view per name, the running latest.
     multi_view: bool,
     unknown_on: Option<&'static str>,
+    /// The next call of this operation is accepted as `pending`, and the query that reads it back loses its reply.
+    unread_on: Option<&'static str>,
     /// The provider says it cannot hand a job its incarnation (the real version 1 server today).
     no_incarnation_env: bool,
     /// The environment each prepared incarnation would see, by incarnation: the spec's `env` plus the
@@ -207,6 +209,14 @@ impl Backend for Dbl {
             g.ops.insert(key, (digest, op.clone()));
             return Ok(op);
         }
+        if g.unread_on == Some(env.body.op()) {
+            g.unread_on = None;
+            return Ok(Operation {
+                request: env.request.clone(),
+                digest,
+                state: OperationState::Pending,
+            });
+        }
         let op = match &env.body {
             Mutation::Create { spec } => {
                 if g.svcs.get(&name).is_some_and(|s| s.spec.is_some()) {
@@ -299,7 +309,8 @@ impl Backend for Dbl {
             .ops
             .get(&(s.to_string(), r.to_string()))
             .map(|(_, o)| o.clone())
-            .ok_or_else(|| BackendError::Refused(Refusal::new("request", "no record", None)))
+            // An operation left unread is the one with no record: the socket client reports a lost reply so.
+            .ok_or_else(|| BackendError::NotSent("the peer closed before replying".into()))
     }
     fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
         let g = self.g();
@@ -637,6 +648,21 @@ fn a_failed_prepare_is_failed_and_a_lost_activate_is_unknown_and_never_started_t
     let before = e.dbl.log().len();
     assert!(matches!(l.start(&bound), Err(LaunchError::Failed(_))));
     assert_eq!(e.dbl.log().len(), before);
+}
+
+#[test]
+fn a_start_step_accepted_and_never_read_back_is_unknown_not_failed() {
+    let e = Env::new();
+    let epoch = e.acquire(SESSION_A);
+    let l = e.launcher(OrphanPolicy::Report);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    e.dbl.g().unread_on = Some("activate");
+    // The query was not written, but the activate was accepted: it may run, so nothing says it did not start.
+    let started = l.start(&r);
+    assert!(
+        matches!(started, Err(LaunchError::Unknown(_))),
+        "{started:?}"
+    );
 }
 
 #[test]

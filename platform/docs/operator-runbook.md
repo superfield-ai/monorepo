@@ -377,7 +377,15 @@ Evidence: `ccsd` exits 0. Exit status 1 means the clean stop was refused, so the
 
 5. Start the Postgres administrator's broker again. A deploy reaches Postgres through it. Do not import its password again. Bind a new session with `ccsd-ctl --socket $CCSD_SOCKET session bind`, giving `--workload`, `--uid`, `--path $PATH_PG_ADMIN`, `--destination` and `--digest`, and `--scope connect`. It prints the `--session-id` and `--incarnation-id` flags. Start `ccsd-pg-broker` as you did before, with those two flags replaced, on the endpoint of the spec's `admin:` entry. The session lasts at most 60 seconds and nothing renews it, so go on to step 6 at once.
 
-6. Deploy, check, and start your scheduler and backup worker supervisor again.
+6. If `$SPEC` runs the database itself, `stop` ended it, and a deploy of `$SPEC` is refused until it runs. Deploy the database alone first. `$DATABASE_SPEC` is a copy of `$SPEC` that keeps every host setting (`runtime:`, and on the native provider `provider`, `tier` and `fastenv`), the database service and its setup jobs, and has no `pg_rotation:` (`melt/docs/design/deploy.md`, "Redeploy after stop"). It keeps `release:` too. A broker you start by hand for that service, such as one its `pg` health check uses, needs a live session before the command. Skip this step when the database runs outside the spec.
+
+```sh
+melt deploy $DATABASE_SPEC
+```
+
+Evidence: exit 0, and the database service is running. If the administrator's broker session has ended by now, bind a new one and start the broker again as in step 5.
+
+7. Deploy, check, and start your scheduler and backup worker supervisor again.
 
 ```sh
 melt deploy $SPEC
