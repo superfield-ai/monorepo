@@ -408,6 +408,10 @@ impl Backend for RereadBackend {
     fn logs(&self, i: &IncarnationId, from: LogCursor) -> Result<LogStream, BackendError> {
         self.call(|b| b.logs(i, from))
     }
+    /// Only a backend that dials again on its own drops its connection ([`RereadBackend::redialing`]).
+    fn renew_connection(&self) {
+        self.drop_connection();
+    }
 }
 
 /// Dial the operator's fastenv service socket with a job token.
