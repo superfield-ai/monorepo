@@ -3080,7 +3080,15 @@ pub(crate) mod tests {
         assert!(s.dbl.2.lock().unwrap().sessions.contains_key(&first));
         // Past 23 hours, and past the 24 after which the provider refuses the first session.
         s.clock.0.fetch_add(24 * HOUR_MS + 1_000, Ordering::SeqCst);
-        let r = s.pass_to_first_stop();
+        let mut r = s.pass();
+        for _ in 0..10 {
+            let stops = s.dbl.2.lock().unwrap();
+            if !stops.asked.is_empty() || !stops.refused_expired.is_empty() {
+                break;
+            }
+            drop(stops);
+            r = s.pass();
+        }
         assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
         assert_eq!(s.held(), 0);
         let stops = s.dbl.2.lock().unwrap();
