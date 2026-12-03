@@ -566,8 +566,8 @@ fn generate_marker(path: &str) -> String {
     format!("{}/generate-started", marker_dir(path))
 }
 
-/// The record that a run with a phrase its operator gave started on the keyring at `path`. It closes the override:
-/// such a run's phrase is known, whatever an older `--generate` run left behind.
+/// The record that a run with a phrase its operator gave started on the keyring at `path`. It closes the path to the
+/// override and to every `--generate` run: such a run's phrase is known, whatever an older `--generate` run left.
 fn given_marker(path: &str) -> String {
     format!("{}/given-phrase-started", marker_dir(path))
 }
@@ -630,14 +630,14 @@ fn check_no_key_is_lost(
                 "--recover-failed-generate is refused: CCSD records no --generate run on --kms-ccsd-path {path}, and the override recovers only such a run"
             ));
         }
-        if holds(&given_marker(path))? {
-            return refuse(format!(
-                "--recover-failed-generate is refused: CCSD records a run with a given phrase on {path}, so the roles hold passwords of a phrase its operator has. Run again with that phrase and a higher --epoch"
-            ));
-        }
         if holds(&stored_marker(path))? {
             return refuse(format!(
                 "--recover-failed-generate is refused: CCSD records that a keyring was stored at {path}, so no failed --generate run is left to recover and a new phrase would lose its keys"
+            ));
+        }
+        if holds(&given_marker(path))? {
+            return refuse(format!(
+                "--recover-failed-generate is refused: CCSD records a run with a given phrase on {path}. Run again with that phrase, or choose another --kms-ccsd-path"
             ));
         }
         return Ok(());
@@ -660,6 +660,12 @@ fn check_no_key_is_lost(
     if recorded && !holds(&phrase_marker(path, entropy))? {
         return refuse(format!(
             "the recovery phrase is refused: it is not the phrase init-host recorded for --kms-ccsd-path {path}, so its keyring would replace every stored key with a wrong one"
+        ));
+    }
+    // The override never opens beside that record, so a new phrase here could be lost with no way back.
+    if cfg.generated_phrase && holds(&given_marker(path))? {
+        return refuse(format!(
+            "--generate is refused: CCSD records a run with a given phrase on --kms-ccsd-path {path}. Run with that phrase on standard input, or choose another --kms-ccsd-path"
         ));
     }
     Ok(())
@@ -3631,6 +3637,46 @@ mod tests {
         let again = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "2"]);
         cli(&again, &format!("{}\n", p.as_str())).unwrap();
         assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=2));
+    }
+
+    /// A run with a given phrase that stops before it changes any role still leaves its record. A later `--generate`
+    /// run on that path is refused before any change, because the override could never recover it there.
+    #[test]
+    fn a_generate_run_is_refused_after_a_run_with_a_given_phrase_that_changed_nothing() {
+        let fx = fx_releasing();
+        let p = phrase();
+        let input = format!("{}\n", p.as_str());
+        let with = |more: &[&str]| {
+            let mut v = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "1"]);
+            v.extend(a(more));
+            v
+        };
+        let sql = |text: &str| {
+            let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
+            a.batch_execute("set default_transaction_read_only = off")
+                .unwrap();
+            a.batch_execute(text).unwrap();
+        };
+        // The server refuses the first change, so the run stops with its record made and no role created.
+        sql(&format!(
+            "alter role {USER} set default_transaction_read_only = on"
+        ));
+        let e = cli(&with(&[]), &input).unwrap_err();
+        sql(&format!(
+            "alter role {USER} reset default_transaction_read_only"
+        ));
+        assert_eq!(e.code, 2, "{}", e.message);
+        assert!(e.message.contains("database setup"), "{}", e.message);
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+        assert_refused_untouched(
+            &fx,
+            "--generate after a run with a given phrase",
+            &with(&["--generate"]),
+            "",
+            "--generate is refused: CCSD records a run with a given phrase",
+        );
+        cli(&with(&[]), &input).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=1));
     }
 
     /// A rotation needs one declared role that still holds a password the phrase derives, not every one. The server's
