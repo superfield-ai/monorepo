@@ -10,8 +10,8 @@
 //! 6 November 2026, `docs/decisions.md`). So every role password goes to CCSD over its socket and never to a file
 //! (`docs/design/deploy.md`, "Database passwords"). By default each is a vault entry the CCSD Postgres broker reads
 //! (`VaultImport`, ccsd ADR 0013). With the lower-security opt-in each is a static secret CCSD may set as an
-//! environment variable at activation (`SecretStore`, ccsd ADR 0012). What lands on disk is the KMS master key only,
-//! which is a key and not a password.
+//! environment variable at activation (`SecretStore`, ccsd ADR 0012). Without `--kms-ccsd-path` (below), what lands
+//! on disk is the KMS master key only, which is a key and not a password.
 //!
 //! The admin's password is never read here. It is in CCSD before the database is deployed, and this process reaches
 //! Postgres only as the admin role through that role's CCSD brokers, one per database it touches (ccsd ADR 0013,
@@ -19,32 +19,44 @@
 //! verifier, and the run proves each role through the admin broker: Postgres holds exactly that verifier, and the role
 //! may log in to its own database.
 //!
+//! With `--kms-ccsd-path PATH` the master keys go to CCSD too, and no file is written: one static secret at PATH for
+//! the app's UID, holding the key file's text (`melt_cred::keyfile::render`) with every version from 1 to the epoch,
+//! each derived from the one phrase. So that form takes no `--out` and no `--previous-keys`. This process only stores
+//! the keyring and never reads it back (`docs/design/deploy.md`, "Rotating the master key").
+//!
+//! CCSD erases the keyring a store replaces, and releases it only to its owner, so init-host cannot compare a new one
+//! with it. A run that could drop a stored key is refused before any change. init-host records in CCSD each epoch it
+//! uses and the phrase it came from, as entries it can only ask the existence of, and it requires an epoch above every
+//! recorded one, that phrase, and a declared role whose password the phrase derives.
+//! `--recover-failed-generate` is the one override, for a new host whose generated phrase was never shown, and it is
+//! refused where CCSD holds anything at PATH.
+//!
 //! The roles are the blueprint's three (`default_roles`) unless `--roles FILE` declares the app's own. The file is
 //! YAML: a `roles` list whose entries name a `role`, its own `database`, and its `rights` on every table in it
 //! (`read_write`, `insert_only` or `read_only`), the tables the admin creates later included. A bad file is refused by
 //! name before any Postgres or CCSD change (`docs/design/deploy.md`, "Declared roles").
 //!
 //! A new epoch rotates the KMS master key without losing the old ones. Kms opens an envelope only with the version its
-//! header names, so `--previous-keys FILE` hands init-host the key file of the epoch before, and the new
-//! `kms/master.keys` holds every version from it plus the derived key at the new epoch, which is the highest and so
-//! encrypts. Above epoch 1 the flag is required. The file is loaded and checked before Postgres or CCSD is touched,
-//! and the new file is written atomically through `melt_cred::keyfile::write_atomic` (`docs/design/deploy.md`,
-//! "Rotating the master key").
+//! header names, so in the file form `--previous-keys FILE` hands init-host the key file of the epoch before, and the
+//! new `kms/master.keys` holds every version from it plus the derived key at the new epoch, which is the highest and
+//! so encrypts. Above epoch 1 the file form requires the flag. The file is loaded and checked before Postgres or CCSD
+//! is touched, and the new file is written atomically through `melt_cred::keyfile::write_atomic`
+//! (`docs/design/deploy.md`, "Rotating the master key").
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hkdf::Hkdf;
 use melt_auth::mnemonic::{self, MnemonicError};
 use melt_core::Redacted;
-use melt_cred::ccsd::{CcsdClient, CcsdError};
-use melt_cred::keyfile::MasterKeys;
+use melt_cred::ccsd::{CcsdClient, CcsdError, MAX_MESSAGE_LEN};
+use melt_cred::keyfile::{self, MasterKeys};
 use melt_data::init::{
     databases, default_roles, run_through, Access, InitError, InitPlan, Rights, RoleSpec,
 };
 use melt_pg::{ConnectOptions, Connection};
 use serde::Deserialize;
-use sha2::Sha256;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -210,15 +222,27 @@ impl AdminBrokers {
 
 pub struct InitHost {
     pub admin: AdminBrokers,
-    /// Where the KMS master key file is written. It must not exist yet, or be an empty directory.
+    /// Where the KMS master key file is written. It must not exist yet, or be an empty directory. With `kms_target`
+    /// nothing is written and this is not used.
     pub out_dir: PathBuf,
     /// Rotation counter, at least 1. A new epoch gives new passwords and a new master key.
     pub epoch: u32,
     pub ccsd: CcsdTarget,
     /// The roles file. `None` creates the blueprint's three default roles.
     pub roles: Option<PathBuf>,
-    /// The key file of the epoch before. Required above epoch 1: its every version is carried into the new file.
+    /// The key file of the epoch before. In the file form it is required above epoch 1: its every version is carried
+    /// into the new file. Refused with `kms_target`.
     pub previous_keys: Option<PathBuf>,
+    /// The CCSD static-secret path the master keys are stored at, for `ccsd.owner_uid`, in place of a key file.
+    pub kms_target: Option<String>,
+    /// The override of the refusals that protect a stored keyring, for a run whose generated phrase was never shown.
+    /// Refused without `kms_target`, and where CCSD holds an entry there. The command line takes it only with
+    /// `--generate`, and only where CCSD records a `--generate` run on the path that stored no keyring.
+    pub recover_failed_generate: bool,
+    /// This run made its phrase itself, as `--generate` does, so the phrase is lost unless the run reports it. With
+    /// `kms_target` the run records that in CCSD before its first change, and a fault after the keyring is stored is a
+    /// warning in the report, never a failure that hides the phrase.
+    pub generated_phrase: bool,
 }
 
 #[derive(Debug)]
@@ -227,7 +251,11 @@ pub struct Report {
     /// Each CCSD path a password was stored at, with the version CCSD gave it. Never a value.
     pub stored: Vec<(String, u64)>,
     pub files: Vec<PathBuf>,
+    /// The CCSD path of the master keyring and the version CCSD gave it, when it went there. Never a key.
+    pub kms: Option<(String, u64)>,
     pub epoch: u32,
+    /// Faults found after a generated phrase's keyring was stored. Never a value.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -247,6 +275,10 @@ pub enum InitHostError {
     Roles(String),
     /// `--previous-keys` is missing above epoch 1, or its file cannot be used. Names the cause, never a key.
     PreviousKeys(String),
+    /// The master keys cannot go to CCSD as asked. Refused before any change, by name.
+    KmsTarget(String),
+    /// CCSD did not store the master keyring. Names `--kms-ccsd-path PATH` and the cause, never a key.
+    KmsStore(String),
 }
 
 impl std::fmt::Display for InitHostError {
@@ -264,6 +296,10 @@ impl std::fmt::Display for InitHostError {
             InitHostError::Ccsd(m) => write!(f, "could not store a password in CCSD: {m}"),
             InitHostError::Roles(m) => write!(f, "roles file: {m}"),
             InitHostError::PreviousKeys(m) => write!(f, "--previous-keys: {m}"),
+            InitHostError::KmsTarget(m) => f.write_str(m),
+            InitHostError::KmsStore(m) => {
+                write!(f, "could not store the master keys in CCSD: {m}")
+            }
         }
     }
 }
@@ -362,17 +398,480 @@ fn previous_keys_of(cfg: &InitHost) -> Result<MasterKeys, InitHostError> {
     Ok(keys)
 }
 
-/// Write the key file: every previous version plus the derived key at the epoch. No password is ever a file.
+/// Make the output directory and write the key file: every previous version plus the derived key at the epoch. No
+/// password is ever a file.
 fn write_files(
     cfg: &InitHost,
     entropy: &[u8; mnemonic::ENTROPY_LEN],
     previous: &MasterKeys,
 ) -> Result<Vec<PathBuf>, InitHostError> {
+    prepare_out_dir(&cfg.out_dir)?;
     let mut keys: MasterKeys = previous.iter().map(|(v, k)| (*v, k.clone())).collect();
     keys.push((cfg.epoch, derive(entropy, "kms-master", cfg.epoch)));
     let path = cfg.out_dir.join("kms").join("master.keys");
-    melt_cred::keyfile::write_atomic(&path, &keys).map_err(|e| InitHostError::Io(e.to_string()))?;
+    keyfile::write_atomic(&path, &keys).map_err(|e| InitHostError::Io(e.to_string()))?;
     Ok(vec![path])
+}
+
+/// The highest epoch whose keyring, versions 1 to it, fits one CCSD static secret. It is found from the length of the
+/// text alone, so no key is derived, and the count stops at the limit whatever epoch was asked for.
+fn highest_ccsd_epoch() -> u32 {
+    let mut len = keyfile::rendered_len([]);
+    let mut epoch = 0;
+    while len + keyfile::line_len(epoch + 1) <= MAX_MESSAGE_LEN {
+        epoch += 1;
+        len += keyfile::line_len(epoch);
+    }
+    epoch
+}
+
+/// The most parts CCSD takes in a secret's path.
+const CCSD_PATH_PARTS: usize = 16;
+/// The most bytes of a path a CCSD release rule names (a policy string of ccsd-core). CCSD stores a longer path, and
+/// then only a pattern could release it.
+const CCSD_RULE_PATH_BYTES: usize = 128;
+/// The paths of CCSD's own signing keys, where it stores no secret for anyone.
+const CCSD_SIGNING_KEY_PREFIX: &str = "/ccsd/signing-keys/";
+
+/// Why CCSD cannot take `path` for the keyring, or `None` when it can: it would store nothing there, or no release rule
+/// could name it. These are CCSD core's rules, repeated here because the melt binary links no `ccsd-core`. The test
+/// `the_path_rules_match_what_a_real_ccsd_stores_and_refuses_at_each_edge` pins them to a real core.
+fn ccsd_path_fault(path: &str) -> Option<&'static str> {
+    let Some(rest) = path.strip_prefix('/') else {
+        return Some("it does not start with /");
+    };
+    if path.starts_with(CCSD_SIGNING_KEY_PREFIX) {
+        return Some("the paths under /ccsd/signing-keys/ are CCSD's own signing keys");
+    }
+    if path.len() > CCSD_RULE_PATH_BYTES {
+        return Some("it is longer than 128 bytes, so no release rule can name it");
+    }
+    if rest.split('/').count() > CCSD_PATH_PARTS {
+        return Some("it has more than 16 parts");
+    }
+    rest.split('/').find_map(|part| {
+        if part.is_empty() {
+            Some("it has an empty part")
+        } else if !part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            Some("a part holds a character other than a letter, a digit, _ or -")
+        } else {
+            None
+        }
+    })
+}
+
+/// Refuses, before anything is changed, a CCSD target for the master keys that cannot be used safely: previous keys it
+/// would drop, a path that is not absolute, holds database passwords or epoch records or is one CCSD cannot take, and
+/// an epoch whose keyring does not fit.
+fn check_kms_target(cfg: &InitHost, path: &str) -> Result<(), InitHostError> {
+    let refuse = |m: String| Err(InitHostError::KmsTarget(m));
+    if cfg.previous_keys.is_some() {
+        return refuse("--previous-keys is refused with --kms-ccsd-path: the keyring CCSD stores holds the keys derived from the phrase and no other. A host that needs the keys of a key file stays on --out".into());
+    }
+    if !path.starts_with('/') {
+        return refuse(format!("--kms-ccsd-path must start with /, not {path}"));
+    }
+    // A database password's path would put the master keys where a broker or, with the opt-in, a workload's
+    // environment variable reads a password.
+    if let Some(prefix) = [BROKER_PATH_PREFIX, ENV_PATH_PREFIX]
+        .into_iter()
+        .find(|p| path.starts_with(p))
+    {
+        return refuse(format!(
+            "--kms-ccsd-path {path} is refused: the paths under {prefix} hold database passwords"
+        ));
+    }
+    if path.starts_with(MARKER_PREFIX) {
+        return refuse(format!(
+            "--kms-ccsd-path {path} is refused: the paths under {MARKER_PREFIX} hold init-host's epoch records"
+        ));
+    }
+    // The keyring is stored last, so a path CCSD refuses would be found only after every role is changed.
+    if let Some(why) = ccsd_path_fault(path) {
+        return refuse(format!(
+            "--kms-ccsd-path {path} is refused: CCSD cannot accept it, because {why}"
+        ));
+    }
+    let highest = highest_ccsd_epoch();
+    if cfg.epoch > highest {
+        return refuse(format!(
+            "--epoch {} is refused with --kms-ccsd-path: the keyring of every version up to it does not fit one CCSD secret of {MAX_MESSAGE_LEN} bytes. The highest epoch that fits is {highest}",
+            cfg.epoch
+        ));
+    }
+    Ok(())
+}
+
+/// The master keys of versions 1 to `epoch`, each derived from the phrase as the key of that epoch is. The list is
+/// sized once, so it leaves no key behind in memory it outgrew.
+fn keyring(entropy: &[u8; mnemonic::ENTROPY_LEN], epoch: u32) -> MasterKeys {
+    let mut keys = MasterKeys::with_capacity(epoch as usize);
+    keys.extend((1..=epoch).map(|v| (v, derive(entropy, "kms-master", v))));
+    keys
+}
+
+/// Store the keyring of every version up to the epoch at `path`, as one static secret for the owner UID. Its text is
+/// the key file's. No file is written, and a refusal names the path and the cause, never a key. Returns the version
+/// CCSD gave it.
+fn store_keyring(
+    cfg: &InitHost,
+    entropy: &[u8; mnemonic::ENTROPY_LEN],
+    path: &str,
+) -> Result<u64, InitHostError> {
+    let refuse = |e: String| InitHostError::KmsStore(format!("--kms-ccsd-path {path}: {e}"));
+    let text = keyfile::render(&keyring(entropy, cfg.epoch));
+    connect(&cfg.ccsd)
+        .map_err(refuse)?
+        .secret_store(cfg.ccsd.owner_uid, path, text.as_bytes())
+        .map_err(|e| refuse(e.to_string()))
+}
+
+/// Where init-host records the epochs it has used for a keyring, `/melt/kms-epoch/<SHA-256 of PATH>/<epoch>`, and the
+/// phrase they came from beside them. Every such path is short, whatever PATH is.
+const MARKER_PREFIX: &str = "/melt/kms-epoch/";
+/// The provider identity of those entries. CCSD releases none of them unless an operator names a broker for it, and
+/// none holds a secret.
+const MARKER_PROVIDER: &str = "melt-kms-epoch";
+const MARKER_TIER: u8 = 1;
+
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The directory of the records of the keyring at `path`.
+fn marker_dir(path: &str) -> String {
+    format!(
+        "{MARKER_PREFIX}{}",
+        lower_hex(&Sha256::digest(path.as_bytes()))
+    )
+}
+
+/// The record that `epoch` has been used for the keyring at `path`.
+fn epoch_marker(path: &str, epoch: u32) -> String {
+    format!("{}/{epoch}", marker_dir(path))
+}
+
+/// The record of the phrase the keyring at `path` comes from: 16 bytes derived from the phrase for this purpose alone,
+/// which give back neither the phrase nor any key.
+fn phrase_marker(path: &str, entropy: &[u8; mnemonic::ENTROPY_LEN]) -> String {
+    let id = derive(entropy, "kms-phrase-marker", 0);
+    format!("{}/phrase-{}", marker_dir(path), lower_hex(&id[..16]))
+}
+
+/// The record that a run which made its own phrase started on the keyring at `path`.
+fn generate_marker(path: &str) -> String {
+    format!("{}/generate-started", marker_dir(path))
+}
+
+/// The record that a run with a phrase its operator gave started on the keyring at `path`. It closes the path to the
+/// override and to every `--generate` run: such a run's phrase is known, whatever an older `--generate` run left.
+fn given_marker(path: &str) -> String {
+    format!("{}/given-phrase-started", marker_dir(path))
+}
+
+/// The record that a keyring has been stored at `path`. It stays when the keyring is retired.
+fn stored_marker(path: &str) -> String {
+    format!("{}/keyring-stored", marker_dir(path))
+}
+
+/// Whether CCSD holds an active entry at `path`. It changes nothing, and an answer it does not know is an error.
+fn ccsd_holds(target: &CcsdTarget, path: &str) -> Result<bool, String> {
+    connect(target)?
+        .vault_holds(path)
+        .map_err(|e| format!("cannot tell whether CCSD holds {path}: {e}"))
+}
+
+/// Make the record `marker`, which is never replaced. True when this call made it, false when it was there.
+fn make_marker(cfg: &InitHost, marker: &str, value: &[u8]) -> Result<bool, String> {
+    let made = connect(&cfg.ccsd)?.vault_import_new(
+        cfg.ccsd.owner_uid,
+        marker,
+        MARKER_TIER,
+        MARKER_PROVIDER,
+        value,
+    );
+    match made {
+        Ok(_) => Ok(true),
+        Err(e) if e.is_already_imported() => Ok(false),
+        Err(e) => Err(format!("cannot record {marker}: {e}")),
+    }
+}
+
+/// Refuses, before anything is changed, a run that could replace a stored master key with a keyring that lacks it. CCSD
+/// releases the keyring only to its owner, so init-host, an administrator, cannot read it. It decides from the epochs
+/// and the phrase it recorded, and from the passwords the declared roles hold. A recovery asks other things: that CCSD
+/// holds nothing at `path`, records a run there that made its own phrase, and records no keyring ever stored there.
+fn check_no_key_is_lost(
+    cfg: &InitHost,
+    path: &str,
+    specs: &[RoleSpec],
+    entropy: &[u8; mnemonic::ENTROPY_LEN],
+) -> Result<(), InitHostError> {
+    let refuse = |m: String| Err(InitHostError::KmsTarget(m));
+    let holds = |entry: &str| {
+        ccsd_holds(&cfg.ccsd, entry).map_err(|e| {
+            InitHostError::KmsTarget(format!(
+                "--kms-ccsd-path {path} is refused, and nothing was changed: {e}"
+            ))
+        })
+    };
+    let keyring = holds(path)?;
+    if cfg.recover_failed_generate {
+        if keyring {
+            return refuse(format!(
+                "--recover-failed-generate is refused: CCSD holds an entry at {path}, and a recovery never replaces a stored key"
+            ));
+        }
+        if !holds(&generate_marker(path))? {
+            return refuse(format!(
+                "--recover-failed-generate is refused: CCSD records no --generate run on --kms-ccsd-path {path}, and the override recovers only such a run"
+            ));
+        }
+        if holds(&stored_marker(path))? {
+            return refuse(format!(
+                "--recover-failed-generate is refused: CCSD records that a keyring was stored at {path}, so no failed --generate run is left to recover and a new phrase would lose its keys"
+            ));
+        }
+        if holds(&given_marker(path))? {
+            return refuse(format!(
+                "--recover-failed-generate is refused: CCSD records a run with a given phrase on {path}. Run again with that phrase, or choose another --kms-ccsd-path"
+            ));
+        }
+        return Ok(());
+    }
+    // The epochs recorded are 1 to the newest with no gap, so this one is recorded exactly when it is not higher.
+    if holds(&epoch_marker(path, cfg.epoch))? {
+        return refuse(format!(
+            "--epoch {} is refused: it is not higher than the newest epoch CCSD has recorded for --kms-ccsd-path {path}, so its keyring could drop a newer key. Give a higher --epoch",
+            cfg.epoch
+        ));
+    }
+    let recorded = holds(&epoch_marker(path, 1))?;
+    if keyring && !recorded {
+        return refuse(format!(
+            "--kms-ccsd-path {path} is refused: CCSD already holds an entry there that init-host did not store"
+        ));
+    }
+    check_phrase_matches_a_role(cfg, specs, entropy, keyring || recorded)?;
+    // A role's password can be set by a run that stores no keyring, such as the file form with another phrase.
+    if recorded && !holds(&phrase_marker(path, entropy))? {
+        return refuse(format!(
+            "the recovery phrase is refused: it is not the phrase init-host recorded for --kms-ccsd-path {path}, so its keyring would replace every stored key with a wrong one"
+        ));
+    }
+    // The override never opens beside that record, so a new phrase here could be lost with no way back.
+    if cfg.generated_phrase && holds(&given_marker(path))? {
+        return refuse(format!(
+            "--generate is refused: CCSD records a run with a given phrase on --kms-ccsd-path {path}. Run with that phrase on standard input, or choose another --kms-ccsd-path"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a phrase that matches no password a declared role holds. Where any declared role has a password, at least one
+/// must be the one the phrase derives for it at an epoch up to this one. Where CCSD holds the keyring or an epoch
+/// (`stored`), one must match even when no role has a password. Where CCSD holds neither, nothing else says how far
+/// the phrase has been used, so a role that matches at no epoch up to this one is searched above it, and a password of
+/// a higher epoch refuses the run. It reads each role's verifier through the admin's broker.
+fn check_phrase_matches_a_role(
+    cfg: &InitHost,
+    specs: &[RoleSpec],
+    entropy: &[u8; mnemonic::ENTROPY_LEN],
+    stored: bool,
+) -> Result<(), InitHostError> {
+    let database = &cfg.admin.database;
+    let unread = |e: String| {
+        InitHostError::KmsTarget(format!(
+            "cannot read the roles' passwords through the admin broker of {database}, and nothing was changed: {e}"
+        ))
+    };
+    let options = cfg.admin.options(database, &cfg.admin.brokers[database]);
+    let mut admin = Connection::connect(&options).map_err(|e| unread(e.to_string()))?;
+    let mut held = Vec::new();
+    for spec in specs {
+        let rows = admin
+            .query(
+                "select rolpassword from pg_catalog.pg_authid where rolname = $1",
+                &[Some(spec.role.as_str())],
+            )
+            .map_err(|e| unread(e.to_string()))?;
+        if let Some(verifier) = rows.rows.first().and_then(|r| r.first().cloned().flatten()) {
+            held.push((spec.role.as_str(), verifier));
+        }
+    }
+    let derives = |role: &str, verifier: &str, epoch: u32| {
+        melt_pg::scram_verifier_matches(&role_password(entropy, role, epoch), verifier)
+    };
+    // Newest first: a rotation finds the epoch before this one at once.
+    let mut unmatched = Vec::new();
+    for (role, verifier) in &held {
+        if !(1..=cfg.epoch).rev().any(|e| derives(role, verifier, e)) {
+            unmatched.push((*role, verifier.as_str()));
+        }
+    }
+    if held.is_empty() && !stored {
+        return Ok(());
+    }
+    if unmatched.len() == held.len() {
+        return Err(InitHostError::KmsTarget(format!(
+            "the recovery phrase is refused: it matches no password a declared role holds, at any epoch from 1 to {}. Another phrase would replace the stored keys with wrong ones",
+            cfg.epoch
+        )));
+    }
+    if stored {
+        return Ok(());
+    }
+    for (role, verifier) in unmatched {
+        if let Some(higher) =
+            (cfg.epoch + 1..=highest_ccsd_epoch()).find(|e| derives(role, verifier, *e))
+        {
+            return Err(InitHostError::KmsTarget(format!(
+                "--epoch {} is refused: role {role} holds the password of epoch {higher}, so the keyring would lack that epoch's key. Give an --epoch of at least {higher}",
+                cfg.epoch
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Key of the Postgres advisory lock a run with the CCSD form holds on the admin's database from before its checks to
+/// its end, so that two such runs on one server never overlap.
+const CCSD_RUN_LOCK: i64 = 0x6d65_6c74_6b6d_7372;
+
+/// The session that holds [`CCSD_RUN_LOCK`]. Dropping it releases the lock.
+struct RunLock(Connection);
+
+impl RunLock {
+    /// Take the lock through the admin's broker, or refuse, with nothing changed.
+    fn take(cfg: &InitHost) -> Result<RunLock, InitHostError> {
+        let database = &cfg.admin.database;
+        let refuse = |m: String| {
+            InitHostError::KmsTarget(format!(
+                "--kms-ccsd-path is refused, and nothing was changed: {m}"
+            ))
+        };
+        let options = cfg.admin.options(database, &cfg.admin.brokers[database]);
+        let mut session = Connection::connect(&options).map_err(|e| {
+            refuse(format!(
+                "cannot take init-host's lock through the admin broker of {database}: {e}"
+            ))
+        })?;
+        let rows = session
+            .query(
+                "select pg_try_advisory_lock($1::bigint)::text",
+                &[Some(&CCSD_RUN_LOCK.to_string())],
+            )
+            .map_err(|e| refuse(format!("cannot take init-host's lock: {e}")))?;
+        if rows.rows.first().and_then(|r| r[0].as_deref()) != Some("true") {
+            return Err(refuse(
+                "another init-host run holds the lock on this server. Wait for it to end".into(),
+            ));
+        }
+        Ok(RunLock(session))
+    }
+
+    /// Fails unless the session still answers and still holds the lock.
+    fn prove(&mut self, path: &str) -> Result<(), InitHostError> {
+        let refuse = |m: String| {
+            InitHostError::KmsStore(format!(
+                "--kms-ccsd-path {path}: no keyring is stored, because init-host's lock is no longer proven held: {m}. Run again with a higher --epoch"
+            ))
+        };
+        // A `bigint` advisory lock is shown as its high and low halves, with `objsubid` 1.
+        let rows = self
+            .0
+            .query(
+                "select count(*)::text from pg_catalog.pg_locks \
+                 where locktype = 'advisory' and granted and pid = pg_catalog.pg_backend_pid() and objsubid = 1 \
+                 and ((classid::bigint << 32) | objid::bigint) = $1::bigint",
+                &[Some(&CCSD_RUN_LOCK.to_string())],
+            )
+            .map_err(|e| refuse(e.to_string()))?;
+        if rows.rows.first().and_then(|r| r[0].as_deref()) != Some("1") {
+            return Err(refuse("the session does not hold it".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // The end of the session releases it too. This releases it before the broker closes that session.
+        let _ = self.0.query(
+            "select pg_advisory_unlock($1::bigint)::text",
+            &[Some(&CCSD_RUN_LOCK.to_string())],
+        );
+    }
+}
+
+/// Record in CCSD, before the keyring is stored, every epoch up to this one, in ascending order, so the recorded
+/// epochs are always 1 to the newest with no gap. The run that records epoch 1 records its phrase beside it, and so
+/// does a recovery. It fails, and no keyring is stored, when another run got there first: this epoch is recorded
+/// already, or epoch 1 is recorded and this phrase is not. A recovery takes the records of the run that failed as they
+/// are.
+fn record_epochs(
+    cfg: &InitHost,
+    entropy: &[u8; mnemonic::ENTROPY_LEN],
+    path: &str,
+) -> Result<(), InitHostError> {
+    let refuse = |e: String| InitHostError::KmsStore(format!("--kms-ccsd-path {path}: {e}"));
+    for epoch in 1..=cfg.epoch {
+        let marker = epoch_marker(path, epoch);
+        let made = make_marker(cfg, &marker, epoch.to_string().as_bytes()).map_err(refuse)?;
+        if epoch == cfg.epoch && !made && !cfg.recover_failed_generate {
+            return Err(refuse(format!(
+                "another run recorded epoch {epoch} while this one ran, so no keyring is stored. Run again with a higher --epoch"
+            )));
+        }
+        if epoch == 1 {
+            let phrase = phrase_marker(path, entropy);
+            if made || cfg.recover_failed_generate {
+                make_marker(cfg, &phrase, b"1").map_err(refuse)?;
+            } else if !ccsd_holds(&cfg.ccsd, &phrase).map_err(refuse)? {
+                return Err(refuse(
+                    "this phrase is not the one recorded with epoch 1, so no keyring is stored"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails when CCSD records the next epoch after the keyring was stored. Only a run at the same time can have recorded
+/// it, and this run's keyring may have replaced that run's newer one. A run at a higher epoch stores every key again.
+fn refuse_if_overtaken(cfg: &InitHost, path: &str) -> Result<(), InitHostError> {
+    if cfg.recover_failed_generate {
+        return Ok(());
+    }
+    let refuse = |e: String| InitHostError::KmsStore(format!("--kms-ccsd-path {path}: {e}"));
+    if ccsd_holds(&cfg.ccsd, &epoch_marker(path, cfg.epoch + 1)).map_err(refuse)? {
+        return Err(refuse(format!(
+            "another run recorded an epoch above {} while this one ran, so CCSD may hold the older keyring. Run again with an --epoch above both",
+            cfg.epoch
+        )));
+    }
+    Ok(())
+}
+
+/// Record that the keyring is stored, and fail if another run overtook this one.
+fn after_keyring_store(cfg: &InitHost, path: &str) -> Result<(), InitHostError> {
+    let recorded = make_marker(cfg, &stored_marker(path), b"1").map_err(|e| {
+        InitHostError::KmsStore(format!(
+            "--kms-ccsd-path {path}: the keyring is stored, but {e}"
+        ))
+    });
+    let overtaken = refuse_if_overtaken(cfg, path);
+    recorded.and(overtaken)
+}
+
+/// One connection to the target's CCSD, or why there is none.
+fn connect(target: &CcsdTarget) -> Result<CcsdClient, String> {
+    CcsdClient::connect(&target.socket, target.timeout)
+        .map_err(|e| format!("cannot reach {}: {e}", target.socket.display()))
 }
 
 /// Store every `(role, password)` in CCSD as `target` says, in order. A vault that exists already is used as it is.
@@ -382,11 +881,7 @@ fn store_in_ccsd(
     target: &CcsdTarget,
     passwords: &[(String, Zeroizing<String>)],
 ) -> Result<Vec<(String, u64)>, InitHostError> {
-    let connect = || {
-        CcsdClient::connect(&target.socket, target.timeout).map_err(|e| {
-            InitHostError::Ccsd(format!("cannot reach {}: {e}", target.socket.display()))
-        })
-    };
+    let connect = || connect(target).map_err(InitHostError::Ccsd);
     let mut client = connect()?;
     match client.vault_init() {
         Ok(()) => {}
@@ -546,15 +1041,38 @@ fn roles_of(cfg: &InitHost) -> Result<Vec<RoleSpec>, InitHostError> {
 }
 
 /// Create the roles and databases through the admin brokers, prove each role holds its derived password, store every
-/// role password in CCSD, and write the KMS key file. The admin's password is never read.
+/// role password in CCSD, and write the KMS key file or, with `kms_target`, store the master keys in CCSD instead. The
+/// admin's password is never read.
 pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     if cfg.epoch == 0 {
         return Err(InitHostError::Epoch);
     }
+    if cfg.recover_failed_generate && cfg.kms_target.is_none() {
+        return Err(InitHostError::KmsTarget(
+            "--recover-failed-generate is refused without --kms-ccsd-path: it recovers only a keyring CCSD was to hold"
+                .into(),
+        ));
+    }
+    if cfg.recover_failed_generate && !cfg.generated_phrase {
+        return Err(InitHostError::KmsTarget(
+            "--recover-failed-generate is refused without --generate: it recovers a run whose new phrase was never shown, and makes another"
+                .into(),
+        ));
+    }
+    if let Some(path) = &cfg.kms_target {
+        check_kms_target(cfg, path)?;
+    }
     let specs = roles_of(cfg)?;
     let entropy = mnemonic::parse(phrase).map_err(InitHostError::Phrase)?;
-    let previous = previous_keys_of(cfg)?;
-    check_out_dir(&cfg.out_dir)?;
+    // Only the file form carries keys over and has an output directory.
+    let previous = match cfg.kms_target {
+        None => {
+            let previous = previous_keys_of(cfg)?;
+            check_out_dir(&cfg.out_dir)?;
+            previous
+        }
+        Some(_) => Vec::new(),
+    };
     let passwords: Vec<Zeroizing<String>> = specs
         .iter()
         .map(|s| role_password(&entropy, &s.role, cfg.epoch))
@@ -583,6 +1101,27 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     };
     let needed = databases(&plan);
     cfg.admin.check(&needed)?;
+    // Held from before the checks to the end of the run, so no other run changes what they found.
+    let mut lock = match &cfg.kms_target {
+        Some(_) => Some(RunLock::take(cfg)?),
+        None => None,
+    };
+    // The last check before the first change.
+    if let Some(path) = &cfg.kms_target {
+        check_no_key_is_lost(cfg, path, &specs, &entropy)?;
+        // Recorded before any password changes: only a run that left the first record can be recovered, and a run
+        // that left the second ends that.
+        let started = if cfg.generated_phrase {
+            generate_marker(path)
+        } else {
+            given_marker(path)
+        };
+        make_marker(cfg, &started, b"1").map_err(|e| {
+            InitHostError::KmsTarget(format!(
+                "--kms-ccsd-path {path} is refused, and no password was changed: {e}"
+            ))
+        })?;
+    }
     let per_database: BTreeMap<String, ConnectOptions> = cfg
         .admin
         .brokers
@@ -607,13 +1146,36 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
         .collect();
     let stored = store_in_ccsd(&cfg.ccsd, &to_store)?;
 
-    prepare_out_dir(&cfg.out_dir)?;
-    let files = write_files(cfg, &entropy, &previous)?;
+    let mut warnings = Vec::new();
+    let (files, kms) = match &cfg.kms_target {
+        None => (write_files(cfg, &entropy, &previous)?, None),
+        Some(path) => {
+            record_epochs(cfg, &entropy, path)?;
+            #[cfg(test)]
+            tests::before_keyring_store();
+            if let Some(lock) = &mut lock {
+                lock.prove(path)?;
+            }
+            let version = store_keyring(cfg, &entropy, path)?;
+            #[cfg(test)]
+            tests::after_the_keyring_store();
+            if let Err(e) = after_keyring_store(cfg, path) {
+                // Failing here would hide the only copy of a generated phrase of a keyring CCSD holds.
+                if !cfg.generated_phrase {
+                    return Err(e);
+                }
+                warnings.push(e.to_string());
+            }
+            (Vec::new(), Some((path.clone(), version)))
+        }
+    };
     Ok(Report {
         roles: specs.iter().map(|s| s.role.clone()).collect(),
         stored,
         files,
+        kms,
         epoch: cfg.epoch,
+        warnings,
     })
 }
 
@@ -635,16 +1197,54 @@ fn parse_admin_broker(v: &str) -> Result<(String, BrokerEndpoint), String> {
     ))
 }
 
-/// The command line: `melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...
-/// [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U] [--database D] [--epoch N]
-/// [--previous-keys FILE] [--generate]`.
-/// `--roles` declares the app's roles. Without it init-host creates the blueprint's three. `--previous-keys` names the
-/// key file of the epoch before, and is required above epoch 1.
+/// Why the command line failed: what to print, and the exit code. The code is 1 when CCSD did not store the master
+/// keys (`--kms-ccsd-path`), which happens after the roles are set up, and 2 for everything else.
+#[derive(Debug)]
+pub struct Failure {
+    pub code: u8,
+    pub message: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure { code: 2, message }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Failure {
+        Failure::from(message.to_string())
+    }
+}
+
+impl From<InitHostError> for Failure {
+    fn from(e: InitHostError) -> Failure {
+        let code = if matches!(e, InitHostError::KmsStore(_)) {
+            1
+        } else {
+            2
+        };
+        Failure {
+            code,
+            message: e.to_string(),
+        }
+    }
+}
+
+/// The command line: `melt init-host (--out DIR | --kms-ccsd-path PATH) --ccsd-socket PATH --owner-uid UID
+/// --admin-broker DB=ENDPOINT:SOCKET... [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U]
+/// [--database D] [--epoch N] [--previous-keys FILE] [--generate] [--recover-failed-generate]`.
+/// `--roles` declares the app's roles. Without it init-host creates the blueprint's three.
+/// `--out` is where the KMS key file is written, and `--previous-keys` names the key file of the epoch before, required
+/// above epoch 1. `--kms-ccsd-path` stores the master keys in CCSD at PATH for `--owner-uid` instead: it writes no
+/// file, takes neither `--out` nor `--previous-keys`, and refuses `--generate` above epoch 1. With it `--epoch` is
+/// required, and no flag but `--admin-broker` may be given twice. `--recover-failed-generate` is taken only with it and
+/// `--generate`, for a run whose new phrase was never shown, where CCSD holds nothing at PATH.
 /// One `--admin-broker` names the admin role's CCSD broker for each database init-host touches: the admin's own
 /// database and each role's. The phrase comes from standard input, and never from an argument or the environment.
 /// Standard input holds nothing else, and nothing at all with `--generate`: no admin password is read. Returns what to
 /// print. With `--generate` that is the new phrase, shown once, after everything succeeded.
-pub fn cli(args: &[String], input: &str) -> Result<String, String> {
+pub fn cli(args: &[String], input: &str) -> Result<String, Failure> {
     let (mut out, mut generate) = (None::<String>, false);
     let mut brokers: BTreeMap<String, BrokerEndpoint> = BTreeMap::new();
     let (mut user, mut database, mut epoch) =
@@ -652,8 +1252,14 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
     let (mut socket, mut owner_uid, mut provider, mut env_opt_in) =
         (None::<String>, None::<u32>, None::<String>, false);
     let (mut roles, mut previous_keys) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut kms_target, mut recover) = (None::<String>, false);
+    // Each flag given, and the first given twice. One broker per database is given with one --admin-broker each.
+    let (mut given, mut repeated) = (BTreeSet::<&str>::new(), None::<&str>);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        if flag != "--admin-broker" && !given.insert(flag) {
+            repeated.get_or_insert(flag);
+        }
         let mut value = |name: &str| {
             it.next()
                 .cloned()
@@ -663,13 +1269,15 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             "--generate" => generate = true,
             "--host" | "--port" => return Err(format!(
                 "{flag} is refused: init-host reaches Postgres only through the admin role's CCSD brokers. Name one per database with --admin-broker <database>=<endpoint>:<socket>"
-            )),
+            )
+            .into()),
             "--admin-broker" => {
                 let (db, b) = parse_admin_broker(&value("--admin-broker")?)?;
                 if brokers.insert(db.clone(), b).is_some() {
                     return Err(format!(
                         "--admin-broker {db} is named twice. A database has one admin broker"
-                    ));
+                    )
+                    .into());
                 }
             }
             "--user" => user = value("--user")?,
@@ -679,7 +1287,9 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             "--provider" => provider = Some(value("--provider")?),
             "--roles" => roles = Some(PathBuf::from(value("--roles")?)),
             "--previous-keys" => previous_keys = Some(PathBuf::from(value("--previous-keys")?)),
+            "--kms-ccsd-path" => kms_target = Some(value("--kms-ccsd-path")?),
             "--ccsd-env-lower-security" => env_opt_in = true,
+            "--recover-failed-generate" => recover = true,
             "--owner-uid" => {
                 owner_uid = Some(
                     value("--owner-uid")?
@@ -692,10 +1302,41 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
                     .parse()
                     .map_err(|_| "--epoch must be a whole number, 1 or more")?
             }
-            other => return Err(format!("unknown option {other}")),
+            other => return Err(format!("unknown option {other}").into()),
         }
     }
-    let out = out.ok_or("--out is required")?;
+    let out_dir = match (&kms_target, out) {
+        (Some(_), Some(_)) => return Err(
+            "--out is refused with --kms-ccsd-path: the master keys go to CCSD, never to a file"
+                .into(),
+        ),
+        // Nothing is written, so there is no directory.
+        (Some(_), None) => PathBuf::new(),
+        (None, Some(out)) => PathBuf::from(out),
+        (None, None) => return Err("--out is required".into()),
+    };
+    // A stored keyring is replaced for good, so nothing about this form is left to a default or to the last of two.
+    if kms_target.is_some() {
+        if let Some(flag) = repeated {
+            return Err(format!(
+                "{flag} is given twice. With --kms-ccsd-path each flag but --admin-broker is given once"
+            )
+            .into());
+        }
+        if !given.contains("--epoch") {
+            return Err("--epoch is required with --kms-ccsd-path: the keyring holds every version up to it, so name it".into());
+        }
+    }
+    if recover && kms_target.is_none() {
+        return Err("--recover-failed-generate is refused without --kms-ccsd-path: it recovers only a keyring CCSD was to hold".into());
+    }
+    if recover && !generate {
+        return Err("--recover-failed-generate is refused without --generate: it recovers a run whose new phrase was never shown, and makes another".into());
+    }
+    // A new phrase derives none of the earlier versions, so its keyring would replace each of them with a wrong key.
+    if kms_target.is_some() && generate && epoch > 1 {
+        return Err("--generate is refused with --kms-ccsd-path above epoch 1: a new phrase holds no earlier key version, so its keyring would replace every older key with a wrong one. Give the phrase of the epochs before on standard input".into());
+    }
     let socket = socket.ok_or(
         "--ccsd-socket is required: every database password is stored in CCSD, never in a file",
     )?;
@@ -748,7 +1389,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             brokers,
             timeout: Duration::from_secs(30),
         },
-        out_dir: PathBuf::from(out),
+        out_dir,
         epoch,
         ccsd: CcsdTarget {
             socket: PathBuf::from(socket),
@@ -758,10 +1399,26 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
         },
         roles,
         previous_keys,
+        kms_target,
+        recover_failed_generate: recover,
+        generated_phrase: generated,
     };
-    let report = run(&cfg, &phrase).map_err(|e| e.to_string())?;
+    let report = run(&cfg, &phrase)?;
+    // Where the master keys went: the key file, or CCSD.
+    let keys = match &report.kms {
+        Some((path, version)) => format!(
+            "stored kms master keys at {path} version {version} for UID {} (epochs 1 to {})",
+            cfg.ccsd.owner_uid, report.epoch
+        ),
+        None => report
+            .files
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
     let mut text = format!(
-        "initialised {} roles at epoch {}\nstored in CCSD for UID {} as {}:\n{}\n{}\n",
+        "initialised {} roles at epoch {}\nstored in CCSD for UID {} as {}:\n{}\n{keys}\n",
         report.roles.len(),
         report.epoch,
         cfg.ccsd.owner_uid,
@@ -772,13 +1429,10 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             .map(|(p, v)| format!("{p} version {v}"))
             .collect::<Vec<_>>()
             .join("\n"),
-        report
-            .files
-            .iter()
-            .map(|f| f.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
     );
+    for warning in &report.warnings {
+        text.push_str(&format!("\nWARNING: {warning}\n"));
+    }
     if generated {
         text.push_str(&format!(
             "\nRECOVERY PHRASE. It is shown once and stored nowhere. Losing it means re-initialising.\n{}\n",
@@ -800,7 +1454,12 @@ mod tests {
 
     use super::ccsd_support::{
         files_holding, me, AdminBrokers as Served, Dir, TestCcsd, ADMIN_BROKER_SOCKET, PROVIDER,
+        SCOPE, STORE_ID,
     };
+    use ccsd_core::policy::{
+        Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+    };
+    use melt_test::ccsd::SESSION_SECS;
 
     const DBS: [(&str, &str); 3] = [
         ("app_rw", "superfield_app"),
@@ -941,6 +1600,9 @@ mod tests {
             ccsd: target(&fx.c, broker()),
             roles: None,
             previous_keys: None,
+            kms_target: None,
+            recover_failed_generate: false,
+            generated_phrase: false,
         }
     }
 
@@ -1855,7 +2517,7 @@ mod tests {
                 "no admin broker for database superfield_app",
             ),
         ] {
-            let e = cli(&args, stdin).unwrap_err();
+            let e = cli(&args, stdin).unwrap_err().message;
             assert!(e.contains(want), "{label}: {e}");
             assert!(!e.contains("adminpw"), "{label}: {e}");
         }
@@ -1931,7 +2593,7 @@ mod tests {
             ),
             "--generate",
         ]);
-        let e = cli(&bad, "").unwrap_err();
+        let e = cli(&bad, "").unwrap_err().message;
         assert!(!e.contains("RECOVERY PHRASE"), "{e}");
         assert!(
             e.contains("no admin broker for database superfield_app"),
@@ -2174,9 +2836,1493 @@ mod tests {
             ]),
             &format!("{}\n", phrase().as_str()),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(e.contains("--previous-keys"), "{e}");
         assert!(!tmp.exists());
         assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+    }
+
+    /// Where the tests keep the master keys in CCSD.
+    const KMS_PATH: &str = "/melt/kms/master-keys";
+
+    /// init-host storing the master keys at [`KMS_PATH`]. `out` is the output directory it must leave alone.
+    fn kms_host(fx: &Fx, out: &Path, epoch: u32) -> InitHost {
+        InitHost {
+            kms_target: Some(KMS_PATH.into()),
+            ..host(fx, out, epoch)
+        }
+    }
+
+    /// The administrator's rule for the app that owns a keyring, here this UID: it may have `path` released (action
+    /// `release`, Tier 0, delivery mode `socket-release`).
+    fn release_rule(path: &str) -> Rule {
+        Rule {
+            id: "kms-keyring".into(),
+            kind: RuleKind::Allow,
+            selectors: Selectors {
+                actions: [Action::Release].into(),
+                uids: [me()].into(),
+                paths: [path.to_string()].into(),
+                tiers: [0].into(),
+            },
+            constraints: Constraints {
+                delivery_modes: Some([DeliveryMode::SocketRelease].into()),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A Development policy of `rules` at policy epoch `epoch`.
+    fn policy(epoch: u64, rules: Vec<Rule>) -> Policy {
+        Policy {
+            store_id: STORE_ID,
+            policy_epoch: epoch,
+            roster_epoch: 1,
+            mode: Mode::Development,
+            rules,
+            sources: Default::default(),
+        }
+    }
+
+    /// Replaces CCSD's policy with [`policy`].
+    fn apply(c: &TestCcsd, epoch: u64, rules: Vec<Rule>) {
+        c.rt.apply_policy(me(), &policy(epoch, rules).encode())
+            .unwrap();
+    }
+
+    /// Lets this UID have [`KMS_PATH`] released. It replaces the policy, the admin brokers' rule included, so a test
+    /// applies it after its last run.
+    fn allow_keyring_release(c: &TestCcsd) {
+        apply(c, 2, vec![release_rule(KMS_PATH)]);
+    }
+
+    /// [`fx`] whose policy also lets this UID have [`KMS_PATH`] released, applied before the admin brokers start, so
+    /// a test reads the stored keyring between runs.
+    fn fx_releasing() -> Fx {
+        let pg = start();
+        let c = TestCcsd::start(upstream(&pg), &["/melt/db/**"]);
+        // The rule `TestCcsd::start` applies, for the admin brokers.
+        let brokers = Rule {
+            id: "melt-db".into(),
+            kind: RuleKind::Allow,
+            selectors: Selectors {
+                actions: [Action::Authorize].into(),
+                uids: [me()].into(),
+                paths: ["/melt/db/**".to_string()].into(),
+                tiers: [1].into(),
+            },
+            constraints: Constraints {
+                max_local_lifetime_secs: Some(SESSION_SECS),
+                scopes: Some([SCOPE.to_string()].into()),
+                destinations: Some([upstream(&pg).to_string()].into()),
+                delivery_modes: Some([DeliveryMode::CcsdProxy].into()),
+                ..Default::default()
+            },
+        };
+        apply(&c, 2, vec![brokers, release_rule(KMS_PATH)]);
+        c.import(ADMIN_PATH, &pg.password);
+        let served = c.admin_brokers(ADMIN_PATH, USER, &ADMIN_DBS);
+        Fx { served, c, pg }
+    }
+
+    /// What CCSD releases at [`KMS_PATH`] to this UID over its socket, and the version, or the refusal's text.
+    fn release_keyring(c: &TestCcsd) -> Result<(Zeroizing<Vec<u8>>, u64), String> {
+        CcsdClient::connect(&c.socket, Duration::from_secs(30))
+            .and_then(|mut client| client.secret_release(KMS_PATH))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The keys a released keyring holds, as an app reads them.
+    fn parsed(text: &[u8]) -> Vec<(u32, [u8; 32])> {
+        melt_cred::keyfile::parse(std::str::from_utf8(text).unwrap()).unwrap()
+    }
+
+    /// The master keys the phrase derives at each of `versions`.
+    fn derived(p: &str, versions: std::ops::RangeInclusive<u32>) -> Vec<(u32, [u8; 32])> {
+        let entropy = mnemonic::parse(p).unwrap();
+        versions
+            .map(|v| (v, *derive(&entropy, "kms-master", v)))
+            .collect()
+    }
+
+    fn hex(key: &[u8; 32]) -> String {
+        key.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Every directory entry under `dir`, at any depth, named `name`.
+    fn entries_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&d) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                if e.file_name() == *name {
+                    found.push(e.path());
+                }
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(e.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// `melt init-host` on the CCSD and brokers of `fx`, for this UID, with `more` after those arguments.
+    fn kms_args(fx: &Fx, more: &[&str]) -> Vec<String> {
+        let mut v = a(&[
+            "--ccsd-socket",
+            &fx.c.socket.display().to_string(),
+            "--owner-uid",
+            &me().to_string(),
+        ]);
+        v.extend(fx.served.args());
+        v.extend(a(more));
+        v
+    }
+
+    /// No default role was made, and CCSD holds no password and nothing at [`KMS_PATH`].
+    fn assert_nothing_changed(fx: &Fx) {
+        for (role, _) in DBS {
+            assert_eq!(roles_named(&fx.pg, role), "0", "{role} was created");
+            for prefix in [BROKER_PATH_PREFIX, ENV_PATH_PREFIX] {
+                let path = format!("{prefix}{role}");
+                assert!(fx.c.entries(&path).is_empty(), "{path} was stored");
+            }
+        }
+        assert!(fx.c.entries(KMS_PATH).is_empty(), "a keyring was stored");
+        assert!(
+            fx.c.entries(&epoch_marker(KMS_PATH, 1)).is_empty(),
+            "an epoch was recorded"
+        );
+        assert_eq!(admin_versions(&fx.c), [1]);
+    }
+
+    /// Every byte of CCSD's vault. Each commit rewrites it, so equal bytes mean no entry was made or changed.
+    fn vault(c: &TestCcsd) -> Vec<u8> {
+        fs::read(c.store.0.join("vault.db")).unwrap()
+    }
+
+    /// What a refused run must leave as it was: each default role's verifier, CCSD's vault, and the keyring as its
+    /// owner has it released, bytes and version or CCSD's refusal.
+    struct Held {
+        passwords: Vec<Option<String>>,
+        vault: Vec<u8>,
+        keyring: Result<(Zeroizing<Vec<u8>>, u64), String>,
+    }
+
+    fn held_by(fx: &Fx) -> Held {
+        let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
+        let passwords = DBS
+            .iter()
+            .map(|(role, _)| {
+                let rows = a
+                    .query(
+                        "select rolpassword from pg_authid where rolname = $1",
+                        &[Some(*role)],
+                    )
+                    .unwrap();
+                rows.rows.first().and_then(|r| r[0].clone())
+            })
+            .collect();
+        Held {
+            passwords,
+            vault: vault(&fx.c),
+            keyring: release_keyring(&fx.c),
+        }
+    }
+
+    /// Runs the command line, which must refuse by name and change nothing. Every fault is found before any is
+    /// reported, so a refusal that came too late shows each thing it changed.
+    fn assert_refused_untouched(fx: &Fx, label: &str, args: &[String], input: &str, want: &str) {
+        let before = held_by(fx);
+        let result = cli(args, input);
+        let after = held_by(fx);
+        let mut faults = Vec::new();
+        match &result {
+            // The report is not shown: with --generate it holds a phrase.
+            Ok(_) => faults.push("the command exited 0".to_string()),
+            Err(f) if f.code == 0 || !f.message.contains(want) => faults.push(format!(
+                "exit {} with {:?}, not {want:?}",
+                f.code, f.message
+            )),
+            Err(_) => {}
+        }
+        if after.passwords != before.passwords {
+            faults.push("a role password changed".into());
+        }
+        if after.vault != before.vault {
+            faults.push("a CCSD entry changed or was made".into());
+        }
+        if after.keyring != before.keyring {
+            faults.push("the released keyring changed".into());
+        }
+        assert!(faults.is_empty(), "{label}: {}", faults.join("; "));
+    }
+
+    /// Sets `role`'s password in Postgres by hand, as something other than init-host would. The server stores a
+    /// verifier it is given as it is, and makes one of anything else.
+    fn set_password(pg: &TestPg, role: &str, password: &str) {
+        Connection::connect(&admin(pg))
+            .unwrap()
+            .batch_execute(&format!("alter role {role} password '{password}'"))
+            .unwrap();
+    }
+
+    /// Sets every default role back to the password the phrase derives for it at `epoch`.
+    fn set_passwords_of(pg: &TestPg, p: &str, epoch: u32) {
+        for (role, _) in DBS {
+            let verifier = melt_pg::scram_verifier(&password_of(p, role, epoch));
+            set_password(pg, role, &verifier);
+        }
+    }
+
+    /// Each refusal that protects a stored keyring: the run exits non-zero by name before it changes any role's
+    /// password or any CCSD entry, and the owner has the same keyring released. The one override recovers a new host
+    /// whose generated phrase was never shown.
+    #[test]
+    fn init_host_never_loses_a_stored_key() {
+        let fx = fx_releasing();
+        let dir = scratch("kms-never-lost");
+        let (p, other) = (phrase(), phrase());
+        let line = |p: &str| format!("{p}\n");
+        let kms = |fx: &Fx, more: &[&str]| {
+            let mut v = kms_args(fx, &["--kms-ccsd-path", KMS_PATH]);
+            v.extend(a(more));
+            v
+        };
+        for epoch in ["1", "2"] {
+            cli(&kms(&fx, &["--epoch", epoch]), &line(&p)).unwrap();
+        }
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=2));
+
+        // The roles hold epoch 1's passwords again, as after a restored database, so the phrase matches them and
+        // only CCSD's record of the epochs stands between this run and the key of epoch 2.
+        set_passwords_of(&fx.pg, &p, 1);
+        assert_refused_untouched(
+            &fx,
+            "a lower epoch with the roles set back to it",
+            &kms(&fx, &["--epoch", "1"]),
+            &line(&p),
+            "--epoch 1 is refused: it is not higher",
+        );
+        set_passwords_of(&fx.pg, &p, 2);
+
+        let out = dir.join("out").display().to_string();
+        for (label, args, stdin, want) in [
+            (
+                "no --epoch",
+                kms(&fx, &[]),
+                line(&p),
+                "--epoch is required with --kms-ccsd-path",
+            ),
+            (
+                "--epoch twice",
+                kms(&fx, &["--epoch", "3", "--epoch", "1"]),
+                line(&p),
+                "--epoch is given twice",
+            ),
+            (
+                "the path twice",
+                kms(&fx, &["--kms-ccsd-path", "/melt/kms/other", "--epoch", "3"]),
+                line(&p),
+                "--kms-ccsd-path is given twice",
+            ),
+            (
+                "a lower epoch",
+                kms(&fx, &["--epoch", "1"]),
+                line(&p),
+                "--epoch 1 is refused: it is not higher",
+            ),
+            (
+                "an equal epoch",
+                kms(&fx, &["--epoch", "2"]),
+                line(&p),
+                "--epoch 2 is refused: it is not higher",
+            ),
+            (
+                "another phrase",
+                kms(&fx, &["--epoch", "3"]),
+                line(&other),
+                "it matches no password a declared role holds",
+            ),
+            (
+                "--generate on a stored keyring",
+                kms(&fx, &["--generate", "--epoch", "1"]),
+                String::new(),
+                "--epoch 1 is refused: it is not higher",
+            ),
+            (
+                "--generate at a higher epoch",
+                kms(&fx, &["--generate", "--epoch", "3"]),
+                String::new(),
+                "--generate is refused with --kms-ccsd-path above epoch 1",
+            ),
+            (
+                "the override without --generate",
+                kms(&fx, &["--recover-failed-generate", "--epoch", "3"]),
+                line(&p),
+                "--recover-failed-generate is refused without --generate",
+            ),
+            (
+                "the override without the CCSD form",
+                kms_args(
+                    &fx,
+                    &["--out", &out, "--generate", "--recover-failed-generate"],
+                ),
+                String::new(),
+                "--recover-failed-generate is refused without --kms-ccsd-path",
+            ),
+            (
+                "the override on a stored keyring",
+                kms(
+                    &fx,
+                    &["--generate", "--recover-failed-generate", "--epoch", "1"],
+                ),
+                String::new(),
+                "a recovery never replaces a stored key",
+            ),
+        ] {
+            assert_refused_untouched(&fx, label, &args, &stdin, want);
+        }
+        let cfg = InitHost {
+            recover_failed_generate: true,
+            ..host(&fx, &dir.join("out"), 1)
+        };
+        let e = run(&cfg, &p).unwrap_err();
+        assert!(matches!(e, InitHostError::KmsTarget(_)), "{e}");
+
+        // The file form with another phrase takes the roles over. That phrase now matches them, and is still not the
+        // phrase of the stored keyring.
+        run(&host(&fx, &dir.join("file"), 1), &other).unwrap();
+        assert_refused_untouched(
+            &fx,
+            "another phrase the roles were changed to",
+            &kms(&fx, &["--epoch", "3"]),
+            &line(&other),
+            "it is not the phrase init-host recorded",
+        );
+        // One role back on its own phrase is enough to rotate again, and every key is still there.
+        let verifier = melt_pg::scram_verifier(&password_of(&p, "app_rw", 2));
+        set_password(&fx.pg, "app_rw", &verifier);
+        cli(&kms(&fx, &["--epoch", "3"]), &line(&p)).unwrap();
+        let (text, version) = release_keyring(&fx.c).unwrap();
+        assert_eq!(version, 3);
+        assert!(parsed(&text) == derived(&p, 1..=3));
+        assert!(!dir.join("out").exists(), "nothing was written there");
+
+        // The override recovers no host that another form set up: CCSD records no --generate run there.
+        let fx = fx_releasing();
+        run(&host(&fx, &dir.join("lost"), 1), &phrase()).unwrap();
+        assert_refused_untouched(
+            &fx,
+            "--generate on a host whose roles have passwords",
+            &kms(&fx, &["--generate", "--epoch", "1"]),
+            "",
+            "it matches no password a declared role holds",
+        );
+        let recover = |fx: &Fx| {
+            kms(
+                fx,
+                &["--generate", "--recover-failed-generate", "--epoch", "1"],
+            )
+        };
+        assert_refused_untouched(
+            &fx,
+            "the override on a host set up with a key file",
+            &recover(&fx),
+            "",
+            "CCSD records no --generate run",
+        );
+
+        // The one case for the override: a new host whose run with --generate failed after it changed the roles, so
+        // nobody saw its phrase. Here the run loses its lock right before the keyring store.
+        let fx = fx_releasing();
+        before_the_keyring_store(end_the_lock_session(&fx.pg));
+        let e = cli(&kms(&fx, &["--generate", "--epoch", "1"]), "").unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert!(fx.c.entries(KMS_PATH).is_empty(), "a keyring was stored");
+        assert_refused_untouched(
+            &fx,
+            "--generate again after the failed run",
+            &kms(&fx, &["--generate", "--epoch", "1"]),
+            "",
+            "--epoch 1 is refused: it is not higher",
+        );
+        let text = cli(&recover(&fx), "").unwrap();
+        let shown = text.lines().last().unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(shown, 1..=1));
+        let pw = password_of(shown, "app_rw", 1);
+        assert!(login(&fx.pg, "app_rw", &pw, "superfield_app").is_ok());
+        // The recovered host rotates with the phrase it was shown.
+        cli(&kms(&fx, &["--epoch", "2"]), &line(shown)).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(shown, 1..=2));
+
+        // A keyring retired by hand leaves nothing at the path, and the override still never opens on it.
+        fx.c.rt.retire_secret(me(), KMS_PATH, 2).unwrap();
+        assert_refused_untouched(
+            &fx,
+            "the override on a path whose keyring was retired",
+            &recover(&fx),
+            "",
+            "a keyring was stored",
+        );
+        // A new host whose phrase is lost starts again once the roles have no passwords, at another path.
+        for (role, _) in DBS {
+            Connection::connect(&admin(&fx.pg))
+                .unwrap()
+                .batch_execute(&format!("alter role {role} password null"))
+                .unwrap();
+        }
+        let mut again = kms_args(&fx, &["--kms-ccsd-path", "/melt/kms/second"]);
+        again.extend(a(&["--generate", "--epoch", "1"]));
+        cli(&again, "").unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a test does at one point of a run on its own thread.
+    type Hook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+    std::thread_local! {
+        static BEFORE_STORE: Hook = const { std::cell::RefCell::new(None) };
+        static AFTER_STORE: Hook = const { std::cell::RefCell::new(None) };
+    }
+
+    fn fire(hook: &'static std::thread::LocalKey<Hook>) {
+        if let Some(f) = hook.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    /// [`run`] calls this after the records are made and before it proves its lock and stores the keyring.
+    pub(super) fn before_keyring_store() {
+        fire(&BEFORE_STORE);
+    }
+
+    /// [`run`] calls this right after CCSD stored the keyring.
+    pub(super) fn after_the_keyring_store() {
+        fire(&AFTER_STORE);
+    }
+
+    fn before_the_keyring_store(f: impl FnOnce() + 'static) {
+        BEFORE_STORE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    fn after_keyring_stored(f: impl FnOnce() + 'static) {
+        AFTER_STORE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    /// The sessions that hold init-host's lock.
+    const LOCK_HOLDERS: &str =
+        "from pg_catalog.pg_locks where locktype = 'advisory' and granted and objsubid = 1 \
+         and ((classid::bigint << 32) | objid::bigint) = $1::bigint";
+
+    fn lock_holders(a: &mut Connection) -> String {
+        let rows = a
+            .query(
+                &format!("select count(*)::text {LOCK_HOLDERS}"),
+                &[Some(&CCSD_RUN_LOCK.to_string())],
+            )
+            .unwrap();
+        rows.rows[0][0].clone().unwrap()
+    }
+
+    /// Ends the server session that holds init-host's lock, as a lost connection would, and waits until it is gone.
+    fn end_the_lock_session(pg: &TestPg) -> impl FnOnce() + 'static {
+        let options = admin(pg);
+        move || {
+            let mut a = Connection::connect(&options).unwrap();
+            let rows = a
+                .query(
+                    &format!("select pg_terminate_backend(pid)::text {LOCK_HOLDERS}"),
+                    &[Some(&CCSD_RUN_LOCK.to_string())],
+                )
+                .unwrap();
+            assert_eq!(rows.rows.len(), 1, "one session holds the lock");
+            for _ in 0..300 {
+                if lock_holders(&mut a) == "0" {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("the session still holds the lock");
+        }
+    }
+
+    /// A run with the CCSD form holds a Postgres lock from before its checks: while another session holds it, the run
+    /// is refused with nothing changed, and a run whose own lock session ended stores no keyring.
+    #[test]
+    fn a_ccsd_run_holds_a_lock_and_stores_no_keyring_without_it() {
+        let fx = fx_releasing();
+        let p = phrase();
+        let mut args = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH]);
+        args.extend(a(&["--epoch", "1"]));
+        let input = format!("{}\n", p.as_str());
+        let mut other = Connection::connect(&admin(&fx.pg)).unwrap();
+        other
+            .query(
+                "select pg_advisory_lock($1::bigint)::text",
+                &[Some(&CCSD_RUN_LOCK.to_string())],
+            )
+            .unwrap();
+        let before = vault(&fx.c);
+        let e = cli(&args, &input).unwrap_err();
+        assert_eq!(e.code, 2, "{}", e.message);
+        assert!(
+            e.message.contains("another init-host run holds the lock"),
+            "{}",
+            e.message
+        );
+        assert!(vault(&fx.c) == before);
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+        drop(other);
+
+        let dir = scratch("kms-lock");
+        run(&kms_host(&fx, &dir, 1), &p).unwrap();
+        let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
+        assert_eq!(lock_holders(&mut a), "0", "the run released its lock");
+        let first = release_keyring(&fx.c).unwrap();
+
+        before_the_keyring_store(end_the_lock_session(&fx.pg));
+        let e = run(&kms_host(&fx, &dir, 2), &p).unwrap_err();
+        assert!(matches!(e, InitHostError::KmsStore(_)), "{e}");
+        assert!(
+            e.to_string().contains("lock is no longer proven held"),
+            "{e}"
+        );
+        assert!(
+            release_keyring(&fx.c).unwrap() == first,
+            "a keyring was stored"
+        );
+
+        run(&kms_host(&fx, &dir, 3), &p).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=3));
+    }
+
+    /// The records of every epoch up to the run's, and of its phrase, are in CCSD before the keyring is stored, made
+    /// in ascending order. A run that finds a higher epoch recorded after its store fails.
+    #[test]
+    fn the_records_are_made_in_order_before_the_store_and_an_overtaken_run_fails() {
+        let fx = fx_releasing();
+        let dir = scratch("kms-order");
+        let p = phrase();
+        run(&kms_host(&fx, &dir, 1), &p).unwrap();
+        let first = release_keyring(&fx.c).unwrap();
+
+        // Epoch 3's record cannot be made: CCSD keeps its path for another owner. Records are made in ascending
+        // order, so epoch 2's is made, epoch 4's is not, and no keyring is stored.
+        let blocked = epoch_marker(KMS_PATH, 3);
+        fx.c.rt
+            .import_secret(
+                me(),
+                me() + 1,
+                &blocked,
+                MARKER_TIER,
+                MARKER_PROVIDER,
+                Zeroizing::new(b"3".to_vec()),
+            )
+            .unwrap();
+        fx.c.rt.retire_secret(me(), &blocked, 1).unwrap();
+        let e = run(&kms_host(&fx, &dir, 4), &p).unwrap_err();
+        assert!(matches!(e, InitHostError::KmsStore(_)), "{e}");
+        assert!(e.to_string().contains(&blocked), "{e}");
+        assert!(!fx.c.entries(&epoch_marker(KMS_PATH, 2)).is_empty());
+        assert!(fx.c.entries(&epoch_marker(KMS_PATH, 4)).is_empty());
+        assert!(
+            release_keyring(&fx.c).unwrap() == first,
+            "a keyring was stored"
+        );
+
+        // At another path: what CCSD holds right before the store, and a higher epoch recorded just then. The failed
+        // run above left the roles on the passwords of epoch 4, so the path starts there.
+        const PATH: &str = "/melt/kms/ordered";
+        let at = |epoch| InitHost {
+            kms_target: Some(PATH.into()),
+            ..host(&fx, &dir, epoch)
+        };
+        let (socket, entropy) = (fx.c.socket.clone(), mnemonic::parse(&p).unwrap());
+        let recorded = [
+            epoch_marker(PATH, 1),
+            epoch_marker(PATH, 4),
+            phrase_marker(PATH, &entropy),
+        ];
+        let next = at(5);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ran = seen.clone();
+        before_the_keyring_store(move || {
+            let held = |path: &str| {
+                CcsdClient::connect(&socket, Duration::from_secs(30))
+                    .and_then(|mut c| c.vault_holds(path))
+                    .unwrap()
+            };
+            for record in &recorded {
+                assert!(held(record), "{record} is not recorded before the store");
+            }
+            assert!(!held(PATH), "the keyring was stored before its records");
+            assert!(make_marker(&next, &epoch_marker(PATH, 5), b"5").unwrap());
+            ran.set(true);
+        });
+        let e = run(&at(4), &p).unwrap_err();
+        assert!(seen.get(), "the run never reached its keyring store");
+        assert!(matches!(e, InitHostError::KmsStore(_)), "{e}");
+        assert!(
+            e.to_string()
+                .contains("another run recorded an epoch above 4"),
+            "{e}"
+        );
+    }
+
+    /// A fault after the keyring is stored fails a run whose phrase the operator holds. With --generate it is a
+    /// warning beside the phrase, which is never hidden: nothing else holds it.
+    #[test]
+    fn a_fault_after_the_keyring_store_never_hides_a_generated_phrase() {
+        let fx = fx_releasing();
+        let (socket, away) = (fx.c.socket.clone(), fx.c.socket.with_extension("away"));
+        let take_ccsd_away = || {
+            let (socket, away) = (socket.clone(), away.clone());
+            after_keyring_stored(move || fs::rename(socket, away).unwrap());
+        };
+        let mut args = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH]);
+        args.extend(a(&["--epoch", "1", "--generate"]));
+        take_ccsd_away();
+        let result = cli(&args, "");
+        fs::rename(&away, &socket).unwrap();
+        let text = result.unwrap();
+        assert!(
+            text.contains("WARNING: could not store the master keys"),
+            "no warning"
+        );
+        assert!(
+            text.contains("cannot tell whether CCSD holds")
+                || text.contains("the keyring is stored, but")
+        );
+        let shown = text.lines().last().unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(shown, 1..=1));
+
+        let dir = scratch("kms-after-store");
+        take_ccsd_away();
+        let result = run(&kms_host(&fx, &dir, 2), shown);
+        fs::rename(&away, &socket).unwrap();
+        let e = result.unwrap_err();
+        assert!(matches!(e, InitHostError::KmsStore(_)), "{e}");
+        assert!(e.to_string().contains("the keyring is stored, but"), "{e}");
+    }
+
+    /// A host moves from the key file to CCSD with its own phrase. CCSD records nothing yet, so a declared role that
+    /// holds the password of a higher epoch refuses a lower one, even while another role still matches it.
+    #[test]
+    fn a_host_moving_from_the_key_file_cannot_give_an_epoch_below_a_roles_password() {
+        let fx = fx_releasing();
+        let dir = scratch("kms-migration");
+        let p = phrase();
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        run(&host(&fx, &first, 1), &p).unwrap();
+        let cfg = InitHost {
+            previous_keys: Some(first.join("kms/master.keys")),
+            ..host(&fx, &second, 2)
+        };
+        run(&cfg, &p).unwrap();
+        set_password(
+            &fx.pg,
+            "app_rw",
+            &melt_pg::scram_verifier(&password_of(&p, "app_rw", 1)),
+        );
+        let mut args = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH]);
+        args.extend(a(&["--epoch", "1"]));
+        assert_refused_untouched(
+            &fx,
+            "an epoch below a role's password",
+            &args,
+            &format!("{}\n", p.as_str()),
+            "holds the password of epoch 2",
+        );
+        run(&kms_host(&fx, &dir.join("unused"), 2), &p).unwrap();
+        let file = melt_cred::keyfile::read(&second.join("kms/master.keys")).unwrap();
+        let file: Vec<(u32, [u8; 32])> = file.iter().map(|(v, k)| (*v, **k)).collect();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A keyring retired by hand is stored again, every version, at a higher epoch. A Postgres server built anew has
+    /// no role passwords, so the rotation is refused until the file form with the same phrase at epoch 1 sets them.
+    #[test]
+    fn a_retired_keyring_and_a_rebuilt_postgres_lose_no_recorded_epoch() {
+        let fx = fx_releasing();
+        let dir = scratch("kms-retired");
+        let p = phrase();
+        for epoch in 1..=2 {
+            run(&kms_host(&fx, &dir, epoch), &p).unwrap();
+        }
+        fx.c.rt.retire_secret(me(), KMS_PATH, 2).unwrap();
+        let args = |epoch: &str| {
+            let mut v = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH]);
+            v.extend(a(&["--epoch", epoch]));
+            v
+        };
+        let input = format!("{}\n", p.as_str());
+        assert_refused_untouched(&fx, "an old epoch", &args("2"), &input, "it is not higher");
+        for (role, _) in DBS {
+            Connection::connect(&admin(&fx.pg))
+                .unwrap()
+                .batch_execute(&format!("alter role {role} password null"))
+                .unwrap();
+        }
+        assert_refused_untouched(
+            &fx,
+            "a server with no role passwords",
+            &args("3"),
+            &input,
+            "it matches no password a declared role holds",
+        );
+        run(&host(&fx, &dir.join("file"), 1), &p).unwrap();
+        cli(&args("3"), &input).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Epoch 1 recorded with no phrase record, as after a run that stopped between the two: that path is refused, and
+    /// another path takes the same phrase.
+    #[test]
+    fn a_missing_phrase_record_refuses_the_path_and_another_path_takes_the_same_phrase() {
+        let fx = fx();
+        let dir = scratch("kms-no-phrase-record");
+        let p = phrase();
+        run(&host(&fx, &dir.join("file"), 1), &p).unwrap();
+        assert!(make_marker(&kms_host(&fx, &dir, 1), &epoch_marker(KMS_PATH, 1), b"1").unwrap());
+        let before = vault(&fx.c);
+        let e = run(&kms_host(&fx, &dir, 2), &p).unwrap_err();
+        assert!(matches!(e, InitHostError::KmsTarget(_)), "{e}");
+        assert!(
+            e.to_string()
+                .contains("it is not the phrase init-host recorded"),
+            "{e}"
+        );
+        assert!(vault(&fx.c) == before);
+        let cfg = InitHost {
+            kms_target: Some("/melt/kms/second".into()),
+            ..host(&fx, &dir, 1)
+        };
+        assert_eq!(
+            run(&cfg, &p).unwrap().kms,
+            Some(("/melt/kms/second".to_string(), 1))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `--generate` run that stopped before it changed anything leaves its record. A later run with a given phrase
+    /// that fails after it changed the roles closes the override: its operator has the phrase.
+    #[test]
+    fn an_older_failed_generate_does_not_open_the_override_after_a_run_with_a_given_phrase() {
+        let fx = fx_releasing();
+        let p = phrase();
+        let dir = scratch("kms-older-generate");
+        assert!(make_marker(&kms_host(&fx, &dir, 1), &generate_marker(KMS_PATH), b"1").unwrap());
+        let with = |more: &[&str]| {
+            let mut v = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "1"]);
+            v.extend(a(more));
+            v
+        };
+        before_the_keyring_store(end_the_lock_session(&fx.pg));
+        let e = cli(&with(&[]), &format!("{}\n", p.as_str())).unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert_refused_untouched(
+            &fx,
+            "the override after a failed run with a given phrase",
+            &with(&["--generate", "--recover-failed-generate"]),
+            "",
+            "records a run with a given phrase",
+        );
+        let again = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "2"]);
+        cli(&again, &format!("{}\n", p.as_str())).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=2));
+    }
+
+    /// A run with a given phrase that stops before it changes any role still leaves its record. A later `--generate`
+    /// run on that path is refused before any change, because the override could never recover it there.
+    #[test]
+    fn a_generate_run_is_refused_after_a_run_with_a_given_phrase_that_changed_nothing() {
+        let fx = fx_releasing();
+        let p = phrase();
+        let input = format!("{}\n", p.as_str());
+        let with = |more: &[&str]| {
+            let mut v = kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "1"]);
+            v.extend(a(more));
+            v
+        };
+        let sql = |text: &str| {
+            let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
+            a.batch_execute("set default_transaction_read_only = off")
+                .unwrap();
+            a.batch_execute(text).unwrap();
+        };
+        // The server refuses the first change, so the run stops with its record made and no role created.
+        sql(&format!(
+            "alter role {USER} set default_transaction_read_only = on"
+        ));
+        let e = cli(&with(&[]), &input).unwrap_err();
+        sql(&format!(
+            "alter role {USER} reset default_transaction_read_only"
+        ));
+        assert_eq!(e.code, 2, "{}", e.message);
+        assert!(e.message.contains("database setup"), "{}", e.message);
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+        assert_refused_untouched(
+            &fx,
+            "--generate after a run with a given phrase",
+            &with(&["--generate"]),
+            "",
+            "--generate is refused: CCSD records a run with a given phrase",
+        );
+        cli(&with(&[]), &input).unwrap();
+        assert!(parsed(&release_keyring(&fx.c).unwrap().0) == derived(&p, 1..=1));
+    }
+
+    /// A rotation needs one declared role that still holds a password the phrase derives, not every one. The server's
+    /// own verifier of that password counts. With none left the rotation is refused.
+    #[test]
+    fn a_ccsd_rotation_works_while_one_declared_role_holds_a_derived_password() {
+        let fx = fx();
+        let dir = scratch("kms-rotation");
+        let p = phrase();
+        for epoch in 1..=2 {
+            run(&kms_host(&fx, &dir, epoch), &p).unwrap();
+        }
+        set_password(&fx.pg, "app_rw", "changed-elsewhere");
+        let three = run(&kms_host(&fx, &dir, 3), &p).unwrap();
+        assert_eq!(three.kms, Some((KMS_PATH.to_string(), 3)));
+        // Only app_rw holds a derived password, set in plain text so the server computes the verifier itself.
+        set_password(&fx.pg, "app_rw", &password_of(&p, "app_rw", 3));
+        set_password(&fx.pg, "analytics_w", "changed-elsewhere");
+        set_password(&fx.pg, "audit_w", "changed-elsewhere");
+        let four = run(&kms_host(&fx, &dir, 4), &p).unwrap();
+        assert_eq!(four.kms, Some((KMS_PATH.to_string(), 4)));
+        for (role, _) in DBS {
+            set_password(&fx.pg, role, "changed-elsewhere");
+        }
+        let before = vault(&fx.c);
+        let e = run(&kms_host(&fx, &dir, 5), &p).unwrap_err();
+        assert!(matches!(e, InitHostError::KmsTarget(_)), "{e}");
+        assert!(
+            e.to_string()
+                .contains("it matches no password a declared role holds"),
+            "{e}"
+        );
+        assert!(vault(&fx.c) == before);
+    }
+
+    /// Two runs at once. A run whose epoch, or whose first epoch with another phrase, another run recorded after its
+    /// checks stores no keyring. A run that finds a higher epoch recorded after its store fails.
+    #[test]
+    fn a_run_that_another_run_overtook_fails() {
+        let fx = fx();
+        let dir = scratch("kms-overtaken");
+        let (p, other) = (phrase(), phrase());
+        let (mine, theirs) = (
+            mnemonic::parse(&p).unwrap(),
+            mnemonic::parse(&other).unwrap(),
+        );
+        record_epochs(&kms_host(&fx, &dir, 2), &mine, KMS_PATH).unwrap();
+        for (epoch, entropy, want) in [
+            (2, &mine, "another run recorded epoch 2"),
+            (
+                3,
+                &theirs,
+                "this phrase is not the one recorded with epoch 1",
+            ),
+        ] {
+            let e = record_epochs(&kms_host(&fx, &dir, epoch), entropy, KMS_PATH).unwrap_err();
+            assert!(matches!(e, InitHostError::KmsStore(_)), "{e}");
+            assert!(e.to_string().contains(want), "{e}");
+        }
+        assert!(fx.c.entries(&epoch_marker(KMS_PATH, 3)).is_empty());
+        assert!(fx.c.entries(&phrase_marker(KMS_PATH, &theirs)).is_empty());
+        let e = refuse_if_overtaken(&kms_host(&fx, &dir, 1), KMS_PATH).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("another run recorded an epoch above 1"),
+            "{e}"
+        );
+        refuse_if_overtaken(&kms_host(&fx, &dir, 2), KMS_PATH).unwrap();
+    }
+
+    /// With the CCSD target the keyring of every version up to the epoch is a static secret of the owner UID, which
+    /// that UID has released to it and reads with the key file's parser. No key file is written, and no file the run
+    /// could reach holds a key.
+    #[test]
+    fn the_master_keys_go_to_ccsd_and_no_file_is_written() {
+        let fx = fx();
+        let dir = scratch("kms-ccsd");
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let p = phrase();
+        let report = run(&kms_host(&fx, &out, 3), &p).unwrap();
+        allow_keyring_release(&fx.c);
+        // Both are read before either is asserted, so a keyring that went to a file shows both faults.
+        let released = release_keyring(&fx.c);
+        let written = entries_named(&dir, "master.keys");
+        assert!(
+            released.is_ok() && written.is_empty(),
+            "release of {KMS_PATH}: {}; files named master.keys under the scratch directory: {written:?}",
+            released.as_ref().map_or_else(|e| e.as_str(), |_| "released")
+        );
+        let (text, version) = released.unwrap();
+        assert_eq!(version, 1);
+        let keys = parsed(&text);
+        assert_eq!(keys.iter().map(|(v, _)| *v).collect::<Vec<_>>(), [1, 2, 3]);
+        let entropy = mnemonic::parse(&p).unwrap();
+        for (v, key) in &keys {
+            assert!(
+                *key == *derive(&entropy, "kms-master", *v),
+                "version {v} is not the derived key"
+            );
+        }
+        assert_eq!(report.kms, Some((KMS_PATH.to_string(), 1)));
+        assert!(report.files.is_empty(), "{:?}", report.files);
+        assert!(!out.exists(), "nothing is made under the output directory");
+        assert_eq!(report.stored.len(), 3, "the role passwords are stored too");
+        let entries = fx.c.entries(KMS_PATH);
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].0, entries[0].1), (me(), 0), "a Tier 0 secret");
+        let mut dirs = vec![dir.clone(), fx.c.store.0.clone(), fx.c.sock_dir.0.clone()];
+        dirs.extend(fx.served.endpoints.iter().map(|(_, d)| d.0.clone()));
+        for (v, key) in &keys {
+            for d in &dirs {
+                for needle in [hex(key).as_bytes(), &key[..]] {
+                    assert_eq!(
+                        files_holding(d, needle),
+                        Vec::<PathBuf>::new(),
+                        "key version {v} is in a file under {d:?}"
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--out`, `--previous-keys` and a relative path are refused by name beside `--kms-ccsd-path`, before any change.
+    #[test]
+    fn kms_ccsd_path_refuses_out_and_previous_keys_by_name() {
+        let fx = fx();
+        let dir = scratch("kms-refused");
+        let out = dir.join("out").display().to_string();
+        let previous = previous_file("kms-refused-prev", &[(1, [9u8; 32])]);
+        let prev = previous.display().to_string();
+        let input = format!("{}\n", phrase().as_str());
+        let out_refused =
+            "--out is refused with --kms-ccsd-path: the master keys go to CCSD, never to a file";
+        for (label, more, want) in [
+            (
+                "--out",
+                vec!["--kms-ccsd-path", KMS_PATH, "--out", &out],
+                out_refused,
+            ),
+            (
+                "--out first",
+                vec!["--out", &out, "--kms-ccsd-path", KMS_PATH],
+                out_refused,
+            ),
+            (
+                "--previous-keys",
+                vec![
+                    "--kms-ccsd-path",
+                    KMS_PATH,
+                    "--previous-keys",
+                    &prev,
+                    "--epoch",
+                    "2",
+                ],
+                "--previous-keys is refused with --kms-ccsd-path",
+            ),
+            (
+                "a relative path",
+                vec!["--kms-ccsd-path", "melt/kms/master-keys", "--epoch", "1"],
+                "--kms-ccsd-path must start with /, not melt/kms/master-keys",
+            ),
+            (
+                "no path",
+                vec!["--kms-ccsd-path"],
+                "--kms-ccsd-path needs a value",
+            ),
+        ] {
+            let e = cli(&kms_args(&fx, &more), &input).unwrap_err();
+            assert!(e.message.contains(want), "{label}: {}", e.message);
+            assert_eq!(e.code, 2, "{label}");
+        }
+        assert_nothing_changed(&fx);
+        assert!(fx.c.entries("melt/kms/master-keys").is_empty());
+        assert!(!dir.exists(), "nothing was written");
+        // The same host goes through without the refused argument, so each refusal was that argument's alone.
+        cli(
+            &kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "1"]),
+            &input,
+        )
+        .unwrap();
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "1");
+        assert_eq!(fx.c.entries(KMS_PATH).len(), 1);
+        let _ = fs::remove_dir_all(previous.parent().unwrap());
+    }
+
+    /// A rotation is the same command one epoch higher: the next version of the path, holding every key version.
+    #[test]
+    fn a_second_epoch_replaces_the_ccsd_keyring_with_every_version() {
+        let fx = fx();
+        let dir = scratch("kms-rotate");
+        let p = phrase();
+        let one = run(&kms_host(&fx, &dir, 1), &p).unwrap();
+        assert_eq!(one.kms, Some((KMS_PATH.to_string(), 1)));
+        // Above epoch 1 this form needs no previous key file.
+        let two = run(&kms_host(&fx, &dir, 2), &p).unwrap();
+        assert_eq!(two.kms, Some((KMS_PATH.to_string(), 2)));
+        allow_keyring_release(&fx.c);
+        let (text, version) = release_keyring(&fx.c).unwrap();
+        assert_eq!(version, 2);
+        let keys = parsed(&text);
+        assert_eq!(keys.iter().map(|(v, _)| *v).collect::<Vec<_>>(), [1, 2]);
+        assert!(
+            keys == derived(&p, 1..=2),
+            "each version is its derived key"
+        );
+        assert!(!dir.exists(), "nothing was written");
+    }
+
+    /// The report names where the keyring went. It has no file line and shows no key.
+    #[test]
+    fn the_report_names_the_ccsd_keyring_and_no_file_or_key() {
+        let fx = fx();
+        let p = phrase();
+        let text = cli(
+            &kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "2"]),
+            &format!("{}\n", p.as_str()),
+        )
+        .unwrap();
+        let uid = me();
+        assert_eq!(
+            text,
+            format!(
+                "initialised 3 roles at epoch 2\n\
+                 stored in CCSD for UID {uid} as {}:\n\
+                 /melt/db/app_rw version 1\n\
+                 /melt/db/analytics_w version 1\n\
+                 /melt/db/audit_w version 1\n\
+                 stored kms master keys at {KMS_PATH} version 1 for UID {uid} (epochs 1 to 2)\n",
+                broker().describe()
+            )
+        );
+        for (v, key) in derived(&p, 1..=2) {
+            assert!(!text.contains(&hex(&key)), "key version {v} is shown");
+        }
+        // A new phrase is allowed at epoch 1 on a new host. The report shows it once, and still no key.
+        let new_host = self::fx();
+        let text = cli(
+            &kms_args(
+                &new_host,
+                &["--kms-ccsd-path", KMS_PATH, "--generate", "--epoch", "1"],
+            ),
+            "",
+        )
+        .unwrap();
+        let generated = text.lines().last().unwrap();
+        assert_eq!(generated.split(' ').count(), 24);
+        assert!(
+            text.contains(&format!(
+                "\nstored kms master keys at {KMS_PATH} version 1 for UID {uid} (epochs 1 to 1)\n"
+            )),
+            "no keyring line"
+        );
+        assert!(!text.contains("master.keys\n"), "a file line is shown");
+        for (v, key) in derived(generated, 1..=1) {
+            assert!(!text.contains(&hex(&key)), "key version {v} is shown");
+        }
+    }
+
+    /// A secret already at the path, of this UID or another, is refused before any change. A path whose one version
+    /// another UID had and an administrator retired holds nothing, so only the store finds the owner: the command exits
+    /// 1 naming the flag, the path and CCSD's reason, with no key in the text.
+    #[test]
+    fn a_refused_ccsd_keyring_store_names_the_path_and_never_a_key() {
+        let fx = fx();
+        let theirs = me() + 1;
+        let p = phrase();
+        for (path, owner) in [("/melt/kms/mine", me()), (KMS_PATH, theirs)] {
+            CcsdClient::connect(&fx.c.socket, Duration::from_secs(30))
+                .unwrap()
+                .secret_store(owner, path, b"another secret")
+                .unwrap();
+            let before = vault(&fx.c);
+            let e = cli(
+                &kms_args(&fx, &["--kms-ccsd-path", path, "--epoch", "2"]),
+                &format!("{}\n", p.as_str()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                (e.code, e.message),
+                (
+                    2,
+                    format!("--kms-ccsd-path {path} is refused: CCSD already holds an entry there that init-host did not store")
+                )
+            );
+            assert!(vault(&fx.c) == before, "{path}: CCSD changed");
+            assert_eq!(roles_named(&fx.pg, "app_rw"), "0", "{path}");
+        }
+        fx.c.rt.retire_secret(me(), KMS_PATH, 1).unwrap();
+        let e = cli(
+            &kms_args(&fx, &["--kms-ccsd-path", KMS_PATH, "--epoch", "2"]),
+            &format!("{}\n", p.as_str()),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, 1);
+        let text = e.message;
+        assert!(
+            text.starts_with(&format!(
+                "could not store the master keys in CCSD: --kms-ccsd-path {KMS_PATH}: ccsd refused"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("OwnerMismatch"), "{text}");
+        for (v, key) in derived(&p, 1..=2) {
+            assert!(!text.contains(&hex(&key)), "key version {v} is shown");
+        }
+        assert!(!text.contains(p.as_str()), "the phrase is shown");
+        let held = fx.c.entries(KMS_PATH);
+        assert_eq!(held.len(), 1, "the other workload's secret is untouched");
+        assert_eq!(held[0].0, theirs);
+    }
+
+    /// `run` itself refuses what the command line could pass it wrongly: previous keys, which the CCSD form would
+    /// drop, and a relative path.
+    #[test]
+    fn run_itself_refuses_previous_keys_and_a_relative_path_with_the_ccsd_target() {
+        let fx = fx();
+        let dir = scratch("kms-run-refused");
+        let p = phrase();
+        let previous = previous_file("kms-run-refused-prev", &[(1, [9u8; 32])]);
+        for (cfg, want) in [
+            (
+                InitHost {
+                    previous_keys: Some(previous.clone()),
+                    ..kms_host(&fx, &dir, 2)
+                },
+                "--previous-keys is refused with --kms-ccsd-path",
+            ),
+            (
+                InitHost {
+                    kms_target: Some("melt/kms/master-keys".into()),
+                    ..kms_host(&fx, &dir, 1)
+                },
+                "--kms-ccsd-path must start with /",
+            ),
+        ] {
+            let e = run(&cfg, &p).unwrap_err();
+            assert!(matches!(e, InitHostError::KmsTarget(_)), "{want}: {e}");
+            assert!(e.to_string().contains(want), "{e}");
+        }
+        assert_nothing_changed(&fx);
+        assert!(!dir.exists(), "nothing was written");
+        let _ = fs::remove_dir_all(previous.parent().unwrap());
+    }
+
+    /// A new phrase holds none of the earlier versions, so it cannot make the keyring of a later epoch.
+    #[test]
+    fn a_generated_phrase_is_refused_for_a_ccsd_keyring_above_epoch_one() {
+        let fx = fx();
+        let e = cli(
+            &kms_args(
+                &fx,
+                &["--kms-ccsd-path", KMS_PATH, "--generate", "--epoch", "2"],
+            ),
+            "",
+        )
+        .map(|_| "the command went through, with a new phrase")
+        .unwrap_err();
+        assert!(
+            e.message
+                .starts_with("--generate is refused with --kms-ccsd-path above epoch 1"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, 2);
+        assert_nothing_changed(&fx);
+    }
+
+    /// The master keys never go to a path that holds database passwords, in either delivery mode.
+    #[test]
+    fn a_kms_ccsd_path_among_the_database_password_paths_is_refused() {
+        let fx = fx();
+        let dir = scratch("kms-db-path");
+        let p = phrase();
+        for path in [
+            "/melt/db/app_rw",
+            "/melt/db/postgres",
+            "/melt/db/kms/master-keys",
+            "/melt/db-env/app_rw",
+            "/melt/db-env/kms",
+        ] {
+            for delivery in [broker(), Delivery::EnvLowerSecurity] {
+                let mut cfg = InitHost {
+                    kms_target: Some(path.into()),
+                    ..kms_host(&fx, &dir, 1)
+                };
+                cfg.ccsd.delivery = delivery;
+                let e = run(&cfg, &p).unwrap_err();
+                assert!(matches!(e, InitHostError::KmsTarget(_)), "{path}: {e}");
+                let text = e.to_string();
+                assert!(
+                    text.starts_with(&format!("--kms-ccsd-path {path} is refused"))
+                        && text.ends_with("hold database passwords"),
+                    "{text}"
+                );
+            }
+        }
+        let e = cli(
+            &kms_args(
+                &fx,
+                &["--kms-ccsd-path", "/melt/db-env/app_rw", "--epoch", "1"],
+            ),
+            &format!("{}\n", p.as_str()),
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("hold database passwords"),
+            "{}",
+            e.message
+        );
+        assert_nothing_changed(&fx);
+        assert!(!dir.exists(), "nothing was written");
+    }
+
+    /// A path CCSD cannot accept is refused by its rule before any change, by `run` and by the command line: a part
+    /// with another character, an empty part, too many parts, more than 128 bytes, CCSD's own paths and init-host's
+    /// records. The keyring is stored last, so without this a run would change every role's password and only then
+    /// fail. A path of 128 bytes and one of 16 parts go through, with their records.
+    #[test]
+    fn kms_ccsd_path_refuses_what_ccsd_refuses() {
+        let fx = fx();
+        let dir = scratch("kms-bad-path");
+        let p = phrase();
+        let of_bytes = |n: usize| format!("/melt/{}", "k".repeat(n - "/melt/".len()));
+        let (longest, over) = (of_bytes(128), of_bytes(129));
+        let deep = "/k".repeat(17);
+        let cannot = |path: &str, why: &str| {
+            format!("--kms-ccsd-path {path} is refused: CCSD cannot accept it, because {why}")
+        };
+        let bad_character = "a part holds a character other than a letter, a digit, _ or -";
+        let empty = "it has an empty part";
+        let mut cases: Vec<(&str, String)> = [
+            ("/melt/kms/master.keys", bad_character),
+            ("/melt/kms keys", bad_character),
+            ("/melt/kms/*", bad_character),
+            ("/", empty),
+            ("/melt//kms", empty),
+            ("/melt/kms/", empty),
+            (
+                over.as_str(),
+                "it is longer than 128 bytes, so no release rule can name it",
+            ),
+            (deep.as_str(), "it has more than 16 parts"),
+            (
+                "/ccsd/signing-keys/kms",
+                "the paths under /ccsd/signing-keys/ are CCSD's own signing keys",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, why)| (path, cannot(path, why)))
+        .collect();
+        cases.push((
+            "/melt/kms-epoch/mine",
+            "--kms-ccsd-path /melt/kms-epoch/mine is refused: the paths under /melt/kms-epoch/ hold init-host's epoch records".into(),
+        ));
+        for (path, want) in cases {
+            let cfg = InitHost {
+                kms_target: Some(path.into()),
+                ..kms_host(&fx, &dir, 1)
+            };
+            let e = run(&cfg, &p).unwrap_err();
+            assert!(matches!(e, InitHostError::KmsTarget(_)), "{path}: {e}");
+            assert_eq!(e.to_string(), want);
+            let e = cli(
+                &kms_args(&fx, &["--kms-ccsd-path", path, "--epoch", "1"]),
+                &format!("{}\n", p.as_str()),
+            )
+            .unwrap_err();
+            assert_eq!((e.code, e.message), (2, want));
+            assert!(fx.c.entries(path).is_empty(), "{path} was stored");
+        }
+        assert_nothing_changed(&fx);
+        assert!(!dir.exists(), "nothing was written");
+        assert_eq!((longest.len(), over.len()), (128, 129));
+        let entropy = mnemonic::parse(&p).unwrap();
+        for path in [longest, "/k".repeat(16)] {
+            let cfg = InitHost {
+                kms_target: Some(path.clone()),
+                ..kms_host(&fx, &dir, 2)
+            };
+            assert_eq!(run(&cfg, &p).unwrap().kms, Some((path.clone(), 1)));
+            for record in [
+                epoch_marker(&path, 1),
+                epoch_marker(&path, 2),
+                phrase_marker(&path, &entropy),
+            ] {
+                assert_eq!(fx.c.entries(&record).len(), 1, "{record}");
+            }
+        }
+    }
+
+    /// The path rules init-host repeats are CCSD's. At each edge a real core stores the path exactly when `stored`
+    /// says, and init-host takes it exactly when the core stores it and a release rule can name it.
+    #[test]
+    fn the_path_rules_match_what_a_real_ccsd_stores_and_refuses_at_each_edge() {
+        assert_eq!(CCSD_PATH_PARTS, ccsd_core::policy::MAX_PATH_SEGMENTS);
+        assert_eq!(CCSD_RULE_PATH_BYTES, ccsd_core::policy::MAX_STR);
+        // No Postgres: only CCSD is asked.
+        let c = TestCcsd::start("127.0.0.1:1".parse().unwrap(), &["/melt/db/**"]);
+        let connect = || CcsdClient::connect(&c.socket, Duration::from_secs(30)).unwrap();
+        connect().vault_init().unwrap();
+        let part = |n: usize| "p".repeat(n);
+        let parts = |n: usize| "/p".repeat(n);
+        for (path, stored) in [
+            ("/a".to_string(), true),
+            ("/melt/kms/master-keys".into(), true),
+            ("/Az09_-/-/_".into(), true),
+            (format!("/{}", part(127)), true),
+            (format!("/{}", part(128)), true),
+            (format!("/melt/{}", part(129)), false),
+            (parts(16), true),
+            (parts(17), false),
+            // The longest path CCSD stores: every part full.
+            (format!("/{}", part(128)).repeat(16), true),
+            (String::new(), false),
+            ("melt/kms".into(), false),
+            ("/".into(), false),
+            ("//melt".into(), false),
+            ("/melt//kms".into(), false),
+            ("/melt/kms/".into(), false),
+            ("/melt/kms/master.keys".into(), false),
+            ("/melt/.".into(), false),
+            ("/melt/..".into(), false),
+            ("/melt/kms keys".into(), false),
+            ("/melt/kms\n".into(), false),
+            ("/melt/kms\0".into(), false),
+            ("/melt/kms:1".into(), false),
+            ("/melt/*".into(), false),
+            ("/melt/**".into(), false),
+            ("/melt/chave-\u{e9}".into(), false),
+            ("/ccsd/signing-keys/kms".into(), false),
+            ("/ccsd/signing-keys/".into(), false),
+            ("/ccsd/signing-keys".into(), true),
+            ("/ccsd/signing-keys-app".into(), true),
+        ] {
+            match connect().secret_store(me(), &path, b"probe") {
+                Ok(_) => assert!(stored, "CCSD stored {path:?}"),
+                Err(CcsdError::RuntimeRefused { reason, .. }) => {
+                    assert!(!stored, "CCSD refused {path:?}: {reason}");
+                    assert!(reason.contains("BadName"), "{path:?}: {reason}");
+                }
+                Err(e) => panic!("{path:?}: {e}"),
+            }
+            assert_eq!(
+                ccsd_path_fault(&path).is_none(),
+                stored && path.len() <= 128,
+                "init-host's rule on {path:?}"
+            );
+        }
+        // Why init-host stops at 128 bytes: a release rule that names a path takes no longer one.
+        let longest = format!("/{}", part(127));
+        let over = format!("/{}", part(128));
+        apply(&c, 2, vec![release_rule(&longest)]);
+        let refused =
+            c.rt.apply_policy(me(), &policy(3, vec![release_rule(&over)]).encode());
+        assert!(
+            refused.is_err(),
+            "a rule named a path of {} bytes",
+            over.len()
+        );
+    }
+
+    /// The existence question init-host asks before any change creates and changes nothing: not for a broker's entry,
+    /// a secret of this UID or of another, a path whose one version was retired, or an absent path. A question CCSD
+    /// cannot answer is an error, never an absent path.
+    #[test]
+    fn the_existence_probe_creates_and_changes_nothing() {
+        let c = TestCcsd::start("127.0.0.1:1".parse().unwrap(), &["/melt/db/**"]);
+        let connect = || CcsdClient::connect(&c.socket, Duration::from_secs(30)).unwrap();
+        c.import("/melt/probe/broker", "a-broker-password");
+        for (path, owner) in [
+            ("/melt/probe/mine", me()),
+            ("/melt/probe/theirs", me() + 1),
+            ("/melt/probe/retired", me()),
+        ] {
+            connect().secret_store(owner, path, b"a secret").unwrap();
+        }
+        c.rt.retire_secret(me(), "/melt/probe/retired", 1).unwrap();
+        let before = vault(&c);
+        for (path, held) in [
+            ("/melt/probe/broker", true),
+            ("/melt/probe/mine", true),
+            ("/melt/probe/theirs", true),
+            ("/melt/probe/retired", false),
+            ("/melt/probe/absent", false),
+        ] {
+            // Asked twice: the first question made nothing the second could find.
+            for _ in 0..2 {
+                assert_eq!(connect().vault_holds(path).unwrap(), held, "{path}");
+            }
+        }
+        assert!(connect().vault_holds("/melt/probe/bad.path").is_err());
+        assert!(vault(&c) == before, "a question changed the vault");
+        assert!(c.entries("/melt/probe/absent").is_empty());
+        // The same call with material makes the first version, once.
+        let path = "/melt/probe/absent";
+        let first = connect().vault_import_new(me(), path, 1, "melt-kms-epoch", b"1");
+        assert_eq!(first.unwrap(), 1);
+        let second = connect().vault_import_new(me(), path, 1, "melt-kms-epoch", b"2");
+        assert!(second.unwrap_err().is_already_imported());
+        assert_eq!(c.entries(path).len(), 1);
+    }
+
+    /// One CCSD secret holds 64 KiB. The highest epoch whose keyring fits goes through CCSD whole, and a higher one
+    /// is refused before any change, however high.
+    #[test]
+    fn an_epoch_whose_keyring_does_not_fit_one_ccsd_secret_is_refused() {
+        let fx = fx();
+        let dir = scratch("kms-epoch");
+        let p = phrase();
+        let highest = highest_ccsd_epoch();
+        assert_eq!(highest, 950, "the number docs/design/deploy.md states");
+        // The first epoch over comes first: nothing builds the list of a huge epoch unless this one is refused.
+        for epoch in [highest + 1, 4_000_000_000, u32::MAX] {
+            let e = run(&kms_host(&fx, &dir, epoch), &p).unwrap_err();
+            assert!(matches!(e, InitHostError::KmsTarget(_)), "{epoch}: {e}");
+            let text = e.to_string();
+            assert!(
+                text.starts_with(&format!("--epoch {epoch} is refused with --kms-ccsd-path"))
+                    && text.ends_with(&format!("The highest epoch that fits is {highest}")),
+                "{text}"
+            );
+        }
+        assert_nothing_changed(&fx);
+        assert!(!dir.exists(), "nothing was written");
+        // The limit is the keyring's real length against CCSD's, and CCSD takes the highest epoch whole.
+        let report = run(&kms_host(&fx, &dir, highest), &p).unwrap();
+        assert_eq!(report.kms, Some((KMS_PATH.to_string(), 1)));
+        let entropy = mnemonic::parse(&p).unwrap();
+        let over = melt_cred::keyfile::render(&keyring(&entropy, highest + 1));
+        assert!(over.len() > MAX_MESSAGE_LEN);
+        assert!(
+            CcsdClient::connect(&fx.c.socket, Duration::from_secs(30))
+                .unwrap()
+                .secret_store(me(), KMS_PATH, over.as_bytes())
+                .is_err(),
+            "CCSD took a keyring one version over"
+        );
+        allow_keyring_release(&fx.c);
+        let (text, version) = release_keyring(&fx.c).unwrap();
+        assert_eq!(version, 1);
+        assert!(text.len() <= MAX_MESSAGE_LEN);
+        assert!(
+            parsed(&text) == derived(&p, 1..=highest),
+            "every version up to {highest}, each its derived key"
+        );
     }
 }

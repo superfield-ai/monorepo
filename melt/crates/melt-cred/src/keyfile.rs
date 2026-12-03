@@ -163,13 +163,31 @@ pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
     Kms::new(keys.iter().map(|(v, k)| (*v, **k)).collect()).map_err(KeyFileError::Kms)
 }
 
-/// The text of a key file holding `keys`, lowest version first.
-fn body_of(keys: &[VersionedKey]) -> Zeroizing<String> {
+/// The first line of the text [`render`] gives.
+const HEADER: &str =
+    "# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n";
+
+/// The bytes the line of key `version` takes in [`render`]'s text: the version in decimal, `:`, the key in hex and a
+/// newline.
+pub fn line_len(version: u32) -> usize {
+    let digits = version.checked_ilog10().unwrap_or(0) as usize + 1;
+    digits + 1 + KEY_LEN * 2 + 1
+}
+
+/// The bytes of [`render`]'s text for keys of `versions`. It takes no key.
+pub fn rendered_len(versions: impl IntoIterator<Item = u32>) -> usize {
+    HEADER.len() + versions.into_iter().map(line_len).sum::<usize>()
+}
+
+/// The text of a key file holding `keys`, lowest version first: what [`write_atomic`] writes and [`parse`] reads. It
+/// writes nothing and checks nothing. The text is wiped when dropped.
+pub fn render(keys: &[(u32, Zeroizing<[u8; KEY_LEN]>)]) -> Zeroizing<String> {
     let mut sorted: Vec<&VersionedKey> = keys.iter().collect();
     sorted.sort_by_key(|(v, _)| *v);
-    let mut body = Zeroizing::new(String::from(
-        "# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n",
-    ));
+    // Sized before the first key goes in: a `String` that grows moves, and leaves the old bytes in freed memory.
+    let len = rendered_len(sorted.iter().map(|(v, _)| *v));
+    let mut body = Zeroizing::new(String::with_capacity(len));
+    body.push_str(HEADER);
     for (v, k) in sorted {
         body.push_str(&v.to_string());
         body.push(':');
@@ -182,7 +200,8 @@ fn body_of(keys: &[VersionedKey]) -> Zeroizing<String> {
     body
 }
 
-/// Write a new key file holding every one of `keys`, atomically. It never replaces a file that exists.
+/// Write a new key file holding every one of `keys`, atomically, as [`render`]'s text. It never replaces a file
+/// that exists.
 ///
 /// The keys go to a temporary file in the target's directory, created at mode 0600, which is synced and then hard
 /// linked onto the target. A link fails when the target exists, so an existing key file is never replaced, even by a
@@ -227,7 +246,7 @@ fn write_atomic_with(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&tmp)?;
-    let body = body_of(keys);
+    let body = render(keys);
     let staged = f
         .write_all(body.as_bytes())
         .and_then(|()| f.sync_all())
@@ -455,6 +474,35 @@ mod tests {
             Err(KeyFileError::Kms(KmsError::NoKeys))
         ));
         assert_eq!(entries(&d), ["master.keys"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn render_and_write_atomic_give_the_same_bytes_for_one_keyring() {
+        let d = scratch("render");
+        let f = d.join("master.keys");
+        // Out of order, with versions of one, two, three and ten digits.
+        let keys = keys_of(&[
+            (10, HEX_B),
+            (1, HEX_A),
+            (u32::MAX, HEX_A),
+            (123, HEX_B),
+            (9, HEX_A),
+        ]);
+        write_atomic(&f, &keys).unwrap();
+        let text = render(&keys);
+        assert_eq!(fs::read(&f).unwrap(), text.as_bytes());
+        assert_eq!(
+            text.as_str(),
+            format!(
+                "# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n\
+                 1:{HEX_A}\n9:{HEX_A}\n10:{HEX_B}\n123:{HEX_B}\n4294967295:{HEX_A}\n"
+            )
+        );
+        assert_eq!(parse(&text).unwrap().len(), keys.len());
+        assert_eq!(text.len(), rendered_len(keys.iter().map(|(v, _)| *v)));
+        // Sized once. A buffer that grew would be larger than its text, and would have left keys in the old one.
+        assert_eq!(text.capacity(), text.len());
         let _ = fs::remove_dir_all(&d);
     }
 
