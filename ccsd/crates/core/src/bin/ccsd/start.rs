@@ -1,7 +1,8 @@
 //! The `ccsd` daemon's start sequence: the checks made before the store is
 //! touched, opening the store, binding the socket, starting the watcher and the
 //! supervisors, serving until a signal, and the shutdown order. The flags are
-//! documented in `../ccsd.rs` and parsed in `args.rs`.
+//! documented in `../ccsd.rs` and parsed in `args.rs`. The stop signals are
+//! taken over first, in `stop.rs`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,9 +23,9 @@ use ccsd_core::proxy_workload::ProxyWorkload;
 use ccsd_core::rotation_timer::RotationTimer;
 use ccsd_core::runtime::{system_clock, Config as RuntimeConfig, Refusal, Runtime, State};
 use ccsd_core::shipper::{sibling_bin, ShipperSupervisor};
-use tokio::signal::unix::{signal, SignalKind};
 
 use super::args::*;
+use super::stop::{self, Stop};
 
 pub(super) fn refusal_name(r: &Refusal) -> String {
     match r {
@@ -215,31 +216,71 @@ fn default_monitor_bin() -> Result<PathBuf, String> {
 }
 
 /// Serves until a signal or an accept error. Returns whether it ended on a signal.
-async fn serve(daemon: Daemon) -> bool {
-    let (mut sigint, mut sigterm) = match (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) {
-        (Ok(i), Ok(t)) => (i, t),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("ccsd: cannot install signal handlers: {e}");
-            return false;
-        }
-    };
+async fn serve(daemon: Daemon, stop: &Stop) -> bool {
     tokio::select! {
+        biased;
+        () = stop.wait() => true,
         result = daemon.run() => {
             if let Err(e) = result {
                 eprintln!("ccsd: accept failed: {e}");
             }
             false
         }
-        _ = sigint.recv() => true,
-        _ = sigterm.recv() => true,
     }
+}
+
+/// Writes the store's clean-shutdown marker, once everything else that holds the
+/// runtime has ended, and returns the daemon's exit status.
+fn close_store(runtime: Option<Arc<Runtime>>, signalled: bool) -> ExitCode {
+    let mut code = if signalled {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
+    if let Some(rt) = runtime {
+        match Arc::try_unwrap(rt) {
+            Ok(rt) => match rt.shutdown_clean() {
+                Ok(()) => eprintln!("ccsd: store closed cleanly"),
+                // The next start reconciles. The pending refusal counts are
+                // kept for it.
+                Err(refused) => {
+                    eprintln!("ccsd: store left for reconciliation: {:?}", refused.why);
+                    code = ExitCode::FAILURE;
+                }
+            },
+            Err(held) => {
+                held.keep_pending_refusals();
+                eprintln!("ccsd: a connection still held the store; it is left unclean");
+                code = ExitCode::FAILURE;
+            }
+        }
+    }
+    code
 }
 
 /// Starts the daemon the parsed flags describe and serves until it ends.
 pub(crate) fn run(args: Args) -> ExitCode {
+    // The stop signals are handled before the store is opened or the socket
+    // bound: from there a default kill would leave the store unclean.
+    let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ccsd: cannot start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stop = Stop::new();
+    if !stop::install_late() {
+        if let Err(e) = stop.install(&tokio_rt) {
+            eprintln!("ccsd: cannot install signal handlers: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // Only the test pause: nothing is open yet, and the next check decides.
+    stop.reached(stop::CHECKING_FLAGS);
     let host = Host::current();
     if let Err(e) = check_host(host, &args) {
         eprintln!("ccsd: {e}");
@@ -345,6 +386,10 @@ pub(crate) fn run(args: Args) -> ExitCode {
         .as_ref()
         .filter(|s| !s.rotation_schedules.is_empty())
         .map(|s| s.rotation_tick);
+    if stop.reached(stop::OPENING_STORE) {
+        eprintln!("ccsd: stopped before the store was opened");
+        return ExitCode::SUCCESS;
+    }
     let (runtime, workloads, _) = match args.store.map(open_runtime).transpose() {
         Ok(Some((rt, w, b))) => (Some(Arc::new(rt)), w, b),
         Ok(None) => (None, Vec::new(), None),
@@ -353,16 +398,10 @@ pub(crate) fn run(args: Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("ccsd: cannot start the async runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    if stop.reached(stop::BINDING_SOCKET) {
+        tokio_rt.shutdown_timeout(Duration::from_secs(5));
+        return close_store(runtime, true);
+    }
     let socket_path = args.daemon.socket_path.clone();
     let typed_sign = match args.typed_sign.as_deref() {
         None => None,
@@ -384,6 +423,12 @@ pub(crate) fn run(args: Args) -> ExitCode {
             }
         }
     };
+    if stop::install_late() {
+        if let Err(e) = stop.install(&tokio_rt) {
+            eprintln!("ccsd: cannot install signal handlers: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let daemon = match typed_sign {
         Some(t) => daemon.with_typed_signer(Arc::new(t)),
         None => daemon,
@@ -392,6 +437,12 @@ pub(crate) fn run(args: Args) -> ExitCode {
         Some(rt) => daemon.with_runtime(Arc::clone(rt)),
         None => daemon,
     };
+    if stop.reached(stop::LOADING_SIGNING_KEYS) {
+        drop(daemon);
+        let _ = std::fs::remove_file(&socket_path);
+        tokio_rt.shutdown_timeout(Duration::from_secs(5));
+        return close_store(runtime, true);
+    }
     // Every durable code-signing key is loaded before anything is served
     // (ADR 0040). One that cannot be opened stops the start.
     if let Err(r) = daemon.load_signing_keys() {
@@ -401,6 +452,12 @@ pub(crate) fn run(args: Args) -> ExitCode {
         );
         let _ = std::fs::remove_file(&socket_path);
         return ExitCode::FAILURE;
+    }
+    if stop.reached(stop::STARTING_SERVICES) {
+        drop(daemon);
+        let _ = std::fs::remove_file(&socket_path);
+        tokio_rt.shutdown_timeout(Duration::from_secs(5));
+        return close_store(runtime, true);
     }
     // The renewal thread starts with the runtime, before the first bind.
     let watch = match (enrolled, &runtime) {
@@ -554,7 +611,11 @@ pub(crate) fn run(args: Args) -> ExitCode {
             ""
         }
     );
-    let signalled = tokio_rt.block_on(serve(daemon));
+    // A stop found here ends through the shutdown below: `serve` sees it first.
+    if !stop.reached(stop::LISTENING) {
+        stop.serving();
+    }
+    let signalled = tokio_rt.block_on(serve(daemon, &stop));
     if let Some(t) = rotation_timer.as_mut() {
         // No tick after this, and the timer lets go of the store.
         t.stop();
@@ -582,28 +643,5 @@ pub(crate) fn run(args: Args) -> ExitCode {
     // End every connection task, so this is the runtime's last reference.
     tokio_rt.shutdown_timeout(Duration::from_secs(5));
     drop(watch);
-    let mut code = if signalled {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    };
-    if let Some(rt) = runtime {
-        match Arc::try_unwrap(rt) {
-            Ok(rt) => match rt.shutdown_clean() {
-                Ok(()) => eprintln!("ccsd: store closed cleanly"),
-                // The next start reconciles. The pending refusal counts are
-                // kept for it.
-                Err(refused) => {
-                    eprintln!("ccsd: store left for reconciliation: {:?}", refused.why);
-                    code = ExitCode::FAILURE;
-                }
-            },
-            Err(held) => {
-                held.keep_pending_refusals();
-                eprintln!("ccsd: a connection still held the store; it is left unclean");
-                code = ExitCode::FAILURE;
-            }
-        }
-    }
-    code
+    close_store(runtime, signalled)
 }

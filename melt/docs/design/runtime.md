@@ -359,7 +359,7 @@ Designed 25 October 2026 by feature `fastenv-general-runtime-design`. The interf
 | Worker scheduling, drain and controller epochs     | Credential authorization, which CCSD owns                     |
 | Credential orchestration (prepare, bind, activate) | Tenant and product policy, which Platform owns                |
 
-- A call carries a session ID, a request ID, a scope and the expected generation. The result is `pending`, `succeeded`, `failed` or `unknown`. An `unknown` result is never retried automatically.
+- A call carries a session ID, a request ID, a scope and the expected generation. The result is `pending`, `succeeded`, `failed` or `unknown`. An `unknown` result is never retried automatically. The Melt scheduler resolves an unknown stop itself: it reads the provider's state, and while the replica is not proven gone it sends a new stop under a new request ID (`scheduler.md`, "A stop that fails").
 - A release record fixes the provider, tier, profile, backend version, generation and capability set. Restart and rollback use the same provider. Changing provider is a new deployment with a migration plan. Losing a capability stops dependent work with a degraded state. It never selects a weaker provider.
 - Melt composes a start as admit, reserve, prepare credentials, prepare process, bind, activate, check readiness and record. Each step has a compensation rule. The composition cannot make independent stores atomic, so recovery reconciles desired state with the provider snapshot.
 - The native core has no root tier and no root fallback. The root tier above is not moved into fastenv core as an active mode.
