@@ -863,6 +863,46 @@ fn lose_the_first_renewal_reply(socket: &Path, core: PathBuf) {
     });
 }
 
+/// A stand-in on `socket` that forwards each request to `core` and holds the reply to a bind for `delay`, as a core
+/// whose disk stalls does.
+fn delay_bind_replies(socket: &Path, core: PathBuf, delay: Duration) {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let Ok(request) = read_frame(&mut client) else {
+                continue;
+            };
+            let Ok(mut upstream) = UnixStream::connect(&core) else {
+                continue;
+            };
+            if write_frame(&mut upstream, &request).is_err() {
+                continue;
+            }
+            let Ok(reply) = read_frame(&mut upstream) else {
+                continue;
+            };
+            if matches!(reply.message, Message::SessionPrepared { .. }) {
+                std::thread::sleep(delay);
+            }
+            let _ = write_frame(&mut client, &reply);
+        }
+    });
+}
+
+/// A bind that core answers late, past the 5 seconds a renewal waits, is waited for, as every `ccsd-ctl` call is
+/// (`docs/testing-design.md`, "Time bounds under disk stall"). The command binds once and its broker serves. With the
+/// renewal's wait on the bind (defeat), the command ends at its first start with no broker.
+#[test]
+fn a_slow_bind_is_waited_for_and_binds_once() {
+    let host = Host::new();
+    let proxy = host.sock_dir.path().join("slow.sock");
+    delay_bind_replies(&proxy, host.socket(), Duration::from_secs(8));
+    let kept = Proc::spawn(host.keep_command_on(&proxy), "ccsd-pg-broker: listening on");
+    assert_eq!(host.login(), Ok(USER.to_string()), "{}", kept.log());
+    assert_eq!(bound(&kept.log()).len(), 1, "{}", kept.log());
+}
+
 /// A renewal whose reply is lost has extended the session. The command asks again, hears that it is too early, and
 /// renews a period after the lost one: it does not ask each second until then, does not bind again and keeps the
 /// broker.

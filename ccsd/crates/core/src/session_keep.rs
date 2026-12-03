@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ccsd_protocol::renewal::{judge, RenewRefusal};
 use ccsd_protocol::{read_frame, write_frame, Frame, Message};
 
+use crate::provider_client::CTL_CORE_TIMEOUT;
 use crate::runtime::RENEW_MIN_INTERVAL_SECS;
 
 /// The shortest session window [`run`] takes: a renewal is due after 20 seconds and needs time left to be late in.
@@ -49,7 +50,8 @@ const RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between two binds that fail one after the other, and between two starts of a broker that keeps
 /// ending or not starting. A broker that ran this long is no longer counted as one that keeps ending.
 const BIND_PAUSE_MAX: Duration = Duration::from_secs(30);
-/// One call on core's socket gives up after this long, so a hung core costs less than the session's window.
+/// A renewal gives up after this long, so a hung core costs less than the session's window. It is asked again. A bind
+/// waits [`CTL_CORE_TIMEOUT`], as every other `ccsd-ctl` call does.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A broker that exits sooner than this after its first start ends the command: its flags or its host are wrong.
 const FIRST_START: Duration = Duration::from_secs(5);
@@ -105,14 +107,14 @@ fn random16() -> Result<[u8; 16], String> {
     Ok(b)
 }
 
-/// One request on a new connection, and core's reply to it.
-fn ask(k: &Keep, message: Message) -> Result<Message, String> {
+/// One request on a new connection, and core's reply to it, waited for at most `timeout`.
+fn ask(k: &Keep, message: Message, timeout: Duration) -> Result<Message, String> {
     let at = k.socket.display();
     let unreachable = |e: std::io::Error| format!("cannot reach the ccsd at {at}: {e}");
     let mut stream = UnixStream::connect(&k.socket).map_err(unreachable)?;
     stream
-        .set_read_timeout(Some(CALL_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(CALL_TIMEOUT)))
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(unreachable)?;
     let request_id = random16()?;
     write_frame(
@@ -151,6 +153,7 @@ fn bind(k: &Keep) -> Result<Held, String> {
             scopes: k.scopes.clone(),
             destination: k.destination.clone(),
         },
+        CTL_CORE_TIMEOUT,
     )?;
     match reply {
         Message::SessionPrepared { session_id } => {
@@ -199,6 +202,7 @@ fn renew(k: &Keep, held: &Held) -> Answer {
             digest: k.digest,
             observed_at,
         },
+        CALL_TIMEOUT,
     );
     match reply {
         Ok(Message::SessionRenewed { expires_at, .. }) => Answer::Extended(expires_at),
