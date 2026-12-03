@@ -257,6 +257,23 @@ pub enum Defeat {
     /// (`relay::Defeat::NoExpiryCheck`), the way a relay that authorizes once
     /// at setup behaves.
     RelayNoExpiryCheck,
+    /// Never renew a relay window (`Server::renew_relays`): a service loses its network one window
+    /// after `prepare`.
+    RelayNoRenewal,
+    /// Renew a relay whatever the incarnation is recorded as, so a job only prepared keeps its
+    /// window moving.
+    RelayRenewNotRunning,
+    /// Renew without asking whether the authority is ready, so a degraded journal, which may have
+    /// lost a revocation, goes on renewing.
+    RelayRenewDegraded,
+    /// Renew a timed job's relay, as if it had no wall clock.
+    RelayRenewTimedJob,
+    /// Renew without asking whether the owner is enrolled, so `unenroll-controller` ends nothing.
+    RelayRenewUnenrolled,
+    /// Renew without asking whether the preparing token or an ancestor was revoked.
+    RelayRenewRevoked,
+    /// Renew while a policy-tightening transaction fences the preparing token's job.
+    RelayRenewFencedJob,
     /// Drop the disjoint offset spaces of the log pipeline
     /// (`log_pipeline::Defeat::SharedOffsetSpace`): one cursor may address
     /// either stream, so a raw position presented to the public log stream is
@@ -447,8 +464,9 @@ pub struct Config {
     /// with its scoped paths. `None` is a daemon whose jobs have loopback and
     /// nothing else, which advertises no ingress and no readiness.
     pub relay: Option<Arc<relay::Declarations>>,
-    /// How long one incarnation's relay grant lasts, in milliseconds. Past it
-    /// no pair opens: a relay is not an open-ended capability.
+    /// How long one window of an incarnation's relay grant lasts, in milliseconds. Past it
+    /// no pair opens: a relay is not an open-ended capability. The daemon moves a running
+    /// service's window only while the authority it was prepared under still stands.
     pub relay_ttl_ms: u64,
     /// How a relay resolves a DNS destination. `None` is the host's resolver.
     pub relay_resolver: Option<Arc<dyn relay::Resolve>>,
@@ -666,7 +684,29 @@ struct Job {
     /// job's own PID namespace. `None` on the fastenv-ns path, where the kernel
     /// reaps it with the job's PID namespace.
     relay_agent: Option<OwnedFd>,
+    /// What the relay's window is renewed on. `None` keeps one window: a job with no relay, or one
+    /// prepared with no verified token (an in-process caller).
+    lease: Option<RelayLease>,
 }
+
+/// The authority one incarnation's relay was prepared under, kept so the daemon can ask again
+/// before it renews the window (`Server::renew_relays`). In memory, as the relay is.
+struct RelayLease {
+    /// The principal that owns the incarnation.
+    principal: String,
+    /// The token that authorized the `prepare`. Its id, never the token.
+    token_id: String,
+    /// The spec names a wall clock.
+    timed: bool,
+    /// Every reason a renewal was already refused for, so each is logged once.
+    logged: BTreeSet<&'static str>,
+}
+
+/// Why a relay due for renewal is not renewed, as the daemon logs it.
+const NOT_RENEWED_AUTHORITY: &str = "authority-unavailable";
+const NOT_RENEWED_OWNER: &str = "owner-not-enrolled";
+const NOT_RENEWED_TOKEN: &str = "token-revoked";
+const NOT_RENEWED_FENCED: &str = "policy-fenced";
 
 pub struct Server {
     journal: Arc<Journal>,
@@ -962,7 +1002,14 @@ impl Server {
                 | Defeat::NoRecheckAfterRestart
                 | Defeat::NoStopHold
                 | Defeat::NoStreamOpenCheck
-                | Defeat::NoUnrecordedHold => crate::journal::Defeat::None,
+                | Defeat::NoUnrecordedHold
+                | Defeat::RelayNoRenewal
+                | Defeat::RelayRenewNotRunning
+                | Defeat::RelayRenewDegraded
+                | Defeat::RelayRenewTimedJob
+                | Defeat::RelayRenewUnenrolled
+                | Defeat::RelayRenewRevoked
+                | Defeat::RelayRenewFencedJob => crate::journal::Defeat::None,
             };
         }
         let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -1261,7 +1308,136 @@ impl Server {
             launch,
         });
         server.start_recheck().map_err(OpenError::Io)?;
+        server.start_relay_renewal().map_err(OpenError::Io)?;
         Ok(server)
+    }
+
+    // ---- the relay window ----------------------------------------------------
+
+    /// Start the timer that renews relay windows, on a daemon with a relay table. It holds the
+    /// server weakly between passes.
+    fn start_relay_renewal(self: &Arc<Self>) -> io::Result<()> {
+        if self.cfg.relay.is_none() {
+            return Ok(());
+        }
+        let me = self.me.clone();
+        // Several passes fall in the second half of any window, and none is longer than a second.
+        let every =
+            RECHECK_INTERVAL.min(Duration::from_millis((self.cfg.relay_ttl_ms / 8).max(10)));
+        std::thread::Builder::new()
+            .name("fastenv-relay-renew".to_owned())
+            .spawn(move || loop {
+                std::thread::sleep(every);
+                let Some(server) = me.upgrade() else {
+                    return;
+                };
+                server.renew_relays();
+            })?;
+        Ok(())
+    }
+
+    /// Decide about every relay that has less than half of a window left. One whose authority still
+    /// stands now gets a new window from now. Any other is left to end at the expiry it has: nothing
+    /// is cut early here, and nothing expired is revived (`Relay::renew`).
+    fn renew_relays(&self) {
+        #[cfg(debug_assertions)]
+        let defeat = self.cfg.defeat;
+        #[cfg(debug_assertions)]
+        if defeat == Defeat::RelayNoRenewal {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        let timed_too = defeat == Defeat::RelayRenewTimedJob;
+        #[cfg(not(debug_assertions))]
+        let timed_too = false;
+        let window = self.cfg.relay_ttl_ms.max(1);
+        // Read before any check, so a new window never ends later than one window after the
+        // moment its authority was seen to stand.
+        let now = crate::journal::Clock::now_ms(&crate::journal::SystemClock);
+        let due: Vec<(String, relay::Relay, String, String)> = {
+            let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            jobs.iter()
+                .filter_map(|(id, job)| {
+                    let relay = job.relay.as_ref()?;
+                    let lease = job.lease.as_ref()?;
+                    let left = relay.expires_unix_ms().saturating_sub(now);
+                    ((!lease.timed || timed_too)
+                        && left > 0
+                        && left < window / 2
+                        && !relay.is_revoked())
+                    .then(|| {
+                        (
+                            id.clone(),
+                            relay.clone(),
+                            lease.principal.clone(),
+                            lease.token_id.clone(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        for (id, relay, principal, token_id) in due {
+            let Ok(inc) = IncarnationId::parse(&id) else {
+                continue;
+            };
+            let running = self
+                .journal
+                .incarnation(&inc)
+                .is_some_and(|v| v.lifecycle == Lifecycle::Running);
+            #[cfg(debug_assertions)]
+            let running = running || defeat == Defeat::RelayRenewNotRunning;
+            if !running {
+                continue;
+            }
+            let refused = match self.renewal_lapse(&principal, &token_id) {
+                Some(reason) => reason,
+                None => match relay.renew(now.saturating_add(window)) {
+                    Ok(expires) => {
+                        eprintln!("fastenv serve: relay of {inc}: renewed to {expires}");
+                        continue;
+                    }
+                    Err(_) if relay.is_fenced() => NOT_RENEWED_FENCED,
+                    // Revoked, closed or expired since it was listed: it has ended.
+                    Err(_) => continue,
+                },
+            };
+            let first = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&id)
+                .and_then(|j| j.lease.as_mut())
+                .is_some_and(|l| l.logged.insert(refused));
+            if first {
+                eprintln!("fastenv serve: relay of {inc}: not renewed: {refused}");
+            }
+        }
+    }
+
+    /// Why the authority a relay was prepared under no longer stands, or `None` while it does.
+    fn renewal_lapse(&self, principal: &str, token_id: &str) -> Option<&'static str> {
+        let ready = self.auth.is_ready();
+        #[cfg(debug_assertions)]
+        let ready = ready || self.cfg.defeat == Defeat::RelayRenewDegraded;
+        if !ready {
+            return Some(NOT_RENEWED_AUTHORITY);
+        }
+        let enrolled = self.auth.is_enrolled(principal);
+        #[cfg(debug_assertions)]
+        let enrolled = enrolled || self.cfg.defeat == Defeat::RelayRenewUnenrolled;
+        if !enrolled {
+            return Some(NOT_RENEWED_OWNER);
+        }
+        let withdrawn = self.auth.is_withdrawn(token_id);
+        #[cfg(debug_assertions)]
+        let withdrawn = withdrawn && self.cfg.defeat != Defeat::RelayRenewRevoked;
+        if withdrawn {
+            return Some(NOT_RENEWED_TOKEN);
+        }
+        let fenced = self.auth.is_job_of_token_fenced(token_id);
+        #[cfg(debug_assertions)]
+        let fenced = fenced && self.cfg.defeat != Defeat::RelayRenewFencedJob;
+        fenced.then_some(NOT_RENEWED_FENCED)
     }
 
     // ---- the incarnations a restart left live ------------------------------
@@ -2592,6 +2768,22 @@ impl Server {
             StepError::Failed { reason, .. } => fail(reason),
             other => other,
         })?;
+        // Kept with the live job: the relay's window is renewed only while this authority stands.
+        if let Some(who) = admitted {
+            if let Some(job) = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(incarnation.as_str())
+            {
+                job.lease = Some(RelayLease {
+                    principal: ticket.principal.clone(),
+                    token_id: who.token_id.clone(),
+                    timed: deadline_secs(&spec).is_some(),
+                    logged: BTreeSet::new(),
+                });
+            }
+        }
         // Volumes attach once the job is held, so an attach refused here abandons a job that ran
         // no code. An exclusive writer is fenced: a live or unknown old writer refuses.
         if let Err(refusal) = self.attach_volumes(ticket, &incarnation, &spec) {
@@ -3191,6 +3383,7 @@ impl Server {
                 reap,
                 relay,
                 relay_agent,
+                lease: None,
             },
         );
         // Last, once nothing else here can fail: the job is held at the

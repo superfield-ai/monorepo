@@ -2122,7 +2122,12 @@ struct Inner {
     /// The whole table, so a defeated daemon can be shown reaching an endpoint
     /// this grant does not hold.
     declarations: Arc<Declarations>,
-    expires_unix_ms: u64,
+    /// Always finite. Only [`Relay::renew`] moves it, and only later. Every open, tunnel and
+    /// datagram flow reads it again each time.
+    expires_unix_ms: AtomicU64,
+    /// Held while `revoked`, `fenced` or `closed` is set, and by [`Relay::renew`] over its check of
+    /// them and its write, so a renewal never lands after one of them.
+    window: Mutex<()>,
     clock: Arc<dyn Clock>,
     resolver: Arc<dyn Resolve>,
     ledger: Option<(Arc<Ledger>, String)>,
@@ -2389,7 +2394,8 @@ impl Setup {
                     grant_id,
                     endpoints: states,
                     declarations,
-                    expires_unix_ms,
+                    expires_unix_ms: AtomicU64::new(expires_unix_ms),
+                    window: Mutex::new(()),
                     clock,
                     resolver,
                     ledger,
@@ -2422,7 +2428,36 @@ impl Relay {
     }
 
     pub fn expires_unix_ms(&self) -> u64 {
-        self.inner.expires_unix_ms
+        self.inner.expires_unix_ms.load(Ordering::SeqCst)
+    }
+
+    /// Move the expiry to `until_unix_ms`, and answer the expiry the relay then has. An earlier
+    /// time moves nothing. A closed, revoked, fenced or already expired relay is refused by name
+    /// and keeps its expiry: nothing revives one. A renewal changes only the expiry: it adds no
+    /// pair, endpoint, destination or charge. Whether the authority behind the relay still stands
+    /// is the daemon's decision (`wire_server`, "The relay window, renewed" in service-seam.md).
+    pub fn renew(&self, until_unix_ms: u64) -> Result<u64, Refusal> {
+        let _window = self.window();
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(refuse(RELAY_CLOSED, "the relay is closed"));
+        }
+        if self.inner.revoked.load(Ordering::SeqCst) {
+            return Err(refuse(RELAY_REVOKED, "a revoked relay is not renewed"));
+        }
+        if self.inner.fenced.load(Ordering::SeqCst) {
+            return Err(refuse(RELAY_POLICY_FENCED, "a fenced relay is not renewed"));
+        }
+        let expires = self.expires_unix_ms();
+        if self.inner.clock.now_ms() >= expires {
+            return Err(refuse(RELAY_EXPIRED, "an expired relay is not renewed"));
+        }
+        let next = expires.max(until_unix_ms);
+        self.inner.expires_unix_ms.store(next, Ordering::SeqCst);
+        Ok(next)
+    }
+
+    fn window(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner.window.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The endpoint ids this relay holds, by name. The id is the whole
@@ -2571,13 +2606,11 @@ impl Relay {
             ));
         }
         let now = self.inner.clock.now_ms();
-        if now >= self.inner.expires_unix_ms {
+        let expires = self.expires_unix_ms();
+        if now >= expires {
             return Err(refuse(
                 RELAY_EXPIRED,
-                &format!(
-                    "the relay grant expired at {} and it is {now}",
-                    self.inner.expires_unix_ms
-                ),
+                &format!("the relay grant expired at {expires} and it is {now}"),
             ));
         }
         Ok(())
@@ -3127,7 +3160,7 @@ impl Relay {
             if me.inner.closed.load(Ordering::SeqCst) || me.inner.revoked.load(Ordering::SeqCst) {
                 return Some(TUNNEL_REVOKED);
             }
-            if me.inner.clock.now_ms() >= me.inner.expires_unix_ms {
+            if me.inner.clock.now_ms() >= me.expires_unix_ms() {
                 return Some(TUNNEL_EXPIRED);
             }
             None
@@ -3759,7 +3792,10 @@ impl Relay {
     /// its next open with `relay-revoked`: a job learns why it was cut off
     /// rather than being handed a dead descriptor with no reason.
     pub fn revoke(&self) {
-        self.inner.revoked.store(true, Ordering::SeqCst);
+        {
+            let _window = self.window();
+            self.inner.revoked.store(true, Ordering::SeqCst);
+        }
         // The defeated relay authorizes once at setup: revocation is a flag
         // nothing consults, and it closes nothing either.
         #[cfg(debug_assertions)]
@@ -3772,6 +3808,7 @@ impl Relay {
     /// Fence new opens for a policy-tightening transaction. Pairs already carrying bytes go on until
     /// the transaction enforces. Idempotent.
     pub fn fence(&self) {
+        let _window = self.window();
         self.inner.fenced.store(true, Ordering::SeqCst);
     }
 
@@ -3819,9 +3856,11 @@ impl Relay {
     /// Close the relay and give back everything it was charged. Every pair
     /// ends, spent or not; the job keeps no network after it.
     pub fn close(&self) {
+        let window = self.window();
         if self.inner.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        drop(window);
         self.shutdown_pairs(false);
         // Closing the listeners makes the acceptors return.
         for l in self
@@ -5181,6 +5220,72 @@ mod tests {
         assert_eq!(
             reason_of(&pairs.relay.admit().expect_err("revoked")),
             Some(RELAY_REVOKED)
+        );
+    }
+
+    #[test]
+    fn renew_never_revives_a_revoked_closed_fenced_or_expired_relay() {
+        struct Fixed(AtomicU64);
+        impl Clock for Fixed {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let clock = Arc::new(Fixed(AtomicU64::new(1_000)));
+        let open = |tag: &str| {
+            let table = Arc::new(
+                Declarations::load(vec![declared("db", Class::Database, 5432)]).expect("table"),
+            );
+            Setup {
+                incarnation: format!("inc-{tag}"),
+                declarations: table,
+                granted: vec!["db".to_owned()],
+                health: None,
+                expires_unix_ms: 5_000,
+                clock: Arc::clone(&clock) as Arc<dyn Clock>,
+                resolver: Arc::new(SystemResolver),
+                ledger: None,
+                defeat: Defeat::None,
+            }
+            .open()
+            .expect("setup")
+        };
+        let refused = |relay: &Relay, want: &str| {
+            let r = relay.renew(60_000).expect_err(want);
+            assert_eq!(reason_of(&r), Some(want));
+            assert_eq!(relay.expires_unix_ms(), 5_000, "{want}: the expiry moved");
+        };
+
+        // A live relay is renewed, and never to an earlier time.
+        let live = open("live");
+        assert_eq!(live.relay.renew(9_000).expect("renew"), 9_000);
+        assert_eq!(live.relay.renew(2_000).expect("renew"), 9_000);
+        assert_eq!(live.relay.expires_unix_ms(), 9_000);
+        clock.0.store(8_999, Ordering::SeqCst);
+        assert!(live.relay.admit().is_ok());
+        clock.0.store(1_000, Ordering::SeqCst);
+
+        let revoked = open("revoked");
+        revoked.relay.revoke();
+        refused(&revoked.relay, RELAY_REVOKED);
+
+        let closed = open("closed");
+        closed.relay.close();
+        refused(&closed.relay, RELAY_CLOSED);
+
+        let fenced = open("fenced");
+        fenced.relay.fence();
+        refused(&fenced.relay, RELAY_POLICY_FENCED);
+        // The commit lifts the fence, and a later renewal is the relay's own again.
+        fenced.relay.unfence();
+        assert_eq!(fenced.relay.renew(6_000).expect("renew"), 6_000);
+
+        let expired = open("expired");
+        clock.0.store(5_000, Ordering::SeqCst);
+        refused(&expired.relay, RELAY_EXPIRED);
+        assert_eq!(
+            reason_of(&expired.relay.admit().expect_err("expired")),
+            Some(RELAY_EXPIRED)
         );
     }
 
