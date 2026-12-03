@@ -35,7 +35,7 @@ use fastenv::socket_grant::WATCHER_OPS;
 use fastenv::throwaway::ThrowawayServer;
 use fastenv::watcher_token::IssueRequest;
 use fastenv::wire_serve::CcsdConfig;
-use melt_cred::ccsd::{CcsdClient, CcsdError};
+use melt_cred::ccsd::{judge_renewal, CcsdClient, CcsdError, RenewRefusal};
 use melt_cred::policy::random_password;
 use melt_data::init::default_roles;
 use melt_runtime::Probe;
@@ -43,7 +43,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use crate::deploy::pg_session::{RENEW_EVERY, RENEW_TIMEOUT, TOO_EARLY};
+use crate::deploy::pg_session::{RENEW_EVERY, RENEW_TIMEOUT};
 use crate::deploy::{DbCredentials, Spec, Workload};
 use crate::init_host::{
     AdminBrokers, BrokerEndpoint, CcsdTarget, Delivery, InitHost, DEFAULT_PROVIDER as PROVIDER,
@@ -1221,7 +1221,9 @@ impl Renewal {
                         said.clear();
                         RENEW_EVERY
                     }
-                    Err(CcsdError::RuntimeRefused { code, .. }) if TOO_EARLY.contains(&code) => {
+                    Err(CcsdError::RuntimeRefused { code, .. })
+                        if judge_renewal(code) == RenewRefusal::TooEarly =>
+                    {
                         soon
                     }
                     Err(e) => {

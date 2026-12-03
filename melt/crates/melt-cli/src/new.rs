@@ -1584,7 +1584,7 @@ mod tests {
         assert!(!guide.contains("Not built yet"), "{guide}");
         for (name, role) in with_db {
             assert!(
-                guide.contains(&format!("session bind --workload {name} ")),
+                guide.contains(&format!("session keep --workload {name} ")),
                 "{name}: {guide}"
             );
             assert!(
