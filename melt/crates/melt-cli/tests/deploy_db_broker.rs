@@ -368,6 +368,43 @@ fn a_workload_connects_through_its_ccsd_broker_and_no_env_mount_or_file_holds_a_
     assert!(!h.root().join("secrets/probe").exists());
 }
 
+/// The deploy guide `melt new` writes has an ordinary user put their own `uid:gid` on each `user:` line (feature
+/// `ccsd-hand-bound-db-session-renewal`). `melt deploy` gives a workload's volumes and secrets to that user, which only
+/// root can do for another one. As the deployer's own user the job runs and its login is admitted.
+#[test]
+fn an_ordinary_deployer_can_give_a_workloads_files_only_to_its_own_user() {
+    // SAFETY: getgid has no preconditions.
+    let own = format!("{}:{}", me(), unsafe { libc::getgid() });
+    assert_ne!(me(), 65532);
+    let h = Host::new("user");
+    let ep = h.broker(
+        "user",
+        "/melt/db/app_rw",
+        "/melt/db/app_rw",
+        "app_rw",
+        "superfield_app",
+    );
+    let spec = |release: &str, user: &str| {
+        let user = format!("    user: '{user}'\n");
+        let database = database("app_rw", "superfield_app", &ep.0);
+        h.spec(release, "v1", "probe", &format!("{user}{database}"))
+    };
+    // The user the scaffold's spec names.
+    let run = h.deploy(&spec("r1", "65532:65532"));
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert!(
+        run.text.contains("cannot give") && run.text.contains("to 65532"),
+        "{}",
+        run.text
+    );
+    let run = h.deploy(&spec("r2", &own));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(
+        String::from_utf8_lossy(&h.out("probe", "result")),
+        "user=app_rw"
+    );
+}
+
 /// A workload whose CCSD policy names another role gets no connection: core refuses the broker the password.
 #[test]
 fn a_workload_whose_policy_names_another_role_is_refused() {

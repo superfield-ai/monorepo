@@ -247,6 +247,12 @@ pub enum LauncherDefeat {
     FirstViewOnly,
     /// Every stop of an incarnation is asked under one request ID, so a failed answer is read back for good.
     ReuseStopRequest,
+    /// A stop with no answer keeps its request ID and the provider's state is not read after it (the launcher
+    /// before `melt-replica-stop-unknown-answer-retry`).
+    KeepUnansweredStop,
+    /// A name the provider lists nothing under is taken as a stopped incarnation, by `stop` and after a stop with no
+    /// answer.
+    ReadEmptyAsGone,
 }
 
 /// The stops asked for one incarnation that has not been seen to stop.
@@ -254,8 +260,10 @@ pub enum LauncherDefeat {
 struct StopTry {
     /// The number in the current request ID.
     attempt: u32,
-    /// When the provider first answered that ID `failed`.
-    failed_at: Option<Instant>,
+    /// When that ID was first spent: the provider answered it `failed`, or gave no answer.
+    spent_at: Option<Instant>,
+    /// The last stop got no answer and the incarnation was not seen to be gone.
+    unanswered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -507,7 +515,9 @@ impl NativeLauncher {
                 0 => d == LauncherDefeat::ActByServiceName,
                 1 => d == LauncherDefeat::DropEpochFence,
                 2 => d == LauncherDefeat::FirstViewOnly,
-                _ => d == LauncherDefeat::ReuseStopRequest,
+                3 => d == LauncherDefeat::ReuseStopRequest,
+                4 => d == LauncherDefeat::KeepUnansweredStop,
+                _ => d == LauncherDefeat::ReadEmptyAsGone,
             };
         }
         #[allow(unreachable_code)]
@@ -547,13 +557,14 @@ impl NativeLauncher {
     }
 
     /// The step a stop of `inc` is asked under. The provider answers a repeated request ID from its record of the
-    /// first attempt, so a stop it answered `failed` is tried again only under a new one: at once for the first
-    /// [`STOP_TRIES`] attempts, then one every `stop_retry_every`, so a stop that never succeeds does not grow the
-    /// provider's journal on every pass. Any other answer keeps the ID: repeating it reads that operation.
+    /// first attempt, `failed` and `unknown` included, so a stop it did not finish is tried again only under a new
+    /// one: at once for the first [`STOP_TRIES`] attempts, then one every `stop_retry_every`, so a stop that never
+    /// succeeds does not grow the provider's journal on every pass. In between, the last ID is repeated, which
+    /// reads that operation. A request that was never written, or was refused before any effect, keeps its ID.
     fn stop_step(&self, inc: &IncarnationId) -> String {
         let mut tries = self.stop_tries.lock().unwrap_or_else(|p| p.into_inner());
         let t = tries.entry(inc.to_string()).or_default();
-        if let Some(at) = t.failed_at {
+        if let Some(at) = t.spent_at {
             let every = *self
                 .stop_retry_every
                 .lock()
@@ -561,7 +572,7 @@ impl NativeLauncher {
             let due = t.attempt.saturating_add(1) < STOP_TRIES || at.elapsed() >= every;
             if due && !self.defeat_is(3) {
                 t.attempt = t.attempt.saturating_add(1);
-                t.failed_at = None;
+                t.spent_at = None;
             }
         }
         match t.attempt {
@@ -570,13 +581,54 @@ impl NativeLauncher {
         }
     }
 
-    fn stop_failed(&self, inc: &IncarnationId) {
+    /// The current request ID of `inc`'s stop is spent. `unanswered` says it got no answer.
+    fn stop_spent(&self, inc: &IncarnationId, unanswered: bool) {
         let mut tries = self.stop_tries.lock().unwrap_or_else(|p| p.into_inner());
-        tries
-            .entry(inc.to_string())
-            .or_default()
-            .failed_at
-            .get_or_insert_with(Instant::now);
+        let t = tries.entry(inc.to_string()).or_default();
+        t.spent_at.get_or_insert_with(Instant::now);
+        t.unanswered = unanswered;
+    }
+
+    /// A stop with no answer: it may or may not have run. The provider is asked what it holds, and an
+    /// incarnation proven gone is stopped. Otherwise the request ID is spent, because the provider may answer it
+    /// `unknown` for good, and the capacity stays held.
+    fn stop_unknown(&self, scope: &Scope, inc: &IncarnationId, why: &str) -> Result<(), String> {
+        let why = format!("stop outcome unknown: {why}");
+        if self.defeat_is(4) {
+            return Err(why);
+        }
+        self.stop_spent(inc, true);
+        let vs = self
+            .views(scope)
+            .map_err(|e| format!("{why}: the state of {inc} was not read: {e}"))?;
+        match self.not_proven_gone(&vs, inc) {
+            None => {
+                self.forget_stop(inc);
+                Ok(())
+            }
+            Some(seen) => Err(format!("{why}: {seen}")),
+        }
+    }
+
+    /// What in the provider's views keeps `inc` from being proven gone. It is gone when it is listed as ended, or
+    /// when the name is listed with no incarnation at all. A name that lists another one and not `inc` proves
+    /// nothing. Neither does an empty answer: the provider keeps every service it was given and lists only the
+    /// asking principal's, so it means another principal's token or a lost journal.
+    fn not_proven_gone(&self, vs: &[ServiceView], inc: &IncarnationId) -> Option<String> {
+        match vs.iter().find(|v| v.incarnation.as_ref() == Some(inc)) {
+            Some(v) if Self::dead(v.lifecycle) => None,
+            Some(v) => Some(format!(
+                "the provider still reports {inc} {:?}",
+                v.lifecycle
+            )),
+            None if vs.is_empty() && !self.defeat_is(5) => {
+                Some("the provider lists nothing under the name".into())
+            }
+            None => vs
+                .iter()
+                .find_map(|v| v.incarnation.as_ref())
+                .map(|held| format!("the provider lists {held} under the name and not {inc}")),
+        }
     }
 
     fn forget_stop(&self, inc: &IncarnationId) {
@@ -626,7 +678,9 @@ impl NativeLauncher {
         }
     }
 
-    /// Submit and wait for a terminal answer within `op_wait`. A pending answer that does not settle is unknown.
+    /// Submit and wait for a terminal answer within `op_wait`. A pending answer that does not settle, or cannot be
+    /// read back, is unknown: the provider accepted the request, so a failed query never says it did not apply. An
+    /// error is the submit's own.
     fn run(&self, env: &Envelope) -> Result<OperationState, BackendError> {
         let caps = self.backend.capabilities()?;
         caps.admit(env).map_err(BackendError::Refused)?;
@@ -640,7 +694,14 @@ impl NativeLauncher {
                 });
             }
             std::thread::sleep(Duration::from_millis(10));
-            state = self.backend.operation(&env.session, &env.request)?.state;
+            state = match self.backend.operation(&env.session, &env.request) {
+                Ok(op) => op.state,
+                Err(e) => {
+                    return Ok(OperationState::Unknown {
+                        reason: format!("the pending operation could not be read back: {e}"),
+                    })
+                }
+            };
         }
         Ok(state)
     }
@@ -817,14 +878,21 @@ impl NativeLauncher {
         match self.run(&env) {
             Ok(OperationState::Succeeded { .. }) => {}
             Ok(OperationState::Failed { reason }) => {
-                self.stop_failed(inc);
+                self.stop_spent(inc, false);
                 return Err(format!("stop refused: {reason}"));
             }
             Ok(OperationState::Unknown { reason }) => {
-                return Err(format!("stop outcome unknown: {reason}"))
+                return self.stop_unknown(scope, inc, &reason)
             }
-            Ok(OperationState::Pending) => return Err("stop still pending".into()),
-            Err(e) => return Err(e.to_string()),
+            // `run` waits a pending answer out and returns it as unknown.
+            Ok(OperationState::Pending) => {
+                return self.stop_unknown(scope, inc, "the operation is still pending")
+            }
+            Err(e) => match unknown_or_failed(e) {
+                LaunchError::Unknown(why) => return self.stop_unknown(scope, inc, &why),
+                // Never written, or refused before any effect: the same ID is safe to send again.
+                LaunchError::Failed(why) => return Err(why),
+            },
         }
         // Trust the provider's observation of the exact incarnation, not the operation alone.
         let deadline = Instant::now() + self.cfg.op_wait;
@@ -1122,6 +1190,11 @@ impl Launcher for NativeLauncher {
         let replica = self.bound_replica(incarnation)?;
         let scope = self.scope_of(&replica)?;
         let vs = self.views(&scope).map_err(|e| e.to_string())?;
+        // Defeat: an empty answer is taken as a stopped incarnation.
+        if vs.is_empty() && self.defeat_is(5) {
+            self.forget_stop(incarnation);
+            return self.revoke(&replica, incarnation);
+        }
         // The bound incarnation's own view when the provider lists it, else the live one the name holds.
         let seen = vs
             .iter()
@@ -1159,6 +1232,14 @@ impl Launcher for NativeLauncher {
         }
         Ok(())
     }
+
+    fn stop_unanswered(&self, incarnation: &IncarnationId) -> bool {
+        self.stop_tries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(incarnation.as_str())
+            .is_some_and(|t| t.unanswered)
+    }
 }
 
 /// The scheduler owns its launcher by value. A shared handle lets the wiring also call
@@ -1175,5 +1256,8 @@ impl Launcher for Arc<NativeLauncher> {
     }
     fn stop(&self, incarnation: &IncarnationId) -> Result<(), String> {
         (**self).stop(incarnation)
+    }
+    fn stop_unanswered(&self, incarnation: &IncarnationId) -> bool {
+        (**self).stop_unanswered(incarnation)
     }
 }

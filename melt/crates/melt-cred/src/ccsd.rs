@@ -44,6 +44,10 @@ pub use ccsd_protocol::{
     KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN, SIGN_DOMAIN, TYPED_SIGN_DOMAIN, VERSION,
 };
 
+/// What a refused `SessionRenew` means (ccsd ADR 0035, item 11). Every loop that renews a session reads the refusal
+/// code through it.
+pub use ccsd_protocol::renewal::{judge as judge_renewal, RenewRefusal};
+
 /// Why the daemon refused a request. It is CCSD's own error code. A code outside CCSD's registry fails
 /// to decode, so it arrives as [`CcsdError::Protocol`].
 pub use ccsd_protocol::ErrorCode as Refusal;
@@ -458,8 +462,9 @@ impl CcsdClient {
     /// Renew a session this UID owns (wire type 44). `incarnation_id`, `service_id` and `digest` are the ones the
     /// session was bound with, and `observed_at` is the caller's clock in Unix seconds. CCSD refuses a renewal that
     /// comes less than 20 seconds after the last one (refusal 8, or 9 when the window would not grow), and refuses a
-    /// session it does not know, such as one bound before a core restart (refusal 12). Returns the new expiry.
-    /// `melt deploy`'s broker supervisor sends it (feature `melt-deploy-pg-broker-session-renewal`).
+    /// session it does not know, such as one an unclean restart closed (refusal 12). [`judge_renewal`] says what each
+    /// refusal means. Returns the new expiry. `melt deploy`'s broker supervisor sends it (feature
+    /// `melt-deploy-pg-broker-session-renewal`).
     pub fn session_renew(
         &mut self,
         session: [u8; 16],

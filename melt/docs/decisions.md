@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-03: carbonext staging and development hosts run on one account, with the full risk accepted
+
+Status: owner decisions of 1 and 3 December 2026, for feature `ccsd-hand-bound-db-session-renewal`. The rules and the limits are in [design/deploy.md](design/deploy.md), "Operator order for a new host", "The one-account model".
+Choice:
+- On carbonext staging and on development hosts, one Unix account runs CCSD, its brokers, `melt deploy` and the workloads.
+- The owner accepts that a taken-over workload there could control CCSD's policy, replace its secrets, bind sessions, get released secrets and read the vault files with their key. A taken-over workload asking for a database password is part of that.
+- Production must not use this model.
+- Separate accounts need a feature of their own.
+Alternatives: separate accounts for CCSD's administrator, the brokers and the workloads (not taken now: no melt tier runs the scaffold's database deploy with a workload under another user); holding the feature until separate accounts exist (refused: a hand-bound session then ends after 60 seconds and the documented setup fails).
+
 ## 2026-11-30: a melt-flow step loads its key before it logs the sending record
 
 Status: engineering choice inside the strategy, for feature `melt-flow-no-spend-when-key-refused`. It changes no direction. The design is [design/flow.md](design/flow.md), "A request that was never sent".

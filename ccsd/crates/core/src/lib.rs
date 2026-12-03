@@ -101,6 +101,7 @@ pub mod runtime;
 pub mod seal;
 pub mod seal_client;
 pub mod seal_wire;
+pub mod session_keep;
 pub mod shipper;
 pub mod signing_key_client;
 pub mod signing_keys;

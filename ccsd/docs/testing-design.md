@@ -517,6 +517,7 @@ One run, 30 November 2026, 06:17 to 06:24 UTC. The 1-minute load went from 3 to 
 - Still holds: on expiry `ccsd-ctl` exits non-zero and names it (`sent no reply`, or `<command>: Transport`), prints no result, and the operator reads core's status to learn the outcome. No authority, check or lifetime in core depends on this wait.
 - Cost: `ccsd-ctl vault import` and `signing-key import` hold the value in their own memory for up to 60 s instead of 10 s.
 - Unchanged: the brokers' and the other processes' calls to core keep their own waits, and `ccsd-approver` keeps 10 s.
+- `ccsd-ctl session keep` (feature `ccsd-hand-bound-db-session-renewal`) waits the 60 s for its bind. Its renewal waits 5 s and is asked again, so a core that does not answer cannot hold the command past the session's window with its broker listening. Evidence for the bind: `a_slow_bind_is_waited_for_and_binds_once` (`tests/session_keep_process.rs`), which failed with the renewal's wait on the bind. No test hangs a renewal.
 - Evidence: `tests/ctl_core_timeout_process.rs`.
 
 **2. The seal client waits 30 s for a reply that follows a disk write, was 5 s. A reply from memory keeps 5 s** (`DURABLE_TIMEOUT` and `IO_TIMEOUT` in `operator_seal.rs`).
@@ -601,4 +602,4 @@ Outside the tests that let a bound expire on purpose, the longest `ccsd-ctl` exc
 
 The timing log has four `ccsd-ctl` exchanges refused at 10 s and one seal reply after a write refused at 5 s. With the new bounds, the three runs above had no refusal at 60 s or 30 s outside the tests that let a bound expire on purpose.
 
-**Left for later work, none changed here.** The 5 s liveness bound refuses a session bind when core answers late. The registration `seal migrate` makes on a live vault is still refused past 5 s. The broker's 10 s call timeout still cuts a connection when a stall holds core's answer longer. `ccsd` handles no `SIGTERM` between its `listening on` line and its signal handlers.
+**Left for later work, none changed here.** The 5 s liveness bound refuses a session bind when core answers late. The registration `seal migrate` makes on a live vault is still refused past 5 s. The broker's 10 s call timeout still cuts a connection when a stall holds core's answer longer. `ccsd` handled no `SIGTERM` between its `listening on` line and its signal handlers. Feature `ccsd-signal-handlers-before-socket` closed that gap on 3 December 2026: the handlers are installed before the store is opened (`tests/startup_stop_process.rs`, [architecture](architecture.md), "Restart").
