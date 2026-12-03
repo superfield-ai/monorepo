@@ -175,7 +175,9 @@
 //! writes the store's clean-shutdown marker. A refused clean stop exits with
 //! status 1, names the refusal and keeps the pending signing refusal counts for
 //! the next start (ADR 0010, ADR 0040). A store left unclean starts in
-//! `ReconcileRequired` next time, and a responder must confirm it.
+//! `ReconcileRequired` next time, and a responder must confirm it. Both signals
+//! are handled from before the store is opened or the socket bound. A stop
+//! during startup is logged with its phase and ends the same clean way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -201,6 +203,8 @@ mod args;
 use args::*;
 #[path = "ccsd/start.rs"]
 mod start;
+#[path = "ccsd/stop.rs"]
+mod stop;
 #[cfg(test)]
 use start::fill_brokers;
 

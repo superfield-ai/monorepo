@@ -644,8 +644,7 @@ fn no_file_log_argument_or_environment_holds_a_private_key() {
     let d = site.start();
     images.push(process_image(d.child.id()));
     assert!(!holds(images.last().unwrap(), &secret));
-    // A connect succeeds from the bind on, before `ccsd` handles SIGTERM, and
-    // an early SIGTERM kills it. A served reply means it handles the signal.
+    // The restarted daemon answers with the key it loaded.
     d.public("made", &site.path("restarted.pem"));
     // The kill left the store unclean.
     d.stop_unreconciled();
