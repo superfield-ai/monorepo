@@ -369,10 +369,14 @@ Results are written to `docs/benchmarks/container-runtime-comparison.json`.
 
 ## 9. Doctor
 
+`doctor` is not in the shipped binary yet: it is behind the `redesign-pending`
+feature (section 13). On a shipped binary, check the grant with
+`fastenv probe` (exit 0 = the grant is in place).
+
 `fastenv doctor` checks whether the host satisfies every prerequisite before
-any `run`, `start`, or `build` command is attempted. It is the first command a
-new operator should run. The user needs no admin step, but the host needs one:
-the fastenv host grant (OD-5, prd.md section 0.1, RL-7). `doctor` runs the
+any `run`, `start`, or `build` command is attempted. It is designed to be the
+first command a new operator runs. The user needs no admin step, but the host
+needs one: the fastenv host grant (OD-5, prd.md section 0.1, RL-7). `doctor` runs the
 same grant probe as `fastenv probe` and reports it; on a host without the
 grant `doctor` prints the missing-grant refusal
 ([redesign-architecture.md](redesign-architecture.md) section 3). No required
