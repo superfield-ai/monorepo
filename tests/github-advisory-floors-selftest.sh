@@ -73,6 +73,14 @@ expect pass "alerts at or below their floor pass" "3 open Rust alerts each have 
 { cat "$work/covered"; alert rust rustls GHSA-d 0.23.46; } >"$work/nofloor"
 expect fail "a crate with no floor is refused by name" "rustls (GHSA-d) has no floor at or above 0.23.46" "$work/nofloor"
 
+# An alert wave: GitHub's alerts run to several KiB each, more together than one environment string holds (128 KiB).
+pad=$(printf '%5000s' '' | tr ' ' x)
+for n in $(seq 1 40); do
+  line=$(alert rust zip "GHSA-w$n" 9.0.5)
+  printf '%s,"description":"%s"}\n' "${line%\}}" "$pad"
+done >"$work/wave"
+expect pass "a list over 128 KiB is read whole" "40 open Rust alerts each have a floor" "$work/wave"
+
 alert rust zip GHSA-e 9.0.6 >"$work/low"
 expect fail "a floor below the patched version is refused" "zip (GHSA-e) has no floor at or above 9.0.6" "$work/low"
 

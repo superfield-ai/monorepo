@@ -15,15 +15,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if ! alerts=$(gh api --paginate 'repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=100' --jq '.[]'); then
-  echo "FAIL  GitHub advisory floors: gh api could not list the open dependency alerts" >&2
-  exit 1
-fi
-
-GITHUB_ALERTS="$alerts" python3 - <<'PY'
+# python runs gh and reads its output: an alert wave is larger than one argument or environment string may be.
+exec python3 - <<'PY'
 import importlib.util
 import json
-import os
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -38,9 +34,18 @@ def fail(message):
 
 
 try:
+    listed = subprocess.run(
+        ["gh", "api", "--paginate", "repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=100", "--jq", ".[]"],
+        stdout=subprocess.PIPE, text=True)
+except OSError as err:
+    fail(f"gh api could not list the open dependency alerts: {err}")
+if listed.returncode != 0:
+    fail("gh api could not list the open dependency alerts")
+
+try:
     with open(gate.FLOORS_FILE, encoding="utf-8") as fh:
         floors = gate.load_floors(fh.read())
-    alerts = [json.loads(line) for line in os.environ["GITHUB_ALERTS"].splitlines() if line.strip()]
+    alerts = [json.loads(line) for line in listed.stdout.split("\n") if line.strip()]
     failures, checked, other = [], 0, 0
     for alert in alerts:
         package = alert["dependency"]["package"]
