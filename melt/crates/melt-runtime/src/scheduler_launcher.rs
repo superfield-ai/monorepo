@@ -14,6 +14,9 @@
 //!   the epoch the replica was reserved under ([`Authority::held_epoch`]). A stale epoch starts nothing. The
 //!   request IDs derive from the session, the replica, the epoch and the step, so a retry after a crash resends
 //!   the same request and the provider returns the stored operation.
+//! - The provider ends a session 24 hours after it opened, so the launcher opens a new one before the current one
+//!   is [`SESSION_MAX_AGE`] old (feature `melt-scheduler-session-renewal-and-socket-timeout`). Only this session
+//!   rotates: the controller lease keeps its own.
 //! - One replica is one provider service, named from the replica ID ([`service_for`]). The reservation, not the
 //!   name, is the authority. A process under that name that the authority does not bind is an orphan:
 //!   [`NativeLauncher::reconcile_orphans`] adopts it (by incarnation, through `lookup`), stops it by its exact
@@ -46,6 +49,7 @@ use fastenv::backend::{
     OperationState, RequestId, Scope, ServiceId, ServiceSpec, ServiceView, SessionId,
     PROTOCOL_VERSION,
 };
+use fastenv::journal::{Clock, SystemClock};
 use fastenv::reservations::{Replica, ReplicaState, Reservations};
 use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, Mutex};
@@ -255,6 +259,16 @@ pub enum LauncherDefeat {
     ReadEmptyAsGone,
 }
 
+/// No provider mutation is started under a session this old. The provider ends it at 24 hours
+/// ([`fastenv::backend::SESSION_RETRY_WINDOW`]).
+pub const SESSION_MAX_AGE: Duration = Duration::from_secs(23 * 60 * 60);
+
+/// The provider session new mutations are sent under.
+struct ProviderSession {
+    id: SessionId,
+    opened_ms: u64,
+}
+
 /// The stops asked for one incarnation that has not been seen to stop.
 #[derive(Default)]
 struct StopTry {
@@ -319,6 +333,10 @@ pub struct NativeLauncher {
     /// The stops in flight or failed, by incarnation.
     stop_tries: Mutex<std::collections::HashMap<String, StopTry>>,
     stop_retry_every: Mutex<Duration>,
+    session: Mutex<ProviderSession>,
+    session_clock: Arc<dyn Clock>,
+    /// What [`NativeLauncher::take_session_lines`] hands the caller to print.
+    session_lines: Mutex<Vec<String>>,
     #[cfg(any(test, debug_assertions))]
     defeat: Mutex<LauncherDefeat>,
 }
@@ -379,10 +397,18 @@ impl NativeLauncher {
                 "template incarnation_env {other} is refused: the launcher owns it and always asks for {ENV_INCARNATION_ID}"
             ));
         }
+        let session_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let session = Mutex::new(ProviderSession {
+            id: cfg.session.clone(),
+            opened_ms: session_clock.now_ms(),
+        });
         Ok(NativeLauncher {
             backend,
             authority,
             cfg,
+            session,
+            session_clock,
+            session_lines: Mutex::new(Vec::new()),
             credentials: None,
             initial: None,
             initial_outcomes: Mutex::new(std::collections::HashMap::new()),
@@ -392,6 +418,62 @@ impl NativeLauncher {
             #[cfg(any(test, debug_assertions))]
             defeat: Mutex::new(LauncherDefeat::None),
         })
+    }
+
+    /// The clock the age of the provider session is read from, in place of the system clock. The session counts as
+    /// opened now.
+    pub fn with_session_clock(mut self, clock: Arc<dyn Clock>) -> NativeLauncher {
+        self.session
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .opened_ms = clock.now_ms();
+        self.session_clock = clock;
+        self
+    }
+
+    /// The session a mutation starting now is sent under: a new one once the current one is [`SESSION_MAX_AGE`] old.
+    fn session(&self) -> SessionId {
+        let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let age = self.session_clock.now_ms().saturating_sub(s.opened_ms);
+        if u128::from(age) >= SESSION_MAX_AGE.as_millis() {
+            self.rotate(&mut s);
+        }
+        s.id.clone()
+    }
+
+    /// The provider refused `old` as expired: open a new session at once, whatever the age of this one.
+    fn replace_expired(&self, old: &SessionId) {
+        let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        if s.id == *old {
+            self.rotate(&mut s);
+        }
+        self.session_lines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(format!("scheduler: session {old} expired, opened {}", s.id));
+    }
+
+    /// Open a new session. The provider records it at its first mutation. The connection is renewed too, because the
+    /// wire client refuses a mutation on a connection older than the provider's window.
+    fn rotate(&self, s: &mut ProviderSession) {
+        let now = self.session_clock.now_ms();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = Sha256::digest(format!(
+            "melt-sched-session:{}:{now}:{nanos}:{}",
+            s.id,
+            std::process::id()
+        ));
+        s.id = SessionId::parse(&uuid_from(&d)).expect("a formatted uuid parses");
+        s.opened_ms = now;
+        self.backend.renew_connection();
+    }
+
+    /// The lines about the provider session since the last call, for the caller to print.
+    pub fn take_session_lines(&self) -> Vec<String> {
+        std::mem::take(&mut self.session_lines.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Start every replica with a credential from `credentials`. A template that sets a name it owns is refused.
@@ -524,6 +606,12 @@ impl NativeLauncher {
         false
     }
 
+    /// The provider this launcher calls (tests).
+    #[cfg(any(test, debug_assertions))]
+    pub fn backend(&self) -> Arc<dyn Backend> {
+        Arc::clone(&self.backend)
+    }
+
     /// The configuration, for building a variant (tests and wiring).
     pub fn cfg_clone(&self) -> NativeLauncherConfig {
         self.cfg.clone()
@@ -561,6 +649,7 @@ impl NativeLauncher {
     /// one: at once for the first [`STOP_TRIES`] attempts, then one every `stop_retry_every`, so a stop that never
     /// succeeds does not grow the provider's journal on every pass. In between, the last ID is repeated, which
     /// reads that operation. A request that was never written, or was refused before any effect, keeps its ID.
+    /// The ID also derives from the provider session, so after a rotation the same step is a new request.
     fn stop_step(&self, inc: &IncarnationId) -> String {
         let mut tries = self.stop_tries.lock().unwrap_or_else(|p| p.into_inner());
         let t = tries.entry(inc.to_string()).or_default();
@@ -647,17 +736,18 @@ impl NativeLauncher {
             .unwrap_or_else(|p| p.into_inner()) = every;
     }
 
-    fn request(&self, replica: &Replica, step: &str) -> RequestId {
+    fn request(&self, session: &SessionId, replica: &Replica, step: &str) -> RequestId {
         let d = Sha256::digest(
             format!(
-                "melt-sched-launch:{}:{}:{}:{step}",
-                self.cfg.session, replica.id, replica.epoch
+                "melt-sched-launch:{session}:{}:{}:{step}",
+                replica.id, replica.epoch
             )
             .as_bytes(),
         );
         RequestId::parse(&uuid_from(&d)).expect("a formatted uuid parses")
     }
 
+    /// One request of `replica` under the current provider session.
     fn envelope(
         &self,
         replica: &Replica,
@@ -667,14 +757,46 @@ impl NativeLauncher {
         incarnation: Option<IncarnationId>,
         body: Mutation,
     ) -> Envelope {
+        let session = self.session();
         Envelope {
             protocol: PROTOCOL_VERSION,
-            session: self.cfg.session.clone(),
-            request: self.request(replica, step),
+            request: self.request(&session, replica, step),
+            session,
             scope: scope.clone(),
             expected_generation: generation,
             incarnation,
             body,
+        }
+    }
+
+    /// [`NativeLauncher::run`] one step of `replica` under the current session. A refusal of that session as expired
+    /// had no effect: the step is asked once more under a new session, so under a new request ID.
+    fn run_step(
+        &self,
+        replica: &Replica,
+        scope: &Scope,
+        step: &str,
+        generation: Option<Generation>,
+        incarnation: Option<IncarnationId>,
+        body: Mutation,
+    ) -> Result<OperationState, BackendError> {
+        let envelope = || {
+            self.envelope(
+                replica,
+                scope,
+                step,
+                generation,
+                incarnation.clone(),
+                body.clone(),
+            )
+        };
+        let env = envelope();
+        match self.run(&env) {
+            Err(e) if session_expired(&e) => {
+                self.replace_expired(&env.session);
+                self.run(&envelope())
+            }
+            other => other,
         }
     }
 
@@ -865,7 +987,7 @@ impl NativeLauncher {
             .into_iter()
             .find(|v| v.incarnation.as_ref() == Some(inc))
             .and_then(|v| v.generation);
-        let env = self.envelope(
+        match self.run_step(
             replica,
             scope,
             &self.stop_step(inc),
@@ -874,8 +996,7 @@ impl NativeLauncher {
             Mutation::Stop {
                 grace_secs: self.cfg.stop_grace_secs,
             },
-        );
-        match self.run(&env) {
+        ) {
             Ok(OperationState::Succeeded { .. }) => {}
             Ok(OperationState::Failed { reason }) => {
                 self.stop_spent(inc, false);
@@ -921,6 +1042,16 @@ impl NativeLauncher {
                 Err(e) => return Err(e.to_string()),
             }
         }
+    }
+}
+
+/// The provider's refusal of an expired session, or the wire client's own for a connection past its window. Both
+/// come before any effect.
+fn session_expired(e: &BackendError) -> bool {
+    match e {
+        BackendError::SessionExpired => true,
+        BackendError::Refused(r) => r.field == "session" && r.reason == "session-expired",
+        _ => false,
     }
 }
 
@@ -995,15 +1126,14 @@ impl Launcher for NativeLauncher {
         // 1. Create the service, unless a prior attempt already did.
         let mut generation = existing.as_ref().and_then(|v| v.generation);
         if existing.is_none() {
-            let env = self.envelope(
+            match self.run_step(
                 replica,
                 &scope,
                 "create",
                 None,
                 None,
                 Mutation::Create { spec },
-            );
-            match self.run(&env) {
+            ) {
                 Ok(OperationState::Succeeded { result }) => {
                     generation = result
                         .get("generation")
@@ -1030,8 +1160,7 @@ impl Launcher for NativeLauncher {
             Some(launch_env) => Mutation::PrepareLaunch { launch_env },
             None => Mutation::Prepare,
         };
-        let env = self.envelope(replica, &scope, "prepare", generation, None, body);
-        let inc = match self.run(&env) {
+        let inc = match self.run_step(replica, &scope, "prepare", generation, None, body) {
             Ok(OperationState::Succeeded { result }) => result
                 .get("incarnation")
                 .and_then(|v| v.as_str())
@@ -1055,7 +1184,7 @@ impl Launcher for NativeLauncher {
         // removed and never activated, so no replica runs without its credential.
         if let Some(c) = &self.credentials {
             if let Err(e) = c.enroll(replica, &inc) {
-                let rm = self.envelope(
+                let _ = self.run_step(
                     replica,
                     &scope,
                     "remove",
@@ -1063,7 +1192,6 @@ impl Launcher for NativeLauncher {
                     Some(inc.clone()),
                     Mutation::Remove,
                 );
-                let _ = self.run(&rm);
                 let _ = c.revoke(replica, &inc);
                 return Err(LaunchError::Failed(format!(
                     "credential for {inc} was not enrolled, so it was not activated: {e}"
@@ -1072,19 +1200,18 @@ impl Launcher for NativeLauncher {
         }
 
         // 4. Activate that exact incarnation.
-        let env = self.envelope(
+        match self.run_step(
             replica,
             &scope,
             "activate",
             generation,
             Some(inc.clone()),
             Mutation::Activate,
-        );
-        match self.run(&env) {
+        ) {
             Ok(OperationState::Succeeded { .. }) => Ok(inc),
             Ok(OperationState::Failed { reason }) => {
                 // Prepared but not running: remove that exact incarnation, best effort.
-                let rm = self.envelope(
+                let _ = self.run_step(
                     replica,
                     &scope,
                     "remove",
@@ -1092,7 +1219,6 @@ impl Launcher for NativeLauncher {
                     Some(inc.clone()),
                     Mutation::Remove,
                 );
-                let _ = self.run(&rm);
                 let revoked = match self.revoke(replica, &inc) {
                     Ok(()) => String::new(),
                     Err(e) => format!("; {e}"),

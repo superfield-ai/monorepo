@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use fastenv::backend::{
     Backend, Credentials, DeploymentId, Envelope, FileMount, HealthState, ImageIds,
-    ImageRef as WireImage, IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadinessProbe,
-    RequestId, Scope, ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport, VolumeMount,
-    WireBackend, PROTOCOL_VERSION,
+    ImageRef as WireImage, IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadTimeouts,
+    ReadinessProbe, RequestId, Scope, ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport,
+    VolumeMount, WireBackend, PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
@@ -1588,6 +1588,15 @@ pub fn run_scaled(
 /// The provider client of `melt deploy`, `melt deploy scheduler` and the backup worker. It reads the
 /// token file again when a call is refused `grant-expired` ([`RereadBackend`]).
 pub(crate) fn connect(spec: &Spec) -> Result<RereadBackend, String> {
+    connect_with(spec, None)
+}
+
+/// [`connect`] that gives up on a reply after `timeouts`, as `melt deploy scheduler` does. `None` waits until the
+/// server answers or closes.
+pub(crate) fn connect_with(
+    spec: &Spec,
+    timeouts: Option<ReadTimeouts>,
+) -> Result<RereadBackend, String> {
     let c = spec
         .fastenv
         .clone()
@@ -1601,6 +1610,10 @@ pub(crate) fn connect(spec: &Spec) -> Result<RereadBackend, String> {
                 c.socket.display()
             )
         })?;
+        let t = match timeouts {
+            Some(timeouts) => t.with_read_timeouts(timeouts),
+            None => t,
+        };
         WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
             .map_err(|e| format!("the fastenv service refused the connection: {e}"))
     })

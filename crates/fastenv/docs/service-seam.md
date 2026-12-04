@@ -218,6 +218,17 @@ unknown fields are refused by name.
 | Job token            | Job-scoped signed token. The only grant form (owner decision of 25 October 2026, chapter 9)              |
 | Queue task and claim | Separate identifiers owned by `melt-queue`. They never stand in for a service or incarnation identity    |
 
+### The client's reply timeout
+
+`backend::UnixTransport` waits for a reply until the server answers or closes, unless it is given `ReadTimeouts`
+(`with_read_timeouts`). With them, each exchange has a deadline for the whole reply line: one wait for `prepare`, a
+stop's grace (capped at 600 s) plus a margin for `stop`, and one wait for every other call. An exchange that wrote its
+line and has no whole reply by then fails with `sent: true` and `no reply within <n> s`, so a mutation is `unknown`.
+The transport is then dead: every later exchange fails as not sent until a new connection is dialled, so a late reply
+is never read as the answer to another request. Only `melt deploy scheduler` sets the timeouts. Its `prepare` wait is
+630 s. An operator `images.max_secs` above 600 can therefore read as `unknown` while the server still prepares.
+Streams (`events`, `logs`) keep their own deadlines. Tests: `tests/unix_transport_timeout.rs`.
+
 ### Operation states
 
 An operation reports exactly one of `pending`, `succeeded`, `failed` or
@@ -362,7 +373,11 @@ Journal rules:
 - `begin` journals intent before any effect and returns `Fresh` once. A repeat
   of the request returns the stored operation. A changed body, a request ID of
   another session, a session of another principal, a closed session, an
-  expired session (24 hours from open), and an unseen session are refused.
+  expired session (24 hours from open), and an unseen session are refused. A
+  client that outlives the window opens a new session before then, as
+  `melt deploy scheduler` does (`melt/docs/design/scheduler.md`, "The provider
+  session and reply timeouts"). An operation is read by principal and request
+  ID, so a request of an earlier session stays readable.
   Terminal results are dropped by `prune` after the retry window. Unknown and
   pending operations are kept.
 - `complete` journals the result, and the lifecycle move that goes with it, in
