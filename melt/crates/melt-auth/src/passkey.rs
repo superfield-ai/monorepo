@@ -191,8 +191,8 @@ pub struct PasskeyConfig {
     /// `http://localhost` or `http://localhost:<port>`, and only when `rp_id` is exactly `localhost`. `<port>` is
     /// a decimal number from 1 to 65535 with no leading zero. Nothing may follow it, not even a `/`. Every other
     /// `http://` origin is refused. A ceremony compares the client data origin with the configured origin byte for
-    /// byte (an `https://` origin loses a trailing `/` first). A browser leaves the default port out, so write port
-    /// 80 as `http://localhost`.
+    /// byte (an `https://` origin loses its trailing slashes first). A browser leaves the default port out, so write
+    /// port 80 as `http://localhost`.
     pub origin: String,
 }
 

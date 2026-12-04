@@ -160,6 +160,46 @@ fn the_scan_catches_planted_host_references_and_not_a_health_probe() {
     );
 }
 
+/// The ways the passkey origin tests spell a web origin on `localhost`, or a near miss of one. None reaches a database.
+const WEB_ORIGINS: [&str; 7] = [
+    "http://localhost:",
+    "https://localhost:",
+    "ws://localhost:",
+    "HTTP://localhost:",
+    "http:/localhost:",
+    "http:localhost:",
+    "\"localhost:8094\"",
+];
+
+/// `line` with every spelling in `WEB_ORIGINS` taken out. The scan reads this, for the `localhost:` entry alone, in the
+/// passkey tests alone.
+fn without_web_origins(line: &str) -> String {
+    WEB_ORIGINS
+        .iter()
+        .fold(line.to_string(), |l, origin| l.replace(origin, ""))
+}
+
+/// Taking the web origins out hides no other `localhost:` reference.
+#[test]
+fn taking_web_origins_out_keeps_a_database_reference() {
+    for planted in [
+        r#"let url = "postgresql://localhost:6432/app";"#,
+        r#"let h = "localhost:6432";"#,
+        r#"let h = format!("localhost:{port}");"#,
+        r#"let o = ("http://localhost:8094", "localhost:6432");"#,
+    ] {
+        assert!(
+            banned_in(&without_web_origins(planted)).contains(&"localhost:"),
+            "the scan missed: {planted}"
+        );
+    }
+    assert!(
+        banned_in(&without_web_origins(r#"let o = "http://localhost:5432";"#))
+            .contains(&HOST_PG_PORT)
+    );
+    assert!(banned_in(&without_web_origins(r#"    "http://localhost:8094","#)).is_empty());
+}
+
 /// No source file may hard-code a Postgres port, a database URL, or a libpq host variable.
 /// Only `testpg.rs` (which publishes 5432 from inside the container, and hands a client tool the container cluster's
 /// libpq login through `TestDb::client_env`) and this file may. A test that runs `pg_dump` or `psql` against the
@@ -183,15 +223,17 @@ fn no_source_points_at_a_host_postgres() {
         if allowed {
             continue;
         }
-        // The passkey origin tests name `http://localhost:<port>` web origins, which reach no database. Only that one
-        // entry is lifted for that one file. A Postgres port, URL, or libpq variable there is still caught.
-        let names_web_origins = rel.ends_with("melt-auth/tests/passkey.rs");
+        let names_web_origins = rel == "crates/melt-auth/tests/passkey.rs";
         let text = fs::read_to_string(&f).unwrap_or_default();
         for b in BANNED {
-            if names_web_origins && b == "localhost:" {
-                continue;
-            }
-            if text.lines().any(|l| banned_in(l).contains(&b)) {
+            let named = |l: &str| {
+                if names_web_origins && b == "localhost:" {
+                    banned_in(&without_web_origins(l)).contains(&b)
+                } else {
+                    banned_in(l).contains(&b)
+                }
+            };
+            if text.lines().any(named) {
                 offenders.push(format!("{rel}: {b}"));
             }
         }
