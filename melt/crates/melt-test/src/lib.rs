@@ -13,7 +13,8 @@
 //! scan that fails a test when a password's plaintext, hex, or base64 form is in a store, a log, or an error.
 //!
 //! `model` is a model-service double: a local melt-http server that speaks the Messages and Message Batches wire,
-//! records every request byte for byte, and serves recorded batch results. Apps test their melt-inference client
+//! records every request byte for byte, serves recorded batch results, binds a chosen address, and answers
+//! unscripted batch items with a default result. Apps test their melt-inference client
 //! against it over real HTTP.
 //!
 //! `ccsd` (feature `ccsd-broker`, tests only) puts a real CCSD Postgres broker in front of testpg: `BrokeredPg` returns
