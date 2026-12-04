@@ -627,19 +627,21 @@ impl Backend for FixtureProvider {
     fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
         let g = self.g();
         let mut services = Vec::new();
-        if let Some((svc, i)) = g
+        // As the server's journal: a scope that was created and never prepared is `Created` with no incarnation.
+        if let Some(svc) = g
             .svcs
             .get(scope.service_id.as_str())
-            .and_then(|s| s.incs.last().map(|i| (s, i)))
+            .filter(|s| s.spec.is_some() || !s.incs.is_empty())
         {
+            let i = svc.incs.last();
             services.push(ServiceView {
                 root_pid: None,
                 scope: scope.clone(),
                 generation: Generation::new(svc.generation),
-                incarnation: Some(i.id.clone()),
-                lifecycle: i.lifecycle,
-                health: i.health,
-                exit: i.exit,
+                incarnation: i.map(|i| i.id.clone()),
+                lifecycle: i.map_or(Lifecycle::Created, |i| i.lifecycle),
+                health: i.map_or(HealthState::Unobserved, |i| i.health),
+                exit: i.and_then(|i| i.exit),
                 note: None,
                 disk: None,
             });

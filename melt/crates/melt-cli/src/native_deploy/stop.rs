@@ -15,12 +15,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fastenv::backend::{Backend, DeploymentId, Lifecycle, Scope};
+use fastenv::backend::{Backend, DeploymentId, Lifecycle, Scope, ServiceId};
 use fastenv::journal::SystemClock;
 use melt_runtime::native::{Deployer, Options, State};
 use melt_runtime::scheduler_launcher::service_for;
 
-use super::{connect, scale_config, stop_request, wire_configs};
+use super::{
+    backup_worker_left, connect, read_backup_worker_left, scale_config, stop_request, wire_configs,
+    write_backup_worker_left,
+};
 use crate::deploy::{Report, Spec, Step};
 use crate::scheduler_wiring::{
     open_authority, replica_stop_bound, ProviderRecord, SeenIncarnations,
@@ -260,6 +263,48 @@ fn sweep_replicas(
     }
 }
 
+/// The incarnations a backup worker saw alive and did not see end ([`backup_worker_left`]), once no worker runs.
+/// One this stop saw end is dropped from the record. Every other one is named as still running.
+fn unseen_ends(
+    spec: &Spec,
+    backend: &dyn Backend,
+    deployment: &DeploymentId,
+    tool: &str,
+    ended: &[String],
+    out: &mut Outcome,
+) -> Result<(), String> {
+    let recorded = read_backup_worker_left(spec)?;
+    if recorded.is_empty() {
+        return Ok(());
+    }
+    // An incarnation this token's own view names as over.
+    let over = ServiceId::parse(tool).ok().and_then(|service_id| {
+        let scope = Scope {
+            deployment_id: deployment.clone(),
+            service_id,
+        };
+        let snap = backend.snapshot(&scope).ok()?;
+        let view = snap.services.into_iter().find(|v| v.scope == scope)?;
+        matches!(
+            view.lifecycle,
+            Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+        )
+        .then(|| view.incarnation.map(|i| i.to_string()))?
+    });
+    let left: Vec<String> = recorded
+        .into_iter()
+        .filter(|i| !ended.contains(i) && over.as_ref() != Some(i))
+        .collect();
+    write_backup_worker_left(spec, &left)?;
+    for i in left {
+        out.left.push(format!(
+            "{tool}: incarnation {i} is still running, because the backup worker did not observe its end ({}). Start melt deploy backup-worker <spec.yaml> again, which ends it, then run melt deploy stop <spec.yaml> again",
+            backup_worker_left(spec).display()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     /// The debug pause of the drain: a stop on this thread, once it has written the stop request, creates
@@ -330,6 +375,8 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
         }
     };
     let names = names(spec);
+    // Every incarnation this stop saw end.
+    let mut ended: Vec<String> = Vec::new();
     if let Some(backend) = &backend {
         if scheduler.is_some() {
             sweep_replicas(spec, backend, &record, &tier, &mut out);
@@ -337,9 +384,11 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
         for (name, grace) in &names {
             match stop_name(backend.as_ref(), &record, &deployment, &tier, name, *grace) {
                 Ok(stopped) if stopped.is_empty() => {}
-                Ok(stopped) => out
-                    .lines
-                    .push(format!("{name}: stopped {}", stopped.join(", "))),
+                Ok(stopped) => {
+                    out.lines
+                        .push(format!("{name}: stopped {}", stopped.join(", ")));
+                    ended.extend(stopped);
+                }
                 Err(e) => out.left.push(format!("{name}: {e}")),
             }
         }
@@ -354,10 +403,14 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
         Some(_held) => {
             if let (Some(backend), Some(snap)) = (&backend, &spec.snapshot) {
                 let tool = snap.tool_name();
-                if let Err(e) = stop_name(backend.as_ref(), &record, &deployment, &tier, &tool, 10)
-                {
-                    out.left.push(format!("{tool}: {e}"));
+                match stop_name(backend.as_ref(), &record, &deployment, &tier, &tool, 10) {
+                    Ok(stopped) => ended.extend(stopped),
+                    Err(e) => out.left.push(format!("{tool}: {e}")),
                 }
+            }
+            if let (Some(backend), Some(snap)) = (&backend, &spec.snapshot) {
+                let tool = snap.tool_name();
+                unseen_ends(spec, backend.as_ref(), &deployment, &tool, &ended, &mut out)?;
             }
         }
     }

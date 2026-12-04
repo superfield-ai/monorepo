@@ -3038,15 +3038,17 @@ impl Drop for Hold {
 const TELEMETRY_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn open_runtime(spec: &Spec, emit: bool) -> Result<Hold, String> {
-    let rt = Runtime::open(RuntimeConfig {
-        root: spec.root.clone(),
-        cgroup_root: spec.cgroup.clone(),
-    })
-    .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))?;
-    let (Some(t), true) = (&spec.telemetry, emit) else {
-        return Ok(Hold(Some(rt), None));
+    let open = || {
+        Runtime::open(RuntimeConfig {
+            root: spec.root.clone(),
+            cgroup_root: spec.cgroup.clone(),
+        })
+        .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))
     };
-    // The token is read now, so an unreadable file stops the run before any change.
+    let (Some(t), true) = (&spec.telemetry, emit) else {
+        return Ok(Hold(Some(open()?), None));
+    };
+    // The token is read before the runtime is opened, so an unreadable file stops the run before any change.
     let token = fs::read_to_string(&t.token_file).map_err(|e| {
         format!(
             "cannot read the telemetry token {}: {e}",
@@ -3062,7 +3064,7 @@ fn open_runtime(spec: &Spec, emit: bool) -> Result<Hold, String> {
     // what the runtime needs to build a resource, and they are overwritten there.
     let cfg = melt_runtime::TelemetryConfig::new(exporter.clone(), "unknown", "unknown")
         .with_deployment(&spec.release);
-    Ok(Hold(Some(rt.with_telemetry(cfg)), Some(exporter)))
+    Ok(Hold(Some(open()?.with_telemetry(cfg)), Some(exporter)))
 }
 
 pub(crate) fn system_roots() -> Result<Vec<u8>, String> {
@@ -3218,6 +3220,7 @@ fn observe(rt: &Runtime, name: &str) -> Option<Observed> {
     })
 }
 
+#[derive(Debug)]
 pub struct Report {
     /// 0 when the release is running, 1 when it failed and the last release was restored.
     pub code: i32,
@@ -3354,70 +3357,162 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
     out
 }
 
-/// The hold on `<root>/deploy.lock` that keeps a `melt deploy` and a `melt deploy stop` of one runtime root apart
-/// (`docs/design/deploy.md`, "Stopping a deployment"). A deploy holds it shared, a stop alone. It is not the lock of
-/// [`pg_rotation::lock_state`], which a stop leaves free through the drain so a dead broker is still started again.
-/// The descriptor is close-on-exec, and dropping the hold unlocks it.
-struct DeployLock(fs::File);
+/// The hold on `<root>/deploy.lock` that keeps a `melt deploy stop` of one runtime root apart from every command that
+/// starts or changes what it ends (`docs/design/deploy.md`, "Stopping a deployment"). `deploy`, `restore`, `resume`
+/// and `backup` hold it shared, a stop alone. It is not the lock of [`pg_rotation::lock_state`], which a stop leaves
+/// free through the drain so a dead broker is still started again. The descriptor is close-on-exec, and dropping the
+/// hold unlocks it. A hold that created the lock file removes it, and the directories it created for it, when the
+/// root holds nothing else by then: a command refused before it acted leaves nothing behind.
+struct DeployLock {
+    f: fs::File,
+    root: PathBuf,
+    /// `Some` when this hold created the lock file: the directories it created for it, the deepest first.
+    made: Option<Vec<PathBuf>>,
+}
+
+const DEPLOY_LOCK: &str = "deploy.lock";
+
+/// Whether `f` is still the file at `path`. A hold that removed its own lock file leaves a waiter with a lock on a
+/// file no later command opens.
+fn same_file(f: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (f.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
 
 impl DeployLock {
     fn flock(spec: &Spec, how: libc::c_int) -> Result<Option<DeployLock>, String> {
-        let path = spec.root.join("deploy.lock");
+        let path = spec.root.join(DEPLOY_LOCK);
         let fail = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
-        fs::create_dir_all(&spec.root).map_err(fail)?;
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(fail)?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut made_file = false;
         loop {
-            // SAFETY: flock on a descriptor this function owns.
-            if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
-                return Ok(Some(DeployLock(f)));
+            let missing: Vec<PathBuf> = spec
+                .root
+                .ancestors()
+                .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+                .map(Path::to_path_buf)
+                .filter(|p| !dirs.contains(p))
+                .collect();
+            dirs.extend(missing);
+            fs::create_dir_all(&spec.root).map_err(fail)?;
+            let mut open = fs::OpenOptions::new();
+            open.write(true).truncate(false).mode(0o600);
+            let opened = match open.clone().create_new(true).open(&path) {
+                Ok(f) => {
+                    made_file = true;
+                    Ok(f)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open.create(true).open(&path)
+                }
+                Err(e) => Err(e),
+            };
+            let f = match opened {
+                Ok(f) => f,
+                // Another command removed the root it had created, between the two calls above.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !spec.root.exists() => {
+                    continue
+                }
+                Err(e) => return Err(fail(e)),
+            };
+            loop {
+                // SAFETY: flock on a descriptor this function owns.
+                if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
+                    break;
+                }
+                let e = std::io::Error::last_os_error();
+                match e.kind() {
+                    std::io::ErrorKind::Interrupted => {}
+                    std::io::ErrorKind::WouldBlock => return Ok(None),
+                    _ => return Err(fail(e)),
+                }
             }
-            let e = std::io::Error::last_os_error();
-            match e.kind() {
-                std::io::ErrorKind::Interrupted => {}
-                std::io::ErrorKind::WouldBlock => return Ok(None),
-                _ => return Err(fail(e)),
+            if same_file(&f, &path) {
+                return Ok(Some(DeployLock {
+                    f,
+                    root: spec.root.clone(),
+                    made: made_file.then_some(dirs),
+                }));
             }
         }
     }
 
-    /// A deploy's hold. `None` while a stop runs: the deploy is refused and never waits to start what the stop ended.
-    fn deploying(spec: &Spec) -> Result<Option<DeployLock>, String> {
+    /// The hold of a command a stop excludes. `None` while a stop runs: the command is refused and never waits to
+    /// start or change what the stop ended.
+    fn shared(spec: &Spec) -> Result<Option<DeployLock>, String> {
         Self::flock(spec, libc::LOCK_SH | libc::LOCK_NB)
     }
 
-    /// A stop's hold. It waits for every deploy that runs.
+    /// A stop's hold. It waits for every command that holds the lock.
     fn stopping(spec: &Spec) -> Result<Option<DeployLock>, String> {
         Self::flock(spec, libc::LOCK_EX)
+    }
+
+    /// Remove the lock file this hold created, and its directories, if the root holds nothing else and no other
+    /// command holds the lock.
+    fn remove_unused(&self, dirs: &[PathBuf]) {
+        let path = self.root.join(DEPLOY_LOCK);
+        // SAFETY: flock on the descriptor this value owns.
+        let alone = unsafe { libc::flock(self.f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        let unused = fs::read_dir(&self.root)
+            .is_ok_and(|mut es| es.all(|e| e.is_ok_and(|e| e.file_name() == DEPLOY_LOCK)));
+        if alone && unused && same_file(&self.f, &path) && fs::remove_file(&path).is_ok() {
+            for d in dirs {
+                if fs::remove_dir(d).is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 
 impl Drop for DeployLock {
     fn drop(&mut self) {
+        if let Some(dirs) = &self.made {
+            self.remove_unused(dirs);
+        }
         // SAFETY: flock on the descriptor this value owns.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        unsafe { libc::flock(self.f.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
-/// `melt deploy <spec>`. It is refused, with nothing changed, while a `melt deploy stop` of the runtime root runs.
-pub fn deploy(spec: &Spec) -> Result<Report, String> {
-    let Some(_deploying) = DeployLock::deploying(spec)? else {
+/// The hold of a command a stop excludes, for a test that releases it while a stop waits.
+#[cfg(test)]
+pub(crate) fn hold_for_test(spec: &Spec) -> impl Drop {
+    DeployLock::shared(spec).expect("the lock").expect("free")
+}
+
+/// Run `command` under a shared hold of the runtime root's deploy lock. While a `melt deploy stop` holds it, the
+/// command is refused with exit 2, by name, and nothing is changed.
+fn unless_stopping(
+    spec: &Spec,
+    command: &str,
+    run: impl FnOnce() -> Result<Report, String>,
+) -> Result<Report, String> {
+    let Some(_held) = DeployLock::shared(spec)? else {
         return Ok(Report {
             code: 2,
             lines: vec![
                 format!(
-                    "refused: melt deploy stop is running on this runtime root and holds {}. Run melt deploy again once it has returned",
-                    spec.root.join("deploy.lock").display()
+                    "refused: melt deploy stop is running on this runtime root and holds {}. Run {command} again once it has returned",
+                    spec.root.join(DEPLOY_LOCK).display()
                 ),
                 "nothing was changed".into(),
             ],
         });
     };
+    run()
+}
+
+/// `melt deploy <spec>`. It is refused, with nothing changed, while a `melt deploy stop` of the runtime root runs.
+pub fn deploy(spec: &Spec) -> Result<Report, String> {
+    unless_stopping(spec, "melt deploy", || deploy_held(spec))
+}
+
+fn deploy_held(spec: &Spec) -> Result<Report, String> {
     let owners = pg_rotation::owner_refusals(spec);
     if !owners.is_empty() {
         return Ok(plan::refused(owners));
@@ -3429,15 +3524,25 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     // The broker it starts is the one the workloads' own checks look for, so it runs first. A spec with no
     // `pg_rotation:` is untouched.
     lines.extend(pg_rotation::ensure(spec)?);
-    let hold = open_runtime(spec, true)?;
-    let rt = hold.rt();
-    lines.push(format!("launcher tier: {}", rt.tier()));
-    lines.extend(rt.warning());
-    refuse_bridge_off_root(spec, rt.tier())?;
+    // Every refusal that needs no runtime comes before one is opened, which writes the runtime root.
+    if spec
+        .jobs
+        .iter()
+        .chain(&spec.services)
+        .any(|w| w.network == Network::Bridge)
+    {
+        let tier = Runtime::probe_tier()
+            .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))?;
+        refuse_bridge_off_root(spec, tier)?;
+    }
     let refused = refuse_database_credentials(spec);
     if !refused.is_empty() {
         return Err(format!("{}, so nothing was changed", refused.join("; ")));
     }
+    let hold = open_runtime(spec, true)?;
+    let rt = hold.rt();
+    lines.push(format!("launcher tier: {}", rt.tier()));
+    lines.extend(rt.warning());
     let recorded = read_recorded(spec)?;
 
     for w in spec.jobs.iter().chain(&spec.services) {
@@ -5198,6 +5303,27 @@ mod tests {
             .unwrap_err()
             .contains("usage"));
         assert!(!root.exists(), "nothing on the host was touched");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_legacy_deploy_refused_before_it_acts_leaves_no_runtime_root_or_lock_file() {
+        let dir = scratch("refused-clean");
+        let root = dir.join("fresh/root");
+        let deploy = |name: &str, text: &str| {
+            let p = dir.join(name);
+            fs::write(&p, text.replace("/srv/melt", &root.display().to_string())).unwrap();
+            cli(&[p.display().to_string()])
+        };
+        // A health check through a CCSD broker that does not listen.
+        let broker = snap_text("    network: host\n", "").replace("/run/ccsd/h", "/nonexistent/pg");
+        let r = deploy("broker.yaml", &broker);
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("no CCSD Postgres broker listens")),
+            "{r:?}"
+        );
+        assert!(!dir.join("fresh").exists(), "the refused deploy left {r:?}");
         let _ = fs::remove_dir_all(dir);
     }
 

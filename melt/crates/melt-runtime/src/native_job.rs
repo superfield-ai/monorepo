@@ -977,6 +977,44 @@ impl NativeJobs {
         self.remove_wire(id, &inc)
     }
 
+    /// Remove a job the provider holds with its `create` and no incarnation: the client died between `create` and
+    /// `prepare`. Nothing of it ran, and its name refuses a second `create`. The wire removes only an incarnation,
+    /// so this makes one with `prepare`, which holds the process at its barrier before any image code, then stops
+    /// and removes that exact incarnation. A `prepare` that fails leaves a failed incarnation, which is removed too.
+    /// `Ok(false)` when the provider holds no such job.
+    pub fn remove_unprepared(&self, id: &str) -> Result<bool, JobError> {
+        let Some(v) = self.view_of(id)? else {
+            return Ok(false);
+        };
+        if v.incarnation.is_some() || v.lifecycle != Lifecycle::Created {
+            return Ok(false);
+        }
+        let prepare = self.envelope(
+            id,
+            "prepare-leftover",
+            v.generation,
+            None,
+            Mutation::Prepare,
+        )?;
+        let inc = match self.send(&prepare) {
+            Ok(result) => incarnation_of(&result)?,
+            Err(e) => {
+                let failed = self
+                    .view_of(id)?
+                    .filter(|v| v.lifecycle == Lifecycle::Failed)
+                    .and_then(|v| v.incarnation);
+                let Some(inc) = failed else {
+                    return Err(e);
+                };
+                self.remove_wire(id, &inc)?;
+                return Ok(true);
+            }
+        };
+        self.stop_wire(id, &inc.to_string(), 0)?;
+        self.remove_wire(id, &inc)?;
+        Ok(true)
+    }
+
     fn wire_spec(&self, job: &JobSpec) -> ServiceSpec {
         #[allow(unused_mut)]
         let mut profile = job.profile.clone();

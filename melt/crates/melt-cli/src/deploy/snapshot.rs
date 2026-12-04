@@ -608,9 +608,13 @@ fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// `melt deploy restore <spec> <label>`. Every refusal before the database is touched is an `Err` (exit 2). A
+/// `melt deploy restore <spec> <label>`. It is refused while a `melt deploy stop` runs. Every refusal before the database is touched is an `Err` (exit 2). A
 /// restore that fails once it has started returns exit code 1, and the database is the one it found.
 pub(super) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
+    super::unless_stopping(spec, "melt deploy restore", || restore_held(spec, label))
+}
+
+fn restore_held(spec: &Spec, label: &str) -> Result<Report, String> {
     if spec.provider.is_some() {
         return crate::native_deploy::restore(spec, label);
     }
