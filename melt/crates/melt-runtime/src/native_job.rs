@@ -1376,5 +1376,43 @@ mod tests {
             );
         }
         assert!(!format!("{token:?}").contains("token-"));
+
+        // The failed release is not asked again until the pause has passed.
+        let asked = releases.load(Ordering::SeqCst);
+        for _ in 0..20 {
+            assert!(connect().is_err());
+        }
+        assert_eq!(releases.load(Ordering::SeqCst), asked);
+
+        // A release that brings a token which is already over is followed by another one, after the pause
+        // when it brought the same token again.
+        std::thread::sleep(crate::fastenv_token::RELEASE_PAUSE);
+        *stored.lock().unwrap() = Ok("dead".to_owned());
+        assert!(jobs.observe("web").is_err());
+        for _ in 0..20 {
+            assert!(connect().is_err());
+        }
+        let asked_dead = releases.load(Ordering::SeqCst);
+        assert!(asked_dead <= asked + 3, "{asked} then {asked_dead}");
+        std::thread::sleep(crate::fastenv_token::RELEASE_PAUSE);
+        *stored.lock().unwrap() = Ok("gone".to_owned());
+        jobs.observe("web").unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), asked_dead + 1);
+
+        // A token bound to another process is never released again, and the question about it says so.
+        let timeouts = ReadTimeouts::uniform(std::time::Duration::from_secs(5));
+        assert_eq!(token.refusal(&socket, timeouts), None);
+        *live.lock().unwrap() = "mine".to_owned();
+        *reason.lock().unwrap() = fastenv::socket_grant::TOKEN_AUDIENCE_MISMATCH;
+        let before = releases.load(Ordering::SeqCst);
+        let why = token.refusal(&socket, timeouts).expect("over");
+        assert!(
+            why.contains(fastenv::socket_grant::TOKEN_AUDIENCE_MISMATCH) && why.contains("/p"),
+            "{why}"
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), before);
+        let file = dir.0.join("token");
+        std::fs::write(&file, "gone").unwrap();
+        assert_eq!(TokenSource::File(file).refusal(&socket, timeouts), None);
     }
 }

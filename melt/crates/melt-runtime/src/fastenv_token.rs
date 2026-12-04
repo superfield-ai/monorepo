@@ -6,21 +6,27 @@
 //!
 //! A [`TokenSource`] is a token file or a CCSD static secret. A file is read at every dial, as a renewal
 //! replaces it. A secret is released once and then held in memory: it is released again only after the
-//! provider refused the token held ([`TOKEN_OVER`]). Every clone of one source shares the held token, so
-//! the clients of one process release it once between them. The token is in no error, `Debug` output,
+//! provider refused the token held ([`TOKEN_OVER`]). A release that brought no new token, because it
+//! failed or returned the one held, is not asked again for [`RELEASE_PAUSE`], so a client that keeps
+//! trying adds few records to the credential manager's journal. Every clone of one source shares the held
+//! token, so the clients of one process release it once between them. The token is in no error, `Debug` output,
 //! argument, environment variable or file here.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use fastenv::backend::{BackendError, ReadTimeouts, UnixTransport, WireBackend, PROTOCOL_VERSION};
-use fastenv::socket_grant::{GRANT_EXPIRED, GRANT_REVOKED, NOT_ENROLLED};
+use fastenv::socket_grant::{GRANT_EXPIRED, GRANT_REVOKED, NOT_ENROLLED, TOKEN_AUDIENCE_MISMATCH};
 use zeroize::Zeroizing;
 
 /// The refusals that mean a token itself is over: it lapsed, it was revoked, or the principal's
 /// enrollment was ended.
 pub const TOKEN_OVER: [&str; 3] = [GRANT_EXPIRED, GRANT_REVOKED, NOT_ENROLLED];
+
+/// How long a source waits after a release that brought no new token before it asks again.
+pub const RELEASE_PAUSE: Duration = Duration::from_secs(5);
 
 /// Asks the credential manager for the active token. The error names why, and never a value.
 pub type Release = dyn Fn() -> Result<Zeroizing<String>, String> + Send + Sync;
@@ -49,6 +55,10 @@ struct Held {
     number: u64,
     /// Replaced only by a release that succeeded.
     token: Option<Zeroizing<String>>,
+    /// The provider refused the token held as over.
+    refused: bool,
+    /// When the last release brought no new token, and why if it failed.
+    barren: Option<(Instant, Option<String>)>,
 }
 
 /// One token taken from a source.
@@ -65,9 +75,29 @@ impl CcsdToken {
     }
 
     fn release_into(&self, held: &mut Held) -> Result<Taken, String> {
-        let token = (self.release)()?;
+        if let Some((at, why)) = &held.barren {
+            if at.elapsed() < RELEASE_PAUSE {
+                return match (why, &held.token) {
+                    (None, Some(token)) => Ok(Taken {
+                        token: token.clone(),
+                        number: held.number,
+                        held_before: false,
+                    }),
+                    (why, _) => Err(why.clone().unwrap_or_default()),
+                };
+            }
+        }
+        let token = match (self.release)() {
+            Ok(token) => token,
+            Err(why) => {
+                held.barren = Some((Instant::now(), Some(why.clone())));
+                return Err(why);
+            }
+        };
+        held.barren = (held.token.as_ref() == Some(&token)).then(|| (Instant::now(), None));
         held.number += 1;
         held.token = Some(token.clone());
+        held.refused = false;
         Ok(Taken {
             token,
             number: held.number,
@@ -173,14 +203,14 @@ impl TokenSource {
     }
 
     /// Get the token that follows the refused one, `number`: the file is read again, and a secret is
-    /// released again unless another client of this source has done so since. A release that fails
-    /// leaves the held token as it was.
+    /// released again unless another client of this source has since released one the provider has not
+    /// refused. A release that fails leaves the held token as it was.
     pub(crate) fn renew(&self, number: u64) -> Result<(), String> {
         match self {
             TokenSource::File(_) => Ok(()),
             TokenSource::Ccsd(c) => {
                 let mut held = c.lock();
-                if held.number != number {
+                if held.number != number && !held.refused {
                     return Ok(());
                 }
                 c.release_into(&mut held).map(drop)
@@ -207,7 +237,26 @@ impl TokenSource {
         timeouts: Option<ReadTimeouts>,
     ) -> Result<Dialed, DialError> {
         let taken = self.take().map_err(DialError::Unavailable)?;
-        open(socket, timeouts, &taken)
+        self.open_with(socket, timeouts, &taken)
+    }
+
+    /// Connect with `taken`, and note a refusal that says the token held is over.
+    fn open_with(
+        &self,
+        socket: &Path,
+        timeouts: Option<ReadTimeouts>,
+        taken: &Taken,
+    ) -> Result<Dialed, DialError> {
+        let dialed = open(socket, timeouts, taken);
+        if let (TokenSource::Ccsd(c), Err(DialError::Refused { error, .. })) = (self, &dialed) {
+            if self.is_over(error) {
+                let mut held = c.lock();
+                if held.number == taken.number {
+                    held.refused = true;
+                }
+            }
+        }
+        dialed
     }
 
     /// Connect to the provider at `socket`. A held CCSD token the provider refuses as over is released
@@ -218,7 +267,7 @@ impl TokenSource {
         timeouts: Option<ReadTimeouts>,
     ) -> Result<Dialed, DialError> {
         let taken = self.take().map_err(DialError::Unavailable)?;
-        match open(socket, timeouts, &taken) {
+        match self.open_with(socket, timeouts, &taken) {
             Err(DialError::Refused { error, .. }) if taken.held_before && self.is_over(&error) => {
                 match self.renew(taken.number) {
                     Ok(()) => self.dial_once(socket, timeouts),
@@ -235,12 +284,23 @@ impl TokenSource {
     /// Why the provider says this process's token is over, asked on a new connection: the provider admits
     /// its first line only for a live token. `None` for every other answer, a provider that cannot be
     /// reached included. A CCSD source asks with the held token, so a live one releases nothing.
+    ///
+    /// A CCSD token the provider refuses as another process's is over for this one too: it is bound to
+    /// that process, and it is not released again. A file in that state is left to the next read.
     pub fn refusal(&self, socket: &Path, timeouts: ReadTimeouts) -> Option<String> {
-        match self.dial(socket, Some(timeouts)) {
-            Err(DialError::Refused {
-                error: BackendError::Refused(r),
-                release,
-            }) if TOKEN_OVER.contains(&r.reason.as_str()) => Some(match release {
+        let Err(DialError::Refused {
+            error: BackendError::Refused(r),
+            release,
+        }) = self.dial(socket, Some(timeouts))
+        else {
+            return None;
+        };
+        match self {
+            TokenSource::Ccsd(c) if r.reason == TOKEN_AUDIENCE_MISMATCH => Some(format!(
+                "{}; the token released from {} belongs to another process, so each process needs a path of its own",
+                r.reason, c.path
+            )),
+            _ if TOKEN_OVER.contains(&r.reason.as_str()) => Some(match release {
                 Some(why) => format!("{}; {why}", r.reason),
                 None => r.reason,
             }),
