@@ -50,6 +50,16 @@
 // - `a_refused_renewal_is_logged_and_the_command_runs_on`
 // - `a_renewal_issues_only_to_the_process_enrolled_now`
 // - `defeat_run_renewal_writing_in_place_exposes_a_torn_token`
+//
+// The CCSD destination (feature `fastenv-deploy-token-from-ccsd`), through the shipped command. FIXTURE
+// besides the above: the CCSD socket is a double in this process that speaks `ccsd-protocol` and answers
+// `SecretStore` only. It keeps no store and applies no policy.
+//
+// - `run_enrolled_stores_the_token_in_ccsd_before_the_command_runs`
+// - `run_enrolled_refused_store_never_runs_the_command`
+// - `run_enrolled_renew_stores_each_new_token_in_ccsd`
+// - `a_refused_renewal_store_is_logged_and_the_command_runs_on`
+// - `run_enrolled_takes_exactly_one_token_destination`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -57,12 +67,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastenv::launcher::barrier::conformance::PlainHold;
 use fastenv::launcher::barrier::{host_boot_id, HoldLauncher};
-use fastenv::socket_grant::Grant;
+use fastenv::socket_grant::{Admit, Grant, Peer, PeerProof, StreamPeer};
 use fastenv::watcher_token::{self, EnrollRequest, Record};
 use fastenv::wire_server::{self, fixture};
 use serde_json::{json, Value};
@@ -961,7 +971,7 @@ fn defeat_run_releasing_before_the_token_is_written_the_command_finds_no_token()
             &r.operator,
             WORKER,
             None,
-            &out,
+            &watcher_token::TokenDestination::File(&out),
             &probe_argv(&out, &report),
             |_| {},
             defeat,
@@ -1318,7 +1328,7 @@ fn defeat_run_renewal_writing_in_place_exposes_a_torn_token() {
                     &r.operator,
                     WORKER,
                     Some(3),
-                    &out,
+                    &watcher_token::TokenDestination::File(&out),
                     &["sleep".to_owned(), "3".to_owned()],
                     |_| {},
                     &mut |res| {
@@ -1450,4 +1460,367 @@ fn a_controllers_entry_with_a_replica_family_admits_its_replicas() {
     assert_eq!(v["ok"], json!(true), "{v}");
     let v = snap("worker-r092");
     assert!(text(&v).contains("scope-denied"), "{v}");
+}
+
+// ---- the CCSD destination ----------------------------------------------------------------------
+
+const TOKEN_PATH: &str = "/melt/fastenv/deploy-token";
+/// How long the double holds each store before it records and answers it. A command released before the
+/// reply starts well inside this, so it finds no record.
+const STORE_DELAY: Duration = Duration::from_secs(1);
+
+/// One `SecretStore` the double received.
+#[derive(Clone)]
+struct Stored {
+    owner_uid: u32,
+    path: String,
+    token: String,
+    /// Whether the server's gate admitted the token, presented as the process `run-enrolled` holds,
+    /// while the store was being answered.
+    admitted: bool,
+    after: Duration,
+}
+
+struct CcsdDouble {
+    socket: PathBuf,
+    /// Made when a store is accepted, before its reply. It holds no token.
+    marker: PathBuf,
+    stores: Arc<Mutex<Vec<Stored>>>,
+}
+
+/// The command the `fastenv run-enrolled` on the other end of `stream` holds: that process's one child,
+/// read from `/proc`. The version 1 socket would pin the sender itself, so the double gives the gate the
+/// proof instead.
+struct Held(Peer);
+
+impl PeerProof for Held {
+    fn now(&self) -> std::io::Result<Option<Peer>> {
+        Ok(Some(self.0.clone()))
+    }
+}
+
+fn held_command(stream: &UnixStream) -> Option<Held> {
+    let parent = StreamPeer::of(stream).ok()?.now().ok()??;
+    let children =
+        std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", parent.pid)).ok()?;
+    let pid: u32 = children.split_whitespace().next()?.parse().ok()?;
+    // `None` when the command has already ended.
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid).ok()??;
+    Some(Held(Peer {
+        uid: parent.uid,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    }))
+}
+
+/// A CCSD socket double on `r`'s directory. It accepts the first `accept` stores as versions 1, 2 and so
+/// on, and refuses every later one as CCSD refuses a peer that is not an administrator.
+fn ccsd_double(r: &Rig, accept: usize) -> CcsdDouble {
+    use ccsd_protocol::{read_frame, write_frame, Frame, Message};
+    let socket = r.root.path().join("ccsd.sock");
+    let marker = r.root.path().join("stored");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let stores = Arc::new(Mutex::new(Vec::<Stored>::new()));
+    let (kept, made) = (Arc::clone(&stores), marker.clone());
+    let authority = Arc::clone(r.server.authority());
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let Ok(frame) = read_frame(&mut stream) else {
+                continue;
+            };
+            let Message::SecretStore {
+                owner_uid,
+                path,
+                secret,
+            } = frame.message
+            else {
+                panic!("the double answers SecretStore only");
+            };
+            let token = String::from_utf8(secret.expose().to_vec()).unwrap();
+            std::thread::sleep(STORE_DELAY);
+            let seen = held_command(&stream).is_some_and(|held| {
+                let mut gate = authority.connect(Box::new(held), None);
+                let mut line = operation_query();
+                line["protocol"] = json!(1);
+                line["token"] = json!(token);
+                matches!(gate.admit(&line.to_string()), Admit::Admitted(_))
+            });
+            let n = {
+                let mut g = kept.lock().unwrap();
+                g.push(Stored {
+                    owner_uid,
+                    path,
+                    token,
+                    admitted: seen,
+                    after: started.elapsed(),
+                });
+                g.len()
+            };
+            let message = if n <= accept {
+                std::fs::write(&made, "stored\n").unwrap();
+                Message::VaultVersion { version: n as u64 }
+            } else {
+                Message::RuntimeRefused {
+                    code: 1,
+                    reason: "unauthorized peer: not an administrator".into(),
+                }
+            };
+            let _ = write_frame(
+                &mut stream,
+                &Frame {
+                    request_id: frame.request_id,
+                    message,
+                },
+            );
+        }
+    });
+    CcsdDouble {
+        socket,
+        marker,
+        stores,
+    }
+}
+
+/// The shipped `fastenv run-enrolled --out-ccsd TOKEN_PATH` against the double.
+fn run_enrolled_ccsd(r: &Rig, ccsd: &CcsdDouble, flags: &[&str], argv: &[String]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    c.arg("run-enrolled")
+        .arg("--wire-config")
+        .arg(operator_file(r))
+        .args(["--principal", WORKER])
+        .args(["--out-ccsd", TOKEN_PATH])
+        .arg("--ccsd-socket")
+        .arg(&ccsd.socket)
+        .args(flags)
+        .arg("--")
+        .args(argv)
+        .stdin(Stdio::null());
+    c
+}
+
+/// Every regular file under `dir` that holds `needle`.
+fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let kind = e.file_type().unwrap();
+            if kind.is_dir() {
+                todo.push(e.path());
+            } else if kind.is_file()
+                && contains_bytes(&std::fs::read(e.path()).unwrap_or_default(), needle)
+            {
+                found.push(e.path());
+            }
+        }
+    }
+    found
+}
+
+fn my_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").unwrap().uid()
+}
+
+#[test]
+fn run_enrolled_stores_the_token_in_ccsd_before_the_command_runs() {
+    let r = rig("ccsd", |_| {});
+    let ccsd = ccsd_double(&r, usize::MAX);
+    let report = r.root.path().join("report");
+    std::fs::create_dir_all(&report).unwrap();
+    let o = run_enrolled_ccsd(&r, &ccsd, &[], &probe_argv(&ccsd.marker, &report))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let seen = |f: &str| std::fs::read_to_string(report.join(f)).unwrap();
+    assert_eq!(
+        seen("seen").trim(),
+        "present",
+        "CCSD holds the token at the command's first instruction"
+    );
+    let stores = ccsd.stores.lock().unwrap().clone();
+    assert_eq!(stores.len(), 1);
+    let stored = &stores[0];
+    assert_eq!(
+        (stored.owner_uid, stored.path.as_str()),
+        (my_uid(), TOKEN_PATH)
+    );
+    assert!(stored.token.len() > 32);
+    assert!(stored.admitted, "the stored token is the server's live one");
+    for (what, bytes) in [
+        ("stdout", o.stdout.clone()),
+        ("stderr", o.stderr.clone()),
+        ("cmdline", std::fs::read(report.join("cmdline")).unwrap()),
+        ("environ", std::fs::read(report.join("environ")).unwrap()),
+    ] {
+        assert!(!bytes.is_empty() || what == "stderr", "{what} was read");
+        assert!(
+            !contains_bytes(&bytes, &stored.token),
+            "the token is in the command's {what}"
+        );
+    }
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("token_id "));
+    assert_eq!(
+        files_holding(r.root.path(), &stored.token),
+        Vec::<PathBuf>::new()
+    );
+    // The scan finds a file that does hold it, so its empty answer means something.
+    let planted = report.join("planted");
+    std::fs::write(&planted, &stored.token).unwrap();
+    assert_eq!(files_holding(r.root.path(), &stored.token), vec![planted]);
+    assert_eq!(r.usable(WORKER), 1);
+}
+
+#[test]
+fn run_enrolled_refused_store_never_runs_the_command() {
+    let r = rig("ccsdrefused", |_| {});
+    let ccsd = ccsd_double(&r, 0);
+    let ran = r.root.path().join("ran");
+    let argv: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        r#"echo ran > "$1""#.into(),
+        "sh".into(),
+        ran.display().to_string(),
+    ];
+    let o = run_enrolled_ccsd(&r, &ccsd, &[], &argv).output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("ccsd refused to store the token at /melt/fastenv/deploy-token")
+            && stderr.contains("unauthorized peer: not an administrator"),
+        "{stderr}"
+    );
+    assert!(!ran.exists(), "the command never ran");
+    let stores = ccsd.stores.lock().unwrap().clone();
+    assert_eq!(stores.len(), 1);
+    assert!(!contains_bytes(&o.stderr, &stores[0].token));
+    assert!(!contains_bytes(&o.stdout, &stores[0].token));
+    assert_eq!(
+        files_holding(r.root.path(), &stores[0].token),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn run_enrolled_renew_stores_each_new_token_in_ccsd() {
+    let r = rig("ccsdrenew", |_| {});
+    let ccsd = ccsd_double(&r, usize::MAX);
+    let argv = ["sleep".to_owned(), "10".to_owned()];
+    let o = run_enrolled_ccsd(&r, &ccsd, &["--ttl-secs", "6", "--renew"], &argv)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{stderr}");
+    let stores = ccsd.stores.lock().unwrap().clone();
+    let by_nine: Vec<&Stored> = stores
+        .iter()
+        .filter(|s| s.after < Duration::from_secs(9))
+        .collect();
+    let distinct: BTreeSet<&str> = by_nine.iter().map(|s| s.token.as_str()).collect();
+    assert!(
+        distinct.len() >= 2,
+        "{} versions by 9 s: {stderr}",
+        distinct.len()
+    );
+    for s in &stores {
+        assert_eq!((s.owner_uid, s.path.as_str()), (my_uid(), TOKEN_PATH));
+        assert!(s.admitted, "the server admits the token as it is stored");
+        assert!(!contains_bytes(&o.stderr, &s.token), "a token is on stderr");
+        assert!(!contains_bytes(&o.stdout, &s.token), "a token is on stdout");
+        assert_eq!(
+            files_holding(r.root.path(), &s.token),
+            Vec::<PathBuf>::new()
+        );
+    }
+    assert!(
+        stderr.contains("fastenv: run-enrolled: renewed token_id "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_refused_renewal_store_is_logged_and_the_command_runs_on() {
+    let r = rig("ccsdrenewrefused", |_| {});
+    let ccsd = ccsd_double(&r, 1);
+    // The first renewal is due 4 s into the 6 s lifetime, and the next one 4 s after it.
+    let argv: Vec<String> = ["sh", "-c", "sleep 7; exit 7"].map(String::from).to_vec();
+    let o = run_enrolled_ccsd(&r, &ccsd, &["--ttl-secs", "6", "--renew"], &argv)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(7), "the command ran on: {stderr}");
+    assert!(
+        stderr
+            .contains("renewal failed, the command keeps running: ccsd refused to store the token"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("renewed token_id"), "{stderr}");
+    for s in ccsd.stores.lock().unwrap().iter() {
+        assert!(!contains_bytes(&o.stderr, &s.token), "a token is on stderr");
+    }
+}
+
+#[test]
+fn run_enrolled_takes_exactly_one_token_destination() {
+    let r = rig("ccsdflags", |_| {});
+    let cfg = operator_file(&r);
+    let ran = r.root.path().join("ran");
+    let file = r.root.path().join("deploy.token");
+    let socket = r.root.path().join("ccsd.sock");
+    let (file, socket) = (file.to_str().unwrap(), socket.to_str().unwrap());
+    let cases: [(&str, Vec<&str>, &[&str]); 5] = [
+        (
+            "both",
+            vec![
+                "--out",
+                file,
+                "--out-ccsd",
+                TOKEN_PATH,
+                "--ccsd-socket",
+                socket,
+            ],
+            &["--out", "--out-ccsd"],
+        ),
+        ("neither", vec![], &["--out", "--out-ccsd"]),
+        (
+            "no socket",
+            vec!["--out-ccsd", TOKEN_PATH],
+            &["--ccsd-socket"],
+        ),
+        (
+            "a socket alone",
+            vec!["--ccsd-socket", socket],
+            &["--out-ccsd"],
+        ),
+        (
+            "a socket with a file",
+            vec!["--out", file, "--ccsd-socket", socket],
+            &["--out", "--ccsd-socket"],
+        ),
+    ];
+    for (what, flags, named) in cases {
+        let o = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+            .arg("run-enrolled")
+            .arg("--wire-config")
+            .arg(&cfg)
+            .args(["--principal", WORKER])
+            .args(&flags)
+            .args(["--", "touch"])
+            .arg(&ran)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{what}: {stderr}");
+        // The usage line names every flag, so only the error above it counts.
+        let error = stderr.split("Usage:").next().unwrap();
+        for flag in named {
+            assert!(error.contains(flag), "{what} names {flag}: {stderr}");
+        }
+        assert!(!ran.exists(), "{what}: the command ran");
+    }
+    assert_eq!(r.usable(WORKER), 0, "nothing was enrolled");
 }

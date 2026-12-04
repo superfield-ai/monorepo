@@ -196,10 +196,11 @@ enum Commands {
     /// Run a command as a recorded controller principal, from `serve --wire-config FILE`.
     ///
     /// fastenv holds COMMAND before its first instruction, enrolls its pid as PRINCIPAL through the
-    /// operator socket, writes the token to OUT with mode 0600, prints the token ID and expiry, and only
-    /// then lets COMMAND run. The token is never in COMMAND's arguments or environment. A refusal ends
-    /// COMMAND before it runs and exits 1. Otherwise the exit code is COMMAND's. See "The native deploy
+    /// operator socket, writes the token to OUT with mode 0600 or stores it in CCSD at OUT_CCSD, prints
+    /// the token ID and expiry, and only then lets COMMAND run. The token is never in COMMAND's
+    /// arguments or environment. A refusal ends COMMAND before it runs and exits 1. Otherwise the exit code is COMMAND's. See "The native deploy
     /// token, as implemented" in crates/fastenv/docs/service-seam.md.
+    #[command(group(clap::ArgGroup::new("destination").required(true).multiple(false).args(["out", "out_ccsd"])))]
     RunEnrolled {
         /// The same operator JSON file `serve --wire-config` reads.
         #[arg(long)]
@@ -207,14 +208,28 @@ enum Commands {
         /// The controller principal, a key of the file's `controllers`.
         #[arg(long)]
         principal: String,
-        /// The file the token is written to (mode 0600). An earlier token file is replaced.
+        /// The file the token is written to (mode 0600). An earlier token file is replaced. Name
+        /// exactly one of --out and --out-ccsd.
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
+        /// The CCSD path the token is stored at, as a static secret for the uid that runs this command.
+        /// No file is written. CCSD stores for a configured administrator only. Needs --ccsd-socket.
+        #[arg(long, value_name = "PATH", requires = "ccsd_socket")]
+        out_ccsd: Option<String>,
+        /// The CCSD daemon's socket, for --out-ccsd.
+        #[arg(
+            long,
+            value_name = "SOCKET",
+            requires = "out_ccsd",
+            conflicts_with = "out"
+        )]
+        ccsd_socket: Option<PathBuf>,
         /// The token lifetime in seconds (default 900, at most 3600).
         #[arg(long)]
         ttl_secs: Option<u64>,
         /// Keep the token fresh while COMMAND runs: at two thirds of its lifetime, write a new one
-        /// to OUT in one rename and log its ID and expiry on stderr. A refused renewal is logged, and
+        /// to OUT in one rename, or store it as a new version at OUT_CCSD, and log its ID and expiry
+        /// on stderr. A refused renewal is logged, and
         /// COMMAND keeps running.
         #[arg(long)]
         renew: bool,
@@ -815,10 +830,20 @@ fn main() -> Result<()> {
             wire_config,
             principal,
             out,
+            out_ccsd,
+            ccsd_socket,
             ttl_secs,
             renew,
             command,
         } => {
+            use fastenv::watcher_token::TokenDestination;
+            let to = match (&out, &out_ccsd, &ccsd_socket) {
+                (Some(file), None, None) => TokenDestination::File(file),
+                (None, Some(path), Some(socket)) => TokenDestination::Ccsd { socket, path },
+                _ => anyhow::bail!(
+                    "name exactly one of --out FILE and --out-ccsd PATH with --ccsd-socket SOCKET"
+                ),
+            };
             let text = std::fs::read_to_string(&wire_config)
                 .with_context(|| format!("cannot read {}", wire_config.display()))?;
             let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
@@ -843,14 +868,14 @@ fn main() -> Result<()> {
                     &socket,
                     &principal,
                     ttl_secs,
-                    &out,
+                    &to,
                     &command,
                     announce,
                     &mut renewed,
                 )
             } else {
                 fastenv::watcher_token::run_enrolled(
-                    &socket, &principal, ttl_secs, &out, &command, announce,
+                    &socket, &principal, ttl_secs, &to, &command, announce,
                 )
             };
             match ran {

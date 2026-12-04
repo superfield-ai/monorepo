@@ -504,8 +504,8 @@ pub trait ScaleDeps: Sync {
     fn stop_bound(&self, scale: &ScaleConfig) -> Duration {
         replica_stop_bound(scale)
     }
-    /// The reason the provider refuses this process's job token as expired or revoked, asked by reading the token
-    /// again, as a renewal leaves it. `None` for every other answer, a provider it cannot reach included.
+    /// The reason the provider refuses this process's job token as expired or revoked, asked with the token its
+    /// source has now, as a renewal leaves it. `None` for every other answer, a provider it cannot reach included.
     /// [`run_scaled`] asks several times each renewal interval and ends the process on a reason.
     fn token_refusal(&self) -> Option<String> {
         None
@@ -514,14 +514,6 @@ pub trait ScaleDeps: Sync {
     /// process, as a kill would: the next scheduler adopts its replicas. The default waits for the pass.
     fn abandon(&self, _why: &str) {}
 }
-
-/// The refusals that mean the job token itself is over: it lapsed, it was revoked, or the principal's enrollment
-/// was ended (`fastenv unenroll-controller`).
-const TOKEN_OVER: [&str; 3] = [
-    fastenv::socket_grant::GRANT_EXPIRED,
-    fastenv::socket_grant::GRANT_REVOKED,
-    fastenv::socket_grant::NOT_ENROLLED,
-];
 
 /// How many times in one renewal interval [`run_scaled`] asks [`ScaleDeps::token_refusal`].
 const TOKEN_ASKS_PER_INTERVAL: u32 = 4;
@@ -541,7 +533,7 @@ fn watch_token(
         if std::time::Instant::now() >= next {
             if let Some(why) = deps.token_refusal().and_then(|_| deps.token_refusal()) {
                 let why = format!(
-                    "the job token was refused ({why}) and the token file holds no other, so its renewal failed. Run the scheduler under fastenv run-enrolled --renew, then start it again"
+                    "the job token was refused ({why}) and its source holds no other, so its renewal failed. Run the scheduler under fastenv run-enrolled --renew, then start it again"
                 );
                 *refused.lock().unwrap_or_else(|p| p.into_inner()) = Some(why.clone());
                 stop.store(true, Ordering::SeqCst);
@@ -1320,27 +1312,20 @@ pub struct ProductionDeps {
     pub queue_api: crate::deploy::QueueApiConn,
     /// `queue_api`'s private keys, taken once when the process started.
     pub keys: QueueKeys,
-    /// The socket and token file the backend dials with.
+    /// The socket and token source the backend dials with. They share the backend's held token.
     pub fastenv: crate::deploy::FastenvConn,
     /// How long a reply on that socket is waited for.
     pub timeouts: ReadTimeouts,
 }
 
 impl ScaleDeps for ProductionDeps {
-    /// A new connection with the token the file holds now: the provider admits its first line only for a live token.
+    /// A new connection with the token the source has now: the file's content, or the token held from CCSD,
+    /// which is released again only if the provider refuses it ([`TokenSource::refusal`]).
     /// A connection of its own, because the provider closes those a revoked token opened.
     fn token_refusal(&self) -> Option<String> {
-        use fastenv::backend::{BackendError, UnixTransport, WireBackend, PROTOCOL_VERSION};
-        let token = std::fs::read_to_string(&self.fastenv.token_file).ok()?;
-        let t = UnixTransport::connect(&self.fastenv.socket)
-            .ok()?
-            .with_read_timeouts(self.timeouts);
-        match WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim()) {
-            Err(BackendError::Refused(r)) if TOKEN_OVER.contains(&r.reason.as_str()) => {
-                Some(r.reason)
-            }
-            _ => None,
-        }
+        self.fastenv
+            .token
+            .refusal(&self.fastenv.socket, self.timeouts)
     }
     fn abandon(&self, why: &str) {
         println!("error: the scheduler stopped: {why}. A pass is still waiting, so the process ends now and its replicas are left as they are");
@@ -2729,7 +2714,7 @@ pub(crate) mod tests {
             let mut spec = scaled_spec(&dir.0, "    scale: {max: 2}\n");
             let c = spec.fastenv.as_mut().expect("a native spec");
             c.socket = socket;
-            c.token_file = token_file;
+            c.token = melt_runtime::fastenv_token::TokenSource::File(token_file);
             let keys = QueueKeys::take(queue_api(&spec).unwrap()).unwrap();
             let mut deps = production_deps_timed(&spec, keys, second).unwrap();
             if !redial {
@@ -5857,6 +5842,14 @@ pub(crate) mod tests {
     fn behind_the_grant_gate(
         tag: &str,
     ) -> (Returns, Dbl, PathBuf, Arc<fastenv::socket_grant::Authority>) {
+        behind_the_grant_gate_seeing(tag, Arc::default())
+    }
+
+    /// [`behind_the_grant_gate`], keeping every token a line presents in `seen`.
+    fn behind_the_grant_gate_seeing(
+        tag: &str,
+        seen: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    ) -> (Returns, Dbl, PathBuf, Arc<fastenv::socket_grant::Authority>) {
         use fastenv::socket_grant::{Admit, StreamPeer};
         use fastenv::watcher_token;
         use fastenv::wire_server::{self, fixture};
@@ -5901,9 +5894,16 @@ pub(crate) mod tests {
         serve_checked(&d.join("fastenv.sock"), Arc::new(dbl.clone()), move |s| {
             let peer = StreamPeer::of(s).expect("the peer is pinned");
             let mut conn = authority.connect(Box::new(peer), None);
-            let check: LineCheck = Box::new(move |line| match conn.admit(line) {
-                Admit::Reply(v) => Some(v.to_string()),
-                Admit::Admitted(_) => None,
+            let seen = Arc::clone(&seen);
+            let check: LineCheck = Box::new(move |line| {
+                let token = serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|v| v["token"].as_str().map(str::to_owned));
+                seen.lock().unwrap().extend(token);
+                match conn.admit(line) {
+                    Admit::Reply(v) => Some(v.to_string()),
+                    Admit::Admitted(_) => None,
+                }
             });
             check
         })
@@ -5912,14 +5912,58 @@ pub(crate) mod tests {
         (r, dbl, operator, operators)
     }
 
-    /// Run the scheduler process under a 6 second token, crash one replica after 15 seconds, and say whether a new
+    /// Run the scheduler process under a 6 second token file, crash one replica after 15 seconds, and say whether a new
     /// replica started within `within` of that.
     fn replica_started_after_15s(tag: &str, renew: bool, within: Duration) -> bool {
-        use fastenv::watcher_token;
-        use std::time::Instant;
+        use fastenv::watcher_token::{self, TokenDestination};
 
         let (r, dbl, operator, _) = behind_the_grant_gate(tag);
-        let d = r.dir.0.clone();
+        let token_file = r.dir.0.join("fastenv.token");
+        // The token `Returns` wrote is not the scheduler's.
+        std::fs::remove_file(&token_file).unwrap();
+        let argv = scheduler_argv(&r);
+        replaced_after_15s(&r, &dbl, renew, within, move || {
+            let announce = |_: &watcher_token::IssuedToken| {};
+            let to = TokenDestination::File(&token_file);
+            let principal = "scheduler";
+            if renew {
+                watcher_token::run_enrolled_renewing(
+                    &operator,
+                    principal,
+                    Some(6),
+                    &to,
+                    &argv,
+                    announce,
+                    &mut |_| {},
+                )
+            } else {
+                watcher_token::run_enrolled(&operator, principal, Some(6), &to, &argv, announce)
+            }
+        })
+    }
+
+    /// This test binary as the `melt deploy scheduler` process of `r`'s spec ([`child_scheduler`]).
+    fn scheduler_argv(r: &Returns) -> Vec<String> {
+        vec![
+            "env".into(),
+            format!("{SCHEDULER_CHILD}={}", r.spec_path.display()),
+            std::env::current_exe().unwrap().display().to_string(),
+            "--exact".into(),
+            child_name("child_scheduler"),
+            "--nocapture".into(),
+        ]
+    }
+
+    /// Run the scheduler `run` starts, crash one of its replicas after 15 seconds, say whether a new replica started
+    /// within `within` of that, and stop it. It exits 0 on request when `renew`, and 1 by itself when not.
+    fn replaced_after_15s(
+        r: &Returns,
+        dbl: &Dbl,
+        renew: bool,
+        within: Duration,
+        run: impl FnOnce() -> Result<i32, String> + Send + 'static,
+    ) -> bool {
+        use std::time::Instant;
 
         let done = Arc::new(AtomicBool::new(false));
         let w = workers(
@@ -5928,42 +5972,8 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&done),
         );
-        let argv: Vec<String> = vec![
-            "env".into(),
-            format!("{SCHEDULER_CHILD}={}", r.spec_path.display()),
-            std::env::current_exe().unwrap().display().to_string(),
-            "--exact".into(),
-            child_name("child_scheduler"),
-            "--nocapture".into(),
-        ];
-        let token_file = d.join("fastenv.token");
-        // The token `Returns` wrote is not the scheduler's.
-        std::fs::remove_file(&token_file).unwrap();
         let started = Instant::now();
-        let process = std::thread::spawn(move || {
-            let announce = |_: &watcher_token::IssuedToken| {};
-            let principal = "scheduler";
-            if renew {
-                watcher_token::run_enrolled_renewing(
-                    &operator,
-                    principal,
-                    Some(6),
-                    &token_file,
-                    &argv,
-                    announce,
-                    &mut |_| {},
-                )
-            } else {
-                watcher_token::run_enrolled(
-                    &operator,
-                    principal,
-                    Some(6),
-                    &token_file,
-                    &argv,
-                    announce,
-                )
-            }
-        });
+        let process = std::thread::spawn(run);
         let wait = |limit: Duration, what: &dyn Fn() -> bool| {
             let until = Instant::now() + limit;
             while !what() && Instant::now() < until && !process.is_finished() {
@@ -6053,7 +6063,7 @@ pub(crate) mod tests {
                 &operator,
                 "scheduler",
                 Some(ttl),
-                &token_file,
+                &watcher_token::TokenDestination::File(&token_file),
                 &argv,
                 |t| {
                     let _ = tx.send((t.token_id.clone(), t.expires_ms));
@@ -6155,6 +6165,148 @@ pub(crate) mod tests {
     #[test]
     fn a_stopping_scheduler_whose_token_expires_exits_within_one_renewal_interval() {
         token_over("over-stop-expired", Over::Expires, true, "grant-expired");
+    }
+
+    /// The CCSD path of the deploy token.
+    const TOKEN_PATH: &str = "/melt/fastenv/deploy-token";
+
+    /// Point `r`'s spec at the CCSD static secret [`TOKEN_PATH`] at `socket` in place of its token file, and remove
+    /// the file.
+    fn token_from_ccsd(r: &mut Returns, socket: &Path) {
+        let file = r.dir.0.join("fastenv.token");
+        let text = std::fs::read_to_string(&r.spec_path).unwrap();
+        let named = format!("token_file: {}", file.display());
+        assert!(text.contains(&named));
+        let text = text.replace(
+            &named,
+            &format!(
+                "token_ccsd: {TOKEN_PATH}, ccsd_socket: {}",
+                socket.display()
+            ),
+        );
+        std::fs::write(&r.spec_path, &text).unwrap();
+        r.spec = crate::deploy::Spec::parse(&text).unwrap();
+        std::fs::remove_file(file).unwrap();
+    }
+
+    /// The `SecretStore` and `SecretRelease` records in the audit journal of `ccsd`.
+    fn secret_audit(ccsd: &super::ccsd_secrets::Ccsd) -> (usize, usize) {
+        use ccsd_core::audit::{Action as AuditAction, AuditRecord};
+        let (mut stores, mut releases) = (0, 0);
+        ccsd_core::journal::replay_readonly(&ccsd.dir.0.join("store/journal.log"), |_, signed| {
+            if let Some(signed) = signed {
+                let action = AuditRecord::decode(&signed.bytes).unwrap().action;
+                stores += usize::from(action == AuditAction::SecretStore as u8);
+                releases += usize::from(action == AuditAction::SecretRelease as u8);
+            }
+            Ok(())
+        })
+        .expect("read the ccsd journal");
+        (stores, releases)
+    }
+
+    /// ADVISORY (fixture): the real `ccsd` on a scratch store, the real operator socket and grant gate, `run-enrolled
+    /// --renew --ttl-secs 6` as a library call, and this binary as the scheduler process. The provider is the double.
+    #[test]
+    fn the_scheduler_takes_its_fastenv_token_from_ccsd_and_reads_no_token_file() {
+        use fastenv::watcher_token::{self, TokenDestination};
+
+        let ccsd = super::ccsd_secrets::Ccsd::start_releasing(Some(TOKEN_PATH));
+        let presented = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let (mut r, dbl, operator, _) = behind_the_grant_gate_seeing("tkc", Arc::clone(&presented));
+        token_from_ccsd(&mut r, &ccsd.socket);
+        let log = r.dir.0.join("scheduler.log");
+        // The shell becomes the scheduler, so its pid is the enrolled one, and keeps both output streams.
+        let argv: Vec<String> = ["sh", "-c", r#"exec "$@" > "$0" 2>&1"#]
+            .map(String::from)
+            .into_iter()
+            .chain([log.display().to_string()])
+            .chain(scheduler_argv(&r))
+            .collect();
+        let socket = ccsd.socket.clone();
+        let replaced = replaced_after_15s(&r, &dbl, true, Duration::from_secs(20), move || {
+            watcher_token::run_enrolled_renewing(
+                &operator,
+                "scheduler",
+                Some(6),
+                &TokenDestination::Ccsd {
+                    socket: &socket,
+                    path: TOKEN_PATH,
+                },
+                &argv,
+                |_| {},
+                &mut |_| {},
+            )
+        });
+        let output = std::fs::read_to_string(&log).unwrap();
+        assert!(replaced, "no replica started after 15 s: {output}");
+
+        // The repeated token question released nothing: a release follows a refusal of the token held.
+        let (stores, releases) = secret_audit(&ccsd);
+        println!("ccsd journal: {stores} SecretStore, {releases} SecretRelease records");
+        assert!(stores >= 3, "{stores} versions stored in 15 s: {output}");
+        assert!(releases >= 2, "{releases} releases: {output}");
+        assert!(
+            releases <= stores + 2,
+            "{releases} releases of {stores} stored versions: {output}"
+        );
+
+        // Every token the provider was shown, and no file holds one.
+        let presented = presented.lock().unwrap().clone();
+        assert!(presented.len() >= 2, "{} tokens presented", presented.len());
+        assert!(!r.dir.0.join("fastenv.token").exists());
+        for token in &presented {
+            for dir in [&r.dir.0, &ccsd.dir.0] {
+                assert_eq!(files_holding(dir, token.as_bytes()), Vec::<PathBuf>::new());
+            }
+        }
+        // The scan finds a file that does hold one, so its empty answers mean something.
+        let planted = r.dir.0.join("planted");
+        let token = presented.iter().next().unwrap();
+        std::fs::write(&planted, token).unwrap();
+        assert_eq!(files_holding(&r.dir.0, token.as_bytes()), vec![planted]);
+    }
+
+    /// ADVISORY (fixture): `melt deploy plan` and `melt deploy` over the real `ccsd` and the provider double.
+    #[test]
+    fn a_refused_token_release_stops_the_plan_by_name() {
+        const TOKEN: &str = "job-token-canary-5b0e91c7d2a44f13";
+        let run = |tag: &str, release_rule: bool, socket: Option<&str>| {
+            let ccsd =
+                super::ccsd_secrets::Ccsd::start_releasing(release_rule.then_some(TOKEN_PATH));
+            ccsd.client()
+                .secret_store(ccsd.uid, TOKEN_PATH, TOKEN.as_bytes())
+                .expect("secret store");
+            let mut r = Returns::new(tag);
+            let socket = match socket {
+                Some(name) => r.dir.0.join(name),
+                None => ccsd.socket.clone(),
+            };
+            token_from_ccsd(&mut r, &socket);
+            let file = r.spec_path.display().to_string();
+            [vec!["plan".to_owned(), file.clone()], vec![file]].map(|args| {
+                let ran = crate::deploy::cli(&args);
+                let (code, text) = ran.unwrap_or_else(|e| (-1, e));
+                assert!(!text.contains(TOKEN), "{text}");
+                (code, text, r.provider.effects().len())
+            })
+        };
+        for (code, text, mutations) in run("tkn", false, None) {
+            assert_eq!(code, 2, "{text}");
+            assert!(
+                text.contains("fastenv.token_ccsd") && text.contains("unauthorized peer"),
+                "{text}"
+            );
+            assert_eq!(mutations, 0, "{text}");
+        }
+        for (code, text, mutations) in run("tkd", true, Some("nobody.sock")) {
+            assert_eq!(code, 2, "{text}");
+            assert!(text.contains("fastenv.ccsd_socket"), "{text}");
+            assert_eq!(mutations, 0, "{text}");
+        }
+        // The control: with the rule and the daemon's socket, the plan is made.
+        let [(code, text, _), _] = run("tkr", true, None);
+        assert_eq!(code, 0, "{text}");
     }
 
     #[test]

@@ -34,18 +34,23 @@ const V2: &str = "sk-ccsd-canary-v2-1f7d93b04ae62c58";
 const SCOPE_ENV: &str = "MELT_SECRET_SCOPE_MODEL_KEY";
 
 /// A real `ccsd` on a new store, with this UID as its administrator and the one allowed peer.
-struct Ccsd {
+pub(super) struct Ccsd {
     child: Child,
-    socket: PathBuf,
-    uid: u32,
+    pub(super) socket: PathBuf,
+    pub(super) uid: u32,
     /// The store, the policy and the daemon's log.
-    dir: Dir,
+    pub(super) dir: Dir,
 }
 
 impl Ccsd {
     /// Start the daemon, apply a Development policy and make the vault. With `release_rule`, the policy's one rule
     /// lets this UID release [`SECRET_PATH`]. Without it the policy has no rule.
     fn start(release_rule: bool) -> Ccsd {
+        Ccsd::start_releasing(release_rule.then_some(SECRET_PATH))
+    }
+
+    /// As [`Ccsd::start`], with the one release rule on `path`, and none without it.
+    pub(super) fn start_releasing(path: Option<&str>) -> Ccsd {
         let bins = crate::dev_ccsd::tests::ccsd_bins();
         let dir = tmp("mccsd");
         let socket = dir.0.join("ccsd.sock");
@@ -89,11 +94,12 @@ impl Ccsd {
             .find(|l| l.contains("created store "))
             .and_then(|l| l.split_whitespace().next_back())
             .unwrap_or_else(|| panic!("ccsd printed no store id: {text}"));
-        let rules = if release_rule {
-            json!([{"id": "release-model-key", "kind": "allow", "actions": ["release"], "uids": [uid],
-                    "paths": [SECRET_PATH], "tiers": [0], "delivery_modes": ["socket-release"]}])
-        } else {
-            json!([])
+        let rules = match path {
+            Some(path) => {
+                json!([{"id": "release-one-path", "kind": "allow", "actions": ["release"], "uids": [uid],
+                        "paths": [path], "tiers": [0], "delivery_modes": ["socket-release"]}])
+            }
+            None => json!([]),
         };
         let policy = ccsd.dir.0.join("policy.json");
         std::fs::write(
@@ -120,7 +126,7 @@ impl Ccsd {
         ccsd
     }
 
-    fn client(&self) -> CcsdClient {
+    pub(super) fn client(&self) -> CcsdClient {
         CcsdClient::connect(&self.socket, Duration::from_secs(30)).expect("connect to ccsd")
     }
 
