@@ -3693,9 +3693,10 @@ owner: the service itself runs on that authority, and `unenroll-controller` or
 A token from `grant-job` is no exception. A job prepared with one and with no
 wall clock in its spec is renewed after the grant's lifetime has passed, until
 `revoke-job`, `unenroll-controller` or the job's end. A job that must end with
-its grant names a `limits.wall_clock_secs` no longer than the time left on that
-token at `prepare`, where the deadline starts. Nothing compares the two, so a
-longer one lets the job run past its grant.
+its grant names a `limits.wall_clock_secs` shorter than the time left on that
+token when `prepare` is sent. Leave a margin for `prepare` itself, near whose end
+the deadline starts, and for the watchdog's kill grace. Nothing compares the two,
+so a longer one lets the job run past its grant.
 
 A refused renewal cuts nothing early. The relay ends at the expiry it already
 has, so authority outlives the lost condition by one window at most. The window
