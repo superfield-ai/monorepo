@@ -5,15 +5,18 @@
 //! Covered: the bound (declared and counted), wrong token, a token of an earlier attempt after the sweep requeued
 //! the task, a completed task, a lease that expires mid-stream, a replay after commit, a foreign caller, a length
 //! and a hash mismatch, bounded memory on a 24 MiB body, and the unchanged buffered cap on every other operation.
-//! Defeat runs: with the claim re-check off the mid-stream expiry case fails, and with the bound check off the
-//! over-bound case fails.
+//! Defeat runs: with the claim re-check off the mid-stream expiry case fails, with the bound check off the
+//! over-bound case fails, and with a sink that keeps every chunk the memory bound fails.
+//!
+//! Resident memory belongs to a whole process, and libtest runs the tests of this binary side by side. The memory
+//! bound is therefore measured in a process of its own: the test starts this binary again with only itself selected.
 
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use melt_core::Redacted;
@@ -169,6 +172,8 @@ struct CountingSink {
     aborts: AtomicUsize,
     largest_write: Arc<AtomicUsize>,
     written: Arc<AtomicU64>,
+    /// When set, every chunk is also kept here, as by a path that buffers the whole payload (a defeat run).
+    held: Mutex<Option<Vec<u8>>>,
 }
 
 struct CountingUpload {
@@ -203,6 +208,9 @@ impl PayloadUpload for CountingUpload {
         self.sink
             .written
             .fetch_add(chunk.len() as u64, Ordering::SeqCst);
+        if let Some(held) = self.sink.held.lock().unwrap().as_mut() {
+            held.extend_from_slice(chunk);
+        }
         self.inner.write(chunk)
     }
     fn commit(self: Box<Self>) -> Result<(), SinkError> {
@@ -368,6 +376,7 @@ impl Env {
             aborts: AtomicUsize::new(0),
             largest_write: Arc::new(AtomicUsize::new(0)),
             written: Arc::new(AtomicU64::new(0)),
+            held: Mutex::new(None),
         });
         let handler = WorkerApiHandler::new(Arc::clone(&queue));
         handler
@@ -518,14 +527,67 @@ fn resident_kib() -> u64 {
         .unwrap_or(0)
 }
 
+/// Set only in the process that measures memory, to [`PROBE_STREAMS`] or [`PROBE_KEEPS`].
+const MEMORY_PROBE: &str = "MELT_QUEUE_PAYLOAD_MEMORY_PROBE";
+const PROBE_STREAMS: &str = "streams";
+const PROBE_KEEPS: &str = "keeps";
+const MEMORY_TEST: &str = "a_24_mib_payload_commits_exactly_its_bytes_in_bounded_memory";
+/// The probe prints this after its last assertion, so a probe that ran no test cannot pass.
+const PROBE_PASSED: &str = "payload memory probe passed";
+
+/// Run [`MEMORY_TEST`] alone in a new process of this test binary. Returns whether it passed, and its output.
+fn memory_probe(mode: &str) -> (bool, String) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([MEMORY_TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env(MEMORY_PROBE, mode)
+        .output()
+        .expect("the memory probe starts");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
 #[test]
 fn a_24_mib_payload_commits_exactly_its_bytes_in_bounded_memory() {
+    if let Ok(mode) = std::env::var(MEMORY_PROBE) {
+        return measure_a_24_mib_payload(&mode);
+    }
+    let (passed, output) = memory_probe(PROBE_STREAMS);
+    assert!(
+        passed && output.contains(PROBE_PASSED),
+        "the memory probe failed:\n{output}"
+    );
+    for line in output.lines().filter(|l| l.starts_with(PROBE_PASSED)) {
+        eprintln!("{line}");
+    }
+}
+
+#[test]
+fn defeat_run_a_sink_that_keeps_the_payload_fails_the_memory_bound() {
+    let (passed, output) = memory_probe(PROBE_KEEPS);
+    assert!(
+        !passed && output.contains("KiB for a 24 MiB payload"),
+        "with the whole payload kept in memory, the memory bound must fail:\n{output}"
+    );
+}
+
+/// The body of [`MEMORY_TEST`]. It needs its process to itself.
+fn measure_a_24_mib_payload(mode: &str) {
     let env = Env::new();
+    match mode {
+        PROBE_STREAMS => {}
+        PROBE_KEEPS => *env.sink.held.lock().unwrap() = Some(Vec::new()),
+        other => panic!("unknown {MEMORY_PROBE} value {other:?}"),
+    }
     let (task, token) = env.claimed("big");
     let len = 24 * MIB;
     let sha = Pattern::sha256(len, 1);
 
     let before = resident_kib();
+    assert!(before > 0, "VmRSS could not be read");
     let (stop, peak) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicU64::new(before)),
@@ -543,6 +605,8 @@ fn a_24_mib_payload_commits_exactly_its_bytes_in_bounded_memory() {
         &env.header(&task, &token, len, &sha),
         &mut Pattern::new(len, 1),
     );
+    // One more sample while everything the call kept is still held, in case a loaded host starved the sampler.
+    peak.fetch_max(resident_kib(), Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
     sampler.join().unwrap();
 
@@ -568,6 +632,7 @@ fn a_24_mib_payload_commits_exactly_its_bytes_in_bounded_memory() {
     env.queue.start(&task, &token).unwrap();
     env.queue.submitting(&task, &token).unwrap();
     env.queue.complete(&task, &token).unwrap();
+    eprintln!("{PROBE_PASSED}: resident memory grew {growth} KiB");
 }
 
 #[test]
