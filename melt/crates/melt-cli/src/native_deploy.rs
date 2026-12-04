@@ -4242,8 +4242,9 @@ mod tests {
         let n = Native::new("stop-excludes");
         let file = n.dir.join("stop.yaml");
         let at = n.dir.display();
+        // The `database` line lands under `api`, the last workload of the text, as the entry the rotation names.
         let text = format!(
-            "{}pg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: {at}/pg-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: {at}/pg-adm, socket: 6572}}\n    ccsd_socket: {at}/ccsd.sock\n    upstream: '127.0.0.1:6570'\n",
+            "{}    database: {{role: app_rw, name: appdb, endpoint: {at}/pg-app, socket: 6571, volume: pg-app}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: {at}/pg-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: {at}/pg-adm, socket: 6572}}\n    ccsd_socket: {at}/ccsd.sock\n    upstream: '127.0.0.1:6570'\n",
             n.snapshot_text()
         );
         fs::write(&file, &text).unwrap();
