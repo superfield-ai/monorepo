@@ -203,7 +203,7 @@ mod flowd_inputs;
 
 #[cfg(test)]
 mod flowd_inputs_tests {
-    use crate::flowd_inputs::flowd_inputs;
+    use crate::flowd_inputs::{flowd_inputs, workspace_root};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -279,7 +279,7 @@ checksum = "5e5e"
         write(
             &repo,
             "Cargo.toml",
-            "[package]\nname = \"forgectl\"\nversion = \"0.1.0\"\n",
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[package]\nname = \"forgectl\"\nversion = \"0.1.0\"\n",
         );
         write(&repo, "src/main.rs", "fn main() {}\n");
         write(
@@ -299,17 +299,21 @@ checksum = "5e5e"
         repo
     }
 
+    fn stated(repo: &Path) -> Option<String> {
+        flowd_inputs(repo).expect("the lockfile is there")
+    }
+
     #[test]
     fn a_client_only_source_change_keeps_the_fingerprint_and_a_flowd_one_moves_it() {
         let repo = scratch_repo("source");
-        let before = flowd_inputs(&repo).expect("a clean checkout states it");
+        let before = stated(&repo).expect("a clean checkout states it");
         write(
             &repo,
             "src/main.rs",
             "fn main() { println!(\"client\"); }\n",
         );
         commit(&repo, "client only");
-        assert_eq!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+        assert_eq!(stated(&repo).as_deref(), Some(before.as_str()));
 
         // Defeat run: the same kind of edit inside a crate flowd is built from.
         write(
@@ -318,17 +322,17 @@ checksum = "5e5e"
             "pub fn core() { /* changed */ }\n",
         );
         commit(&repo, "flowd input");
-        assert_ne!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+        assert_ne!(stated(&repo).as_deref(), Some(before.as_str()));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn a_client_only_lock_change_keeps_the_fingerprint_and_a_flowd_one_moves_it() {
         let repo = scratch_repo("lock");
-        let before = flowd_inputs(&repo).unwrap();
+        let before = stated(&repo).unwrap();
         write(&repo, "Cargo.lock", &LOCK.replace("c1c1", "c2c2"));
         commit(&repo, "bump clap, client only");
-        assert_eq!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+        assert_eq!(stated(&repo).as_deref(), Some(before.as_str()));
 
         // Defeat run: a registry package in flowd's closure moves.
         write(
@@ -337,24 +341,31 @@ checksum = "5e5e"
             &LOCK.replace("c1c1", "c2c2").replace("5e5e", "5f5f"),
         );
         commit(&repo, "bump serde");
-        assert_ne!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+        assert_ne!(stated(&repo).as_deref(), Some(before.as_str()));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn uncommitted_flowd_inputs_cannot_be_stated() {
         let repo = scratch_repo("dirty");
-        assert!(flowd_inputs(&repo).is_some());
+        assert!(stated(&repo).is_some());
         write(
             &repo,
             "crates/flowd/src/lib.rs",
             "pub fn serve() { /* wip */ }\n",
         );
-        assert_eq!(flowd_inputs(&repo), None);
+        assert_eq!(stated(&repo), None);
         // A dirty client crate says nothing about flowd.
         git(&repo, &["checkout", "--", "crates/flowd/src/lib.rs"]);
         write(&repo, "src/main.rs", "fn main() { /* wip */ }\n");
-        assert!(flowd_inputs(&repo).is_some());
+        assert!(stated(&repo).is_some());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_workspace_is_the_nearest_one_above_the_crate() {
+        let repo = scratch_repo("root");
+        assert_eq!(workspace_root(&repo.join("crates/core")), Ok(repo.clone()));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -362,7 +373,11 @@ checksum = "5e5e"
     fn not_a_checkout_cannot_be_stated() {
         let dir = std::env::temp_dir().join(format!("flowd-inputs-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(flowd_inputs(&dir), None);
+        // A `.git` file whose target cannot be seen, as in a confined CI container.
+        write(&dir, ".git", "gitdir: /nonexistent/gitdir\n");
+        write(&dir, "Cargo.lock", LOCK);
+        write(&dir, "Cargo.toml", "[package]\nname = \"forge-flowd\"\n");
+        assert_eq!(flowd_inputs(&dir), Ok(None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

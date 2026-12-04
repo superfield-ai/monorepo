@@ -34,6 +34,14 @@ The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one t
 
 The plugin resolves `$FORGECTL_BIN`, then `forgectl` on `PATH`. It never resolves a build under `target/`.
 
+### Build stamps and flowd's input fingerprint
+
+- The build scripts of `forge-core`, `forge-oci` and `forge-rustc-cache` stamp the git commit into their binaries. They watch only paths that exist: `HEAD`, the ref it points at and the workspace `Cargo.lock`, as `crates/core/build/git_watch.rs` finds them, in a worktree too. A build with no change reruns none of them.
+- `forge-core` also bakes in a fingerprint of flowd's inputs: the packages of the `forge-flowd` closure in the workspace `Cargo.lock`. A registry package counts by version and checksum, a workspace member by its git tree. The workspace is the one that holds the crate, which in the monorepo is the repository root. A change to a lock entry outside the closure keeps the fingerprint.
+- The stale-flowd check reads equal fingerprints as the same flowd code and accepts the daemon whatever the two commits are. An empty fingerprint falls back to comparing commits by ancestry. It is empty outside a git checkout, when a member of the closure has no directory the workspace names, and when the build script finds an uncommitted change to an input.
+- A missing workspace `Cargo.lock` is refused by name and fails the build. It means a wrong path, which an empty fingerprint would hide.
+- Not covered: the root manifest's `[profile]` tables, `.cargo/config.toml`, the Rust toolchain and the features other packages in one cargo command turn on are in no fingerprint. Neither the stamp nor the fingerprint is taken again for an uncommitted edit alone. A binary built that way can carry the clean tree's fingerprint, so release builds come from a clean tree (`AGENTS.md`, "The release cycle").
+
 ## Motivation
 
 **Why forgectl instead of `gh`?** Coordinating work through `gh` — issues, PRs, labels, status checks — means every read and write goes through GitHub's API, and in an agent loop it often means an LLM call just to answer something mechanical: is this ready to merge, what's next in the queue. That's slow, and it spends inference on questions that have a deterministic answer. What agent-driven development actually needs from a forge, at this point, is narrower than what `gh` provides: **worker lanes** (what can run in parallel right now), **a ledger** of what's planned and what's done, and **CI gates**. All three are computable locally and deterministically from git and a small dependency DAG — no server round trip, no model call to find out what's ready. forgectl is that minimum coordination layer, running against a local file instead of a hosted API.
