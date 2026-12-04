@@ -37,6 +37,7 @@ use std::os::unix::fs::{chown, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use melt_runtime::fastenv_token::TokenSource;
 use melt_runtime::{
     Digest, Exit, Health, HealthCheck, ImageRef, Limits, Mount, Network, Probe, Registry, Runtime,
     RuntimeConfig, ServiceSpec, Tier, Trust,
@@ -625,7 +626,8 @@ pub enum KeySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastenvConn {
     pub socket: PathBuf,
-    pub token_file: PathBuf,
+    /// `token_file`, or `token_ccsd` with `ccsd_socket`: a spec names exactly one.
+    pub token: TokenSource,
     pub deployment: String,
     /// The node registry (`http://name[:port]`) a workload's `layout` is imported into before the deploy, so the
     /// provider pulls it by digest. Required by a native `layout`, and only allowed with one.
@@ -1487,6 +1489,49 @@ fn parse_key_source(
     }
 }
 
+/// The token source of the `fastenv` section: exactly one of `token_file`, a host file, and `token_ccsd`, the CCSD
+/// static secret that the daemon at `ccsd_socket` releases (ccsd ADR 0012). Nothing here asks CCSD.
+fn parse_fastenv_token(ff: &mut Fields) -> Result<TokenSource, String> {
+    let file = ff.string("token_file")?;
+    let path = ff.string("token_ccsd")?;
+    let socket = ff.string("ccsd_socket")?.map(PathBuf::from);
+    match (file, path, socket) {
+        (Some(_), Some(_), _) => Err("fastenv: name token_file or token_ccsd, not both".into()),
+        (_, Some(_), None) => Err(
+            "fastenv: token_ccsd needs ccsd_socket, the absolute path of the CCSD daemon's socket"
+                .into(),
+        ),
+        (_, None, Some(_)) => {
+            Err("fastenv: ccsd_socket needs token_ccsd, the CCSD path of the token".into())
+        }
+        (None, None, None) => {
+            Err("fastenv: name token_file, or token_ccsd with ccsd_socket".into())
+        }
+        (Some(file), None, None) => {
+            let file = PathBuf::from(file);
+            if !file.is_absolute() {
+                return Err("fastenv token_file must be an absolute path".into());
+            }
+            Ok(TokenSource::File(file))
+        }
+        (None, Some(path), Some(socket)) => {
+            if !path.starts_with('/') {
+                return Err(
+                    "fastenv: token_ccsd must be the CCSD path of a static secret, starting with /"
+                        .into(),
+                );
+            }
+            if !socket.is_absolute() {
+                return Err(
+                    "fastenv: ccsd_socket must be the absolute path of the CCSD daemon's socket"
+                        .into(),
+                );
+            }
+            Ok(crate::native_deploy::ccsd_token_source(socket, path))
+        }
+    }
+}
+
 /// The `snapshot:` section. Unknown keys are refused by name.
 fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     let bad_before = || "snapshot: before must be a job name or a list of job names".to_string();
@@ -1878,7 +1923,7 @@ impl Spec {
                 let mut ff = Fields::new("fastenv", v)?;
                 let c = FastenvConn {
                     socket: PathBuf::from(ff.required("socket")?),
-                    token_file: PathBuf::from(ff.required("token_file")?),
+                    token: parse_fastenv_token(&mut ff)?,
                     deployment: ff.required("deployment")?,
                     registry: ff.string("registry")?,
                 };
@@ -1887,8 +1932,8 @@ impl Spec {
                     crate::native_deploy::registry_host(r)
                         .map_err(|e| format!("fastenv: registry {e}"))?;
                 }
-                if !c.socket.is_absolute() || !c.token_file.is_absolute() {
-                    return Err("fastenv socket and token_file must be absolute paths".into());
+                if !c.socket.is_absolute() {
+                    return Err("fastenv socket must be an absolute path".into());
                 }
                 Some(c)
             }
@@ -1919,7 +1964,7 @@ impl Spec {
             .map_err(|r| format!("deploy spec: {r}"))?;
         if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none()
         {
-            return Err("deploy spec: provider fastenv needs a fastenv section (socket, token_file, deployment)".into());
+            return Err("deploy spec: provider fastenv needs a fastenv section (socket, token_file or token_ccsd with ccsd_socket, deployment)".into());
         }
         if provider.is_none() && fastenv.is_some() {
             return Err("deploy spec: a fastenv section needs provider: fastenv".into());
@@ -3774,6 +3819,52 @@ mod tests {
 
     fn one(extra: &str) -> Result<Workload, String> {
         Spec::parse(&spec_text(extra)).map(|s| s.services[0].clone())
+    }
+
+    /// Feature `fastenv-deploy-token-from-ccsd`: the `fastenv` section names the token from exactly one source.
+    #[test]
+    fn a_fastenv_section_with_both_or_neither_token_source_is_refused_by_name() {
+        let parse = |source: &str| {
+            Spec::parse(&format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, deployment: shop{source}}}\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n"
+            ))
+        };
+        let refused = |source: &str| parse(source).expect_err(source);
+        const FILE: &str = ", token_file: /srv/fastenv.token";
+        const PATH: &str = ", token_ccsd: /melt/fastenv/deploy-token";
+        const SOCKET: &str = ", ccsd_socket: /srv/ccsd/core.sock";
+
+        let both = refused(&format!("{FILE}{PATH}{SOCKET}"));
+        assert_eq!(both, "fastenv: name token_file or token_ccsd, not both");
+        assert_eq!(refused(&format!("{FILE}{PATH}")), both);
+        assert_eq!(
+            refused(""),
+            "fastenv: name token_file, or token_ccsd with ccsd_socket"
+        );
+        assert!(refused(PATH).starts_with("fastenv: token_ccsd needs ccsd_socket"));
+        for alone in [SOCKET.to_owned(), format!("{FILE}{SOCKET}")] {
+            assert!(refused(&alone).starts_with("fastenv: ccsd_socket needs token_ccsd"));
+        }
+        assert_eq!(
+            refused(&format!(", token_ccsd: melt/fastenv/deploy-token{SOCKET}")),
+            "fastenv: token_ccsd must be the CCSD path of a static secret, starting with /"
+        );
+        assert_eq!(
+            refused(&format!("{PATH}, ccsd_socket: srv/ccsd/core.sock")),
+            "fastenv: ccsd_socket must be the absolute path of the CCSD daemon's socket"
+        );
+        assert_eq!(
+            refused(", token_file: fastenv.token"),
+            "fastenv token_file must be an absolute path"
+        );
+
+        // Each source alone parses, and nothing asks CCSD: no daemon is at that socket.
+        let from = |source: &str| parse(source).expect(source).fastenv.unwrap().token;
+        assert_eq!(from(FILE), TokenSource::File("/srv/fastenv.token".into()));
+        assert_eq!(
+            format!("{:?}", from(&format!("{PATH}{SOCKET}"))),
+            "Ccsd { socket: \"/srv/ccsd/core.sock\", path: \"/melt/fastenv/deploy-token\", .. }"
+        );
     }
 
     #[test]

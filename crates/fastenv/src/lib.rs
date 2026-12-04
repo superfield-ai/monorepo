@@ -129,6 +129,8 @@ pub mod registry_source;
 pub mod reservations;
 // rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
 mod rootless_guardrail;
+// ccsd_store — the one CCSD call: `run-enrolled --out-ccsd` stores a token (service-seam.md).
+mod ccsd_store;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
 pub mod run_cgroup;
 #[cfg(feature = "redesign-pending")]

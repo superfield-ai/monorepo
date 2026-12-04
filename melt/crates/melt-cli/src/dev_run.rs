@@ -613,7 +613,7 @@ struct Wiring {
 }
 
 /// The spec as one run deploys it: `@ROOT@` is the runtime root, `fastenv` names the run's socket, token file and
-/// node registry, and each lease volume's `volume_dir` is the data directory the run registered for it.
+/// node registry and no CCSD token source, and each lease volume's `volume_dir` is the data directory the run registered for it.
 fn render(
     text: &str,
     root: &Path,
@@ -625,6 +625,9 @@ fn render(
         serde_saphyr::from_str(&text).map_err(|e| format!("the spec does not parse: {e}"))?;
     if let Some(fastenv) = spec.get_mut("fastenv").and_then(Value::as_object_mut) {
         fastenv.insert("socket".into(), json!(wiring.socket));
+        // The run's token is its own file, whatever source the spec names.
+        fastenv.remove("token_ccsd");
+        fastenv.remove("ccsd_socket");
         fastenv.insert("token_file".into(), json!(wiring.token_file));
         fastenv.insert(
             "registry".into(),
@@ -1964,6 +1967,29 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    /// Feature `fastenv-deploy-token-from-ccsd`: a dev run keeps its own token file.
+    #[test]
+    fn a_dev_run_renders_its_own_token_file_over_a_ccsd_source() {
+        let spec = "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_ccsd: /melt/fastenv/deploy-token, ccsd_socket: /srv/ccsd/core.sock, deployment: shop}\n";
+        let wiring = super::Wiring {
+            socket: PathBuf::from("/srv/dev/fastenv.sock"),
+            token_file: PathBuf::from("/srv/dev/fastenv.token"),
+            registry: "127.0.0.1:1".into(),
+        };
+        let rendered = super::render(
+            spec,
+            &PathBuf::from("/srv/dev"),
+            &wiring,
+            &Default::default(),
+        )
+        .unwrap();
+        let fastenv = rendered["fastenv"].as_object().unwrap();
+        assert_eq!(fastenv["token_file"], "/srv/dev/fastenv.token");
+        assert!(!fastenv.contains_key("token_ccsd"), "{fastenv:?}");
+        assert!(!fastenv.contains_key("ccsd_socket"), "{fastenv:?}");
+        assert_eq!(fastenv["deployment"], "shop");
+    }
 
     /// The readiness rule of `melt dev status`. A live run proves what a provider reports: `live_up_*` in
     /// `tests/dev_run.rs`.
