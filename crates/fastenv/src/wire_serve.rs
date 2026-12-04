@@ -1322,6 +1322,15 @@ mod tests {
                 paths: vec![],
             }]
         );
+        // What a deploy client's preflight reads (`Capabilities::admit_relay_grant`).
+        assert_eq!(
+            server.capabilities().job_endpoints,
+            vec![crate::relay::JobEndpoint {
+                name: "db-health".to_owned(),
+                role: crate::relay::JobRole::Health,
+                port: 15433,
+            }]
+        );
     }
 
     #[test]
