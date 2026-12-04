@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A content-addressed rustc wrapper: restore a crate's compile output when every input it reads is unchanged"
 
+# Build-time read (ci/affected-packages.py): build.rs includes forge-core's
+# watch list with no dependency edge to it.
+[package.metadata.ci]
+reads = ["ctl/crates/core/build/git_watch.rs"]
+
 [lib]
 name = "forge_rustc_cache"
 path = "src/lib.rs"
