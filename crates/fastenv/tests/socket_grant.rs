@@ -11,12 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fastenv::backend::*;
 use fastenv::journal::*;
+use fastenv::ns::nest::tighten::{Narrowing, Plane};
 use fastenv::socket_grant::*;
+use fastenv::tighten_planes::TokenPlane;
 use serde_json::{json, Value};
 
 const P: &str = "principal-a";
@@ -199,9 +201,15 @@ fn opts(clk: &Arc<Clk>) -> Options {
 }
 
 fn world() -> World {
+    world_with(None)
+}
+
+fn world_with(fault: Option<FaultHook>) -> World {
     let dir = tmp();
     let clk = Arc::new(Clk(AtomicU64::new(1_000_000)));
-    let (j, _) = Journal::open(dir.path(), opts(&clk)).unwrap();
+    let mut o = opts(&clk);
+    o.fault = fault;
+    let (j, _) = Journal::open(dir.path(), o).unwrap();
     j.open_session(P, &SessionId::parse(&uuid(1)).unwrap())
         .unwrap();
     let w1 = running(&j, "w1", 10, 100);
@@ -1028,6 +1036,187 @@ fn the_budget_is_shared_with_every_ancestor_and_revoking_a_parent_revokes_childr
         !w.j.is_revoked(&child_id),
         "the child is revoked by ancestry"
     );
+}
+
+// ---- revocation on a full disk -------------------------------------------------
+
+/// A world whose disk refuses every revocation record while the switch is on.
+fn world_with_full_switch() -> (World, Arc<AtomicBool>) {
+    let full = Arc::new(AtomicBool::new(false));
+    let seen = full.clone();
+    let hook: FaultHook = Arc::new(move |kind, point, _| {
+        if seen.load(Ordering::SeqCst) && kind == "revoke" && point == Point::BeforeWrite {
+            Fault::NoSpace
+        } else {
+            Fault::None
+        }
+    });
+    (world_with(Some(hook)), full)
+}
+
+/// An open connection that has presented one token. `conn` is held: dropping it would close the
+/// stream by itself.
+struct Open {
+    _conn: Conn,
+    client: UnixStream,
+}
+
+impl Open {
+    fn present(w: &World, peer: &Peer, token: &Token) -> Open {
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut c = w.a.connect(Box::new(Fake::new(peer.clone())), Some(server));
+        // The token passes the gate's checks. The line is refused only for its fork.
+        assert_eq!(
+            reason(c.admit(&line(json!({"op": "du", "fork": "f"}), token))),
+            SCOPE_DENIED
+        );
+        let open = Open { _conn: c, client };
+        assert!(!open.is_closed());
+        open
+    }
+
+    fn is_closed(&self) -> bool {
+        match std::io::Read::read(&mut (&self.client), &mut [0u8; 1]) {
+            Ok(0) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            other => panic!("unexpected read: {other:?}"),
+        }
+    }
+}
+
+fn root(w: &World, principal: &str, job: &str) -> Issued {
+    w.a.issue_root(principal, job, grant(), None, None).unwrap()
+}
+
+/// Three tokens of `job-1` on `worker-1`, each presented on its own open connection, a child of the
+/// first presented by `worker-2`, and a bystander of another job that no bulk revoke may touch.
+struct Held {
+    ids: Vec<String>,
+    open: Vec<Open>,
+    bystander: (String, Open),
+}
+
+fn held(w: &World) -> Held {
+    let mut ids = vec![];
+    let mut open = vec![];
+    for _ in 0..3 {
+        let t = root(w, "worker-1", "job-1");
+        open.push(Open::present(w, &w.w1.1, &t.token));
+        ids.push(t.token_id);
+    }
+    let child = w.a.issue_child(&ids[0], "worker-2", grant(), None).unwrap();
+    open.push(Open::present(w, &w.w2.1, &child.token));
+    let other = root(w, "worker-2", "job-2");
+    let bystander = (other.token_id, Open::present(w, &w.w2.1, &other.token));
+    Held {
+        ids,
+        open,
+        bystander,
+    }
+}
+
+/// `bulk` selects `selected` tokens, the three of `held` among them. With no space for any revocation
+/// record it reports the failure, and still every one is revoked here and every connection that
+/// presented one of them, or a descendant, is closed.
+fn bulk_revoke_on_a_full_disk(selected: usize, bulk: impl Fn(&World) -> Result<usize, Refusal>) {
+    let (w, full) = world_with_full_switch();
+    let h = held(&w);
+    full.store(true, Ordering::SeqCst);
+    assert_eq!(bulk(&w).unwrap_err().reason, PERSISTENCE_FAILED);
+    for id in &h.ids {
+        assert!(w.j.is_revoked(id), "{id} was left unrevoked");
+    }
+    for (n, o) in h.open.iter().enumerate() {
+        assert!(o.is_closed(), "connection {n} was left open");
+    }
+    assert_eq!(w.j.undurable_count(), selected);
+    assert!(!w.j.is_revoked(&h.bystander.0));
+    assert!(!h.bystander.1.is_closed());
+}
+
+#[test]
+fn end_job_of_on_a_full_disk_revokes_and_disconnects_every_token() {
+    bulk_revoke_on_a_full_disk(3, |w| w.a.end_job_of("worker-1", "job-1", "job ended"));
+}
+
+#[test]
+fn end_job_on_a_full_disk_revokes_and_disconnects_every_token() {
+    // The child belongs to the job too, whoever holds it.
+    bulk_revoke_on_a_full_disk(4, |w| w.a.end_job("job-1", "job ended"));
+}
+
+#[test]
+fn retire_incarnation_on_a_full_disk_revokes_and_disconnects_every_token() {
+    bulk_revoke_on_a_full_disk(3, |w| w.a.retire_incarnation(&w.w1.0, "retired"));
+}
+
+#[test]
+fn a_revocation_held_in_memory_is_not_success_until_it_is_written() {
+    let (w, full) = world_with_full_switch();
+    let h = held(&w);
+    full.store(true, Ordering::SeqCst);
+    let end = |w: &World| w.a.end_job_of("worker-1", "job-1", "job ended");
+    assert_eq!(end(&w).unwrap_err().reason, PERSISTENCE_FAILED);
+    // The disk is still full: neither a bulk nor a single repeat may claim success.
+    assert_eq!(end(&w).unwrap_err().reason, PERSISTENCE_FAILED);
+    for id in &h.ids {
+        let again = w.a.revoke(id, "operator").unwrap_err();
+        assert_eq!(again.reason, PERSISTENCE_FAILED);
+    }
+    assert_eq!(w.j.undurable_count(), 3, "a repeat holds no second copy");
+    full.store(false, Ordering::SeqCst);
+    assert_eq!(end(&w).unwrap(), 3);
+    assert_eq!(w.j.undurable_count(), 0);
+    assert!(w.j.degraded().is_none());
+    let clk = w.clk.clone();
+    let Held {
+        ids,
+        open,
+        bystander,
+    } = h;
+    let (bystander_id, bystander_open) = bystander;
+    drop((open, bystander_open));
+    let World { dir, a, j, .. } = w;
+    drop((a, j));
+    let (j2, _) = Journal::open(dir.path(), opts(&clk)).unwrap();
+    for id in &ids {
+        assert!(j2.is_revoked(id), "{id} is revoked on disk");
+    }
+    assert!(!j2.is_revoked(&bystander_id));
+}
+
+#[test]
+fn the_token_plane_on_a_full_disk_revokes_the_tokens_of_every_job() {
+    let (w, full) = world_with_full_switch();
+    let tokens: Vec<Issued> = ["job-1", "job-1", "job-2", "job-2"]
+        .iter()
+        .map(|job| root(&w, "worker-1", job))
+        .collect();
+    let plane = TokenPlane {
+        authority: w.a.clone(),
+        jobs: vec![("c1".into(), "job-1".into()), ("c2".into(), "job-2".into())],
+    };
+    let scopes = vec!["c1".to_string(), "c2".to_string()];
+    let n = Narrowing {
+        txn: "t1".into(),
+        scope: "c1".into(),
+        subtree: scopes.clone(),
+        revoke_scopes: scopes,
+    };
+    full.store(true, Ordering::SeqCst);
+    let failed = plane.enforce(&n).unwrap_err();
+    assert!(
+        failed.contains("job job-1") && failed.contains("job job-2"),
+        "{failed}"
+    );
+    for t in &tokens {
+        assert!(w.j.is_revoked(&t.token_id), "{} unrevoked", t.token_id);
+    }
+    // A repeat of the transaction's step must not pass while the records are only in memory.
+    plane.enforce(&n).unwrap_err();
+    full.store(false, Ordering::SeqCst);
+    plane.enforce(&n).unwrap();
 }
 
 // ---- lifecycle, forgery, closing ----------------------------------------------
