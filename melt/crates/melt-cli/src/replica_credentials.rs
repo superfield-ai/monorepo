@@ -379,7 +379,7 @@ fn own_uid() -> Result<u32, String> {
         .map_err(|e| format!("cannot read this process's uid: {e}"))
 }
 
-/// The codes of a provider refusal of the scheduler's own call: the refused field and the reason, such as `token`
+/// The codes of a provider refusal of the scheduler's own call: the refused field and the reason, such as `request`
 /// and `grant-expired`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRefusal {

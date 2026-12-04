@@ -125,7 +125,7 @@ pub struct AuditRecord {
     /// The ttl an ISSUE asked for, in seconds.
     pub ttl_secs: Option<u64>,
     /// `ok`, or the refusal as it goes on the wire after `ERR ` (`forbidden uid=1000`, `expired`, `refused`,
-    /// `upstream-refused field=token reason=grant-expired`).
+    /// `upstream-refused field=request reason=grant-expired`).
     pub outcome: String,
 }
 

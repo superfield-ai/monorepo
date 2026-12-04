@@ -117,7 +117,7 @@ pub enum LeaseError {
     Random,
     /// The server could not check the peer, because an authority it asks refused the server's own call. For a
     /// scaled replica's socket that is the provider refusing the scheduler's job token. `field` and `reason` are
-    /// the authority's refusal codes, such as `token` and `grant-expired`. No lease was issued.
+    /// the authority's refusal codes, such as `request` and `grant-expired`. No lease was issued.
     UpstreamRefused { field: String, reason: String },
 }
 
