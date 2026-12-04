@@ -648,6 +648,172 @@ fn the_relying_party_and_origin_come_from_configuration_only() {
     assert_eq!((pk.rp_id(), pk.origin()), (RP_ID, ORIGIN));
 }
 
+// ---- the local plain-http origin ----
+
+const LOCAL_ORIGIN: &str = "http://localhost:8094";
+
+fn configured(env: &Env, rp_id: &str, origin: &str) -> Result<Passkeys, PasskeyError> {
+    Passkeys::new(
+        env.pool(),
+        env.audit(),
+        LoginGuard::with_defaults(),
+        &PasskeyConfig {
+            rp_id: rp_id.into(),
+            origin: origin.into(),
+        },
+    )
+}
+
+#[test]
+fn the_localhost_http_origin_is_accepted_under_the_relying_party_localhost() {
+    let env = Env::new();
+    for origin in [
+        "http://localhost",
+        "http://localhost:1",
+        "http://localhost:80",
+        LOCAL_ORIGIN,
+        "http://localhost:65535",
+    ] {
+        let pk =
+            configured(&env, "localhost", origin).unwrap_or_else(|e| panic!("{origin}: {e:?}"));
+        assert_eq!((pk.rp_id(), pk.origin()), ("localhost", origin));
+    }
+}
+
+/// Defeat run: accept every `http://` origin, and this test fails.
+#[test]
+fn defeat_run_every_other_plain_http_origin_is_refused() {
+    let env = Env::new();
+    let mut cases: Vec<(&str, &str)> = [
+        "http://127.0.0.1:8094",
+        "http://app.localhost",
+        "http://localhost.example.com",
+        "http://localhost@example.com",
+        "http://localhost:8094/x",
+        "http://localhost:0",
+        "http://localhost:abc",
+        "http://example.com",
+        // Other spellings of the loopback address.
+        "http://127.0.0.1",
+        "http://[::1]:8094",
+        "http://0.0.0.0:8094",
+        // Look-alike hosts.
+        "http://localhost.",
+        "http://localhost.:8094",
+        "http://localhostx",
+        "http://xlocalhost",
+        "http://localhost-example.com",
+        "http://LOCALHOST:8094",
+        "http://l\u{43e}calhost:8094",
+        // A userinfo part.
+        "http://localhost:8094@example.com",
+        "http://user@localhost:8094",
+        // A port that is not a decimal number from 1 to 65535.
+        "http://localhost:",
+        "http://localhost:65536",
+        "http://localhost:99999999999999999999",
+        "http://localhost:+8094",
+        "http://localhost:-1",
+        "http://localhost:08094",
+        "http://localhost: 8094",
+        "http://localhost:\u{ff18}",
+        "http://localhost:8094:8095",
+        // Anything after the port, or around the origin.
+        "http://localhost/",
+        "http://localhost:8094/",
+        "http://localhost:8094?x",
+        "http://localhost:8094#x",
+        "http://localhost:8094\\x",
+        "http://localhost:8094 ",
+        "http://localhost:8094\n",
+        " http://localhost:8094",
+        // Another spelling of the scheme, or none.
+        "HTTP://localhost:8094",
+        "http:/localhost:8094",
+        "http:localhost:8094",
+        "localhost:8094",
+        "ws://localhost:8094",
+        "",
+    ]
+    .into_iter()
+    .map(|origin| ("localhost", origin))
+    .collect();
+    // The local origin under any relying-party id other than `localhost`, spelled exactly.
+    for rp_id in [
+        "example.com",
+        "LOCALHOST",
+        "localhost.",
+        "app.localhost",
+        "",
+    ] {
+        cases.push((rp_id, "http://localhost"));
+        cases.push((rp_id, LOCAL_ORIGIN));
+    }
+    // No relying-party id gets a plain-http origin of its own host, loopback or not.
+    cases.push(("example.com", "http://example.com"));
+    cases.push(("app.localhost", "http://app.localhost"));
+    cases.push(("localhost.", "http://localhost.:8094"));
+    cases.push(("127.0.0.1", "http://127.0.0.1:8094"));
+    for (rp_id, origin) in cases {
+        let got = configured(&env, rp_id, origin).map(|pk| pk.origin().to_string());
+        assert!(
+            matches!(got, Err(PasskeyError::Config(_))),
+            "{rp_id:?} {origin:?}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn ceremonies_at_the_localhost_origin_verify_it_exactly() {
+    let env = Env::new();
+    let pk = configured(&env, "localhost", LOCAL_ORIGIN)
+        .unwrap()
+        .with_clock(|| NOW);
+    let others = [
+        "http://localhost:8095",
+        "https://localhost:8094",
+        "http://localhost",
+        "http://127.0.0.1:8094",
+        "http://localhost:8094/",
+    ];
+
+    // A registration from any other origin stores nothing.
+    for other in others {
+        let mut a = SoftAuthenticator::new(other, "localhost");
+        let options = pk.begin_registration("alice").unwrap();
+        ceremony(
+            pk.finish_registration("alice", a.register(&options).as_bytes()),
+            "Origin",
+        );
+    }
+    assert_eq!(env.credentials(), 0);
+
+    let mut a = SoftAuthenticator::new(LOCAL_ORIGIN, "localhost");
+    let options = pk.begin_registration("alice").unwrap();
+    pk.finish_registration("alice", a.register(&options).as_bytes())
+        .unwrap();
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    assert_eq!(
+        pk.finish_assertion("alice", IP, a.assert(&options).as_bytes())
+            .unwrap(),
+        "alice"
+    );
+
+    // The same key, credential and relying party: only the origin in the client data differs. A new limiter for
+    // each, so no refusal here is the rate limiter's.
+    for other in others {
+        let pk = configured(&env, "localhost", LOCAL_ORIGIN)
+            .unwrap()
+            .with_clock(|| NOW);
+        a.origin = other.into();
+        let options = pk.begin_assertion("alice", IP).unwrap();
+        ceremony(
+            pk.finish_assertion("alice", IP, a.assert(&options).as_bytes()),
+            "Origin",
+        );
+    }
+}
+
 // ---- rate limit and audit ----
 
 #[test]
