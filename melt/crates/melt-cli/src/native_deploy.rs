@@ -25,9 +25,10 @@ use std::time::Duration;
 use fastenv::backend::{
     Backend, Credentials, DeploymentId, Envelope, FileMount, HealthState, ImageIds,
     ImageRef as WireImage, IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadTimeouts,
-    ReadinessProbe, RequestId, Scope, ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport,
-    VolumeMount, WireBackend, PROTOCOL_VERSION,
+    ReadinessProbe, RequestId, Scope, ServiceId, ServiceSpec as WireSpec, SessionId, VolumeMount,
+    PROTOCOL_VERSION,
 };
+use melt_runtime::fastenv_token::TokenSource;
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
     RollbackClaim, RunStep, Selection, State,
@@ -39,6 +40,7 @@ use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
 use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::deploy::plan::{broker_checks, not_planned, refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
@@ -1585,8 +1587,8 @@ pub fn run_scaled(
     crate::scheduler_wiring::run_scaled(configs, deps, stop, &keep, observe)
 }
 
-/// The provider client of `melt deploy`, `melt deploy scheduler` and the backup worker. It reads the
-/// token file again when a call is refused `grant-expired` ([`RereadBackend`]).
+/// The provider client of `melt deploy`, `melt deploy scheduler` and the backup worker. It takes the next
+/// token from the spec's source when a call is refused `grant-expired` ([`RereadBackend`]).
 pub(crate) fn connect(spec: &Spec) -> Result<RereadBackend, String> {
     connect_with(spec, None)
 }
@@ -1599,24 +1601,34 @@ pub(crate) fn connect_with(
 ) -> Result<RereadBackend, String> {
     let c = spec
         .fastenv
-        .clone()
+        .as_ref()
         .expect("checked when the spec was parsed");
-    RereadBackend::new(move || {
-        let token = fs::read_to_string(&c.token_file)
-            .map_err(|e| format!("cannot read the job token {}: {e}", c.token_file.display()))?;
-        let t = UnixTransport::connect(&c.socket).map_err(|e| {
+    RereadBackend::new(&c.socket, &c.token, timeouts)
+}
+
+/// The token source of `fastenv.token_ccsd`: the CCSD static secret `path`, which the daemon at `socket`
+/// releases to this process's UID (ccsd ADR 0012, socket release). An error names the spec's field.
+pub(crate) fn ccsd_token_source(socket: PathBuf, path: String) -> TokenSource {
+    TokenSource::ccsd(socket.clone(), path.clone(), move || {
+        let mut client = CcsdClient::connect(&socket, CCSD_CALL_TIMEOUT).map_err(|e| {
             format!(
-                "cannot reach the fastenv service at {}: {e}",
-                c.socket.display()
+                "fastenv.ccsd_socket: no CCSD daemon accepts a connection at {}: {e}",
+                socket.display()
             )
         })?;
-        let t = match timeouts {
-            Some(timeouts) => t.with_read_timeouts(timeouts),
-            None => t,
-        };
-        WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
-            .map_err(|e| format!("the fastenv service refused the connection: {e}"))
+        let (secret, _version) = client
+            .secret_release(&path)
+            .map_err(|e| format!("fastenv.token_ccsd: CCSD did not release {path}: {e}"))?;
+        std::str::from_utf8(&secret)
+            .map(|t| Zeroizing::new(t.trim().to_owned()))
+            .map_err(|_| format!("fastenv.token_ccsd: {path} does not hold a token"))
     })
+}
+
+/// The refusal of a `fastenv.token_ccsd` that cannot be released, before any change. The released token
+/// is held for the run. A `token_file` is not read here.
+fn fastenv_token_refusal(spec: &Spec) -> Option<String> {
+    spec.fastenv.as_ref()?.token.hold().err()
 }
 
 fn options(spec: &Spec) -> Options {
@@ -1904,9 +1916,9 @@ impl<'a> ProviderTools<'a> {
             .fastenv
             .as_ref()
             .ok_or("fastenv: section missing")?;
-        NativeJobs::connect(
+        NativeJobs::connect_from(
             &c.socket,
-            &c.token_file,
+            &c.token,
             &c.deployment,
             &session_id(&c.deployment, what),
         )
@@ -2115,8 +2127,8 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Ve
     let until = std::time::Instant::now() + LEFTOVER_BOUND;
     let mut ended: Vec<String> = Vec::new();
     loop {
-        // A new client on each round reads the token file again.
-        let left = NativeJobs::connect(&c.socket, &c.token_file, &c.deployment, &session).and_then(
+        // A new client on each round reads a token file again. A token from CCSD is held until refused.
+        let left = NativeJobs::connect_from(&c.socket, &c.token, &c.deployment, &session).and_then(
             |jobs| {
                 let seen = jobs.observe(&tool).map_err(|e| e.to_string())?;
                 if !seen.alive() {
@@ -2261,6 +2273,9 @@ fn keep_upstream_names(spec: &Spec, want: &mut Desired) {
 
 #[doc(hidden)]
 pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> {
+    if let Some(r) = fastenv_token_refusal(spec) {
+        return Ok(refused(vec![r]));
+    }
     fetch_user_images(spec);
     let mut want = match desired(spec) {
         Ok(d) => d,
@@ -2438,6 +2453,9 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
         Ok(c) => c,
         Err(rs) => return Ok(refused(rs)),
     };
+    if let Some(r) = fastenv_token_refusal(spec) {
+        return Ok(refused(vec![r]));
+    }
     // The deploy refuses a layout that lacks a point, so the plan does too.
     let points = layout_point_refusals(spec);
     if !points.is_empty() {

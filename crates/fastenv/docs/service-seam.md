@@ -3720,7 +3720,10 @@ owner: the service itself runs on that authority, and `unenroll-controller` or
 A token from `grant-job` is no exception. A job prepared with one and with no
 wall clock in its spec is renewed after the grant's lifetime has passed, until
 `revoke-job`, `unenroll-controller` or the job's end. A job that must end with
-its grant names `limits.wall_clock_secs`.
+its grant names a `limits.wall_clock_secs` shorter than the time left on that
+token when `prepare` is sent. Leave a margin for `prepare` itself, near whose end
+the deadline starts, and for the watchdog's kill grace. Nothing compares the two,
+so a longer one lets the job run past its grant.
 
 A refused renewal cuts nothing early. The relay ends at the expiry it already
 has, so authority outlives the lost condition by one window at most. The window
@@ -3731,8 +3734,13 @@ the running daemon and may not be on disk yet ("What a revoke guarantees on a
 full disk"), so repeat it until it succeeds. A later
 tick renews if every check holds again before that expiry, so a later
 `run-enrolled` for the same principal restarts the renewal of any relay not yet
-expired. An expired relay is never revived. `stop`, `remove`, a job's own exit
-and an explicit relay revoke end the relay at once, as before. So does a policy
+expired. A renewal is refused while the clock reads at or past the expiry. Expiry itself
+is not recorded, though: a host clock set back before the expiry makes an
+expired relay that is still open admit new connections again, as it did before
+renewal existed, and it can then be renewed. `stop`, `remove`
+and a job's own exit end the relay at once, as before. So would a relay revoke
+alone (`Server::revoke_relay`), which no operator command or socket operation
+calls. So does a policy
 tightening wherever its planes are wired. The served `fastenv serve` wires none.
 
 `melt deploy stop` and `fastenv unenroll-controller` are the operator's tools
@@ -4743,6 +4751,18 @@ Evidence, advisory, development host, fixture cgroup host with the server in the
 What is not proven: a peer of another uid on the socket (this host cannot connect as one, so the test asks `check_operator_peer` with another uid directly), a real `melt deploy` run under `run-enrolled` against the shipped `fastenv serve` (no melt change is part of this feature), and a grant-host job under this token.
 
 Renewal evidence, advisory, development host, CI image, fixture cgroup host with the server in the test process: the shipped `fastenv run-enrolled --renew --ttl-secs 6` runs a command that reads the token file at 1 s and at 9 s, gets two tokens, and the server admits each when it is read. Stderr names two renewed token IDs and holds no token. Without `--renew` the call at 9 s is `grant-expired`. After `unenroll-controller` the next renewal is logged `not-enrolled`, nothing is enrolled, and the command exits with its own code. `a_renewal_issues_only_to_the_process_enrolled_now` covers the daemon's rule. Defeat run: `defeat_run_renewal_writing_in_place_exposes_a_torn_token` (`watcher_token::Defeat::WriteInPlace`). melt's side is in `melt/docs/design/deploy.md`, "Worker scaling". Not run: a renewal against the shipped `fastenv serve`, and a grant host.
+
+The CCSD destination (feature `fastenv-deploy-token-from-ccsd`, code `watcher_token::TokenDestination` and `ccsd_store.rs`). It exists so that no deploy token file is written.
+
+- `run-enrolled` takes exactly one destination: `--out FILE`, or `--out-ccsd PATH` with `--ccsd-socket SOCKET`. Both, neither, and one of `--out-ccsd` and `--ccsd-socket` without the other are refused before anything is enrolled, naming the flags.
+- With `--out-ccsd`, fastenv stores the token as a CCSD static secret at PATH (`SecretStore`, wire type 58, ccsd ADR 0012) for the uid that runs the command, and writes no file. It speaks to CCSD through `ccsd-protocol` only. The command is released only after the store succeeds. A refused store, or a socket that does not answer, ends the command before it runs, and fastenv exits 1 naming CCSD's refusal. The connect, and each read and write, give up after 10 seconds. No test covers a daemon that does not answer.
+- With `--renew`, each new token is a new version of the same path. A refused renewal store is logged by name and the command keeps running, as every failed renewal does. The next try is a full renewal interval later, which is after the current token lapses.
+- A store replaces whatever static secret PATH held, so each process needs a path that holds nothing else. fastenv does not check which process listens on SOCKET, so the path to it must be one only CCSD can bind.
+- The token is never in the command's arguments or environment, a log, an error or a file. It leaves fastenv only in the store request.
+- CCSD stores a secret for a configured administrator only, so the account that runs `run-enrolled --out-ccsd` must be one. An account that is not uses `--out`. The policy needs an `Allow` rule for action `Release` on PATH and that uid that names `socket-release`.
+- Any process of that uid that reaches the CCSD socket and passes policy can release the token. The token stays bound to the enrolled process, so fastenv refuses it from another (`token-audience-mismatch`).
+
+Evidence, advisory, development host. fastenv side: the shipped `fastenv run-enrolled` against a CCSD socket double in the test process that speaks `ccsd-protocol`, keeps no store and applies no policy (`run_enrolled_stores_the_token_in_ccsd_before_the_command_runs`, `run_enrolled_refused_store_never_runs_the_command`, `run_enrolled_renew_stores_each_new_token_in_ccsd`, `a_refused_renewal_store_is_logged_and_the_command_runs_on`, `run_enrolled_takes_exactly_one_token_destination`). melt's side, with the real `ccsd`, is in `melt/docs/design/deploy.md`, "The fastenv token source". Not run: the shipped `fastenv serve` with a real `ccsd`, and a grant host.
 
 ### The job grant, as implemented
 
