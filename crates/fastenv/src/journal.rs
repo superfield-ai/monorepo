@@ -1949,19 +1949,21 @@ impl Journal {
 
     // ---- revocations -------------------------------------------------------
 
-    /// Revoke a token durably. It returns only after the record is fsynced.
+    /// Revoke a token durably. It answers `Ok` only after the record is fsynced. A record the disk
+    /// refuses is applied in memory, so [`Journal::is_revoked`] holds from then on, and is kept to be
+    /// written later. This call and every repeat of it answer `Degraded` until it is written.
     pub fn revoke_token(&self, token_id: &str, reason: &str) -> Result<(), JournalError> {
         let mut g = self.lock();
         g.guard(Class::Terminal)?;
-        if g.state.revoked.contains_key(token_id) {
-            return Ok(());
+        if !g.state.revoked.contains_key(token_id) {
+            let rec = Record::Revoke {
+                token: token_id.to_owned(),
+                reason: reason.to_owned(),
+                at_ms: g.opts.clock.now_ms(),
+            };
+            g.append(&rec, Class::Terminal)?;
         }
-        let rec = Record::Revoke {
-            token: token_id.to_owned(),
-            reason: reason.to_owned(),
-            at_ms: g.opts.clock.now_ms(),
-        };
-        g.append(&rec, Class::Terminal)?;
+        // Revoked in memory is not durable: a repeat is asked this too.
         if g.undurable
             .iter()
             .any(|r| matches!(r, Record::Revoke { token, .. } if token == token_id))

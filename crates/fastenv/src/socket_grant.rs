@@ -867,14 +867,26 @@ impl Authority {
     // ---- revoking --------------------------------------------------------------
 
     /// Revoke a token and, through its ancestry, every token derived from it.
-    /// The record is durable before this returns, and open connections that
-    /// presented the token or a descendant are closed.
+    /// Open connections that presented the token or a descendant are closed,
+    /// whether or not the record could be written. `Ok` means the record is
+    /// durable. `persistence-failed` means it is not: the journal holds it in
+    /// memory, and a repeat answers the same until it is written.
     pub fn revoke(&self, token_id: &str, reason: &str) -> Result<(), Refusal> {
-        self.journal
-            .revoke_token(token_id, reason)
-            .map_err(|_| refuse("journal", PERSISTENCE_FAILED))?;
+        let recorded = self.journal.revoke_token(token_id, reason);
         self.close_connections_of(token_id);
-        Ok(())
+        recorded.map_err(|_| refuse("journal", PERSISTENCE_FAILED))
+    }
+
+    /// Revoke every one of `ids`. A record the disk refuses never stops the
+    /// loop: every token is attempted, then the failure is returned.
+    fn revoke_each(&self, ids: &[String], reason: &str) -> Result<usize, Refusal> {
+        let mut outcome = Ok(ids.len());
+        for id in ids {
+            if let Err(refused) = self.revoke(id, reason) {
+                outcome = Err(refused);
+            }
+        }
+        outcome
     }
 
     /// The job ended or was cancelled: revoke every token of the job.
@@ -886,10 +898,7 @@ impl Authority {
             .filter(|(_, t)| t.claims.job == job)
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &ids {
-            self.revoke(id, reason)?;
-        }
-        Ok(ids.len())
+        self.revoke_each(&ids, reason)
     }
 
     /// The job ended or was cancelled: revoke every token of the job that was issued to `principal`.
@@ -902,10 +911,7 @@ impl Authority {
             .filter(|(_, t)| t.claims.job == job && t.claims.aud_principal == principal)
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &ids {
-            self.revoke(id, reason)?;
-        }
-        Ok(ids.len())
+        self.revoke_each(&ids, reason)
     }
 
     /// The incarnation is retired: revoke every token bound to it.
@@ -917,10 +923,7 @@ impl Authority {
             .filter(|(_, t)| t.claims.incarnation == inc.as_str())
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &ids {
-            self.revoke(id, reason)?;
-        }
-        Ok(ids.len())
+        self.revoke_each(&ids, reason)
     }
 
     fn close_connections_of(&self, token_id: &str) {
