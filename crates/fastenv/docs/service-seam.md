@@ -524,8 +524,8 @@ Rules as implemented:
 - What a revoke guarantees on a full disk (feature
   `fastenv-bulk-revoke-reaches-every-token-on-a-full-disk`): a bulk revoke
   attempts every token it selected. Each is refused by this process from then
-  on, and every open connection that presented it or a descendant is closed,
-  whether or not its record is durable. If any record is not durable, the call
+  on, and every open connection recorded as having presented it or a descendant
+  is closed, whether or not its record is durable. If any record is not durable, the call
   returns `persistence-failed` after the last token was attempted. A repeated
   single or bulk revoke does not succeed while the record of a selected token is
   only in memory. The held records are written by the next journal write that
@@ -539,6 +539,11 @@ Rules as implemented:
   the early return restored in the bulk loop,
   `end_job_of_on_a_full_disk_revokes_and_disconnects_every_token` fails because
   a token is left unrevoked.
+- Two windows are not closed, on a full disk or off it. Both are older than the
+  feature above and were found by reading its code, not run. A request that
+  passed the revocation check just before the revoke landed is admitted once,
+  and its connection stays open. Its later lines are refused. A token whose
+  issue is in progress while a bulk revoke selects its tokens is not selected.
 
 - Delegation has no wire verb: `delegate_token` and `revoke_token` are deleted.
   `Authority::issue_child` is the library call. A child grant that is not a

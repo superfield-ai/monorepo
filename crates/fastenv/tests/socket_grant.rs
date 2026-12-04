@@ -1152,6 +1152,34 @@ fn retire_incarnation_on_a_full_disk_revokes_and_disconnects_every_token() {
 }
 
 #[test]
+fn a_bulk_revoke_whose_later_records_are_written_still_reports_the_refused_one() {
+    // Only the first record is refused, on its attempt and on the retry from the reserve.
+    let refusals = Arc::new(AtomicU64::new(0));
+    let seen = refusals.clone();
+    let hook: FaultHook = Arc::new(move |kind, point, _| {
+        if kind == "revoke"
+            && point == Point::BeforeWrite
+            && seen.fetch_add(1, Ordering::SeqCst) < 2
+        {
+            Fault::NoSpace
+        } else {
+            Fault::None
+        }
+    });
+    let w = world_with(Some(hook));
+    let h = held(&w);
+    let refused =
+        w.a.end_job_of("worker-1", "job-1", "job ended")
+            .unwrap_err();
+    assert_eq!(refused.reason, PERSISTENCE_FAILED);
+    assert_eq!(w.j.undurable_count(), 0, "the later writes flushed it");
+    for id in &h.ids {
+        assert!(w.j.is_revoked(id), "{id} was left unrevoked");
+    }
+    assert_eq!(w.a.end_job_of("worker-1", "job-1", "job ended").unwrap(), 3);
+}
+
+#[test]
 fn a_revocation_held_in_memory_is_not_success_until_it_is_written() {
     let (w, full) = world_with_full_switch();
     let h = held(&w);
