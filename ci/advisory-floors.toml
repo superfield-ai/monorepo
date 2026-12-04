@@ -5,6 +5,8 @@
 # audits holds `crate` below `patched`, and names the advisories. A floor never accepts or hides a finding. A floor
 # for a crate no audited lockfile holds fails the gate too, so a misspelled name cannot pass.
 #
+# On a host with network, bash scripts/check-github-advisory-floors.sh fails on an open GitHub alert with no floor here.
+#
 # From the open GitHub alerts of 25 November 2026 (workspace-dependency-advisories-cleared).
 
 # GHSA-m665-v7pm-7grj (critical) is patched in 9.0.5, the others in 9.0.0. RustSec added them on 17 November 2026

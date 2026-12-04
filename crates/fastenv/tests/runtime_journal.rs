@@ -1260,6 +1260,42 @@ fn a_full_disk_stops_new_work_and_a_terminal_record_uses_the_reserve() {
 }
 
 #[test]
+fn a_revocation_with_no_space_is_held_and_every_repeat_is_refused_until_it_is_written() {
+    let d = tmp();
+    let clk = clock();
+    let full = Arc::new(AtomicUsize::new(0));
+    let f2 = full.clone();
+    let hook: FaultHook = Arc::new(move |_, p, _| {
+        if f2.load(Ordering::SeqCst) == 1 && p == Point::BeforeWrite {
+            Fault::NoSpace
+        } else {
+            Fault::None
+        }
+    });
+    let mut o = opts(&clk, BOOT);
+    o.fault = Some(hook);
+    let (j, _) = Journal::open(d.path(), o).unwrap();
+    j.revoke_token("tok-durable", "r").unwrap();
+    full.store(1, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert!(matches!(
+            j.revoke_token("tok-held", "r"),
+            Err(JournalError::Degraded(_))
+        ));
+        assert!(j.is_revoked("tok-held"));
+        assert_eq!(j.undurable_count(), 1);
+    }
+    // A revocation that is already on disk stays a success.
+    j.revoke_token("tok-durable", "r").unwrap();
+    full.store(0, Ordering::SeqCst);
+    j.revoke_token("tok-held", "r").unwrap();
+    assert_eq!(j.undurable_count(), 0);
+    drop(j);
+    let (j, _) = open(d.path(), &clk);
+    assert!(j.is_revoked("tok-held") && j.is_revoked("tok-durable"));
+}
+
+#[test]
 fn a_terminal_outcome_with_no_space_at_all_is_reported_as_not_durable_then_flushed() {
     let d = tmp();
     let clk = clock();

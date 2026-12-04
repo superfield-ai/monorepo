@@ -265,12 +265,14 @@ check bash ci/check-wham-excluded.sh --selftest
 check bash ci/check-wham-excluded.sh
 
 step "dependency audit"
-# cargo audit on both audited lockfiles, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
+# cargo audit on every audited lockfile, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
 # pins. It reads lockfiles only, so it runs in every mode. A missing or stale database, an expired
-# or unused entry in ci/cargo-audit-ignore.toml, any unreviewed advisory, and a crate below its floor in
-# ci/advisory-floors.toml fail.
+# or unused entry in ci/cargo-audit-ignore.toml, any unreviewed advisory, a crate below its floor in
+# ci/advisory-floors.toml, and a committed Cargo.lock that is neither audited nor exempt fail.
 check python3 scripts/check-cargo-audit.py --selftest
 check python3 scripts/check-cargo-audit.py
+# The host-only GitHub alert floor check needs network, so only its selftest on fixture alert lists runs here.
+check bash tests/github-advisory-floors-selftest.sh
 # melt-auth's bought passkey verifier keeps the filters it was chosen by: no OpenSSL, native-tls,
 # aws-lc, or HTTP client in its tree, an exact pin, and a deps.md line per new crate.
 check bash scripts/check-melt-auth-deps.sh

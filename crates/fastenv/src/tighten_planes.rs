@@ -53,12 +53,18 @@ impl Plane for TokenPlane {
         Ok(())
     }
     fn enforce(&self, n: &Narrowing) -> Result<(), String> {
-        for job in pick(&self.jobs, &n.revoke_scopes) {
-            self.authority
-                .end_job(job, "policy tightened")
-                .map_err(|r| format!("job {job}: {r:?}"))?;
+        // Every job is attempted: one the disk refuses must not leave the next one's tokens usable.
+        let failed: Vec<String> = pick(&self.jobs, &n.revoke_scopes)
+            .filter_map(|job| {
+                let refused = self.authority.end_job(job, "policy tightened").err()?;
+                Some(format!("job {job}: {refused:?}"))
+            })
+            .collect();
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
         }
-        Ok(())
     }
     fn residual(&self, n: &Narrowing) -> Result<Vec<String>, String> {
         let mut left = Vec::new();

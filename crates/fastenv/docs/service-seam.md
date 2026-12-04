@@ -407,8 +407,11 @@ Journal rules:
   cursor ahead of the head is refused. Retention is a count budget
   (`max_events`). The contract's 24 hour floor is not enforced: under the
   budget an event is kept without limit, and over it the oldest is dropped.
-- Token revocations are journaled and acknowledged after fsync. This feature
-  stores them. `fastenv-socket-grant` uses them.
+- Token revocations are journaled and acknowledged after fsync. A revocation
+  record the disk refuses is held in memory like any terminal record. The token
+  reads as revoked from then on, and every `revoke_token` of it answers
+  `persistence-failed` until the record is written. This feature stores
+  revocations. `fastenv-socket-grant` uses them.
 
 Recovery rules, in `recovery::reconcile`:
 
@@ -511,12 +514,36 @@ Rules as implemented:
 - Lifetime: default 15 minutes, maximum 60, never past the job deadline or the
   parent token. An explicit lifetime past a cap is refused. The default is
   clamped to it. There is no renewal.
-- Revocation: `Authority::revoke` journals the token ID and returns after the
-  fsync. It then shuts down every open connection that presented the token or a
-  descendant. A descendant is refused through its ancestor list, with no extra
-  record. `end_job` and `retire_incarnation` revoke by job and by incarnation.
-  An incarnation the journal shows as exited, failed or removed ends its tokens
-  on the next request, whether or not anyone called `retire_incarnation`.
+- Revocation: `Authority::revoke` journals the token ID and shuts down every
+  open connection that presented the token or a descendant. It succeeds only
+  after the fsync. A descendant is refused through its ancestor list, with no
+  extra record. `end_job`, `end_job_of` and `retire_incarnation` revoke by job
+  and by incarnation. An incarnation the journal shows as exited, failed or
+  removed ends its tokens on the next request, whether or not anyone called
+  `retire_incarnation`.
+- What a revoke guarantees on a full disk (feature
+  `fastenv-bulk-revoke-reaches-every-token-on-a-full-disk`): a bulk revoke
+  attempts every token it selected. Each is refused by this process from then
+  on, and every open connection recorded as having presented it or a descendant
+  is closed, whether or not its record is durable. If any record is not durable, the call
+  returns `persistence-failed` after the last token was attempted. A repeated
+  single or bulk revoke does not succeed while the record of a selected token is
+  only in memory. The held records are written by the next journal write that
+  the disk accepts, such as a repeat of the revoke. Nothing writes them on a
+  timer. A daemon that restarts first loses them. It still refuses every earlier
+  token, because its signing key is new. Tests: the `on_a_full_disk` tests and
+  `a_revocation_held_in_memory_is_not_success_until_it_is_written` in
+  `tests/socket_grant.rs`, and
+  `a_revocation_with_no_space_is_held_and_every_repeat_is_refused_until_it_is_written`
+  in `tests/runtime_journal.rs`. Defeat run, by hand on 4 December 2026: with
+  the early return restored in the bulk loop,
+  `end_job_of_on_a_full_disk_revokes_and_disconnects_every_token` fails because
+  a token is left unrevoked.
+- Two windows are not closed, on a full disk or off it. Both are older than the
+  feature above and were found by reading its code, not run. A request that
+  passed the revocation check just before the revoke landed is admitted once,
+  and its connection stays open. Its later lines are refused. A token whose
+  issue is in progress while a bulk revoke selects its tokens is not selected.
 
 - Delegation has no wire verb: `delegate_token` and `revoke_token` are deleted.
   `Authority::issue_child` is the library call. A child grant that is not a
@@ -3702,9 +3729,9 @@ A refused renewal cuts nothing early. The relay ends at the expiry it already
 has, so authority outlives the lost condition by one window at most. The window
 is measured on the host's wall clock, as the expiry always was: a clock that
 jumps forward over a renewal and is then set back stretches that window by the
-jump. A revocation that returns an error may have recorded only part of what it
-named (`end_job` stops at the first record the disk refuses), so repeat it until
-it succeeds. A later
+jump. A token revocation that returns `persistence-failed` has taken effect in
+the running daemon and may not be on disk yet ("What a revoke guarantees on a
+full disk"), so repeat it until it succeeds. A later
 tick renews if every check holds again before that expiry, so a later
 `run-enrolled` for the same principal restarts the renewal of any relay not yet
 expired. A renewal is refused while the clock reads at or past the expiry. Expiry itself
@@ -4806,7 +4833,7 @@ What it does:
 - **The fence is durable and in the scope tree.** `ScopeTree::fence_policy` writes the fence to the tree's journal before it returns. A fenced scope admits no `reserve`, and a prepared child under it is refused at `activate` and cancelled, so a held child is never released while a transaction is open. `NestRuntime::launch_child` refuses with `policy-fenced`. Each plane fences its own mediated operations: the socket-grant authority refuses any issue, delegation or request for a fenced job (`policy-fenced`), a relay refuses opens (`relay-policy-fenced`), the activation authority refuses to verify or consume a receipt (`PolicyFenced`), and the reservation store refuses acquire, renew and every reservation mutation for a fenced deployment.
 - **Descendants are narrowed in place where that is possible, deepest first.** Cgroup ceilings are lowered and the scope's spawner replaces its pinned policy with `Order::Narrow` (launcher feature `nest-narrow`; `ParentAuthority::narrow`). Approvals made against the old version are then stale at the spawner (`stale-policy`), and a wider request is refused at the spawner on the narrower pinned ceilings, so layer 2 is narrowed too, not only the host's layer 1.
 - **What cannot be narrowed in place is ended.** A scope that holds a grant whose access the new boundary removes or lowers, a delegable bind its parent grant no longer allows, or a depth past the new maximum, is ended with its subtree and observed empty by the kernel's recursive view. A narrowing the runtime cannot do is escalated to the same ending and never skipped: a cgroup driver that cannot lower a ceiling, or a spawner whose launcher does not list `nest-narrow`. Usage already above a new ceiling is not a narrowing: that scope is ended and observed.
-- **Mediated authority that cannot be narrowed in place is revoked for the scopes whose policy changed.** A signed token, a relay grant, a prepared credential record and a controller lease are withdrawn for the narrowed, the ended and the tightened scope, and the owner issues new ones under the new version. Each plane then reads the authority back. The four planes are named `child-tokens`, `relays`, `credentials` and `controller-expiry`. The `relays` plane reports a relay clean only when it is revoked and no pair is live (`Relay::live_pairs` is zero), never on the revoked flag alone. A request that requires a plane which is not wired is refused as unsupported (`PlaneUnsupported`), and a transaction that recorded a plane stays pending if a restart no longer wires it.
+- **Mediated authority that cannot be narrowed in place is revoked for the scopes whose policy changed.** A signed token, a relay grant, a prepared credential record and a controller lease are withdrawn for the narrowed, the ended and the tightened scope, and the owner issues new ones under the new version. The `child-tokens` plane attempts every selected job before it reports the ones whose revocation records were not written. Each plane then reads the authority back. The four planes are named `child-tokens`, `relays`, `credentials` and `controller-expiry`. The `relays` plane reports a relay clean only when it is revoked and no pair is live (`Relay::live_pairs` is zero), never on the revoked flag alone. A request that requires a plane which is not wired is refused as unsupported (`PlaneUnsupported`), and a transaction that recorded a plane stays pending if a restart no longer wires it.
 
 - **Verification reads the enforcing parts, not the enforcing call.** The spawner's pinned version comes from a ping, the ceilings and usage come from the cgroup files, a scope that was ended must be `Closed` in the tree and recursively empty in the kernel's view, and each plane reports the authority it still sees. Anything not observed is pending with the residual named, the fence up and the previous policy in force. A retry (`Tightener::retry`) runs the same transaction again.
 - **A restart keeps the fence and says what is left.** `Tightener::recover` re-fences every unresolved transaction first, then ends every open scope (the runtime adopts nothing), then commits only what it observes. A scope that cannot be observed ended leaves the transaction pending with that scope in the residual list. The commit and the release of the fence are separate durable records, so a crash between them leaves a committed policy with the fence still up until recovery releases it.
