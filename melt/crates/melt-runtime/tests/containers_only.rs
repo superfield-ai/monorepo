@@ -161,8 +161,9 @@ fn the_scan_catches_planted_host_references_and_not_a_health_probe() {
 }
 
 /// The ways the passkey origin tests spell a web origin on `localhost`, or a near miss of one. None reaches a database.
-const WEB_ORIGINS: [&str; 7] = [
+const WEB_ORIGINS: [&str; 8] = [
     "http://localhost:",
+    "http://user@localhost:",
     "https://localhost:",
     "ws://localhost:",
     "HTTP://localhost:",
