@@ -18,6 +18,7 @@ revision ci/advisory-db.rev pins. This script refuses, by name:
   - a crate below its floor in ci/advisory-floors.toml, which covers the advisories the pinned database cannot see
   - a floor entry with no crate, no patched version, or no advisory, and a missing floor file
   - a floor for a crate that no audited lockfile holds, so a misspelled name cannot pass
+  - a committed Cargo.lock (`git ls-files`) that is in neither LOCKS nor EXEMPT
 
 It audits the lockfiles in LOCKS with one ignore list, and reports every lockfile's failures in one run.
 It reads only those lockfiles and needs no compile. cargo audit runs with --no-fetch and --no-yanked:
@@ -47,9 +48,24 @@ VERSION_FILE = "ci/cargo-audit.version"
 REV_FILE = "ci/advisory-db.rev"
 IGNORE_FILE = "ci/cargo-audit-ignore.toml"
 FLOORS_FILE = "ci/advisory-floors.toml"
-# ctl/crates/flowd-proto-grpc is a workspace member, so cargo builds it from the root lock. Its own committed lock is
-# still what GitHub reads, so it is audited too.
-LOCKS = ("Cargo.lock", "ctl/crates/flowd-proto-grpc/Cargo.lock")
+# Every committed Cargo.lock is in LOCKS or in EXEMPT. LOCKS holds the root lock and the lock of each crate that is its
+# own workspace, so cargo resolves it apart from the root lock.
+LOCKS = (
+    "Cargo.lock",
+    "anomaly/tools/gen-otlp-proto/Cargo.lock",
+    "melt/crates/melt-etl/no-store-probe/Cargo.lock",
+    "melt/crates/melt-ui/wasm-probe/Cargo.lock",
+)
+# A lockfile the gate does not audit, with the reason. Only a test fixture whose crates never build into a shipped
+# binary belongs here.
+FOOTPRINT = ("a test fixture of the build-cost measurement (ctl/scripts/rust-footprint.sh, ctl/tests/"
+             "rust_footprint_budget.rs). Its crates never build into a shipped binary")
+EXEMPT = {
+    "ctl/fixtures/rust-footprint/cli/Cargo.lock": FOOTPRINT,
+    "ctl/fixtures/rust-footprint/hello/Cargo.lock": FOOTPRINT,
+    "ctl/fixtures/rust-footprint/service/Cargo.lock": FOOTPRINT,
+    "ctl/fixtures/rust-footprint/workspace/Cargo.lock": FOOTPRINT,
+}
 IMAGE_DB = "/opt/rustsec-advisory-db"
 MAX_DB_AGE_DAYS = 30
 MAX_REVIEW_DAYS = 180
@@ -83,6 +99,22 @@ def git(db, *args):
     if out.returncode != 0:
         raise GateError(f"the advisory database at {db} is not a git checkout: {out.stderr.strip()}")
     return out.stdout.strip()
+
+
+def check_lock_coverage():
+    """Refuse a committed Cargo.lock that is neither audited nor exempt."""
+    out = subprocess.run(["git", "ls-files", "-z"], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise GateError(f"git ls-files failed, so the committed lockfiles are unknown: {out.stderr.strip()}")
+    committed = [path for path in out.stdout.split("\0") if os.path.basename(path) == "Cargo.lock"]
+    if "Cargo.lock" not in committed:
+        raise GateError("git ls-files does not list the root Cargo.lock, so the committed lockfiles are unknown")
+    stray = sorted(set(committed) - set(LOCKS) - set(EXEMPT))
+    if stray:
+        raise GateError(
+            f"committed but not audited: {', '.join(stray)}. Add each to LOCKS in scripts/check-cargo-audit.py, or to "
+            f"EXEMPT there with the reason its crates never build into a shipped binary."
+        )
 
 
 def check_database(db, want_rev, today):
@@ -276,6 +308,7 @@ def audit_args(db, lock):
 
 def run(env, today, audit=subprocess.run):
     """Run the gate in the current directory. `audit` runs the cargo commands, so the selftest can stand in for them."""
+    check_lock_coverage()
     check_cargo_audit(read_pin(VERSION_FILE), audit)
     db = database_path(env)
     committed = check_database(db, read_pin(REV_FILE), today)
@@ -314,11 +347,19 @@ def run(env, today, audit=subprocess.run):
 
 
 def selftest_run(today, floor, lock, refused):
-    """Run the whole gate on a scratch tree with a stand-in for cargo audit, so the floors stay wired into it."""
+    """Run the whole gate on a scratch repository with a stand-in for cargo audit, so each check stays wired into it."""
+    holds = {}  # lockfile -> the advisory ids the stand-in finds in it
 
     def audit(args, **_):
-        report = '{"vulnerabilities": {"list": []}, "warnings": {}}'
-        return subprocess.CompletedProcess(args, 0, "cargo-audit 1.0.0" if "--version" in args else report, "")
+        if "--version" in args:
+            return subprocess.CompletedProcess(args, 0, "cargo-audit 1.0.0", "")
+        ids = holds.get(args[args.index("--file") + 1], [])
+        if "--json" in args:
+            found = [{"advisory": {"id": i}, "package": {"name": "zip", "version": "9.8.2"}} for i in ids]
+            report = json.dumps({"vulnerabilities": {"list": found}, "warnings": {}})
+            return subprocess.CompletedProcess(args, 1 if ids else 0, report, "")
+        ignored = {value for flag, value in zip(args, args[1:]) if flag == "--ignore"}
+        return subprocess.CompletedProcess(args, 1 if set(ids) - ignored else 0, "", "")
 
     here = os.getcwd()
     with tempfile.TemporaryDirectory() as tree:
@@ -330,6 +371,7 @@ def selftest_run(today, floor, lock, refused):
         for cmd in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "db"]):
             subprocess.run(["git", "-C", db, *cmd], check=True, env=env)
         rev = git(db, "rev-parse", "HEAD")
+        subprocess.run(["git", "-C", tree, "init", "-q"], check=True, env=env)
 
         def write(path, text):
             full = os.path.join(tree, path)
@@ -337,23 +379,57 @@ def selftest_run(today, floor, lock, refused):
             with open(full, "w", encoding="utf-8") as fh:
                 fh.write(text)
 
+        def commit(path, text):
+            write(path, text)
+            subprocess.run(["git", "-C", tree, "add", "--", path], check=True, env=env)
+
+        def gate():
+            with contextlib.redirect_stdout(io.StringIO()):
+                run({"CARGO_AUDIT_DB": db}, today, audit)
+
         write(VERSION_FILE, "1.0.0\n")
         write(REV_FILE, rev + "\n")
         write(IGNORE_FILE, "")
         write(FLOORS_FILE, floor)
+        for path in LOCKS:
+            commit(path, lock("9.8.2"))
         os.chdir(tree)
         try:
             for old in LOCKS:
                 for path in LOCKS:
                     write(path, lock("7.2.0" if path == old else "9.8.2"))
-                with contextlib.redirect_stdout(io.StringIO()):
-                    refused(lambda: run({"CARGO_AUDIT_DB": db}, today, audit), f"{old}: zip 7.2.0 is below 9.0.5")
+                refused(gate, f"{old}: zip 7.2.0 is below 9.0.5")
             for path in LOCKS:
                 write(path, lock("9.8.2"))
-            with contextlib.redirect_stdout(io.StringIO()):
-                run({"CARGO_AUDIT_DB": db}, today, audit)
+            gate()
             write(FLOORS_FILE, floor.replace('"zip"', '"zpi"'))
-            refused(lambda: run({"CARGO_AUDIT_DB": db}, today, audit), "names crate zpi, which no")
+            refused(gate, "names crate zpi, which no")
+            write(FLOORS_FILE, floor)
+
+            # The ignore match is wired in: an entry that matches no finding in any lockfile is refused.
+            write(IGNORE_FILE, f'[[ignore]]\nid = "RUSTSEC-1"\ncrate = "zip"\nreason = "r"\nreview_by = "{today}"\n')
+            refused(gate, "entry RUSTSEC-1 matches no finding")
+            # The --ignore flags are wired in: a reviewed finding in every lockfile passes.
+            holds.update({path: ["RUSTSEC-1"] for path in LOCKS})
+            try:
+                gate()
+            except GateError as err:
+                raise AssertionError(f"a reviewed finding was refused, so --ignore did not reach cargo audit: {err}")
+            # The audit exit check is wired in: an unreviewed finding in any one lockfile is refused.
+            for bad in LOCKS:
+                holds.update({path: ["RUSTSEC-1"] for path in LOCKS})
+                holds[bad] = ["RUSTSEC-1", "RUSTSEC-2"]
+                refused(gate, f"{bad}: cargo audit found an advisory")
+            holds.clear()
+            write(IGNORE_FILE, "")
+
+            # Coverage: an exempt lockfile is not audited, and a committed lockfile in neither list is refused by name.
+            for path in EXEMPT:
+                commit(path, lock("7.2.0"))
+                holds[path] = ["RUSTSEC-2"]
+            gate()
+            commit("new/dir/Cargo.lock", lock("9.8.2"))
+            refused(gate, "committed but not audited: new/dir/Cargo.lock.")
         finally:
             os.chdir(here)
 
@@ -448,12 +524,14 @@ def selftest():
     check_floors_match(floors, [lock("1.0.0", name="other"), lock("9.8.2")])
     selftest_run(today, floor, lock, refused)
 
+    assert all(reason.strip() for reason in EXEMPT.values()) and not set(EXEMPT) & set(LOCKS)
     assert database_path({"CARGO_AUDIT_DB": "/x"}) == "/x"
     assert "--no-fetch" in audit_args("/x", "l") and "warnings" in audit_args("/x", "l")
     assert audit_args("/x", "some.lock")[-2:] == ["--file", "some.lock"]
     print("SELFTEST PASS  the audit gate refuses an expired, incomplete, unused, or far ignore entry, a finding "
           "at a version its entry does not list, a crate below its floor in any audited lockfile, a floor for a "
-          "crate no lockfile holds, and a missing, unpinned, or stale advisory database.")
+          "crate no lockfile holds, an unreviewed finding in any audited lockfile, a committed lockfile that is neither "
+          "audited nor exempt, and a missing, unpinned, or stale advisory database.")
 
 
 if __name__ == "__main__":
