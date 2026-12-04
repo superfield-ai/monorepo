@@ -95,7 +95,7 @@ Feature `melt-worker-credential-refusal-reason-and-ready-wait`. A new replica ha
 
 The default is 120 s (`DEFAULT_READY_BUDGET_MS` in `scheduler_controller.rs`). It was 2 s until 4 December 2026, which a healthy worker on a loaded host exceeded. Why 120 s:
 
-- Start times were read from the 91 replica starts with a credential lease in the grant-host reference runs kept on the developer host on 4 December 2026, from the provider's `create` record to the replica's first lease request. Half took 0.9 s or less, nine in ten 7.5 s or less, and the slowest took 24 s and 63 s. The runs had mixed load, some under heavy disk load. The sample holds only replicas that got as far as a lease, and registration follows the lease, so it is a lower bound. Advisory.
+- Start times were read from the 90 replica starts with a credential lease in the grant-host reference runs kept on the developer host on 4 December 2026, from the provider's `create` record to the replica's first lease request. Half took 0.9 s or less, nine in ten 7.5 s or less, and the slowest took 24 s and 63 s. The runs had mixed load, some under heavy disk load. The sample holds only replicas that got as far as a lease, and registration follows the lease, so it is a lower bound. Advisory.
 - A consumer's held dev run (30 November 2026, Melt pin `689737e44`) had 23 of 32 replicas of one worker stopped as failed 0.5 to 6.3 s after start. That the 2 s budget stopped all of them is the consumer's inference.
 - 120 s is about twice the slowest start read.
 
