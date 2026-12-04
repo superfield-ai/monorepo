@@ -21,9 +21,12 @@
 //!   statement runs. [`check_version`] lets every versioned operation refuse a mismatch.
 //! - **Not at startup.** The seed runs as the pre-rollout Job, with admin credentials. The app server never
 //!   links it into a request path.
+//! - **Run again after a lost lock race.** Services of the previous release may hold locks on the tables the seed
+//!   alters. [`apply`] runs the whole program again after a deadlock or a serialization failure, up to a fixed bound.
 
 use melt_pg::{Connection, PgError};
 use std::fmt;
+use std::time::Duration;
 
 use crate::schema::APP_DDL;
 
@@ -93,6 +96,16 @@ impl From<PgError> for SeedError {
 
 /// Advisory lock key, so two seeds never run at once.
 const LOCK_KEY: i64 = 0x6d65_6c74_7365_6564; // "meltseed"
+
+/// How many times [`apply`] runs the program before it gives up on a deadlock or a serialization failure.
+const ATTEMPTS: u32 = 5;
+/// The pause before the second attempt. It doubles before each later one.
+const FIRST_PAUSE: Duration = Duration::from_millis(200);
+
+/// SQLSTATEs after which the same program may succeed: `serialization_failure` and `deadlock_detected`.
+fn is_transient(code: &str) -> bool {
+    matches!(code, "40001" | "40P01")
+}
 
 /// Names a seed may drop from: lowercase letters, digits, underscores, and one optional `schema.` prefix.
 fn plain_name(s: &str) -> bool {
@@ -391,8 +404,9 @@ pub struct Applied {
 
 /// Apply the seed. `admin` must be connected to the app database as the admin role.
 ///
-/// A database recorded at a newer version is refused before any change. Any other failure rolls
-/// the whole transaction back and records nothing.
+/// A database recorded at a newer version is refused before any change. A failure rolls the whole
+/// transaction back and records nothing. After SQLSTATE `40P01` or `40001` the whole program runs again,
+/// with a growing pause, up to [`ATTEMPTS`] times in all. Each retry writes one line to stderr.
 pub fn apply(admin: &mut Connection, seed: &Seed) -> Result<Applied, SeedError> {
     validate(seed)?;
     let before = recorded_version(admin)?;
@@ -403,16 +417,41 @@ pub fn apply(admin: &mut Connection, seed: &Seed) -> Result<Applied, SeedError> 
             hint: newer_hint(),
         });
     }
-    if let Err(e) = admin.batch_execute(&program(seed)) {
-        // A failed batch leaves the transaction aborted. Close it before the connection is reused.
-        let _ = admin.batch_execute("ROLLBACK");
-        return Err(SeedError::Failed(e.to_string()));
-    }
+    run_program(admin, &program(seed))?;
     check_version(admin, seed.version)?;
     Ok(Applied {
         changed: before != Some(seed.version),
         version: seed.version,
     })
+}
+
+/// Run the program, and run it again while it fails with a transient SQLSTATE and attempts remain.
+fn run_program(admin: &mut Connection, program: &str) -> Result<(), SeedError> {
+    let mut attempt = 1;
+    let mut pause = FIRST_PAUSE;
+    loop {
+        let Err(e) = admin.batch_execute(program) else {
+            return Ok(());
+        };
+        // A failed batch leaves the transaction aborted. Close it before the connection is reused.
+        let _ = admin.batch_execute("ROLLBACK");
+        let Some(code) = e.sqlstate().filter(|c| is_transient(c)) else {
+            return Err(SeedError::Failed(e.to_string()));
+        };
+        if attempt >= ATTEMPTS {
+            return Err(SeedError::Failed(format!(
+                "{e} (gave up after {attempt} attempts)"
+            )));
+        }
+        // The SQLSTATE and the attempt only: the server's message can quote a statement or a value.
+        eprintln!(
+            "melt-data: seed attempt {attempt} of {ATTEMPTS} failed with SQLSTATE {code}, retrying in {} ms",
+            pause.as_millis()
+        );
+        std::thread::sleep(pause);
+        attempt += 1;
+        pause *= 2;
+    }
 }
 
 #[cfg(test)]
