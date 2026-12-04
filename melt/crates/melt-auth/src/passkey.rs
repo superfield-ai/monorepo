@@ -7,7 +7,8 @@
 //! buy-versus-build procedure leaves to Melt (step 2):
 //!
 //! - The relying-party id and the one allowed origin come from the deploy configuration ([`PasskeyConfig`]).
-//!   Nothing here reads the request `Host` header.
+//!   Nothing here reads the request `Host` header. The origin is `https://`, with one exception: `http://localhost`
+//!   or `http://localhost:<port>` under the relying-party id `localhost` ([`PasskeyConfig::origin`]).
 //! - Every ceremony is a row in `passkey_ceremonies`, bound to one subject, living at most
 //!   [`MAX_CEREMONY_SECS`]. Finishing a ceremony deletes its row in the same statement that reads it, so a
 //!   challenge works once across every process, however many race.
@@ -185,6 +186,12 @@ pub struct PasskeyConfig {
     /// The relying-party id, a registrable domain such as `example.com`.
     pub rp_id: String,
     /// The one origin the browser UI is served from, such as `https://app.example.com`.
+    ///
+    /// One plain-http origin is also accepted, for an app reached only through a local port forward: exactly
+    /// `http://localhost` or `http://localhost:<port>`, and only when `rp_id` is exactly `localhost`. `<port>` is
+    /// a decimal number from 1 to 65535 with no leading zero. Nothing may follow it, not even a `/`. Every other
+    /// `http://` origin is refused. A ceremony compares the client data origin with this string byte for byte, and
+    /// a browser leaves the default port out, so write port 80 as `http://localhost`.
     pub origin: String,
 }
 
@@ -459,6 +466,50 @@ pub struct Passkeys {
     decoy_key: zeroize::Zeroizing<[u8; 32]>,
 }
 
+/// Whether `origin` under `rp_id` is the one plain-http origin allowed ([`PasskeyConfig::origin`]). It matches the
+/// whole string against that shape and parses no URL, so a look-alike has nothing to slip through.
+fn is_local_http_origin(rp_id: &str, origin: &str) -> bool {
+    let port_is_valid = |port: &str| {
+        // `u16::from_str` also takes a leading `+`, so the digits are checked first.
+        port.bytes().all(|b| b.is_ascii_digit())
+            && !port.starts_with('0')
+            && port.parse::<u16>().is_ok()
+    };
+    rp_id == "localhost"
+        && match origin.strip_prefix("http://localhost") {
+            Some("") => true,
+            Some(rest) => rest.strip_prefix(':').is_some_and(port_is_valid),
+            None => false,
+        }
+}
+
+/// Check the configured origin against the relying-party id, and return the origin a ceremony allows.
+fn allowed_origin<'a>(rp_id: &str, configured: &'a str) -> Result<&'a str, PasskeyError> {
+    // The local origin is matched as configured, before any trimming.
+    if is_local_http_origin(rp_id, configured) {
+        return Ok(configured);
+    }
+    let origin = configured.trim_end_matches('/');
+    let host = origin
+        .strip_prefix("https://")
+        .ok_or(PasskeyError::Config(
+            "the origin must be https://, or http://localhost[:port] with the relying-party id localhost",
+        ))?;
+    let host = host.split(':').next().unwrap_or("");
+    if host.is_empty() || host.contains('/') {
+        return Err(PasskeyError::Config(
+            "the origin must be scheme and host only",
+        ));
+    }
+    // The relying-party id must be the origin's host or a registrable suffix of it.
+    if host != rp_id && !host.ends_with(&format!(".{rp_id}")) {
+        return Err(PasskeyError::Config(
+            "the relying-party id must be the origin's host or a parent domain of it",
+        ));
+    }
+    Ok(origin)
+}
+
 /// Length of a decoy credential id: the WebAuthn minimum, and the length many platform passkeys use.
 const DECOY_ID_LEN: usize = 16;
 
@@ -473,22 +524,7 @@ impl Passkeys {
     ) -> Result<Passkeys, PasskeyError> {
         let domain = AsciiDomain::try_from(config.rp_id.clone())
             .map_err(|_| PasskeyError::Config("the relying-party id is not a domain"))?;
-        let origin = config.origin.trim_end_matches('/');
-        let host = origin
-            .strip_prefix("https://")
-            .ok_or(PasskeyError::Config("the origin must be https://"))?;
-        let host = host.split(':').next().unwrap_or("");
-        if host.is_empty() || host.contains('/') {
-            return Err(PasskeyError::Config(
-                "the origin must be scheme and host only",
-            ));
-        }
-        // The relying-party id must be the origin's host or a registrable suffix of it.
-        if host != config.rp_id && !host.ends_with(&format!(".{}", config.rp_id)) {
-            return Err(PasskeyError::Config(
-                "the relying-party id must be the origin's host or a parent domain of it",
-            ));
-        }
+        let origin = allowed_origin(&config.rp_id, &config.origin)?;
         let mut decoy_key = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut decoy_key[..])
             .map_err(|_| PasskeyError::Internal("no randomness".into()))?;
