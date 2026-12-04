@@ -1,15 +1,23 @@
 //! `melt image build`: reproducible, non-root, distroless output that `melt deploy` serves on the unprivileged
-//! tier. Never skips.
+//! tier. `melt image extend`: empty points added to a base image melt did not build. Never skips.
 
 #[path = "../../melt-runtime/tests/support/mod.rs"]
 mod support;
+/// The upstream TLS registry of the import tests.
+#[allow(dead_code)]
+#[path = "support_registry/mod.rs"]
+mod support_registry;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use support::*;
+use support_registry::sha;
 
 struct Dirs {
     dir: PathBuf,
@@ -495,4 +503,673 @@ fn verify_exits_1_when_the_layout_does_not_hold_what_its_index_names() {
     let (code, so, se) = verify(&d.dir.join("no-layout"), Some(&digest));
     assert_eq!(code, 1, "{so}{se}");
     assert!(se.contains("index.json"), "{se}");
+}
+
+// ---- `melt image extend` (feature melt-image-adds-mount-points-to-an-upstream-image) ------------------------
+
+/// The two mount points of a native snapshot tool job.
+const SNAPSHOT_POINTS: [&str; 4] = [
+    "--mount-dir",
+    "/run/snapshot",
+    "--mount-dir",
+    "/run/pg-brokers",
+];
+
+/// Run `melt image extend`, with `SSL_CERT_FILE` naming `ca` when given.
+fn extend_trusting(args: &[&str], ca: Option<&Path>) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    cmd.args(["image", "extend"]).args(args);
+    if let Some(ca) = ca {
+        cmd.env("SSL_CERT_FILE", ca);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `melt image extend --base-layout <layout> --base-digest <digest> --out <out>` with `points`.
+fn extend_layout(
+    layout: &Path,
+    digest: &str,
+    out: &Path,
+    points: &[&str],
+) -> (i32, String, String) {
+    let mut args = vec![
+        "--base-layout",
+        path(layout),
+        "--base-digest",
+        digest,
+        "--out",
+        path(out),
+    ];
+    args.extend_from_slice(points);
+    extend_trusting(&args, None)
+}
+
+/// One entry of a fixture layer: path, type, mode, uid (the gid is one below it), and the contents or link target.
+type Entry = (&'static str, tar::EntryType, u32, u64, &'static str);
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+/// A gzip layer of `entries`, and the diff ID of its tar.
+fn gz_layer(entries: &[Entry]) -> (Vec<u8>, String) {
+    let plain = tar_of(entries);
+    (gzip(&plain), sha(&plain))
+}
+
+fn tar_of(entries: &[Entry]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, kind, mode, uid, body) in entries {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(*kind);
+        h.set_mode(*mode);
+        h.set_uid(*uid);
+        h.set_gid(uid.saturating_sub(1));
+        h.set_mtime(1_700_000_000);
+        if *kind == tar::EntryType::Symlink {
+            h.set_size(0);
+            b.append_link(&mut h, name, body).unwrap();
+        } else {
+            h.set_size(body.len() as u64);
+            b.append_data(&mut h, name, body.as_bytes()).unwrap();
+        }
+    }
+    b.into_inner().unwrap()
+}
+
+/// The two layers of the upstream-shaped base: neither holds `/run/snapshot` or `/run/pg-brokers`.
+fn base_layers() -> [(Vec<u8>, String); 2] {
+    use tar::EntryType::{Directory as D, Regular as F, Symlink as L};
+    let passwd =
+        "root:x:0:0:root:/root:/bin/sh\npostgres:x:999:999::/var/lib/postgresql:/bin/bash\n";
+    [
+        gz_layer(&[
+            ("etc", D, 0o755, 0, ""),
+            ("etc/passwd", F, 0o644, 0, passwd),
+            ("run", D, 0o751, 0, ""),
+            ("var", D, 0o755, 0, ""),
+            ("var/lib", D, 0o755, 0, ""),
+            ("var/lib/postgresql", D, 0o1700, 999, ""),
+            ("var/run", L, 0o777, 0, "/run"),
+        ]),
+        gz_layer(&[
+            ("usr", D, 0o755, 0, ""),
+            ("usr/hello", F, 0o755, 0, "the top layer"),
+        ]),
+    ]
+}
+
+fn put(layout: &Path, bytes: &[u8]) -> serde_json::Value {
+    let digest = sha(bytes);
+    fs::create_dir_all(layout.join("blobs/sha256")).unwrap();
+    fs::write(blob_path(layout, &digest), bytes).unwrap();
+    serde_json::json!({"digest": digest, "size": bytes.len()})
+}
+
+fn blob_path(layout: &Path, digest: &str) -> PathBuf {
+    layout
+        .join("blobs/sha256")
+        .join(digest.strip_prefix("sha256:").unwrap())
+}
+
+fn json_blob(layout: &Path, digest: &str) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(blob_path(layout, digest)).unwrap()).unwrap()
+}
+
+/// The two-layer base as an OCI layout at `dir`. Returns its manifest digest.
+fn base_layout(dir: &Path) -> String {
+    let layers = base_layers();
+    let config = serde_json::json!({
+        "architecture": if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" },
+        "os": "linux",
+        "config": {
+            "User": "postgres",
+            "Entrypoint": ["docker-entrypoint.sh"],
+            "Env": ["PGDATA=/var/lib/postgresql/data", "LANG=en_US.utf8"],
+        },
+        "history": [{"created_by": "one"}, {"created_by": "two"}],
+        "rootfs": {"type": "layers", "diff_ids": [layers[0].1, layers[1].1]},
+    });
+    let mut config = put(dir, &serde_json::to_vec(&config).unwrap());
+    config["mediaType"] = "application/vnd.oci.image.config.v1+json".into();
+    let described: Vec<serde_json::Value> = layers
+        .iter()
+        .map(|(gz, _)| {
+            let mut d = put(dir, gz);
+            d["mediaType"] = "application/vnd.oci.image.layer.v1.tar+gzip".into();
+            d
+        })
+        .collect();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": config,
+        "layers": described,
+    });
+    let m = put(dir, &serde_json::to_vec(&manifest).unwrap());
+    fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+    m["digest"].as_str().unwrap().to_string()
+}
+
+/// The uncompressed tar of one gzip layer blob of a layout.
+fn layer_plain(layout: &Path, descriptor: &serde_json::Value) -> Vec<u8> {
+    let gz = fs::read(blob_path(layout, descriptor["digest"].as_str().unwrap())).unwrap();
+    let mut plain = Vec::new();
+    flate2::read::GzDecoder::new(&gz[..])
+        .read_to_end(&mut plain)
+        .unwrap();
+    plain
+}
+
+/// The uid and gid of an entry.
+type Owner = (u64, u64);
+
+/// Path, type, mode, owner and time of each entry of one layer, in order.
+fn entries_of(plain: &[u8]) -> Vec<(String, tar::EntryType, u32, Owner, u64)> {
+    tar::Archive::new(plain)
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.path().unwrap().to_str().unwrap().to_string();
+            let h = e.header();
+            (
+                name.trim_end_matches('/').to_string(),
+                h.entry_type(),
+                h.mode().unwrap(),
+                (h.uid().unwrap(), h.gid().unwrap()),
+                h.mtime().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Every entry of the image's layers, a later layer's over an earlier one's: type, mode and owner by path.
+fn merged(layout: &Path, digest: &str) -> BTreeMap<String, (tar::EntryType, u32, Owner)> {
+    json_blob(layout, digest)["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|l| entries_of(&layer_plain(layout, l)))
+        .map(|(name, kind, mode, owner, _)| (name, (kind, mode, owner)))
+        .collect()
+}
+
+/// The entries of the layer an extend added, in order. None carries a time.
+fn added(layout: &Path, digest: &str) -> Vec<String> {
+    let manifest = json_blob(layout, digest);
+    let top = manifest["layers"].as_array().unwrap().last().unwrap();
+    entries_of(&layer_plain(layout, top))
+        .into_iter()
+        .map(|(name, _, _, _, time)| {
+            assert_eq!(time, 0, "{name}");
+            name
+        })
+        .collect()
+}
+
+/// No working directory of an extend is left in `dir`.
+fn assert_no_staging(dir: &Path) {
+    for e in fs::read_dir(dir).unwrap() {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        assert!(!name.contains("melt-extend"), "{name}");
+    }
+}
+
+#[test]
+fn an_extended_image_holds_the_points_and_keeps_the_base() {
+    let d = Dirs::new("extend");
+    let base = d.dir.join("base");
+    let base_digest = base_layout(&base);
+    let before = merged(&base, &base_digest);
+    for p in ["run/snapshot", "run/pg-brokers"] {
+        assert!(!before.contains_key(p), "{p}");
+    }
+    let out = d.dir.join("extended");
+    let (code, so, se) = extend_layout(&base, &base_digest, &out, &SNAPSHOT_POINTS);
+    assert_eq!(code, 0, "{so}{se}");
+    assert!(so.contains(&format!("layout: {}\n", out.display())), "{so}");
+    let digest = digest_of(&so);
+    assert_ne!(digest, base_digest);
+
+    // The printed digest is the layout's image.
+    assert_eq!(sha(&fs::read(blob_path(&out, &digest)).unwrap()), digest);
+    assert_eq!(verify(&out, Some(&digest)).0, 0);
+
+    // Both points are plain directories, and the parent the base had keeps its mode.
+    let after = merged(&out, &digest);
+    for p in ["run/snapshot", "run/pg-brokers"] {
+        assert_eq!(
+            after.get(p),
+            Some(&(tar::EntryType::Directory, 0o755, (0, 0))),
+            "{p}: {after:?}"
+        );
+    }
+    assert_eq!(after["run"], (tar::EntryType::Directory, 0o751, (0, 0)));
+    assert_eq!(
+        added(&out, &digest),
+        ["run", "run/pg-brokers", "run/snapshot"]
+    );
+
+    // Both base layers, byte for byte, under their own descriptors.
+    let (old, new) = (json_blob(&base, &base_digest), json_blob(&out, &digest));
+    let layers = new["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 3);
+    assert_eq!(&layers[..2], old["layers"].as_array().unwrap().as_slice());
+    for (l, (gz, _)) in layers.iter().zip(base_layers()) {
+        let kept = fs::read(blob_path(&out, l["digest"].as_str().unwrap())).unwrap();
+        assert_eq!(kept, gz);
+    }
+
+    // The base config, with the new layer's diff ID added.
+    let config = |layout: &Path, m: &serde_json::Value| {
+        json_blob(layout, m["config"]["digest"].as_str().unwrap())
+    };
+    let (was, is) = (config(&base, &old), config(&out, &new));
+    assert_eq!(is["config"], was["config"]);
+    assert_eq!(is["config"]["User"], "postgres");
+    assert_eq!(is["config"]["Entrypoint"][0], "docker-entrypoint.sh");
+    assert_eq!(is["config"]["Env"][0], "PGDATA=/var/lib/postgresql/data");
+    assert_eq!(
+        (&is["os"], &is["architecture"]),
+        (&was["os"], &was["architecture"])
+    );
+    let ids = is["rootfs"]["diff_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        &ids[..2],
+        was["rootfs"]["diff_ids"].as_array().unwrap().as_slice()
+    );
+    assert_eq!(ids[2], sha(&layer_plain(&out, &layers[2])).as_str());
+    assert_eq!(is["history"].as_array().unwrap().len(), 3);
+
+    // The base is as it was.
+    assert_eq!(json_blob(&base, &base_digest), old);
+    assert_eq!(merged(&base, &base_digest), before);
+    assert_no_staging(&d.dir);
+}
+
+#[test]
+fn an_extend_writes_over_no_entry_the_base_holds() {
+    let d = Dirs::new("extend-held");
+    let base = d.dir.join("base");
+    let base_digest = base_layout(&base);
+    // An existing file point and directory point, and a point under a directory another user owns. An empty `--out`
+    // directory is accepted.
+    let out = d.dir.join("extended");
+    fs::create_dir_all(&out).unwrap();
+    let (code, so, se) = extend_layout(
+        &base,
+        &base_digest,
+        &out,
+        &[
+            "--mount-file",
+            "/etc/passwd",
+            "--mount-dir",
+            "/var/lib",
+            "--mount-dir",
+            "/var/lib/postgresql/wal/archive",
+        ],
+    );
+    assert_eq!(code, 0, "{so}{se}");
+    let digest = digest_of(&so);
+    assert_eq!(
+        added(&out, &digest),
+        [
+            "var",
+            "var/lib",
+            "var/lib/postgresql",
+            "var/lib/postgresql/wal",
+            "var/lib/postgresql/wal/archive",
+        ]
+    );
+    assert_eq!(
+        merged(&out, &digest)["var/lib/postgresql"],
+        (tar::EntryType::Directory, 0o1700, (999, 998))
+    );
+}
+
+/// An upstream-shaped base melt's own builds never make: Docker media types, a layer of two gzip members, whiteouts,
+/// an inline copy of the config and no history.
+#[test]
+fn an_extend_reads_an_upstream_base_as_fastenv_expands_it() {
+    use tar::EntryType::{Directory as D, Regular as F, Symlink as L};
+    let d = Dirs::new("extend-docker");
+    let base = d.dir.join("base");
+    // The link is in the second gzip member only.
+    let first = tar_of(&[
+        ("data", D, 0o750, 999, ""),
+        ("opt", D, 0o700, 7, ""),
+        ("srv", D, 0o755, 0, ""),
+    ]);
+    // Cut before the tar's two end blocks, so the members join into one tar.
+    let (head, tail) = (
+        &first[..first.len() - 1024],
+        tar_of(&[("srv/link", L, 0o777, 0, "/data")]),
+    );
+    let mut two_members = gzip(head);
+    two_members.extend(gzip(&tail));
+    let lower = (two_members, sha(&[head, tail.as_slice()].concat()));
+    // `opt` is removed and made again without an entry of its own. A whiteout after an entry of its own layer
+    // removes nothing of that layer.
+    let upper = gz_layer(&[
+        (".wh.opt", F, 0o644, 0, ""),
+        ("opt/new", F, 0o644, 0, "new"),
+        ("kept", L, 0o777, 0, "/data"),
+        (".wh.kept", F, 0o644, 0, ""),
+    ]);
+    let config = serde_json::json!({
+        "architecture": if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" },
+        "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": [lower.1, upper.1]},
+    });
+    let mut config = put(&base, &serde_json::to_vec(&config).unwrap());
+    config["mediaType"] = "application/vnd.docker.container.image.v1+json".into();
+    config["data"] = "e30=".into();
+    let layers: Vec<serde_json::Value> = [&lower.0, &upper.0]
+        .into_iter()
+        .map(|gz| {
+            let mut l = put(&base, gz);
+            l["mediaType"] = "application/vnd.docker.image.rootfs.diff.tar.gzip".into();
+            l
+        })
+        .collect();
+    let docker = "application/vnd.docker.distribution.manifest.v2+json";
+    let manifest = serde_json::json!({
+        "schemaVersion": 2, "mediaType": docker, "config": config, "layers": layers,
+    });
+    let m = put(&base, &serde_json::to_vec(&manifest).unwrap());
+    let base_digest = m["digest"].as_str().unwrap().to_string();
+    fs::write(base.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+
+    for (point, link) in [("/srv/link/x", "/srv/link"), ("/kept/x", "/kept")] {
+        let out = d.dir.join("refused");
+        let (code, so, se) = extend_layout(&base, &base_digest, &out, &["--mount-dir", point]);
+        assert_eq!(code, 2, "{point}: {so}{se}");
+        assert!(se.contains(&format!("{link} is a symbolic link")), "{se}");
+        assert!(!out.exists());
+    }
+
+    let out = d.dir.join("extended");
+    let (code, so, se) = extend_layout(
+        &base,
+        &base_digest,
+        &out,
+        &["--mount-dir", "/data/sub", "--mount-dir", "/opt/mnt"],
+    );
+    assert_eq!(code, 0, "{so}{se}");
+    let digest = digest_of(&so);
+    let new = json_blob(&out, &digest);
+    assert_eq!(new["mediaType"], docker);
+    let top = &new["layers"][2];
+    assert_eq!(
+        top["mediaType"],
+        "application/vnd.docker.image.rootfs.diff.tar.gzip"
+    );
+    assert!(new["config"].get("data").is_none(), "{new}");
+    let config = json_blob(&out, new["config"]["digest"].as_str().unwrap());
+    assert!(config.get("history").is_none(), "{config}");
+    let written: BTreeMap<String, (u32, Owner)> = entries_of(&layer_plain(&out, top))
+        .into_iter()
+        .map(|(name, _, mode, owner, _)| (name, (mode, owner)))
+        .collect();
+    assert_eq!(written["data"], (0o750, (999, 998)));
+    // The removed directory's mode and owner do not come back.
+    assert_eq!(written["opt"], (0o755, (0, 0)));
+}
+
+#[test]
+fn two_extends_of_one_base_with_the_same_points_print_the_same_digest() {
+    let d = Dirs::new("extend-repro");
+    let base = d.dir.join("base");
+    let base_digest = base_layout(&base);
+    let run = |out: &str, points: &[&str]| {
+        let (code, so, se) = extend_layout(&base, &base_digest, &d.dir.join(out), points);
+        assert_eq!(code, 0, "{so}{se}");
+        digest_of(&so)
+    };
+    let a = run("a", &SNAPSHOT_POINTS);
+    // Let the clock move: nothing time-dependent may reach the output.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(a, run("b", &SNAPSHOT_POINTS));
+    assert_eq!(
+        fs::read(d.dir.join("a/index.json")).unwrap(),
+        fs::read(d.dir.join("b/index.json")).unwrap()
+    );
+    assert_ne!(a, run("c", &SNAPSHOT_POINTS[..2]));
+}
+
+#[test]
+fn a_base_from_a_registry_gives_the_digest_the_disk_form_gives_for_the_hosts_child() {
+    let d = Dirs::new("extend-registry");
+    let [one, two] = base_layers();
+    let image = support_registry::two_platform_image(&[one.0, two.0]);
+    let ca = d.dir.join("ca.pem");
+    let upstream = support_registry::Upstream::start(&image, &ca);
+    // The same image on disk: the index, and every blob this host's child names.
+    let disk = d.dir.join("disk");
+    for digest in &image.host {
+        put(&disk, &image.blobs[digest]);
+    }
+    fs::write(disk.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+    let (code, so, se) = extend_layout(
+        &disk,
+        &image.index,
+        &d.dir.join("from-disk"),
+        &SNAPSHOT_POINTS,
+    );
+    assert_eq!(code, 0, "{so}{se}");
+    let from_disk = digest_of(&so);
+
+    let name = format!(
+        "127.0.0.1:{}/library/postgres:16@{}",
+        upstream.port, image.index
+    );
+    let from_registry = |out: &Path| {
+        let mut args = vec!["--base", name.as_str(), "--out", path(out)];
+        args.extend(SNAPSHOT_POINTS);
+        extend_trusting(&args, Some(&ca))
+    };
+    let out = d.dir.join("from-registry");
+    let (code, so, se) = from_registry(&out);
+    assert_eq!(code, 0, "{so}{se}");
+    assert_eq!(digest_of(&so), from_disk);
+    // The host's child was extended, and nothing of the other platform was asked for.
+    let manifest = json_blob(&out, &from_disk);
+    assert_eq!(manifest["layers"].as_array().unwrap().len(), 3);
+    let asked = upstream.log.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    for other in &image.other {
+        assert!(
+            !asked.iter().any(|l| l.contains(other.as_str())),
+            "{asked:?}"
+        );
+    }
+
+    // A blob the registry serves that does not match its digest is refused by name, and nothing is written.
+    let layer = manifest["layers"][1]["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    upstream.blobs.lock().unwrap().get_mut(&layer).unwrap()[0] ^= 1;
+    let out = d.dir.join("tampered");
+    let (code, so, se) = from_registry(&out);
+    assert_eq!(code, 2, "{so}{se}");
+    assert!(se.contains(&layer), "{se}");
+    assert!(!out.exists());
+    assert_no_staging(&d.dir);
+}
+
+#[test]
+fn an_extend_refuses_by_name_and_writes_nothing() {
+    let d = Dirs::new("extend-refuse");
+    let base = d.dir.join("base");
+    let base_digest = base_layout(&base);
+    let refused = |layout: &Path, points: &[&str], wants: &[&str]| {
+        let out = d.dir.join("out");
+        let (code, so, se) = extend_layout(layout, &base_digest, &out, points);
+        assert_eq!(code, 2, "{points:?}: {so}{se}");
+        assert!(so.is_empty(), "{so}");
+        for want in wants {
+            assert!(se.contains(want), "{points:?}: {want:?} not in {se}");
+        }
+        assert!(!out.exists(), "{points:?} wrote --out");
+    };
+    refused(&base, &[], &["no point is named"]);
+    // A parent that is a symbolic link, and one that is a file.
+    refused(
+        &base,
+        &["--mount-dir", "/var/run/snapshot"],
+        &["\"/var/run/snapshot\"", "/var/run is a symbolic link"],
+    );
+    refused(
+        &base,
+        &["--mount-dir", "/etc/passwd/x"],
+        &["\"/etc/passwd/x\"", "/etc/passwd is a file"],
+    );
+    // The point itself a link, or of the other kind.
+    refused(
+        &base,
+        &["--mount-dir", "/var/run"],
+        &["/var/run is a symbolic link"],
+    );
+    refused(
+        &base,
+        &["--mount-dir", "/usr/hello"],
+        &["/usr/hello is a file"],
+    );
+    refused(&base, &["--mount-file", "/usr"], &["/usr is a directory"]);
+    // The rules of a build, and a name that would be a whiteout over the base.
+    refused(
+        &base,
+        &["--mount-dir", "/tmp/x"],
+        &["\"/tmp/x\"", "/proc, /dev or /tmp"],
+    );
+    refused(&base, &["--mount-file", "/etc/.wh.passwd"], &["whiteout"]);
+
+    // A tampered base blob: a layer, the config, and the manifest.
+    let manifest = json_blob(&base, &base_digest);
+    let blobs = [
+        manifest["layers"][1]["digest"].as_str().unwrap(),
+        manifest["config"]["digest"].as_str().unwrap(),
+        base_digest.as_str(),
+    ];
+    for (i, blob) in blobs.iter().enumerate() {
+        let tampered = d.dir.join(format!("tampered-{i}"));
+        base_layout(&tampered);
+        let file = blob_path(&tampered, blob);
+        let mut bytes = fs::read(&file).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        refused(&tampered, &SNAPSHOT_POINTS, &[blob]);
+    }
+
+    // `--out` that holds anything, a directory or a file, is refused and left as it is.
+    let full = d.dir.join("full");
+    fs::create_dir_all(&full).unwrap();
+    fs::write(full.join("keep"), "kept").unwrap();
+    let file = d.dir.join("file");
+    fs::write(&file, "kept").unwrap();
+    for out in [&full, &file] {
+        let (code, so, se) = extend_layout(&base, &base_digest, out, &SNAPSHOT_POINTS);
+        assert_eq!(code, 2, "{so}{se}");
+        assert!(
+            se.contains("is not empty") && se.contains(path(out)),
+            "{se}"
+        );
+    }
+    assert_eq!(fs::read_dir(&full).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(full.join("keep")).unwrap(), "kept");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
+    assert_no_staging(&d.dir);
+}
+
+#[test]
+fn a_plan_accepts_a_snapshot_database_that_names_the_extended_layout() {
+    use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+
+    let d = Dirs::new("extend-plan");
+    let root = d.dir.clone();
+    let base = root.join("base");
+    let base_digest = base_layout(&base);
+    let spec = |layout: &Path, digest: &str| {
+        let r = root.display();
+        let limits = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+        format!(
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {r}/v1.sock, token_file: {r}/token, deployment: shop, registry: 'http://127.0.0.1:5000'}}\nruntime:\n  root: {r}/melt\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: migrate, pg_bin: /usr/lib/postgresql/16/bin, volume: snaps, volume_dir: {r}/snaps, user: app_admin, database: app, broker_volume: {{volume: pgb, volume_dir: {r}/pgb, main: 6571, maintenance: 6572, staging: 6573}}}}\njobs:\n  - name: migrate\n    image: 127.0.0.1:5000/app:1@sha256:{zero}\n    entrypoint: [/app, migrate]\n    profile: native-service\n    after: [db]\n{limits}services:\n  - name: db\n    image: registry-1.docker.io/library/postgres:16@{digest}\n    layout: {layout}\n    user: postgres\n    entrypoint: [/usr/lib/postgresql/16/bin/postgres]\n    profile: native-service\n    volumes: {{pgdata: /var/lib/postgresql/data}}\n    health: {{kind: tcp, port: 6543}}\n{limits}",
+            zero = "0".repeat(64),
+            layout = layout.display(),
+        )
+    };
+    // The points of the database's own volume come from the spec. The snapshot tool job's two are named by hand.
+    let file = root.join("native.yaml");
+    fs::write(&file, spec(&base, &base_digest)).unwrap();
+    let out = root.join("extended");
+    let mut points = SNAPSHOT_POINTS.to_vec();
+    points.extend([
+        "--points-from",
+        path(&file),
+        "--repository",
+        "registry-1.docker.io/library/postgres",
+    ]);
+    let (code, so, se) = extend_layout(&base, &base_digest, &out, &points);
+    assert_eq!(code, 0, "{so}{se}");
+    let digest = digest_of(&so);
+    let held = merged(&out, &digest);
+    for p in ["run/snapshot", "run/pg-brokers", "var/lib/postgresql/data"] {
+        assert_eq!(held[p].0, tar::EntryType::Directory, "{p}");
+    }
+
+    // The operator's registered volumes, and the snapshot's brokers listening.
+    for dir in ["melt", "vols", "snaps", "pgb", "pgdata"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for volume in ["pgdata", "snaps", "pgb"] {
+        std::os::unix::fs::symlink(root.join(volume), root.join("vols").join(volume)).unwrap();
+    }
+    let _brokers = [6571, 6572, 6573]
+        .map(|s| UnixListener::bind(root.join(format!("pgb/.s.PGSQL.{s}"))).unwrap());
+    fs::write(root.join("token"), "token\n").unwrap();
+    let provider = FixtureProvider::new();
+    provider.set_profiles(&["native-service"]);
+    provider.set_volume_root(&root.join("vols"));
+    // The database's readiness probe is served through one declared health endpoint.
+    provider.set_relay(&[], &[("pg-health", 6543, &["/"])]);
+    serve(&root.join("v1.sock"), std::sync::Arc::new(provider.clone())).unwrap();
+    let plan = |layout: &Path, digest: &str| {
+        fs::write(&file, spec(layout, digest)).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .args(["deploy", "plan"])
+            .arg(&file)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .unwrap();
+        (
+            o.status.code().unwrap(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let (code, text) = plan(&out, &digest);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("db: create"), "{text}");
+    // The control: the plan reads the layout, and the base lacks the database's own volume point.
+    let (code, text) = plan(&base, &base_digest);
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("services.db.volumes.pgdata: the layout"),
+        "{text}"
+    );
+    assert!(provider.effects().is_empty(), "{:?}", provider.effects());
 }
