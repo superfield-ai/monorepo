@@ -38,9 +38,9 @@ The plugin resolves `$FORGECTL_BIN`, then `forgectl` on `PATH`. It never resolve
 
 - The build scripts of `forge-core`, `forge-oci` and `forge-rustc-cache` stamp the git commit into their binaries. They watch only paths that exist: `HEAD`, the ref it points at and the workspace `Cargo.lock`, as `crates/core/build/git_watch.rs` finds them, in a worktree too. A build with no change reruns none of them.
 - `forge-core` also bakes in a fingerprint of flowd's inputs: the packages of the `forge-flowd` closure in the workspace `Cargo.lock`. A registry package counts by version and checksum, a workspace member by its git tree. The workspace is the one that holds the crate, which in the monorepo is the repository root. A change to a lock entry outside the closure keeps the fingerprint.
-- A client and a daemon with equal fingerprints run the same flowd code, so the stale-flowd check accepts the daemon whatever the two commits are. An empty fingerprint falls back to comparing commits by ancestry. It is empty outside a git checkout and with an uncommitted change to an input.
+- The stale-flowd check reads equal fingerprints as the same flowd code and accepts the daemon whatever the two commits are. An empty fingerprint falls back to comparing commits by ancestry. It is empty outside a git checkout, when a member of the closure has no directory the workspace names, and when the build script finds an uncommitted change to an input.
 - A missing workspace `Cargo.lock` is refused by name and fails the build. It means a wrong path, which an empty fingerprint would hide.
-- Not covered: the root manifest's `[profile]` tables and `.cargo/config.toml` are in no fingerprint. Neither the stamp nor the fingerprint is taken again for an uncommitted edit alone, so release builds come from a clean tree (`AGENTS.md`, "The release cycle").
+- Not covered: the root manifest's `[profile]` tables, `.cargo/config.toml`, the Rust toolchain and the features other packages in one cargo command turn on are in no fingerprint. Neither the stamp nor the fingerprint is taken again for an uncommitted edit alone. A binary built that way can carry the clean tree's fingerprint, so release builds come from a clean tree (`AGENTS.md`, "The release cycle").
 
 ## Motivation
 

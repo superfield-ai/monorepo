@@ -11,8 +11,8 @@
 // fingerprint stricter). A workspace member in that closure contributes the
 // git tree hash of its directory at HEAD; a registry package contributes its
 // name, version and checksum. A member outside the closure (forgectl,
-// workctl, forge-workflow, forge-agent) contributes nothing, which is the
-// whole point: a client-only change keeps the fingerprint.
+// workctl, forge-agent) contributes nothing, which is the whole point: a
+// client-only change keeps the fingerprint.
 //
 // The lockfile and the member directories are those of the workspace that
 // holds this crate, which in the monorepo is the repository root and not

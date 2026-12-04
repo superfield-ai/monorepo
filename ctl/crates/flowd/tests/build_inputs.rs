@@ -2,6 +2,10 @@
 // flowd's input fingerprint use paths that exist in the monorepo. Every case
 // runs in a scratch repository, so the state of this checkout cannot decide it.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 #[path = "../../core/build/flowd_inputs.rs"]
 mod flowd_inputs;
 
