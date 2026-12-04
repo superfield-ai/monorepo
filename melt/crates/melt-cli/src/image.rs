@@ -11,6 +11,9 @@
 //! The output is reproducible: entries are sorted, every owner is 0:0, every time is 0, the gzip header carries no
 //! time, and the config has no `created` field. The same inputs give the same digest. See `docs/design/deploy.md`.
 //!
+//! `melt image extend` takes an upstream image pinned by digest and writes a layout of the same layers plus one layer
+//! of empty points, for an image melt does not build.
+//!
 //! `melt image verify` checks that a layout's image is the digest a runbook run names (`docs/design/runbooks.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use flate2::write::GzEncoder;
-use melt_runtime::{Digest, ImageRef};
+use melt_runtime::{Digest, ImageRef, ImageStore, Registry, Trust};
 use serde_json::json;
 
 use crate::deploy::Spec;
@@ -29,6 +32,9 @@ use crate::native_deploy::{image_points, ImagePoint, PointKind};
 /// The numeric user of the `distroless/nonroot` images.
 pub const DEFAULT_USER: u32 = 65532;
 const LAYER_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+const DOCKER_MANIFEST_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
+const DOCKER_LAYER_TYPE: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
 
 /// What goes into one image.
 pub struct BuildSpec {
@@ -95,6 +101,8 @@ fn check_static(bin: &[u8], path: &Path) -> Result<(), String> {
 enum Node {
     Dir,
     File(Vec<u8>, u32),
+    /// A directory an extended image's base already has, written again with its own mode, uid and gid.
+    BaseDir(DirMeta),
 }
 
 fn add_parents(tree: &mut BTreeMap<String, Node>, path: &str) {
@@ -242,7 +250,24 @@ pub fn points_from(spec: &Spec, repository: &str) -> Result<Vec<ImagePoint>, Str
 enum Held {
     Dir,
     File,
+    /// A symbolic link.
+    Link,
     Other,
+}
+
+/// The mode, uid and gid a layer gives a directory.
+#[derive(Clone, Copy)]
+struct DirMeta {
+    mode: u32,
+    uid: u64,
+    gid: u64,
+}
+
+/// The paths of an image once its layers are applied, and the metadata of the directories a layer names.
+#[derive(Default)]
+struct Unpacked {
+    held: BTreeMap<String, Held>,
+    dirs: BTreeMap<String, DirMeta>,
 }
 
 /// A blob of the layout, checked against its digest.
@@ -268,8 +293,9 @@ fn remove_below(tree: &mut BTreeMap<String, Held>, dir: &str, keep: &BTreeSet<St
     });
 }
 
-/// Apply one layer's entries over `tree`, whiteouts included. The paths are kept relative.
-fn apply_layer(tree: &mut BTreeMap<String, Held>, layer: impl Read) -> Result<(), String> {
+/// Apply one layer's entries over `image`, whiteouts included. The paths are kept relative.
+fn apply_layer(image: &mut Unpacked, layer: impl Read) -> Result<(), String> {
+    let Unpacked { held: tree, dirs } = image;
     let bad = |e: std::io::Error| format!("cannot read a layer: {e}");
     let mut archive = tar::Archive::new(layer);
     // What this layer wrote: its own entries survive its own opaque marker.
@@ -305,7 +331,11 @@ fn apply_layer(tree: &mut BTreeMap<String, Held>, layer: impl Read) -> Result<()
         for i in 1..parts.len() {
             let above = parts[..i].join("/");
             own.insert(above.clone());
-            tree.entry(above).or_insert(Held::Dir);
+            tree.entry(above).or_insert_with_key(|above| {
+                // A directory no layer names here keeps no metadata of a removed one.
+                dirs.remove(above);
+                Held::Dir
+            });
         }
         let full = parts.join("/");
         let held = match entry.header().entry_type() {
@@ -314,10 +344,19 @@ fn apply_layer(tree: &mut BTreeMap<String, Held>, layer: impl Read) -> Result<()
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Link => {
                 Held::File
             }
+            tar::EntryType::Symlink => Held::Link,
             _ => Held::Other,
         };
         if held != Held::Dir {
             remove_below(tree, &full, &BTreeSet::new());
+        } else {
+            let header = entry.header();
+            let meta = DirMeta {
+                mode: header.mode().map_err(bad)? & 0o7777,
+                uid: header.uid().map_err(bad)?,
+                gid: header.gid().map_err(bad)?,
+            };
+            dirs.insert(full.clone(), meta);
         }
         own.insert(full.clone());
         tree.insert(full, held);
@@ -326,7 +365,7 @@ fn apply_layer(tree: &mut BTreeMap<String, Held>, layer: impl Read) -> Result<()
 }
 
 /// The paths the image `digest` of the OCI layout at `layout` holds once its layers are applied.
-fn layout_tree(layout: &Path, digest: &Digest) -> Result<BTreeMap<String, Held>, String> {
+fn layout_tree(layout: &Path, digest: &Digest) -> Result<Unpacked, String> {
     let mut at = digest.clone();
     for _ in 0..4 {
         let v: serde_json::Value = serde_json::from_slice(&layout_blob(layout, &at)?)
@@ -346,12 +385,16 @@ fn layout_tree(layout: &Path, digest: &Digest) -> Result<BTreeMap<String, Held>,
         let layers = v["layers"]
             .as_array()
             .ok_or_else(|| format!("manifest {at} has no layers"))?;
-        let mut tree = BTreeMap::new();
+        let mut tree = Unpacked::default();
         for l in layers {
             let bytes = layout_blob(layout, &descriptor(l)?)?;
             let media = l["mediaType"].as_str().unwrap_or_default();
             if media.ends_with("gzip") {
-                apply_layer(&mut tree, flate2::read::GzDecoder::new(bytes.as_slice()))?;
+                // An upstream layer may be several gzip members. fastenv reads them all.
+                apply_layer(
+                    &mut tree,
+                    flate2::read::MultiGzDecoder::new(bytes.as_slice()),
+                )?;
             } else {
                 apply_layer(&mut tree, bytes.as_slice())?;
             }
@@ -383,7 +426,7 @@ pub fn missing_points<'a>(
                 } else {
                     Held::Dir
                 };
-                tree.get(&parts[..i].join("/")) == Some(&want)
+                tree.held.get(&parts[..i].join("/")) == Some(&want)
             })
         })
         .collect())
@@ -437,14 +480,20 @@ fn layer_tar(tree: &BTreeMap<String, Node>) -> Result<Vec<u8>, String> {
     let mut b = tar::Builder::new(Vec::new());
     for (path, node) in tree {
         let mut h = tar::Header::new_ustar();
-        let (data, mode, kind): (&[u8], u32, _) = match node {
-            Node::Dir => (&[], 0o755, tar::EntryType::Directory),
-            Node::File(d, m) => (d, *m, tar::EntryType::Regular),
+        let root = |mode| DirMeta {
+            mode,
+            uid: 0,
+            gid: 0,
+        };
+        let (data, own, kind): (&[u8], DirMeta, _) = match node {
+            Node::Dir => (&[], root(0o755), tar::EntryType::Directory),
+            Node::BaseDir(own) => (&[], *own, tar::EntryType::Directory),
+            Node::File(d, m) => (d, root(*m), tar::EntryType::Regular),
         };
         set_layer_path(&mut b, &mut h, path)?;
-        h.set_mode(mode);
-        h.set_uid(0);
-        h.set_gid(0);
+        h.set_mode(own.mode);
+        h.set_uid(own.uid);
+        h.set_gid(own.gid);
         h.set_mtime(0);
         h.set_size(data.len() as u64);
         h.set_entry_type(kind);
@@ -548,7 +597,7 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
     )?;
     let manifest = json!({
         "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "mediaType": MANIFEST_TYPE,
         "config": {
             "mediaType": "application/vnd.oci.image.config.v1+json",
             "digest": config_d.to_string(),
@@ -560,23 +609,266 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
         out,
         &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
     )?;
+    write_index(out, MANIFEST_TYPE, &digest, size)?;
+    Ok(Built { digest, entrypoint })
+}
+
+/// The upstream image `melt image extend` adds points to.
+pub enum Base {
+    /// `name@sha256:<hex>`, pulled from its registry.
+    Registry(String),
+    /// The image a digest names in an OCI layout on disk.
+    Layout(PathBuf, Digest),
+}
+
+/// The layer that gives `base` the points it lacks: each missing point as an empty entry, with its parents. A parent
+/// the base has is written with the base's own mode and owner, so the layer changes nothing the base holds. A point
+/// the base already has stays as it is, its contents included.
+fn point_layer(
+    base: &Unpacked,
+    points: &[(PointKind, &String)],
+) -> Result<BTreeMap<String, Node>, String> {
+    let mut layer = BTreeMap::new();
+    for (kind, path) in points {
+        let rel = point_path(path)?;
+        let ends: Vec<usize> = rel
+            .match_indices('/')
+            .map(|(at, _)| at)
+            .chain([rel.len()])
+            .collect();
+        for &end in &ends {
+            let at = &rel[..end];
+            let want = if end == rel.len() && *kind == PointKind::File {
+                Held::File
+            } else {
+                Held::Dir
+            };
+            let Some(&held) = base.held.get(at) else {
+                continue;
+            };
+            if held != want {
+                let is = match held {
+                    Held::Dir => "a directory",
+                    Held::File => "a file",
+                    Held::Link => "a symbolic link",
+                    Held::Other => "a special file",
+                };
+                let needed = if want == Held::File {
+                    "a file"
+                } else {
+                    "a directory"
+                };
+                return Err(format!(
+                    "the image point {path:?} is refused: /{at} is {is} in the base image, and {needed} is needed"
+                ));
+            }
+        }
+        if base.held.contains_key(rel) {
+            continue;
+        }
+        for &end in &ends {
+            let at = &rel[..end];
+            let node = match base.dirs.get(at) {
+                Some(own) if base.held.contains_key(at) => Node::BaseDir(*own),
+                _ if end == rel.len() && *kind == PointKind::File => Node::File(Vec::new(), 0o644),
+                _ => Node::Dir,
+            };
+            layer.insert(at.to_string(), node);
+        }
+    }
+    Ok(layer)
+}
+
+/// A directory beside `--out` where an extend works. It is removed however the run ends.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn beside(out: &Path) -> Result<Staging, String> {
+        let name = out
+            .file_name()
+            .ok_or_else(|| format!("--out {} names no directory to create", out.display()))?;
+        let parent = match out.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = parent.join(format!(
+            ".{}.melt-extend-{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        fs::create_dir_all(parent)
+            .and_then(|()| fs::create_dir(&dir))
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        Ok(Staging(dir))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `--out` must not exist, or be an empty directory.
+fn check_empty(out: &Path) -> Result<(), String> {
+    let cannot = |e: std::io::Error| format!("cannot read --out {}: {e}", out.display());
+    match fs::symlink_metadata(out) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(cannot(e)),
+        Ok(m) if m.is_dir() && fs::read_dir(out).map_err(cannot)?.next().is_none() => Ok(()),
+        Ok(_) => Err(format!(
+            "--out {} is not empty: name a new or an empty directory",
+            out.display()
+        )),
+    }
+}
+
+/// Copy the base into `store`, every blob checked against its digest: a pull as `melt deploy` imports an upstream
+/// image, or an import of a layout. Returns the digest the base names.
+fn fetch_base(store: &ImageStore, base: &Base) -> Result<Digest, String> {
+    match base {
+        Base::Registry(text) => {
+            let image = ImageRef::parse(text).map_err(|e| format!("--base {text:?}: {e}"))?;
+            let host = image
+                .registry()
+                .ok_or_else(|| format!("--base {text:?} names no registry"))?;
+            let registry = Registry::new(host, Trust::Authority(crate::deploy::system_roots()?))
+                .map_err(|e| format!("registry {host}: {e}"))?;
+            store
+                .pull(&registry, &image)
+                .map_err(|e| format!("pull {text}: {e}"))
+        }
+        Base::Layout(dir, digest) => {
+            let image = ImageRef::parse(&digest.to_string()).map_err(|e| e.to_string())?;
+            store
+                .import_layout(dir, &image)
+                .map_err(|e| format!("base layout {}: {e}", dir.display()))
+        }
+    }
+}
+
+/// Write into `out` an OCI layout of `base` plus one layer of empty points, and return the new manifest digest. Of an
+/// index, this host's linux child is extended. The base layers keep their bytes, and the config keeps all it had,
+/// with the new layer's diff ID added. Nothing is written to `out` unless the whole run succeeds. The output depends
+/// only on the base and the points.
+pub fn extend(
+    base: &Base,
+    mount_dirs: &[String],
+    mount_files: &[String],
+    out: &Path,
+) -> Result<Digest, String> {
+    let points: Vec<(PointKind, &String)> = mount_dirs
+        .iter()
+        .map(|p| (PointKind::Dir, p))
+        .chain(mount_files.iter().map(|p| (PointKind::File, p)))
+        .collect();
+    if points.is_empty() {
+        return Err(
+            "no point is named: give --mount-dir, --mount-file, or --points-from with --repository"
+                .into(),
+        );
+    }
+    // The rules of a build, among the points themselves.
+    add_points(&mut BTreeMap::new(), &points)?;
+    // Over a base, a `.wh.` name is not an entry: it removes what a lower layer holds.
+    if let Some((_, path)) = points
+        .iter()
+        .find(|(_, p)| p.split('/').any(|c| c.starts_with(".wh.")))
+    {
+        return Err(format!(
+            "the image point {path:?} is refused: a name that starts with \".wh.\" is a whiteout in a layer"
+        ));
+    }
+    check_empty(out)?;
+
+    let staging = Staging::beside(out)?;
+    let store = ImageStore::open(staging.0.join("base")).map_err(|e| e.to_string())?;
+    let named = fetch_base(&store, base)?;
+    let image = store.resolve(&named).map_err(|e| e.to_string())?;
+    let layer = point_layer(&layout_tree(store.root(), &image.manifest)?, &points)?;
+
+    let json_of = |digest: &Digest| -> Result<serde_json::Value, String> {
+        serde_json::from_slice(&layout_blob(store.root(), digest)?)
+            .map_err(|e| format!("blob {digest} is not JSON: {e}"))
+    };
+    let mut manifest = json_of(&image.manifest)?;
+    let mut config = json_of(&image.config_digest)?;
+
+    let new = staging.0.join("out");
+    let blobs = new.join("blobs/sha256");
+    fs::create_dir_all(&blobs).map_err(|e| format!("cannot create {}: {e}", blobs.display()))?;
+    fs::write(new.join("oci-layout"), br#"{"imageLayoutVersion":"1.0.0"}"#)
+        .map_err(|e| e.to_string())?;
+    for held in &image.layers {
+        let to = blobs.join(held.digest.hex());
+        // An image may name one layer twice.
+        if !to.exists() {
+            fs::rename(store.blob_path(&held.digest), &to)
+                .map_err(|e| format!("cannot move blob {}: {e}", held.digest))?;
+        }
+    }
+
+    let tar = layer_tar(&layer)?;
+    let (layer_d, layer_size) = put_blob(&new, &gzip(&tar)?)?;
+    config["rootfs"]["diff_ids"]
+        .as_array_mut()
+        .ok_or("the base config names no rootfs.diff_ids")?
+        .push(Digest::of(&tar).to_string().into());
+    // A history, where there is one, has an entry for each layer. It carries no time.
+    if let Some(history) = config["history"].as_array_mut() {
+        history.push(json!({"created_by": "melt image extend"}));
+    }
+    let (config_d, config_size) = put_blob(
+        &new,
+        &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+    )?;
+
+    let media = manifest["mediaType"]
+        .as_str()
+        .unwrap_or(MANIFEST_TYPE)
+        .to_string();
+    let layer_type = if media == DOCKER_MANIFEST_TYPE {
+        DOCKER_LAYER_TYPE
+    } else {
+        LAYER_TYPE
+    };
+    let described = manifest["config"]
+        .as_object_mut()
+        .ok_or("the base manifest names no config")?;
+    // An inline copy of the base config would no longer be the config.
+    described.remove("data");
+    described.insert("digest".into(), config_d.to_string().into());
+    described.insert("size".into(), config_size.into());
+    manifest["layers"]
+        .as_array_mut()
+        .ok_or("the base manifest has no layers")?
+        .push(json!({"mediaType": layer_type, "digest": layer_d.to_string(), "size": layer_size}));
+    let (digest, size) = put_blob(
+        &new,
+        &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
+    )?;
+    write_index(&new, &media, &digest, size)?;
+    fs::rename(&new, out).map_err(|e| format!("cannot write --out {}: {e}", out.display()))?;
+    Ok(digest)
+}
+
+fn write_index(layout: &Path, media: &str, digest: &Digest, size: u64) -> Result<(), String> {
     let index = json!({
         "schemaVersion": 2,
         "manifests": [{
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "mediaType": media,
             "digest": digest.to_string(),
             "size": size,
         }],
     });
     fs::write(
-        out.join("index.json"),
+        layout.join("index.json"),
         serde_json::to_vec(&index).map_err(|e| e.to_string())?,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(Built { digest, entrypoint })
+    .map_err(|e| e.to_string())
 }
 
-const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image verify <layout-dir>";
+const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image extend (--base <name>@sha256:<hex> | --base-layout <dir> --base-digest sha256:<hex>) --out <layout-dir> [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image verify <layout-dir>";
 
 /// The manifest digest of the layout's image, the one [`build`] returns: `manifests[0]` of `index.json`, whose blob
 /// is read and checked against it.
@@ -620,61 +912,99 @@ pub fn verify(args: &[String], target: Option<String>) -> ExitCode {
     }
 }
 
-/// `melt image build ...`. Prints the layout path and the digest to pin in a deploy spec.
+/// `melt image build ...` and `melt image extend ...`. Prints the layout path and the digest to pin in a deploy spec.
 pub fn cli(args: &[String]) -> Result<String, String> {
-    if args.first().map(String::as_str) != Some("build") {
-        return Err(USAGE.into());
+    match args.first().map(String::as_str) {
+        Some("build") => build_cli(&args[1..]),
+        Some("extend") => extend_cli(&args[1..]).map_err(|e| format!("image extend: {e}")),
+        _ => Err(USAGE.into()),
     }
+}
+
+/// The image points the flags name: `--mount-dir`, `--mount-file`, and `--points-from` with `--repository`.
+#[derive(Default)]
+struct PointFlags {
+    dirs: Vec<String>,
+    files: Vec<String>,
+    spec: Option<PathBuf>,
+    repository: Option<String>,
+}
+
+impl PointFlags {
+    /// The directories and the files, the spec's points among them.
+    fn resolve(mut self) -> Result<(Vec<String>, Vec<String>), String> {
+        match (self.spec, self.repository) {
+            (None, None) => {}
+            (Some(path), Some(repository)) => {
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                for p in points_from(&Spec::parse(&text)?, &repository)? {
+                    match p.kind {
+                        PointKind::Dir => self.dirs.push(p.path),
+                        PointKind::File => self.files.push(p.path),
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "--points-from and --repository go together\n{USAGE}"
+                ))
+            }
+        }
+        Ok((self.dirs, self.files))
+    }
+}
+
+/// Read `--flag value` pairs, the point flags into `points`, each other one through `other`, which answers whether it
+/// knows the flag.
+fn read_flags(
+    args: &[String],
+    points: &mut PointFlags,
+    mut other: impl FnMut(&str, String) -> bool,
+) -> Result<(), String> {
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().cloned();
+        let needs = || format!("{flag} needs a value\n{USAGE}");
+        match flag.as_str() {
+            "--mount-dir" => points.dirs.push(value.ok_or_else(needs)?),
+            "--mount-file" => points.files.push(value.ok_or_else(needs)?),
+            "--points-from" => points.spec = Some(PathBuf::from(value.ok_or_else(needs)?)),
+            "--repository" => points.repository = Some(value.ok_or_else(needs)?),
+            name => {
+                // An unknown flag is named as such, with or without a value after it.
+                if !other(name, value.clone().unwrap_or_default()) {
+                    return Err(format!("unknown argument {name:?}\n{USAGE}"));
+                }
+                value.ok_or_else(needs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_cli(args: &[String]) -> Result<String, String> {
     let mut binary = None;
     let mut out = None;
     let mut assets = None;
     let mut user = DEFAULT_USER.to_string();
     let mut env = Vec::new();
-    let mut mount_dirs = Vec::new();
-    let mut mount_files = Vec::new();
-    let mut points_spec = None;
-    let mut repository = None;
-    let mut it = args[1..].iter();
-    while let Some(flag) = it.next() {
-        let mut value = || {
-            it.next()
-                .cloned()
-                .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))
-        };
-        match flag.as_str() {
-            "--binary" => binary = Some(PathBuf::from(value()?)),
-            "--out" => out = Some(PathBuf::from(value()?)),
-            "--assets" => assets = Some(PathBuf::from(value()?)),
-            "--user" => user = value()?,
-            "--env" => env.push(value()?),
-            "--mount-dir" => mount_dirs.push(value()?),
-            "--mount-file" => mount_files.push(value()?),
-            "--points-from" => points_spec = Some(PathBuf::from(value()?)),
-            "--repository" => repository = Some(value()?),
-            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+    let mut points = PointFlags::default();
+    read_flags(args, &mut points, |flag, value| {
+        match flag {
+            "--binary" => binary = Some(PathBuf::from(value)),
+            "--out" => out = Some(PathBuf::from(value)),
+            "--assets" => assets = Some(PathBuf::from(value)),
+            "--user" => user = value,
+            "--env" => env.push(value),
+            _ => return false,
         }
-    }
+        true
+    })?;
     let (Some(binary), Some(out)) = (binary, out) else {
         return Err(USAGE.into());
     };
-    match (points_spec, repository) {
-        (None, None) => {}
-        (Some(path), Some(repository)) => {
-            let text = fs::read_to_string(&path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            for p in points_from(&Spec::parse(&text)?, &repository)? {
-                match p.kind {
-                    PointKind::Dir => mount_dirs.push(p.path),
-                    PointKind::File => mount_files.push(p.path),
-                }
-            }
-        }
-        _ => {
-            return Err(format!(
-                "--points-from and --repository go together\n{USAGE}"
-            ))
-        }
-    }
+    let (mount_dirs, mount_files) = points.resolve()?;
     let spec = BuildSpec {
         binary,
         assets,
@@ -690,6 +1020,42 @@ pub fn cli(args: &[String]) -> Result<String, String> {
         b.entrypoint,
         b.digest
     ))
+}
+
+fn extend_cli(args: &[String]) -> Result<String, String> {
+    let mut base = None;
+    let mut base_layout = None;
+    let mut base_digest = None;
+    let mut out = None;
+    let mut points = PointFlags::default();
+    read_flags(args, &mut points, |flag, value| {
+        match flag {
+            "--base" => base = Some(value),
+            "--base-layout" => base_layout = Some(PathBuf::from(value)),
+            "--base-digest" => base_digest = Some(value),
+            "--out" => out = Some(PathBuf::from(value)),
+            _ => return false,
+        }
+        true
+    })?;
+    let base = match (base, base_layout, base_digest) {
+        (Some(name), None, None) => Base::Registry(name),
+        (None, Some(dir), Some(digest)) => Base::Layout(
+            dir,
+            Digest::parse(&digest).map_err(|e| format!("--base-digest: {e}"))?,
+        ),
+        _ => {
+            return Err(format!(
+                "name the base once, as --base or as --base-layout with --base-digest\n{USAGE}"
+            ))
+        }
+    };
+    let Some(out) = out else {
+        return Err(USAGE.into());
+    };
+    let (dirs, files) = points.resolve()?;
+    let digest = extend(&base, &dirs, &files, &out)?;
+    Ok(format!("layout: {}\ndigest: {digest}\n", out.display()))
 }
 
 #[cfg(test)]
@@ -981,6 +1347,25 @@ mod tests {
         build(&spec, &out).unwrap();
         // Captured from `build` at origin/main 7cf7584c5, before image points existed.
         assert_eq!(diff_id_of(&out), PLAIN_BUILD_DIFF_ID);
+    }
+
+    #[test]
+    fn missing_points_reports_the_base_points_and_none_of_the_extended_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = build_with(dir.path(), &["/run"], &[]).unwrap();
+        let base = dir.path().join("layout");
+        let dirs = ["/run/snapshot".to_string(), "/run/pg-brokers".to_string()];
+        let points = dirs.clone().map(|path| ImagePoint {
+            field: String::new(),
+            path,
+            kind: PointKind::Dir,
+        });
+        let missing = missing_points(&base, &built.digest, &points).unwrap();
+        assert_eq!(missing, vec![&points[0], &points[1]]);
+        let out = dir.path().join("extended");
+        let digest = extend(&Base::Layout(base, built.digest), &dirs, &[], &out).unwrap();
+        let missing = missing_points(&out, &digest, &points).unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     const PLAIN_BUILD_DIFF_ID: &str =
