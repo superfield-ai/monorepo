@@ -1,6 +1,8 @@
-//! The model-service double: a `melt_http::Server` on a loopback port that speaks the Messages-shaped wire (single
-//! calls and Message Batches) and records every request it receives, byte for byte. No network, no real account,
-//! no real key.
+//! The model-service double: a `melt_http::Server` that speaks the Messages-shaped wire (single calls and Message
+//! Batches) and records every request it receives, byte for byte. It reaches no network and needs no real account
+//! or key. [`ModelDouble::start`] binds an ephemeral loopback port. [`ModelDouble::start_on`] binds the address the
+//! caller gives, such as the fixed one of a dev run. The double checks no key, so give it a loopback address unless
+//! the network around it is private.
 //!
 //! This is the supported model-service test helper for apps (`docs/design/inference.md`, Testing against the
 //! model-service double). An app adds `melt-test` as a dev-dependency at its pinned Melt tag, points its
@@ -13,12 +15,20 @@
 //! results in the file's own order, which need not be the submitted order, as the live service does.
 //! melt-inference's own tests use this one copy.
 //!
+//! A batch item with no scripted result succeeds with the text `answer <custom_id>`. A consumer whose client decodes
+//! a structured answer loads one default answer instead, a JSON file valid against its output schema
+//! ([`ModelDouble::load_default_result_file`]). Every such item then succeeds with the file's text, unchanged. A
+//! scripted item ([`State::item_results`], or a loaded results file) keeps its script. Both kinds of unscripted
+//! success report [`State::item_usage`]: 10 input tokens and 5 output tokens, and no cache tokens, unless a test
+//! changes it, so a consumer can price them.
+//!
 //! The double also serves the Files API's upload (`POST /v1/files`, one multipart part named `file`) and delete
 //! (`DELETE /v1/files/{id}`), and holds each uploaded file until it is deleted ([`ModelDouble::files`]). A single
 //! call or batch item with a `container_upload` naming a file it does not hold, or with no `code_execution` tool in
 //! `tools`, is answered 400, so a consumer cannot ship a request the live API would refuse.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -192,8 +202,14 @@ pub struct State {
     pub next_batch: u32,
     /// Polls that answer `in_progress` before a batch ends.
     pub polls_before_end: u32,
-    /// A result object for an item, by custom id. Items with none succeed with `item_usage`.
+    /// A result object for an item, by custom id. Items with none succeed with `default_answer` or, without one, the
+    /// text `answer <custom_id>`.
     pub item_results: BTreeMap<String, Value>,
+    /// The answer text of every batch item with no entry in `item_results`. Set it with
+    /// [`ModelDouble::load_default_result`], which checks that it is JSON.
+    pub default_answer: Option<String>,
+    /// Input and output tokens an item with no entry in `item_results` reports when it succeeds. It starts as 10 and
+    /// 5.
     pub item_usage: (u64, u64),
     /// Items a cancel leaves as already run (succeeded); the rest are canceled.
     pub ran_before_cancel: Vec<String>,
@@ -249,7 +265,7 @@ pub fn parse_results(jsonl: &str) -> Result<Vec<(String, Value)>, ResultsError> 
 #[derive(Clone)]
 pub struct ModelDouble {
     pub state: Arc<Mutex<State>>,
-    pub addr: std::net::SocketAddr,
+    pub addr: SocketAddr,
     stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -523,9 +539,13 @@ fn route(st: &mut State, method: &str, path: &str, content_type: &str, body: &[u
                 } else if b.canceled && !st.ran_before_cancel.contains(cid) {
                     json!({"type": "canceled"})
                 } else {
+                    let text = st
+                        .default_answer
+                        .clone()
+                        .unwrap_or_else(|| format!("answer {cid}"));
                     json!({
                         "type": "succeeded",
-                        "message": message(&format!("answer {cid}"), st.item_usage.0, st.item_usage.1)
+                        "message": message(&text, st.item_usage.0, st.item_usage.1)
                     })
                 };
                 lines.push_str(
@@ -541,8 +561,19 @@ fn route(st: &mut State, method: &str, path: &str, content_type: &str, body: &[u
 }
 
 impl ModelDouble {
-    /// Bind a loopback port and serve. Must run inside a tokio runtime.
+    /// Bind an ephemeral loopback port and serve. Must run inside a tokio runtime.
     pub async fn start() -> ModelDouble {
+        ModelDouble::start_on(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind a loopback port")
+    }
+
+    /// Bind `addr` and serve. Port 0 takes a free port, which [`ModelDouble::addr`] then names. An address that
+    /// cannot be bound, such as one already in use, is the bind's error: the double never serves anywhere else.
+    /// Must run inside a tokio runtime.
+    pub async fn start_on(addr: SocketAddr) -> std::io::Result<ModelDouble> {
+        let listener = TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(State {
             requests: Vec::new(),
             calls: VecDeque::new(),
@@ -552,6 +583,7 @@ impl ModelDouble {
             next_batch: 0,
             polls_before_end: 0,
             item_results: BTreeMap::new(),
+            default_answer: None,
             item_usage: (10, 5),
             ran_before_cancel: Vec::new(),
             results_order: Vec::new(),
@@ -566,10 +598,6 @@ impl ModelDouble {
                 handle(s3.clone(), req)
             });
         let server = Server::new(router).drain_timeout(Duration::from_millis(100));
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind a loopback port");
-        let addr = listener.local_addr().expect("the bound address");
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let _ = server
@@ -578,14 +606,14 @@ impl ModelDouble {
                 })
                 .await;
         });
-        ModelDouble {
+        Ok(ModelDouble {
             state,
             addr,
             stop: Arc::new(Mutex::new(Some(tx))),
-        }
+        })
     }
 
-    /// The base URL to give the client, `http://127.0.0.1:<port>`.
+    /// The base URL to give the client, `http://<addr>`, such as `http://127.0.0.1:<port>`.
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -641,6 +669,29 @@ impl ModelDouble {
             reason: format!("{}: {e}", path.display()),
         })?;
         self.load_results(&text)
+    }
+
+    /// Set the answer of every batch item that has no scripted result. `json` is the model's answer, valid against
+    /// the consumer's output schema, and is served unchanged as the text of a succeeded message. The double checks
+    /// only that it is JSON, never the schema. Text that is not JSON is refused with its line number and changes
+    /// nothing.
+    pub fn load_default_result(&self, json: &str) -> Result<(), ResultsError> {
+        serde_json::from_str::<Value>(json).map_err(|e| ResultsError {
+            line: e.line(),
+            reason: format!("default result: {e}"),
+        })?;
+        self.with(|s| s.default_answer = Some(json.to_string()));
+        Ok(())
+    }
+
+    /// [`ModelDouble::load_default_result`] from a file.
+    pub fn load_default_result_file(&self, path: impl AsRef<Path>) -> Result<(), ResultsError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| ResultsError {
+            line: 0,
+            reason: format!("{}: {e}", path.display()),
+        })?;
+        self.load_default_result(&text)
     }
 
     /// Stop serving. Further clones see the same stopped server.
