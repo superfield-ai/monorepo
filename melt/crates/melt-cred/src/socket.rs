@@ -12,6 +12,7 @@
 //! READ lease=<id>                     ->  SECRET <base64url, no padding>
 //! REVOKE lease=<id>                   ->  OK
 //! any refusal                         ->  ERR <code> [uid=<kernel uid>]   (code from `LeaseError::code`)
+//! peer not checked                    ->  ERR upstream-refused field=<code> reason=<code>
 //! audit store unavailable             ->  ERR audit_unavailable
 //! ```
 //!
@@ -22,11 +23,17 @@
 //! lease it just granted and a READ sends no secret, both replying `ERR audit_unavailable`. A REVOKE still takes
 //! effect, because refusing it would keep a lease alive.
 //!
+//! A peer the gate refuses as not admitted gets its connection closed with no reply. A gate that could not check
+//! the peer, because the call it makes for that was refused ([`PeerRefusal::Upstream`]), is answered with the one
+//! `upstream-refused` line, which carries the two refusal codes and nothing else. The server then closes: it parses
+//! no request and runs no lease policy for that peer. When the audit record cannot be written it sends nothing.
+//!
 //! [`LeasePolicy`]: crate::lease::LeasePolicy
 
 use std::fmt;
 use std::fs;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -34,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -44,7 +51,7 @@ use crate::lease::{LeaseError, LeaseId, LeaseStore};
 
 // The client half and the line limit live in melt-lease, so a process that only leases need not link melt-cred.
 use melt_lease::read_line;
-pub use melt_lease::{parse_refusal, ClientError, LeaseClient, MAX_LINE};
+pub use melt_lease::{parse_refusal, wire_code, ClientError, LeaseClient, MAX_LINE};
 
 /// Reads the uid of the process at the other end of a connected Unix stream, from the kernel (`SO_PEERCRED`).
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
@@ -82,9 +89,19 @@ pub fn peer_cred(stream: &UnixStream) -> io::Result<(u32, u32)> {
     Ok((cred.pid as u32, cred.uid))
 }
 
-/// Decides, from the kernel's `(pid, uid)` of a connecting peer, whether it may talk to this server at all. A peer
-/// it refuses gets its connection closed before it sends a byte the server reads, so no lease policy runs for it.
-pub type PeerGate = Arc<dyn Fn(u32, u32) -> bool + Send + Sync>;
+/// Why a [`PeerGate`] refused a peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerRefusal {
+    /// The peer is not a process this server admits. The connection closes with no reply.
+    NotAdmitted,
+    /// The gate could not check the peer: the call it makes for that was refused, under these codes. The peer is
+    /// told the codes ([`LeaseError::UpstreamRefused`]) and gets nothing else.
+    Upstream { field: String, reason: String },
+}
+
+/// Decides, from the kernel's `(pid, uid)` of a connecting peer, whether it may talk to this server at all. The
+/// server parses no request of a peer it refuses, so no lease policy runs for it.
+pub type PeerGate = Arc<dyn Fn(u32, u32) -> Result<(), PeerRefusal> + Send + Sync>;
 
 /// Where the server's log lines go. Infallible: see [`AuditSink`] for a sink the server waits on.
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -107,13 +124,21 @@ pub struct AuditRecord {
     pub lease: Option<String>,
     /// The ttl an ISSUE asked for, in seconds.
     pub ttl_secs: Option<u64>,
-    /// `ok`, or the refusal as it goes on the wire after `ERR ` (`forbidden uid=1000`, `expired`, `refused`).
+    /// `ok`, or the refusal as it goes on the wire after `ERR ` (`forbidden uid=1000`, `expired`, `refused`,
+    /// `upstream-refused field=token reason=grant-expired`).
     pub outcome: String,
 }
 
 impl fmt::Display for AuditRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.op == "refused-peer" {
+            if self.outcome.starts_with("upstream-refused ") {
+                return write!(
+                    f,
+                    "refused peer pid={} uid={}: it could not be checked: {}",
+                    self.pid, self.uid, self.outcome
+                );
+            }
             return write!(
                 f,
                 "refused peer pid={} uid={}: not this socket's process",
@@ -371,6 +396,12 @@ pub fn parse_request(line: &str) -> Result<Request, LeaseError> {
 fn err_line(e: &LeaseError) -> String {
     match e {
         LeaseError::Forbidden { uid } => format!("ERR forbidden uid={uid}\n"),
+        LeaseError::UpstreamRefused { field, reason } => format!(
+            "ERR {} field={} reason={}\n",
+            e.code(),
+            wire_code(field),
+            wire_code(reason)
+        ),
         other => format!("ERR {}\n", other.code()),
     }
 }
@@ -403,10 +434,21 @@ fn serve_connection(
             .to_string(),
     };
     if let Some(gate) = gate {
-        if !gate(pid, uid) {
-            // The connection closes either way, so a failed record changes nothing the peer sees.
-            let _ = audit(&record("refused-peer", None, None, None, "ERR refused"));
-            return Ok(());
+        match gate(pid, uid) {
+            Ok(()) => {}
+            Err(PeerRefusal::NotAdmitted) => {
+                // The connection closes either way, so a failed record changes nothing the peer sees.
+                let _ = audit(&record("refused-peer", None, None, None, "ERR refused"));
+                return Ok(());
+            }
+            Err(PeerRefusal::Upstream { field, reason }) => {
+                let reply = err_line(&LeaseError::UpstreamRefused { field, reason });
+                // An unrecorded refusal says nothing: the socket fails closed.
+                if audit(&record("refused-peer", None, None, None, &reply)).is_ok() {
+                    answer_and_close(stream, &reply, timeout)?;
+                }
+                return Ok(());
+            }
         }
     }
     let unavailable = || Zeroizing::new(format!("ERR {AUDIT_UNAVAILABLE}\n"));
@@ -491,6 +533,31 @@ fn serve_connection(
     Ok(())
 }
 
+/// Send `reply` to a peer that is not served, and close so that the reply arrives. Closing a Unix stream with
+/// unread input resets the peer, which then reads `Connection reset by peer` in place of the reply. What the peer
+/// sends is therefore read and discarded, unparsed, until it closes, for at most `timeout` and [`MAX_LINE`] bytes.
+fn answer_and_close(mut stream: UnixStream, reply: &str, timeout: Duration) -> io::Result<()> {
+    stream.write_all(reply.as_bytes())?;
+    stream.shutdown(Shutdown::Write)?;
+    let until = Instant::now() + timeout;
+    let mut sink = [0u8; 512];
+    let mut left = MAX_LINE;
+    while left > 0 {
+        let Some(wait) = until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        stream.set_read_timeout(Some(wait))?;
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,7 +616,13 @@ mod tests {
         let bound = Arc::new(AtomicU32::new(1));
         let b = bound.clone();
         let gated = mk(
-            Some(Arc::new(move |pid, _| pid == b.load(Ordering::SeqCst))),
+            Some(Arc::new(move |pid, _| {
+                if pid == b.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(PeerRefusal::NotAdmitted)
+                }
+            })),
             "g.sock",
         );
         let read = |path: &Path| -> Result<Vec<u8>, String> {
@@ -571,6 +644,88 @@ mod tests {
         assert_eq!(read(open.path()).unwrap(), b"gate-canary");
     }
 
+    /// A gate that could not check the peer tells it the two codes, whether the peer writes before or after the
+    /// server closes, and records them. Nothing but a code goes on the wire, and an unrecorded refusal says nothing.
+    #[test]
+    fn a_peer_the_gate_could_not_check_is_told_the_refusal_codes_and_nothing_else() {
+        use crate::kms::{Kms, KEY_LEN};
+        use crate::lease::{LeasePolicy, LeaseStore, ManualClock};
+        use std::sync::Mutex;
+        let dir = tempfile::Builder::new()
+            .prefix("mcu")
+            .tempdir_in(
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("tmp"))
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(std::env::temp_dir),
+            )
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mk = |reason: &'static str, name: &str, recorded: bool| {
+            let kms = Kms::new(vec![(1, [7u8; KEY_LEN])]).unwrap();
+            let store = Arc::new(LeaseStore::new(
+                kms,
+                LeasePolicy::new(),
+                Arc::new(ManualClock::starting_at(Duration::from_secs(1_800_000_000))),
+            ));
+            let log = seen.clone();
+            LeaseServer::bind(&dir.path().join(name), store, ServerOptions::default())
+                .unwrap()
+                .with_audit(Arc::new(move |r: &AuditRecord| {
+                    log.lock().unwrap().push(r.to_string());
+                    if recorded {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("no audit store"))
+                    }
+                }))
+                .with_peer_gate(Arc::new(move |_, _| {
+                    Err(PeerRefusal::Upstream {
+                        field: "token".into(),
+                        reason: reason.into(),
+                    })
+                }))
+                .spawn()
+                .unwrap()
+        };
+        let ask = |path: &Path, pause: Duration| {
+            let mut c = LeaseClient::connect(path).unwrap();
+            std::thread::sleep(pause);
+            c.issue("s", Duration::from_secs(5))
+        };
+        let coded = mk("grant-expired", "u.sock", true);
+        for pause in [Duration::ZERO, Duration::from_millis(200)] {
+            match ask(coded.path(), pause) {
+                Err(ClientError::Refused(LeaseError::UpstreamRefused { field, reason })) => {
+                    assert_eq!(
+                        (field.as_str(), reason.as_str()),
+                        ("token", "grant-expired")
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            seen.lock().unwrap().iter().all(|l| l.ends_with(
+                "it could not be checked: upstream-refused field=token reason=grant-expired"
+            )),
+            "{seen:?}"
+        );
+        let prose = mk("secret hunter2 was\nrefused", "p.sock", true);
+        match ask(prose.path(), Duration::ZERO) {
+            Err(ClientError::Refused(LeaseError::UpstreamRefused { reason, .. })) => {
+                assert_eq!(reason, "unnamed");
+            }
+            other => panic!("{other:?}"),
+        }
+        let unrecorded = mk("grant-expired", "n.sock", false);
+        let got = ask(unrecorded.path(), Duration::ZERO);
+        assert!(
+            !matches!(got, Ok(_) | Err(ClientError::Refused(_))),
+            "{got:?}"
+        );
+    }
+
     #[test]
     fn refusals_round_trip() {
         for e in [
@@ -582,6 +737,10 @@ mod tests {
             LeaseError::TtlRefused,
             LeaseError::TooManyLeases,
             LeaseError::Unseal,
+            LeaseError::UpstreamRefused {
+                field: "token".into(),
+                reason: "grant-expired".into(),
+            },
         ] {
             let line = err_line(&e);
             assert_eq!(

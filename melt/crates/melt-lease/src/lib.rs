@@ -12,6 +12,7 @@
 //! READ lease=<id>                     ->  SECRET <base64url, no padding>
 //! REVOKE lease=<id>                   ->  OK
 //! any refusal                         ->  ERR <code> [uid=<kernel uid>]   (code from `LeaseError::code`)
+//! peer not checked                    ->  ERR upstream-refused field=<code> reason=<code>
 //! ```
 //!
 //! No type here prints a secret. [`Secret`] zeroes its memory on drop and its `Debug` shows only its length.
@@ -114,6 +115,25 @@ pub enum LeaseError {
     Unseal,
     /// The random source failed.
     Random,
+    /// The server could not check the peer, because an authority it asks refused the server's own call. For a
+    /// scaled replica's socket that is the provider refusing the scheduler's job token. `field` and `reason` are
+    /// the authority's refusal codes, such as `token` and `grant-expired`. No lease was issued.
+    UpstreamRefused { field: String, reason: String },
+}
+
+/// `code` as it may go on the wire: 1 to 64 of ASCII letters, digits, `-` and `_`. Anything else, such as a
+/// sentence or a value, is `unnamed`, so a refusal forwarded from elsewhere carries a code and nothing more.
+pub fn wire_code(code: &str) -> &str {
+    let ok = !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        code
+    } else {
+        "unnamed"
+    }
 }
 
 impl LeaseError {
@@ -130,6 +150,7 @@ impl LeaseError {
             LeaseError::Malformed(_) => "malformed",
             LeaseError::Unseal => "unseal",
             LeaseError::Random => "random",
+            LeaseError::UpstreamRefused { .. } => "upstream-refused",
         }
     }
 }
@@ -147,6 +168,10 @@ impl fmt::Display for LeaseError {
             LeaseError::Malformed(what) => write!(f, "malformed {what}"),
             LeaseError::Unseal => f.write_str("sealed secret did not open"),
             LeaseError::Random => f.write_str("random source failed"),
+            LeaseError::UpstreamRefused { field, reason } => write!(
+                f,
+                "the lease server could not check this process: its own call was refused ({field}: {reason})"
+            ),
         }
     }
 }
@@ -218,6 +243,10 @@ impl From<io::Error> for ClientError {
 pub fn parse_refusal(rest: &str) -> LeaseError {
     let mut words = rest.split_ascii_whitespace();
     let code = words.next().unwrap_or("");
+    let value = |key: &str| {
+        rest.split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix(key))
+    };
     let uid = words
         .find_map(|w| w.strip_prefix("uid="))
         .and_then(|u| u.parse().ok());
@@ -233,6 +262,10 @@ pub fn parse_refusal(rest: &str) -> LeaseError {
         "too-many-leases" => LeaseError::TooManyLeases,
         "unseal" => LeaseError::Unseal,
         "random" => LeaseError::Random,
+        "upstream-refused" => LeaseError::UpstreamRefused {
+            field: wire_code(value("field=").unwrap_or("")).to_owned(),
+            reason: wire_code(value("reason=").unwrap_or("")).to_owned(),
+        },
         other => LeaseError::Malformed(other.to_string()),
     }
 }
