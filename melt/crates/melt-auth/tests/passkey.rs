@@ -749,8 +749,11 @@ fn defeat_run_every_other_plain_http_origin_is_refused() {
         cases.push((rp_id, "http://localhost"));
         cases.push((rp_id, LOCAL_ORIGIN));
     }
-    // The relying-party id `localhost` does not let another plain-http host in.
+    // No relying-party id gets a plain-http origin of its own host, loopback or not.
     cases.push(("example.com", "http://example.com"));
+    cases.push(("app.localhost", "http://app.localhost"));
+    cases.push(("localhost.", "http://localhost.:8094"));
+    cases.push(("127.0.0.1", "http://127.0.0.1:8094"));
     for (rp_id, origin) in cases {
         let got = configured(&env, rp_id, origin).map(|pk| pk.origin().to_string());
         assert!(

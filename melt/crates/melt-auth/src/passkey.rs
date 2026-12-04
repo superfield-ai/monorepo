@@ -183,15 +183,16 @@ pub const MAX_STEP_UP_WINDOW_SECS: u64 = 900;
 /// Deploy configuration. Both values are fixed for a deployment and never taken from a request.
 #[derive(Debug, Clone)]
 pub struct PasskeyConfig {
-    /// The relying-party id, a registrable domain such as `example.com`.
+    /// The relying-party id, a registrable domain such as `example.com`, or `localhost`.
     pub rp_id: String,
     /// The one origin the browser UI is served from, such as `https://app.example.com`.
     ///
     /// One plain-http origin is also accepted, for an app reached only through a local port forward: exactly
     /// `http://localhost` or `http://localhost:<port>`, and only when `rp_id` is exactly `localhost`. `<port>` is
     /// a decimal number from 1 to 65535 with no leading zero. Nothing may follow it, not even a `/`. Every other
-    /// `http://` origin is refused. A ceremony compares the client data origin with this string byte for byte, and
-    /// a browser leaves the default port out, so write port 80 as `http://localhost`.
+    /// `http://` origin is refused. A ceremony compares the client data origin with the configured origin byte for
+    /// byte (an `https://` origin loses a trailing `/` first). A browser leaves the default port out, so write port
+    /// 80 as `http://localhost`.
     pub origin: String,
 }
 

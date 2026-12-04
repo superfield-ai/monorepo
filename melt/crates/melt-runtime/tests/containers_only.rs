@@ -183,8 +183,14 @@ fn no_source_points_at_a_host_postgres() {
         if allowed {
             continue;
         }
+        // The passkey origin tests name `http://localhost:<port>` web origins, which reach no database. Only that one
+        // entry is lifted for that one file. A Postgres port, URL, or libpq variable there is still caught.
+        let names_web_origins = rel.ends_with("melt-auth/tests/passkey.rs");
         let text = fs::read_to_string(&f).unwrap_or_default();
         for b in BANNED {
+            if names_web_origins && b == "localhost:" {
+                continue;
+            }
             if text.lines().any(|l| banned_in(l).contains(&b)) {
                 offenders.push(format!("{rel}: {b}"));
             }
