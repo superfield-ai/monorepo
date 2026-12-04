@@ -285,8 +285,9 @@ impl TokenSource {
     /// its first line only for a live token. `None` for every other answer, a provider that cannot be
     /// reached included. A CCSD source asks with the held token, so a live one releases nothing.
     ///
-    /// A CCSD token the provider refuses as another process's is over for this one too: it is bound to
-    /// that process, and it is not released again. A file in that state is left to the next read.
+    /// A CCSD token the provider refuses as bound elsewhere (another process, or an earlier start of the
+    /// server) is over for this one too, and it is not released again. A file in that state is left to
+    /// the next read.
     pub fn refusal(&self, socket: &Path, timeouts: ReadTimeouts) -> Option<String> {
         let Err(DialError::Refused {
             error: BackendError::Refused(r),
@@ -297,7 +298,7 @@ impl TokenSource {
         };
         match self {
             TokenSource::Ccsd(c) if r.reason == TOKEN_AUDIENCE_MISMATCH => Some(format!(
-                "{}; the token released from {} belongs to another process, so each process needs a path of its own",
+                "{}; the token released from {} is bound to another process or to an earlier start of fastenv serve. Each process needs a path of its own",
                 r.reason, c.path
             )),
             _ if TOKEN_OVER.contains(&r.reason.as_str()) => Some(match release {
