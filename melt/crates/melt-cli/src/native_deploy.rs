@@ -34,7 +34,7 @@ use melt_runtime::native::{
     RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::native_job::{
-    JobExit, JobHost, JobPhase, JobSpec, NativeJobs, RereadBackend, SourceMount,
+    JobError, JobExit, JobHost, JobPhase, JobSpec, NativeJobs, RereadBackend, SourceMount,
 };
 use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
 use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
@@ -2178,12 +2178,16 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Cl
     let mut pending = read_backup_worker_left(spec)?;
     let mut asked: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
+    // A `prepare` of a removal got no answer: an incarnation may be held that no reply named.
+    let mut unanswered = false;
     let mut stopping_until = None;
     let why = loop {
         // A new client on each round reads a token file again. A token from CCSD is held until refused.
         let round = NativeJobs::connect_from(&c.socket, &c.token, &c.deployment, &session).and_then(
             |jobs| {
                 let seen = jobs.observe(&tool).map_err(|e| e.to_string())?;
+                // Whatever a removal left is in this view.
+                unanswered = false;
                 if !seen.alive() {
                     // The provider shows a live incarnation before any ended one, so none of the name is alive.
                     if seen.phase == JobPhase::Absent && !pending.is_empty() {
@@ -2192,12 +2196,24 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Cl
                     return Ok(None);
                 }
                 let Some(incarnation) = seen.incarnation else {
-                    if jobs.remove_unprepared(&tool).map_err(|e| e.to_string())? {
-                        lines.push(format!(
-                            "backup worker: removed the leftover tool job {tool}, which was created and never prepared"
-                        ));
-                        if pending.is_empty() {
-                            return Ok(None);
+                    let mut made: Option<String> = None;
+                    let removed = jobs.remove_unprepared(&tool, &mut |i| made = Some(i.to_owned()));
+                    match removed {
+                        Ok(true) => {
+                            lines.push(format!(
+                                "backup worker: removed the leftover tool job {tool}, which was created and never prepared"
+                            ));
+                            if pending.is_empty() {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            match made {
+                                Some(i) => pending.push(i),
+                                None => unanswered = matches!(e, JobError::Unknown(_)),
+                            }
+                            return Err(e.to_string());
                         }
                     }
                     return Ok(Some(format!("it is {:?} with no incarnation", seen.phase)));
@@ -2224,7 +2240,7 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Cl
         };
         let now = std::time::Instant::now();
         if stopping() {
-            if pending.is_empty() {
+            if pending.is_empty() && !unanswered {
                 lines.push(format!(
                     "backup worker: not checked: a leftover tool job {tool}: a stop was asked for before the check ended: {why}"
                 ));
@@ -2237,10 +2253,14 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Cl
                 break Some(why);
             }
         } else if now >= until {
+            if unanswered {
+                pending.push(UNNAMED.to_owned());
+            }
             write_backup_worker_left(spec, &pending)?;
             return Err(format!(
-                "cannot end a leftover tool job {tool} within {} s: {why}",
-                LEFTOVER_BOUND.as_secs()
+                "cannot end a leftover tool job {tool} within {} s: {why}. What was not seen to end is recorded in {}",
+                LEFTOVER_BOUND.as_secs(),
+                backup_worker_left(spec).display()
             ));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2255,6 +2275,9 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Cl
             running: Vec::new(),
         });
     };
+    if unanswered {
+        pending.push(UNNAMED.to_owned());
+    }
     write_backup_worker_left(spec, &pending)?;
     let running = pending
         .iter()
@@ -2264,6 +2287,9 @@ fn end_leftover_tool_jobs(spec: &Spec, stopping: &dyn Fn() -> bool) -> Result<Cl
         .collect();
     Ok(Cleanup { lines, running })
 }
+
+/// What stands for an incarnation a `prepare` may have made, which no reply named.
+const UNNAMED: &str = "(not named by the provider)";
 
 /// How long a starting backup worker keeps trying to end a leftover tool job. It is shorter than the 60 s a
 /// `melt deploy stop` waits for the worker.
@@ -4142,6 +4168,73 @@ mod tests {
         );
         assert_eq!(n.count("remove:db-snapshot"), 1);
         assert_eq!(n.count("activate:db-snapshot"), 0);
+    }
+
+    #[test]
+    fn a_stop_during_the_removal_of_a_never_prepared_job_names_the_incarnation_it_holds() {
+        let n = Native::new("worker-held");
+        create_at_provider(&n.provider, "nr", "db-snapshot");
+        // The provider holds the prepared incarnation: it takes the stop and does not carry it out.
+        n.provider.ignore_stop(true);
+        let spec = n.snapshot_spec();
+        fs::create_dir_all(crate::native_deploy::stop_request(&spec).parent().unwrap()).unwrap();
+        // A stop is asked for before the removal's first answer.
+        let c = super::end_leftover_tool_jobs(&spec, &|| true).unwrap();
+        let held = super::read_backup_worker_left(&spec).unwrap();
+        assert_eq!(held.len(), 1, "{:?} {:?}", c.lines, c.running);
+        assert!(
+            c.running.len() == 1 && c.running[0].contains(&held[0]),
+            "{:?}",
+            c.running
+        );
+        assert_eq!(n.provider.live(), ["db-snapshot"]);
+    }
+
+    #[test]
+    fn a_stop_during_a_removal_whose_prepare_reply_is_lost_records_an_unnamed_incarnation() {
+        let n = Native::new("worker-lost");
+        create_at_provider(&n.provider, "nr", "db-snapshot");
+        n.provider.lose_reply_on("prepare");
+        // Once the `prepare` was written, every connection closes at its next line, so each later read is never
+        // answered and the provider cannot be dialled again.
+        let socket = n.dir.join("lost.sock");
+        let gone = Arc::new(AtomicBool::new(false));
+        let seen = gone.clone();
+        melt_runtime::native_job_fixture::serve_checked(
+            &socket,
+            Arc::new(n.provider.clone()),
+            move |stream| {
+                let gone = seen.clone();
+                let stream = stream.try_clone().expect("the connection");
+                Box::new(move |line: &str| {
+                    if gone.load(Ordering::SeqCst) {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return Some(String::new());
+                    }
+                    if !line.contains("\"query\"") && line.contains("prepare") {
+                        gone.store(true, Ordering::SeqCst);
+                    }
+                    None
+                })
+            },
+        )
+        .unwrap();
+        let spec = Spec::parse(&n.snapshot_text().replace("fastenv.sock", "lost.sock")).unwrap();
+        fs::create_dir_all(crate::native_deploy::stop_request(&spec).parent().unwrap()).unwrap();
+        let c = super::end_leftover_tool_jobs(&spec, &|| true).unwrap();
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "no prepare was sent: {:?}",
+            c.lines
+        );
+        assert_eq!(
+            super::read_backup_worker_left(&spec).unwrap(),
+            [super::UNNAMED],
+            "{:?} {:?}",
+            c.lines,
+            c.running
+        );
+        assert_eq!(c.running.len(), 1, "{:?}", c.running);
     }
 
     #[test]

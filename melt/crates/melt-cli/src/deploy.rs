@@ -3535,7 +3535,14 @@ fn deploy_held(spec: &Spec) -> Result<Report, String> {
             .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))?;
         refuse_bridge_off_root(spec, tier)?;
     }
-    let refused = refuse_database_credentials(spec);
+    let mut refused = refuse_database_credentials(spec);
+    // Every service's secrets are read before any job runs. A job's own are read when it runs.
+    refused.extend(
+        spec.services
+            .iter()
+            .filter_map(|w| w.secret_hashes().err())
+            .flatten(),
+    );
     if !refused.is_empty() {
         return Err(format!("{}, so nothing was changed", refused.join("; ")));
     }
@@ -5321,6 +5328,16 @@ mod tests {
         assert!(
             r.as_ref()
                 .is_err_and(|e| e.contains("no CCSD Postgres broker listens")),
+            "{r:?}"
+        );
+        assert!(!dir.join("fresh").exists(), "the refused deploy left {r:?}");
+        // A service's secret that is not there.
+        let secret =
+            snap_text_pw("    network: host\n", "").replace("/srv/pgpass", "/nonexistent/pgpass");
+        let r = deploy("secret.yaml", &secret);
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("secret pgpass: cannot read")),
             "{r:?}"
         );
         assert!(!dir.join("fresh").exists(), "the refused deploy left {r:?}");

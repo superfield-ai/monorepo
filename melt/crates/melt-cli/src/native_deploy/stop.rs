@@ -410,7 +410,11 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
             }
             if let (Some(backend), Some(snap)) = (&backend, &spec.snapshot) {
                 let tool = snap.tool_name();
-                unseen_ends(spec, backend.as_ref(), &deployment, &tool, &ended, &mut out)?;
+                if let Err(e) =
+                    unseen_ends(spec, backend.as_ref(), &deployment, &tool, &ended, &mut out)
+                {
+                    out.left.push(format!("{tool}: {e}"));
+                }
             }
         }
     }

@@ -796,7 +796,10 @@ impl NativeJobs {
                         return Err(JobError::Unknown("still pending at the deadline".into()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
-                    op = self.read(|b| b.operation(&self.session, &env.request))?;
+                    // The request was written, so a read that fails leaves its outcome unknown.
+                    op = self
+                        .read(|b| b.operation(&self.session, &env.request))
+                        .map_err(|e| JobError::Unknown(e.to_string()))?;
                 }
             }
         }
@@ -981,8 +984,14 @@ impl NativeJobs {
     /// `prepare`. Nothing of it ran, and its name refuses a second `create`. The wire removes only an incarnation,
     /// so this makes one with `prepare`, which holds the process at its barrier before any image code, then stops
     /// and removes that exact incarnation. A `prepare` that fails leaves a failed incarnation, which is removed too.
-    /// `Ok(false)` when the provider holds no such job.
-    pub fn remove_unprepared(&self, id: &str) -> Result<bool, JobError> {
+    /// `Ok(false)` when the provider holds no such job. `held` is told each incarnation the `prepare` made, as soon
+    /// as the provider names it, so a caller whose stop or remove then fails still knows the process it holds. An
+    /// [`JobError::Unknown`] with `held` never called means the `prepare` may have made one nobody was told of.
+    pub fn remove_unprepared(
+        &self,
+        id: &str,
+        held: &mut dyn FnMut(&str),
+    ) -> Result<bool, JobError> {
         let Some(v) = self.view_of(id)? else {
             return Ok(false);
         };
@@ -999,8 +1008,11 @@ impl NativeJobs {
         let inc = match self.send(&prepare) {
             Ok(result) => incarnation_of(&result)?,
             Err(e) => {
+                // A view that cannot be read never replaces the `prepare`'s own error.
                 let failed = self
-                    .view_of(id)?
+                    .view_of(id)
+                    .ok()
+                    .flatten()
                     .filter(|v| v.lifecycle == Lifecycle::Failed)
                     .and_then(|v| v.incarnation);
                 let Some(inc) = failed else {
@@ -1010,6 +1022,7 @@ impl NativeJobs {
                 return Ok(true);
             }
         };
+        held(&inc.to_string());
         self.stop_wire(id, &inc.to_string(), 0)?;
         self.remove_wire(id, &inc)?;
         Ok(true)
