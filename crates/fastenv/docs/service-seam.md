@@ -3541,7 +3541,8 @@ before it changes anything (`melt-deploy-preflight-checks-relay-grant`).
 `Capabilities::job_endpoints` reports each declared endpoint's name, its role
 inside a job (`listener`, `target` or `health`) and that port, and no host
 destination. `Capabilities::admit_relay_grant` runs `relay::admit_job_grant`
-over them, which `admit_grant` and `Setup::open` reach too. The table load keeps the checks of
+over them. `admit_grant` runs the same function, and `Setup::open` applies the
+same rules to what it holds. The table load keeps the checks of
 one endpoint, unique names, and one host port for each inbound endpoint, because
 the daemon's listeners are all on one host.
 

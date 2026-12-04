@@ -985,7 +985,7 @@ impl<'a> Deployer<'a> {
                 .iter()
                 .find(|s| s.name == p.name)
                 .expect("planned from the desired list");
-            // An adopted service sends nothing. Every other action reaches a point where fastenv asks.
+            // An adopted service sends nothing, so it is not asked. Every other action is.
             if p.action != Action::Adopt {
                 refusals.extend(check_grant(format!("services.{}", p.name), &svc.spec));
             }
