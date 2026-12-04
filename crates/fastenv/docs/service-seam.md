@@ -3667,6 +3667,79 @@ run restores the 30 second return and fails),
 `a_destination_reset_ends_the_pump_thread` and
 `a_revoke_during_connect_lets_no_byte_flow` cover the three.
 
+**The relay window, renewed** (feature `fastenv-relay-window-renews-for-a-live-service`).
+Every relay always has a finite expiry, one window (`relay_ttl_ms`, 24 hours
+served) after `prepare`. Only the daemon moves it, and only for a running
+service whose authority still stands. When less than half of a window remains,
+the daemon decides again, every second (more often under a window shorter than
+8 seconds). A renewal sets the expiry to the moment of the decision plus the
+window, and only when all of these hold at that moment:
+
+| Must hold                                                                                                                                                                                                                                            | When it does not                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| The incarnation is recorded `running`                                                                                                                                                                                                                | Nothing is logged                    |
+| The authority is recovered and the journal is not degraded, the readiness a token is checked under. A degraded journal refuses `stop` and may have lost a revocation                                                                                 | `not renewed: authority-unavailable` |
+| The spec has no wall clock (`limits.wall_clock_secs` absent or zero). A timed job keeps one window                                                                                                                                                   | Nothing is logged                    |
+| The principal that owns the incarnation holds an enrollment now                                                                                                                                                                                      | `not renewed: owner-not-enrolled`    |
+| Neither the token that authorized the `prepare` nor an ancestor of it is revoked, and a token bound to a sandbox incarnation has not lost it. The token's ordinary expiry does not count: a deploy token lives at most one hour and the deploy exits | `not renewed: token-revoked`         |
+| No policy-tightening transaction fences the token's job or the relay                                                                                                                                                                                 | `not renewed: policy-fenced`         |
+| The relay is not revoked, closed or already expired                                                                                                                                                                                                  | Nothing is logged                    |
+
+That a standing enrollment is enough, whether or not the process enrolled is
+still alive, was decided by the planning session on 3 December 2026, not by the
+owner: the service itself runs on that authority, and `unenroll-controller` or
+`melt deploy stop` ends it.
+
+A token from `grant-job` is no exception. A job prepared with one and with no
+wall clock in its spec is renewed after the grant's lifetime has passed, until
+`revoke-job`, `unenroll-controller` or the job's end. A job that must end with
+its grant names `limits.wall_clock_secs`.
+
+A refused renewal cuts nothing early. The relay ends at the expiry it already
+has, so authority outlives the lost condition by one window at most. The window
+is measured on the host's wall clock, as the expiry always was: a clock that
+jumps forward over a renewal and is then set back stretches that window by the
+jump. A revocation that returns an error may have recorded only part of what it
+named (`end_job` stops at the first record the disk refuses), so repeat it until
+it succeeds. A later
+tick renews if every check holds again before that expiry, so a later
+`run-enrolled` for the same principal restarts the renewal of any relay not yet
+expired. An expired relay is never revived. `stop`, `remove`, a job's own exit
+and an explicit relay revoke end the relay at once, as before. So does a policy
+tightening wherever its planes are wired. The served `fastenv serve` wires none.
+
+`melt deploy stop` and `fastenv unenroll-controller` are the operator's tools
+for a deployed service. `unenroll-controller` and a token revocation end the
+renewal, and so, within one window, new opens, live vendor tunnels and live
+datagram flows. They never cut a plain TCP pair that is already carrying bytes:
+that pair ends when either side closes it, or on `stop`.
+
+A renewal changes only the expiry (`Relay::renew`). It adds no pair, endpoint,
+destination or ledger charge, and a live tunnel or flow reads the new expiry on
+its next turn. The daemon logs
+`fastenv serve: relay of <incarnation>: renewed to <expires_ms>`, and
+`fastenv serve: relay of <incarnation>: not renewed: <reason>` once for each
+reason. A job prepared with no verified token, which only an in-process caller
+can do, keeps one window. A restarted `fastenv serve` renews nothing: the relays
+of its jobs ended with the old daemon.
+
+Tests, developer host and CI image, fixture cgroup host and fixture launcher,
+with a 4 second window. In `tests/network_relay.rs`:
+`a_running_service_still_takes_new_connections_after_three_relay_windows`,
+`an_unenrolled_owner_gets_no_renewal_and_the_relay_ends_within_one_window`,
+`a_revoked_preparing_token_or_ancestor_gets_no_renewal`,
+`a_degraded_journal_gets_no_renewal`, `a_timed_job_keeps_one_relay_window`,
+`a_job_not_recorded_running_gets_no_renewal`,
+`a_fenced_job_gets_no_renewal_until_the_fence_lifts_before_the_expiry` and
+`stop_ends_a_renewed_relay_at_once`. The unit test
+`renew_never_revives_a_revoked_closed_fenced_or_expired_relay` covers the relay,
+`a_live_tunnel_outlasts_the_first_window_when_renewed` (`vendor_egress.rs`) a
+tunnel, and `a_live_flow_outlasts_the_first_window_when_renewed`
+(`network_datagrams.rs`) flows both ways. Each check has a debug-only defeat
+(`wire_server::Defeat::RelayNoRenewal` and the `RelayRenew*` variants) with a
+defeat run beside its case. Not run: a window against the shipped
+`fastenv serve` on a grant host, whose window is 24 hours with no setting.
+
 **The relay is charged.** Before any pair exists, `Setup::open` reserves
 `Kind::Relay` from the admission ledger up the grant chain: one `connections`
 per setup-time pair, `network_buffer_bytes` for one buffer in each direction of

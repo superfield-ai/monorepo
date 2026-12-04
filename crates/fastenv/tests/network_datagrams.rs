@@ -817,6 +817,61 @@ fn revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_n
     p.relay.close();
 }
 
+/// Live flows, outbound and inbound, read the grant's expiry as it stands, so a renewal made
+/// inside the first window carries each past it. The renewed window is finite and ends them.
+#[test]
+fn a_live_flow_outlasts_the_first_window_when_renewed() {
+    const FIRST_MS: u64 = 1_500;
+    let past = |first: u64| {
+        while SystemClock.now_ms() <= first + 300 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let opts = || Opts {
+        ttl_ms: FIRST_MS,
+        ..Opts::default()
+    };
+
+    let peer = UdpPeer::start(true);
+    let p = setup("renewed", vec![decl("q", peer.addr, &WIDE)], &["q"], opts()).unwrap();
+    let first = p.relay.expires_unix_ms();
+    let (fd, id) = slot(&p, "q");
+    assert!(job::open(fd, &Open::of(&id, 0)).unwrap().ok);
+    job_datagram::send(fd, b"first-window").unwrap();
+    assert_eq!(
+        recv(fd, Duration::from_secs(5)),
+        Some(FlowFrame::Packet(b"first-window".to_vec()))
+    );
+    p.relay.renew(first + 1_500).expect("renew");
+    past(first);
+    job_datagram::send(fd, b"second-window").unwrap();
+    assert_eq!(
+        recv(fd, Duration::from_secs(5)),
+        Some(FlowFrame::Packet(b"second-window".to_vec()))
+    );
+    assert!(p.relay.stats().flow_ends.is_empty());
+    let end = recv_end(fd, Duration::from_secs(5));
+    assert_eq!(end_reason(&end), relay::FLOW_EXPIRED);
+    p.relay.close();
+
+    let server = UdpPeer::start(true);
+    let r = Inbound::start(
+        "in-renewed",
+        ingress_decl("in", server.addr.port(), 1, &WIDE),
+        opts(),
+    );
+    let first = r.pairs.relay.expires_unix_ms();
+    let client = host_client();
+    exchange(&client, r.to, b"first-window");
+    r.pairs.relay.renew(first + 1_500).expect("renew");
+    past(first);
+    exchange(&client, r.to, b"second-window");
+    assert_eq!((r.stats().opened, r.ended(relay::FLOW_EXPIRED)), (1, 0));
+    wait_until("the renewed window to end the flow", || {
+        r.ended(relay::FLOW_EXPIRED) == 1
+    });
+}
+
 // ---- 5. no descriptor past the agent, no general socket --------------------------
 
 /// The variable that carries the agent's table to [`network_datagrams_relay_agent_helper`].
