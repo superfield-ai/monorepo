@@ -3675,13 +3675,23 @@ still alive, was decided by the planning session on 3 December 2026, not by the
 owner: the service itself runs on that authority, and `unenroll-controller` or
 `melt deploy stop` ends it.
 
+A token from `grant-job` is no exception. A job prepared with one and with no
+wall clock in its spec is renewed after the grant's lifetime has passed, until
+`revoke-job`, `unenroll-controller` or the job's end. A job that must end with
+its grant names `limits.wall_clock_secs`.
+
 A refused renewal cuts nothing early. The relay ends at the expiry it already
-has, so authority outlives the lost condition by one window at most. A later
+has, so authority outlives the lost condition by one window at most. The window
+is measured on the host's wall clock, as the expiry always was: a clock that
+jumps forward over a renewal and is then set back stretches that window by the
+jump. A revocation that returns an error may have recorded only part of what it
+named (`end_job` stops at the first record the disk refuses), so repeat it until
+it succeeds. A later
 tick renews if every check holds again before that expiry, so a later
 `run-enrolled` for the same principal restarts the renewal of any relay not yet
-expired. An expired relay is never revived. `stop`, `remove`, a job's own exit,
-an explicit relay revoke and a policy tightening revoke or fence the relay at
-once, as before.
+expired. An expired relay is never revived. `stop`, `remove`, a job's own exit
+and an explicit relay revoke end the relay at once, as before. So does a policy
+tightening wherever its planes are wired. The served `fastenv serve` wires none.
 
 `melt deploy stop` and `fastenv unenroll-controller` are the operator's tools
 for a deployed service. `unenroll-controller` and a token revocation end the
