@@ -563,10 +563,46 @@ Neither file holds a secret.
 - An asset path is not limited to what a ustar header holds. A path a ustar header cannot hold (over 255 bytes, a last component over 100 bytes, or no slash to split at) gets a PAX extended header with a `path` record, then the usual ustar header with the path's first 100 bytes as a placeholder. Every reader applies the record: `tar`, `melt-runtime` unpack, and the fastenv layer cache all see the full path. The PAX header is fixed too (name `PaxHeader`, mode 0644, owner 0:0, time 0), so long paths stay reproducible. A path that fits gets no PAX header, so its layer is byte for byte what earlier builds wrote and pinned digests stay valid. No GNU long-name entry is written. `image::tests::short_paths_keep_the_layer_bytes` in `crates/melt-cli/src/image.rs` pins the short-path layer bytes, and `long_asset_paths_build_reproducibly_and_list_in_full` in `crates/melt-cli/tests/image.rs` builds a 300-byte path twice.
 - **Image points** (feature `melt-image-build-writes-native-mount-points`). A native launch binds each volume and secret file onto a path the image already holds, because fastenv never writes a pinned tree (`crates/fastenv/docs/service-seam.md`). `--mount-dir` writes an empty directory (mode 0755). `--mount-file` writes an empty file (mode 0644). Missing parents are directories, and every entry is owned 0:0 with time 0. A point that is not an absolute clean path, that lies under `/proc`, `/dev` or `/tmp`, or that meets an entry of the other kind (a file where a directory is needed, or the reverse) is refused by name, and nothing is written. A build with no points writes the same layer bytes as before.
 - `--points-from <spec.yaml> --repository <repository>` takes the points from the deploy spec, for every job and service whose image names that repository (registry and path, tag and digest ignored): each secret as `/run/secrets/<name>`, each `volumes` path, each native broker entry's in-job `path`, and a scaled service's lease volume `path`. A scaled service's secrets are no points, because each replica leases them and none is delivered as a file ("Secrets of a scaled service"). Several workloads of one repository get the union. It reads no secret file and needs no host path to exist. The spec must parse, so each image carries some digest: build first with a placeholder digest, then pin the one the command prints. A repository no workload names is refused. `native_deploy::image_points` gives these paths to the build, to the deploy's check and, by test, matches what the native mapping mounts.
-- An image melt does not build, such as an upstream one that `melt deploy` imports ("Native replacements"), must already hold its points. fastenv names a missing one.
+- An image melt does not build, such as an upstream one that `melt deploy` imports ("Native replacements"), must hold its points too, and fastenv names a missing one. `melt image extend` adds them to such an image ("Adding points to an upstream image: `melt image extend`").
 - The image deploys on the unprivileged tier. That tier runs the service as the invoking user, so the image user is a label there and the usual weak-isolation warning applies (`docs/design/runtime-unprivileged.md`).
 - The layer codec is `flate2` and `tar`, both inert, spec-bound imports (buy versus build, step 5). The layout writer is melt's own code over the layout `melt-runtime` reads.
 - `melt image verify <layout-dir>` (feature `melt-new-deployment-runbook`) takes `manifests[0]` of the layout's `index.json`, the digest `melt image build` printed, checks that blob against it, and compares it with `TARGET_DIGEST`. It exits 0 and prints `image verify: <layout> is <digest>` on a match. It exits 1 when the digests differ, naming both, and when the layout does not hold what its index names. It exits 2 when `TARGET_DIGEST` is unset or is not `sha256:` and 64 lowercase hex characters. It is the dev form of a runbook's `image-provenance` check (`docs/design/runbooks.md`, "Runbook kinds"). It reads no other layer and verifies no signature.
+
+## Adding points to an upstream image: `melt image extend`
+
+Built by `melt-image-adds-mount-points-to-an-upstream-image`.
+
+`melt image extend (--base <name>@sha256:<hex> | --base-layout <dir> --base-digest sha256:<hex>) --out <layout-dir> [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>]` takes an image pinned by digest and writes a new OCI layout that holds the same layers plus one layer of empty points. It prints the layout path and the new manifest digest, which the deploy spec pins with `layout:`. It needs no Docker, buildah, or root. It adds no file with content, no package and no binary.
+
+- `--base` names an image of a registry. It is pulled by digest with the pull and the digest checks `melt deploy` uses to import an upstream image ("Native replacements"), so over TLS only, and with no credential. `--base-layout` and `--base-digest` read the image from an OCI layout on disk. Of an index, the child for this host's linux platform is extended, and the output is that one image, not an index.
+- The points and their rules are those of `melt image build` ("Building an image: `melt image build`"). A point the base already holds with the same kind stays as it is, a file with its contents. A parent the base holds is written again with the base's own mode, uid and gid, and with time 0 and no extended attribute. A parent no base layer names is written as 0755, owner 0:0. No file of the base is written again.
+- The base layers are kept byte for byte. The config keeps everything it had, the user, entrypoint and environment included, and gains the new layer's diff ID, and one history entry where it has a history.
+- The output is reproducible. The same base and the same points give the same digest, from a registry or from disk.
+- It refuses by name, exits 2 and writes nothing to `--out` when a base blob does not match its digest, when no point is named, when a point or one of its parents meets a symbolic link or an entry of the other kind in the base image, when a name in a point starts with `.wh.` (a whiteout in a layer), and when `--out` exists and is not an empty directory. It works in a directory beside `--out`, which it removes. A killed run can leave that directory, named `.<out>.melt-extend-<pid>`.
+
+A worked example, the stock Postgres image as a native database with a snapshot. A snapshot tool job runs from the database's image and mounts the snapshot volume at `/run/snapshot` and the broker volume at `/run/pg-brokers` ("Native replacements"). The upstream image holds neither directory. `--points-from` does not give these two, because they are points of no workload, so name them with `--mount-dir`. `--points-from` gives the points of the workloads that name the repository, such as a secret of an `initdb` job.
+
+```sh
+melt image extend \
+  --base registry-1.docker.io/library/postgres:16@sha256:<upstream digest> \
+  --out <layouts>/postgres \
+  --mount-dir /run/snapshot --mount-dir /run/pg-brokers \
+  --points-from deploy.yaml --repository registry-1.docker.io/library/postgres
+```
+
+Then give each job and service of that repository the printed digest and the layout. A native `layout` needs `fastenv.registry`.
+
+```yaml
+services:
+  - name: postgres
+    image: registry-1.docker.io/library/postgres:16@sha256:<printed digest>
+    layout: <layouts>/postgres
+    user: postgres
+```
+
+`melt deploy` checks that a layout holds the points of its workloads. It does not check the two snapshot points, so an image without them is still refused only when the first tool job runs.
+
+Evidence: the `image extend` tests of `crates/melt-cli/tests/image.rs` (a two-layer base on disk, the same image from a test registry, each refusal, and `melt deploy plan` against the fixture provider), and `image::tests::missing_points_reports_the_base_points_and_none_of_the_extended_layout`. Grant-host probe, 4 December 2026, at commit `17cab0f5d`, advisory, by a throwaway test that is not in the tree: the pinned `postgres:16` image, extended with the two snapshot points, deployed through `melt registry serve` and the shipped `fastenv serve`. A job of that image mounted a volume at each point and ran `pg_dump --version` to exit 0, and `initdb` and a healthy `postgres` ran from the same image. The same deploy of the stock image was refused with `the mount point /run/pg-brokers is not in the image`. Not run: a native snapshot with its brokers from an extended image, and a protected runner.
 
 ## Operator order for a new host
 
