@@ -620,6 +620,46 @@ impl Authority {
         self.lock().enrollments.contains_key(principal)
     }
 
+    /// Whether this authority trusts anything now: recovery is complete and the journal is not
+    /// degraded, the readiness a token is checked under. A degraded journal may have lost a
+    /// revocation.
+    pub fn is_ready(&self) -> bool {
+        self.check_ready().is_ok()
+    }
+
+    /// Whether the authority the token `token_id` carried has been withdrawn: it or one of its
+    /// ancestors is revoked, or it was bound to an incarnation that has since retired. Its ordinary
+    /// expiry is not a withdrawal. A token this generation does not know answers true.
+    pub fn is_withdrawn(&self, token_id: &str) -> bool {
+        let Some((ancestors, incarnation)) = self
+            .lock()
+            .tokens
+            .get(token_id)
+            .map(|t| (t.claims.ancestors.clone(), t.claims.incarnation.clone()))
+        else {
+            return true;
+        };
+        if self.journal.is_revoked(token_id) || ancestors.iter().any(|a| self.journal.is_revoked(a))
+        {
+            return true;
+        }
+        !incarnation.is_empty()
+            && IncarnationId::parse(&incarnation)
+                .ok()
+                .and_then(|id| self.journal.incarnation(&id))
+                .is_none_or(|v| is_retired(v.lifecycle))
+    }
+
+    /// Whether a policy-tightening transaction fences the job of the token `token_id` now.
+    pub fn is_job_of_token_fenced(&self, token_id: &str) -> bool {
+        let job = self
+            .lock()
+            .tokens
+            .get(token_id)
+            .map(|t| t.claims.job.clone());
+        job.is_some_and(|j| self.job_fenced(&j))
+    }
+
     /// Whether any token, live or revoked, was ever issued for `job` by this service generation.
     pub fn job_has_tokens(&self, job: &str) -> bool {
         self.lock().tokens.values().any(|t| t.claims.job == job)

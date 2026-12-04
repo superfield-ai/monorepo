@@ -65,7 +65,7 @@ use fastenv::backend::{
     Limits, Mutation, NetworkSpec, Operation, OperationState, ReadinessProbe, RequestId, Scope,
     ServiceId, ServiceSpec, SessionId, UnixTransport, WireBackend,
 };
-use fastenv::journal::{Clock, SystemClock};
+use fastenv::journal::{Clock, Fault, Point, SystemClock};
 use fastenv::launcher::barrier::{host_boot_id, read_line, Held, HoldLauncher};
 use fastenv::ns;
 use fastenv::quota::admission::{DomainConfig, Ledger, Resources};
@@ -74,6 +74,7 @@ use fastenv::relay::{
     Resolve, Setup, SystemResolver, Target, RELAY_FD_BASE,
 };
 use fastenv::socket_grant::{Enrollment, Grant, Peer};
+use fastenv::watchdog::{Settings, Supervisor};
 use fastenv::wire_server::{self, fixture};
 use serde_json::{json, Value};
 
@@ -325,7 +326,8 @@ fn network_relay_worker_helper() {
     ];
 
     // Serve this job's own port before the work, so an ingress connection or a
-    // readiness probe that arrives first is answered.
+    // readiness probe that arrives first is answered. A line `egress <text>` makes
+    // the job open a new database connection then and there and send `<text>`.
     let listener = TcpListener::bind(localhost(serve)).expect("the job's own port");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -348,6 +350,19 @@ fn network_relay_worker_helper() {
                             "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nready".to_owned()
                         }
                         _ => "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                    }
+                } else if let Some(row) = line.strip_prefix("egress ") {
+                    let sent = TcpStream::connect_timeout(&localhost(db), Duration::from_secs(5))
+                        .and_then(|mut s| {
+                            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+                            s.write_all(format!("{row}\n").as_bytes())?;
+                            let mut reply = String::new();
+                            BufReader::new(s).read_line(&mut reply)?;
+                            Ok(reply)
+                        });
+                    match sent {
+                        Ok(r) => format!("EGRESS {}\n", r.trim_end()),
+                        Err(e) => format!("EGRESS-failed {e}\n"),
                     }
                 } else {
                     format!("HELLO {line}\n")
@@ -396,7 +411,7 @@ fn network_relay_worker_helper() {
     // Stay alive so the ingress and readiness paths are reachable while the
     // test drives them. The launcher sets PDEATHSIG, so this ends with the
     // daemon whatever happens to the test.
-    std::thread::sleep(Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(180));
 }
 
 // ---- the relay launcher fixture ---------------------------------------------
@@ -839,6 +854,9 @@ fn start_daemon(dir: &Path, t: &Table, done: &Path, extra: &[(&str, &str)]) -> D
     .stdin(Stdio::null());
     for (k, v) in extra {
         cmd.env(k, v);
+        if *k == "FASTENV_NR_LOG" {
+            cmd.stderr(File::create(v).expect("the daemon's log"));
+        }
     }
     let child = cmd.spawn().expect("spawn the daemon");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1012,8 +1030,37 @@ fn network_relay_daemon_helper() {
             Ok("leak-descriptor") => wire_server::Defeat::RelayLeakControlDescriptor,
             Ok("no-endpoint-binding") => wire_server::Defeat::RelayNoEndpointBinding,
             Ok("no-expiry") => wire_server::Defeat::RelayNoExpiryCheck,
+            Ok("no-renewal") => wire_server::Defeat::RelayNoRenewal,
+            Ok("renew-not-running") => wire_server::Defeat::RelayRenewNotRunning,
+            Ok("renew-degraded") => wire_server::Defeat::RelayRenewDegraded,
+            Ok("renew-timed") => wire_server::Defeat::RelayRenewTimedJob,
+            Ok("renew-unenrolled") => wire_server::Defeat::RelayRenewUnenrolled,
+            Ok("renew-revoked") => wire_server::Defeat::RelayRenewRevoked,
+            Ok("renew-fenced-job") => wire_server::Defeat::RelayRenewFencedJob,
             _ => wire_server::Defeat::None,
         };
+    }
+    // While this file exists the journal's disk is full.
+    let full = dir.join("disk-full");
+    let flag = full.clone();
+    cfg.journal_fault = Some(Arc::new(move |_, point, _| {
+        if point == Point::BeforeWrite && flag.exists() {
+            Fault::NoSpace
+        } else {
+            Fault::None
+        }
+    }));
+    // A timed job is admitted only while a domain watchdog is live.
+    if std::env::var_os("FASTENV_NR_WATCHDOG").is_some() {
+        let watchdog = Supervisor::open(
+            &dir.join("state").join(fastenv::watchdog::DIR),
+            &boot,
+            Box::new(host.probe()),
+            Arc::new(SystemClock),
+            Settings::default(),
+        )
+        .expect("the domain watchdog");
+        std::thread::spawn(move || watchdog.run());
     }
     let launcher = Arc::new(RelayHold {
         dir: dir.join("job"),
@@ -1038,10 +1085,30 @@ fn network_relay_daemon_helper() {
         .authority()
         .enroll(Enrollment::controller(CALLER, &peer, &boot))
         .expect("enroll");
-    let issued = server
+    let ttl = std::env::var("FASTENV_NR_TOKEN_TTL_MS")
+        .ok()
+        .map(|v| v.parse::<u64>().expect("a token ttl"));
+    let root = server
         .authority()
-        .issue_root(CALLER, JOB, grant(), None, None)
+        .issue_root(CALLER, JOB, grant(), ttl, None)
         .expect("issue a token");
+    // With a child, the caller holds a token derived from the root.
+    let (issued, parent) = if std::env::var_os("FASTENV_NR_CHILD_TOKEN").is_some() {
+        let child = server
+            .authority()
+            .issue_child(&root.token_id, CALLER, grant(), ttl)
+            .expect("issue a child token");
+        (child, Some(root.token_id))
+    } else {
+        (root, None)
+    };
+    serve_operator(
+        Arc::clone(&server),
+        dir.clone(),
+        Enrollment::controller(CALLER, &peer, &boot),
+        issued.token_id.clone(),
+        parent,
+    );
     let tmp = tokens.join("caller.tmp");
     std::fs::write(&tmp, issued.token.expose()).unwrap();
     std::fs::rename(&tmp, tokens.join(CALLER)).unwrap();
@@ -1049,6 +1116,73 @@ fn network_relay_daemon_helper() {
     let listener = fastenv::service::bind(&sock).expect("bind the socket");
     std::fs::write(tokens.join("ready"), "1").unwrap();
     server.serve(listener).expect("serve");
+}
+
+/// The operator's side of the daemon under test, which has no operator socket: it
+/// answers the one command in `<dir>/command` into `<dir>/answer`.
+fn serve_operator(
+    server: Arc<wire_server::Server>,
+    dir: PathBuf,
+    enrollment: Enrollment,
+    token_id: String,
+    parent: Option<String>,
+) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(10));
+        let Ok(command) = std::fs::read_to_string(dir.join("command")) else {
+            continue;
+        };
+        std::fs::remove_file(dir.join("command")).expect("take the command");
+        let auth = server.authority();
+        let answer = match command.split_once(' ').unwrap_or((&command, "")) {
+            ("unenroll", _) => {
+                auth.unenroll(CALLER);
+                json!("ok")
+            }
+            ("enroll", _) => {
+                auth.enroll(enrollment.clone()).expect("enroll again");
+                json!("ok")
+            }
+            ("revoke-token", _) => {
+                auth.revoke(&token_id, "operator").expect("revoke");
+                json!("ok")
+            }
+            ("revoke-parent", _) => {
+                auth.revoke(parent.as_deref().expect("a parent"), "operator")
+                    .expect("revoke the parent");
+                json!("ok")
+            }
+            ("fence-job", _) => {
+                auth.fence_jobs("txn-1", &[JOB.to_owned()]);
+                json!("ok")
+            }
+            ("release-job", _) => {
+                auth.release_job_fence("txn-1");
+                json!("ok")
+            }
+            ("fill-disk", _) => {
+                std::fs::write(dir.join("disk-full"), "").expect("the flag");
+                let session = SessionId::parse(&uuid(999)).unwrap();
+                assert!(server.journal().open_session(CALLER, &session).is_err());
+                assert!(server.journal().degraded().is_some());
+                json!("ok")
+            }
+            ("relay", inc) => {
+                let inc = IncarnationId::parse(inc).expect("an incarnation");
+                match server.relay_of(&inc) {
+                    Some(r) => json!({
+                        "expires": r.expires_unix_ms(),
+                        "reasons": r.stats().reasons,
+                        "live": r.live_pairs(),
+                    }),
+                    None => Value::Null,
+                }
+            }
+            other => panic!("unknown command {other:?}"),
+        };
+        std::fs::write(dir.join("answer.tmp"), answer.to_string()).expect("answer");
+        std::fs::rename(dir.join("answer.tmp"), dir.join("answer")).expect("publish");
+    });
 }
 
 // ---- the end-to-end run -----------------------------------------------------
@@ -4075,4 +4209,480 @@ fn grant_host_a_job_follows_another_services_absolute_url_on_the_same_port() {
             succeeded(&client.submit(&e).expect("stop and remove"));
         }
     }
+}
+
+// ---- the relay window, renewed ----------------------------------------------
+//
+// Feature `fastenv-relay-window-renews-for-a-live-service`. The window is 4 s here
+// (`relay_ttl_ms`) and 24 hours served. Each named case is a function of the one
+// protection it turns off: `None` is the case, which also reads FASTENV_NR_DEFEAT
+// from its own environment, and a defeat run expects the named failure.
+
+const WINDOW: Duration = Duration::from_millis(4_000);
+
+/// The daemon serving [`table`] with the window above, and the worker prepared and,
+/// unless a case says otherwise, activated.
+struct Windowed {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+    d: Daemon,
+    t: Table,
+    session: SessionId,
+    inc: IncarnationId,
+    db: PeerProcess,
+    _peers: [PeerProcess; 2],
+}
+
+#[derive(Default)]
+struct Case<'a> {
+    defeat: Option<&'a str>,
+    env: &'a [(&'a str, &'a str)],
+    wall_clock_secs: u64,
+    prepare_only: bool,
+}
+
+impl Windowed {
+    fn start(tag: &str, case: Case<'_>) -> Windowed {
+        let tmp = tmpdir(tag);
+        let dir = tmp.path().to_path_buf();
+        let queue = PeerProcess::start(&dir, "queue", "JOB render-1");
+        let db = PeerProcess::start(&dir, "database", "");
+        let collector = PeerProcess::start(&dir, "collector", "");
+        let t = table(queue.port, db.port, collector.port);
+        let window = WINDOW.as_millis().to_string();
+        let log = dir.join("daemon.log").display().to_string();
+        let mut env = vec![
+            ("FASTENV_NR_TTL_MS", window.as_str()),
+            ("FASTENV_NR_LOG", log.as_str()),
+        ];
+        env.extend_from_slice(case.env);
+        if case.wall_clock_secs > 0 {
+            env.push(("FASTENV_NR_WATCHDOG", "1"));
+        }
+        if let Some(defeat) = case.defeat {
+            env.push(("FASTENV_NR_DEFEAT", defeat));
+        }
+        let done = dir.join("worker.report");
+        let d = start_daemon(&dir, &t, &done, &env);
+        let c = d.client();
+        let session = SessionId::parse(&uuid(970)).unwrap();
+        let mut s = spec(&t, &["queue-api", "app-db", "collector"], &["web"], None);
+        s.limits.wall_clock_secs = Some(case.wall_clock_secs);
+        let created = c
+            .submit(&envelope(
+                &session,
+                1,
+                None,
+                None,
+                Mutation::Create { spec: s },
+            ))
+            .expect("create");
+        succeeded(&created);
+        let prepared = c
+            .submit(&envelope(&session, 2, Some(1), None, Mutation::Prepare))
+            .expect("prepare");
+        let inc =
+            IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+        if !case.prepare_only {
+            let activated = c
+                .submit(&envelope(
+                    &session,
+                    3,
+                    Some(1),
+                    Some(&inc),
+                    Mutation::Activate,
+                ))
+                .expect("activate");
+            assert_eq!(succeeded(&activated)["ready"], json!(true), "{activated:?}");
+            assert!(
+                db.wait_for("INSERT render-1", Duration::from_secs(30)),
+                "the job never worked through the relay: {:?}",
+                db.lines()
+            );
+        }
+        Windowed {
+            _tmp: tmp,
+            dir,
+            d,
+            t,
+            session,
+            inc,
+            db,
+            _peers: [queue, collector],
+        }
+    }
+
+    fn operator(&self, command: &str) -> Value {
+        std::fs::write(self.dir.join("command.tmp"), command).unwrap();
+        std::fs::rename(self.dir.join("command.tmp"), self.dir.join("command")).unwrap();
+        let answer = wait_for_file(&self.dir.join("answer"), Duration::from_secs(10));
+        std::fs::remove_file(self.dir.join("answer")).unwrap();
+        serde_json::from_str(&answer).expect("an answer")
+    }
+
+    fn relay(&self) -> Value {
+        self.operator(&format!("relay {}", self.inc))
+    }
+
+    fn expires(&self) -> u64 {
+        self.relay()["expires"].as_u64().expect("a live relay")
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default()
+    }
+
+    fn logged(&self, what: &str) -> usize {
+        let want = format!("fastenv serve: relay of {}: {what}", self.inc);
+        self.log().lines().filter(|l| l.starts_with(&want)).count()
+    }
+
+    fn wait_for_renewals(&self, n: usize) {
+        let deadline = Instant::now() + WINDOW * (n as u32 + 1);
+        while self.logged("renewed to ") < n {
+            assert!(
+                Instant::now() < deadline,
+                "no renewal {n}; relay {}; log:\n{}",
+                self.relay(),
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// One new host connection on the declared ingress, and the reply to `line`.
+    fn ingress(&self, line: &str) -> String {
+        let Ok(mut s) =
+            TcpStream::connect_timeout(&localhost(self.t.host_ingress), Duration::from_secs(2))
+        else {
+            return String::new();
+        };
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        exchange_line(&mut s, line)
+    }
+
+    fn answers(&self) -> bool {
+        self.ingress("ping") == "HELLO ping"
+    }
+
+    /// New connections are refused as `relay-expired` within one window plus 2 s
+    /// of `since`, and the daemon named `reason`, once.
+    fn ends_within_one_window(&self, since: Instant, reason: &str) {
+        let bound = WINDOW + Duration::from_secs(2);
+        while self.answers() {
+            assert!(
+                since.elapsed() <= bound,
+                "an open still succeeds {:?} after the authority was lost; log:\n{}",
+                since.elapsed(),
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(since.elapsed() <= bound, "{:?}", since.elapsed());
+        let relay = self.relay();
+        assert!(
+            relay["reasons"][relay::RELAY_EXPIRED].as_u64() >= Some(1),
+            "the open was not refused as relay-expired: {relay}"
+        );
+        assert_eq!(
+            self.logged(&format!("not renewed: {reason}")),
+            1,
+            "{}",
+            self.log()
+        );
+    }
+}
+
+/// What the case `run` failed with. A case that passes fails the defeat run.
+fn failure_of(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let panic = std::panic::catch_unwind(run).expect_err("the defeated case passed");
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+fn running_service_over_three_windows(defeat: Option<&str>) {
+    // The preparing token outlives the setup and is long expired at the end.
+    let w = Windowed::start(
+        "renew",
+        Case {
+            defeat,
+            env: &[("FASTENV_NR_TOKEN_TTL_MS", "8000")],
+            ..Case::default()
+        },
+    );
+    let prepared = Instant::now();
+    let charged: Vec<_> = Daemon::ledger_holders(&w.dir)
+        .into_iter()
+        .filter(|h| h.1 == "relay")
+        .collect();
+    assert_eq!(charged.len(), 1, "{charged:?}");
+    assert!(w.answers(), "the ingress never answered: {}", w.relay());
+    std::thread::sleep((WINDOW * 3 + Duration::from_secs(1)).saturating_sub(prepared.elapsed()));
+
+    let stale = w.d.raw(json!({"protocol": 1, "query": "capabilities"}));
+    assert!(
+        stale.to_string().contains("grant-expired"),
+        "the preparing token has not expired: {stale}"
+    );
+    let reply = w.ingress("after-three-windows");
+    assert_eq!(
+        reply,
+        "HELLO after-three-windows",
+        "no new ingress connection after three windows: {}",
+        w.relay()
+    );
+    let reply = w.ingress("egress INSERT after-three-windows");
+    assert_eq!(
+        reply,
+        "EGRESS OK",
+        "no new egress connection: {}",
+        w.relay()
+    );
+    assert!(w
+        .db
+        .wait_for("INSERT after-three-windows", Duration::from_secs(10)));
+    assert!(w.logged("renewed to ") >= 3, "{}", w.log());
+    assert_eq!(w.logged("not renewed"), 0, "{}", w.log());
+    let after: Vec<_> = Daemon::ledger_holders(&w.dir)
+        .into_iter()
+        .filter(|h| h.1 == "relay")
+        .collect();
+    assert_eq!(after, charged, "a renewal changed the relay's charge");
+}
+
+#[test]
+fn a_running_service_still_takes_new_connections_after_three_relay_windows() {
+    running_service_over_three_windows(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_renewal_a_running_service_ends_as_relay_expired() {
+    let why = failure_of(|| running_service_over_three_windows(Some("no-renewal")));
+    assert!(why.contains("no new ingress connection"), "{why}");
+    assert!(why.contains(relay::RELAY_EXPIRED), "{why}");
+}
+
+fn unenrolled_owner(defeat: Option<&str>) {
+    let w = Windowed::start(
+        "unenrolled",
+        Case {
+            defeat,
+            ..Case::default()
+        },
+    );
+    w.wait_for_renewals(1);
+    w.operator("unenroll");
+    w.ends_within_one_window(Instant::now(), "owner-not-enrolled");
+    // Nothing revives an expired relay, the owner's return included.
+    let expired = w.expires();
+    w.operator("enroll");
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(!w.answers());
+    assert_eq!(w.expires(), expired);
+}
+
+#[test]
+fn an_unenrolled_owner_gets_no_renewal_and_the_relay_ends_within_one_window() {
+    unenrolled_owner(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_the_enrollment_check_an_unenrolled_owners_relay_goes_on() {
+    let why = failure_of(|| unenrolled_owner(Some("renew-unenrolled")));
+    assert!(why.contains("an open still succeeds"), "{why}");
+}
+
+fn revoked_token_or_ancestor(defeat: Option<&str>) {
+    for (command, env) in [
+        ("revoke-token", &[][..]),
+        ("revoke-parent", &[("FASTENV_NR_CHILD_TOKEN", "1")][..]),
+    ] {
+        let w = Windowed::start(
+            command,
+            Case {
+                defeat,
+                env,
+                ..Case::default()
+            },
+        );
+        w.wait_for_renewals(1);
+        w.operator(command);
+        w.ends_within_one_window(Instant::now(), "token-revoked");
+    }
+}
+
+#[test]
+fn a_revoked_preparing_token_or_ancestor_gets_no_renewal() {
+    revoked_token_or_ancestor(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_the_revocation_check_a_revoked_tokens_relay_goes_on() {
+    let why = failure_of(|| revoked_token_or_ancestor(Some("renew-revoked")));
+    assert!(why.contains("an open still succeeds"), "{why}");
+}
+
+fn degraded_journal(defeat: Option<&str>) {
+    let w = Windowed::start(
+        "degraded",
+        Case {
+            defeat,
+            ..Case::default()
+        },
+    );
+    w.wait_for_renewals(1);
+    w.operator("fill-disk");
+    w.ends_within_one_window(Instant::now(), "authority-unavailable");
+}
+
+#[test]
+fn a_degraded_journal_gets_no_renewal() {
+    degraded_journal(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_the_readiness_check_a_degraded_journal_goes_on_renewing() {
+    let why = failure_of(|| degraded_journal(Some("renew-degraded")));
+    assert!(why.contains("an open still succeeds"), "{why}");
+}
+
+fn timed_job(defeat: Option<&str>) {
+    let w = Windowed::start(
+        "timed",
+        Case {
+            defeat,
+            wall_clock_secs: 600,
+            ..Case::default()
+        },
+    );
+    assert!(w.answers(), "{}", w.relay());
+    std::thread::sleep(WINDOW + Duration::from_secs(1));
+    assert!(!w.answers(), "a timed job's relay outlived its window");
+    let relay = w.relay();
+    assert!(
+        relay["reasons"][relay::RELAY_EXPIRED].as_u64() >= Some(1),
+        "{relay}"
+    );
+    assert_eq!(w.logged("renewed to "), 0, "{}", w.log());
+}
+
+#[test]
+fn a_timed_job_keeps_one_relay_window() {
+    timed_job(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_the_wall_clock_check_a_timed_jobs_relay_is_renewed() {
+    let why = failure_of(|| timed_job(Some("renew-timed")));
+    assert!(why.contains("outlived its window"), "{why}");
+}
+
+fn job_only_prepared(defeat: Option<&str>) {
+    let w = Windowed::start(
+        "prepared",
+        Case {
+            defeat,
+            prepare_only: true,
+            ..Case::default()
+        },
+    );
+    let first = w.expires();
+    std::thread::sleep(WINDOW + Duration::from_secs(1));
+    assert_eq!(w.expires(), first, "a job not recorded running was renewed");
+    assert_eq!(w.logged("renewed to "), 0, "{}", w.log());
+}
+
+#[test]
+fn a_job_not_recorded_running_gets_no_renewal() {
+    job_only_prepared(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_the_running_check_a_prepared_jobs_relay_is_renewed() {
+    let why = failure_of(|| job_only_prepared(Some("renew-not-running")));
+    assert!(why.contains("not recorded running was renewed"), "{why}");
+}
+
+fn fenced_job(defeat: Option<&str>) {
+    let w = Windowed::start(
+        "fenced",
+        Case {
+            defeat,
+            ..Case::default()
+        },
+    );
+    w.wait_for_renewals(1);
+    w.operator("fence-job");
+    let held = w.expires();
+    // Past the half window, and short of the expiry.
+    std::thread::sleep(Duration::from_millis(2_800));
+    assert_eq!(w.expires(), held, "a fenced job's relay was renewed");
+    assert_eq!(w.logged("not renewed: policy-fenced"), 1, "{}", w.log());
+    // The fence lifts before the expiry, so a later tick renews.
+    w.operator("release-job");
+    w.wait_for_renewals(2);
+    assert!(w.expires() > held);
+    assert!(w.answers(), "{}", w.relay());
+}
+
+#[test]
+fn a_fenced_job_gets_no_renewal_until_the_fence_lifts_before_the_expiry() {
+    fenced_job(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn defeat_run_without_the_job_fence_check_a_fenced_jobs_relay_is_renewed() {
+    let why = failure_of(|| fenced_job(Some("renew-fenced-job")));
+    assert!(why.contains("a fenced job's relay was renewed"), "{why}");
+}
+
+#[test]
+fn stop_ends_a_renewed_relay_at_once() {
+    let w = Windowed::start("stop-renewed", Case::default());
+    let prepared = Instant::now();
+    w.wait_for_renewals(1);
+    std::thread::sleep((WINDOW + Duration::from_millis(500)).saturating_sub(prepared.elapsed()));
+    // A pair that is carrying: the job waits for the rest of the line.
+    let mut live = client(w.t.host_ingress);
+    live.write_all(b"half-a-line").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.relay()["live"].as_u64() == Some(0) {
+        assert!(Instant::now() < deadline, "no live pair: {}", w.relay());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = Instant::now();
+    w.d.client()
+        .submit(&envelope(
+            &w.session,
+            4,
+            Some(1),
+            Some(&w.inc),
+            Mutation::Stop { grace_secs: 1 },
+        ))
+        .expect("stop");
+    live.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buf = [0u8; 64];
+    match live.read(&mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("the live pair outlived stop: {other:?}"),
+    }
+    assert!(stopped.elapsed() < WINDOW, "{:?}", stopped.elapsed());
+    let held = Daemon::ledger_holders(&w.dir);
+    assert!(
+        !held.iter().any(|h| h.1 == "relay"),
+        "the relay charge was not released: {held:?}"
+    );
+    assert_eq!(w.relay(), Value::Null);
+    assert!(!w.answers());
 }

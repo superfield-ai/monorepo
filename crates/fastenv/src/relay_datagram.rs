@@ -187,7 +187,7 @@ impl Relay {
         if self.inner.closed.load(Ordering::SeqCst) || self.inner.revoked.load(Ordering::SeqCst) {
             return Some(FLOW_REVOKED);
         }
-        if self.inner.clock.now_ms() >= self.inner.expires_unix_ms {
+        if self.inner.clock.now_ms() >= self.expires_unix_ms() {
             return Some(FLOW_EXPIRED);
         }
         None

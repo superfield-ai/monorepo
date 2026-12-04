@@ -517,6 +517,14 @@ It exits 0 when no process of the spec that its token sees runs ("What stop guar
 | A retiring pass waits `drain_grace` under a claim and starts nothing. An unregistered replica, an unanswered drain and a queue API that never answers each end with no replica held | Built, double with the registry's drain rules | `a_retiring_pass_waits_the_drain_grace_for_a_live_claim_then_stops_every_replica_and_starts_none`, `a_retiring_pass_stops_a_replica_that_never_registered`, `a_retiring_pass_asks_again_after_the_queue_did_not_answer_a_drain`, `a_retiring_pass_stops_every_replica_after_the_grace_when_the_queue_never_answers` (`melt-runtime/tests/scheduler_controller.rs`) |
 | On the shipped servers, no process of the spec remains | See "The reference app on the native provider" | `grant_host_the_reference_app_deploys_serves_scales_and_stops` |
 
+## A native service's network
+
+Feature `fastenv-relay-window-renews-for-a-live-service`. A native service stays reachable past one relay window (24 hours): `fastenv serve` renews the window of a running service while the principal that deployed it is still enrolled and the token that prepared it is not revoked. The deploy may have exited and its token expired. The rule and everything that ends it are in `crates/fastenv/docs/service-seam.md`, "The relay window, renewed".
+
+The operator ends a deployed service with `melt deploy stop`. `fastenv unenroll-controller` of the deploy principal ends its services' relays within one window: new connections are then refused while `melt deploy status` still reads the job running. It does not cut a plain TCP connection that is already carrying bytes, and neither does revoking a token. A later `fastenv run-enrolled` for the same principal restarts the renewal of any relay not yet expired. An expired relay is not revived, so stop and deploy again.
+
+An enrollment outlives the process that made it, so a service keeps its network for as long as the operator leaves the principal enrolled and the service runs. After a new `fastenv serve` is installed or restarted, stop and deploy each service again.
+
 ## Redeploy after stop
 
 Feature `melt-deploy-after-stop-starts-database-before-rotation`. Code: `admin_connection` in `crates/melt-cli/src/deploy/pg_rotation.rs`.

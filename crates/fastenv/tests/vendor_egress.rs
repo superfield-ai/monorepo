@@ -798,6 +798,49 @@ fn revocation_ends_a_live_tunnel_and_the_next_connect_is_refused() {
     );
 }
 
+/// A live tunnel reads the grant's expiry as it stands, so a renewal made inside the first
+/// window carries it past that window. The renewed window is finite and ends it too.
+#[test]
+fn a_live_tunnel_outlasts_the_first_window_when_renewed() {
+    let fixture = TlsFixture::start(ALLOWED);
+    let resolver = Arc::new(FixedResolver::new());
+    resolver.route(ALLOWED, vec![fixture.addr]);
+    let v = Vendor::with(
+        "renewed",
+        connect_target(&[ALLOWED], 1 << 20, 30_000),
+        4,
+        Arc::clone(&resolver),
+        2_500,
+        None,
+        relay::Defeat::None,
+    );
+    let first = v.pairs.relay.expires_unix_ms();
+    let (tunnel, head) = connect(v.proxy, &format!("{ALLOWED}:443"));
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let mut raw = tunnel.try_clone().unwrap();
+    let mut tls = tls_over(tunnel, ALLOWED, &fixture.cert);
+    assert_eq!(ping(&mut tls, "first-window"), "pong first-window\n");
+    let renewed = v.pairs.relay.renew(first + 2_000).expect("renew");
+    while SystemClock.now_ms() <= first + 300 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ping(&mut tls, "second-window"), "pong second-window\n");
+    assert!(v.pairs.relay.stats().tunnel_ends.is_empty());
+    let (_s, head) = connect(v.proxy, &format!("{ALLOWED}:443"));
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    drop(_s);
+    assert!(
+        read_to_eof(&mut raw, Duration::from_secs(6)),
+        "the renewed window never ended the tunnel"
+    );
+    assert!(SystemClock.now_ms() >= renewed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while v.pairs.relay.stats().tunnel_ends.get(relay::TUNNEL_EXPIRED) != Some(&1) {
+        assert!(Instant::now() < deadline, "{:?}", v.pairs.relay.stats());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Each tunnel is bounded in bytes and in idle time, and the slots are the
 /// bound on count: once every setup-time pair is spent there is no further
 /// tunnel.
