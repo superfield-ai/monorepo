@@ -57,9 +57,10 @@ async fn results(double: &ModelDouble, batch: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// A loopback address whose port was free a moment ago.
+/// A loopback address whose port was free a moment ago. Its IP is not the one `start` binds, so a double that kept
+/// only the port would not be found there.
 fn free_address() -> SocketAddr {
-    let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+    let probe = std::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).expect("a free port");
     probe.local_addr().expect("the probe's address")
 }
 
