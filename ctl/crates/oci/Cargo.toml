@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A pull-only, digest-only OCI registry over a content-addressed store, and the fill that stocks it from pinned digests"
 
+# Build-time read (ci/affected-packages.py): build.rs includes forge-core's
+# watch list with no dependency edge to it.
+[package.metadata.ci]
+reads = ["ctl/crates/core/build/git_watch.rs"]
+
 [lib]
 name = "forge_oci"
 path = "src/lib.rs"

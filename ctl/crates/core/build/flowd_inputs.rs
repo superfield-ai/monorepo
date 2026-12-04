@@ -14,12 +14,18 @@
 // workctl, forge-workflow, forge-agent) contributes nothing, which is the
 // whole point: a client-only change keeps the fingerprint.
 //
-// `None` whenever the answer could be wrong: not a git checkout, a member
+// The lockfile and the member directories are those of the workspace that
+// holds this crate, which in the monorepo is the repository root and not
+// `ctl/` (`ctl-build-scripts-and-flowd-fingerprint-real-paths`). A workspace
+// or a lockfile that cannot be read is an error that names it: that is a
+// wrong path, and an empty fingerprint would hide it.
+//
+// `Ok(None)` whenever the answer could be wrong: not a git checkout, a member
 // whose directory cannot be found, or uncommitted changes under any input.
 // The stale check then falls back to comparing commits by ancestry.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The crate whose inputs are fingerprinted.
@@ -75,18 +81,74 @@ fn parse_lock(text: &str) -> Vec<Package> {
     out
 }
 
+/// The root of the workspace that holds `dir`: the nearest directory at or
+/// above it whose `Cargo.toml` has a `[workspace]` table.
+pub fn workspace_root(dir: &Path) -> Result<PathBuf, String> {
+    dir.ancestors()
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("Cargo.toml"))
+                .is_ok_and(|m| m.lines().any(|line| line.trim() == "[workspace]"))
+        })
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            format!(
+                "flowd input fingerprint: no workspace Cargo.toml at or above {}",
+                dir.display()
+            )
+        })
+}
+
+/// The `members` entries of a workspace manifest's `[workspace]` table.
+fn member_patterns(manifest: &str) -> Vec<String> {
+    let mut in_workspace = false;
+    let mut list: Option<String> = None;
+    for line in manifest.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if let Some(list) = list.as_mut() {
+            list.push_str(line);
+        } else if line.starts_with('[') {
+            in_workspace = line == "[workspace]";
+        } else if in_workspace {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "members" {
+                    list = Some(value.trim().to_string());
+                }
+            }
+        }
+        if list.as_ref().is_some_and(|l| l.contains(']')) {
+            break;
+        }
+    }
+    let list = list.unwrap_or_default();
+    let list = list.split(']').next().unwrap_or_default();
+    // Every other piece between double quotes is an entry.
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
 /// Every workspace member's package name and its directory, relative to
-/// `repo`: the root manifest and each `crates/*` and `workctl` manifest.
-fn workspace_dirs(repo: &Path) -> BTreeMap<String, String> {
+/// `root`: the root manifest and each `members` entry, where a trailing `/*`
+/// stands for every directory under it.
+fn workspace_dirs(root: &Path) -> BTreeMap<String, String> {
     let mut dirs = BTreeMap::new();
-    let mut candidates = vec![".".to_string(), "workctl".to_string()];
-    if let Ok(entries) = std::fs::read_dir(repo.join("crates")) {
-        for e in entries.flatten() {
-            candidates.push(format!("crates/{}", e.file_name().to_string_lossy()));
+    let mut candidates = vec![".".to_string()];
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    for pattern in member_patterns(&manifest) {
+        let Some(parent) = pattern.strip_suffix("/*") else {
+            candidates.push(pattern);
+            continue;
+        };
+        if let Ok(entries) = std::fs::read_dir(root.join(parent)) {
+            for e in entries.flatten() {
+                candidates.push(format!("{parent}/{}", e.file_name().to_string_lossy()));
+            }
         }
     }
     for dir in candidates {
-        let Ok(manifest) = std::fs::read_to_string(repo.join(&dir).join("Cargo.toml")) else {
+        let Ok(manifest) = std::fs::read_to_string(root.join(&dir).join("Cargo.toml")) else {
             continue;
         };
         let mut in_package = false;
@@ -128,11 +190,22 @@ fn git(repo: &Path, args: &[&str], stdin: Option<&str>) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The fingerprint of `forge-flowd`'s inputs in the checkout at `repo`, or
-/// `None` when it cannot be stated with certainty.
-pub fn flowd_inputs(repo: &Path) -> Option<String> {
-    let lock = std::fs::read_to_string(repo.join("Cargo.lock")).ok()?;
-    let packages = parse_lock(&lock);
+/// The fingerprint of `forge-flowd`'s inputs in the workspace at `root`, or
+/// `Ok(None)` when it cannot be stated with certainty. A `Cargo.lock` that
+/// cannot be read is an error naming it.
+pub fn flowd_inputs(root: &Path) -> Result<Option<String>, String> {
+    let path = root.join("Cargo.lock");
+    let lock = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "flowd input fingerprint: cannot read the lockfile {}: {e}",
+            path.display()
+        )
+    })?;
+    Ok(hash_inputs(root, &lock))
+}
+
+fn hash_inputs(repo: &Path, lock: &str) -> Option<String> {
+    let packages = parse_lock(lock);
     let mut closure = BTreeSet::new();
     let mut stack = vec![ROOT.to_string()];
     while let Some(name) = stack.pop() {

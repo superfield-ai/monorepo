@@ -45,11 +45,14 @@ fn main() {
 
     // `flowd-stale-check-by-input-hash`: empty when it cannot be stated
     // (not a checkout, uncommitted flowd inputs), which the stale check reads
-    // as "compare commits instead".
-    let repo = manifest_dir.join("../..");
+    // as "compare commits instead". A missing workspace lockfile fails the
+    // build by name: it means the path here is wrong.
+    let inputs = flowd_inputs::workspace_root(manifest_dir)
+        .and_then(|root| flowd_inputs::flowd_inputs(&root))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
     println!(
         "cargo:rustc-env=FORGE_FLOWD_INPUTS={}",
-        flowd_inputs::flowd_inputs(&repo).unwrap_or_default()
+        inputs.unwrap_or_default()
     );
 }
 
