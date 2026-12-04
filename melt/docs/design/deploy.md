@@ -602,7 +602,7 @@ services:
 
 `melt deploy` checks that a layout holds the points of its workloads. It does not check the two snapshot points, so an image without them is still refused only when the first tool job runs.
 
-Evidence: the `image extend` tests of `crates/melt-cli/tests/image.rs` (a two-layer base on disk, the same image from a test registry, each refusal, and `melt deploy plan` against the fixture provider), and `image::tests::missing_points_reports_the_base_points_and_none_of_the_extended_layout`. Not run: a native snapshot from an extended image on a fastenv server, and a protected runner.
+Evidence: the `image extend` tests of `crates/melt-cli/tests/image.rs` (a two-layer base on disk, the same image from a test registry, each refusal, and `melt deploy plan` against the fixture provider), and `image::tests::missing_points_reports_the_base_points_and_none_of_the_extended_layout`. Grant-host probe, 4 December 2026, at commit `17cab0f5d`, advisory, by a throwaway test that is not in the tree: the pinned `postgres:16` image, extended with the two snapshot points, deployed through `melt registry serve` and the shipped `fastenv serve`. A job of that image mounted a volume at each point and ran `pg_dump --version` to exit 0, and `initdb` and a healthy `postgres` ran from the same image. The same deploy of the stock image was refused with `the mount point /run/pg-brokers is not in the image`. Not run: a native snapshot with its brokers from an extended image, and a protected runner.
 
 ## Operator order for a new host
 
