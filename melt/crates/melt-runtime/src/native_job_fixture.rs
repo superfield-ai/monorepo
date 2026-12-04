@@ -78,6 +78,7 @@ struct Inner {
     /// and serves no readiness probe, as before.
     ingress: Vec<String>,
     health_endpoints: Vec<fastenv::relay::HealthEndpoint>,
+    job_endpoints: Vec<fastenv::relay::JobEndpoint>,
     volume_root: Option<std::path::PathBuf>,
     receipts: Receipts,
     image_registry: Option<String>,
@@ -99,6 +100,7 @@ impl Default for Inner {
             egress: vec!["queue-api".into()],
             ingress: Vec::new(),
             health_endpoints: Vec::new(),
+            job_endpoints: Vec::new(),
             volume_root: None,
             receipts: Receipts::Withhold,
             image_registry: None,
@@ -237,6 +239,21 @@ impl FixtureProvider {
             .collect();
     }
 
+    /// Declare egress endpoints (`name`, job listen port) with what the capability report says each takes
+    /// inside a job. Until this is called the fixture reports no job port.
+    pub fn set_egress_listeners(&self, egress: &[(&str, u16)]) {
+        let mut g = self.g();
+        g.egress = egress.iter().map(|(name, _)| name.to_string()).collect();
+        g.job_endpoints = egress
+            .iter()
+            .map(|(name, port)| fastenv::relay::JobEndpoint {
+                name: name.to_string(),
+                role: fastenv::relay::JobRole::Listener,
+                port: *port,
+            })
+            .collect();
+    }
+
     /// Set the health the provider reports for the service's latest incarnation.
     pub fn set_health(&self, service: &str, health: crate::native_app::AppHealth) {
         use crate::native_app::AppHealth;
@@ -305,6 +322,7 @@ fn caps_of(g: &Inner) -> Capabilities {
         },
         ingress_endpoints: g.ingress.clone(),
         health_endpoints: g.health_endpoints.clone(),
+        job_endpoints: g.job_endpoints.clone(),
         // Like the real version 1 server, which always declares a hard or an observed disk bound
         // (`fastenv::wire_server`), so a spec's `limits.disk_bytes` is admitted.
         disk: Some(fastenv::backend::DiskBound::Observed),

@@ -310,6 +310,27 @@ pub struct ServiceSpec {
     pub image_user: Option<ImageIds>,
 }
 
+impl ServiceSpec {
+    /// The relay endpoints the spec names.
+    pub(crate) fn relay_granted(&self) -> Vec<String> {
+        let network = &self.network;
+        network
+            .egress
+            .iter()
+            .chain(&network.ingress)
+            .cloned()
+            .collect()
+    }
+
+    /// The job port the readiness probe connects to. An exec probe has none.
+    pub(crate) fn readiness_port(&self) -> Option<u16> {
+        match self.readiness.as_ref()? {
+            ReadinessProbe::Tcp { port } | ReadinessProbe::Http { port, .. } => Some(*port),
+            ReadinessProbe::Exec { .. } => None,
+        }
+    }
+}
+
 /// The numeric identity of [`ServiceSpec::image_user`]. Neither part may be zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -787,6 +808,11 @@ pub struct Capabilities {
     /// `readiness` a spec asks for is admitted against this and nothing else.
     #[serde(default)]
     pub health_endpoints: Vec<crate::relay::HealthEndpoint>,
+    /// What each relay endpoint takes inside a job, health endpoints included: what
+    /// [`Capabilities::admit_relay_grant`] reads. It names no host destination. Empty without a relay
+    /// table, and omitted from the encoding then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub job_endpoints: Vec<crate::relay::JobEndpoint>,
     pub disk: Option<DiskBound>,
     /// Operation records survive a restart of the provider.
     pub durable_operations: bool,
@@ -825,6 +851,17 @@ pub const LAUNCH_ENV_VALUE_MAX: usize = 120 * 1024;
 pub const LAUNCH_ENV_ENTRIES_MAX: usize = 8;
 
 impl Capabilities {
+    /// Whether the endpoints `spec` names, with its health endpoint, are ones one job may hold together
+    /// (`relay::admit_job_grant`). `fastenv serve` refuses the same grant at `create` and `replace`, so a
+    /// deploy client asks this before it changes anything.
+    pub fn admit_relay_grant(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        crate::relay::admit_job_grant(
+            &self.job_endpoints,
+            &spec.relay_granted(),
+            spec.readiness_port(),
+        )
+    }
+
     /// Refuse, by field, anything this provider has not proven. Runs before
     /// any side effect, in the client and again in every adapter.
     pub fn admit(&self, env: &Envelope) -> Result<(), Refusal> {

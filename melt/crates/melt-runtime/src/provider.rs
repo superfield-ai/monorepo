@@ -157,6 +157,7 @@ impl Backend for LocalProvider {
             network_admission: NetworkAdmission::None,
             ingress_endpoints: vec![],
             health_endpoints: vec![],
+            job_endpoints: vec![],
             disk: None,
             durable_operations: false,
             generations: false,

@@ -790,6 +790,7 @@ mod tests {
             network_admission: Default::default(),
             ingress_endpoints: vec![],
             health_endpoints: vec![],
+            job_endpoints: vec![],
             disk: None,
             durable_operations: false,
             generations: false,

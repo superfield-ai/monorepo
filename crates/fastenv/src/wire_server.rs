@@ -1235,6 +1235,11 @@ impl Server {
                 })
                 .unwrap_or_default(),
             health_endpoints: cfg.relay.as_ref().map(|t| t.health()).unwrap_or_default(),
+            job_endpoints: cfg
+                .relay
+                .as_ref()
+                .map(|t| t.job_endpoints())
+                .unwrap_or_default(),
             disk: Some(match cfg.storage {
                 StorageCapability::Hard => DiskBound::Hard,
                 _ => DiskBound::Observed,
@@ -3038,7 +3043,7 @@ impl Server {
     /// (`relay::Declarations::admit_grant`). A daemon with no table refuses at prepare.
     fn admit_relay_grant(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
         self.cfg.relay.as_deref().map_or(Ok(()), |table| {
-            table.admit_grant(&relay_granted(spec), readiness_port(spec))
+            table.admit_grant(&spec.relay_granted(), spec.readiness_port())
         })
     }
 
@@ -3069,10 +3074,10 @@ impl Server {
         // Asked again at prepare: a spec journaled under a newer launcher gets no pair from an
         // older one.
         self.admit_ingress_classes(spec)?;
-        let granted = relay_granted(spec);
+        let granted = spec.relay_granted();
         // Readiness is the daemon's own, so the health endpoint on its port is
         // granted to the daemon and never to the spec.
-        let health = readiness_port(spec);
+        let health = spec.readiness_port();
         if granted.is_empty() && health.is_none() {
             return Ok(None);
         }
@@ -5312,26 +5317,6 @@ pub const DEFAULT_FILE_MODE: u32 = 0o400;
 /// The top-level directories a delivered file may not name. The launcher mounts `/proc`, `/dev` and
 /// `/tmp` after the files, which would hide a file there, and `/sys` is never the job's.
 const FILE_PATH_RESERVED: [&str; 4] = ["proc", "sys", "dev", "tmp"];
-
-/// The relay endpoints a spec names.
-fn relay_granted(spec: &ServiceSpec) -> Vec<String> {
-    let network = &spec.network;
-    network
-        .egress
-        .iter()
-        .chain(&network.ingress)
-        .cloned()
-        .collect()
-}
-
-/// The job port a spec's readiness probe connects to. An exec probe has none.
-fn readiness_port(spec: &ServiceSpec) -> Option<u16> {
-    match spec.readiness.as_ref()? {
-        crate::backend::ReadinessProbe::Tcp { port }
-        | crate::backend::ReadinessProbe::Http { port, .. } => Some(*port),
-        crate::backend::ReadinessProbe::Exec { .. } => None,
-    }
-}
 
 /// A `datagram_ingress` endpoint needs a relay agent that serves the class, which a launcher says by
 /// listing `relay-datagram-ingress`. Any other name passes: the shared admission rule judges it.

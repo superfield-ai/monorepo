@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fastenv::backend::*;
+use fastenv::journal::{Clock, SystemClock};
+use fastenv::relay::{self, Class, Declarations, Declared, Setup, SystemResolver, Target};
 use melt_runtime::native::{
     select, Defeat, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, Phase,
     ProviderKind, RollbackClaim, RunStep, Selection, State,
@@ -65,6 +67,9 @@ struct Fake {
     /// The typical app profile's provider: the relay network model with its declared ingress and health
     /// endpoints, both native profiles, and incarnation delivery.
     typical: bool,
+    /// The operator's relay table of a provider that carries a relay. The double refuses a `create` or
+    /// `replace` by fastenv's own check over it, as `fastenv serve` does.
+    relay: Option<Declarations>,
 }
 
 fn uuid(n: u64) -> String {
@@ -83,6 +88,7 @@ impl Fake {
             inner: Mutex::new(Inner::default()),
             ops,
             typical: false,
+            relay: None,
         }
     }
 
@@ -106,6 +112,7 @@ impl Fake {
             network_admission: NetworkAdmission::None,
             ingress_endpoints: vec![],
             health_endpoints: vec![],
+            job_endpoints: vec![],
             disk: None,
             durable_operations: true,
             generations: true,
@@ -136,7 +143,21 @@ impl Fake {
             ];
             c.incarnation_env = true;
         }
+        if let Some(table) = &self.relay {
+            c.network_admission = NetworkAdmission::Relay;
+            c.egress_endpoints = table.egress_names();
+            c.ingress_endpoints = table.ingress_names();
+            c.health_endpoints = table.health();
+            c.job_endpoints = table.job_endpoints();
+        }
         c
+    }
+
+    fn with_relay(table: Declarations) -> Fake {
+        Fake {
+            relay: Some(table),
+            ..Fake::new(true)
+        }
     }
 
     fn mutations(&self) -> usize {
@@ -194,6 +215,18 @@ impl Backend for Fake {
 
     fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
         self.caps().admit(env)?;
+        if let (Some(table), Mutation::Create { spec } | Mutation::Replace { spec }) =
+            (&self.relay, &env.body)
+        {
+            let granted: Vec<String> = spec
+                .network
+                .egress
+                .iter()
+                .chain(&spec.network.ingress)
+                .cloned()
+                .collect();
+            table.admit_grant(&granted, None)?;
+        }
         let mut g = self.inner.lock().unwrap();
         let key = (env.session.to_string(), env.request.to_string());
         let digest = env.body_digest();
@@ -1139,4 +1172,136 @@ fn every_unsupported_field_of_the_typical_profile_is_refused_at_once_with_no_mut
         other => panic!("{other}"),
     }
     assert_eq!(plain.mutations(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// fastenv's per-grant relay check at preflight (feature melt-deploy-preflight-checks-relay-grant)
+// ---------------------------------------------------------------------------------------------------------------
+
+mod native_relay_grant {
+    use super::*;
+
+    /// Egress `a` listens on job port 8091 and ingress `b` reaches job port 8091. Two jobs may hold one each.
+    /// One job may not hold both.
+    fn crossing_table() -> Declarations {
+        let endpoint = |name: &str, class: Class, listen: u16, to: Target| Declared {
+            name: name.into(),
+            class,
+            protocol: "tcp".into(),
+            listen_port: Some(listen),
+            to,
+            slots: 1,
+            max_buffer_bytes: 65536,
+            max_connections: None,
+            health_paths: vec![],
+        };
+        Declarations::load(vec![
+            endpoint(
+                "a",
+                Class::Database,
+                8091,
+                Target::Addr {
+                    addr: [127, 0, 0, 1].into(),
+                    port: 18091,
+                },
+            ),
+            endpoint("b", Class::Ingress, 8091, Target::JobPort { port: 8091 }),
+        ])
+        .expect("a table two jobs may share")
+    }
+
+    fn crossed(digest_char: char, volume: bool) -> ServiceSpec {
+        let mut s = wire_spec(digest_char, volume);
+        s.network.egress = vec!["a".into()];
+        s.network.ingress = vec!["b".into()];
+        s
+    }
+
+    /// Deploy `db` with an exclusive volume, then change it to a spec whose grant crosses job-side ports.
+    fn change_to_a_crossed_grant(defeat: Defeat) -> (DeployError, Vec<String>, usize) {
+        let dir = TempDir::new("native-relay-grant");
+        let f = Fake::with_relay(crossing_table());
+        deployer(&f, &dir, opts())
+            .reconcile(&desired(vec![svc("db", wire_spec('a', true))]))
+            .unwrap();
+        let before = f.log().len();
+        let e = deployer(&f, &dir, Options { defeat, ..opts() })
+            .reconcile(&desired(vec![svc("db", crossed('c', true))]))
+            .unwrap_err();
+        (e, f.log().split_off(before), f.running("db").len())
+    }
+
+    #[test]
+    fn a_grant_fastenv_would_refuse_fails_preflight_and_nothing_stops() {
+        let (e, sent, running) = change_to_a_crossed_grant(Defeat::None);
+        let DeployError::Refused(rs) = &e else {
+            panic!("{e}")
+        };
+        assert_eq!(rs.len(), 1, "{e}");
+        assert_eq!(rs[0].field, "services.db.network.relay");
+        assert_eq!(relay::reason_of(&rs[0]), Some(relay::HOST_UNSUPPORTED));
+        assert!(rs[0].reason.contains("8091"), "{e}");
+        assert!(sent.is_empty(), "preflight sends nothing: {sent:?}");
+        assert_eq!(running, 1, "the old writer still runs");
+    }
+
+    #[test]
+    fn a_job_whose_grant_fastenv_would_refuse_fails_preflight_too() {
+        let dir = TempDir::new("native-relay-grant-job");
+        let f = Fake::with_relay(crossing_table());
+        let mut want = desired(vec![svc("db", wire_spec('a', true))]);
+        want.jobs = vec![DesiredJob {
+            name: "seed".into(),
+            spec: crossed('a', false),
+            timeout: Duration::from_secs(2),
+        }];
+        want.order = vec![RunStep::Service("db".into()), RunStep::Job("seed".into())];
+        let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
+        assert_eq!(refused_fields(&e), vec!["jobs.seed.network.relay"]);
+        assert_eq!(f.mutations(), 0);
+    }
+
+    #[test]
+    fn defeat_run_without_the_relay_grant_check_a_service_stops_before_the_refusal() {
+        let (e, sent, running) = change_to_a_crossed_grant(Defeat::SkipRelayGrantCheck);
+        assert!(
+            sent.first().is_some_and(|l| l == "stop:db"),
+            "the writer was stopped first: {sent:?}, {e}"
+        );
+        assert!(e.to_string().contains(relay::HOST_UNSUPPORTED), "{e}");
+        assert_eq!(running, 0, "the app is down until an operator acts");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn preflight_and_fastenv_setup_ask_the_same_check() {
+        let table = Arc::new(crossing_table());
+        let ask = || {
+            let dir = TempDir::new("native-relay-shared");
+            let f = Fake::with_relay(crossing_table());
+            let preflight = deployer(&f, &dir, opts())
+                .preflight(&desired(vec![svc("web", crossed('a', false))]), None)
+                .is_ok();
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let setup = Setup {
+                incarnation: "inc-shared".into(),
+                declarations: Arc::clone(&table),
+                granted: vec!["a".into(), "b".into()],
+                health: None,
+                expires_unix_ms: clock.now_ms() + 60_000,
+                clock,
+                resolver: Arc::new(SystemResolver),
+                ledger: None,
+                defeat: relay::Defeat::None,
+            }
+            .open()
+            .is_ok();
+            (preflight, setup)
+        };
+        assert_eq!(ask(), (false, false), "both refuse the crossed grant");
+        relay::defeat_grant_check_on_this_thread(true);
+        let defeated = ask();
+        relay::defeat_grant_check_on_this_thread(false);
+        assert_eq!(defeated, (true, true), "one verdict decides both");
+    }
 }

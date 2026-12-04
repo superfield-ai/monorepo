@@ -994,9 +994,16 @@ impl Declarations {
     /// with the health endpoint on its readiness port `health`. This is the
     /// check [`Setup::open`] makes, asked before anything is made.
     pub fn admit_grant(&self, granted: &[String], health: Option<u16>) -> Result<(), Refusal> {
-        let wanted = self.select(granted, health)?;
-        check_endpoint_count(&wanted)?;
-        check_job_side_ports(&wanted)
+        // The refusals of a name are the table's. The rest is the shared check.
+        self.select(granted, health)?;
+        admit_job_grant(&self.job_endpoints(), granted, health)
+    }
+
+    /// What each endpoint of the table takes inside a job, for the capability
+    /// report. A caller asks [`admit_job_grant`] over it before it changes
+    /// anything.
+    pub fn job_endpoints(&self) -> Vec<JobEndpoint> {
+        self.all().map(JobEndpoint::of).collect()
     }
 
     /// The declarations one incarnation holds: each name in `granted` once, and
@@ -1102,35 +1109,135 @@ impl Declarations {
     }
 }
 
-fn check_endpoint_count(wanted: &[Declared]) -> Result<(), Refusal> {
-    if wanted.len() > MAX_ENDPOINTS {
+// ---- the per-grant check ------------------------------------------------------
+
+/// What an endpoint's port inside a job is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobRole {
+    /// The agent's listener inside the job, for an egress endpoint.
+    Listener,
+    /// The job's own port, which an inbound endpoint reaches.
+    Target,
+    /// The job's own port, which a readiness probe reaches.
+    Health,
+}
+
+/// One declared endpoint as one job's network namespace sees it. It names no
+/// host destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobEndpoint {
+    pub name: String,
+    pub role: JobRole,
+    pub port: u16,
+}
+
+impl JobEndpoint {
+    fn of(d: &Declared) -> JobEndpoint {
+        let job_port = match d.to {
+            Target::JobPort { port } | Target::JobDatagram { port, .. } => port,
+            _ => 0,
+        };
+        let (role, port) = match d.class.direction() {
+            Direction::Egress => (JobRole::Listener, d.listen_port.unwrap_or_default()),
+            Direction::Inbound => (JobRole::Target, job_port),
+            Direction::Probe => (JobRole::Health, job_port),
+        };
+        JobEndpoint {
+            name: d.name.clone(),
+            role,
+            port,
+        }
+    }
+}
+
+/// Whether a job that names `granted` and probes readiness on `health` may hold
+/// those endpoints of `table`. `fastenv serve` asks this at `create` and
+/// `replace`, and a deploy client asks it before it changes anything, over the
+/// table the capability report carries. A name the table does not hold is not
+/// judged here: admission refuses it by name.
+pub fn admit_job_grant(
+    table: &[JobEndpoint],
+    granted: &[String],
+    health: Option<u16>,
+) -> Result<(), Refusal> {
+    let mut held: Vec<JobEndpoint> = Vec::new();
+    for name in granted {
+        let named = table
+            .iter()
+            .find(|e| e.name == *name && e.role != JobRole::Health);
+        if let Some(e) = named {
+            if !held.contains(e) {
+                held.push(e.clone());
+            }
+        }
+    }
+    if let Some(port) = health {
+        held.extend(
+            table
+                .iter()
+                .filter(|e| e.role == JobRole::Health && e.port == port)
+                .cloned(),
+        );
+    }
+    check_grant(&held, true)
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static ADMIT_EVERY_GRANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Defeat run: while `on`, the per-grant check admits every grant asked on this
+/// thread. A test uses it to show which callers share the check.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn defeat_grant_check_on_this_thread(on: bool) {
+    ADMIT_EVERY_GRANT.with(|d| d.set(on));
+}
+
+/// The rules of one incarnation's grant, over everything it holds. Every caller
+/// reaches them here. `ports` is false only under [`Defeat::SkipJobPortCheck`].
+fn check_grant(held: &[JobEndpoint], ports: bool) -> Result<(), Refusal> {
+    #[cfg(debug_assertions)]
+    if ADMIT_EVERY_GRANT.with(|d| d.get()) {
+        return Ok(());
+    }
+    check_endpoint_count(held)?;
+    if ports {
+        check_job_side_ports(held)?;
+    }
+    Ok(())
+}
+
+fn check_endpoint_count(held: &[JobEndpoint]) -> Result<(), Refusal> {
+    if held.len() > MAX_ENDPOINTS {
         return Err(refuse(
             TOO_MANY_ENDPOINTS,
             &format!(
                 "{} endpoints granted, {MAX_ENDPOINTS} is the bound",
-                wanted.len()
+                held.len()
             ),
         ));
     }
     Ok(())
 }
 
-/// One job-side port is one service, inside one job. `wanted` is everything one
+/// One job-side port is one service, inside one job. `held` is everything one
 /// incarnation holds, so these are the rules of its network namespace.
-fn check_job_side_ports(wanted: &[Declared]) -> Result<(), Refusal> {
+fn check_job_side_ports(held: &[JobEndpoint]) -> Result<(), Refusal> {
     // The agent's listeners inside the job.
     let mut listeners = BTreeMap::new();
     let mut health = BTreeMap::new();
-    for d in wanted {
-        if d.class.direction() == Direction::Egress {
-            let port = d.listen_port.unwrap_or_default();
-            if let Some(other) = listeners.insert(port, &d.name) {
+    for e in held {
+        if e.role == JobRole::Listener {
+            if let Some(other) = listeners.insert(e.port, &e.name) {
                 return Err(refuse(
                     HOST_UNSUPPORTED,
                     &format!(
-                        "endpoints {other:?} and {:?} both listen on job loopback port {port}; \
+                        "endpoints {other:?} and {:?} both listen on job loopback port {}; \
                          one job-side port is one service",
-                        d.name
+                        e.name, e.port
                     ),
                 ));
             }
@@ -1138,14 +1245,14 @@ fn check_job_side_ports(wanted: &[Declared]) -> Result<(), Refusal> {
         // A readiness probe is admitted by port (`Capabilities::admit`), so one
         // port names one health endpoint, or the scoped path set is whichever
         // name happens to sort first.
-        if let (Class::Health, Target::JobPort { port }) = (d.class, &d.to) {
-            if let Some(other) = health.insert(*port, &d.name) {
+        if e.role == JobRole::Health {
+            if let Some(other) = health.insert(e.port, &e.name) {
                 return Err(refuse(
                     HOST_UNSUPPORTED,
                     &format!(
                         "endpoints {other:?} and {:?} are both health endpoints on job port \
-                         {port}, and a readiness probe is admitted by port, so one port names one",
-                        d.name
+                         {}, and a readiness probe is admitted by port, so one port names one",
+                        e.name, e.port
                     ),
                 ));
             }
@@ -1156,16 +1263,16 @@ fn check_job_side_ports(wanted: &[Declared]) -> Result<(), Refusal> {
     // would land in the agent's own egress listener and be carried out to that
     // endpoint's host destination, so a declared ingress would expose the
     // egress path instead of the job.
-    for d in wanted {
-        if let Target::JobPort { port } | Target::JobDatagram { port, .. } = d.to {
-            if let Some(egress) = listeners.get(&port) {
+    for e in held {
+        if e.role != JobRole::Listener {
+            if let Some(egress) = listeners.get(&e.port) {
                 return Err(refuse(
                     HOST_UNSUPPORTED,
                     &format!(
-                        "job loopback port {port} is both the listener of egress endpoint \
+                        "job loopback port {} is both the listener of egress endpoint \
                          {egress:?} inside the job and the job port of endpoint {:?}; one \
                          job-side port is one service",
-                        d.name
+                        e.port, e.name
                     ),
                 ));
             }
@@ -2259,14 +2366,12 @@ impl Setup {
                 }
             }
         }
-        check_endpoint_count(&wanted)?;
         #[cfg(debug_assertions)]
         let check_ports = defeat != Defeat::SkipJobPortCheck;
         #[cfg(not(debug_assertions))]
         let check_ports = true;
-        if check_ports {
-            check_job_side_ports(&wanted)?;
-        }
+        let held: Vec<JobEndpoint> = wanted.iter().map(JobEndpoint::of).collect();
+        check_grant(&held, check_ports)?;
         let total: u64 = wanted.iter().map(|d| u64::from(d.slots)).sum();
         if total > u64::from(MAX_SLOTS_PER_GRANT) {
             return Err(refuse(

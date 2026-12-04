@@ -465,6 +465,9 @@ pub enum Defeat {
     SkipPreflight,
     /// Stop by an incarnation recorded earlier instead of the observed one: the wrong-incarnation stop.
     StaleStopTarget,
+    /// Preflight does not ask fastenv's per-grant relay check, so a crossed grant is refused only when
+    /// the provider sees the spec, after an earlier stop.
+    SkipRelayGrantCheck,
 }
 
 #[derive(Clone, Debug)]
@@ -967,12 +970,25 @@ impl<'a> Deployer<'a> {
         if self.opts.defeat == Defeat::SkipPreflight {
             return Ok(plan);
         }
+        let check_grant = |field: String, spec: &ServiceSpec| -> Option<Refusal> {
+            if self.opts.defeat == Defeat::SkipRelayGrantCheck {
+                return None;
+            }
+            caps.admit_relay_grant(spec).err().map(|r| Refusal {
+                field: format!("{field}.{}", r.field),
+                ..r
+            })
+        };
         for p in &plan {
             let svc = desired
                 .services
                 .iter()
                 .find(|s| s.name == p.name)
                 .expect("planned from the desired list");
+            // An adopted service sends nothing. Every other action reaches a point where fastenv asks.
+            if p.action != Action::Adopt {
+                refusals.extend(check_grant(format!("services.{}", p.name), &svc.spec));
+            }
             for env in self.envelopes_for(&caps, desired, svc, p) {
                 if let Err(r) = caps.admit(&env) {
                     refusals.push(Refusal {
@@ -994,6 +1010,7 @@ impl<'a> Deployer<'a> {
                     None,
                 ));
             }
+            refusals.extend(check_grant(format!("jobs.{}", job.name), &job.spec));
             let as_svc = DesiredService {
                 name: job.name.clone(),
                 spec: job.spec.clone(),

@@ -26,6 +26,7 @@ fn caps() -> Capabilities {
             port: 8080,
             paths: vec!["/healthz".into()],
         }],
+        job_endpoints: vec![],
         disk: None,
         durable_operations: false,
         generations: true,
