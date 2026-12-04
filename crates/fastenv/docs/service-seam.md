@@ -3536,9 +3536,23 @@ because readiness is admitted by port, so one port would name two scoped path
 sets. An ingress and the readiness of the same server name one job port, which
 is the ordinary case. The daemon refuses such a spec at `create` and `replace`,
 before any side effect, and `relay::Setup::open` asks again before it makes a
-pair (`relay::Declarations::admit_grant`). The table load keeps the checks of
+pair (`relay::Declarations::admit_grant`). A deploy client asks the same check
+before it changes anything (`melt-deploy-preflight-checks-relay-grant`).
+`Capabilities::job_endpoints` reports each declared endpoint's name, its role
+inside a job (`listener`, `target` or `health`) and that port, and no host
+destination. `Capabilities::admit_relay_grant` runs `relay::admit_job_grant`
+over them. `admit_grant` runs the same function, and `Setup::open` applies the
+same rules to what it holds. The table load keeps the checks of
 one endpoint, unique names, and one host port for each inbound endpoint, because
 the daemon's listeners are all on one host.
+
+**Rolling back the binary rolls back the table.** A `fastenv serve` built before
+`fastenv-relay-job-port-rules-per-grant` applies the job-side port rules and the
+16 endpoint bound to the whole table. It refuses a table that uses the per-grant
+freedoms: two endpoints that cross job-side ports or share a job listen port,
+two health endpoints on one job port, or more than 16 endpoints. When the table
+uses any of them, a rollback of the fastenv binary across that change must also
+roll the endpoint table back.
 
 **One job calls another job's service** through two endpoints. The service is
 granted an `ingress` endpoint from a host loopback port to its own job port. The
