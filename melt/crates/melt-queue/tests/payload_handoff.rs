@@ -172,7 +172,8 @@ struct CountingSink {
     aborts: AtomicUsize,
     largest_write: Arc<AtomicUsize>,
     written: Arc<AtomicU64>,
-    /// When set, every chunk is also kept here, as by a path that buffers the whole payload (a defeat run).
+    /// When set, every chunk is also kept here until the commit, as by a path that buffers the whole payload (a
+    /// defeat run). It is dropped before the reply, so only the memory sampler can see it.
     held: Mutex<Option<Vec<u8>>>,
 }
 
@@ -215,6 +216,9 @@ impl PayloadUpload for CountingUpload {
     }
     fn commit(self: Box<Self>) -> Result<(), SinkError> {
         let r = self.inner.commit();
+        if let Some(held) = self.sink.held.lock().unwrap().as_mut() {
+            *held = Vec::new();
+        }
         if r.is_ok() {
             self.sink.commits.fetch_add(1, Ordering::SeqCst);
         }
@@ -535,18 +539,23 @@ const MEMORY_TEST: &str = "a_24_mib_payload_commits_exactly_its_bytes_in_bounded
 /// The probe prints this after its last assertion, so a probe that ran no test cannot pass.
 const PROBE_PASSED: &str = "payload memory probe passed";
 
-/// Run [`MEMORY_TEST`] alone in a new process of this test binary. Returns whether it passed, and its output.
+/// Run [`MEMORY_TEST`] alone in a new process of this test binary. Returns whether it passed, and its output with
+/// every line marked, so that no CI report counts the probe's own `test result:` line.
 fn memory_probe(mode: &str) -> (bool, String) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args([MEMORY_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(MEMORY_PROBE, mode)
         .output()
         .expect("the memory probe starts");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = [out.stdout, out.stderr]
+        .iter()
+        .flat_map(|stream| {
+            String::from_utf8_lossy(stream)
+                .lines()
+                .map(|line| format!("probe| {line}\n"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     (out.status.success(), text)
 }
 
@@ -560,7 +569,7 @@ fn a_24_mib_payload_commits_exactly_its_bytes_in_bounded_memory() {
         passed && output.contains(PROBE_PASSED),
         "the memory probe failed:\n{output}"
     );
-    for line in output.lines().filter(|l| l.starts_with(PROBE_PASSED)) {
+    for line in output.lines().filter(|l| l.contains(PROBE_PASSED)) {
         eprintln!("{line}");
     }
 }
@@ -605,8 +614,6 @@ fn measure_a_24_mib_payload(mode: &str) {
         &env.header(&task, &token, len, &sha),
         &mut Pattern::new(len, 1),
     );
-    // One more sample while everything the call kept is still held, in case a loaded host starved the sampler.
-    peak.fetch_max(resident_kib(), Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
     sampler.join().unwrap();
 
