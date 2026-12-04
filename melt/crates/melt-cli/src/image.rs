@@ -324,8 +324,11 @@ fn apply_layer(image: &mut Unpacked, layer: impl Read) -> Result<(), String> {
             } else {
                 format!("{parent}/{gone}")
             };
-            remove_below(tree, &gone, &BTreeSet::new());
-            tree.remove(&gone);
+            // A whiteout hides what lower layers hold. This layer's own entries stay, as fastenv expands it.
+            remove_below(tree, &gone, &own);
+            if !own.contains(&gone) {
+                tree.remove(&gone);
+            }
             continue;
         }
         for i in 1..parts.len() {
@@ -351,10 +354,11 @@ fn apply_layer(image: &mut Unpacked, layer: impl Read) -> Result<(), String> {
             remove_below(tree, &full, &BTreeSet::new());
         } else {
             let header = entry.header();
+            // A field that is no number refuses no image: the deploy's check reads these layers too.
             let meta = DirMeta {
-                mode: header.mode().map_err(bad)? & 0o7777,
-                uid: header.uid().map_err(bad)?,
-                gid: header.gid().map_err(bad)?,
+                mode: header.mode().unwrap_or(0o755) & 0o7777,
+                uid: header.uid().unwrap_or(0),
+                gid: header.gid().unwrap_or(0),
             };
             dirs.insert(full.clone(), meta);
         }
@@ -815,7 +819,7 @@ pub fn extend(
         .ok_or("the base config names no rootfs.diff_ids")?
         .push(Digest::of(&tar).to_string().into());
     // A history, where there is one, has an entry for each layer. It carries no time.
-    if let Some(history) = config["history"].as_array_mut() {
+    if let Some(history) = config.get_mut("history").and_then(|h| h.as_array_mut()) {
         history.push(json!({"created_by": "melt image extend"}));
     }
     let (config_d, config_size) = put_blob(

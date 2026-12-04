@@ -549,18 +549,29 @@ fn extend_layout(
     extend_trusting(&args, None)
 }
 
-/// One entry of a fixture layer: path, type, mode, uid (the gid too), and the contents or the link target.
+/// One entry of a fixture layer: path, type, mode, uid (the gid is one below it), and the contents or link target.
 type Entry = (&'static str, tar::EntryType, u32, u64, &'static str);
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
 
 /// A gzip layer of `entries`, and the diff ID of its tar.
 fn gz_layer(entries: &[Entry]) -> (Vec<u8>, String) {
+    let plain = tar_of(entries);
+    (gzip(&plain), sha(&plain))
+}
+
+fn tar_of(entries: &[Entry]) -> Vec<u8> {
     let mut b = tar::Builder::new(Vec::new());
     for (name, kind, mode, uid, body) in entries {
         let mut h = tar::Header::new_ustar();
         h.set_entry_type(*kind);
         h.set_mode(*mode);
         h.set_uid(*uid);
-        h.set_gid(*uid);
+        h.set_gid(uid.saturating_sub(1));
         h.set_mtime(1_700_000_000);
         if *kind == tar::EntryType::Symlink {
             h.set_size(0);
@@ -570,10 +581,7 @@ fn gz_layer(entries: &[Entry]) -> (Vec<u8>, String) {
             b.append_data(&mut h, name, body.as_bytes()).unwrap();
         }
     }
-    let plain = b.into_inner().unwrap();
-    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    e.write_all(&plain).unwrap();
-    (e.finish().unwrap(), sha(&plain))
+    b.into_inner().unwrap()
 }
 
 /// The two layers of the upstream-shaped base: neither holds `/run/snapshot` or `/run/pg-brokers`.
@@ -660,8 +668,11 @@ fn layer_plain(layout: &Path, descriptor: &serde_json::Value) -> Vec<u8> {
     plain
 }
 
-/// Path, type, mode, uid and time of each entry of one layer, in order.
-fn entries_of(plain: &[u8]) -> Vec<(String, tar::EntryType, u32, u64, u64)> {
+/// The uid and gid of an entry.
+type Owner = (u64, u64);
+
+/// Path, type, mode, owner and time of each entry of one layer, in order.
+fn entries_of(plain: &[u8]) -> Vec<(String, tar::EntryType, u32, Owner, u64)> {
     tar::Archive::new(plain)
         .entries()
         .unwrap()
@@ -673,21 +684,21 @@ fn entries_of(plain: &[u8]) -> Vec<(String, tar::EntryType, u32, u64, u64)> {
                 name.trim_end_matches('/').to_string(),
                 h.entry_type(),
                 h.mode().unwrap(),
-                h.uid().unwrap(),
+                (h.uid().unwrap(), h.gid().unwrap()),
                 h.mtime().unwrap(),
             )
         })
         .collect()
 }
 
-/// Every entry of the image's layers, a later layer's over an earlier one's: type, mode and uid by path.
-fn merged(layout: &Path, digest: &str) -> BTreeMap<String, (tar::EntryType, u32, u64)> {
+/// Every entry of the image's layers, a later layer's over an earlier one's: type, mode and owner by path.
+fn merged(layout: &Path, digest: &str) -> BTreeMap<String, (tar::EntryType, u32, Owner)> {
     json_blob(layout, digest)["layers"]
         .as_array()
         .unwrap()
         .iter()
         .flat_map(|l| entries_of(&layer_plain(layout, l)))
-        .map(|(name, kind, mode, uid, _)| (name, (kind, mode, uid)))
+        .map(|(name, kind, mode, owner, _)| (name, (kind, mode, owner)))
         .collect()
 }
 
@@ -737,11 +748,11 @@ fn an_extended_image_holds_the_points_and_keeps_the_base() {
     for p in ["run/snapshot", "run/pg-brokers"] {
         assert_eq!(
             after.get(p),
-            Some(&(tar::EntryType::Directory, 0o755, 0)),
+            Some(&(tar::EntryType::Directory, 0o755, (0, 0))),
             "{p}: {after:?}"
         );
     }
-    assert_eq!(after["run"], (tar::EntryType::Directory, 0o751, 0));
+    assert_eq!(after["run"], (tar::EntryType::Directory, 0o751, (0, 0)));
     assert_eq!(
         added(&out, &digest),
         ["run", "run/pg-brokers", "run/snapshot"]
@@ -821,8 +832,97 @@ fn an_extend_writes_over_no_entry_the_base_holds() {
     );
     assert_eq!(
         merged(&out, &digest)["var/lib/postgresql"],
-        (tar::EntryType::Directory, 0o1700, 999)
+        (tar::EntryType::Directory, 0o1700, (999, 998))
     );
+}
+
+/// An upstream-shaped base melt's own builds never make: Docker media types, a layer of two gzip members, whiteouts,
+/// an inline copy of the config and no history.
+#[test]
+fn an_extend_reads_an_upstream_base_as_fastenv_expands_it() {
+    use tar::EntryType::{Directory as D, Regular as F, Symlink as L};
+    let d = Dirs::new("extend-docker");
+    let base = d.dir.join("base");
+    // The link is in the second gzip member only.
+    let first = tar_of(&[
+        ("data", D, 0o750, 999, ""),
+        ("opt", D, 0o700, 7, ""),
+        ("srv", D, 0o755, 0, ""),
+    ]);
+    // Cut before the tar's two end blocks, so the members join into one tar.
+    let (head, tail) = (
+        &first[..first.len() - 1024],
+        tar_of(&[("srv/link", L, 0o777, 0, "/data")]),
+    );
+    let mut two_members = gzip(head);
+    two_members.extend(gzip(&tail));
+    let lower = (two_members, sha(&[head, tail.as_slice()].concat()));
+    // `opt` is removed and made again without an entry of its own. A whiteout after an entry of its own layer
+    // removes nothing of that layer.
+    let upper = gz_layer(&[
+        (".wh.opt", F, 0o644, 0, ""),
+        ("opt/new", F, 0o644, 0, "new"),
+        ("kept", L, 0o777, 0, "/data"),
+        (".wh.kept", F, 0o644, 0, ""),
+    ]);
+    let config = serde_json::json!({
+        "architecture": if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" },
+        "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": [lower.1, upper.1]},
+    });
+    let mut config = put(&base, &serde_json::to_vec(&config).unwrap());
+    config["mediaType"] = "application/vnd.docker.container.image.v1+json".into();
+    config["data"] = "e30=".into();
+    let layers: Vec<serde_json::Value> = [&lower.0, &upper.0]
+        .into_iter()
+        .map(|gz| {
+            let mut l = put(&base, gz);
+            l["mediaType"] = "application/vnd.docker.image.rootfs.diff.tar.gzip".into();
+            l
+        })
+        .collect();
+    let docker = "application/vnd.docker.distribution.manifest.v2+json";
+    let manifest = serde_json::json!({
+        "schemaVersion": 2, "mediaType": docker, "config": config, "layers": layers,
+    });
+    let m = put(&base, &serde_json::to_vec(&manifest).unwrap());
+    let base_digest = m["digest"].as_str().unwrap().to_string();
+    fs::write(base.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+
+    for (point, link) in [("/srv/link/x", "/srv/link"), ("/kept/x", "/kept")] {
+        let out = d.dir.join("refused");
+        let (code, so, se) = extend_layout(&base, &base_digest, &out, &["--mount-dir", point]);
+        assert_eq!(code, 2, "{point}: {so}{se}");
+        assert!(se.contains(&format!("{link} is a symbolic link")), "{se}");
+        assert!(!out.exists());
+    }
+
+    let out = d.dir.join("extended");
+    let (code, so, se) = extend_layout(
+        &base,
+        &base_digest,
+        &out,
+        &["--mount-dir", "/data/sub", "--mount-dir", "/opt/mnt"],
+    );
+    assert_eq!(code, 0, "{so}{se}");
+    let digest = digest_of(&so);
+    let new = json_blob(&out, &digest);
+    assert_eq!(new["mediaType"], docker);
+    let top = &new["layers"][2];
+    assert_eq!(
+        top["mediaType"],
+        "application/vnd.docker.image.rootfs.diff.tar.gzip"
+    );
+    assert!(new["config"].get("data").is_none(), "{new}");
+    let config = json_blob(&out, new["config"]["digest"].as_str().unwrap());
+    assert!(config.get("history").is_none(), "{config}");
+    let written: BTreeMap<String, (u32, Owner)> = entries_of(&layer_plain(&out, top))
+        .into_iter()
+        .map(|(name, _, mode, owner, _)| (name, (mode, owner)))
+        .collect();
+    assert_eq!(written["data"], (0o750, (999, 998)));
+    // The removed directory's mode and owner do not come back.
+    assert_eq!(written["opt"], (0o755, (0, 0)));
 }
 
 #[test]
