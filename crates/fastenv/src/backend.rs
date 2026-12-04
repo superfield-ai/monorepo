@@ -1829,6 +1829,10 @@ pub trait Backend: Send + Sync {
     fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError>;
     fn logs(&self, incarnation: &IncarnationId, from: LogCursor)
         -> Result<LogStream, BackendError>;
+    /// Make the next call on a new connection, where this client dials its own. A caller that opens a new session
+    /// asks for one, because [`WireBackend`] refuses a mutation once its connection is older than the session retry
+    /// window. A call already in flight finishes on the old connection.
+    fn renew_connection(&self) {}
 }
 
 // ---- negotiation and frames ------------------------------------------------
@@ -1892,23 +1896,97 @@ pub struct TransportError {
 /// One request line out, one reply line back.
 pub trait Transport: Send {
     fn exchange(&mut self, line: &str) -> Result<String, TransportError>;
+    /// [`Transport::exchange`] of a mutation. A transport with a read timeout waits as long as the peer may
+    /// legitimately take to perform `body`.
+    fn exchange_mutation(
+        &mut self,
+        line: &str,
+        _body: &Mutation,
+    ) -> Result<String, TransportError> {
+        self.exchange(line)
+    }
+}
+
+/// The longest stop grace the server waits for, whatever the request names.
+pub const MAX_STOP_GRACE_SECS: u64 = 600;
+
+/// How long a [`UnixTransport`] waits for the whole reply to one call. Each wait must be above the longest
+/// legitimate server wait for that call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadTimeouts {
+    /// Every call that is neither a prepare nor a stop.
+    pub call: Duration,
+    /// A `prepare`, which the server gives its whole image preparation deadline.
+    pub prepare: Duration,
+    /// What a stop gets above its grace.
+    pub stop_margin: Duration,
+    /// The length of one second of stop grace. One second, except where a test shortens the time scale.
+    pub grace_second: Duration,
+}
+
+impl ReadTimeouts {
+    /// The same wait for every call, a stop's grace counted in real seconds on top.
+    pub fn uniform(wait: Duration) -> ReadTimeouts {
+        ReadTimeouts {
+            call: wait,
+            prepare: wait,
+            stop_margin: wait,
+            grace_second: Duration::from_secs(1),
+        }
+    }
+
+    /// The wait for one call: `body` is `None` for a call that is not a mutation.
+    pub fn wait_for(&self, body: Option<&Mutation>) -> Duration {
+        match body {
+            Some(Mutation::Prepare | Mutation::PrepareLaunch { .. }) => self.prepare,
+            Some(Mutation::Stop { grace_secs }) => self
+                .grace_second
+                .saturating_mul((*grace_secs).min(MAX_STOP_GRACE_SECS) as u32)
+                .saturating_add(self.stop_margin),
+            _ => self.call,
+        }
+    }
 }
 
 /// A unix socket carrying the line protocol of service-seam.md.
 pub struct UnixTransport {
     reader: BufReader<UnixStream>,
+    /// `None` waits for a reply until the peer answers or closes.
+    timeouts: Option<ReadTimeouts>,
+    /// A read timed out. The late reply may still arrive, so nothing more is asked on this connection.
+    dead: bool,
+}
+
+/// Why a reply line was not read.
+enum ReadFault {
+    TimedOut,
+    Io(std::io::Error),
 }
 
 impl UnixTransport {
     pub fn connect(path: &Path) -> std::io::Result<UnixTransport> {
         Ok(UnixTransport {
             reader: BufReader::new(UnixStream::connect(path)?),
+            timeouts: None,
+            dead: false,
         })
     }
-}
 
-impl Transport for UnixTransport {
-    fn exchange(&mut self, line: &str) -> Result<String, TransportError> {
+    /// Give up on a reply that is not whole in time. The exchange fails as sent, and every later one on this
+    /// transport fails as not sent.
+    pub fn with_read_timeouts(mut self, timeouts: ReadTimeouts) -> UnixTransport {
+        self.timeouts = Some(timeouts);
+        self
+    }
+
+    fn ask(&mut self, line: &str, body: Option<&Mutation>) -> Result<String, TransportError> {
+        if self.dead {
+            return Err(TransportError {
+                sent: false,
+                message: "the connection is not used again after a read timeout".into(),
+            });
+        }
+        let wait = self.timeouts.map(|t| t.wait_for(body));
         let w = self.reader.get_mut();
         w.write_all(line.as_bytes())
             .and_then(|()| w.write_all(b"\n"))
@@ -1917,25 +1995,92 @@ impl Transport for UnixTransport {
                 sent: false,
                 message: e.to_string(),
             })?;
-        let mut reply = String::new();
-        match (&mut self.reader)
-            .take(MAX_FRAME_BYTES as u64 + 1)
-            .read_line(&mut reply)
-        {
-            Ok(0) => Err(TransportError {
+        let read = match wait {
+            None => {
+                let mut reply = String::new();
+                (&mut self.reader)
+                    .take(MAX_FRAME_BYTES as u64 + 1)
+                    .read_line(&mut reply)
+                    .map(|_| reply)
+                    .map_err(ReadFault::Io)
+            }
+            Some(wait) => self.read_within(wait),
+        };
+        match read {
+            Ok(reply) if reply.is_empty() => Err(TransportError {
                 sent: true,
                 message: "the peer closed before replying".into(),
             }),
-            Ok(_) if reply.len() > MAX_FRAME_BYTES => Err(TransportError {
+            Ok(reply) if reply.len() > MAX_FRAME_BYTES => Err(TransportError {
                 sent: true,
                 message: "the reply exceeds the frame bound".into(),
             }),
-            Ok(_) => Ok(reply.trim_end().to_owned()),
-            Err(e) => Err(TransportError {
+            Ok(reply) => Ok(reply.trim_end().to_owned()),
+            Err(ReadFault::TimedOut) => {
+                self.dead = true;
+                Err(TransportError {
+                    sent: true,
+                    message: format!(
+                        "no reply within {} s",
+                        wait.unwrap_or_default().as_secs_f64()
+                    ),
+                })
+            }
+            Err(ReadFault::Io(e)) => Err(TransportError {
                 sent: true,
                 message: e.to_string(),
             }),
         }
+    }
+
+    /// One reply line, read by a deadline for the whole of it, so a peer that trickles bytes does not extend it.
+    /// It stops one byte past the frame bound.
+    fn read_within(&mut self, wait: Duration) -> Result<String, ReadFault> {
+        let until = Instant::now().checked_add(wait);
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\n") && reply.len() <= MAX_FRAME_BYTES {
+            if self.reader.buffer().is_empty() {
+                let left = until.map_or(wait, |u| u.saturating_duration_since(Instant::now()));
+                if left.is_zero() {
+                    return Err(ReadFault::TimedOut);
+                }
+                self.reader
+                    .get_ref()
+                    .set_read_timeout(Some(left))
+                    .map_err(ReadFault::Io)?;
+            }
+            let buf = match self.reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::Interrupted => continue,
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                        return Err(ReadFault::TimedOut)
+                    }
+                    _ => return Err(ReadFault::Io(e)),
+                },
+            };
+            if buf.is_empty() {
+                break;
+            }
+            let line = buf
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(buf.len(), |i| i + 1);
+            let taken = line.min(MAX_FRAME_BYTES + 1 - reply.len());
+            reply.extend_from_slice(&buf[..taken]);
+            self.reader.consume(taken);
+        }
+        String::from_utf8(reply)
+            .map_err(|e| ReadFault::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+    }
+}
+
+impl Transport for UnixTransport {
+    fn exchange(&mut self, line: &str) -> Result<String, TransportError> {
+        self.ask(line, None)
+    }
+    fn exchange_mutation(&mut self, line: &str, body: &Mutation) -> Result<String, TransportError> {
+        self.ask(line, Some(body))
     }
 }
 
@@ -2047,6 +2192,14 @@ impl<T: Transport> WireBackend<T> {
     }
 
     fn call(&self, v: &Value) -> Result<Result<Value, BackendError>, TransportError> {
+        self.call_for(v, None)
+    }
+
+    fn call_for(
+        &self,
+        v: &Value,
+        body: Option<&Mutation>,
+    ) -> Result<Result<Value, BackendError>, TransportError> {
         let line = match (&self.token, v.as_object()) {
             (Some(tok), Some(o)) => {
                 let mut o = o.clone();
@@ -2061,11 +2214,13 @@ impl<T: Transport> WireBackend<T> {
                 line.len()
             ))));
         }
-        let reply = self
-            .t
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .exchange(&line)?;
+        let reply = {
+            let mut t = self.t.lock().unwrap_or_else(|p| p.into_inner());
+            match body {
+                Some(body) => t.exchange_mutation(&line, body)?,
+                None => t.exchange(&line)?,
+            }
+        };
         Ok(serde_json::from_str::<Value>(&reply)
             .map_err(|e| BackendError::Frame(e.to_string()))
             .and_then(|r| reply_result(&r)))
@@ -2111,7 +2266,7 @@ impl<T: Transport> Backend for WireBackend<T> {
             state: OperationState::Unknown { reason },
         };
         let wire = serde_json::to_value(request).map_err(|e| BackendError::Frame(e.to_string()))?;
-        match self.call(&wire) {
+        match self.call_for(&wire, Some(&request.body)) {
             // Never written: nothing can have happened.
             Err(TransportError {
                 sent: false,

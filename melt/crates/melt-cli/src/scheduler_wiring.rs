@@ -29,7 +29,7 @@
 //! it. The tests hand it the stateful provider double and the stub queue API.
 
 use crate::replica_credentials::{QueueKey, QueueKeys};
-use fastenv::backend::{Backend, DeploymentId, ServiceId, ServiceSpec, SessionId};
+use fastenv::backend::{Backend, DeploymentId, ReadTimeouts, ServiceId, ServiceSpec, SessionId};
 use fastenv::journal::Clock;
 use fastenv::reservations::Reservations;
 use melt_runtime::native::Selection;
@@ -433,6 +433,8 @@ pub fn wire_with_initial_task(
             op_wait: Duration::from_millis(cfg.scale.budgets.ready_ms.max(1_000)),
         },
     )?;
+    // The provider session ages by the scheduler's clock, which is the system clock in `melt deploy scheduler`.
+    let launcher = launcher.with_session_clock(Arc::clone(&clock));
     let launcher = match credentials {
         Some(c) => launcher.with_credentials(c)?,
         None => launcher,
@@ -773,6 +775,9 @@ pub fn run_scaled(
                 let _ends = ends;
                 let launcher = Arc::clone(&w.launcher);
                 let see = |r: &TickReport, f: &[OrphanFinding]| {
+                    for l in launcher.take_session_lines() {
+                        deps.report(&l);
+                    }
                     for l in initial_task_lines(service, &launcher, r) {
                         deps.report(&l);
                     }
@@ -853,18 +858,60 @@ fn scheduler_refusal(spec: &crate::deploy::Spec) -> Option<crate::deploy::Report
 
 /// What the binary's scheduler process hands [`run_scaled`]: the operator's fastenv socket, recorded through
 /// [`SeenIncarnations`] under the deployment's scheduler directory, the spec's `queue_api` and its private `keys`.
-/// The socket is dialled again after it fails ([`melt_runtime::native_job::RereadBackend::redialing`]).
+/// The socket is dialled again after it fails ([`melt_runtime::native_job::RereadBackend::redialing`]), and no reply
+/// is waited for without end ([`scheduler_read_timeouts`]).
 pub fn production_deps(
     spec: &crate::deploy::Spec,
     keys: QueueKeys,
+) -> Result<ProductionDeps, String> {
+    production_deps_timed(spec, keys, Duration::from_secs(1))
+}
+
+/// fastenv gives a whole `prepare`, image pull and expansion included, its `images.max_secs`. The dev
+/// configurations set 600.
+const PREPARE_WAIT_SECS: u64 = 630;
+
+/// What a call gets above the longest legitimate server wait for it.
+const REPLY_MARGIN_SECS: u64 = 30;
+
+/// How long the scheduler waits for the provider's reply to each call. `ready_ms` is the longest ready budget of
+/// its services. `second` is the length of one second: tests shorten it.
+fn scheduler_read_timeouts(ready_ms: u64, second: Duration) -> ReadTimeouts {
+    let secs = |n: u64| second.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
+    ReadTimeouts {
+        call: secs(
+            ready_ms
+                .div_ceil(1_000)
+                .max(30)
+                .saturating_add(REPLY_MARGIN_SECS),
+        ),
+        prepare: secs(PREPARE_WAIT_SECS),
+        stop_margin: secs(REPLY_MARGIN_SECS),
+        grace_second: second,
+    }
+}
+
+/// [`production_deps`] on a time scale of `second`.
+fn production_deps_timed(
+    spec: &crate::deploy::Spec,
+    keys: QueueKeys,
+    second: Duration,
 ) -> Result<ProductionDeps, String> {
     let seen_path = crate::native_deploy::stop_request(spec).with_file_name("incarnations.json");
     if let Some(dir) = seen_path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
+    let ready_ms = spec
+        .services
+        .iter()
+        .filter_map(crate::native_deploy::scale_config)
+        .map(|c| c.budgets.ready_ms)
+        .max()
+        .unwrap_or(0);
+    let timeouts = scheduler_read_timeouts(ready_ms, second);
     // The loops live as long as the deployment, so a connection that fails is dialled again.
-    let backend = crate::native_deploy::connect(spec)?.redialing();
+    let backend = crate::native_deploy::connect_with(spec, Some(timeouts))?.redialing();
     Ok(ProductionDeps {
         backend: Arc::new(RecordingBackend {
             inner: Arc::new(backend),
@@ -873,6 +920,7 @@ pub fn production_deps(
         fastenv: spec.fastenv.clone().ok_or("fastenv: section missing")?,
         queue_api: queue_api(spec)?.clone(),
         keys,
+        timeouts,
     })
 }
 
@@ -1124,6 +1172,9 @@ impl Backend for RecordingBackend {
     ) -> Result<fastenv::backend::LogStream, fastenv::backend::BackendError> {
         self.inner.logs(inc, from)
     }
+    fn renew_connection(&self) {
+        self.inner.renew_connection()
+    }
 }
 
 /// The authority's durable record, read from the provider. An incarnation is held when the provider reported it
@@ -1271,6 +1322,8 @@ pub struct ProductionDeps {
     pub keys: QueueKeys,
     /// The socket and token file the backend dials with.
     pub fastenv: crate::deploy::FastenvConn,
+    /// How long a reply on that socket is waited for.
+    pub timeouts: ReadTimeouts,
 }
 
 impl ScaleDeps for ProductionDeps {
@@ -1279,7 +1332,9 @@ impl ScaleDeps for ProductionDeps {
     fn token_refusal(&self) -> Option<String> {
         use fastenv::backend::{BackendError, UnixTransport, WireBackend, PROTOCOL_VERSION};
         let token = std::fs::read_to_string(&self.fastenv.token_file).ok()?;
-        let t = UnixTransport::connect(&self.fastenv.socket).ok()?;
+        let t = UnixTransport::connect(&self.fastenv.socket)
+            .ok()?
+            .with_read_timeouts(self.timeouts);
         match WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim()) {
             Err(BackendError::Refused(r)) if TOKEN_OVER.contains(&r.reason.as_str()) => {
                 Some(r.reason)
@@ -1852,6 +1907,41 @@ pub(crate) mod tests {
         pub(super) faults: u32,
         /// The request ID of every stop submitted, in order, repeats included.
         pub(super) asked: Vec<String>,
+        /// The session each of those stops was sent under.
+        pub(super) asked_under: Vec<String>,
+        /// As the real journal, once a test names its clock: a session is opened by its first mutation, and every
+        /// mutation under one older than 24 hours is refused `session-expired`.
+        pub(super) session_clock: Option<Arc<StepClock>>,
+        pub(super) sessions: BTreeMap<String, u64>,
+        /// How many of the next mutations are refused `session-expired`, whatever their session's age.
+        pub(super) expire: u32,
+        /// The session and request ID of every mutation refused `session-expired`.
+        pub(super) refused_expired: Vec<(String, String)>,
+    }
+
+    impl Stops {
+        fn admit_session(&mut self, env: &Envelope) -> Result<(), BackendError> {
+            let mut expired = false;
+            if self.expire > 0 {
+                self.expire -= 1;
+                expired = true;
+            }
+            if let Some(clock) = &self.session_clock {
+                let now = clock.now_ms();
+                let opened = *self.sessions.entry(env.session.to_string()).or_insert(now);
+                expired |= now - opened > SESSION_RETRY_WINDOW.as_millis() as u64;
+            }
+            if expired {
+                self.refused_expired
+                    .push((env.session.to_string(), env.request.to_string()));
+                return Err(BackendError::Refused(Refusal::new(
+                    "session",
+                    "session-expired",
+                    None,
+                )));
+            }
+            Ok(())
+        }
     }
 
     /// A stop the caller gets no answer to, as the real server and its socket client behave (`wire_server.rs`,
@@ -2031,6 +2121,7 @@ pub(crate) mod tests {
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
             self.capabilities()?.admit(env)?;
+            self.2.lock().unwrap().admit_session(env)?;
             let name = env.scope.service_id.to_string();
             let mut g = self.0.lock().unwrap();
             let state = match &env.body {
@@ -2101,6 +2192,7 @@ pub(crate) mod tests {
                     let mut stops = self.2.lock().unwrap();
                     let request = env.request.to_string();
                     stops.asked.push(request.clone());
+                    stops.asked_under.push(env.session.to_string());
                     if let Some(answer) = stops.answered.get(&request) {
                         answer.clone()
                     } else {
@@ -2330,6 +2422,15 @@ pub(crate) mod tests {
         record: Arc<dyn DurableRecord>,
         clock: Arc<dyn Clock>,
     ) -> Arc<Reservations> {
+        authority_leasing(dir, record, clock, 2_000)
+    }
+
+    fn authority_leasing(
+        dir: &Path,
+        record: Arc<dyn DurableRecord>,
+        clock: Arc<dyn Clock>,
+        lease_ms: u64,
+    ) -> Arc<Reservations> {
         let config = DomainConfig {
             capacity: resources(true),
             control_plane: resources(false),
@@ -2342,7 +2443,7 @@ pub(crate) mod tests {
         let settings = Settings {
             grant_node: "grant-root".into(),
             grant_limits: resources(true),
-            lease_ms: 2_000,
+            lease_ms,
             renew_ms: 500,
             worker_max: [("render".to_owned(), 2)].into_iter().collect(),
         };
@@ -2572,6 +2673,14 @@ pub(crate) mod tests {
         }
 
         fn with_stop_retry_every(every: Duration) -> OneIdleReplica {
+            let s = OneIdleReplica::leasing(2_000);
+            s.wired.launcher.set_stop_retry_every(every);
+            s
+        }
+
+        /// The replica under a controller lease of `lease_ms`. The provider double expires sessions by the same
+        /// clock the scheduler runs on.
+        fn leasing(lease_ms: u64) -> OneIdleReplica {
             let dir = tmp("melt-sched-busy-stop");
             let dbl = Dbl::default();
             let clock = StepClock::new();
@@ -2581,20 +2690,36 @@ pub(crate) mod tests {
                 backend: Arc::new(dbl.clone()),
                 seen: Arc::clone(&seen),
             });
-            let authority = authority_over(&dir.0, record, Arc::clone(&clock) as Arc<dyn Clock>);
+            let authority = authority_leasing(
+                &dir.0,
+                record,
+                Arc::clone(&clock) as Arc<dyn Clock>,
+                lease_ms,
+            );
             let backend = Arc::new(RecordingBackend {
                 inner: Arc::new(dbl.clone()),
                 seen,
             });
-            let s = OneIdleReplica::wired(dir, dbl, clock, authority, backend);
-            s.wired.launcher.set_stop_retry_every(every);
-            s
+            dbl.2.lock().unwrap().session_clock = Some(Arc::clone(&clock));
+            let config = wire_config(native(), &dir.0);
+            OneIdleReplica::wired(dir, dbl, clock, authority, backend, config)
         }
 
         /// The same replica with every provider call over a unix socket, through the backend and the release gate
         /// `melt deploy scheduler` builds (`production_deps`). With `redial` off the backend is the one it built
         /// before it dialled again.
         fn over_socket(redial: bool) -> (OneIdleReplica, SocketProvider) {
+            OneIdleReplica::over_socket_timed(redial, Duration::from_secs(1), |_| {}, |_| {})
+        }
+
+        /// [`OneIdleReplica::over_socket`] with the provider's reply timeouts on a time scale of `second`. `faults`
+        /// sets the provider up before the replica starts, `tune` the scheduler.
+        fn over_socket_timed(
+            redial: bool,
+            second: Duration,
+            faults: impl FnOnce(&SocketProvider),
+            tune: impl FnOnce(&mut WireConfig),
+        ) -> (OneIdleReplica, SocketProvider) {
             // A short name: a unix socket path is bounded.
             let dir = tmp("mss");
             let dbl = Dbl::default();
@@ -2606,16 +2731,19 @@ pub(crate) mod tests {
             c.socket = socket;
             c.token_file = token_file;
             let keys = QueueKeys::take(queue_api(&spec).unwrap()).unwrap();
-            let mut deps = production_deps(&spec, keys).unwrap();
+            let mut deps = production_deps_timed(&spec, keys, second).unwrap();
             if !redial {
                 deps.backend = Arc::new(RecordingBackend {
                     inner: Arc::new(crate::native_deploy::connect(&spec).unwrap()),
                     seen: Arc::clone(&deps.backend.seen),
                 });
             }
-            let authority = deps.authority(&wire_config(native(), &dir.0)).unwrap();
+            let mut config = wire_config(native(), &dir.0);
+            tune(&mut config);
+            let authority = deps.authority(&config).unwrap();
             let backend = deps.backend();
-            let s = OneIdleReplica::wired(dir, dbl, StepClock::new(), authority, backend);
+            faults(&provider);
+            let s = OneIdleReplica::wired(dir, dbl, StepClock::new(), authority, backend, config);
             (s, provider)
         }
 
@@ -2625,6 +2753,7 @@ pub(crate) mod tests {
             clock: Arc<StepClock>,
             authority: Arc<Reservations>,
             backend: Arc<dyn Backend>,
+            config: WireConfig,
         ) -> OneIdleReplica {
             let f = fixture();
             let client = QuicControllerClient::connect(
@@ -2636,7 +2765,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let mut wired = wire(
-                wire_config(native(), &dir.0),
+                config,
                 authority,
                 backend,
                 client,
@@ -2728,6 +2857,14 @@ pub(crate) mod tests {
         away: bool,
         /// The next request is read and its connection closed, with nothing done.
         hang_up: bool,
+        /// Every request from now on is read and never answered, on a connection left open.
+        silent: bool,
+        /// The next stop is silent from its own line on, after the double has taken it.
+        silent_from_next_stop: bool,
+        /// How long the reply to the next mutation of this verb is held back.
+        delay: Option<(&'static str, Duration)>,
+        /// How many connections were accepted.
+        connections: u32,
     }
 
     /// The double behind a unix socket, one line asked and one answered, as the real server frames it. The client
@@ -2741,6 +2878,7 @@ pub(crate) mod tests {
             let shared = Arc::clone(&state);
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    shared.lock().unwrap().connections += 1;
                     let (dbl, state) = (dbl.clone(), Arc::clone(&shared));
                     std::thread::spawn(move || serve_connection(stream, &dbl, &state));
                 }
@@ -2755,6 +2893,15 @@ pub(crate) mod tests {
         }
         fn come_back(&self) {
             self.0.lock().unwrap().away = false;
+        }
+        fn fall_silent_at_the_next_stop(&self) {
+            self.0.lock().unwrap().silent_from_next_stop = true;
+        }
+        fn delay_next(&self, verb: &'static str, by: Duration) {
+            self.0.lock().unwrap().delay = Some((verb, by));
+        }
+        fn connections(&self) -> u32 {
+            self.0.lock().unwrap().connections
         }
     }
 
@@ -2773,6 +2920,9 @@ pub(crate) mod tests {
                 if s.away || std::mem::take(&mut s.hang_up) {
                     return;
                 }
+                if s.silent {
+                    continue;
+                }
             }
             let mut v: Value = serde_json::from_str(&line).unwrap();
             v.as_object_mut().unwrap().remove("token");
@@ -2783,8 +2933,49 @@ pub(crate) mod tests {
             } else if v["query"] == "snapshot" {
                 let scope = serde_json::from_value(v["scope"].take()).unwrap();
                 dbl.snapshot(&scope).map(|s| json!(s))
+            } else if v["query"] == "operation" {
+                // As the real server: read by the request ID alone, whatever the session.
+                let request: RequestId = serde_json::from_value(v["request"].take()).unwrap();
+                let recorded = dbl
+                    .2
+                    .lock()
+                    .unwrap()
+                    .answered
+                    .get(&request.to_string())
+                    .cloned();
+                recorded
+                    .map(|state| {
+                        json!(Operation {
+                            request,
+                            digest: String::new(),
+                            state
+                        })
+                    })
+                    .ok_or_else(|| BackendError::Backend("no such request".into()))
             } else {
                 let env: Envelope = serde_json::from_value(v).unwrap();
+                let held = {
+                    let mut s = state.lock().unwrap();
+                    match s.delay {
+                        Some((verb, by)) if verb == env.body.op() => {
+                            s.delay = None;
+                            Some(by)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(by) = held {
+                    std::thread::sleep(by);
+                }
+                if matches!(env.body, Mutation::Stop { .. }) {
+                    let mut s = state.lock().unwrap();
+                    if std::mem::take(&mut s.silent_from_next_stop) {
+                        s.silent = true;
+                        drop(s);
+                        let _ = dbl.submit(&env);
+                        continue;
+                    }
+                }
                 let fault = match env.body {
                     Mutation::Stop { .. } => state.lock().unwrap().next_stop_reply.take(),
                     _ => None,
@@ -2873,6 +3064,283 @@ pub(crate) mod tests {
         provider.hang_up_on_the_next_request();
         let seen = s.wired.launcher.liveness(&s.incarnation);
         assert!(matches!(seen, Observed::Known(true)), "{seen:?}");
+    }
+
+    // ---- the provider session and the reply timeouts (feature melt-scheduler-session-renewal-and-socket-timeout)
+
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+
+    /// A controller lease long enough that a clock moved by a day does not lapse it.
+    const LONG_LEASE_MS: u64 = 48 * HOUR_MS;
+
+    #[test]
+    fn a_scheduler_past_23_hours_uses_a_new_session_and_still_stops_a_replica() {
+        let mut s = OneIdleReplica::leasing(LONG_LEASE_MS);
+        let first = wire_config(native(), &s._dir.0).session;
+        assert!(s.dbl.2.lock().unwrap().sessions.contains_key(&first));
+        // Past 23 hours, and past the 24 after which the provider refuses the first session.
+        s.clock.0.fetch_add(24 * HOUR_MS + 1_000, Ordering::SeqCst);
+        let mut r = s.pass();
+        for _ in 0..10 {
+            let stops = s.dbl.2.lock().unwrap();
+            if !stops.asked.is_empty() || !stops.refused_expired.is_empty() {
+                break;
+            }
+            drop(stops);
+            r = s.pass();
+        }
+        assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
+        assert_eq!(s.held(), 0);
+        let stops = s.dbl.2.lock().unwrap();
+        assert_eq!(stops.asked_under.len(), 1, "{:?}", stops.asked_under);
+        assert_ne!(stops.asked_under[0], first, "a new session");
+        assert!(
+            stops.refused_expired.is_empty(),
+            "the session was renewed before the provider refused it: {:?}",
+            stops.refused_expired
+        );
+    }
+
+    #[test]
+    fn a_session_is_kept_until_it_is_23_hours_old() {
+        for (age, renewed) in [(23 * HOUR_MS - 10_000, false), (23 * HOUR_MS, true)] {
+            let mut s = OneIdleReplica::leasing(LONG_LEASE_MS);
+            let first = wire_config(native(), &s._dir.0).session;
+            s.clock.0.fetch_add(age, Ordering::SeqCst);
+            s.pass_to_first_stop();
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.asked_under[0] != first, renewed, "age {age} ms");
+        }
+    }
+
+    #[test]
+    fn a_session_expired_refusal_opens_a_new_session_and_retries_once() {
+        let mut s = OneIdleReplica::leasing(LONG_LEASE_MS);
+        let first = wire_config(native(), &s._dir.0).session;
+        s.dbl.2.lock().unwrap().expire = 1;
+        for _ in 0..10 {
+            if !s.pass().released.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(s.held(), 0);
+        let (opened, refused, retried) = {
+            let stops = s.dbl.2.lock().unwrap();
+            assert_eq!(stops.refused_expired.len(), 1);
+            assert_eq!(stops.asked.len(), 1, "one retry: {:?}", stops.asked);
+            (
+                stops.asked_under[0].clone(),
+                stops.refused_expired[0].clone(),
+                stops.asked[0].clone(),
+            )
+        };
+        assert_eq!(refused.0, first);
+        assert_ne!(opened, first, "the retry is under a new session");
+        assert_ne!(retried, refused.1, "and under a new request id");
+        assert_eq!(
+            s.wired.launcher.take_session_lines(),
+            [format!(
+                "scheduler: session {first} expired, opened {opened}"
+            )]
+        );
+
+        // A provider that refuses the new session too is asked no third time in the pass.
+        let mut s = OneIdleReplica::leasing(LONG_LEASE_MS);
+        s.dbl.2.lock().unwrap().expire = u32::MAX;
+        for _ in 0..10 {
+            let r = s.pass();
+            if !s.dbl.2.lock().unwrap().refused_expired.is_empty() {
+                assert!(r.released.is_empty(), "{r:?}");
+                break;
+            }
+        }
+        assert_eq!(s.dbl.2.lock().unwrap().refused_expired.len(), 2);
+        assert_eq!(s.held(), 1);
+    }
+
+    #[test]
+    fn a_session_rotation_keeps_the_controller_lease_and_epoch() {
+        let mut s = OneIdleReplica::leasing(LONG_LEASE_MS);
+        s.dbl.2.lock().unwrap().busy = 1;
+        let epoch = s.wired.scheduler.held_replicas().unwrap()[0].epoch;
+        let first = wire_config(native(), &s._dir.0).session;
+        s.clock.0.fetch_add(23 * HOUR_MS, Ordering::SeqCst);
+        let mut reports = Vec::new();
+        for _ in 0..40 {
+            reports.push(s.pass());
+            if s.held() == 1 {
+                let held = s.wired.scheduler.held_replicas().unwrap();
+                assert_eq!(held[0].epoch, epoch, "{held:?}");
+            } else {
+                break;
+            }
+        }
+        assert_ne!(s.dbl.2.lock().unwrap().asked_under[0], first, "rotated");
+        for r in &reports {
+            assert!(!r.standby && !r.fenced && r.lapsed.is_none(), "{r:?}");
+        }
+        assert_eq!(s.held(), 0);
+        // The next replica is reserved under the same epoch, and started under the new session.
+        s._f.stub.state.lock().unwrap().pending = 1;
+        let mut started = None;
+        for _ in 0..200 {
+            let r = s.pass();
+            assert!(!r.standby && !r.fenced && r.lapsed.is_none(), "{r:?}");
+            if !r.started.is_empty() {
+                started = Some(s.wired.scheduler.held_replicas().unwrap());
+                break;
+            }
+        }
+        let held = started.expect("a second replica starts");
+        assert_eq!(held[0].epoch, epoch, "{held:?}");
+    }
+
+    #[test]
+    fn an_operation_is_read_back_after_a_rotation_on_a_new_connection() {
+        let (mut s, provider) = OneIdleReplica::over_socket(true);
+        s.dbl.fail_stops(StopFault::StillRunning, 1);
+        s.pass_to_first_stop();
+        let (session, request) = {
+            let stops = s.dbl.2.lock().unwrap();
+            (
+                SessionId::parse(&stops.asked_under[0]).unwrap(),
+                RequestId::parse(&stops.asked[0]).unwrap(),
+            )
+        };
+        let before = provider.connections();
+        s.clock.0.fetch_add(23 * HOUR_MS, Ordering::SeqCst);
+        for _ in 0..10 {
+            s.pass();
+            if s.dbl.2.lock().unwrap().asked.len() > 1 {
+                break;
+            }
+        }
+        {
+            let stops = s.dbl.2.lock().unwrap();
+            assert_ne!(
+                stops.asked_under.last(),
+                stops.asked_under.first(),
+                "rotated"
+            );
+        }
+        assert!(provider.connections() > before, "the rotation dials again");
+        let op = s
+            .wired
+            .launcher
+            .backend()
+            .operation(&session, &request)
+            .unwrap();
+        assert_eq!(op.request, request);
+        assert!(matches!(op.state, OperationState::Pending), "{op:?}");
+    }
+
+    #[test]
+    fn the_scheduler_prints_the_line_of_a_session_the_provider_expired() {
+        let dir = tmp("melt-sched-session-line");
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        dbl.2.lock().unwrap().expire = 1;
+        stb.state.lock().unwrap().pending = 1;
+        let deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        let spec = scaled_spec(&dir.0, "    scale: {max: 1}\n");
+        let stop = AtomicBool::new(false);
+        let observe = |_: &str, _: &TickReport, _: &[OrphanFinding]| {};
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap()
+            });
+            let said = || {
+                deps.reported.lock().unwrap().iter().any(|l| {
+                    l.starts_with("scheduler: session ") && l.contains(" expired, opened ")
+                })
+            };
+            for _ in 0..4_000 {
+                if said() {
+                    break;
+                }
+                deps.clock.pass();
+            }
+            stop.store(true, Ordering::SeqCst);
+            run.join().unwrap();
+            assert!(said(), "{:?}", deps.reported.lock().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_stop_that_uses_its_full_grace_succeeds() {
+        let second = Duration::from_millis(25);
+        // Every other call is waited for 60 of these seconds, this stop its 100 s grace and 30 more.
+        let (mut s, provider) = OneIdleReplica::over_socket_timed(
+            true,
+            second,
+            |_| {},
+            |c| c.scale.drain_grace_ms = 100_000,
+        );
+        provider.delay_next("stop", second * 100);
+        let r = s.pass_to_first_stop();
+        assert_eq!(r.released, [ONE_REPLICA], "{r:?}");
+        assert_eq!(s.dbl.2.lock().unwrap().asked.len(), 1);
+    }
+
+    #[test]
+    fn a_slow_prepare_within_its_own_timeout_succeeds() {
+        let second = Duration::from_millis(25);
+        // Longer than the 60 of these seconds every other call gets, well within the 630 of a prepare.
+        let started = std::time::Instant::now();
+        let (s, _provider) = OneIdleReplica::over_socket_timed(
+            true,
+            second,
+            |p| p.delay_next("prepare", second * 100),
+            |_| {},
+        );
+        assert!(started.elapsed() >= second * 100, "the prepare was held");
+        assert_eq!(s.held(), 1);
+        assert_eq!(s.state(), ReplicaState::Running);
+    }
+
+    #[test]
+    fn a_silent_provider_ends_the_pass_with_an_unknown_answer() {
+        let (mut s, provider) =
+            OneIdleReplica::over_socket_timed(true, Duration::from_millis(25), |_| {}, |_| {});
+        s.dbl.fail_stops(StopFault::StillRunning, 1);
+        provider.fall_silent_at_the_next_stop();
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = s.pass_to_first_stop();
+            let _ = done.send((r, s.held()));
+        });
+        let (r, held) = returned
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the pass returns");
+        assert!(r.released.is_empty(), "{r:?}");
+        assert!(
+            r.observations
+                .iter()
+                .any(|o| o.contains("stop outcome unknown") && o.contains("no reply within")),
+            "{r:?}"
+        );
+        assert_eq!(held, 1);
+    }
+
+    #[test]
+    fn the_scheduler_waits_longer_than_the_server_may_for_each_call() {
+        let t = scheduler_read_timeouts(2_000, Duration::from_secs(1));
+        let s = Duration::from_secs;
+        assert_eq!(t.wait_for(None), s(60));
+        assert_eq!(t.wait_for(Some(&Mutation::Activate)), s(60));
+        assert_eq!(t.wait_for(Some(&Mutation::Prepare)), s(630));
+        assert_eq!(
+            t.wait_for(Some(&Mutation::Stop { grace_secs: 120 })),
+            s(150)
+        );
+        assert_eq!(
+            t.wait_for(Some(&Mutation::Stop { grace_secs: 9_000 })),
+            s(630)
+        );
+        let slow = scheduler_read_timeouts(90_500, s(1));
+        assert_eq!(slow.wait_for(None), s(121));
     }
 
     #[test]

@@ -3922,7 +3922,8 @@ impl Server {
             }
         }
         if grace_secs > 0 && pin.signal(libc::SIGTERM).is_ok() {
-            let deadline = std::time::Instant::now() + Duration::from_secs(grace_secs.min(600));
+            let deadline = std::time::Instant::now()
+                + Duration::from_secs(grace_secs.min(crate::backend::MAX_STOP_GRACE_SECS));
             while std::time::Instant::now() < deadline {
                 match pin.observed() {
                     Ok(None) => return Ok(ExitView::Signal(libc::SIGTERM)),
