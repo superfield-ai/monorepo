@@ -48,8 +48,10 @@
 //!     `fastenv-operator-native-deploy-token`, [`unenroll_controller`]). Every later call with its tokens
 //!     is refused `not-enrolled`. Another principal is untouched. Unenrolling twice is no error.
 //!   - `fastenv run-enrolled` ([`run_enrolled`]) holds a command before its first instruction, enrolls
-//!     its pid, writes the token file, and only then lets it run. A command such as `melt deploy`, which
-//!     reads its token at connect, never races its own enrollment.
+//!     its pid, puts the token in its one [`TokenDestination`], and only then lets it run. A command
+//!     such as `melt deploy`, which takes its token at connect, never races its own enrollment. The
+//!     destination is a token file, or a CCSD static secret, which writes no file (feature
+//!     `fastenv-deploy-token-from-ccsd`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -138,8 +140,8 @@ pub enum Defeat {
     RegisterThroughTheFile,
     /// `enroll-controller` drops the `tiers` the principal's record names from the token's grant.
     DropRecordedTiers,
-    /// `run_enrolled` releases the held command before it writes the token file. The token is written
-    /// only after the command exits, so the command never finds it.
+    /// `run_enrolled` releases the held command before it puts the token in its destination. The token
+    /// goes there only after the command exits, so the command never finds it.
     ReleaseBeforeWrite,
     /// A renewal of `run_enrolled` writes the new token into the live file, in two halves, instead of
     /// replacing the file in one rename.
@@ -1418,17 +1420,46 @@ fn resolve_program(name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{name}: not found on PATH"))
 }
 
+/// Where `run-enrolled` puts the token it is issued, the first one and each renewal. Exactly one.
+#[derive(Debug, Clone, Copy)]
+pub enum TokenDestination<'a> {
+    /// `--out FILE`: a file of this uid with mode 0600 ([`write_token_file`]).
+    File(&'a Path),
+    /// `--out-ccsd PATH --ccsd-socket SOCKET`: the CCSD static secret `path`, stored through the daemon
+    /// at `socket` for the uid that runs the command (`SecretStore`, ccsd ADR 0012). No file is written.
+    /// Each token is a new version of the same path.
+    Ccsd { socket: &'a Path, path: &'a str },
+}
+
+impl TokenDestination<'_> {
+    /// Put `token` there. The error names the destination and never the token.
+    fn put(&self, token: &socket_grant::Token) -> Result<(), String> {
+        match self {
+            TokenDestination::File(file) => {
+                write_token_file(file, token).map_err(|e| format!("{}: {e}", file.display()))
+            }
+            TokenDestination::Ccsd { socket, path } => crate::ccsd_store::secret_store(
+                socket,
+                daemon_uid(),
+                path,
+                token.expose().as_bytes(),
+            )
+            .map(|_| ()),
+        }
+    }
+}
+
 /// Run `argv` as the recorded controller `principal` (feature `fastenv-operator-native-deploy-token`).
 /// The command is forked and held before its first instruction. Its pid is enrolled through the operator
-/// socket at `socket`, the token is written to `out` with mode 0600, `announce` is told the token ID and
-/// expiry, and only then is the command released. A refused enrollment, or a token file that cannot be
-/// written, ends the command before it runs and comes back as the reason. Otherwise the command's exit
-/// code comes back. The token is never put in the command's arguments or environment.
+/// socket at `socket`, the token is put in `to`, `announce` is told the token ID and expiry, and only
+/// then is the command released. A refused enrollment, a token file that cannot be written, or a store
+/// CCSD refuses, ends the command before it runs and comes back as the reason. Otherwise the command's
+/// exit code comes back. The token is never put in the command's arguments or environment.
 pub fn run_enrolled(
     socket: &Path,
     principal: &str,
     ttl_secs: Option<u64>,
-    out: &Path,
+    to: &TokenDestination<'_>,
     argv: &[String],
     announce: impl FnOnce(&IssuedToken),
 ) -> Result<i32, String> {
@@ -1438,7 +1469,7 @@ pub fn run_enrolled(
             socket,
             principal,
             ttl_secs,
-            out,
+            to,
             argv,
             announce,
             Defeat::None,
@@ -1446,7 +1477,7 @@ pub fn run_enrolled(
     }
     #[cfg(not(debug_assertions))]
     {
-        run_enrolled_impl(socket, principal, ttl_secs, out, argv, announce, None)
+        run_enrolled_impl(socket, principal, ttl_secs, to, argv, announce, None)
     }
 }
 
@@ -1455,13 +1486,14 @@ pub type Renewed<'a> = &'a mut dyn FnMut(Result<&IssuedToken, &str>);
 
 /// [`run_enrolled`] that keeps the command's token fresh while it runs (`--renew`). When two thirds of
 /// the lifetime has passed, it asks the operator socket for a new token for the same principal and pid
-/// ([`request_renew`]) and replaces `out` in one rename. A renewal that fails is told to `renewed`,
-/// tried again one interval later, and leaves the command running. Renewal ends when the command exits.
+/// ([`request_renew`]) and puts it in `to`: a token file is replaced in one rename, and a CCSD path gets
+/// a new version. A renewal that fails, a refused store included, is told to `renewed`, tried again one
+/// interval later, and leaves the command running. Renewal ends when the command exits.
 pub fn run_enrolled_renewing(
     socket: &Path,
     principal: &str,
     ttl_secs: Option<u64>,
-    out: &Path,
+    to: &TokenDestination<'_>,
     argv: &[String],
     announce: impl FnOnce(&IssuedToken),
     renewed: Renewed<'_>,
@@ -1470,7 +1502,7 @@ pub fn run_enrolled_renewing(
         socket,
         principal,
         ttl_secs,
-        out,
+        to,
         argv,
         announce,
         Some(renewed),
@@ -1486,7 +1518,7 @@ pub fn run_enrolled_renewing_with_defeat(
     socket: &Path,
     principal: &str,
     ttl_secs: Option<u64>,
-    out: &Path,
+    to: &TokenDestination<'_>,
     argv: &[String],
     announce: impl FnOnce(&IssuedToken),
     renewed: Renewed<'_>,
@@ -1496,7 +1528,7 @@ pub fn run_enrolled_renewing_with_defeat(
         socket,
         principal,
         ttl_secs,
-        out,
+        to,
         argv,
         announce,
         Some(renewed),
@@ -1510,13 +1542,13 @@ pub fn run_enrolled_with_defeat(
     socket: &Path,
     principal: &str,
     ttl_secs: Option<u64>,
-    out: &Path,
+    to: &TokenDestination<'_>,
     argv: &[String],
     announce: impl FnOnce(&IssuedToken),
     defeat: Defeat,
 ) -> Result<i32, String> {
     run_enrolled_impl(
-        socket, principal, ttl_secs, out, argv, announce, None, defeat,
+        socket, principal, ttl_secs, to, argv, announce, None, defeat,
     )
 }
 
@@ -1525,7 +1557,7 @@ fn run_enrolled_impl(
     socket: &Path,
     principal: &str,
     ttl_secs: Option<u64>,
-    out: &Path,
+    to: &TokenDestination<'_>,
     argv: &[String],
     announce: impl FnOnce(&IssuedToken),
     renewed: Option<Renewed<'_>>,
@@ -1607,13 +1639,13 @@ fn run_enrolled_impl(
     if defeat == Defeat::ReleaseBeforeWrite {
         release(hold_w)?;
         let code = wait();
-        write_token_file(out, &t.token).map_err(|e| format!("{}: {e}", out.display()))?;
+        to.put(&t.token)?;
         announce(&t);
         return Ok(code);
     }
-    if let Err(e) = write_token_file(out, &t.token) {
+    if let Err(why) = to.put(&t.token) {
         end_unrun(hold_w);
-        return Err(format!("{}: {e}", out.display()));
+        return Err(why);
     }
     announce(&t);
     release(hold_w)?;
@@ -1639,16 +1671,16 @@ fn run_enrolled_impl(
         if unix_ms() >= due_ms {
             let fresh = request_renew(socket, principal, pid as u32, ttl_secs).and_then(|t| {
                 #[cfg(debug_assertions)]
-                let written = if defeat == Defeat::WriteInPlace {
-                    write_token_in_place(out, &t.token)
-                } else {
-                    write_token_file(out, &t.token)
+                let put = match to {
+                    TokenDestination::File(file) if defeat == Defeat::WriteInPlace => {
+                        write_token_in_place(file, &t.token)
+                            .map_err(|e| format!("{}: {e}", file.display()))
+                    }
+                    _ => to.put(&t.token),
                 };
                 #[cfg(not(debug_assertions))]
-                let written = write_token_file(out, &t.token);
-                written
-                    .map(|()| t)
-                    .map_err(|e| format!("{}: {e}", out.display()))
+                let put = to.put(&t.token);
+                put.map(|()| t)
             });
             match &fresh {
                 Ok(t) => {
