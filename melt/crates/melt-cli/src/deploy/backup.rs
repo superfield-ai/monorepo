@@ -286,7 +286,7 @@ pub(crate) struct CliDefeat {
 }
 
 /// `melt deploy backup <spec.yaml>`: one backup now. Exit 0 when it was taken, 1 when it failed (recorded), and an
-/// `Err` (exit 2) when it was refused before anything ran.
+/// `Err` or exit 2 when it was refused before anything ran, as while a `melt deploy stop` runs.
 pub(super) fn cli(spec: &Spec) -> Result<Report, String> {
     cli_with(spec, CliDefeat::default())
 }
@@ -295,6 +295,10 @@ pub(crate) fn cli_with(spec: &Spec, defeat: CliDefeat) -> Result<Report, String>
     if spec.snapshot.is_none() {
         return Err("this spec has no snapshot section, so it names no database to back up".into());
     }
+    super::unless_stopping(spec, "melt deploy backup", || cli_held(spec, defeat))
+}
+
+fn cli_held(spec: &Spec, defeat: CliDefeat) -> Result<Report, String> {
     if spec.provider.is_some() {
         if defeat.refuse_native {
             return Err(

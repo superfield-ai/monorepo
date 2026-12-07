@@ -1658,6 +1658,32 @@ fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A `melt` command this test stopped on purpose. It is ended when the test ends, even when an assertion failed first:
+/// a stopped holder of the deploy lock would otherwise make the `melt deploy stop` of the host's cleanup wait for it
+/// forever.
+struct Hung(Child);
+
+impl std::ops::Deref for Hung {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Hung {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        // SIGKILL ends a stopped process. A holder that already ended is only reaped.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The step says `evidence`, in code marks, and `output` holds it.
 fn evidence(step: &Step, quoted: &str, output: &str, printed: &str) {
     let marked = format!("`{quoted}`");
@@ -1692,14 +1718,21 @@ fn end_hung_holder(sh: &mut Shell, hung: &[Step], lock: &str, holder: &mut Child
         .collect();
     assert_eq!(writers, [pid], "{seen:?}");
     sh.set("HOLDER_PID", writers[0]);
-    let looked = sh.run(&hung[1].commands[0]);
-    let row: Vec<&str> = looked
-        .lines()
-        .nth(1)
-        .expect(&looked)
-        .split_whitespace()
-        .collect();
-    assert!(row[1].starts_with('T'), "not stopped: {looked}");
+    // A process told to stop is still in state `D` while it finishes a disk call, so ask again until it shows `T`.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut looked = sh.run(&hung[1].commands[0]);
+    let state = |looked: &str| {
+        looked
+            .lines()
+            .nth(1)
+            .and_then(|l| l.split_whitespace().nth(1).map(str::to_owned))
+            .unwrap_or_default()
+    };
+    while !state(&looked).starts_with('T') && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        looked = sh.run(&hung[1].commands[0]);
+    }
+    assert!(state(&looked).starts_with('T'), "not stopped: {looked}");
     assert!(looked.contains(named), "no {named:?}: {looked}");
     assert!(hung[2].text.contains("after 15 seconds"));
     sh.run(&hung[2].commands[0]);
@@ -1717,17 +1750,18 @@ fn end_hung_holder(sh: &mut Shell, hung: &[Step], lock: &str, holder: &mut Child
 
 /// Runs `command` while the deploy's process `slow` is stopped, so that `command` waits for it to end with the deploy
 /// lock held, and stops `command` there: a holder that hangs.
-fn hang(sh: &Shell, first_step: &str, lock: &str, command: &str, slow: i32) -> Child {
+fn hang(sh: &Shell, first_step: &str, lock: &str, command: &str, slow: i32) -> Hung {
     assert!(running(slow), "pid {slow} of this deploy does not run");
     // SAFETY: a signal to a process this test's deploy started.
     unsafe { libc::kill(slow, libc::SIGSTOP) };
-    let child = sh
-        .command(&format!("exec {command}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let child = Hung(
+        sh.command(&format!("exec {command}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let pid = child.id() as i32;
     wait_until("took the deploy lock", 60, || {
         lock_rows(sh, first_step, lock).contains(&(pid, "WRITE".into()))
@@ -1921,17 +1955,19 @@ fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
         wait_until("killed a process of the deploy", 10, || !running(pid));
     }
     let go = h.dir.join("resume.go");
-    let mut resume = Command::new(bin.join("melt"))
-        .args(["deploy", "resume"])
-        .arg(&spec_file)
-        .env_clear()
-        .envs(&sh.0)
-        .env("MELT_TEST_PG_RESUME_PAUSE", &go)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut resume = Hung(
+        Command::new(bin.join("melt"))
+            .args(["deploy", "resume"])
+            .arg(&spec_file)
+            .env_clear()
+            .envs(&sh.0)
+            .env("MELT_TEST_PG_RESUME_PAUSE", &go)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     wait_until("paused the resume", 30, || {
         go.with_extension("paused").exists()
     });

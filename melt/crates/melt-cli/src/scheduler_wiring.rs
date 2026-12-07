@@ -518,8 +518,19 @@ pub trait ScaleDeps: Sync {
 /// How many times in one renewal interval [`run_scaled`] asks [`ScaleDeps::token_refusal`].
 const TOKEN_ASKS_PER_INTERVAL: u32 = 4;
 
-/// Ask `deps` about the job token while any loop runs. On a refusal, asked twice so a token renewed between the read
-/// and the answer is not taken as refused, record the reason and stop every loop. A loop still running two asks later
+/// Why the run ends when the provider refuses the job token. It is asked twice, so a token renewed between the read
+/// and the answer is not taken as refused.
+fn token_refused(deps: &dyn ScaleDeps) -> Option<String> {
+    deps.token_refusal()
+        .and_then(|_| deps.token_refusal())
+        .map(|why| {
+            format!(
+                "the job token was refused ({why}) and its source holds no other, so its renewal failed. Run the scheduler under fastenv run-enrolled --renew, then start it again"
+            )
+        })
+}
+
+/// Ask `deps` about the job token while any loop runs. On a refusal ([`token_refused`]), record the reason and stop every loop. A loop still running two asks later
 /// is abandoned ([`ScaleDeps::abandon`]), so the process ends within the renewal interval whatever a pass waits on.
 fn watch_token(
     deps: &dyn ScaleDeps,
@@ -531,10 +542,7 @@ fn watch_token(
     let mut next = std::time::Instant::now();
     while loops.load(Ordering::SeqCst) > 0 {
         if std::time::Instant::now() >= next {
-            if let Some(why) = deps.token_refusal().and_then(|_| deps.token_refusal()) {
-                let why = format!(
-                    "the job token was refused ({why}) and its source holds no other, so its renewal failed. Run the scheduler under fastenv run-enrolled --renew, then start it again"
-                );
+            if let Some(why) = token_refused(deps) {
                 *refused.lock().unwrap_or_else(|p| p.into_inner()) = Some(why.clone());
                 stop.store(true, Ordering::SeqCst);
                 let until = std::time::Instant::now() + every * (TOKEN_ASKS_PER_INTERVAL / 2);
@@ -688,7 +696,8 @@ pub fn retire(
     }
 }
 
-/// Wire every scaled service, then run one loop per service until `stop`. Every service is wired before any loop
+/// Wire every scaled service, then run one loop per service until `stop`. A job token the provider refuses ends the
+/// call before a service is set up. Every service is wired before any loop
 /// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_replicas` set when a
 /// loop stops, its replicas are drained, stopped and released before the call returns ([`retire`]), and a replica
 /// that could not be is the error. Without it they are left as they are, for a successor to adopt.
@@ -706,6 +715,10 @@ pub fn run_scaled(
         let bound = deps.stop_bound(&cfg.scale);
         let ask = Duration::from_millis(cfg.scale.renew_every_ms) / TOKEN_ASKS_PER_INTERVAL;
         every = every.min(ask);
+        // Asked before each service is set up: a refused token ends the run with nothing of the service opened.
+        if let Some(why) = token_refused(deps) {
+            return Err(format!("the scheduler stopped: {why}. No loop was started"));
+        }
         let authority = deps.authority(&cfg)?;
         let credentials = deps
             .credentials(&cfg)
@@ -4253,6 +4266,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// A provider that refuses the job token, and a count of every part of a service asked for.
+    #[derive(Default)]
+    struct RefusedToken {
+        set_up: AtomicUsize,
+    }
+
+    impl RefusedToken {
+        fn asked<T>(&self) -> Result<T, String> {
+            self.set_up.fetch_add(1, Ordering::SeqCst);
+            Err("a service was being set up".into())
+        }
+    }
+
+    impl ScaleDeps for RefusedToken {
+        fn token_refusal(&self) -> Option<String> {
+            Some("grant-revoked".into())
+        }
+        fn authority(&self, _: &WireConfig) -> Result<Arc<Reservations>, String> {
+            self.asked()
+        }
+        fn backend(&self) -> Arc<dyn Backend> {
+            self.set_up.fetch_add(1, Ordering::SeqCst);
+            Arc::new(Dbl::default())
+        }
+        fn queue(&self) -> Result<QuicControllerClient, String> {
+            self.asked()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.set_up.fetch_add(1, Ordering::SeqCst);
+            Arc::new(fastenv::journal::SystemClock)
+        }
+        fn credentials(
+            &self,
+            _: &WireConfig,
+        ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String> {
+            self.asked()
+        }
+    }
+
+    #[test]
+    fn a_scheduler_with_a_refused_token_exits_before_any_service_is_set_up() {
+        let root = std::env::temp_dir().join(format!("melt-refused-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let spec = scaled_spec(&root, "    scale: {min: 1, max: 1}\n");
+        let deps = RefusedToken::default();
+        let r =
+            scheduler_with(&spec, begin_run(&spec).unwrap(), &deps, &|_, _, _| {}, fast).unwrap();
+        let out = r.lines.join("\n");
+        assert_eq!(r.code, 1, "{out}");
+        assert!(
+            out.contains("the scheduler stopped: the job token was refused (grant-revoked)")
+                && out.contains("No loop was started"),
+            "{out}"
+        );
+        assert_eq!(deps.set_up.load(Ordering::SeqCst), 0, "{out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A native spec with one scaled service, `render`, whose service fields end with `scale`. Unless `scale`
     /// names its own, the service's lease volume is `render-lease` over `<root>/lease`, mounted at
     /// `/run/melt-lease`.
@@ -6223,7 +6295,14 @@ pub(crate) mod tests {
             Arc::clone(&done),
         );
         let report = d.join("report.txt");
+        // The child's own output goes to a file: an abandoned pass ends the process before it writes a report.
+        let printed = d.join("printed.txt");
         let argv: Vec<String> = vec![
+            "sh".into(),
+            "-c".into(),
+            "out=$1; shift; exec \"$@\" >\"$out\" 2>&1".into(),
+            "sh".into(),
+            printed.display().to_string(),
             "env".into(),
             format!("{SCHEDULER_CHILD}={}", r.spec_path.display()),
             format!("{SCHEDULER_CHILD_REPORT}={}", report.display()),
@@ -6303,6 +6382,15 @@ pub(crate) mod tests {
         assert_eq!(dbl.running().len(), 2, "the replicas are left");
         // An abandoned pass ends the process before the child writes its report.
         if over == Over::RevokedMidPass {
+            let out = std::fs::read_to_string(printed).expect("the scheduler printed");
+            assert!(
+                out.contains(&format!(
+                    "error: the scheduler stopped: the job token was refused ({reason})"
+                )) && out.contains(
+                    "A pass is still waiting, so the process ends now and its replicas are left as they are"
+                ),
+                "{out}"
+            );
             return;
         }
         let out = std::fs::read_to_string(report).expect("the scheduler reported");
