@@ -1,4 +1,4 @@
-//! `melt runbook step|gate|attest|status`. A step's command line carries only the step id, so the rest of the
+//! `melt runbook step|gate|attest|proof|status`. A step's command line carries only the step id, so the rest of the
 //! context comes from settings the node is deployed with. A missing or bad setting is an error, never a default.
 //!
 //! Runbook state lives in Postgres when `MELT_RUNBOOK_DB_HOST` is set: receipts and attestations in
@@ -358,12 +358,124 @@ pub fn execute(
                 }
             }
         }
+        ("proof", Some(id)) => {
+            let as_name = args
+                .iter()
+                .position(|a| a == "--as")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str);
+            let stdin = std::io::stdin();
+            proof(
+                &settings,
+                &flow,
+                id,
+                as_name,
+                operator.human,
+                &mut stdin.lock(),
+            )
+        }
         ("status", None) => status(&settings, &flow, kms),
         _ => Err(
-            "usage: melt runbook step|gate|attest <step-id> [--note <text>] | melt runbook status"
+            "usage: melt runbook step|gate|attest <step-id> [--note <text>] | melt runbook proof <step-id> --as <name> | melt runbook status"
                 .into(),
         ),
     }
+}
+
+/// How long a proof from `melt runbook proof` lives, in seconds. Both the token and the approval expire then.
+const PROOF_LIFETIME_SECS: u64 = 600;
+
+/// `melt runbook proof <step-id> --as <name>`: the signed operator proof `attest` needs for one gate, for the
+/// non-prod environments. The authority is the runner's key file, which already derives the signing key. The name is
+/// declared, never verified. The terminal check and the typed step id guard against accidents and prove no identity
+/// (design: `melt/docs/design/runbooks.md`, Attestation). Every refusal is an `Err`, so nothing reaches standard output.
+/// `human` is whether standard input is a terminal.
+fn proof(
+    s: &Settings,
+    flow: &Flow,
+    id: &str,
+    as_name: Option<&str>,
+    human: bool,
+    typed: &mut dyn std::io::BufRead,
+) -> Result<i32, String> {
+    let name = as_name
+        .filter(|n| !n.trim().is_empty())
+        .ok_or("proof needs --as <name>, a non-blank name")?;
+    if name.len() > 256 || name.chars().any(char::is_control) {
+        return Err("--as must be at most 256 bytes with no control characters".into());
+    }
+    if s.env == Env::Prod {
+        return Err("no proof is made for prod: production needs another issuer".into());
+    }
+    let step = flow
+        .steps
+        .iter()
+        .find(|st| st.id == id)
+        .ok_or_else(|| format!("{id} is not a step of this runbook"))?;
+    if step.env.get("MELT_STEP_KIND").and_then(|k| Kind::parse(k)) != Some(Kind::Gate) {
+        return Err(format!("{id} is not a gate"));
+    }
+    let gate_env = step
+        .runs_on
+        .iter()
+        .find_map(|l| l.strip_prefix("env:"))
+        .and_then(Env::parse);
+    if gate_env == Some(Env::Prod) {
+        return Err("no proof is made for a prod gate".into());
+    }
+    if gate_env != Some(s.env) {
+        return Err(format!(
+            "this is a {} node and the gate belongs to {}",
+            s.env.name(),
+            gate_env.map(Env::name).unwrap_or("?")
+        ));
+    }
+    if step.runs_on.iter().any(|l| l == "role:cutover") {
+        return Err("no proof is made for a gate that runs on role:cutover".into());
+    }
+    if !human {
+        return Err("proof needs a person at a terminal: standard input is not a terminal".into());
+    }
+    let authority = melt_runbook::auth::OperatorAuthority::from_keyfile(&s.keyfile)?;
+    let now = (system_clock())();
+    let expires = now + PROOF_LIFETIME_SECS;
+    eprintln!("runbook:  {}", flow.name);
+    eprintln!("digest:   {}", s.digest);
+    eprintln!("step:     {id}");
+    eprintln!("env:      {}", s.env.name());
+    eprintln!("approver: {name} (declared, not verified)");
+    eprintln!("expires:  {expires} (unix seconds, {PROOF_LIFETIME_SECS} seconds from now)");
+    eprint!("type the step id to make the proof: ");
+    let mut line = String::new();
+    typed
+        .read_line(&mut line)
+        .map_err(|e| format!("reading the step id: {e}"))?;
+    if line.trim_end_matches(['\n', '\r']) != id {
+        return Err("the typed text is not the step id: no proof made".into());
+    }
+    let proof = authority
+        .issue_approval(&melt_runbook::auth::ApprovalIssueRequest {
+            approval_id: melt_cred::policy::random_password()?,
+            sub: name.to_string(),
+            kind: melt_auth::token::TokenKind::User,
+            scopes: vec![],
+            iat: now,
+            token_exp: expires,
+            approval_exp: expires,
+            target: melt_runbook::auth::ApprovalTarget {
+                action: "attest".into(),
+                runbook: flow.name.clone(),
+                digest: s.digest.clone(),
+                step: id.to_string(),
+                env: s.env.name().to_string(),
+            },
+            task_id: None,
+            on_behalf_of: None,
+            twin: None,
+        })
+        .map_err(|e| format!("issuing the proof: {e:?}"))?;
+    println!("{proof}");
+    Ok(0)
 }
 
 /// One line per step of this runbook: passed, attested, expired, or waiting. Exit 0 when the runbook's last step is done.

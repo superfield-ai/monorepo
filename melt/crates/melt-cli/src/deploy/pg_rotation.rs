@@ -1014,7 +1014,7 @@ pub(crate) fn status(spec: &Spec) -> Vec<String> {
 
 /// `melt deploy resume`: melt's startup path after a host restart. Starts the session supervisor of each declaration
 /// again from the deploy state, and the supervisor starts the broker. Nothing is provisioned or deployed. The code
-/// is 1 when a supervisor could not be started. `disabled` is the defeat run's switch, [`NO_RESUME`].
+/// is 1 when a supervisor could not be started, and 2 while a `melt deploy stop` runs. `disabled` is the defeat run's switch, [`NO_RESUME`].
 pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
     if disabled {
         return (
@@ -1030,10 +1030,14 @@ pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
             vec!["the spec declares no pg_rotation, so nothing was resumed".into()],
         );
     }
-    let _lock = match lock_state(spec) {
-        Ok(l) => l,
-        Err(e) => return (1, vec![format!("error: {e}")]),
-    };
+    match super::unless_stopping(spec, "melt deploy resume", || resume_held(spec)) {
+        Ok(r) => (r.code, r.lines),
+        Err(e) => (1, vec![format!("error: {e}")]),
+    }
+}
+
+fn resume_held(spec: &Spec) -> Result<super::Report, String> {
+    let _lock = lock_state(spec)?;
     let mut code = 0;
     let mut lines = Vec::new();
     for d in &spec.pg_rotation {
@@ -1045,7 +1049,7 @@ pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
             }
         }
     }
-    (code, lines)
+    Ok(super::Report { code, lines })
 }
 
 /// `melt deploy stop`: end each broker this deploy started, found by its pid file and checked by its command line,

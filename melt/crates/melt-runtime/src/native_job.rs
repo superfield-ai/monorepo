@@ -826,7 +826,10 @@ impl NativeJobs {
                         return Err(JobError::Unknown("still pending at the deadline".into()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
-                    op = self.read(|b| b.operation(&self.session, &env.request))?;
+                    // The request was written, so a read that fails leaves its outcome unknown.
+                    op = self
+                        .read(|b| b.operation(&self.session, &env.request))
+                        .map_err(|e| JobError::Unknown(e.to_string()))?;
                 }
             }
         }
@@ -1005,6 +1008,54 @@ impl NativeJobs {
         let inc = fastenv::backend::IncarnationId::parse(incarnation)
             .map_err(|e| JobError::Failed(e.to_string()))?;
         self.remove_wire(id, &inc)
+    }
+
+    /// Remove a job the provider holds with its `create` and no incarnation: the client died between `create` and
+    /// `prepare`. Nothing of it ran, and its name refuses a second `create`. The wire removes only an incarnation,
+    /// so this makes one with `prepare`, which holds the process at its barrier before any image code, then stops
+    /// and removes that exact incarnation. A `prepare` that fails leaves a failed incarnation, which is removed too.
+    /// `Ok(false)` when the provider holds no such job. `held` is told each incarnation the `prepare` made, as soon
+    /// as the provider names it, so a caller whose stop or remove then fails still knows the process it holds. An
+    /// [`JobError::Unknown`] with `held` never called means the `prepare` may have made one nobody was told of.
+    pub fn remove_unprepared(
+        &self,
+        id: &str,
+        held: &mut dyn FnMut(&str),
+    ) -> Result<bool, JobError> {
+        let Some(v) = self.view_of(id)? else {
+            return Ok(false);
+        };
+        if v.incarnation.is_some() || v.lifecycle != Lifecycle::Created {
+            return Ok(false);
+        }
+        let prepare = self.envelope(
+            id,
+            "prepare-leftover",
+            v.generation,
+            None,
+            Mutation::Prepare,
+        )?;
+        let inc = match self.send(&prepare) {
+            Ok(result) => incarnation_of(&result)?,
+            Err(e) => {
+                // A view that cannot be read never replaces the `prepare`'s own error.
+                let failed = self
+                    .view_of(id)
+                    .ok()
+                    .flatten()
+                    .filter(|v| v.lifecycle == Lifecycle::Failed)
+                    .and_then(|v| v.incarnation);
+                let Some(inc) = failed else {
+                    return Err(e);
+                };
+                self.remove_wire(id, &inc)?;
+                return Ok(true);
+            }
+        };
+        held(&inc.to_string());
+        self.stop_wire(id, &inc.to_string(), 0)?;
+        self.remove_wire(id, &inc)?;
+        Ok(true)
     }
 
     fn wire_spec(&self, job: &JobSpec) -> ServiceSpec {
