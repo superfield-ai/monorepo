@@ -598,7 +598,7 @@ pub fn event_lines(service: &str, r: &TickReport) -> Vec<String> {
             out.push(format!("{service}: {what} {id}"));
         }
     }
-    for why in &r.stop_failing {
+    for why in r.not_ready.iter().chain(&r.stop_failing) {
         out.push(format!("{service}: {why}"));
     }
     for (id, claims) in &r.forced {
@@ -1089,21 +1089,38 @@ impl SeenIncarnations {
 /// The process binding the provider supplies: the root pid its snapshot reports for the incarnation (fastenv
 /// capability `incarnation-root-pid`). The scope comes from what the provider reported before. The pid is read on
 /// every call, never kept, and only a view that names this exact incarnation counts. A provider that reports no
-/// pid (it is not running, or the observation no longer matches) gives `None`, so the peer is refused.
+/// pid (it is not running, or the observation no longer matches) gives `None`, so the peer is refused. A snapshot
+/// the provider refuses, such as under an expired job token, is returned with its codes, so the peer is told them.
 pub struct ProviderProcessBinding {
     pub backend: Arc<dyn Backend>,
     pub seen: Arc<SeenIncarnations>,
 }
 
 impl crate::replica_credentials::ReplicaProcessBinding for ProviderProcessBinding {
-    fn root_pid(&self, incarnation: &str) -> Option<u32> {
-        let scope = self.seen.scope_of(incarnation)?;
-        let snap = self.backend.snapshot(&scope).ok()?;
-        snap.services
+    fn root_pid(
+        &self,
+        incarnation: &str,
+    ) -> Result<Option<u32>, crate::replica_credentials::ProviderRefusal> {
+        let Some(scope) = self.seen.scope_of(incarnation) else {
+            return Ok(None);
+        };
+        let snap = match self.backend.snapshot(&scope) {
+            Ok(snap) => snap,
+            Err(fastenv::backend::BackendError::Refused(r)) => {
+                return Err(crate::replica_credentials::ProviderRefusal {
+                    field: r.field,
+                    reason: r.reason,
+                })
+            }
+            // No refusal, so nothing to name: the peer is refused as for a pid the provider does not report.
+            Err(_) => return Ok(None),
+        };
+        Ok(snap
+            .services
             .iter()
             .filter(|v| v.scope == scope)
             .find(|v| v.incarnation.as_ref().map(|i| i.as_str()) == Some(incarnation))
-            .and_then(|v| v.root_pid)
+            .and_then(|v| v.root_pid))
     }
 }
 
@@ -2851,6 +2868,9 @@ pub(crate) mod tests {
         delay: Option<(&'static str, Duration)>,
         /// How many connections were accepted.
         connections: u32,
+        /// The token has expired: every line, a new connection's first one included, is refused as the server's
+        /// token gate refuses it, and a connection is closed after its third refusal.
+        expired: bool,
     }
 
     /// The double behind a unix socket, one line asked and one answered, as the real server frames it. The client
@@ -2889,6 +2909,9 @@ pub(crate) mod tests {
         fn connections(&self) -> u32 {
             self.0.lock().unwrap().connections
         }
+        fn expire_the_token(&self) {
+            self.0.lock().unwrap().expired = true;
+        }
     }
 
     /// One connection, until it ends. Returning closes it.
@@ -2899,8 +2922,20 @@ pub(crate) mod tests {
     ) {
         use std::io::{BufRead as _, Write as _};
         let mut out = stream.try_clone().unwrap();
+        let mut refusals = 0;
         for line in std::io::BufReader::new(stream).lines() {
             let Ok(line) = line else { return };
+            if state.lock().unwrap().expired {
+                let reply =
+                    json!({"ok": false, "error": {"kind": "refused", "message": "grant-expired"}});
+                refusals += 1;
+                if writeln!(out, "{reply}").is_err()
+                    || refusals >= fastenv::socket_grant::REFUSALS_BEFORE_CLOSE
+                {
+                    return;
+                }
+                continue;
+            }
             {
                 let mut s = state.lock().unwrap();
                 if s.away || std::mem::take(&mut s.hang_up) {
@@ -3050,6 +3085,55 @@ pub(crate) mod tests {
         provider.hang_up_on_the_next_request();
         let seen = s.wired.launcher.liveness(&s.incarnation);
         assert!(matches!(seen, Observed::Known(true)), "{seen:?}");
+    }
+
+    /// Feature `melt-worker-credential-refusal-reason-and-ready-wait`. The server closes a connection after its
+    /// third refusal and refuses the dial that follows. The process check behind a replica's lease socket, over the
+    /// scheduler's own redialing wire client, still names `grant-expired` on every call after that. Defeat run:
+    /// with `RereadBackend::snapshot` answering `NotSent` for a refused redial, the fourth call names nothing.
+    #[test]
+    fn the_process_check_names_the_expired_token_after_the_server_has_closed_the_connection() {
+        use crate::replica_credentials::{ProviderRefusal, ReplicaProcessBinding};
+        let dir = tmp("mse");
+        let (socket, token_file) = (dir.0.join("s"), dir.0.join("token"));
+        let provider = SocketProvider::serve(&socket, Dbl::default());
+        std::fs::write(&token_file, "token").unwrap();
+        let mut spec = scaled_spec(&dir.0, "    scale: {max: 2}\n");
+        let c = spec.fastenv.as_mut().expect("a native spec");
+        c.socket = socket;
+        c.token = melt_runtime::fastenv_token::TokenSource::File(token_file);
+        let keys = QueueKeys::take(queue_api(&spec).unwrap()).unwrap();
+        let deps = production_deps(&spec, keys).unwrap();
+        let inc = "22222222-0000-4000-8000-000000000001";
+        deps.backend.seen.note(
+            inc,
+            &Scope {
+                deployment_id: DeploymentId::parse("shop").unwrap(),
+                service_id: ServiceId::parse("render-r1").unwrap(),
+            },
+        );
+        let binding = ProviderProcessBinding {
+            backend: Arc::clone(&deps.backend.inner),
+            seen: Arc::clone(&deps.backend.seen),
+        };
+        assert_eq!(
+            binding.root_pid(inc),
+            Ok(None),
+            "a live token is not refused"
+        );
+        let before = provider.connections();
+        provider.expire_the_token();
+        for call in 1..=8 {
+            assert_eq!(
+                binding.root_pid(inc),
+                Err(ProviderRefusal {
+                    field: "request".into(),
+                    reason: "grant-expired".into()
+                }),
+                "call {call}"
+            );
+        }
+        assert!(provider.connections() > before, "the connection was closed");
     }
 
     // ---- the provider session and the reply timeouts (feature melt-scheduler-session-renewal-and-socket-timeout)
@@ -3736,6 +3820,96 @@ pub(crate) mod tests {
         assert_eq!(s.dbl.2.lock().unwrap().answered.len(), 2);
     }
 
+    // ---- the readiness wait (feature melt-worker-credential-refusal-reason-and-ready-wait) -----------------
+
+    /// One replica of a deploy file's scaled service, wired from the file with no budget changed, over the provider
+    /// double and the stub queue API. Its worker reports ready only 5 s after the scheduler reserved it, in the
+    /// scheduler's own time, which here moves only by pass steps. Returns every event line of those passes and of
+    /// the pass that sees the worker report, and the replicas that pass marked ready.
+    fn worker_that_starts_in_5_s(scale: &str) -> (Vec<String>, Vec<String>) {
+        const START_MS: u64 = 5_000;
+        let dir = tmp("melt-sched-ready-wait");
+        let spec = scaled_spec(&dir.0, scale);
+        let config = crate::native_deploy::wire_configs(&spec)
+            .map_err(|r| r.join("\n"))
+            .unwrap()
+            .remove(0);
+        let dbl = Dbl::default();
+        let clock = StepClock::new();
+        let f = fixture();
+        let client = QuicControllerClient::connect(
+            f.stub.server.local_addr(),
+            "localhost",
+            &f.client_id,
+            &f._pki.trust(),
+            "tenant_a",
+        )
+        .unwrap();
+        let auth = authority(&dir.0, &dbl, Arc::clone(&clock) as Arc<dyn Clock>);
+        let mut wired = wire(
+            config,
+            auth,
+            Arc::new(dbl.clone()),
+            client,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            None,
+        )
+        .unwrap();
+        f.stub.state.lock().unwrap().pending = 1;
+        let first = wired.scheduler.tick();
+        assert_eq!(first.started.len(), 1, "{first:?}");
+        let (replica, incarnation) = dbl.running().remove(0);
+        let mut lines = event_lines("render", &first);
+        for _ in 0..START_MS / StepClock::STEP_MS {
+            clock.pass();
+            lines.extend(event_lines("render", &wired.scheduler.tick()));
+        }
+        f.stub.state.lock().unwrap().workers = vec![worker_row(
+            &replica,
+            incarnation.as_str(),
+            "accepting",
+            Some(0),
+        )];
+        clock.pass();
+        let last = wired.scheduler.tick();
+        lines.extend(event_lines("render", &last));
+        (lines, last.ready)
+    }
+
+    #[test]
+    fn a_worker_that_takes_5_s_to_start_is_not_failed_under_the_default_settings() {
+        let (lines, ready) = worker_that_starts_in_5_s("    scale: {min: 0, max: 1}\n");
+        assert_eq!(ready.len(), 1, "{lines:?}");
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("failed") || l.contains("stopp") || l.contains("not ready")),
+            "{lines:?}"
+        );
+    }
+
+    /// Defeat run of the test above: the same start under a 2 s budget, set in the deploy file, is failed, and the
+    /// scheduler names the replica, the budget and the wait.
+    #[test]
+    fn a_worker_that_misses_the_deploy_files_ready_budget_is_reported_by_name() {
+        let (lines, ready) =
+            worker_that_starts_in_5_s("    scale: {min: 0, max: 1, ready_budget_ms: 2000}\n");
+        assert!(ready.is_empty(), "{lines:?}");
+        assert!(
+            lines.contains(&"render: failed render".to_owned()),
+            "{lines:?}"
+        );
+        let named: Vec<_> = lines.iter().filter(|l| l.contains("not ready")).collect();
+        assert_eq!(named.len(), 1, "{lines:?}");
+        assert!(
+            named[0].starts_with("render: ")
+                && named[0].ends_with(
+                    " was not ready within the ready budget of 2000 ms (waited 2100 ms): stopping it"
+                ),
+            "{named:?}"
+        );
+    }
+
     // ---- melt deploy with scale: the loop over the double and the stub (feature melt-deploy-worker-scaling) ----
 
     thread_local! {
@@ -3866,9 +4040,12 @@ pub(crate) mod tests {
     }
 
     impl crate::replica_credentials::ReplicaProcessBinding for TestBinding {
-        fn root_pid(&self, incarnation: &str) -> Option<u32> {
+        fn root_pid(
+            &self,
+            incarnation: &str,
+        ) -> Result<Option<u32>, crate::replica_credentials::ProviderRefusal> {
             let named = self.roots.lock().unwrap().get(incarnation).copied();
-            named.or(*self.fallback.lock().unwrap())
+            Ok(named.or(*self.fallback.lock().unwrap()))
         }
     }
 
@@ -5195,7 +5372,7 @@ pub(crate) mod tests {
             backend: Arc::new(Dbl::default()),
             seen,
         };
-        assert_eq!(b.root_pid("inc-unknown"), None);
+        assert_eq!(b.root_pid("inc-unknown"), Ok(None));
     }
 
     /// A provider that cannot name an incarnation's process serves no secret scope to a scaled service, by name.

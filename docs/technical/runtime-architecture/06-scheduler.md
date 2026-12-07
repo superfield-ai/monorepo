@@ -25,7 +25,7 @@ workers:
     limits: { memory_bytes: 536870912, cpus: 2.0, pids: 256 }
 ```
 
-These budgets are proposed SLOs to validate, not measured results. Queue recovery polling is independent of idle timeout. `min: 0` releases worker processes after drain and cleanup; the shared scheduler, API, and database still consume resources. `min: 1` requests a warm worker when cold latency is unacceptable.
+These budgets are proposed SLOs to validate, not measured results. The built readiness wait and its default are in `melt/docs/design/scheduler.md`, "The readiness wait". Queue recovery polling is independent of idle timeout. `min: 0` releases worker processes after drain and cleanup; the shared scheduler, API, and database still consume resources. `min: 1` requests a warm worker when cold latency is unacceptable.
 
 ## One fenced controller
 
