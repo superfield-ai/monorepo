@@ -1721,6 +1721,16 @@ fn preflight_scaled(backend: &dyn Backend, configs: &[WireConfig]) -> Result<Vec
             incarnation,
             body,
         };
+        // The relay grant check fastenv makes at create, asked of the replica template.
+        if let Err(r) = caps.admit_relay_grant(&c.template) {
+            refusals.push(
+                fastenv::backend::Refusal {
+                    field: format!("services.{}.{}", c.service, r.field),
+                    ..r
+                }
+                .to_string(),
+            );
+        }
         for env in [
             mk(
                 None,
@@ -4359,6 +4369,31 @@ mod tests {
             "{:?}",
             r.lines
         );
+    }
+
+    #[test]
+    fn a_scaled_worker_whose_grant_crosses_job_ports_is_refused_by_plan_and_deploy() {
+        let s = Served::new("scaled-crossed");
+        s.provider
+            .set_egress_listeners(&[("queue-api", 8091), ("vendor-api", 8091)]);
+        let bad = with_scaled_worker(&s, "queue-api, vendor-api");
+        let before = tree_digest(&s.root());
+        for r in [plan(&bad, Reach::ReadOnly).unwrap(), deploy(&bad).unwrap()] {
+            assert_ne!(r.code, 0, "{:?}", r.lines);
+            assert!(
+                r.lines.iter().any(|l| l.starts_with("refused: ")
+                    && l.contains("services.render.network.relay")
+                    && l.contains("host-unsupported")),
+                "{:?}",
+                r.lines
+            );
+        }
+        assert!(
+            s.provider.effects().is_empty(),
+            "{:?}",
+            s.provider.effects()
+        );
+        assert_eq!(tree_digest(&s.root()), before);
     }
 
     #[test]

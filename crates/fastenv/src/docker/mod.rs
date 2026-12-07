@@ -1359,6 +1359,7 @@ impl DockerBackend {
             network_admission: NetworkAdmission::Provider,
             ingress_endpoints: vec![],
             health_endpoints: vec![],
+            job_endpoints: vec![],
             disk: None,
             durable_operations: true,
             generations: true,

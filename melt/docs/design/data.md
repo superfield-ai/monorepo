@@ -80,6 +80,26 @@ A data move (`melt_data::moves`) may seal existing plaintext rows as encrypted e
 
 `crates/melt-data/tests/audit.rs` covers `AuditStager` on real Postgres: a committed entry drains once with every field unchanged, a rollback leaves no outbox row, and a justification is refused with no row written.
 
+## The master seed and a redeploy with live services
+
+Built in feature `melt-data-seed-retries-a-deadlock-with-live-services`. Code: `crates/melt-data/src/seed.rs`. The rule is "Database migration policy" in `docs/engineering-strategy.md`.
+
+`seed::apply` runs while the services of the previous release may still be up. An idempotent statement such as `ALTER TABLE t ADD COLUMN IF NOT EXISTS c` takes an ACCESS EXCLUSIVE lock even when the column exists. A service that locks the same tables in another order can deadlock with the seed, and Postgres may end the seed.
+
+- After SQLSTATE `40P01` or `40001`, `apply` rolls back and runs the whole program again. Each attempt is the same single transaction under the same advisory lock with the same newer-version guard.
+- There are at most 5 attempts. The pauses between them are 200, 400, 800, and 1600 ms.
+- When the last attempt fails too, the error is `SeedError::Failed`. It names the SQLSTATE and the number of attempts, and nothing is recorded.
+- Any other failure ends the call on the attempt that met it.
+- Each retry writes one line to stderr with the attempt, the SQLSTATE, and the pause. It carries no statement text and no data.
+- The retry does not stop services, skip a seed whose version is recorded, or cover data moves.
+
+Tests, on real Postgres, in `crates/melt-data/tests/seed.rs`. A second connection holds one table and asks for the other once the seed waits, so Postgres ends the seed's attempt.
+
+- One lost deadlock: `apply` succeeds, the version is recorded, and one retry line is written.
+- Every attempt lost: five attempts, four retry lines, an error naming `40P01`, and `schema_meta` unchanged.
+- Another SQLSTATE: one attempt, counted by a sequence. A `40001` is retried.
+- Defeat run: with the bound at one attempt, the first test fails.
+
 ## Large content in chunks
 
 Built in feature `melt-chunked-encrypted-content-store`. Crates: `melt-cred` (`chunk`) and `melt-data` (`registry::content`). The choice and its alternatives are the decision of 27 November 2026 in `docs/decisions.md`.
