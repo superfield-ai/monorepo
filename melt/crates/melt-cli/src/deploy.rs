@@ -588,6 +588,9 @@ pub struct ScaleSpec {
     pub slots_per_replica: Option<u64>,
     /// Whole seconds of idle, claim-free reports before a replica above `min` is drained. Defaults to 120.
     pub idle_after_secs: Option<u64>,
+    /// Milliseconds a new replica has to report ready before it is stopped as a failed start. Defaults to
+    /// `scheduler_controller::DEFAULT_READY_BUDGET_MS`.
+    pub ready_budget_ms: Option<u64>,
     /// The worker class's initial task payload option (`melt-deploy-manifest-initial-task-key`): each launch carries
     /// the replica's first task in `MELT_INITIAL_TASK`. Off when absent.
     pub initial_task: Option<melt_runtime::scheduler_launcher::InitialTaskOption>,
@@ -1353,6 +1356,7 @@ fn parse_scale(what: &str, v: &Value) -> Result<ScaleSpec, String> {
             .ok_or_else(|| format!("{what} scale: max is required"))?,
         slots_per_replica: sf.number("slots_per_replica")?,
         idle_after_secs: sf.number("idle_after_secs")?,
+        ready_budget_ms: sf.number("ready_budget_ms")?,
         initial_task: sf
             .get("initial_task")
             .map(|v| parse_initial_task(what, v))
@@ -4617,6 +4621,7 @@ mod tests {
                 max: 4,
                 slots_per_replica: Some(2),
                 idle_after_secs: Some(90),
+                ready_budget_ms: None,
                 initial_task: None,
             })
         );

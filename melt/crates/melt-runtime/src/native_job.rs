@@ -39,19 +39,19 @@
 use fastenv::backend::{
     Backend, BackendError, Capabilities, Credentials, Cursor, DeploymentId, Envelope, EventStream,
     ExitView, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
-    NetworkSpec, Next, Operation, OperationState, ReadTimeouts, RequestId, Scope, ServiceId,
-    ServiceSpec, SessionId, Snapshot, StreamItem, UnixStreamDialer, UnixTransport, VolumeMount,
-    WireBackend, PROTOCOL_VERSION,
+    NetworkSpec, Next, Operation, OperationState, ReadTimeouts, Refusal, RequestId, Scope,
+    ServiceId, ServiceSpec, SessionId, Snapshot, StreamItem, UnixStreamDialer, UnixTransport,
+    VolumeMount, WireBackend, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::fastenv_token::{Dialed, TokenSource};
+use crate::fastenv_token::{DialError, Dialed, TokenSource};
 
 /// The most log bytes one read returns.
 pub const MAX_LOG_BYTES: usize = 1 << 20;
@@ -290,7 +290,9 @@ type Wire = WireBackend<UnixTransport>;
 /// `melt-replica-stop-unknown-answer-retry`). A connection that answered `NotSent`, or lost the reply to a
 /// submit, is not used again: the next call dials first, and is `NotSent` while that fails. `NotSent` is a request
 /// never written, or a read, which has no effect, so such a call is made once more on the new connection. A submit
-/// whose reply was lost is never sent again.
+/// whose reply was lost is never sent again. A snapshot that was not made because the provider refused that new
+/// connection, as it does after three refusals of an expired token have closed the old one, answers with the
+/// provider's refusal (feature `melt-worker-credential-refusal-reason-and-ready-wait`).
 pub struct RereadBackend {
     socket: PathBuf,
     token: TokenSource,
@@ -301,6 +303,9 @@ pub struct RereadBackend {
     redial: bool,
     /// The current connection failed. It is dialled again before it would be used.
     broken: AtomicBool,
+    /// Why the provider refused the last such dial. `None` once a connection is made, or when the last dial failed
+    /// for another reason.
+    redial_refused: Mutex<Option<Refusal>>,
 }
 
 /// A connection, and which of the source's tokens opened it.
@@ -344,6 +349,7 @@ impl RereadBackend {
             streams,
             redial: false,
             broken: AtomicBool::new(false),
+            redial_refused: Mutex::new(None),
         })
     }
 
@@ -357,7 +363,15 @@ impl RereadBackend {
         let fresh = Arc::new(fresh);
         *self.current.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&fresh);
         self.broken.store(false, Ordering::SeqCst);
+        self.note_redial(None);
         fresh
+    }
+
+    fn note_redial(&self, refused: Option<Refusal>) {
+        *self
+            .redial_refused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = refused;
     }
 
     fn drop_connection(&self) {
@@ -369,10 +383,16 @@ impl RereadBackend {
     /// The connection the next call is made on.
     fn live(&self) -> Result<Arc<Connection>, BackendError> {
         if self.broken.load(Ordering::SeqCst) {
-            let dialed = self
-                .token
-                .dial(&self.socket, self.timeouts)
-                .map_err(|e| BackendError::NotSent(e.to_string()))?;
+            let dialed = self.token.dial(&self.socket, self.timeouts).map_err(|e| {
+                self.note_redial(match &e {
+                    DialError::Refused {
+                        error: BackendError::Refused(r),
+                        ..
+                    } => Some(r.clone()),
+                    _ => None,
+                });
+                BackendError::NotSent(e.to_string())
+            })?;
             return Ok(self.use_connection(connection(&self.socket, self.streams, dialed)));
         }
         Ok(self
@@ -444,7 +464,17 @@ impl Backend for RereadBackend {
         self.call(|b| b.operation(s, r))
     }
     fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
-        self.call(|b| b.snapshot(scope))
+        match self.call(|b| b.snapshot(scope)) {
+            Err(BackendError::NotSent(why)) => {
+                let refused = self
+                    .redial_refused
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                Err(refused.map_or(BackendError::NotSent(why), BackendError::Refused))
+            }
+            other => other,
+        }
     }
     fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError> {
         self.call(|b| b.events(scope, after))
