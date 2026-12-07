@@ -228,7 +228,20 @@ Without a database, the file store keeps working for offline use. `MELT_STATE_DI
 
 ## Attestation
 
-`melt runbook attest <step-id> --note "..."` records a human decision for a gate step. The record carries the operator's identity from `melt-auth`, the digest, and a timestamp, and is written through the audit-first path. `prod:authorize-cutover` requires the `cutover` scope. An agent token can never attest it (AUTH-P-003, DEPLOY-P-012). Attestation of a step expires with the digest it named.
+`melt runbook attest <step-id> --note "..." --proof <proof>` records a human decision for a gate step. It takes the proof from `--proof` or `MELT_OPERATOR_PROOF`. The record carries the approver name signed into that proof, the digest, and a timestamp, and is written through the audit-first path. The proof is bound to one runbook, digest, step, and environment, and each approval id works once. `prod:authorize-cutover` requires the `cutover` scope. A proof that `melt runbook proof` makes has no scope, so it never passes that gate. Attestation of a step expires with the digest it named.
+
+### Making a proof: `melt runbook proof <step-id> --as <name>`
+
+The command reads the same settings as `attest`, `MELT_KEYFILE` included. It writes the target to standard error: runbook name, digest, step id, environment, approver name, and expiry. The person then types the step id. On a match it writes one proof line to standard output and nothing else there. The proof is a user-kind token with no scopes, bound to that target, with a fresh approval id, valid for at most 10 minutes.
+
+It refuses, writes nothing to standard output, and exits non-zero when any of these holds: standard input is not a terminal, the typed text differs from the step id, the step is not a gate of the runbook, `MELT_ENV` is `prod`, the gate's environment is `prod` or differs from `MELT_ENV`, the gate runs on `role:cutover`, or `--as` is missing, blank, has a control character, or is longer than 256 bytes (the limit `melt-auth` puts on a subject).
+
+What this proves, and what it does not:
+
+- The authority is possession of the runner's key file, which already derives the signing key that `attest` verifies with. The key file is the authority.
+- The name given by `--as` is declared. The name is not verified.
+- The terminal check and the typed step id guard against accidents. They prove no identity, and a process that allocates a pseudo-terminal passes the check. Anyone who can read the key file and drive a terminal, an agent included, can make a user-kind proof. So "the operator's identity" is whatever name that person declared, and "an agent token can never attest" holds for tokens an agent is issued, not for an agent that holds the key file.
+- `prod` is refused. No proof for the `prod` environment is made, and none carries the `cutover` or `passkey:enroll` scope. Production needs another issuer, a passkey or web flow for approvals, and this command does not build one (AUTH-P-003, DEPLOY-P-012 stay the production rule).
 
 ## Commands
 
@@ -239,7 +252,8 @@ Without a database, the file store keeps working for offline use. `MELT_STATE_DI
 | `melt runbook todo <step-id>` | what an unedited placeholder step runs: it says to set `MELT_CMD`, and exits 1 |
 | `melt runbook step <id>` | what a workctl step calls: check, receipt, or run semantics |
 | `melt runbook gate <id>` | what a workctl gate step calls: parked until attested |
-| `melt runbook attest <id> --note "..."` | record an operator decision |
+| `melt runbook proof <id> --as <name>` | after the typed step id on a terminal, print the signed proof `attest` needs for one non-prod gate; `prod` is refused |
+| `melt runbook attest <id> --note "..." [--proof <proof>]` | record an operator decision |
 | `melt runbook status` | one line per step: passed, attested, expired, or waiting |
 | `melt new-upgrade <name>` | write `runbooks/<name>.yaml` from the exemplar |
 
