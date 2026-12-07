@@ -1,6 +1,9 @@
 //! The master seed against real Postgres: it converges every starting point to one schema, keeps rows, records
 //! its version, drops only what is empty, and refuses what it must refuse.
 
+use std::process::Command;
+use std::time::{Duration, Instant};
+
 use melt_core::Redacted;
 use melt_data::seed::{apply, check_version, recorded_version, Applied, Seed, SeedError, Stmt};
 use melt_pg::{ConnectOptions, Connection};
@@ -350,4 +353,244 @@ fn an_invalid_seed_is_refused_before_any_database_work() {
         count(&mut db, "select (to_regclass('entity_types') is null)::int"),
         1
     );
+}
+
+/// Run the test named `test` again in a process of its own, so what `apply` writes to stderr can be read.
+/// Returns `None` in that process, which then runs the scenario. Returns the retry lines in the caller.
+fn retry_lines_of(test: &str) -> Option<Vec<String>> {
+    const CHILD: &str = "MELT_SEED_TEST_CHILD";
+    if std::env::var(CHILD).is_ok_and(|v| v == test) {
+        return None;
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "the scenario of {test} failed:\n{stdout}\n{stderr}"
+    );
+    Some(
+        stderr
+            .lines()
+            .filter(|l| l.starts_with("melt-data: seed "))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The line `apply` writes before the retry that follows `attempt`. The whole line is pinned, so it can carry no
+/// statement text and no data.
+fn retry_line(attempt: u32, code: &str, pause_ms: u32) -> String {
+    format!("melt-data: seed attempt {attempt} of 5 failed with SQLSTATE {code}, retrying in {pause_ms} ms")
+}
+
+/// The one `schema_meta` row: its version, and the transaction that last wrote it.
+fn meta_row(c: &mut Connection) -> String {
+    c.query(
+        "select string_agg(version::text || ' by ' || xmin::text, ', ') from schema_meta",
+        &[],
+    )
+    .unwrap()
+    .rows[0][0]
+        .clone()
+        .unwrap()
+}
+
+/// The tables the live services use, as the previous release left them.
+const LIVE_V1: Seed = Seed {
+    version: 1,
+    statements: &[
+        Stmt::Sql("CREATE TABLE IF NOT EXISTS alpha (id BIGINT PRIMARY KEY)"),
+        Stmt::Sql("CREATE TABLE IF NOT EXISTS beta (id BIGINT PRIMARY KEY)"),
+    ],
+};
+
+/// The next release. Each `ALTER TABLE` takes an ACCESS EXCLUSIVE lock: `alpha` first, then `beta`.
+const LIVE_V2: Seed = Seed {
+    version: 2,
+    statements: &[
+        Stmt::Sql("CREATE TABLE IF NOT EXISTS alpha (id BIGINT PRIMARY KEY)"),
+        Stmt::Sql("CREATE TABLE IF NOT EXISTS beta (id BIGINT PRIMARY KEY)"),
+        Stmt::Sql("ALTER TABLE alpha ADD COLUMN IF NOT EXISTS note TEXT"),
+        Stmt::Sql("ALTER TABLE beta ADD COLUMN IF NOT EXISTS note TEXT"),
+    ],
+};
+
+/// Apply `LIVE_V2` while a second connection locks the two tables in the other order. That connection holds `beta`.
+/// Each time the seed waits for `beta`, it asks for `alpha`, which closes the cycle, for the first `victims`
+/// attempts. Then it releases both. Its deadlock check is far later than the seed's, so Postgres always ends the
+/// seed. Returns what `apply` returned and how many attempts were ended this way.
+fn apply_against_a_live_service(
+    pg: &TestPg,
+    name: &str,
+    victims: u32,
+) -> (Result<Applied, SeedError>, u32, String, Connection) {
+    let mut admin = new_db(pg, name);
+    apply(&mut admin, &LIVE_V1).unwrap();
+    admin.batch_execute("SET deadlock_timeout = '3s'").unwrap();
+    let recorded = meta_row(&mut admin);
+    let pid = count(&mut admin, "select pg_backend_pid()");
+
+    let mut service = conn_to(pg, name);
+    service
+        .batch_execute(
+            "SET deadlock_timeout = '600s'; BEGIN; LOCK TABLE beta IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+    let mut watcher = conn_to(pg, name);
+    let seed_waits = format!(
+        "select count(*) from pg_locks where pid = {pid} and relation = 'beta'::regclass and not granted"
+    );
+
+    let (result, ended) = std::thread::scope(|s| {
+        let seed = s.spawn(|| apply(&mut admin, &LIVE_V2));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut ended = 0;
+        let mut holding = true;
+        while !seed.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the seed neither ended nor waited"
+            );
+            if holding && count(&mut watcher, &seed_waits) > 0 {
+                // Granted only once Postgres has ended the seed's attempt and freed `alpha`. Rolling back to the
+                // savepoint frees `alpha` again and keeps `beta`, so the next attempt meets the same cycle.
+                service
+                    .batch_execute("SAVEPOINT s; LOCK TABLE alpha IN ACCESS EXCLUSIVE MODE; ROLLBACK TO SAVEPOINT s")
+                    .unwrap();
+                ended += 1;
+                if ended == victims {
+                    service.batch_execute("COMMIT").unwrap();
+                    holding = false;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if holding {
+            service.batch_execute("ROLLBACK").unwrap();
+        }
+        (seed.join().unwrap(), ended)
+    });
+    (result, ended, recorded, admin)
+}
+
+#[test]
+fn a_seed_that_loses_one_deadlock_is_run_again_and_succeeds() {
+    if let Some(lines) = retry_lines_of("a_seed_that_loses_one_deadlock_is_run_again_and_succeeds")
+    {
+        assert_eq!(lines, [retry_line(1, "40P01", 200)]);
+        return;
+    }
+    let pg = start();
+    let (result, ended, _, mut db) = apply_against_a_live_service(&pg, "deadlock_once", 1);
+    assert_eq!(
+        result.unwrap(),
+        Applied {
+            changed: true,
+            version: 2
+        }
+    );
+    assert_eq!(ended, 1, "the first attempt was the victim");
+    assert_eq!(recorded_version(&mut db).unwrap(), Some(2));
+    assert_eq!(count(&mut db, "select count(*) from schema_meta"), 1);
+}
+
+#[test]
+fn a_seed_that_loses_every_deadlock_fails_and_records_nothing() {
+    if let Some(lines) =
+        retry_lines_of("a_seed_that_loses_every_deadlock_fails_and_records_nothing")
+    {
+        assert_eq!(
+            lines,
+            [
+                retry_line(1, "40P01", 200),
+                retry_line(2, "40P01", 400),
+                retry_line(3, "40P01", 800),
+                retry_line(4, "40P01", 1600),
+            ]
+        );
+        return;
+    }
+    let pg = start();
+    let (result, ended, before, mut db) =
+        apply_against_a_live_service(&pg, "deadlock_always", u32::MAX);
+    match result {
+        Err(SeedError::Failed(m)) => {
+            assert!(m.contains("40P01"), "{m}");
+            assert!(m.contains("after 5 attempts"), "{m}");
+        }
+        other => panic!("expected the seed to give up, got {other:?}"),
+    }
+    assert_eq!(ended, 5, "every attempt was the victim");
+    // The row is the one the first release wrote: the same version, and never rewritten.
+    assert_eq!(recorded_version(&mut db).unwrap(), Some(1));
+    assert_eq!(meta_row(&mut db), before);
+    assert_eq!(
+        count(
+            &mut db,
+            "select count(*) from information_schema.columns where table_name in ('alpha', 'beta') and column_name = 'note'"
+        ),
+        0
+    );
+    // The connection is usable afterwards.
+    assert_eq!(count(&mut db, "select 1"), 1);
+}
+
+/// A sequence is not rolled back, so it counts the attempts of a seed that fails.
+fn attempts(db: &mut Connection) -> i64 {
+    count(
+        db,
+        "select case when is_called then last_value else 0 end from seed_attempts",
+    )
+}
+
+#[test]
+fn a_seed_that_fails_with_another_sqlstate_is_attempted_once() {
+    if let Some(lines) = retry_lines_of("a_seed_that_fails_with_another_sqlstate_is_attempted_once")
+    {
+        assert_eq!(lines, Vec::<String>::new());
+        return;
+    }
+    const DIVIDES: Seed = Seed {
+        version: 1,
+        statements: &[Stmt::Sql(
+            "DO $$ BEGIN PERFORM nextval('seed_attempts'); PERFORM 1 / 0; END $$",
+        )],
+    };
+    let pg = start();
+    let mut db = new_db(&pg, "other_sqlstate");
+    db.batch_execute("CREATE SEQUENCE seed_attempts").unwrap();
+    match apply(&mut db, &DIVIDES) {
+        Err(SeedError::Failed(m)) => {
+            assert!(m.contains("22012"), "{m}");
+            assert!(!m.contains("attempts"), "{m}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert_eq!(attempts(&mut db), 1);
+    assert_eq!(recorded_version(&mut db).unwrap(), None);
+}
+
+#[test]
+fn a_serialization_failure_is_retried() {
+    if let Some(lines) = retry_lines_of("a_serialization_failure_is_retried") {
+        assert_eq!(lines, [retry_line(1, "40001", 200)]);
+        return;
+    }
+    const ONCE: Seed = Seed {
+        version: 1,
+        statements: &[Stmt::Sql(
+            "DO $$ BEGIN IF nextval('seed_attempts') = 1 THEN RAISE EXCEPTION USING ERRCODE = 'serialization_failure'; END IF; END $$",
+        )],
+    };
+    let pg = start();
+    let mut db = new_db(&pg, "serialization");
+    db.batch_execute("CREATE SEQUENCE seed_attempts").unwrap();
+    assert!(apply(&mut db, &ONCE).unwrap().changed);
+    assert_eq!(attempts(&mut db), 2);
+    assert_eq!(recorded_version(&mut db).unwrap(), Some(1));
 }
