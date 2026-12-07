@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use melt_lease::{LeaseClient, Secret};
+use melt_lease::{ClientError, LeaseClient, LeaseError, Secret};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -31,9 +31,14 @@ const READ_TTL: Duration = Duration::from_secs(30);
 pub fn read_scope(socket: &Path, scope: &str) -> Result<Secret, String> {
     let mut c = LeaseClient::connect(socket)
         .map_err(|e| format!("{ENV_CRED_SOCKET} {}: {e:?}", socket.display()))?;
-    let grant = c
-        .issue(scope, READ_TTL)
-        .map_err(|e| format!("lease on {scope}: {e:?}"))?;
+    let grant = c.issue(scope, READ_TTL).map_err(|e| match e {
+        // The socket forwards why it could not check this replica, such as `grant-expired`. Named first, so the log
+        // line says what was refused and whose call it was.
+        ClientError::Refused(LeaseError::UpstreamRefused { field, reason }) => format!(
+            "lease on {scope}: {reason}: the provider refused the scheduler's check of this replica's process, made with the scheduler's job token (refused field: {field})"
+        ),
+        e => format!("lease on {scope}: {e:?}"),
+    })?;
     let secret = c
         .read(&grant.id)
         .map_err(|e| format!("lease read on {scope}: {e:?}"));

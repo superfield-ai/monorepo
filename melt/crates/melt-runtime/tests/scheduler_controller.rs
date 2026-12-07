@@ -360,6 +360,8 @@ impl Env {
         c.idle_after_ms = 5_000;
         c.drain_grace_ms = 4_000;
         c.stable_after_ms = 10_000;
+        // Short, so a test that lets a start time out does not step through the default wait.
+        c.budgets.ready_ms = 2_000;
         c
     }
 

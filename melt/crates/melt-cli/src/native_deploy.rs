@@ -1264,6 +1264,9 @@ pub fn scale_config(w: &Workload) -> Option<ScaleConfig> {
     if let Some(secs) = s.idle_after_secs {
         c.idle_after_ms = secs.saturating_mul(1000);
     }
+    if let Some(ms) = s.ready_budget_ms {
+        c.budgets.ready_ms = ms;
+    }
     if let Some(secs) = w.native.drain_grace_secs {
         c.drain_grace_ms = secs.saturating_mul(1000);
     }
@@ -3467,6 +3470,43 @@ mod tests {
             )
         );
         assert_eq!(crate::scheduler_wiring::launcher_stop_grace_secs(k), 30);
+    }
+
+    /// Feature `melt-worker-credential-refusal-reason-and-ready-wait`. `scale.ready_budget_ms` of the deploy file
+    /// reaches the scheduler's budgets, the default is the scheduler's own, and `melt deploy plan` refuses a value
+    /// below the launch budget before any provider call (the spec names a socket that does not exist).
+    #[test]
+    fn a_deploy_file_ready_budget_reaches_the_scheduler_and_a_short_one_is_refused_by_plan() {
+        use melt_runtime::scheduler_controller::DEFAULT_READY_BUDGET_MS;
+        let ready = |scale: &str| {
+            wire_configs(&scaled(scale)).unwrap()[0]
+                .scale
+                .budgets
+                .ready_ms
+        };
+        assert_eq!(
+            ready("    scale: {max: 2, ready_budget_ms: 45000}\n"),
+            45_000
+        );
+        assert_eq!(ready("    scale: {max: 2}\n"), DEFAULT_READY_BUDGET_MS);
+        assert_eq!(DEFAULT_READY_BUDGET_MS, 120_000);
+        assert!(!Path::new("/srv/fastenv.sock").exists());
+        for (value, why) in [
+            (499, "ready_budget must cover launch_budget"),
+            (0, "ready_budget must be nonzero"),
+        ] {
+            let spec = scaled(&format!(
+                "    scale: {{max: 2, ready_budget_ms: {value}}}\n"
+            ));
+            let r = plan(&spec, Reach::ReadOnly).expect("refused before the provider is reached");
+            assert_eq!(r.code, 2, "{:?}", r.lines);
+            let said = r.lines.join("\n");
+            assert!(
+                said.contains(&format!("services.render.scale: {why}")),
+                "{said}"
+            );
+        }
+        assert_eq!(ready("    scale: {max: 2, ready_budget_ms: 500}\n"), 500);
     }
 
     /// Feature `melt-deploy-replica-lease-socket-on-provider-volume`. A scaled service on provider fastenv without a

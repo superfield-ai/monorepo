@@ -30,7 +30,8 @@
 //! `melt-deploy-replica-lease-sockets-not-cross-readable`): a [`ReplicaProcessBinding`] names the root process of
 //! each incarnation, and the lease server admits a connection only when the kernel's `SO_PEERCRED` pid is that
 //! process or one of its descendants. A provider that cannot name an incarnation's process gets no secret scope
-//! served to a scaled service.
+//! served to a scaled service. When the provider refuses the call that names the process, as it does once the
+//! scheduler's job token has expired, the peer is still refused and is told the provider's refusal codes.
 //!
 //! On the fastenv provider a job runs in its own mount namespace, so the host socket path does not exist inside it
 //! (feature `melt-deploy-replica-lease-socket-on-provider-volume`). With a lease volume the sockets are bound in
@@ -51,7 +52,7 @@ use fastenv::reservations::Replica;
 use melt_cred::ccsd::{CcsdClient, CcsdError};
 use melt_cred::kms::{Kms, KEY_LEN};
 use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
-use melt_cred::socket::{AuditRecord, LeaseServer, ServerHandle, ServerOptions};
+use melt_cred::socket::{AuditRecord, LeaseServer, PeerRefusal, ServerHandle, ServerOptions};
 use melt_runtime::scheduler_launcher::ReplicaCredentials;
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::transport::{QuicControllerClient, WorkerScope};
@@ -378,12 +379,21 @@ fn own_uid() -> Result<u32, String> {
         .map_err(|e| format!("cannot read this process's uid: {e}"))
 }
 
+/// The codes of a provider refusal of the scheduler's own call: the refused field and the reason, such as `request`
+/// and `grant-expired`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRefusal {
+    pub field: String,
+    pub reason: String,
+}
+
 /// What a provider tells the scheduler about the processes of one incarnation: the root of its process tree.
 /// The lease socket of an incarnation admits a peer only when that peer's pid is this root or descends from it.
 pub trait ReplicaProcessBinding: Send + Sync {
     /// The pid of the incarnation's root process, or `None` when it is not running or not known (the peer is then
-    /// refused).
-    fn root_pid(&self, incarnation: &str) -> Option<u32>;
+    /// refused). `Err` when the provider refused the scheduler's call, so nobody can say: the peer is refused and
+    /// told why.
+    fn root_pid(&self, incarnation: &str) -> Result<Option<u32>, ProviderRefusal>;
 }
 
 /// True when `pid` is `root` or has `root` among its ancestors, read from `/proc/<pid>/stat` (the kernel's parent
@@ -752,6 +762,12 @@ impl QueueReplicaCredentials {
         let mut server = LeaseServer::bind(&path, Arc::new(store), ServerOptions::default())
             .map_err(|e| format!("cannot bind {}: {e}", path.display()))?
             .with_audit(Arc::new(move |r: &AuditRecord| {
+                // A replica refused because the provider refused the scheduler is said in the scheduler's log too.
+                if r.outcome.starts_with("upstream-refused ") {
+                    eprintln!(
+                        "{replica_id}: the provider refused the scheduler's call for this replica's process: {r}"
+                    );
+                }
                 audit.append(&replica_id, &audit_inc, r)
             }));
         #[cfg(test)]
@@ -763,10 +779,16 @@ impl QueueReplicaCredentials {
         if let (true, Some(binding)) = (gated, self.binding.clone()) {
             let (inc, uid) = (inc.to_owned(), self.uid);
             server = server.with_peer_gate(Arc::new(move |pid, peer_uid| {
-                peer_uid == uid
-                    && binding
-                        .root_pid(&inc)
-                        .is_some_and(|root| pid_descends_from(pid, root))
+                if peer_uid != uid {
+                    return Err(PeerRefusal::NotAdmitted);
+                }
+                match binding.root_pid(&inc) {
+                    Ok(Some(root)) if pid_descends_from(pid, root) => Ok(()),
+                    Ok(_) => Err(PeerRefusal::NotAdmitted),
+                    Err(ProviderRefusal { field, reason }) => {
+                        Err(PeerRefusal::Upstream { field, reason })
+                    }
+                }
             }));
         }
         let handle = server
@@ -897,6 +919,11 @@ mod tests {
         Enroller, QueueReplicaCredentials, ReplicaProcessBinding, WorkerCa, AUDIT_GENESIS,
         CRED_SCOPE,
     };
+    use crate::scheduler_wiring::{ProviderProcessBinding, SeenIncarnations};
+    use fastenv::backend::{
+        Backend, BackendError, Capabilities, Cursor, Envelope, EventStream, LogCursor, LogStream,
+        Operation, Refusal, RequestId, SessionId, Snapshot,
+    };
     use fastenv::backend::{DeploymentId, Generation, IncarnationId, Scope, ServiceId};
     use fastenv::reservations::{Replica, ReplicaState};
     use melt_cred::socket::LeaseClient;
@@ -923,8 +950,8 @@ mod tests {
     /// Every incarnation's root is this test process, so the test is each replica's process.
     struct ThisProcess;
     impl ReplicaProcessBinding for ThisProcess {
-        fn root_pid(&self, _: &str) -> Option<u32> {
-            Some(std::process::id())
+        fn root_pid(&self, _: &str) -> Result<Option<u32>, super::ProviderRefusal> {
+            Ok(Some(std::process::id()))
         }
     }
 
@@ -1005,6 +1032,109 @@ mod tests {
 
     fn sha256_hex(s: &str) -> String {
         super::sha256_hex(s.as_bytes())
+    }
+
+    /// A provider that answers every snapshot with `answer`. Nothing else is asked of it.
+    struct RefusedSnapshot(BackendError);
+
+    impl Backend for RefusedSnapshot {
+        fn capabilities(&self) -> Result<Capabilities, BackendError> {
+            unreachable!()
+        }
+        fn submit(&self, _: &Envelope) -> Result<Operation, BackendError> {
+            unreachable!()
+        }
+        fn operation(&self, _: &SessionId, _: &RequestId) -> Result<Operation, BackendError> {
+            unreachable!()
+        }
+        fn snapshot(&self, _: &Scope) -> Result<Snapshot, BackendError> {
+            Err(self.0.clone())
+        }
+        fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
+            unreachable!()
+        }
+        fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
+            unreachable!()
+        }
+    }
+
+    /// The production credentials bound the production way, through [`ProviderProcessBinding`], over a provider
+    /// whose snapshot fails with `answer`. Returns the credentials, serving replica 1.
+    fn served_over(state: &Path, answer: BackendError) -> (QueueReplicaCredentials, Replica) {
+        let inc = incarnation(1);
+        let seen = state.join("incarnations.json");
+        std::fs::write(
+            &seen,
+            serde_json::json!({ (inc.as_str()): ["shop", "render-r1"] }).to_string(),
+        )
+        .unwrap();
+        let binding = ProviderProcessBinding {
+            backend: Arc::new(RefusedSnapshot(answer)),
+            seen: Arc::new(SeenIncarnations::open(&seen).unwrap()),
+        };
+        let c = creds(state).with_process_binding(Arc::new(binding));
+        let r = replica(1);
+        c.enroll(&r, &inc).unwrap();
+        (c, r)
+    }
+
+    /// Feature `melt-worker-credential-refusal-reason-and-ready-wait`. The provider refuses the scheduler's
+    /// snapshot because its job token expired. The lease socket passes that code on the wire, the reader a worker
+    /// logs from names it, the audit line names it, and no secret is in any of them. Defeat run: with the binding
+    /// answering `Ok(None)` for a refusal, the socket closes with no reply and this test fails.
+    #[test]
+    fn a_worker_refused_for_an_expired_grant_is_told_grant_expired_on_its_socket() {
+        let dir = state_dir();
+        // As the real server's token gate refuses: the wire client reads it under the field `request`.
+        let expired = BackendError::Refused(Refusal::new("request", "grant-expired", None));
+        let (c, r) = served_over(&dir.0, expired);
+        let socket = c.socket_for(&r).unwrap();
+
+        let mut wire = LeaseClient::connect(&socket).unwrap();
+        let reply = wire
+            .request_line(&format!("ISSUE scope={CRED_SCOPE} ttl=30"))
+            .unwrap();
+        assert_eq!(
+            reply.as_str(),
+            "ERR upstream-refused field=request reason=grant-expired"
+        );
+
+        // What `melt worker` and any worker binary print: the error of the one function that reads the identity.
+        let logged = melt_worker::identity_from_lease(&socket, CRED_SCOPE)
+            .err()
+            .expect("an unchecked replica gets no identity");
+        assert_eq!(
+            logged,
+            "lease on queue-worker: grant-expired: the provider refused the scheduler's check of this replica's process, made with the scheduler's job token (refused field: request)"
+        );
+
+        let audit = lines(&c.audit_path());
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        for l in &audit {
+            let v: Value = serde_json::from_str(l).unwrap();
+            assert_eq!(v["op"], "refused-peer", "{v}");
+            assert_eq!(
+                v["outcome"], "upstream-refused field=request reason=grant-expired",
+                "{v}"
+            );
+            assert!(!l.contains(std::str::from_utf8(MODEL_KEY).unwrap()), "{l}");
+            assert!(!l.contains("PRIVATE KEY"), "{l}");
+        }
+    }
+
+    /// A provider that gave no refusal gives no code: the socket closes the connection as before, and says nothing.
+    #[test]
+    fn a_provider_failure_that_is_no_refusal_closes_the_socket_with_no_reason() {
+        let dir = state_dir();
+        let (c, r) = served_over(&dir.0, BackendError::Backend("the provider is away".into()));
+        let socket = c.socket_for(&r).unwrap();
+        let logged = melt_worker::identity_from_lease(&socket, CRED_SCOPE)
+            .err()
+            .expect("an unchecked replica gets no identity");
+        assert!(!logged.contains("provider"), "{logged}");
+        let audit = lines(&c.audit_path());
+        let v: Value = serde_json::from_str(&audit[0]).unwrap();
+        assert_eq!(v["outcome"], "refused", "{v}");
     }
 
     /// Feature `melt-deploy-scheduler-lease-audit-durable-sink`. The production credentials with a real lease

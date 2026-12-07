@@ -64,6 +64,11 @@ pub const STOP_RETRY_EVERY: Duration = Duration::from_secs(30);
 
 // ---- configuration --------------------------------------------------------------------------------
 
+/// How long a new replica has to report ready before it is stopped and counted as a failed start. Kept grant-host
+/// runs showed starts of up to 63 s on a host under disk load: this is about twice that
+/// (`docs/design/scheduler.md`, "The readiness wait").
+pub const DEFAULT_READY_BUDGET_MS: u64 = 120_000;
+
 /// The three budgets are separate SLOs to validate (chapter 6), never one number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budgets {
@@ -111,7 +116,7 @@ impl ScaleConfig {
             drain_grace_ms: 30_000,
             budgets: Budgets {
                 launch_ms: 500,
-                ready_ms: 2_000,
+                ready_ms: DEFAULT_READY_BUDGET_MS,
                 queue_to_work_ms: 3_000,
             },
             stable_after_ms: 60_000,
@@ -607,6 +612,9 @@ pub struct TickReport {
     /// replica, the incarnation and the last answer, and says so when the replica is marked `uncertain`. The
     /// capacity stays held and the stop is still retried.
     pub stop_failing: Vec<String>,
+    /// One line for each replica stopped in this tick because it was alive and not ready within `ready_budget`.
+    /// It names the replica, the budget and how long the replica was waited for.
+    pub not_ready: Vec<String>,
     pub backed_off_until_ms: Option<u64>,
     pub degraded: bool,
     /// Every explicit degraded or unknown observation. Empty means nothing was unknown.
@@ -1108,6 +1116,10 @@ impl<C: ControllerClient + Send + Sync, Q: QueueApi, L: Launcher> Scheduler<C, Q
                         _ if age > self.cfg.budgets.ready_ms => {
                             // Slow beyond the readiness budget: clean up before the capacity is released.
                             r.budgets.ready_exceeded = true;
+                            r.not_ready.push(format!(
+                                "{} was not ready within the ready budget of {} ms (waited {age} ms): stopping it",
+                                rep.id, self.cfg.budgets.ready_ms
+                            ));
                             self.store.state.cleanup.insert(rep.id.clone(), true);
                             self.record_failure(now, &mut r);
                         }
