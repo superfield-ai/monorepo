@@ -334,7 +334,7 @@ fn main() -> ExitCode {
                 eprintln!("runbook step {id} is a placeholder; set its MELT_CMD before running it");
                 ExitCode::from(1)
             }
-            (Some(sub @ ("step" | "gate" | "attest" | "status")), _) => {
+            (Some(sub @ ("step" | "gate" | "attest" | "proof" | "status")), _) => {
                 run_runbook(sub, &args[2..])
             }
             _ => usage(),
@@ -345,7 +345,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host (--out DIR | --kms-ccsd-path PATH) --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev status <root> | melt image build [flags] | melt image extend [flags] | melt image verify <layout-dir> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host (--out DIR | --kms-ccsd-path PATH) --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev status <root> | melt image build [flags] | melt image extend [flags] | melt image verify <layout-dir> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|proof|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }
@@ -364,7 +364,7 @@ fn done<T>(r: Result<T, String>, ok: impl FnOnce(T)) -> ExitCode {
     }
 }
 
-/// `step`, `gate`, `attest`, `status`. Exit codes come from the engine: 0 done, 1 failed, 2 blocked, 3 refused, 75 parked.
+/// `step`, `gate`, `attest`, `proof`, `status`. Exit codes come from the engine: 0 done, 1 failed, 2 blocked, 3 refused, 75 parked.
 fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
     use std::io::IsTerminal;
     let mut args = vec![sub.to_string()];
