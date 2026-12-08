@@ -379,22 +379,22 @@ fn a_load_of_records_ships_with_receipt_lag_under_the_threshold() {
         println!("load: {line}");
     }
     assert_eq!(denied, 0, "an operation was refused for the deadline");
+    lag.verdict().unwrap();
     if rate >= FLOOR_APPLIES_AT {
         let made = records as f64 / made_in.as_secs_f64();
         match lag.grade() {
             Grade::Required => assert!(
                 made >= MADE_FLOOR,
                 "core made {made:.0} records a second of {rate} offered, under {MADE_FLOOR} \
-                 at normal host load (max load {:?}, max io {:?})",
-                lag.max_load,
-                lag.max_io
+                 at normal host load (max load {:.1}, max io {:.1})",
+                lag.max_load.unwrap_or(f64::NAN),
+                lag.max_io.unwrap_or(f64::NAN)
             ),
             Grade::NotGraded(host) => {
                 println!("load: not graded: {host}, made {made:.0}/s of {rate} offered")
             }
         }
     }
-    lag.verdict().unwrap();
     assert!(head > records);
     assert_eq!(ack, head);
     // Retention, as the sink itself lists it.
