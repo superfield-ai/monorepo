@@ -78,4 +78,4 @@ A skip is not a pass. The suite exits 1 when it skipped a test, unless `M5_ADVIS
 
 **Defeat runs.** An `assert!(false)` in one M5 test turns the lane red (the record is in m5-evidence-record.md). The lane's first run on main was also red, with a real defect: `ccsd/scripts/repro-build.sh` listed every `[[bin]]`, including the test-only `ccsd-idgw-fixture` that needs a cargo feature, so the check had never passed since that fixture was added. The script now skips bins with `required-features`.
 
-The M5 process tests also run one by one in the ordinary `ccsd-core` and `ccsd-audit` test selection, and none is in `ci/not-run-in-ci.tsv`.
+The M5 process tests also run one by one in the ordinary `ccsd-core` and `ccsd-audit` test selection. The exception is the five isolated-child tests in `proxy_transport.rs`: `ci/not-run-in-ci.tsv` lists all five as not run in CI, because the CI lane has no fastenv host grant (see [isolated-child cases](m5-evidence-record.md#isolated-child-cases)).
