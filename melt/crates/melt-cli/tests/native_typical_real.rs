@@ -536,7 +536,18 @@ fn the_typical_profile_runs_against_the_real_server_where_the_host_allows_and_na
         println!("ran: {s}");
     }
     for (s, why) in &r.not_run {
-        println!("not run: {s}: {why}");
+        println!("step not run: {s}: {why}");
+    }
+    // A run that did no step at all tested nothing: the skip log says so, and the CI report lists the test as
+    // not run (`self-skipping-tests-declared-everywhere`). A run that did some steps is a partial run, and its
+    // steps not run are named above.
+    if r.ran.is_empty() {
+        let why = r
+            .not_run
+            .first()
+            .map(|(_, why)| why.as_str())
+            .unwrap_or("no step ran");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("no step ran: {why}"));
     }
     match &proof {
         Some(p) => println!("tier: {p}"),

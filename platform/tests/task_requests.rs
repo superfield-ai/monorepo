@@ -1595,8 +1595,9 @@ impl RealFastenv {
                 let mut err = String::new();
                 let _ = child.get().stderr.take().unwrap().read_to_string(&mut err);
                 if err.contains("delegated") {
-                    eprintln!(
-                        "not run: a real fastenv serve needs a delegated cgroup subtree: {err}"
+                    melt_runtime::record_skip(
+                        env!("CARGO_CRATE_NAME"),
+                        &format!("a real fastenv serve needs a delegated cgroup subtree: {err}"),
                     );
                     let _ = std::fs::remove_dir_all(&dir);
                     return None;
@@ -1759,7 +1760,7 @@ fn defeat_run_real_fastenv_with_no_capture_section_the_public_task_log_holds_no_
 #[test]
 fn a_real_fastenv_start_that_fails_leaves_no_watchdog_or_serve_process() {
     if std::env::var_os("FASTENV_HOST_GRANT").is_none() {
-        eprintln!("not run: FASTENV_HOST_GRANT is not set");
+        melt_runtime::record_skip(env!("CARGO_CRATE_NAME"), "FASTENV_HOST_GRANT is not set");
         return;
     }
     SPAWNED.with(|s| s.borrow_mut().clear());
