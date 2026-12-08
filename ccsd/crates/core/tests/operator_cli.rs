@@ -1086,3 +1086,98 @@ fn defeat_run_the_no_value_scan_finds_a_planted_value() {
     assert!(found.contains(&planted.display().to_string()), "{found:?}");
     assert!(found.contains(&"text 1".to_string()), "{found:?}");
 }
+
+// ---- the scaffold guide's `secret store` command ---------------------------
+
+/// The scaffold guide's text.
+fn scaffold_guide() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../melt/crates/melt-cli/templates/deploy-guide.md");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Takes the `secret store` command from the guide's text, checks that it names
+/// `--socket` before the subcommand, fills its placeholders, runs it against
+/// `ccsd` with the value on standard input, and checks that it stored the
+/// value and exited 0. The error says which check failed.
+fn guide_secret_store_runs(guide: &str, socket: &Path, store_dir: &Path) -> Result<(), String> {
+    let line = guide
+        .lines()
+        .find(|l| l.contains("ccsd-ctl") && l.contains("secret store"))
+        .ok_or("the guide has no `secret store` command")?;
+    let from = line.find("ccsd-ctl").unwrap();
+    let command = line[from..]
+        .split('`')
+        .next()
+        .ok_or("the `secret store` command is not in backticks")?;
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let at = words.iter().position(|w| *w == "secret");
+    let flag = words.iter().position(|w| *w == "--socket");
+    match (flag, at) {
+        (Some(f), Some(s)) if f < s && f + 1 < s => {}
+        _ => return Err(format!("`--socket PATH` is not before `secret`: {command}")),
+    }
+    let flag = flag.unwrap();
+    let secret_path = "/melt/test/model-key";
+    let value = "synthetic-worker-secret-value";
+    let args: Vec<String> = words[1..]
+        .iter()
+        .enumerate()
+        .map(|(i, w)| match *w {
+            _ if i == flag => socket.display().to_string(),
+            "SECRET_PATH" => secret_path.to_string(),
+            "UID" => me().to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    let o = ctl_with(&args, format!("{value}\n").as_bytes(), &[]);
+    let (out, err) = text(&o);
+    if !o.status.success() {
+        return Err(format!("the command failed: {out}{err}"));
+    }
+    let want = format!("stored {secret_path} version 1 for UID {}", me());
+    if out.trim() != want {
+        return Err(format!("unexpected output: {out}{err}"));
+    }
+    // The value is in no output and no store file.
+    let held = holders(
+        &store_dir.join("s"),
+        &[&out, &err],
+        "synthetic-worker-secret-value",
+    );
+    // The vault holds it encrypted, so no plain copy is expected anywhere.
+    if !held.is_empty() {
+        return Err(format!("the value is in {held:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_scaffold_guide_secret_store_command_names_the_socket_and_stores_the_value() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let guide = scaffold_guide();
+    guide_secret_store_runs(&guide, &ccsd.socket, store.path()).unwrap();
+}
+
+#[test]
+fn defeat_run_a_guide_command_without_the_socket_fails_the_secret_store_check() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let guide = scaffold_guide();
+    // Remove `--socket PATH` from the `secret store` line only.
+    let socket = "--socket /var/lib/ccsd/__NAME__/core.sock ";
+    let defeated: String = guide
+        .lines()
+        .map(|l| {
+            if l.contains("secret store") {
+                assert!(l.contains(socket), "the guide's command names its socket");
+                format!("{}\n", l.replacen(socket, "", 1))
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let e = guide_secret_store_runs(&defeated, &ccsd.socket, store.path()).unwrap_err();
+    assert!(e.contains("`--socket PATH` is not before `secret`"), "{e}");
+}
