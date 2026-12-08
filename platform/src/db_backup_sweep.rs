@@ -301,7 +301,8 @@ fn write_record(
         .open(dir.join("backups.jsonl"))
     {
         use std::io::Write;
-        let _ = writeln!(f, "{line}");
+        // One write call, so a reader of the log never sees half a line (`writeln!` on a `File` is several writes).
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
     if let Some(log) = audit {
         let entry = AuditEntry {

@@ -6,6 +6,11 @@
 //! The store is an OCI image layout under `--store` (`melt_runtime::ImageStore`). Beside it,
 //! `repositories/<repository>/_blobs/<hex>` and `.../_manifests/<hex>` record what each repository may read. A
 //! repository segment never starts with `_`, so a record cannot collide with a repository.
+//!
+//! Records count against `--max-bytes` like blobs. A new record file claims `RECORD_COST` bytes, and so does each
+//! directory it creates, before anything is written. That fixed cost stands for the file, its directory entry, the
+//! block it takes and the short-lived `tmp/record-<n>` file. A record that is already counted claims nothing. The
+//! count is seeded at start from the records on disk. A repository name over 255 bytes is refused 400.
 
 use std::collections::HashSet;
 use std::fs;
@@ -33,8 +38,12 @@ const USAGE: &str = "usage: melt registry serve --listen ADDR --store DIR [--max
 const DEFAULT_MAX_BYTES: u64 = 20 << 30;
 /// Registries cap manifests at 4 MiB.
 const MANIFEST_LIMIT: usize = 4 << 20;
-/// The longest `Content-Type` a manifest's record keeps. Records are not counted against the bound.
+/// The longest `Content-Type` a manifest's record keeps.
 const CONTENT_TYPE_LIMIT: usize = 255;
+/// The longest repository name, as OCI distribution allows.
+const REPOSITORY_LIMIT: usize = 255;
+/// What a new record file, and each new directory a record makes, claims from the bound: one filesystem block.
+const RECORD_COST: u64 = 4096;
 
 /// Which deliberate fault a defeat run injects. Only debug builds can select one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,7 +70,7 @@ impl Defeat {
 /// on disk and counted.
 struct Budget {
     max: u64,
-    used: Mutex<(u64, HashSet<Digest>)>,
+    used: Mutex<(u64, HashSet<Digest>, HashSet<PathBuf>)>,
 }
 
 impl Budget {
@@ -76,6 +85,23 @@ impl Budget {
         match used.0.checked_add(n) {
             Some(total) if total <= self.max => {
                 used.0 = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Claim `RECORD_COST` for each of `paths` (the record and its directories) not yet counted. Nothing is claimed
+    /// when the bound would be crossed.
+    fn take_records(&self, paths: &[PathBuf]) -> bool {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let new: Vec<&PathBuf> = paths.iter().filter(|p| !used.2.contains(*p)).collect();
+        let cost = RECORD_COST * new.len() as u64;
+        match used.0.checked_add(cost) {
+            Some(total) if total <= self.max => {
+                used.0 = total;
+                let new: Vec<PathBuf> = new.into_iter().cloned().collect();
+                used.2.extend(new);
                 true
             }
             _ => false,
@@ -113,12 +139,30 @@ impl Node {
         for e in fs::read_dir(dir.join("tmp")).map_err(|e| at(&e))? {
             fs::remove_file(e.map_err(|e| at(&e))?.path()).map_err(|e| at(&e))?;
         }
-        let mut used = (0u64, HashSet::new());
+        let mut used = (0u64, HashSet::new(), HashSet::new());
         for e in fs::read_dir(dir.join("blobs/sha256")).map_err(|e| at(&e))? {
             let e = e.map_err(|e| at(&e))?;
             if let Ok(d) = Digest::parse(&format!("sha256:{}", e.file_name().to_string_lossy())) {
                 used.0 += e.metadata().map_err(|e| at(&e))?.len();
                 used.1.insert(d);
+            }
+        }
+        // Every record file and directory on disk counts, so a restart does not reset the count.
+        let mut pending = vec![dir.join("repositories")];
+        while let Some(d) = pending.pop() {
+            let entries = match fs::read_dir(&d) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(at(&e)),
+            };
+            for e in entries {
+                let e = e.map_err(|e| at(&e))?;
+                let path = e.path();
+                if e.file_type().map_err(|e| at(&e))?.is_dir() {
+                    pending.push(path.clone());
+                }
+                used.0 += RECORD_COST;
+                used.2.insert(path);
             }
         }
         Ok(Node {
@@ -141,16 +185,60 @@ impl Node {
         p
     }
 
-    /// Record that `repository` may read `digest`, by atomic rename.
-    fn link(&self, repository: &str, kind: &str, digest: &Digest, text: &[u8]) -> io::Result<()> {
+    /// Record that `repository` may read `digest`, by atomic rename. The record's cost is claimed first, so a refused
+    /// record writes nothing.
+    fn link(
+        &self,
+        repository: &str,
+        kind: &str,
+        digest: &Digest,
+        text: &[u8],
+    ) -> Result<(), LinkError> {
         let path = self.record(repository, kind, digest);
+        let top = self.store.root().join("repositories");
+        let owned: Vec<PathBuf> = path
+            .ancestors()
+            .take_while(|a| *a != top)
+            .map(Path::to_path_buf)
+            .collect();
+        if !self.budget.take_records(&owned) {
+            return Err(LinkError::OverBound);
+        }
         fs::create_dir_all(path.parent().expect("a record has a directory"))?;
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self.store.root().join("tmp").join(format!("record-{n}"));
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(text)?;
-        f.sync_all()?;
-        fs::rename(tmp, path)
+        let written = fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text)?;
+            f.sync_all()
+        });
+        match written.and_then(|()| fs::rename(&tmp, path)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Why a record was not written.
+enum LinkError {
+    OverBound,
+    Io(io::Error),
+}
+
+impl From<io::Error> for LinkError {
+    fn from(e: io::Error) -> Self {
+        LinkError::Io(e)
+    }
+}
+
+impl LinkError {
+    fn response(self) -> Response {
+        match self {
+            LinkError::OverBound => over_bound(),
+            LinkError::Io(e) => failed(&e),
+        }
     }
 }
 
@@ -348,7 +436,7 @@ async fn put_blob(
                     StatusCode::CREATED,
                     Some(&format!("/v2/{repository}/blobs/{digest}")),
                 ),
-                Err(e) => failed(&e),
+                Err(e) => e.response(),
             },
             Err(E::DigestMismatch { .. } | E::Invalid(_)) => {
                 bad("the body does not match its digest")
@@ -453,7 +541,7 @@ async fn put_manifest(
                 StatusCode::CREATED,
                 Some(&format!("/v2/{repository}/manifests/{digest}")),
             ),
-            Err(e) => failed(&e),
+            Err(e) => e.response(),
         }
     };
     tokio::task::spawn_blocking(store)
@@ -464,14 +552,41 @@ async fn put_manifest(
 /// A repository path as fastenv's pull accepts it: segments of lowercase letters, digits, `.`, `_` and `-`, none
 /// empty and none starting with a separator. Nothing here can leave the store.
 fn is_repository(path: &str) -> bool {
+    path.len() <= REPOSITORY_LIMIT && has_repository_shape(path)
+}
+
+/// Whether `path` is a repository name in everything but its length.
+fn has_repository_shape(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= 255
         && path.split('/').all(|s| {
             s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
                 && s.chars().all(|c| {
                     c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
                 })
         })
+}
+
+/// Whether `path` is a registry route whose only fault is a repository name over the limit.
+fn is_overlong_repository(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v2/") else {
+        return false;
+    };
+    let repository = if let Some(r) = rest.strip_suffix("/blobs/uploads/") {
+        r
+    } else {
+        let Some((front, _)) = rest.rsplit_once('/') else {
+            return false;
+        };
+        match front
+            .strip_suffix("/blobs/uploads")
+            .or_else(|| front.strip_suffix("/manifests"))
+            .or_else(|| front.strip_suffix("/blobs"))
+        {
+            Some(r) => r,
+            None => return false,
+        }
+    };
+    repository.len() > REPOSITORY_LIMIT && has_repository_shape(repository)
 }
 
 /// What a path under `/v2/` names.
@@ -522,6 +637,9 @@ async fn handle(node: Arc<Node>, req: Request) -> Response {
         return not_allowed();
     }
     let Some((repository, target)) = route(&path) else {
+        if is_overlong_repository(&path) {
+            return bad("a repository name is at most 255 bytes");
+        }
         return not_found();
     };
     let repository = repository.to_owned();
