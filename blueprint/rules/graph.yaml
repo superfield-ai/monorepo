@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1604
+rule_count: 1607
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -311,6 +311,7 @@ nodes:
   2da56c9625cb: [DEPLOY-C-044, bootstrap-cis-baseline-applied, checklist, DEPLOY, blueprints/deploy]
   11c0e2d55a91: [DEPLOY-C-045, rollback-via-prior-release-artifact-tested, checklist, DEPLOY, blueprints/deploy]
   a4e0e22eb533: [DEPLOY-C-046, deploy-agent-migration-review, checklist, DEPLOY, blueprints/deploy]
+  3194c88bbdc3: [DEPLOY-C-047, deployed-configuration-digests-verified, checklist, DEPLOY, blueprints/deploy]
   2a5c123b62fc: [DEPLOY-X-001, hybrid-environments, antipattern, DEPLOY, blueprints/deploy]
   458559ea02e9: [DEPLOY-X-002, process-babysitting, antipattern, DEPLOY, blueprints/deploy]
   e6680f845e61: [DEPLOY-X-003, log-and-pray, antipattern, DEPLOY, blueprints/deploy]
@@ -338,6 +339,8 @@ nodes:
   f619dc6453a3: [ENV-P-004, coding-assistants-on-host-workers-in-container, principle, ENV, blueprints/env]
   b3216ae857c1: [ENV-P-005, ephemeral-isolated-test-databases, principle, ENV, blueprints/env]
   61e2c56c8451: [ENV-P-006, agent-provisioned-environment, principle, ENV, blueprints/env]
+  45c6eb5ab4fe: [ENV-P-007, deploy-host-holds-no-source, principle, ENV, blueprints/env]
+  14d7194cb02a: [ENV-P-008, deploy-host-configuration-is-immutable, principle, ENV, blueprints/env]
   743a3efd893b: [ENV-D-001, immutable-release-artifact, design_pattern, ENV, blueprints/env]
   4117a6c1f4d3: [ENV-D-002, three-container-separation, design_pattern, ENV, blueprints/env]
   0442588e8a04: [ENV-D-003, ephemeral-test-containers, design_pattern, ENV, blueprints/env]
@@ -2194,6 +2197,9 @@ edges:
 - [a4e0e22eb533, verifies, 899e9bc38f80]
 - [a4e0e22eb533, depends_on, 0c5daf43769f]
 - [a4e0e22eb533, verifies, 65dcfa1538d1]
+- [3194c88bbdc3, verifies, 14d7194cb02a]
+- [3194c88bbdc3, verifies, 45c6eb5ab4fe]
+- [3194c88bbdc3, depends_on, e0bfaa2d54c3]
 - [2a5c123b62fc, contradicts, 9d33a458e91a]
 - [2a5c123b62fc, contradicts, cebbff0e956c]
 - [458559ea02e9, depends_on, 95e47760b8bd]
@@ -2262,6 +2268,12 @@ edges:
 - [61e2c56c8451, mitigates, 0848dbeae670]
 - [61e2c56c8451, refines, 7a892f780299]
 - [61e2c56c8451, depends_on, d3ffe65751b3]
+- [45c6eb5ab4fe, refines, 9f19e91acc4f]
+- [45c6eb5ab4fe, refines, 743a3efd893b]
+- [45c6eb5ab4fe, mitigates, fc311abf938b]
+- [14d7194cb02a, refines, 9f19e91acc4f]
+- [14d7194cb02a, refines, 743a3efd893b]
+- [14d7194cb02a, depends_on, 45c6eb5ab4fe]
 - [743a3efd893b, refines, 9f19e91acc4f]
 - [743a3efd893b, mitigates, fc311abf938b]
 - [743a3efd893b, mitigates, a377a12b736b]

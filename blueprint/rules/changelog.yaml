@@ -782,3 +782,18 @@ entries:
     summary: 1 rules modified
     rules:
     - IMPL-AUTH-RS-033
+- version: 36
+  date: '2026-12-08'
+  changes:
+  - action: added
+    summary: 3 rules added
+    rules:
+    - DEPLOY-C-047
+    - ENV-P-007
+    - ENV-P-008
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - DEPLOY-P-005
+    - ENV-D-001
+    - ENV-P-003

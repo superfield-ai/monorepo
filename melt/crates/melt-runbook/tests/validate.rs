@@ -616,3 +616,48 @@ fn every_problem_is_reported_in_one_pass() {
     let all = problems(&f);
     assert!(all.len() >= 4, "{all:?}");
 }
+
+#[test]
+fn a_host_step_may_not_clone_fetch_or_check_out_source() {
+    let msg = "may not run git";
+    for cmd in [
+        "git clone https://example.com/app.git /srv/app",
+        "/usr/bin/git fetch origin main",
+        "git -C /srv/app checkout main",
+        "sh -c 'cd /srv/app && git checkout main'",
+        "sh -c 'git clone u'",
+        "git status && git clone u /srv/app",
+        "git --version; git fetch origin",
+        "git -c advice.detachedHead=false fetch origin",
+        "git pull",
+    ] {
+        let mut f = ok_flow();
+        let s = step(&mut f, "stage:backup-restore-proof");
+        s.env.insert("MELT_TARGET".into(), "host".into());
+        s.env.insert("MELT_CMD".into(), cmd.into());
+        let found: Vec<String> = problems(&f)
+            .iter()
+            .map(|v| v.to_string())
+            .filter(|m| m.contains(msg))
+            .collect();
+        assert_eq!(found.len(), 1, "{cmd}: {found:?}");
+        // It names the step.
+        assert!(found[0].contains("stage:backup-restore-proof"), "{found:?}");
+    }
+}
+
+#[test]
+fn git_off_the_host_or_that_reads_only_is_not_refused() {
+    let msg = "may not run git";
+    for (target, cmd) in [
+        ("runner", "git clone https://example.com/app.git /work/app"),
+        ("host", "git --version"),
+        ("host", "app-admin fetch-report"),
+    ] {
+        let mut f = ok_flow();
+        let s = step(&mut f, "stage:backup-restore-proof");
+        s.env.insert("MELT_TARGET".into(), target.into());
+        s.env.insert("MELT_CMD".into(), cmd.into());
+        assert!(!has(&f, msg), "{target} {cmd}: {:?}", problems(&f));
+    }
+}
