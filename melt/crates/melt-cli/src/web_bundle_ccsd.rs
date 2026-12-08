@@ -59,3 +59,72 @@ fn named(error: CcsdError) -> SignerError {
     }
     Box::new(error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melt_cred::ccsd::Refusal;
+
+    fn refused(code: u16, reason: &str) -> CcsdError {
+        CcsdError::RuntimeRefused {
+            code,
+            reason: reason.into(),
+        }
+    }
+
+    /// Every refusal branch of `named`, by the exact line an operator reads.
+    #[test]
+    fn every_refusal_branch_prints_its_own_wording() {
+        let cases = [
+            (refused(1, "anything"), "ccsd refused: unauthorized"),
+            (refused(122, "Key(NotOwner)"), "ccsd refused: unauthorized"),
+            (
+                refused(119, "anything"),
+                "ccsd refused: version already signed",
+            ),
+            (refused(122, "Key(Unknown)"), "ccsd refused: unknown key"),
+            (
+                refused(126, "SigningKey(NoSuchKey)"),
+                "ccsd refused: unknown key",
+            ),
+            (
+                refused(123, "anything"),
+                "ccsd refused: environment not allowed",
+            ),
+            (refused(124, "anything"), "ccsd refused: name not allowed"),
+            // A runtime refusal with no operator word keeps melt-cred's line, code and reason.
+            (
+                refused(112, "Malformed"),
+                "ccsd refused (code 112): Malformed",
+            ),
+            (
+                refused(122, "Key(Other)"),
+                "ccsd refused (code 122): Key(Other)",
+            ),
+            (
+                refused(126, "SigningKey(Other)"),
+                "ccsd refused (code 126): SigningKey(Other)",
+            ),
+            // Any other error keeps its own line.
+            (
+                CcsdError::Io(std::io::Error::other("gone")),
+                "ccsd socket: gone",
+            ),
+            (
+                CcsdError::Refused(Refusal::Malformed),
+                "ccsd refused: Malformed",
+            ),
+            (CcsdError::Protocol("odd".into()), "ccsd protocol: odd"),
+            (
+                CcsdError::MessageTooLong,
+                &format!(
+                    "message longer than {} bytes",
+                    melt_cred::ccsd::MAX_MESSAGE_LEN
+                ),
+            ),
+        ];
+        for (error, line) in cases {
+            assert_eq!(named(error).to_string(), line);
+        }
+    }
+}

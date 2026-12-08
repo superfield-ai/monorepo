@@ -401,6 +401,49 @@ fn each_ccsd_failure_is_named_and_writes_nothing() {
     );
 }
 
+/// What CCSD answers to `KeySignTyped` of the site's key with `format`, sent as a raw frame.
+fn typed_sign_with_format(site: &Site, format: u8) -> ccsd_protocol::Message {
+    let mut client = melt_cred::ccsd::CcsdClient::connect(&site.socket(), TIMEOUT).unwrap();
+    let key = client.signing_key_public(KEY).unwrap();
+    let mut stream = UnixStream::connect(site.socket()).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let manifest = b"{}";
+    ccsd_protocol::write_frame(
+        &mut stream,
+        &ccsd_protocol::Frame {
+            request_id: [3; 16],
+            message: ccsd_protocol::Message::KeySignTyped {
+                key_id: key.key_id,
+                format,
+                nonce: 9,
+                approved_digest: Sha256::digest(manifest).into(),
+                payload: manifest.to_vec(),
+            },
+        },
+    )
+    .unwrap();
+    ccsd_protocol::read_frame(&mut stream).unwrap().message
+}
+
+/// The defeat run of the signing request: format 1 (a transaction payload) instead of format 2. CCSD parses the
+/// payload as a transaction before it looks at the key class, so it refuses as `Malformed` (code 112), never as
+/// `wrong key class` (`docs/decisions.md` 2026-11-25, `docs/design/web-bundle.md`, "Tests").
+#[test]
+fn a_format_1_request_is_refused_by_ccsd_as_malformed() {
+    let site = Site::start(me());
+    site.create_key(KEY, me());
+    match typed_sign_with_format(&site, 1) {
+        ccsd_protocol::Message::RuntimeRefused { code, reason } => {
+            assert_eq!((code, reason.as_str()), (112, "Malformed"));
+            assert_eq!(
+                melt_cred::ccsd::CcsdError::RuntimeRefused { code, reason }.to_string(),
+                "ccsd refused (code 112): Malformed"
+            );
+        }
+        other => panic!("format 1 was not refused: {other:?}"),
+    }
+}
+
 #[test]
 fn a_wrong_command_line_exits_2_and_never_reaches_ccsd() {
     let site = Site::start(me());
@@ -502,7 +545,7 @@ fn holds(hay: &[u8], needles: &[Vec<u8>]) -> bool {
     })
 }
 
-/// Every regular file under `dir`, not entering `skip`.
+/// Every regular file under `dir`, not entering the directory `skip`. The caller passes the CCSD key store alone.
 fn files_under(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -613,7 +656,8 @@ fn no_private_key_bytes_leave_ccsd() {
     assert!(holds(&signed.environ, &[b"HOME=".to_vec()]));
     assert!(holds(&signed.wire, &[public.to_vec()]));
 
-    let store = site.path("ccsd");
+    // The scan skips the key store, where CCSD holds the key by design, and nothing else under the site.
+    let store = site.path("ccsd/store");
     let scan = || {
         let mut files = Vec::new();
         files_under(site.dir.path(), &store, &mut files);
@@ -636,7 +680,12 @@ fn no_private_key_bytes_leave_ccsd() {
     // The scans are not blind: a planted copy is found in a file and in `melt`'s environment.
     let planted = site.path("home/planted");
     std::fs::write(&planted, hex(&scalar)).unwrap();
-    assert_eq!(scan().1, [planted]);
+    // A copy in the CCSD directory outside the key store is found too: that directory holds more than the store.
+    let planted_in_ccsd = site.path("ccsd/planted");
+    std::fs::write(&planted_in_ccsd, hex(&scalar)).unwrap();
+    let mut found = scan().1;
+    found.sort();
+    assert_eq!(found, [planted_in_ccsd, planted]);
     let with_env = sign_relayed(&site, "control", "8", &[("PLANTED", &hex(&scalar))]);
     assert!(holds(&with_env.environ, &secret));
 }
