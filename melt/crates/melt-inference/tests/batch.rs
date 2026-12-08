@@ -49,7 +49,8 @@ async fn n_requests_are_polled_to_completion_and_return_n_results_with_a_typed_f
             assert_eq!(
                 item.outcome.as_ref().unwrap_err(),
                 &ItemError::Errored {
-                    error_type: "invalid_request_error".into()
+                    error_type: "invalid_request_error".into(),
+                    message: "bad".into()
                 }
             );
         } else {

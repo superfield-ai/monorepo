@@ -137,9 +137,17 @@ pub fn parse_rfc3339_secs(text: &str) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemOutcome {
     Succeeded(Decoded),
-    Errored { error_type: String, usage: Usage },
-    Canceled { usage: Usage },
-    Expired { usage: Usage },
+    Errored {
+        error_type: String,
+        message: String,
+        usage: Usage,
+    },
+    Canceled {
+        usage: Usage,
+    },
+    Expired {
+        usage: Usage,
+    },
 }
 
 impl ItemOutcome {
@@ -323,16 +331,30 @@ pub trait Provider: Send + Sync + 'static {
                     let req = requests.get(&l.custom_id).unwrap_or(&fallback);
                     ItemOutcome::Succeeded(self.decode_call(req, &bytes)?)
                 }
-                "errored" => ItemOutcome::Errored {
-                    error_type: l
+                "errored" => {
+                    // The provider wraps the error: `{"error":{"type":"error","error":{"type":..,"message":..}}}`.
+                    // The inner object names the failure. A flat `{"error":{"type":..,"message":..}}` is read too.
+                    let inner = l
                         .result
-                        .pointer("/error/type")
-                        .or_else(|| l.result.pointer("/error/error/type"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    usage,
-                },
+                        .pointer("/error/error")
+                        .filter(|e| e.is_object())
+                        .or_else(|| {
+                            l.result
+                                .get("error")
+                                .filter(|e| e.get("type").and_then(Value::as_str) != Some("error"))
+                        });
+                    let field = |k: &str| {
+                        inner
+                            .and_then(|e| e.get(k))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    };
+                    ItemOutcome::Errored {
+                        error_type: field("type").unwrap_or_else(|| "unknown".into()),
+                        message: field("message").unwrap_or_default(),
+                        usage,
+                    }
+                }
                 "canceled" => ItemOutcome::Canceled { usage },
                 "expired" => ItemOutcome::Expired { usage },
                 _ => {

@@ -188,6 +188,15 @@ impl Fake {
             .unwrap_or_default()
     }
 
+    fn stop_outside(&self, service: &str) {
+        let mut g = self.inner.lock().unwrap();
+        for i in g.svcs.get_mut(service).unwrap().incs.iter_mut() {
+            if i.lifecycle == Lifecycle::Running {
+                i.lifecycle = Lifecycle::Exited;
+            }
+        }
+    }
+
     fn sicken(&self, service: &str) {
         let mut g = self.inner.lock().unwrap();
         for i in g.svcs.get_mut(service).unwrap().incs.iter_mut() {
@@ -309,7 +318,9 @@ impl Backend for Fake {
                         return Ok(failed(env, "generation-conflict"));
                     }
                     let spec = &s.gens[gen as usize - 1];
-                    let exclusive = spec.volumes.iter().any(|v| !v.read_only);
+                    // A writable volume has one writer. An ingress endpoint holds a fixed host port.
+                    let exclusive = spec.volumes.iter().any(|v| !v.read_only)
+                        || !spec.network.ingress.is_empty();
                     if exclusive
                         && s.incs
                             .iter()
@@ -861,6 +872,63 @@ fn an_exclusive_volume_hands_off_with_the_old_writer_stopped_first() {
         "the old writer stops before the replacement: {log:?}"
     );
     assert_eq!(f.running("db").len(), 1);
+}
+
+fn ingress_spec(digest_char: char) -> ServiceSpec {
+    let mut s = wire_spec(digest_char, false);
+    s.network.ingress = vec!["api".into()];
+    s
+}
+
+#[test]
+fn a_changed_spec_after_the_service_was_stopped_sends_no_stop_and_deploys() {
+    for ingress in [false, true] {
+        let dir = TempDir::new("native-replace-after-stop");
+        let f = Fake::typical();
+        let spec = |c| {
+            if ingress {
+                ingress_spec(c)
+            } else {
+                wire_spec(c, false)
+            }
+        };
+        deployer(&f, &dir, opts())
+            .reconcile(&desired(vec![svc("web", spec('a'))]))
+            .unwrap();
+        f.stop_outside("web");
+        let before = f.log().len();
+        deployer(&f, &dir, opts())
+            .reconcile(&desired(vec![svc("web", spec('c'))]))
+            .unwrap();
+        let sent = f.log()[before..].to_vec();
+        assert!(
+            !sent.iter().any(|l| l.starts_with("stop")),
+            "ingress={ingress}: an exited incarnation is never stopped: {sent:?}"
+        );
+        assert_eq!(f.running("web").len(), 1, "ingress={ingress}");
+        assert_eq!(f.wrong_stops(), 0);
+    }
+}
+
+#[test]
+fn a_changed_spec_of_a_fixed_ingress_service_stops_the_old_one_before_the_new_one_prepares() {
+    let dir = TempDir::new("native-replace-ingress");
+    let f = Fake::typical();
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", ingress_spec('a'))]))
+        .unwrap();
+    let before = f.log().len();
+    // The double refuses a second incarnation that holds the ingress port ("volume-writer-live"), so
+    // success proves the order.
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", ingress_spec('c'))]))
+        .unwrap();
+    let sent = f.log()[before..].to_vec();
+    let stop = position(&sent, "stop:web");
+    let prepare = position(&sent, "prepare:web");
+    assert!(stop < prepare, "{sent:?}");
+    assert_eq!(f.running("web").len(), 1);
+    assert_eq!(f.wrong_stops(), 0);
 }
 
 #[test]

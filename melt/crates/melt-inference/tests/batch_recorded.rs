@@ -82,7 +82,8 @@ async fn a_recorded_shuffled_results_file_gives_each_item_by_custom_id() {
     assert_eq!(
         get("doc-2").outcome.as_ref().unwrap_err(),
         &ItemError::Errored {
-            error_type: "invalid_request_error".into()
+            error_type: "invalid_request_error".into(),
+            message: "document too long".into()
         }
     );
 

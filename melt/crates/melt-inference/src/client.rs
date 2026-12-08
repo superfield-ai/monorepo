@@ -1022,9 +1022,14 @@ impl InferenceClient {
                         })
                     }
                 }
-                Some(ItemOutcome::Errored { error_type, .. }) => {
-                    Err(ItemError::Errored { error_type })
-                }
+                Some(ItemOutcome::Errored {
+                    error_type,
+                    message,
+                    ..
+                }) => Err(ItemError::Errored {
+                    error_type,
+                    message,
+                }),
                 Some(ItemOutcome::Canceled { .. }) => Err(ItemError::Canceled),
                 Some(ItemOutcome::Expired { .. }) => Err(ItemError::Expired),
                 None => Err(ItemError::Missing),
