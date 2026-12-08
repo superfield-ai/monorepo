@@ -6018,6 +6018,11 @@ pub(crate) mod tests {
     const SCHEDULER_CHILD: &str = "MELT_SCHEDULER_CHILD_SPEC";
     /// When set, the file the child writes its report lines to.
     const SCHEDULER_CHILD_REPORT: &str = "MELT_SCHEDULER_CHILD_REPORT";
+    /// When set, the milliseconds the child idles before it starts, as a loaded host makes its start slow.
+    const SCHEDULER_CHILD_DELAY_MS: &str = "MELT_SCHEDULER_CHILD_DELAY_MS";
+    /// How long a test waits for an event it means, such as the first replicas running. It is a failure bound only: a
+    /// loaded host starts a process in seconds, and a test that waited for less than that tested the host.
+    const EVENT_BOUND: Duration = Duration::from_secs(60);
     /// The renewal interval the lapsed-token run gives the scheduler: the default of a scale block.
     const LAPSED_RENEW_MS: u64 = 5_000;
 
@@ -6030,6 +6035,13 @@ pub(crate) mod tests {
         };
         let spec = crate::deploy::Spec::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         let report = std::env::var_os(SCHEDULER_CHILD_REPORT);
+        // A start made slow, as a loaded host makes it: the child idles before it starts its first pass.
+        if let Some(ms) = std::env::var(SCHEDULER_CHILD_DELAY_MS)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         if report.is_some() {
             // A token run that does not end by itself ends here, so a failure never waits out the stop bound.
             std::thread::spawn(|| {
@@ -6162,18 +6174,29 @@ pub(crate) mod tests {
         (r, dbl, operator, operators)
     }
 
-    /// Run the scheduler process under a 6 second token file, crash one replica after 15 seconds, and say whether a new
-    /// replica started within `within` of that.
-    fn replica_started_after_15s(tag: &str, renew: bool, within: Duration) -> bool {
+    /// Run the scheduler process under a token file, crash one replica 9 seconds after the first token expires, and
+    /// say whether a new replica started within `within` of that. With `renew` the token lives 6 seconds and is
+    /// renewed. Without it the token lives 20, so a start that a loaded host slows by many seconds still finds the
+    /// token valid, and the scheduler ends itself when it lapses.
+    fn replica_started_after_15s(
+        tag: &str,
+        renew: bool,
+        within: Duration,
+        start_delay_ms: u64,
+    ) -> bool {
         use fastenv::watcher_token::{self, TokenDestination};
 
         let (r, dbl, operator, _) = behind_the_grant_gate(tag);
         let token_file = r.dir.0.join("fastenv.token");
         // The token `Returns` wrote is not the scheduler's.
         std::fs::remove_file(&token_file).unwrap();
-        let argv = scheduler_argv(&r);
-        replaced_after_15s(&r, &dbl, renew, within, move || {
-            let announce = |_: &watcher_token::IssuedToken| {};
+        let mut argv = scheduler_argv(&r);
+        // After `env`, so the child idles before it starts, as a loaded host makes it.
+        argv.insert(1, format!("{SCHEDULER_CHILD_DELAY_MS}={start_delay_ms}"));
+        replaced_after_15s(&r, &dbl, renew, within, move |first_expiry| {
+            let announce = |t: &watcher_token::IssuedToken| {
+                first_expiry.store(t.expires_ms, Ordering::SeqCst);
+            };
             let to = TokenDestination::File(&token_file);
             let principal = "scheduler";
             if renew {
@@ -6187,7 +6210,7 @@ pub(crate) mod tests {
                     &mut |_| {},
                 )
             } else {
-                watcher_token::run_enrolled(&operator, principal, Some(6), &to, &argv, announce)
+                watcher_token::run_enrolled(&operator, principal, Some(20), &to, &argv, announce)
             }
         })
     }
@@ -6204,14 +6227,17 @@ pub(crate) mod tests {
         ]
     }
 
-    /// Run the scheduler `run` starts, crash one of its replicas after 15 seconds, say whether a new replica started
-    /// within `within` of that, and stop it. It exits 0 on request when `renew`, and 1 by itself when not.
+    /// Run the scheduler `run` starts, crash one of its replicas 9 seconds after its first token expires, say whether a
+    /// new replica started within `within` of that, and stop it. It exits 0 on request when `renew`, and 1 by itself
+    /// when not. `run` gets the cell that holds the expiry of the first token, in ms since the epoch, which it stores
+    /// when the token is issued. The clock is the token's own: a slow start moves nothing but the first wait, which is
+    /// for the replicas running and not for a number of seconds.
     fn replaced_after_15s(
         r: &Returns,
         dbl: &Dbl,
         renew: bool,
         within: Duration,
-        run: impl FnOnce() -> Result<i32, String> + Send + 'static,
+        run: impl FnOnce(Arc<AtomicU64>) -> Result<i32, String> + Send + 'static,
     ) -> bool {
         use std::time::Instant;
 
@@ -6222,8 +6248,11 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&done),
         );
-        let started = Instant::now();
-        let process = std::thread::spawn(run);
+        let first_expiry = Arc::new(AtomicU64::new(0));
+        let process = std::thread::spawn({
+            let first_expiry = Arc::clone(&first_expiry);
+            move || run(first_expiry)
+        });
         let wait = |limit: Duration, what: &dyn Fn() -> bool| {
             let until = Instant::now() + limit;
             while !what() && Instant::now() < until && !process.is_finished() {
@@ -6232,8 +6261,15 @@ pub(crate) mod tests {
             what()
         };
         // The first replicas start under the first token.
-        let at_min = wait(Duration::from_secs(5), &|| dbl.running().len() == 2);
-        std::thread::sleep(Duration::from_secs(15).saturating_sub(started.elapsed()));
+        let at_min = wait(EVENT_BOUND, &|| dbl.running().len() == 2);
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let crash_at = first_expiry.load(Ordering::SeqCst) + 9_000;
+        std::thread::sleep(Duration::from_millis(crash_at.saturating_sub(now_ms())));
         let before = dbl.running();
         if let Some((_, inc)) = before.first() {
             dbl.crash(inc);
@@ -6313,7 +6349,8 @@ pub(crate) mod tests {
         ];
         let token_file = d.join("fastenv.token");
         std::fs::remove_file(&token_file).unwrap();
-        let ttl = if over == Over::Expires { 6 } else { 600 };
+        // An expiring token lives long enough that a start a loaded host slows by many seconds still finds it valid.
+        let ttl = if over == Over::Expires { 20 } else { 600 };
         let (tx, rx) = std::sync::mpsc::channel();
         let process = std::thread::spawn(move || {
             watcher_token::run_enrolled(
@@ -6327,7 +6364,7 @@ pub(crate) mod tests {
                 },
             )
         });
-        let (token_id, expires_ms) = rx.recv_timeout(Duration::from_secs(10)).expect("a token");
+        let (token_id, expires_ms) = rx.recv_timeout(EVENT_BOUND).expect("a token");
         let wait = |limit: Duration, what: &dyn Fn() -> bool| {
             let until = std::time::Instant::now() + limit;
             while !what() && std::time::Instant::now() < until && !process.is_finished() {
@@ -6335,11 +6372,11 @@ pub(crate) mod tests {
             }
             what()
         };
-        let at_min = wait(Duration::from_secs(5), &|| dbl.running().len() == 2);
+        let at_min = wait(EVENT_BOUND, &|| dbl.running().len() == 2);
         let mut draining = true;
         if stopping {
             ask_to_stop(&r.spec);
-            draining = wait(Duration::from_secs(5), &|| {
+            draining = wait(EVENT_BOUND, &|| {
                 let g = r.stb.state.lock().unwrap();
                 g.calls.iter().any(|(op, _)| op == "worker.drain")
             });
@@ -6362,7 +6399,14 @@ pub(crate) mod tests {
             }
         };
         // A scheduler that does not end by itself is asked to stop, so a failure leaves no process.
-        let ended = wait(Duration::from_secs(30), &|| process.is_finished());
+        // It ends within a renewal interval of the token's end, so this bound is only for a failure to. An expiring
+        // token's bound runs from its expiry, so a slow start does not use it up.
+        let bound = Duration::from_secs(30)
+            + match over {
+                Over::Expires => Duration::from_millis(expires_ms.saturating_sub(now_ms())),
+                _ => Duration::ZERO,
+            };
+        let ended = wait(bound, &|| process.is_finished());
         let exited_ms = now_ms();
         if !ended {
             ask_to_stop(&r.spec);
@@ -6490,7 +6534,7 @@ pub(crate) mod tests {
             .chain(scheduler_argv(&r))
             .collect();
         let socket = ccsd.socket.clone();
-        let replaced = replaced_after_15s(&r, &dbl, true, Duration::from_secs(20), move || {
+        let replaced = replaced_after_15s(&r, &dbl, true, Duration::from_secs(20), move |first| {
             watcher_token::run_enrolled_renewing(
                 &operator,
                 "scheduler",
@@ -6500,12 +6544,15 @@ pub(crate) mod tests {
                     path: TOKEN_PATH,
                 },
                 &argv,
-                |_| {},
+                |t| first.store(t.expires_ms, Ordering::SeqCst),
                 &mut |_| {},
             )
         });
         let output = std::fs::read_to_string(&log).unwrap();
-        assert!(replaced, "no replica started after 15 s: {output}");
+        assert!(
+            replaced,
+            "no replica started after the first token expired: {output}"
+        );
 
         // The repeated token question released nothing: a release follows a refusal of the token held.
         let (stores, releases) = secret_audit(&ccsd);
@@ -6580,7 +6627,8 @@ pub(crate) mod tests {
         assert!(replica_started_after_15s(
             "outlive",
             true,
-            Duration::from_secs(20)
+            Duration::from_secs(20),
+            0
         ));
     }
 
@@ -6589,7 +6637,33 @@ pub(crate) mod tests {
         assert!(!replica_started_after_15s(
             "expire",
             false,
-            Duration::from_secs(6)
+            Duration::from_secs(6),
+            0
+        ));
+    }
+
+    /// A start a loaded host slows by more seconds than the first token of the renewing run lives (6) still ends with
+    /// the replicas up, and the scheduler still outlives that token. The earlier tests waited 5 seconds for the first
+    /// replicas, so a loaded host failed them with "no replica started under the first token".
+    #[test]
+    fn a_scheduler_that_starts_slowly_outlives_its_first_token() {
+        assert!(replica_started_after_15s(
+            "outlive-slow",
+            true,
+            Duration::from_secs(20),
+            8_000
+        ));
+    }
+
+    /// The same slow start without renewal: the replicas still come up under the longer token, and none starts after it
+    /// lapses.
+    #[test]
+    fn defeat_run_a_slow_start_without_renew_starts_no_replica_after_its_token_expires() {
+        assert!(!replica_started_after_15s(
+            "expire-slow",
+            false,
+            Duration::from_secs(6),
+            8_000
         ));
     }
 
