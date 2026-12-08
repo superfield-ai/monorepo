@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const INDEX_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 const BLOB_TYPE: &str = "application/octet-stream";
+/// What the server claims for a new record file and for each directory a record makes.
+const RECORD_COST: u64 = 4096;
 
 // ---- the server ----------------------------------------------------------------------------------
 
@@ -500,7 +502,9 @@ fn an_index_may_lack_children_and_a_manifest_may_not_lack_blobs() {
 fn an_upload_over_the_store_bound_is_refused_and_names_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
-    let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", "100000"], &[]);
+    // 100000 bytes of blobs and manifests, and the 8 records and directories the three pushed blobs make.
+    let bound = (100_000 + 8 * RECORD_COST).to_string();
+    let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", &bound], &[]);
     let head = |s: &Served, d: &str| s.head(&format!("/v2/acme/app/blobs/{d}")).status;
     // Far past the bound, and past what one read of the body holds.
     let big = vec![7u8; 40 << 20];
@@ -533,7 +537,7 @@ fn an_upload_over_the_store_bound_is_refused_and_names_nothing() {
     );
     // A restarted server counts what the store holds.
     drop(server);
-    let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", "100000"], &[]);
+    let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", &bound], &[]);
     assert_eq!(server.upload("acme/app", &sha(b"x"), b"x").status, 413);
 }
 
@@ -554,7 +558,8 @@ fn bytes_under(dir: &Path) -> u64 {
 /// Uploads of a blob the store holds claim nothing from the bound, so they must write nothing while in flight.
 #[test]
 fn re_uploads_held_open_stay_within_the_store_bound() {
-    const BOUND: u64 = 100_000;
+    // 100000 bytes of blobs, and the 65 records and directories of the 21 repositories that name the blob.
+    const BOUND: u64 = 100_000 + 65 * RECORD_COST;
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let server = Served::start(
@@ -731,4 +736,127 @@ fn defeat_without_the_digest_check_a_tampered_blob_is_stored() {
     );
     let got = server.get(&format!("/v2/acme/app/blobs/{named}"));
     assert_eq!((got.status, got.text().as_str()), (200, "a tampered body"));
+}
+
+// ---- records count against the bound -----------------------------------------------------------------
+
+/// Every file and directory under `dir`, `dir` itself excluded.
+fn entries_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        out.push(e.path());
+        if e.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+            out.extend(entries_under(&e.path()));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn record_files(store: &Path) -> usize {
+    std::fs::read_dir(store.join("tmp"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("record-"))
+        .count()
+}
+
+/// Push one byte as a blob under `repository`.
+fn push_byte(server: &Served, repository: &str) -> u16 {
+    server.upload(repository, &sha(b"x"), b"x").status
+}
+
+#[test]
+fn records_count_against_the_store_bound() {
+    const BOUND: u64 = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let server = Served::start(
+        &store,
+        "127.0.0.1:0",
+        &["--max-bytes", &BOUND.to_string()],
+        &[],
+    );
+    // Each name makes a repository directory, `_blobs` and the record: three entries.
+    let statuses: Vec<u16> = (0..40)
+        .map(|n| push_byte(&server, &format!("repo-{n}")))
+        .collect();
+    let accepted = statuses.iter().filter(|s| **s == 201).count();
+    assert!(accepted > 0 && accepted < 40, "{statuses:?}");
+    assert!(
+        statuses[accepted..].iter().all(|s| *s == 413),
+        "the pushes stop with 413 and stay stopped: {statuses:?}"
+    );
+    let entries = entries_under(&store.join("repositories")).len() as u64;
+    assert!(
+        entries * RECORD_COST <= BOUND,
+        "{entries} records and directories cost more than {BOUND}"
+    );
+    assert!(bytes_under(&store) <= BOUND + RECORD_COST);
+}
+
+#[test]
+fn a_refused_record_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": []})).unwrap();
+    // One blob byte, a second blob byte, the index, and four entries: the record of "one" and its two directories,
+    // then exactly one more record.
+    let bound = (2 + index.len() as u64 + 4 * RECORD_COST).to_string();
+    let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", &bound], &[]);
+    assert_eq!(push_byte(&server, "one"), 201);
+    let before = entries_under(&store.join("repositories"));
+    assert_eq!(before.len(), 3);
+    // The blob is held, so only the record is refused. A deeper name would make more directories.
+    assert_eq!(push_byte(&server, "two/deeper/still"), 413);
+    // A manifest record is refused the same way.
+    assert_eq!(server.put_manifest("three", INDEX_TYPE, &index).status, 413);
+    assert_eq!(entries_under(&store.join("repositories")), before);
+    assert_eq!(record_files(&store), 0);
+    // The refusals claimed nothing: the one record that is left in the bound still fits.
+    assert_eq!(server.upload("one", &sha(b"y"), b"y").status, 201);
+    // A record that exists claims nothing.
+    assert_eq!(push_byte(&server, "one"), 201);
+}
+
+#[test]
+fn an_overlong_repository_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let server = Served::on(&store);
+    let long = "a".repeat(256);
+    let start = server.send("POST", &format!("/v2/{long}/blobs/uploads/"), None, b"");
+    assert_eq!(start.status, 400, "{}", start.text());
+    let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": []})).unwrap();
+    assert_eq!(server.put_manifest(&long, INDEX_TYPE, &index).status, 400);
+    assert!(entries_under(&store.join("repositories")).is_empty());
+    assert_eq!(record_files(&store), 0);
+    // 255 bytes is the limit and is allowed.
+    let edge = "a".repeat(255);
+    assert_eq!(
+        server
+            .send("POST", &format!("/v2/{edge}/blobs/uploads/"), None, b"")
+            .status,
+        202
+    );
+}
+
+#[test]
+fn the_record_budget_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let bound = (1 + 6 * RECORD_COST).to_string();
+    let args = ["--max-bytes", bound.as_str()];
+    let server = Served::start(&store, "127.0.0.1:0", &args, &[]);
+    assert_eq!(push_byte(&server, "one"), 201);
+    assert_eq!(push_byte(&server, "two"), 201);
+    assert_eq!(push_byte(&server, "three"), 413);
+    let before = entries_under(&store.join("repositories"));
+    drop(server);
+    // A fresh count would let "three" in.
+    let server = Served::start(&store, "127.0.0.1:0", &args, &[]);
+    assert_eq!(push_byte(&server, "three"), 413);
+    assert_eq!(entries_under(&store.join("repositories")), before);
+    // What is on disk still answers, and a record already there claims nothing.
+    assert_eq!(push_byte(&server, "two"), 201);
 }
