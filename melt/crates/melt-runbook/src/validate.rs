@@ -106,6 +106,48 @@ fn looks_like_a_secret(key: &str, value: &str) -> bool {
         || (key == "MELT_CMD" && command_has_inline_secret(value))
 }
 
+/// The `git clone`, `git fetch`, `git pull`, or `git checkout` a command runs, if any. It reads
+/// every word of the command, including the words inside a `sh -c` string, and skips git's own
+/// options (`git -C dir clone`). It checks every `git` in the command, not only the first.
+fn git_source_command(command: &str) -> Option<&'static str> {
+    let words = split_command(command).ok()?;
+    let tokens: Vec<&str> = words
+        .iter()
+        .flat_map(|w| {
+            w.split(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"')
+            })
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if token.rsplit('/').next() != Some("git") {
+            continue;
+        }
+        let mut rest = tokens[i + 1..].iter();
+        while let Some(next) = rest.next() {
+            if matches!(
+                *next,
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+            ) {
+                rest.next();
+                continue;
+            }
+            if next.starts_with('-') {
+                continue;
+            }
+            match *next {
+                "clone" => return Some("clone"),
+                "fetch" => return Some("fetch"),
+                "pull" => return Some("pull"),
+                "checkout" => return Some("checkout"),
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 fn command_has_inline_secret(command: &str) -> bool {
     let Ok(words) = split_command(command) else {
         return false;
@@ -246,7 +288,11 @@ fn check_meta(ctx: &mut Ctx<'_>, step: &Step, receipt_cap: Option<u32>) -> Optio
         Some("host") if kind == Kind::Gate => {
             ctx.bad("a gate waits for a person. It has no MELT_TARGET")
         }
-        Some("host") => {}
+        Some("host") => {
+            if let Some(sub) = git_source_command(cmd) {
+                ctx.bad(format!("a host step may not run git {sub}. A host holds no source code and no repository clone (ENV-P-007). Copy a release artifact there by digest instead"));
+            }
+        }
         Some(other) => ctx.bad(format!("MELT_TARGET must be runner or host, not {other:?}")),
     }
     if kind == Kind::Receipt {
