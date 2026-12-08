@@ -4,7 +4,7 @@
 // forge_test_skip::skipping! say: it prints `not run: <crate>::<test>: <reason>` on stderr, and it appends
 // `<crate>::<test>\t<reason>` to the file FORGE_TEST_SKIP_LOG names, because libtest discards a passing test's
 // output and the CI report reads the file (ci/skips.sh). Each name needs a row in ci/skips.tsv.
-// ci/skip-sites-check.sh refuses a hand-written `not run` line in these crates' tests.
+// ci/skip-sites.py refuses a hand-written `not run` line in these crates' tests.
 
 #![allow(dead_code)]
 

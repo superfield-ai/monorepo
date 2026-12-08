@@ -689,7 +689,7 @@ pub struct Overclaim {
 /// `<crate>::<test thread name>` and the reason to `FORGE_TEST_SKIP_LOG`.
 /// `ci/skips.sh` fails the run on a name `ci/skips.tsv` does not declare. Every early return of a
 /// fastenv test or of a test in a product that links fastenv goes through this function
-/// (`self-skipping-tests-declared-everywhere`; `ci/skip-sites-check.sh` refuses a hand-written line).
+/// (`self-skipping-tests-declared-everywhere`; `ci/skip-sites.py` refuses a hand-written line).
 pub fn record_skip(krate: &str, reason: &str) {
     let name = match std::thread::current().name() {
         Some(n) if n != "main" => format!("{krate}::{n}"),

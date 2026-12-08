@@ -5,7 +5,7 @@ libtest discards the output of a passing test, so a test that returns early for 
 and proves nothing. The rule (docs/engineering-strategy.md, "None of these tests skip silently"): such a test says
 `not run: <test>: <prerequisite>` through a recorder that also appends it to FORGE_TEST_SKIP_LOG, which
 ci/skips.sh gates and the CI report lists as skipped, and it is declared. This script reads source, never runs
-cargo, and fails by file and line on four things:
+cargo, and fails on four things (the first by file and line):
 
   1. A hand-written skip line. A `println!`, `eprintln!` or `writeln!(stderr, ..)` in test code whose first string
      starts with `not run`, `skip`, `skipping`, `[skip]` or `PREREQUISITE SKIPPED` (any case). Use a recorder:
@@ -40,8 +40,8 @@ DEFINES = {
     "crates/fastenv/tests/support/not_run.rs",
     "ci/skip_log.rs",
 }
-PRINT = re.compile(r"\b(?:e?println|writeln)!\(\s*(?:std::io::stderr\(\)\s*,\s*)?(?=\")")
-SKIP_LINE = re.compile(r'^"(?:not run|skip|\[skip\]|PREREQUISITE SKIPPED)', re.I)
+PRINT = re.compile(r"\b(?:e?print(?:ln)?|writeln)!\(\s*(?:(?:std::)?io::stderr\(\)\s*,\s*)?(?=\")")
+SKIP_LINE = re.compile(r'^"(?:LOUD:\s*)?(?:not run|skip|\[skip\]|PREREQUISITE SKIPPED)', re.I)
 RECORDER = re.compile(
     r"\bskipping!\(|\brecord_skip\(|\bforge_test_skip::record\(|\bskip_log::record_skip\(|\bnot_run\(")
 TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?mod\s")

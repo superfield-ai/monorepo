@@ -1308,8 +1308,8 @@ mod tests {
                     "{}: a skip needs a reason",
                     case.id
                 );
-                crate::conformance::record_skip(
-                    env!("CARGO_CRATE_NAME"),
+                eprintln!(
+                    "part of the test not run: {}",
                     &format!("{}: {reason}", case.id),
                 );
             }

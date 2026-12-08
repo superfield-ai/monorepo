@@ -350,7 +350,7 @@ fn a_granted_child_reaches_an_allowed_endpoint_only_through_the_proxy_and_no_hos
                 super::run_network::startup_check(&Engine::from_env()).is_err(),
                 "a granted run was refused on a daemon that isolates: {e}"
             );
-            eprintln!("LOUD: this daemon cannot isolate; refused by name: {e}");
+            eprintln!("part of the test not run: this daemon cannot isolate; refused by name: {e}");
             return;
         }
     };

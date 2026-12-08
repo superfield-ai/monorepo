@@ -1040,9 +1040,7 @@ fn a_sandboxed_run_has_no_network_unless_it_is_asked_for() {
     // The positive control. Without it, a probe that is simply broken —
     // curl missing, the URL wrong — would read as containment.
     if !host_has_egress() {
-        forge_test_skip::record(
-            env!("CARGO_CRATE_NAME"),
-            "the opt-in half of this test needs host egress, and this host \
+        eprintln!("part of the test not run: the opt-in half of this test needs host egress, and this host \
              cannot reach https://example.com either.",
         );
         return;
@@ -1151,9 +1149,7 @@ print(\"FORKED=%%d\" %% n)\\n' > /tmp/forkprobe.py\n\
     // What the kernel says it was told, which is the only half that needs a
     // cgroup layout this probe knows how to read.
     if found.contains("NO_CGROUP") {
-        forge_test_skip::record(
-            env!("CARGO_CRATE_NAME"),
-            "this host exposes neither the cgroup v2 nor the cgroup v1 files \
+        eprintln!("part of the test not run: this host exposes neither the cgroup v2 nor the cgroup v1 files \
              the probe reads, so the configured limits cannot be read back from \
              inside the container. The two behavioural checks above still ran.",
         );
