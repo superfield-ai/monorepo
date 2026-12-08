@@ -16,8 +16,8 @@
 //!    sends it under a request id derived from the persisted session and a persisted sequence, and compares the
 //!    desired spec digest and recorded generation with the observed generation and incarnation. A mutation names
 //!    the exact incarnation it targets, taken from the observation and never from a service name.
-//! 4. A new incarnation passes a health gate before the old one is stopped. An exclusive-write volume stops and
-//!    detaches the old writer first, and the record states the outage.
+//! 4. A new incarnation passes a health gate before the old one is stopped. An exclusive-write volume or a fixed
+//!    ingress port stops and detaches the old process first, and the record states the outage.
 //! 5. A failed gate rolls the code back to the previous recorded spec. The data on a volume is never rolled back,
 //!    and a request that claims it is refused.
 //!
@@ -215,7 +215,7 @@ pub enum Phase {
     Running,
     Failed,
     Stopped,
-    /// An exclusive volume's old writer is stopped and the new one is not yet healthy.
+    /// An exclusive volume's or fixed ingress port's old process is stopped and the new one is not yet healthy.
     Outage,
 }
 
