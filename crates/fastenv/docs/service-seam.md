@@ -539,11 +539,16 @@ Rules as implemented:
   the early return restored in the bulk loop,
   `end_job_of_on_a_full_disk_revokes_and_disconnects_every_token` fails because
   a token is left unrevoked.
-- Two windows are not closed, on a full disk or off it. Both are older than the
-  feature above and were found by reading its code, not run. A request that
-  passed the revocation check just before the revoke landed is admitted once,
-  and its connection stays open. Its later lines are refused. A token whose
-  issue is in progress while a bulk revoke selects its tokens is not selected.
+- A revoke holds against a racing request and a racing issue. A request records its
+  token on its connection first and reads revocation again after the record. A revoke that
+  returned before the record is seen by that read, which closes the connection and refuses
+  the request. A revoke that returns after the record closes the connection itself. A bulk
+  revoke (`end_job`, `end_job_of`, `retire_incarnation`) announces its selection, waits for
+  an issue under way, and then lists its tokens. An issue that matches the selection while
+  the revoke runs is refused (`grant-revoked`). An issue that starts after the bulk revoke
+  returned succeeds as before. Work a request already completed before the revoke returned
+  is not cancelled. `ControllerPlane::enforce` attempts every selected controller and names
+  each one whose expiry could not be written.
 
 - Delegation has no wire verb: `delegate_token` and `revoke_token` are deleted.
   `Authority::issue_child` is the library call. A child grant that is not a
