@@ -1885,6 +1885,8 @@ struct ProviderTools<'a> {
     cpus: Option<f64>,
     pids: Option<u64>,
     disk_bytes: Option<u64>,
+    /// The identity the database service runs as, when its `user:` names one of the image. A tool runs as it too.
+    image_user: Option<ImageIds>,
 }
 
 impl<'a> ProviderTools<'a> {
@@ -1909,6 +1911,14 @@ impl<'a> ProviderTools<'a> {
         if !not_ready.is_empty() {
             return Err(not_ready.join("; "));
         }
+        // DEFEAT HOOK (test build only): run the tool jobs as the host user, so the tool user assertion must fail.
+        #[cfg(test)]
+        let mapped = WireSpec {
+            image_user: mapped
+                .image_user
+                .filter(|_| !tests::DROP_TOOL_USER.with(|d| d.get())),
+            ..mapped
+        };
         Ok(ProviderTools {
             spec,
             image: mapped.image,
@@ -1920,6 +1930,7 @@ impl<'a> ProviderTools<'a> {
             cpus: mapped.limits.cpus,
             pids: mapped.limits.pids,
             disk_bytes: mapped.limits.disk_bytes,
+            image_user: mapped.image_user,
         })
     }
 
@@ -1972,6 +1983,7 @@ impl NativeTools for ProviderTools<'_> {
                 volume: self.broker_volume.clone(),
                 path: snapshot::BROKERS_TARGET.into(),
             }),
+            image_user: self.image_user,
         };
         let inc = jobs
             .start(&job)
@@ -2873,6 +2885,8 @@ mod tests {
     thread_local! {
         /// Drop the disk and cpu mapping in `map_as` on this thread. Defeat runs only.
         pub(super) static DROP_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Drop the image user of the snapshot tool jobs. Defeat runs only.
+        pub(super) static DROP_TOOL_USER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Drop the broker endpoint mounts in `map_as` on this thread. Defeat runs only.
         pub(super) static DROP_BROKER_MOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -4903,6 +4917,8 @@ mod tests {
         provider: FixtureProvider,
         /// The `limits` of every snapshot tool job the provider received, recorded by the operator thread.
         tool_limits: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// The whole spec of every snapshot tool job the provider received.
+        tool_specs: Arc<Mutex<Vec<serde_json::Value>>>,
         /// The brokers' listening sockets, held for the test's life.
         _brokers: Vec<std::os::unix::net::UnixListener>,
     }
@@ -4936,6 +4952,7 @@ mod tests {
                 dir,
                 provider,
                 tool_limits: Arc::default(),
+                tool_specs: Arc::default(),
                 _brokers: brokers,
             }
         }
@@ -5008,6 +5025,7 @@ mod tests {
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let (provider, snaps, log) = (n.provider.clone(), n.snaps(), seen.clone());
         let tool_limits = n.tool_limits.clone();
+        let tool_specs = n.tool_specs.clone();
         std::thread::spawn(move || {
             // A job is ended only once it is activated: a prepared job that ended could not be activated.
             let mut ended: HashMap<String, usize> = HashMap::new();
@@ -5033,6 +5051,7 @@ mod tests {
                     }
                     let spec = provider.spec_json("db-snapshot").unwrap();
                     tool_limits.lock().unwrap().push(spec["limits"].clone());
+                    tool_specs.lock().unwrap().push(spec.clone());
                     let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
                     let host = |p: &str| snaps.join(p.strip_prefix("/run/snapshot/").unwrap());
                     let after = |flag: &str| {
@@ -5243,6 +5262,71 @@ mod tests {
         tests::DROP_BOUNDS.with(|d| d.set(false));
         let e = bounds_sent(&n).expect_err("the limits assertion passed without the mapping");
         assert!(e.contains("disk_bytes\":null"), "{e}");
+    }
+
+    /// A snapshot spec whose database service names `user: postgres`, resolved from an image of the store under
+    /// the spec's root, and the digest of that image.
+    fn snapshot_spec_with_user(n: &Native) -> Spec {
+        let image = passwd_image();
+        let blobs = n.dir.join("melt/images/blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+        for (digest, bytes) in &image.blobs {
+            fs::write(blobs.join(digest.trim_start_matches("sha256:")), bytes).unwrap();
+        }
+        let from = format!("    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n");
+        let to = format!(
+            "    image: registry.example/db:1@{}\n    user: postgres\n    entrypoint: [/db]\n",
+            image.index
+        );
+        let text = n.snapshot_text();
+        assert!(text.contains(&from));
+        Spec::parse(&text.replace(&from, &to)).unwrap()
+    }
+
+    /// The `image_user` of every snapshot tool job the provider received, and of the database.
+    fn tool_users(n: &Native, spec: &Spec) -> (Vec<serde_json::Value>, serde_json::Value) {
+        let stop = Arc::new(AtomicBool::new(false));
+        operator(n, Arc::new(AtomicI32::new(0)), stop.clone());
+        let r = deploy(spec).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        let tools = n.tool_specs.lock().unwrap().clone();
+        (
+            tools.into_iter().map(|s| s["image_user"].clone()).collect(),
+            n.provider.spec_json("db").unwrap()["image_user"].clone(),
+        )
+    }
+
+    #[test]
+    fn a_snapshot_tool_job_runs_as_the_image_user_when_one_is_named() {
+        let want = serde_json::json!({"image_uid": 999, "image_gid": 998});
+        let n = Native::new("tooluser");
+        let (tools, db) = tool_users(&n, &snapshot_spec_with_user(&n));
+        assert_eq!(db, want);
+        assert!(!tools.is_empty(), "no snapshot tool job ran");
+        assert!(tools.iter().all(|u| *u == want), "{tools:?}");
+        // A database that names no user has tool jobs that run as the host user.
+        let n = Native::new("toolnouser");
+        let (tools, db) = tool_users(&n, &n.snapshot_spec());
+        assert!(db.is_null());
+        assert!(
+            !tools.is_empty() && tools.iter().all(|u| u.is_null()),
+            "{tools:?}"
+        );
+    }
+
+    /// The defeat run: tool jobs that drop the image user run as the host user, and the assertion above fails.
+    #[test]
+    fn defeat_run_dropping_the_tool_user_runs_the_tool_jobs_as_the_host_user() {
+        let n = Native::new("tooluserdefeat");
+        tests::DROP_TOOL_USER.with(|d| d.set(true));
+        let (tools, db) = tool_users(&n, &snapshot_spec_with_user(&n));
+        tests::DROP_TOOL_USER.with(|d| d.set(false));
+        assert!(!db.is_null());
+        assert!(
+            !tools.is_empty() && tools.iter().all(|u| u.is_null()),
+            "{tools:?}"
+        );
     }
 
     /// Every file under `dir` named `.pgpass`.
