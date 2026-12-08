@@ -2456,8 +2456,7 @@ The version 1 server now decides again about every incarnation its restart left 
   move the job only under the same gate. A job's own exit is recorded only while the job still reads `running`. A
   `stop` that finds the process already gone records `exited` with `unobserved` and the note
   `the process was already gone when the stop reached it`. A job that ended before the stop took the gate keeps the
-  record it has, and the stop is refused on `incarnation-state`. These edges cover recovery writes. A refused write of a launched job's own
-  exit is not held or retried.
+  record it has, and the stop is refused on `incarnation-state`.
 - **A recovery write the journal refuses.** When neither the end nor `uncertain` can be recorded, the daemon shows
   the incarnation as `uncertain` in the snapshot and in every other read of its state, with a note in the snapshot
   that says the write was refused and is retried. Nothing is written for that hold, so it is not an event.
@@ -2465,27 +2464,46 @@ The version 1 server now decides again about every incarnation its restart left 
   ends the hold. A restart decides again from the record. A terminal record that only fails to reach the disk is not a refusal: it is kept in memory and reported as not durable ("Journal and recovery,
   as implemented").
 - **A stream open.** It runs the same check as a request before it answers.
+- **Any refused write of a job's move** (feature `fastenv-refused-journal-write-marks-job-uncertain`). One rule at the
+  journal: when `Journal::transition` or `Journal::complete_noted` cannot write a move of a live incarnation (an exit, a
+  stop, a failure or `uncertain`), the incarnation is shown `uncertain` in every read, with a note that the write was refused
+  and is retried. This covers a launched job's own exit and a `stop` of a job taken over after a restart, as well as the
+  recovery writes above. The admission steps (`preparing`, `prepared`, `activating`) are not covered: no job runs yet. The
+  hold is in memory, so it is not an event. The recheck timer decides every held incarnation again from the process and the
+  cgroup, starts when a hold is made, and ends when none is left. A job whose process still runs keeps the hold until a
+  `stop` is recorded. The first move the journal records ends the hold.
+- **A read waits for the release that follows an end.** The recheck records an end and gives back the charge, the volumes
+  and the deadline under the job's gate, so a read that follows the end waits for the release. `Config::release_pause` is a
+  debug pause between the two.
 
 An open event stream learns of an end from the timer or from another request, so it can learn late: one interval, plus
 the 2 second grace of each `uncertain` cleanup the timer waits out before it. The 1 second interval is an
 implementer default, not an owner decision. Adoption applies only to a launcher whose jobs can outlive their server.
 On the Native provider every job still ends with its server.
 
-| Test (`tests/wire_lifecycle.rs`, a real daemon process ended with SIGKILL)                    | What it checks                                                          |
-| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `a_job_whose_payload_died_with_its_server_reads_ended_with_a_reason`                          | The next daemon's first answer says it ended, with the reason           |
-| `a_job_alive_across_a_restart_is_adopted_and_reads_running_until_its_payload_dies`            | Adopted and `running`. The first read after the payload dies says ended |
-| `an_uncertain_recovered_job_whose_payload_dies_is_ended_without_another_restart`              | The timer finishes an `uncertain` one once its process is gone          |
-| `a_recovered_job_whose_cgroup_empties_late_is_ended_by_the_timer`                             | Held `uncertain` and charged, then finished once the cgroup reads empty |
-| `a_stop_of_an_adopted_job_is_not_overtaken_by_a_read_or_the_timer`                            | The stop's own result is stored                                         |
-| `defeat_run_without_the_recheck_an_adopted_job_reads_running_after_its_payload_died` (defeat) | Without the recheck the job reads `running` after its payload died      |
-| `a_payload_killed_as_its_stop_begins_ends_with_a_reason`                                      | A paused stop, a killed payload: no `running` read, ended with a reason |
-| `an_adopted_payload_killed_as_its_stop_begins_ends_with_a_reason`                             | The same for an adopted job                                             |
-| `defeat_run_without_the_stop_hold_a_dead_job_reads_running_as_its_stop_begins` (defeat)       | Without the hold the dead job reads `running` during the pause          |
-| `a_refused_recovery_write_leaves_the_job_uncertain_and_is_retried`                            | Refused writes: `uncertain` and charged, then recorded on disk          |
-| `defeat_run_without_the_unrecorded_hold_a_refused_recovery_write_reads_running` (defeat)      | Without the hold the dead job reads `running`                           |
-| `opening_an_event_stream_records_the_end_of_a_dead_adopted_job`                               | With the timer an hour away, a stream opened after the death has it     |
-| `defeat_run_without_the_stream_open_check_the_stream_misses_the_end` (defeat)                 | Without the check at the open the stream does not carry the end         |
+| Test (`tests/wire_lifecycle.rs`, a real daemon process ended with SIGKILL)                     | What it checks                                                          |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `a_job_whose_payload_died_with_its_server_reads_ended_with_a_reason`                           | The next daemon's first answer says it ended, with the reason           |
+| `a_job_alive_across_a_restart_is_adopted_and_reads_running_until_its_payload_dies`             | Adopted and `running`. The first read after the payload dies says ended |
+| `an_uncertain_recovered_job_whose_payload_dies_is_ended_without_another_restart`               | The timer finishes an `uncertain` one once its process is gone          |
+| `a_recovered_job_whose_cgroup_empties_late_is_ended_by_the_timer`                              | Held `uncertain` and charged, then finished once the cgroup reads empty |
+| `a_stop_of_an_adopted_job_is_not_overtaken_by_a_read_or_the_timer`                             | The stop's own result is stored                                         |
+| `defeat_run_without_the_recheck_an_adopted_job_reads_running_after_its_payload_died` (defeat)  | Without the recheck the job reads `running` after its payload died      |
+| `a_payload_killed_as_its_stop_begins_ends_with_a_reason`                                       | A paused stop, a killed payload: no `running` read, ended with a reason |
+| `an_adopted_payload_killed_as_its_stop_begins_ends_with_a_reason`                              | The same for an adopted job                                             |
+| `defeat_run_without_the_stop_hold_a_dead_job_reads_running_as_its_stop_begins` (defeat)        | Without the hold the dead job reads `running` during the pause          |
+| `a_refused_recovery_write_leaves_the_job_uncertain_and_is_retried`                             | Refused writes: `uncertain` and charged, then recorded on disk          |
+| `defeat_run_without_the_unrecorded_hold_a_refused_recovery_write_reads_running` (defeat)       | Without the hold the dead job reads `running`                           |
+| `opening_an_event_stream_records_the_end_of_a_dead_adopted_job`                                | With the timer an hour away, a stream opened after the death has it     |
+| `defeat_run_without_the_stream_open_check_the_stream_misses_the_end` (defeat)                  | Without the check at the open the stream does not carry the end         |
+| `a_refused_write_of_a_jobs_own_exit_leaves_it_uncertain_and_is_retried`                        | A refused own exit reads `uncertain` and charged, then is recorded      |
+| `defeat_run_without_the_journal_hold_a_refused_own_exit_reads_running` (defeat)                | Without the journal hold the job reads `running`                        |
+| `a_refused_stop_write_after_a_takeover_leaves_the_job_uncertain`                               | A refused stop after a restart reads `uncertain`, then a stop records   |
+| `defeat_run_without_the_journal_hold_a_refused_stop_reads_running` (defeat)                    | Without the journal hold the job reads `running`                        |
+| `an_event_stream_opened_during_a_paused_stop_reports_the_true_state`                           | The open waits for the stop, and the stream carries the end             |
+| `defeat_run_without_the_stop_hold_a_stream_opens_during_a_paused_stop` (defeat)                | Without the hold the open is answered during the pause                  |
+| `a_read_of_an_end_waits_for_the_release_that_follows_it`                                       | A paused release: a second read waits for it                            |
+| `defeat_run_with_the_release_outside_the_gate_a_read_sees_the_end_before_the_release` (defeat) | Outside the gate the read sees the end with the charge still held       |
 
 At grant tier, the job still exiting at restart in `tests/native_faults.rs` is finished by the same daemon once it has
 gone. These are developer-host and fixture runs, advisory.
