@@ -102,6 +102,10 @@ pub mod org_vm_guest;
 #[cfg(feature = "redesign-pending")]
 pub mod privileged_harness;
 pub mod quota;
+// vm_snapshot — optional, experimental VM snapshot and resume with deduplicated storage
+// (fastenv-vm-snapshot-resume-dedup). Off by default: not compiled without the `vm-snapshot` feature.
+#[cfg(feature = "vm-snapshot")]
+pub mod vm_snapshot;
 // recovery — daemon restart: adopt or kill by proven process identity.
 pub mod recovery;
 #[cfg(feature = "redesign-pending")]

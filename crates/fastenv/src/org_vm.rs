@@ -43,6 +43,12 @@ use sha2::{Digest, Sha256};
 use crate::org_vm_guest::{ChannelError, ChannelKey, ConfigDrive, GuestChannel};
 use crate::placement::OrgVmPrerequisite;
 
+// Optional, experimental snapshot and resume (fastenv-vm-snapshot-resume-dedup). A child module so
+// it reaches the private lifecycle helpers. Not compiled without the `vm-snapshot` feature.
+#[cfg(feature = "vm-snapshot")]
+#[path = "vm_snapshot/supervisor.rs"]
+pub mod snapshot_ext;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
