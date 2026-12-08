@@ -99,6 +99,10 @@ pub struct RunLedgerContext<'a> {
     pub workflow_source: &'a str,
     /// The plan group the run was for; empty when unknown.
     pub group: &'a str,
+    /// `forgectl-late-ci-record-keeps-counts`: the run id the caller minted
+    /// with [`mint_run_id`], so the report it named for this run carries the
+    /// same id. Empty: the executor mints one.
+    pub run_id: &'a str,
 }
 
 /// What the unconfined refusal starts with. A caller that recorded a refused
@@ -1063,7 +1067,11 @@ impl RunExecutor {
                 }
             },
         };
-        let run_id = generate_run_id(&step.id);
+        let run_id = if ledger.run_id.is_empty() {
+            generate_run_id(&step.id)
+        } else {
+            ledger.run_id.to_string()
+        };
         // `docker-api-job-carries-trace-context`: the trace context this
         // process was given is the one the run — and the job container flowd
         // starts for it — joins. Read once here, so `bound::run_step` takes
@@ -1306,6 +1314,13 @@ pub fn describe_lines(step_id: &str, verdict: &DryRunVerdict) -> Vec<String> {
 /// `forgectl ci cancel <handle>` cancels every step it submitted.
 pub fn run_handle() -> String {
     std::process::id().to_string()
+}
+
+/// A run id for `step_id`, as the executor would mint it. A caller that needs
+/// the id before the run starts mints it here and passes it in
+/// [`RunLedgerContext::run_id`].
+pub fn mint_run_id(step_id: &str) -> String {
+    generate_run_id(step_id)
 }
 
 fn generate_run_id(step_id: &str) -> String {

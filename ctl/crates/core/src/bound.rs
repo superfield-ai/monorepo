@@ -427,6 +427,12 @@ pub mod wire {
         pub kind: String,
         pub matched: Option<LedgerVerdictLine>,
         pub newest_for_sha: Option<LedgerVerdictLine>,
+        /// `forgectl-late-ci-record-keeps-counts`: every line for the exact
+        /// (project, sha, hash), oldest first. A scoped run is one line per
+        /// group command, and only these say that every group ran. Absent
+        /// from a flowd that predates it, which reads as empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub all_matched: Vec<LedgerVerdictLine>,
     }
 
     /// `ci-scheduled-and-tag-triggered-runs`: the request kind that names a

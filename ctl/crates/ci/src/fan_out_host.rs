@@ -115,6 +115,7 @@ impl StepRunPort for RunExecutorPort<'_> {
                 workflow_source: "",
                 group: "",
                 allow_unconfined: false,
+                run_id: "",
             },
         );
         let reply = if out.success {
