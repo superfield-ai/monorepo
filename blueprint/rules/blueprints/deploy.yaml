@@ -291,7 +291,7 @@ rules:
       happens off the target host, in CI or on the build host, before the
       deploy starts. The target host never builds and never holds source
       (ENV-P-007). It receives the built artifacts and configuration by
-      digest (ENV-P-008). These steps are scripted, idempotent, and
+      a scripted copy and checks them by digest (ENV-P-008). These steps are scripted, idempotent, and
       non-interactive. No SSH, no manual file copy, no memorized command
       sequences.
     links:

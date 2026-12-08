@@ -625,6 +625,11 @@ fn a_host_step_may_not_clone_fetch_or_check_out_source() {
         "/usr/bin/git fetch origin main",
         "git -C /srv/app checkout main",
         "sh -c 'cd /srv/app && git checkout main'",
+        "sh -c 'git clone u'",
+        "git status && git clone u /srv/app",
+        "git --version; git fetch origin",
+        "git -c advice.detachedHead=false fetch origin",
+        "git pull",
     ] {
         let mut f = ok_flow();
         let s = step(&mut f, "stage:backup-restore-proof");
