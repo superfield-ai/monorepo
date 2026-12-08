@@ -1020,8 +1020,8 @@ fn docs_name_the_stage() {
 }
 
 /// The deploy design doc names the two session behaviours an operator meets on
-/// upgrade (feature `deploy-guide-secret-store-names-the-socket`, merge
-/// a0164d3a1).
+/// upgrade (feature `deploy-guide-secret-store-names-the-socket`). Both came
+/// with the merge of `ccsd-hand-bound-db-session-renewal` (a0164d3a1).
 #[test]
 fn deploy_doc_names_the_session_changes() {
     let read = |path: &str| {
