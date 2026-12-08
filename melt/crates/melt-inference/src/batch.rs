@@ -87,9 +87,10 @@ impl Serialize for BatchHandle {
 /// Why one batch item has no completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemError {
-    /// The provider reports the item failed, with its error type.
+    /// The provider reports the item failed, with its error type and message.
     Errored {
         error_type: String,
+        message: String,
     },
     Canceled,
     Expired,

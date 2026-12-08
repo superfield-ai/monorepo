@@ -569,7 +569,7 @@ fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
                 tokens = tokens.saturating_add(usage_tokens(&done));
                 json!({"status": "refused", "text": done.text, "usage": usage_json(&done)})
             }
-            Err(ItemError::Errored { error_type }) => {
+            Err(ItemError::Errored { error_type, .. }) => {
                 json!({"status": "errored", "error_type": error_type})
             }
             Err(ItemError::Canceled) => json!({"status": "canceled"}),

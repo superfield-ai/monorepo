@@ -112,7 +112,7 @@ No error carries a response body, a prompt, document text or the key. A JSON par
 
 ## Credentials
 
-`CredentialSource::load` returns an `ApiKey`, which zeroes its memory on drop and prints as `<redacted>`. The interim `SealedFileSource` reads master keys through `melt_cred::keyfile` and an envelope written by `melt_cred::kms` from a second file. Both files must be private to their owner: a missing file or one that group or world can read is refused. When melt-cred's leases land, a lease source replaces this one behind the same trait.
+`CredentialSource::load` returns an `ApiKey`, which zeroes its memory on drop and prints as `<redacted>`. The interim `SealedFileSource` reads master keys through `melt_cred::keyfile` and an envelope written by `melt_cred::kms` from a second file. Both files must be private to their owner: a missing file or one that group or world can read is refused. When melt-cred's leases land, a lease source replaces this one behind the same trait. A refused lease has its own variants, never `Io`: `CredentialError::LeaseTtl` names the requested and the allowed lease time, and `CredentialError::Lease` carries the lease error's text. Only a real file problem reads as a sealed key file error.
 
 ## Telemetry
 

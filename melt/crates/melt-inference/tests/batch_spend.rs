@@ -79,7 +79,8 @@ async fn reserve_at_submit_then_settle_every_outcome_and_release_the_rest() {
     assert_eq!(
         results.items[1].outcome.as_ref().unwrap_err(),
         &ItemError::Errored {
-            error_type: "overloaded_error".into()
+            error_type: "overloaded_error".into(),
+            message: "".into()
         }
     );
     assert_eq!(
