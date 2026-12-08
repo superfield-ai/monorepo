@@ -33,7 +33,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -471,7 +471,45 @@ struct Inner {
     owners: BTreeMap<String, String>,
     /// transaction -> the jobs it fences. Memory only: the transaction's own journal re-fences.
     policy_fences: BTreeMap<String, BTreeSet<String>>,
+    /// Bulk revokes that have started and not yet revoked every token they selected. An issue that
+    /// matches one is refused: its token would be missed by the selection.
+    ending: BTreeMap<u64, Ending>,
+    next_ending: u64,
 }
+
+/// What a bulk revoke selects its tokens by.
+#[derive(Debug, Clone)]
+enum Ending {
+    Job(String),
+    JobOf { principal: String, job: String },
+    Incarnation(String),
+}
+
+impl Ending {
+    fn selects(&self, principal: &str, job: &str, incarnation: &str) -> bool {
+        match self {
+            Ending::Job(j) => j == job,
+            Ending::JobOf {
+                principal: p,
+                job: j,
+            } => p == principal && j == job,
+            Ending::Incarnation(i) => i == incarnation,
+        }
+    }
+}
+
+/// The points at which a test hook may pause the authority. Debug builds only.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    /// A request passed `verify` and has not yet been recorded on its connection.
+    AfterVerify,
+    /// A bulk revoke selected its tokens and has revoked none of them yet.
+    AfterSelect,
+}
+
+#[cfg(debug_assertions)]
+type PauseHook = Arc<dyn Fn(Pause) + Send + Sync>;
 
 /// The daemon's token authority. One per service generation: its key dies with
 /// it, so a restart refuses every earlier token.
@@ -482,6 +520,13 @@ pub struct Authority {
     svc_gen: String,
     daemon_uid: u32,
     inner: Mutex<Inner>,
+    /// Held shared for the whole of an issue, and exclusively while a bulk revoke selects its tokens,
+    /// so no issue is half done at the moment of selection.
+    issuing: RwLock<()>,
+    #[cfg(debug_assertions)]
+    pause_hook: Mutex<Option<PauseHook>>,
+    #[cfg(debug_assertions)]
+    defeat_issue_exclusion: std::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for Authority {
@@ -510,7 +555,37 @@ impl Authority {
             svc_gen: fresh_uuid()?,
             daemon_uid,
             inner: Mutex::new(Inner::default()),
+            issuing: RwLock::new(()),
+            #[cfg(debug_assertions)]
+            pause_hook: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            defeat_issue_exclusion: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Test hook: `hook` runs at each [`Pause`] point and may block there.
+    #[cfg(debug_assertions)]
+    pub fn set_pause_hook(&self, hook: Option<PauseHook>) {
+        *self.pause_hook.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// Defeat: a bulk revoke stops excluding a concurrent issue.
+    #[cfg(debug_assertions)]
+    pub fn set_defeat_issue_exclusion(&self, on: bool) {
+        self.defeat_issue_exclusion
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(debug_assertions)]
+    fn pause(&self, at: Pause) {
+        let hook = self
+            .pause_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(h) = hook {
+            h(at);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -737,6 +812,9 @@ impl Authority {
         if self.job_fenced(job) {
             return Err(refuse("job", POLICY_FENCED));
         }
+        // Shared for the rest of the issue: a bulk revoke waits for this issue to be recorded before
+        // it selects, and an issue that starts after the revoke began is refused below.
+        let _issuing = self.issuing.read().unwrap_or_else(|p| p.into_inner());
         let now = self.clock.now_ms();
         // The default lifetime is clamped to the cap. An explicit one is not.
         let ttl = match ttl_ms {
@@ -772,6 +850,14 @@ impl Authority {
                 .map(|i| i.as_str().to_owned())
                 .unwrap_or_default()
         };
+        if self
+            .lock()
+            .ending
+            .values()
+            .any(|e| e.selects(principal, job, &incarnation))
+        {
+            return Err(refuse("token", GRANT_REVOKED));
+        }
         let tid = fresh_uuid().map_err(|_| refuse("token", TOKEN_INVALID))?;
         let claims = Claims {
             v: 1,
@@ -889,41 +975,74 @@ impl Authority {
         outcome
     }
 
+    /// Revoke every token `ending` selects. The selection is announced first, so an issue that
+    /// starts later is refused, and an issue under way finishes before the tokens are listed. A
+    /// token is therefore revoked here or never issued.
+    fn end_selected(&self, ending: Ending, reason: &str) -> Result<usize, Refusal> {
+        #[cfg(debug_assertions)]
+        let defeated = self
+            .defeat_issue_exclusion
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(debug_assertions))]
+        let defeated = false;
+        let key = {
+            let mut g = self.lock();
+            g.next_ending += 1;
+            let key = g.next_ending;
+            if !defeated {
+                g.ending.insert(key, ending.clone());
+            }
+            key
+        };
+        let ids: Vec<String> = {
+            let _wait =
+                (!defeated).then(|| self.issuing.write().unwrap_or_else(|p| p.into_inner()));
+            self.lock()
+                .tokens
+                .iter()
+                .filter(|(_, t)| {
+                    ending.selects(
+                        &t.claims.aud_principal,
+                        &t.claims.job,
+                        &t.claims.incarnation,
+                    )
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        // Removed on every exit, a panic included: a leaked selector would refuse issues for good.
+        struct Announced<'a>(&'a Authority, u64);
+        impl Drop for Announced<'_> {
+            fn drop(&mut self) {
+                self.0.lock().ending.remove(&self.1);
+            }
+        }
+        let _announced = Announced(self, key);
+        #[cfg(debug_assertions)]
+        self.pause(Pause::AfterSelect);
+        self.revoke_each(&ids, reason)
+    }
+
     /// The job ended or was cancelled: revoke every token of the job.
     pub fn end_job(&self, job: &str, reason: &str) -> Result<usize, Refusal> {
-        let ids: Vec<String> = self
-            .lock()
-            .tokens
-            .iter()
-            .filter(|(_, t)| t.claims.job == job)
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.revoke_each(&ids, reason)
+        self.end_selected(Ending::Job(job.to_owned()), reason)
     }
 
     /// The job ended or was cancelled: revoke every token of the job that was issued to `principal`.
     /// A token another principal holds for the same name is left alone.
     pub fn end_job_of(&self, principal: &str, job: &str, reason: &str) -> Result<usize, Refusal> {
-        let ids: Vec<String> = self
-            .lock()
-            .tokens
-            .iter()
-            .filter(|(_, t)| t.claims.job == job && t.claims.aud_principal == principal)
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.revoke_each(&ids, reason)
+        self.end_selected(
+            Ending::JobOf {
+                principal: principal.to_owned(),
+                job: job.to_owned(),
+            },
+            reason,
+        )
     }
 
     /// The incarnation is retired: revoke every token bound to it.
     pub fn retire_incarnation(&self, inc: &IncarnationId, reason: &str) -> Result<usize, Refusal> {
-        let ids: Vec<String> = self
-            .lock()
-            .tokens
-            .iter()
-            .filter(|(_, t)| t.claims.incarnation == inc.as_str())
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.revoke_each(&ids, reason)
+        self.end_selected(Ending::Incarnation(inc.as_str().to_owned()), reason)
     }
 
     fn close_connections_of(&self, token_id: &str) {
@@ -1152,11 +1271,30 @@ impl Authority {
         Ok(claims.aud_principal)
     }
 
-    fn note_seen(&self, conn: u64, claims: &Claims) {
-        let mut g = self.lock();
-        if let Some(rec) = g.conns.get_mut(&conn) {
-            rec.seen.insert(claims.tid.clone());
-            rec.seen.extend(claims.ancestors.iter().cloned());
+    /// Record that a connection presented `claims`, then read revocation again. The record comes
+    /// first: a revoke that lands later closes this connection, and one that landed earlier is seen
+    /// by the read, which closes it here and refuses the request.
+    fn note_seen(&self, conn: u64, claims: &Claims, recheck: bool) -> Result<(), Refusal> {
+        {
+            let mut g = self.lock();
+            if let Some(rec) = g.conns.get_mut(&conn) {
+                rec.seen.insert(claims.tid.clone());
+                rec.seen.extend(claims.ancestors.iter().cloned());
+            }
+        }
+        if recheck
+            && (self.journal.is_revoked(&claims.tid)
+                || claims.ancestors.iter().any(|a| self.journal.is_revoked(a)))
+        {
+            self.close_connection(conn);
+            return Err(refuse("token", GRANT_REVOKED));
+        }
+        Ok(())
+    }
+
+    fn close_connection(&self, conn: u64) {
+        if let Some(s) = self.lock().conns.get(&conn).and_then(|r| r.stream.as_ref()) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -1987,6 +2125,8 @@ pub enum Defeat {
     None,
     /// Substitute the original connection peer for per-request sender verification.
     SubstituteConnectionPeer,
+    /// Record a request on its connection without reading revocation again afterwards.
+    SkipRevocationRecheck,
 }
 
 /// One accepted connection. It carries no authority.
@@ -2062,7 +2202,7 @@ impl Conn {
         #[cfg(debug_assertions)]
         let sender = match self.defeat {
             Defeat::SubstituteConnectionPeer => Some(self.peer.as_ref()),
-            Defeat::None => sender,
+            Defeat::None | Defeat::SkipRevocationRecheck => sender,
         };
         let peer: &dyn PeerProof = match sender {
             Some(p) => p,
@@ -2070,7 +2210,13 @@ impl Conn {
             None => self.peer.as_ref(),
         };
         let (claims, host_uid) = self.auth.verify(&wire, peer)?;
-        self.auth.note_seen(self.id, &claims);
+        #[cfg(debug_assertions)]
+        self.auth.pause(Pause::AfterVerify);
+        #[cfg(debug_assertions)]
+        let recheck = self.defeat != Defeat::SkipRevocationRecheck;
+        #[cfg(not(debug_assertions))]
+        let recheck = true;
+        self.auth.note_seen(self.id, &claims, recheck)?;
         let view = view_of(&req)?;
         self.authorize(claims, host_uid, view, req)
     }

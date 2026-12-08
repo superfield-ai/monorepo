@@ -727,6 +727,11 @@ impl Reservations {
         self.store.set_write_failure(on);
     }
 
+    /// Test hook: the next `n` state writes fail, then writes succeed again.
+    pub fn fail_next_writes(&self, n: u32) {
+        self.store.fail_next_writes(n);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         // A poisoned lock means a panic mid-update. The state in memory was
         // only ever replaced after a successful write, so it is still a state

@@ -61,6 +61,8 @@ pub struct Store {
     _lock: File,
     /// Test hook: while set, every write fails before it touches the disk.
     fail_writes: AtomicBool,
+    /// Test hook: the next this-many writes fail, then writes succeed again.
+    fail_next: std::sync::atomic::AtomicU32,
 }
 
 impl Store {
@@ -104,6 +106,7 @@ impl Store {
                 file,
                 _lock: lock,
                 fail_writes: AtomicBool::new(false),
+                fail_next: std::sync::atomic::AtomicU32::new(0),
             },
             state,
         ))
@@ -114,6 +117,15 @@ impl Store {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(StoreError::Io(io::Error::other(
                 "write refused (test hook)",
+            )));
+        }
+        if self
+            .fail_next
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(StoreError::Io(io::Error::other(
+                "write refused once (test hook)",
             )));
         }
         let bytes = serde_json::to_vec(state).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -137,6 +149,11 @@ impl Store {
     /// refusal that a failed write must cause.
     pub fn set_write_failure(&self, on: bool) {
         self.fail_writes.store(on, Ordering::SeqCst);
+    }
+
+    /// Make the next `n` writes fail, then let writes succeed again.
+    pub fn fail_next_writes(&self, n: u32) {
+        self.fail_next.store(n, Ordering::SeqCst);
     }
 
     pub fn dir(&self) -> &Path {
