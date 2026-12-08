@@ -684,6 +684,7 @@ impl TaskExecutor {
             },
             // A task reaches no database through a CCSD broker.
             broker_mount: None,
+            image_user: None,
         }
     }
 
