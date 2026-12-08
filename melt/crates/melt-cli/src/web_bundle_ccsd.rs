@@ -6,7 +6,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use melt_cred::ccsd::{CcsdClient, CcsdError};
-
 use melt_web_bundle::{ManifestSignature, ManifestSigner, SignerError};
 
 /// How long one read or write on CCSD's socket may take.

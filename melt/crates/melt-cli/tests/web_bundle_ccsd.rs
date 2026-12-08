@@ -429,7 +429,7 @@ fn typed_sign_with_format(site: &Site, format: u8) -> ccsd_protocol::Message {
 /// payload as a transaction before it looks at the key class, so it refuses as `Malformed` (code 112), never as
 /// `wrong key class` (`docs/decisions.md` 2026-11-25, `docs/design/web-bundle.md`, "Tests").
 #[test]
-fn a_format_1_request_is_refused_by_ccsd_as_malformed_and_melt_prints_that() {
+fn a_format_1_request_is_refused_by_ccsd_as_malformed() {
     let site = Site::start(me());
     site.create_key(KEY, me());
     match typed_sign_with_format(&site, 1) {
