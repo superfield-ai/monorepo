@@ -516,4 +516,53 @@ mod tests {
             read.get()
         );
     }
+
+    struct BytesSource(Vec<u8>);
+
+    impl BlobSource for BytesSource {
+        fn manifest(&self, _: &Digest) -> Result<Box<dyn Read + '_>> {
+            unreachable!("the layer is looked at directly")
+        }
+        fn blob(&self, _: &Digest) -> Result<Box<dyn Read + '_>> {
+            Ok(Box::new(&self.0[..]))
+        }
+    }
+
+    #[test]
+    fn a_gzip_layer_that_unpacks_past_the_bound_is_refused_and_one_at_the_bound_is_read() {
+        use std::io::Write;
+        // A 4 MiB zero entry gzips to a few KiB: the blob bound alone would let it through.
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4 << 20);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, "big", std::io::repeat(0).take(4 << 20))
+            .unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(PASSWD.len() as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, "etc/passwd", PASSWD.as_bytes())
+            .unwrap();
+        let tar = tar.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar).unwrap();
+        let blob = gz.finish().unwrap();
+        assert!(blob.len() < 64 << 10, "the bomb is {} bytes", blob.len());
+        let layer = Layer {
+            digest: Digest::of(&blob),
+            size: blob.len() as u64,
+            compression: Compression::Gzip,
+        };
+        let src = BytesSource(blob);
+        let e = look_within(&src, &layer, 1 << 20, 1 << 20).unwrap_err();
+        assert!(e.to_string().contains("unpacks to more than"), "{e}");
+        // The reader stops at the first of the two zero blocks that end the tar. At exactly the bytes it reads, the
+        // same layer gives its passwd file, and a bound one byte short refuses.
+        let at = tar.len() as u64 - 512;
+        assert!(matches!(
+            look_within(&src, &layer, 1 << 20, at),
+            Ok(Seen::File(b)) if b == PASSWD.as_bytes()
+        ));
+        assert!(look_within(&src, &layer, 1 << 20, at - 1).is_err());
+    }
 }

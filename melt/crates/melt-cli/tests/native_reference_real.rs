@@ -2233,7 +2233,6 @@ fn grant_host_the_reference_app_deploys_serves_scales_and_stops() {
     // Nothing failed, so nothing is kept: the run's directory goes, and no ticker makes its `job-output` again.
     let root = run.root();
     drop(run);
-    std::thread::sleep(Duration::from_millis(200));
     assert!(
         !root.exists(),
         "{} was left under ~/tmp, as {:?}",
