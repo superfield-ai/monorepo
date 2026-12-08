@@ -799,8 +799,10 @@ fn records_count_against_the_store_bound() {
 fn a_refused_record_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
-    // The blob and one repository's record and two directories fit, and nothing more does.
-    let bound = (1 + 3 * RECORD_COST + RECORD_COST).to_string();
+    let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": []})).unwrap();
+    // One blob byte, a second blob byte, the index, and four entries: the record of "one" and its two directories,
+    // then exactly one more record.
+    let bound = (2 + index.len() as u64 + 4 * RECORD_COST).to_string();
     let server = Served::start(&store, "127.0.0.1:0", &["--max-bytes", &bound], &[]);
     assert_eq!(push_byte(&server, "one"), 201);
     let before = entries_under(&store.join("repositories"));
@@ -808,10 +810,11 @@ fn a_refused_record_leaves_nothing() {
     // The blob is held, so only the record is refused. A deeper name would make more directories.
     assert_eq!(push_byte(&server, "two/deeper/still"), 413);
     // A manifest record is refused the same way.
-    let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": []})).unwrap();
     assert_eq!(server.put_manifest("three", INDEX_TYPE, &index).status, 413);
     assert_eq!(entries_under(&store.join("repositories")), before);
     assert_eq!(record_files(&store), 0);
+    // The refusals claimed nothing: the one record that is left in the bound still fits.
+    assert_eq!(server.upload("one", &sha(b"y"), b"y").status, 201);
     // A record that exists claims nothing.
     assert_eq!(push_byte(&server, "one"), 201);
 }

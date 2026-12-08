@@ -150,8 +150,10 @@ impl Node {
         // Every record file and directory on disk counts, so a restart does not reset the count.
         let mut pending = vec![dir.join("repositories")];
         while let Some(d) = pending.pop() {
-            let Ok(entries) = fs::read_dir(&d) else {
-                continue;
+            let entries = match fs::read_dir(&d) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(at(&e)),
             };
             for e in entries {
                 let e = e.map_err(|e| at(&e))?;
@@ -550,8 +552,12 @@ async fn put_manifest(
 /// A repository path as fastenv's pull accepts it: segments of lowercase letters, digits, `.`, `_` and `-`, none
 /// empty and none starting with a separator. Nothing here can leave the store.
 fn is_repository(path: &str) -> bool {
+    path.len() <= REPOSITORY_LIMIT && has_repository_shape(path)
+}
+
+/// Whether `path` is a repository name in everything but its length.
+fn has_repository_shape(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= REPOSITORY_LIMIT
         && path.split('/').all(|s| {
             s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
                 && s.chars().all(|c| {
@@ -565,10 +571,22 @@ fn is_overlong_repository(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v2/") else {
         return false;
     };
-    ["/blobs/uploads/", "/manifests/", "/blobs/"]
-        .iter()
-        .filter_map(|m| rest.rfind(m).map(|i| &rest[..i]))
-        .any(|r| r.len() > REPOSITORY_LIMIT)
+    let repository = if let Some(r) = rest.strip_suffix("/blobs/uploads/") {
+        r
+    } else {
+        let Some((front, _)) = rest.rsplit_once('/') else {
+            return false;
+        };
+        match front
+            .strip_suffix("/blobs/uploads")
+            .or_else(|| front.strip_suffix("/manifests"))
+            .or_else(|| front.strip_suffix("/blobs"))
+        {
+            Some(r) => r,
+            None => return false,
+        }
+    };
+    repository.len() > REPOSITORY_LIMIT && has_repository_shape(repository)
 }
 
 /// What a path under `/v2/` names.
