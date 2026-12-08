@@ -3027,6 +3027,10 @@ gets `uid_map` EPERM and the test prints `not run: ... no-host-grant`. Run the
 grant-host tests with `FASTENV_HOST_GRANT=1`. `src/throwaway.rs` never consults
 `GRANT_PATH`: only the test harness chooses it.
 
+**Starting a shell for a grant-host run** (feature `native-grant-host-run-notes`). The tests that start a throwaway server need a process under a cgroup v2 subtree delegated to the uid, which `check_host` tests as a `user@UID.service` parent in `/proc/self/cgroup` and refuses as `no-cgroup-delegation`. The same holds for Melt's `native_reference_real` grant-host cases (`wire_serve::delegated_placement`). The cases of `crates/fastenv/tests/grant_host.rs` run jobs straight through the launcher and check only the grant probe. A shell started outside the user service (a plain `ssh` session is under `session-N.scope`) is refused. Start it with `systemd-run --user --scope -p Delegate=yes bash`, then run the tests with `FASTENV_HOST_GRANT=1` from there. Checked on 8 December 2026 (systemd 255, kernel 6.8.0-147-generic, ordinary user): `systemd-run --user --scope -p Delegate=yes cat /proc/self/cgroup` printed a path under `user@1003.service/app.slice/` and exited 0. Advisory.
+
+**Not run on the real server here: `scram_verifier`.** No case in `crates/fastenv/tests/grant_host.rs` or in the real-server wire tests runs a job with `scram_verifier`. The one real-server run of it is Melt's `grant_host_the_reference_app_deploys_serves_scales_and_stops`, for the `initdb` job only (`melt/docs/design/deploy.md`, "Starting a shell for the grant-host cases" and the grant-tier runs of 28 November 2026).
+
 The installed launcher is not the same binary as a fresh build (`cmp` differs at
 byte 26 on this host, 15 November 2026). It lists `barrier map-user nest-scope
 nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse`. Two
