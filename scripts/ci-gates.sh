@@ -386,6 +386,7 @@ step "ci gate order"
 check bash tests/ci-gates-order-selftest.sh
 check bash scripts/check-agents-build-dir.sh
 check bash tests/agents-build-dir-selftest.sh
+check bash tests/ci-image-hand-run-logs-selftest.sh
 check bash scripts/check-cargo-config.sh
 check bash tests/cargo-config-selftest.sh
 check bash scripts/check-node-disk-ledger.sh
