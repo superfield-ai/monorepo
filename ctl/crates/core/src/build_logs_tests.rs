@@ -186,3 +186,60 @@ fn the_copy_for_another_file_system_keeps_the_time_and_overwrites_nothing() {
     assert!(copy_keeping_time(&from, &to).is_err());
     assert!(to.is_file(), "a refused copy leaves the file that was there");
 }
+
+/// Every entry under `dir` (files, directories, links), for a "nothing was
+/// created" check that an empty directory cannot slip past.
+fn everything_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for (path, meta) in entries(&d).unwrap() {
+            if meta.is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_symlink_in_the_log_directory_is_refused_by_name_and_nothing_is_created_through_it() {
+    let s = scratch("named-link");
+    let build = s.join("wt");
+    file(&build.join("logs/deep/run.log"), 3, 1);
+    file(&build.join("run.log"), 3, 1);
+    for (n, link) in ["feat", "feat/wt", "feat/wt/logs"].iter().enumerate() {
+        let outside = s.join(format!("outside{n}"));
+        std::fs::create_dir_all(&outside).unwrap();
+        let logs = s.join(format!("adopted{n}"));
+        let at = logs.join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        let why = keep(&build, &logs, "feat", 100).unwrap_err();
+        assert!(why.contains(&at.display().to_string()), "{link}: {why}");
+        assert!(why.contains("symlink"), "{link}: {why}");
+        assert!(
+            everything_under(&outside).is_empty(),
+            "{link}: something was created behind the link: {:?}",
+            everything_under(&outside)
+        );
+    }
+    assert!(build.join("logs/deep/run.log").is_file());
+    assert!(build.join("run.log").is_file());
+}
+
+#[test]
+fn a_symlinked_feature_directory_is_refused_even_with_no_logs_to_move() {
+    let s = scratch("empty-link");
+    let build = s.join("wt");
+    std::fs::create_dir_all(&build).unwrap();
+    let outside = s.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let logs = s.join("adopted");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::os::unix::fs::symlink(&outside, logs.join("feat")).unwrap();
+    let why = keep(&build, &logs, "feat", 100).unwrap_err();
+    assert!(why.contains(&logs.join("feat").display().to_string()), "{why}");
+    assert!(everything_under(&outside).is_empty());
+}
