@@ -32,16 +32,27 @@ keep_logs() (
     cd "$d" || exit 0
     chmod -R u+rwX . 2>/dev/null
     dest=$HOME/tmp/monorepo-hand-run-logs/$name/$(date -u +%Y%m%dT%H%M%SZ)-$$
-    list=$(mktemp "${TMPDIR:-$HOME/tmp}/hand-run-logs.XXXXXX") || exit 0
+    list=$(mktemp "$HOME/tmp/hand-run-logs.XXXXXX") || {
+        echo "ci-image-hand-run: cannot list the logs, so the build dir $d is kept" >&2
+        exit 1
+    }
+    found=0
     for base in . target; do
         [ -d "$base" ] && [ ! -L "$base" ] || continue
         find "$base" -maxdepth 1 -type f ! -name '.*' \
             \( -name '*.log' -o -name '*.out' -o -name '*.txt' -o -name '*.md' -o -name '*.json' \
-            -o -name '*.jsonl' -o -name '*.tsv' -o -name '*.xml' \) -print0
+            -o -name '*.jsonl' -o -name '*.tsv' -o -name '*.xml' \) -print0 || found=1
         for sub in logs ccsd-evidence nextest; do
-            [ -d "$base/$sub" ] && [ ! -L "$base/$sub" ] && find "$base/$sub" -type f -print0
+            if [ -d "$base/$sub" ] && [ ! -L "$base/$sub" ]; then
+                find "$base/$sub" -type f -print0 || found=1
+            fi
         done
     done >"$list"
+    if [ "$found" != 0 ]; then
+        echo "ci-image-hand-run: cannot read every log, so the build dir $d is kept" >&2
+        rm -f "$list"
+        exit 1
+    fi
     if [ -s "$list" ]; then
         if mkdir -p "$dest" && xargs -0 -a "$list" cp --parents -P -p -t "$dest"; then
             echo "ci-image-hand-run: logs kept in $dest" >&2
