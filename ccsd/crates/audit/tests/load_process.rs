@@ -21,9 +21,13 @@
 //! The record counts are `CCSD_LOAD_RECORDS` and `CCSD_LOAD_BACKLOG`. The
 //! offered rate is `CCSD_LOAD_RATE` in records a second, 0 for as fast as
 //! `CCSD_LOAD_PRODUCERS` clients can go. With 500 a second or more offered,
-//! the load test also requires core to make at least 400 a second (feature
-//! `ccsd-core-journal-group-commit`). Every test prints one `load:` line per
-//! measurement: run with `--nocapture` to read them.
+//! the load test also requires core to make at least 380 a second at normal
+//! host load (features `ccsd-core-journal-group-commit` and
+//! `ccsd-load-test-grades-by-host-load`). Normal is a 1 minute load under 15 and
+//! a full I/O stall under 20 percent, the highest of each sampled during the
+//! run. Over either bound the test prints `not graded: load X, io Y` with the
+//! measured rate and checks only code 22 and the receipt gap. Every test prints
+//! one `load:` line per measurement: run with `--nocapture` to read them.
 
 mod common;
 #[path = "common/harness.rs"]
@@ -47,7 +51,11 @@ const DEFAULT_BACKLOG: u64 = 2_000;
 /// With at least this many records a second offered, core must make
 /// [`MADE_FLOOR`] a second.
 const FLOOR_APPLIES_AT: u64 = 500;
-const MADE_FLOOR: f64 = 400.0;
+const MADE_FLOOR: f64 = 380.0;
+/// Normal host load: the 1 minute load stays under this ...
+const NORMAL_LOAD: f64 = 15.0;
+/// ... and the full I/O stall (percent over 10 s) stays under this.
+const NORMAL_IO: f64 = 20.0;
 const SAMPLE: Duration = Duration::from_millis(100);
 
 fn knob(name: &str, default: u64) -> u64 {
@@ -149,6 +157,48 @@ fn host_io_stall() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// The 1 minute load, as a number.
+fn load1() -> Option<f64> {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The full I/O stall of the last 10 s, in percent, as a number.
+fn io_full() -> Option<f64> {
+    parse_io_full(&host_io_stall())
+}
+
+/// The percent in the `avg10=` field of a pressure line.
+fn parse_io_full(field: &str) -> Option<f64> {
+    field.strip_prefix("avg10=")?.parse().ok()
+}
+
+/// How the made-rate check was graded.
+#[derive(Debug, PartialEq)]
+enum Grade {
+    /// Normal host load: the floor is required.
+    Required,
+    /// Over the bounds, or not measurable: the rate is printed only.
+    NotGraded(String),
+}
+
+/// Grades the made rate by the highest load and I/O stall sampled in the run.
+/// A host that could not be read is not graded: a rate check never passes
+/// without a host to grade it against.
+fn grade(load: Option<f64>, io: Option<f64>) -> Grade {
+    match (load, io) {
+        (Some(l), Some(i)) if l < NORMAL_LOAD && i < NORMAL_IO => Grade::Required,
+        _ => {
+            let show = |v: Option<f64>| v.map_or("unknown".to_string(), |v| format!("{v:.1}"));
+            Grade::NotGraded(format!("load {}, io {}", show(load), show(io)))
+        }
+    }
+}
+
 /// What a client of `AuditStatus` saw, sampled every 100 ms.
 #[derive(Debug, Default)]
 struct Lag {
@@ -163,6 +213,31 @@ struct Lag {
     backlog: u64,
     alerted: bool,
     denied: bool,
+    /// The highest 1 minute load and full I/O stall sampled (percent).
+    max_load: Option<f64>,
+    max_io: Option<f64>,
+    /// A sample could not be read: the run cannot be graded.
+    host_unreadable: bool,
+}
+
+impl Lag {
+    /// Reads the host and keeps the highest values.
+    fn sample_host(&mut self) {
+        match (load1(), io_full()) {
+            (Some(l), Some(i)) => {
+                self.max_load = Some(self.max_load.map_or(l, |m| m.max(l)));
+                self.max_io = Some(self.max_io.map_or(i, |m| m.max(i)));
+            }
+            _ => self.host_unreadable = true,
+        }
+    }
+
+    fn grade(&self) -> Grade {
+        if self.host_unreadable {
+            return grade(None, None);
+        }
+        grade(self.max_load, self.max_io)
+    }
 }
 
 impl Lag {
@@ -187,7 +262,13 @@ fn watch(sock: &Path, stop: &AtomicBool) -> Lag {
     let mut heads: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut waiting_since: Option<(Instant, u64)> = None;
     let start = Instant::now();
+    let mut host_at = start;
+    lag.sample_host();
     while !stop.load(Ordering::Relaxed) {
+        if host_at.elapsed() >= Duration::from_secs(1) {
+            lag.sample_host();
+            host_at = Instant::now();
+        }
         let Message::AuditStatus { status } = exchange(&mut c, Message::AuditStatusRequest) else {
             panic!("no audit status");
         };
@@ -229,6 +310,7 @@ fn watch(sock: &Path, stop: &AtomicBool) -> Lag {
         }
         std::thread::sleep(SAMPLE);
     }
+    lag.sample_host();
     lag
 }
 
@@ -299,10 +381,18 @@ fn a_load_of_records_ships_with_receipt_lag_under_the_threshold() {
     assert_eq!(denied, 0, "an operation was refused for the deadline");
     if rate >= FLOOR_APPLIES_AT {
         let made = records as f64 / made_in.as_secs_f64();
-        assert!(
-            made >= MADE_FLOOR,
-            "core made {made:.0} records a second of {rate} offered, under {MADE_FLOOR}"
-        );
+        match lag.grade() {
+            Grade::Required => assert!(
+                made >= MADE_FLOOR,
+                "core made {made:.0} records a second of {rate} offered, under {MADE_FLOOR} \
+                 at normal host load (max load {:?}, max io {:?})",
+                lag.max_load,
+                lag.max_io
+            ),
+            Grade::NotGraded(host) => {
+                println!("load: not graded: {host}, made {made:.0}/s of {rate} offered")
+            }
+        }
     }
     lag.verdict().unwrap();
     assert!(head > records);
@@ -408,4 +498,37 @@ fn a_stalled_verifier_denies_and_the_next_receipt_lifts_it() {
     assert_eq!(s.prepare(), 3, "granting resumes on the next receipt");
     s.caught_up();
     assert!(!s.log().contains("panicked"));
+}
+
+/// The host grading itself: the defeat of the floor is a busy host that must
+/// not be graded, and a normal host that must.
+#[test]
+fn the_made_rate_is_graded_only_at_normal_host_load() {
+    assert_eq!(parse_io_full("avg10=10.26"), Some(10.26));
+    assert_eq!(parse_io_full("unknown"), None);
+    assert_eq!(grade(Some(7.0), Some(8.0)), Grade::Required);
+    assert_eq!(grade(Some(14.9), Some(19.9)), Grade::Required);
+    assert_eq!(
+        grade(Some(15.0), Some(8.0)),
+        Grade::NotGraded("load 15.0, io 8.0".into())
+    );
+    assert_eq!(
+        grade(Some(7.0), Some(20.0)),
+        Grade::NotGraded("load 7.0, io 20.0".into())
+    );
+    assert_eq!(
+        grade(Some(88.0), Some(78.0)),
+        Grade::NotGraded("load 88.0, io 78.0".into())
+    );
+    // An unreadable host is never graded.
+    assert_eq!(
+        grade(None, Some(1.0)),
+        Grade::NotGraded("load unknown, io 1.0".into())
+    );
+    let mut lag = Lag::default();
+    lag.max_load = Some(7.0);
+    lag.max_io = Some(3.0);
+    assert_eq!(lag.grade(), Grade::Required);
+    lag.host_unreadable = true;
+    assert!(matches!(lag.grade(), Grade::NotGraded(_)));
 }
