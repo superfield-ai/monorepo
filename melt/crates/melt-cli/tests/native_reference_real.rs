@@ -592,6 +592,12 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
     let dir = Dir::new("nrp");
     let root = dir.0.clone();
     fs::create_dir_all(root.join("melt")).unwrap();
+    // `initdb` and `postgres` name `user: postgres`, which the plan resolves from the pinned image's own passwd
+    // file. The image is read from the image store under the spec's runtime root, so a plan on a host with no
+    // network never pulls it.
+    let store = melt_runtime::testpg::ensure_image()
+        .unwrap_or_else(|e| panic!("the pinned Postgres image is not in the melt store: {e}"));
+    std::os::unix::fs::symlink(store, root.join("melt/images")).unwrap();
     write_inputs(&root);
     // The volumes the operator registers, as the fixture provider serves them: `<root>/vols/<id>`.
     let data = root.join("volumes/data");
