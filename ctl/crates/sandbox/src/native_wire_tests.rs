@@ -1027,7 +1027,7 @@ fn grant_host_the_installed_launcher_lists_what_the_adapter_needs() {
     for newer in ["pinned-root", "relay", "nest-narrow"] {
         if !features.iter().any(|f| f == newer) {
             eprintln!(
-                "not run: grant_host_launcher_{newer}: the fastenv-ns installed at {LAUNCHER_PATH} does not list `{newer}`: reinstall"
+                "part of the test not run: grant_host_launcher_{newer}: the fastenv-ns installed at {LAUNCHER_PATH} does not list `{newer}`: reinstall"
             );
         }
     }

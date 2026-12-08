@@ -248,9 +248,7 @@ pub(super) fn grant_host(test: &str) -> bool {
     if std::env::var_os("FASTENV_THROWAWAY_NS").is_some() {
         return true;
     }
-    eprintln!(
-        "not run: {test}: FASTENV_THROWAWAY_NS is not set; the deploy tests need the installed fastenv-ns, such as /usr/local/libexec/fastenv/fastenv-ns, with barrier, relay and release-env"
-    );
+    fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: FASTENV_THROWAWAY_NS is not set; the deploy tests need the installed fastenv-ns, such as /usr/local/libexec/fastenv/fastenv-ns, with barrier, relay and release-env"));
     false
 }
 

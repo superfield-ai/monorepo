@@ -698,10 +698,9 @@ fn refused_a_team_ccsd_policy_and_a_ccsd_socket_outside_the_root() {
 #[test]
 fn refused_a_host_with_no_delegated_cgroup() {
     if delegated().is_some() {
-        // The process's own stderr, which libtest does not capture.
-        let _ = writeln!(
-            std::io::stderr(),
-            "not run: dev_run::refused_a_host_with_no_delegated_cgroup: needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image"
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image",
         );
         return;
     }
@@ -1002,9 +1001,9 @@ fn refused_check_a_spec_that_is_not_provider_fastenv() {
 #[test]
 fn refused_check_a_host_with_no_delegated_cgroup() {
     if delegated().is_some() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "not run: dev_run::refused_check_a_host_with_no_delegated_cgroup: needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image"
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "needs a host with no cgroup v2 subtree delegated to this uid, such as the CI image",
         );
         return;
     }
@@ -1665,7 +1664,7 @@ fn delegated() -> Option<PathBuf> {
     fastenv::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup"))
 }
 
-/// Print `not run:` for a test this host cannot run. With the prerequisites required, it fails instead.
+/// Say `not run:` for a test this host cannot run, in the skip log too. With the prerequisites required, it fails instead.
 fn not_run(needs: &str) {
     let test = std::thread::current()
         .name()
@@ -1676,8 +1675,7 @@ fn not_run(needs: &str) {
         std::env::var("FORGE_TEST_REQUIRE_PREREQS").as_deref() != Ok("1"),
         "{line}"
     );
-    // The process's own stderr, which libtest does not capture.
-    let _ = writeln!(std::io::stderr(), "{line}");
+    fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("needs {needs}"));
 }
 
 /// The server cgroups the melt process `pid` made and did not remove.

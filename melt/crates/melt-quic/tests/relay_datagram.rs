@@ -508,10 +508,8 @@ const GRANT_PATH: &str = fastenv::grant::GRANT_PATH;
 
 fn grant_prerequisites(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: {test}: needs named prerequisites: fastenv-ns at {GRANT_PATH} with its AppArmor userns \
-             profile, owned by the protected runner grant profile; set FASTENV_HOST_GRANT=1 on a grant host"
-        );
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: needs named prerequisites: fastenv-ns at {GRANT_PATH} with its AppArmor userns \
+             profile, owned by the protected runner grant profile; set FASTENV_HOST_GRANT=1 on a grant host"));
         return false;
     }
     let probe = fastenv::grant::probe();
@@ -525,11 +523,9 @@ fn grant_prerequisites(test: &str) -> bool {
         .split_whitespace()
         .any(|f| f == "relay-datagram");
     if !speaks {
-        eprintln!(
-            "not run: {test}: needs named prerequisites: the fastenv-ns installed at {GRANT_PATH} predates the \
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: needs named prerequisites: the fastenv-ns installed at {GRANT_PATH} predates the \
              `relay-datagram` launcher protocol; an operator must reinstall it from this commit \
-             (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"
-        );
+             (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"));
     }
     speaks
 }

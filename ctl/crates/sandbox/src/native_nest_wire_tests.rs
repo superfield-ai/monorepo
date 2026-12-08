@@ -1452,19 +1452,19 @@ fn grant_host_the_installed_launcher_lists_what_the_nested_adapter_needs() {
         .any(|f| f == NARROW_LAUNCHER_FEATURE)
     {
         eprintln!(
-            "not run: grant_host_nest_narrow_real_spawner: the launcher lists nest-narrow, but no client frame reaches a real fastenv spawner from ctl (ctl links no fastenv)"
+            "part of the test not run: grant_host_nest_narrow_real_spawner: the launcher lists nest-narrow, but no client frame reaches a real fastenv spawner from ctl (ctl links no fastenv)"
         );
     } else {
         let err = host.narrow("job", &job_policy(3)).unwrap_err();
         assert_eq!(err.code(), "unsupported");
         eprintln!(
-            "not run: grant_host_nest_narrow_in_place: the fastenv-ns installed at {LAUNCHER_PATH} does not list `{NARROW_LAUNCHER_FEATURE}`: reinstall"
+            "part of the test not run: grant_host_nest_narrow_in_place: the fastenv-ns installed at {LAUNCHER_PATH} does not list `{NARROW_LAUNCHER_FEATURE}`: reinstall"
         );
     }
     for newer in ["pinned-root", "relay"] {
         if !features_installed.iter().any(|f| f == newer) {
             eprintln!(
-                "not run: grant_host_launcher_{newer}: the fastenv-ns installed at {LAUNCHER_PATH} does not list `{newer}`: reinstall"
+                "part of the test not run: grant_host_launcher_{newer}: the fastenv-ns installed at {LAUNCHER_PATH} does not list `{newer}`: reinstall"
             );
         }
     }

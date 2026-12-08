@@ -465,7 +465,7 @@
         // `ci-docker-test-lane`: the docker API proxy refuses `docker build`.
         // Listed in ci/not-run-in-ci.tsv, so the lane's report names it.
         if std::env::var_os(forge_sandbox::backend::DOCKER_API_CHILD_ENV).is_some() {
-            eprintln!("not run in the docker_api lane: it builds an image (ci/not-run-in-ci.tsv)");
+            forge_test_skip::record(env!("CARGO_CRATE_NAME"), "not run in the docker_api lane: it builds an image (ci/not-run-in-ci.tsv)");
             return;
         }
         let _guard = lock_cwd();
@@ -1345,6 +1345,11 @@
         mode.set_readonly(false);
         let _ = std::fs::set_permissions(&probe, mode);
         let _ = std::fs::remove_file(&probe);
+        if !enforced {
+            forge_test_skip::skipping!(
+                "this process writes through a read-only mode (it is root), so a permission-based test proves nothing"
+            );
+        }
         enforced
     }
 

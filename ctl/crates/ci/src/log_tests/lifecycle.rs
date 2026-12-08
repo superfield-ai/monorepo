@@ -710,6 +710,11 @@
         mode.set_readonly(false);
         let _ = std::fs::set_permissions(&probe, mode);
         let _ = std::fs::remove_file(&probe);
+        if !enforced {
+            forge_test_skip::skipping!(
+                "this process writes through a read-only mode (it is root), so a permission-based test proves nothing"
+            );
+        }
         enforced
     }
 

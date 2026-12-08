@@ -104,7 +104,7 @@ fn a_confined_job_execs_a_user_owned_program_from_home_and_the_workspace() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !docker {
-        eprintln!("skipping: docker is not available");
+        forge_test_skip::record(env!("CARGO_CRATE_NAME"), "docker is not available");
         return;
     }
     let dir = owned_scratch("exec");
@@ -154,7 +154,7 @@ fn a_confined_job_runs_as_the_workspace_owner_never_as_root() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !docker {
-        eprintln!("skipping: docker is not available");
+        forge_test_skip::record(env!("CARGO_CRATE_NAME"), "docker is not available");
         return;
     }
     let dir = owned_scratch("identity");

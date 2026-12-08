@@ -15,7 +15,6 @@
 //! CCSD's watcher (feature `melt-dev-ccsd-setup`). An integrations file without `watchers` parses as before, which runs
 //! everywhere. The live test issues a watcher token for a recorded watcher and is refused for an unrecorded one.
 
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -230,8 +229,7 @@ fn live(test: &str, integrations: Integrations) -> Option<ThrowawayServer> {
                 std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1"),
                 "FASTENV_HOST_GRANT=1, yet {test} cannot start a server: {e}"
             );
-            // The process's own stderr, which libtest does not capture.
-            let _ = writeln!(std::io::stderr(), "not run: throwaway_server::{test}: {e}");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {e}"));
             None
         }
     }

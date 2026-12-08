@@ -163,7 +163,10 @@ fn docker_ready() -> bool {
     {
         // Inside the docker_api lane the job's docker is the proxy, which
         // serves no `network connect`. Listed in ci/not-run-in-ci.tsv.
-        eprintln!("skipping: inside the docker_api lane, which cannot connect networks");
+        forge_test_skip::record(
+            env!("CARGO_CRATE_NAME"),
+            "inside the docker_api lane, which cannot connect networks",
+        );
         return false;
     }
     true
@@ -284,7 +287,10 @@ fn a_granted_child_reaches_an_allowed_endpoint_only_through_the_proxy_and_no_hos
     let docker0: IpAddr = match gateway("bridge").parse() {
         Ok(ip) => ip,
         Err(_) => {
-            eprintln!("LOUD: skipping: the default bridge has no gateway on this host");
+            forge_test_skip::record(
+                env!("CARGO_CRATE_NAME"),
+                "the default bridge has no gateway on this host",
+            );
             return;
         }
     };
@@ -298,7 +304,10 @@ fn a_granted_child_reaches_an_allowed_endpoint_only_through_the_proxy_and_no_hos
     let proxy = match PolicyProxy::start(docker0, policy, env) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("LOUD: skipping: cannot listen on the docker0 gateway {docker0}: {e}");
+            forge_test_skip::record(
+                env!("CARGO_CRATE_NAME"),
+                &format!("cannot listen on the docker0 gateway {docker0}: {e}"),
+            );
             return;
         }
     };

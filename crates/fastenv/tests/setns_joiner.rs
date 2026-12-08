@@ -362,10 +362,10 @@ fn setns_joiner_recheck() {
 fn setns_joiner_route_blocked_in_confinement() {
     let errno = probe_userns_creation();
     if errno == 0 {
-        eprintln!(
-            "setns_joiner_route_blocked_in_confinement: unshare(CLONE_NEWUSER) is permitted \
-             here (unconfined host). Run setns_joiner_recheck with FASTENV_SETNS_RECHECK=1 \
-             to exercise the joiner route."
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "unshare(CLONE_NEWUSER) is permitted here (unconfined host). Run setns_joiner_recheck \
+             with FASTENV_SETNS_RECHECK=1 to exercise the joiner route.",
         );
         return;
     }
