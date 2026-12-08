@@ -343,6 +343,10 @@ step "run-time skip gate"
 check bash ci/skips-selftest.sh
 # The not-run rows must name real tests (#[tokio::test] included). This ran only in `ci` and missed a tokio row on main.
 check bash ci/not-run-in-ci-selftest.sh
+# A test that returns early names its prerequisite through a recorder, is declared, and an #[ignore]d or
+# feature-gated test has its row (`self-skipping-tests-declared-everywhere`). The selftest holds the defeat runs.
+check python3 ci/skip-sites.py
+check bash ci/skip-sites-selftest.sh
 # The flake audit grading runner (`ci-flake-audit-and-recheck-log`): it runs a test alone and in its suite on fixed
 # trees and records every outcome, with a build failure recorded as infrastructure, never as a pass or a failure.
 check python3 ci/flake-grade.py --selftest

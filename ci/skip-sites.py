@@ -5,7 +5,7 @@ libtest discards the output of a passing test, so a test that returns early for 
 and proves nothing. The rule (docs/engineering-strategy.md, "None of these tests skip silently"): such a test says
 `not run: <test>: <prerequisite>` through a recorder that also appends it to FORGE_TEST_SKIP_LOG, which
 ci/skips.sh gates and the CI report lists as skipped, and it is declared. This script reads source, never runs
-cargo, and fails by file and line on three things:
+cargo, and fails by file and line on four things:
 
   1. A hand-written skip line. A `println!`, `eprintln!` or `writeln!(stderr, ..)` in test code whose first string
      starts with `not run`, `skip`, `skipping`, `[skip]` or `PREREQUISITE SKIPPED` (any case). Use a recorder:
@@ -13,7 +13,8 @@ cargo, and fails by file and line on three things:
      ccsd), `melt_runtime::record_skip` (platform), or ci/skip_log.rs (sharp, cdp-runner, wham-cdp). A line that
      reports part of a test that did run says `part of the test not run` or `step not run`, which this check
      leaves alone.
-  2. A recorder call in a file whose tests have no row in ci/skips.tsv. The row's name is
+  2. A recorder call in a file whose tests have no row in ci/skips.tsv (or in ci/not-run-in-ci.tsv, which names
+     the tests the lane never starts: they can only skip in a hand run). The row's name is
      `<crate>::<libtest name>`: the crate is the file stem under tests/, or a target of the file's package, and a
      file inside src/ must also name its module (`::<file stem>::`) in the row.
   3. A test marked `#[ignore]` with no row in ci/not-run-in-ci.tsv: an ignored test never starts, so it is not-run
@@ -21,6 +22,9 @@ cargo, and fails by file and line on three things:
 
   skip-sites.py [--root DIR]    scan the tracked .rs files under DIR (default: the repository), and read DIR's
                                 ci/skips.tsv and ci/not-run-in-ci.tsv. Exit 1 on any finding.
+
+  4. A #[test] of a [[test]] target whose required feature is off by default and that no CI step turns on
+     (ENABLED_IN_CI), with no row in ci/not-run-in-ci.tsv: the target is never built, so the test never starts.
 
 ci/skip-sites-selftest.sh holds the defeat runs.
 """
@@ -110,17 +114,28 @@ def declared(rows, path, root):
     stem = base[:-3]
     parts = path.split("/")
     names, pkg_dir = package_names(root, path)
-    if "tests" in parts[:-1] and os.path.dirname(path).rsplit("/", 1)[-1] == "tests":
+    if parts[0] == "ctl" and len(parts) == 3 and parts[1] == "tests":
+        # ctl's root tests are modules of one test executable, `binary` (ctl/tests/binary.rs).
+        crates = {"binary"}
+        module = stem
+    elif "src" in parts[:-1] and "tests" in parts[parts.index("src"):-1]:
+        # src/tests/x.rs is `include!`d into the crate's own `tests` module, so its name is not the file's.
+        crates = names
+        module = None
+    elif "tests" in parts[:-1] and os.path.dirname(path).rsplit("/", 1)[-1] == "tests":
         crates = {stem}
         module = None
     elif "tests" in parts[:-1]:
-        # tests/<dir>/mod.rs or tests/<dir>/x.rs: the crate is the directory under tests/.
-        crates = {parts[parts.index("tests") + 1]}
+        # tests/<dir>/mod.rs or tests/<dir>/x.rs is a support module: any test executable beside it can run it.
+        base_dir = os.path.join(root, *parts[: parts.index("tests") + 1])
+        crates = {f[:-3] for f in os.listdir(base_dir) if f.endswith(".rs")}
+        crates.add(parts[parts.index("tests") + 1])
         module = None
     else:
         crates = names
         module = parts[-2] if stem in ("mod", "lib", "main") else stem
-        if stem in ("lib", "main"):
+        if stem in ("lib", "main") or stem == "tests" or stem.endswith("_tests"):
+            # An `_tests` file is a module declared with #[path] under any name: the crate alone says where.
             module = None
     for row in rows:
         head, _, rest = row.partition("::")
@@ -131,6 +146,50 @@ def declared(rows, path, root):
         # An include of a `tests` module under another name keeps the crate only: accept the crate-level row for
         # a file named tests.rs or *_tests.rs, whose module path the libtest name spells in full.
     return False
+
+
+# Features some CI step turns on for a package: its targets behind them do start (scripts/ci-gates.sh).
+ENABLED_IN_CI = {("sharp", "non-selection-verbs")}
+TEST_FN = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
+TEST_ATTR = re.compile(r"^\s*#\[([A-Za-z0-9_]+::)*test([\](]|\s*\()")
+
+
+def tests_in(text):
+    armed = False
+    for i, line in enumerate(text.split("\n")):
+        if TEST_ATTR.match(line):
+            armed = True
+            continue
+        if re.match(r"^\s*(#|//|$)", line):
+            continue
+        m = TEST_FN.match(line)
+        if armed and m:
+            yield i + 1, m.group(1)
+        armed = False
+
+
+def gated_targets(root):
+    """(file, features) of each [[test]] target that needs a feature which is off by default and in no CI step."""
+    out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "*Cargo.toml"],
+                         cwd=root, capture_output=True, text=True, check=True).stdout.split("\n")
+    for manifest in sorted(m for m in out if m):
+        text = open(os.path.join(root, manifest), errors="replace").read()
+        directory = os.path.dirname(manifest)
+        package = re.search(r"^\[package\][^\[]*?^name\s*=\s*\"([^\"]+)\"", text, re.M | re.S)
+        default = re.search(r"^default\s*=\s*\[([^\]]*)\]", text, re.M)
+        default = set(re.findall(r'"([^"]+)"', default.group(1))) if default else set()
+        for block in re.finditer(r"^\[\[test\]\]\n(.*?)(?=^\[|\Z)", text, re.M | re.S):
+            body = block.group(1)
+            need = re.search(r"required-features\s*=\s*\[([^\]]*)\]", body)
+            if not need:
+                continue
+            feats = set(re.findall(r'"([^"]+)"', need.group(1)))
+            if feats <= default or any((package and package.group(1), f) in ENABLED_IN_CI for f in feats):
+                continue
+            name = re.search(r'name\s*=\s*"([^"]+)"', body).group(1)
+            path = re.search(r'path\s*=\s*"([^"]+)"', body)
+            rel = path.group(1) if path else f"tests/{name}.rs"
+            yield os.path.normpath(os.path.join(directory, rel)), sorted(feats)
 
 
 def ignored_tests(text):
@@ -163,12 +222,20 @@ def main():
                 findings.append(f"{path}:{line_of(text, m.start())}: a hand-written skip line; "
                                 "use a recorder so the skip reaches FORGE_TEST_SKIP_LOG")
         region = text[start:]
-        if RECORDER.search(region) and not declared(skips, path, root):
+        if RECORDER.search(region) and not declared(skips, path, root) and not any(
+                r.split("::")[0] == path for r in not_run):
             findings.append(f"{path}: records a skip, and ci/skips.tsv has no row for a test of this file "
                             "(<crate>::<libtest name>, with the module of a file under src/)")
         for line, name in ignored_tests(text):
             if not any(r.split("::")[0] == path and r.rsplit("::", 1)[-1] == name for r in not_run):
                 findings.append(f"{path}:{line}: #[ignore] test {name} has no row in ci/not-run-in-ci.tsv")
+    for path, feats in gated_targets(root):
+        if not os.path.exists(os.path.join(root, path)):
+            continue
+        for line, name in tests_in(open(os.path.join(root, path), errors="replace").read()):
+            if not any(r.split("::")[0] == path and r.rsplit("::", 1)[-1] == name for r in not_run):
+                findings.append(f"{path}:{line}: test {name} is behind feature {', '.join(feats)}, which no CI "
+                                "step turns on, and has no row in ci/not-run-in-ci.tsv")
     for f in findings:
         print(f"skip-sites: {f}", file=sys.stderr)
     if findings:

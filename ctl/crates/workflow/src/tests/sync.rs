@@ -1329,8 +1329,7 @@
 
     /// Whether this process can write through a mode that forbids it.
     fn permissions_are_enforced() -> bool {
-        let probe =
-            { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!("forge-workflow-perm-{}", std::process::id()));
+        let probe = { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!("forge-workflow-perm-{}", std::process::id()));
         let _ = std::fs::remove_file(&probe);
         std::fs::write(&probe, "x").unwrap();
         let mut mode = std::fs::metadata(&probe).unwrap().permissions();
@@ -1346,9 +1345,7 @@
         let _ = std::fs::set_permissions(&probe, mode);
         let _ = std::fs::remove_file(&probe);
         if !enforced {
-            forge_test_skip::skipping!(
-                "this process writes through a read-only mode (it is root), so a permission-based test proves nothing"
-            );
+            forge_test_skip::skipping!("this process is root, so a permission test proves nothing");
         }
         enforced
     }
@@ -1396,8 +1393,6 @@
         if skip_without_docker() {
             return;
         }
-        // Root writes through a mode that forbids it, which would make this
-        // vacuous rather than failing.
         if !permissions_are_enforced() {
             return;
         }
