@@ -525,9 +525,11 @@ fn the_made_rate_is_graded_only_at_normal_host_load() {
         grade(None, Some(1.0)),
         Grade::NotGraded("load unknown, io 1.0".into())
     );
-    let mut lag = Lag::default();
-    lag.max_load = Some(7.0);
-    lag.max_io = Some(3.0);
+    let mut lag = Lag {
+        max_load: Some(7.0),
+        max_io: Some(3.0),
+        ..Lag::default()
+    };
     assert_eq!(lag.grade(), Grade::Required);
     lag.host_unreadable = true;
     assert!(matches!(lag.grade(), Grade::NotGraded(_)));

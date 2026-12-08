@@ -107,6 +107,19 @@ Three reruns of the same command on the merged head `ec1183ede`, 26 November 202
 
 Run 1's receipt gap passed the 10 s alert and stayed under the 60 s denial.
 
+Runs of the graded test (feature `ccsd-load-test-grades-by-host-load`), 8 December 2026, release build in the CI image on a shared host, `CCSD_LOAD_RECORDS=100000 CCSD_LOAD_RATE=500` unless noted. Logs are under `~/tmp/ccsd-grade-load/`. "Max load" and "max io" are the highest 1 minute load and full I/O stall sampled by the test during the run.
+
+| Run | Made /s | Max receipt gap | Refused (code 22) | Max load, max io | Graded as | Result |
+| --- | ------- | --------------- | ----------------- | ---------------- | --------- | ------ |
+| A   | 310     | 0.12 s          | 0                 | 12.6, 13.8       | required  | failed the 380 floor |
+| B   | 295     | 0.12 s          | 0                 | 27.6, 7.4        | not graded | passed code 22 and gap checks |
+| C   | 265     | 0.14 s          | 0                 | 18.0, 10.7       | not graded | passed code 22 and gap checks |
+| D   | 307     | 0.12 s          | 0                 | 10.8, 17.2       | required  | failed the 380 floor |
+| E   | 254 (20 000 records, 20 `sh` burners for at most 600 s) | 0.90 s | 0 | 38.8, 0.0 | not graded | passed code 22 and gap checks |
+
+- **The test grades as written.** Runs B, C and E are over the load bound and print `not graded: load X, io Y` with the rate. They still check code 22 and the receipt gap. Run E used a load generator of 20 busy loops started and stopped by the run script.
+- **The 380 floor was not reproduced on this host today.** Runs A and D were inside the bounds and made 310 and 307 a second, under the 380 the three reruns above met (415, 397). The disk and the other builds on the shared host were not the same. This is a finding about core's rate on this host, not about the grading. The floor stays at 380 until a run on a quiet host says otherwise.
+
 ## References
 
 [ADR 0011](0011-audit-receipts.md), [ADR 0021](0021-receipt-verification-in-core.md), [ADR 0023](0023-offhost-audit-sink-and-verifier.md).
