@@ -287,9 +287,13 @@ rules:
     type: principle
     description: >
       Deploying a new version means building the code, stopping the old
-      process, starting the new process, and verifying health. These steps
-      are scripted, idempotent, and non-interactive. No SSH, no manual file
-      copy, no memorized command sequences.
+      process, starting the new process, and verifying health. The build
+      happens off the target host, in CI or on the build host, before the
+      deploy starts. The target host never builds and never holds source
+      (ENV-P-007). It receives the built artifacts and configuration by
+      digest (ENV-P-008). These steps are scripted, idempotent, and
+      non-interactive. No SSH, no manual file copy, no memorized command
+      sequences.
     links:
       - {target: 5a00e2a1d857, rel: mitigates}
       - {target: 26419e6cc6ce, rel: refines}
@@ -1660,6 +1664,22 @@ rules:
       - {target: 899e9bc38f80, rel: verifies}
       - {target: 0c5daf43769f, rel: depends_on}
       - {target: "65dcfa1538d1", rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-047
+    hash: 3194c88bbdc3
+    name: deployed-configuration-digests-verified
+    type: checklist
+    description: >
+      Deployment verified that the configuration on the host is the released configuration.
+      The digest of every file the deploy read (deploy spec, policies, service units, seed,
+      fixtures) is read back from the host and equals the digest recorded in the release. No
+      file was edited in place. The host holds no repository clone, no checkout, and no deploy
+      key for the source host. Any mismatch fails the deploy.
+    links:
+      - {target: 14d7194cb02a, rel: verifies}
+      - {target: 45c6eb5ab4fe, rel: verifies}
+      - {target: e0bfaa2d54c3, rel: depends_on}
     deprecated: false
 
   # ---------------------------------------------------------------------------

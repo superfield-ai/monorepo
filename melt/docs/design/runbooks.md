@@ -39,6 +39,15 @@ The `env:` label names the environment a step targets, not the machine the runbo
 
 `dev` comes before `ci` in promotion order. An upgrade has no required dev step. A step an author adds to an upgrade with `env:dev` must come before every ci step, by the same rule that puts ci before stage. The kinds below that run in one environment use `dev` most.
 
+### What a target host holds
+
+Two rules hold for the target host of every environment: dev, ci, stage, and prod. A target host is any host a step reaches with `MELT_TARGET: host`.
+
+- **The host holds no source code** (ENV-P-007). It has no repository clone and no checkout. It has no deploy key and no access to the source host. The build happens off the host (DEPLOY-P-005).
+- **The host's configuration is immutable** (ENV-P-008). Every file a deploy reads is a release artifact built off the host: the deploy spec, the policies, the service units, the seed, and the fixtures. The control host copies each file to the host. A step checks its digest before use. Nobody edits a file in place on the host. A change is a new release with new digests. DEPLOY-C-047 verifies that the digests on the host equal the released ones.
+
+A host step runs only artifacts an earlier step copied there by digest. It never reads a moving checkout, a branch, or a mutable path. `melt runbook validate` refuses a host step whose `MELT_CMD` runs `git clone`, `git fetch`, or `git checkout`. It reads `MELT_CMD` only. A host script that clones inside itself is out of its reach and is covered by this rule.
+
 The artifact is named by image digest, not tag (DEPLOY-C-016). A receipt binds to `(runbook, step, artifact digest, depends_on hash)`. A new digest invalidates every receipt.
 
 ## Runbook kinds
@@ -181,6 +190,7 @@ It reads the same file workctl reads, with melt's own restricted YAML parser.
 - `MELT_STEP_KIND: receipt` without `MELT_DEPENDS_ON` and `MELT_TTL_HOURS`
 - `MELT_RETRY` on anything but a `check`
 - `MELT_TARGET` other than `runner` or `host`, `MELT_TARGET` on a gate, and a `MELT_CMD` that calls `ssh`, `scp`, or `sftp` itself
+- a step with `MELT_TARGET: host` whose `MELT_CMD` runs `git clone`, `git fetch`, or `git checkout`, naming the step
 - an operation with no run step, a run step before `authorize-operation`, a `verify-operation` that does not come after every run step, and on `prod` a host step before `authorize-operation`
 - a step with `env:prod` that does not come after every `env:stage` step in the file, a step with `env:stage` that does not come after every `env:ci` step, and a step with `env:ci` that does not come after every `env:dev` step, including steps an author added
 - a secret value inline in `env`
