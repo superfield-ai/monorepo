@@ -5,8 +5,12 @@
 //! `/etc/passwd` straight out of its layers, top layer first, as the merged image would show it, and writes
 //! no file. Every blob is checked against its digest before anything it says is believed. The image is
 //! untrusted data: at most 1 MiB of its passwd file is kept, a link is never followed, and an entry whose path
-//! climbs or is not UTF-8 is no entry. The tar reader's own headers are not bounded here, as in the import.
+//! climbs or is not UTF-8 is no entry. A layer is read within two bounds: a blob larger than [`LAYER_BLOB_LIMIT`]
+//! is refused before a byte of it is read, and a layer that unpacks to more than [`LAYER_UNPACKED_LIMIT`] bytes
+//! is refused as soon as the reader passes that count. The tar reader's own headers are not bounded here, as in
+//! the import.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Component, Path};
@@ -26,6 +30,14 @@ use crate::unpack::{OPAQUE, WHITEOUT};
 use crate::users::parse_passwd;
 
 const PASSWD_LIMIT: u64 = 1 << 20;
+
+/// The most bytes of one layer blob the lookup reads. Its digest is checked over every byte, so a larger blob is
+/// refused unread.
+pub const LAYER_BLOB_LIMIT: u64 = 512 << 20;
+
+/// The most bytes one layer may unpack to while the lookup walks its entries. A gzip layer is far smaller than
+/// what it holds, so the blob bound alone does not bound the walk.
+pub const LAYER_UNPACKED_LIMIT: u64 = 2 << 30;
 
 /// Where an image's blobs are read from.
 pub enum ImageSource<'a> {
@@ -132,6 +144,7 @@ fn read(src: &dyn BlobSource, digest: &Digest) -> Result<Option<Vec<u8>>> {
 }
 
 /// What one layer says about `/etc/passwd`.
+#[derive(Debug)]
 enum Seen {
     File(Vec<u8>),
     /// It removes or covers the file of every layer below it.
@@ -155,15 +168,68 @@ impl<R: Read> Read for Hashing<R> {
 }
 
 fn look(src: &dyn BlobSource, layer: &Layer) -> Result<Seen> {
+    look_within(src, layer, LAYER_BLOB_LIMIT, LAYER_UNPACKED_LIMIT)
+}
+
+/// A reader that fails once more than `left` bytes pass, and says so in `hit`.
+struct Capped<'a, R> {
+    inner: R,
+    left: u64,
+    hit: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Capped<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let ask = (buf.len() as u64).min(self.left.saturating_add(1)) as usize;
+        let n = self.inner.read(&mut buf[..ask])?;
+        if n as u64 > self.left {
+            self.hit.set(true);
+            return Err(io::Error::other("the layer unpacks past its bound"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+fn look_within(
+    src: &dyn BlobSource,
+    layer: &Layer,
+    blob_limit: u64,
+    unpacked_limit: u64,
+) -> Result<Seen> {
+    if layer.size > blob_limit {
+        return Err(Error::Invalid(format!(
+            "layer {} is {} bytes, more than the {blob_limit} the user lookup reads: it is refused unread",
+            layer.digest, layer.size
+        )));
+    }
+    let hit = Cell::new(false);
     let mut raw = Hashing {
         inner: src.blob(&layer.digest)?.take(layer.size.saturating_add(1)),
         hash: Sha256::new(),
         read: 0,
     };
     let seen = match layer.compression {
-        Compression::None => scan(&mut raw),
-        Compression::Gzip => scan(flate2::read::GzDecoder::new(&mut raw)),
+        Compression::None => scan(Capped {
+            inner: &mut raw,
+            left: unpacked_limit,
+            hit: &hit,
+        }),
+        Compression::Gzip => scan(Capped {
+            inner: flate2::read::GzDecoder::new(&mut raw),
+            left: unpacked_limit,
+            hit: &hit,
+        }),
     };
+    if hit.get() {
+        return Err(Error::Invalid(format!(
+            "layer {} unpacks to more than {unpacked_limit} bytes, the most the user lookup reads: it is refused",
+            layer.digest
+        )));
+    }
     // The whole blob is hashed before what the scan found, or refused, is believed.
     io::copy(&mut raw, &mut io::sink())?;
     if raw.read != layer.size {
@@ -320,5 +386,134 @@ mod tests {
         for link in ["etc/passwd", "etc"] {
             assert!(seen(&[(link, Symlink, "elsewhere")]).is_err(), "{link}");
         }
+    }
+
+    /// A tar entry whose path is written as given, which the builder's own `set_path` would refuse.
+    fn raw_entry(path: &str, kind: EntryType, link: &str, body: &str) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_mode(0o644);
+        h.set_size(body.len() as u64);
+        let old = h.as_old_mut();
+        old.name[..path.len()].copy_from_slice(path.as_bytes());
+        old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+        h.set_cksum();
+        let mut out = h.as_bytes().to_vec();
+        out.extend_from_slice(body.as_bytes());
+        out.resize(out.len().div_ceil(512) * 512, 0);
+        out.extend_from_slice(&[0; 1024]);
+        out
+    }
+
+    #[test]
+    fn a_link_out_of_the_root_is_refused_by_name_and_a_climbing_path_is_no_entry() {
+        use EntryType::{Link, Regular, Symlink};
+        for (kind, to) in [
+            (Symlink, "/outside/shadow"),
+            (Symlink, "../../outside/passwd"),
+            (Link, "../outside"),
+        ] {
+            let e = scan(&raw_entry("etc/passwd", kind, to, "")[..])
+                .err()
+                .unwrap_or_else(|| panic!("{kind:?} {to} was followed"));
+            let said = e.to_string();
+            assert!(
+                said.contains("/etc/passwd is a link in the image"),
+                "{kind:?} {to}: {said}"
+            );
+        }
+        let e = scan(&raw_entry("etc", Symlink, "../outside", "")[..]).unwrap_err();
+        assert!(e.to_string().contains("/etc is a link"), "{e}");
+        // A path that climbs is no entry: it does not become `etc/passwd`, and it hides nothing.
+        for climbs in ["../etc/passwd", "etc/../etc/passwd", "usr/../../etc/passwd"] {
+            let tar = raw_entry(climbs, Regular, "", PASSWD);
+            assert!(
+                matches!(scan(&tar[..]), Ok(Seen::Absent)),
+                "{climbs} was believed"
+            );
+        }
+    }
+
+    /// An endless tar that opens with the header of one 1 GiB entry, then zeros for ever. `read` counts the bytes
+    /// handed out.
+    struct Endless<'a> {
+        head: Vec<u8>,
+        at: usize,
+        read: &'a Cell<u64>,
+    }
+
+    impl Read for Endless<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = if self.at < self.head.len() {
+                let n = buf.len().min(self.head.len() - self.at);
+                buf[..n].copy_from_slice(&self.head[self.at..self.at + n]);
+                self.at += n;
+                n
+            } else {
+                buf.fill(0);
+                buf.len()
+            };
+            self.read.set(self.read.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    struct EndlessSource<'a> {
+        read: &'a Cell<u64>,
+        asked: Cell<bool>,
+    }
+
+    impl BlobSource for EndlessSource<'_> {
+        fn manifest(&self, _: &Digest) -> Result<Box<dyn Read + '_>> {
+            unreachable!("the layer is looked at directly")
+        }
+        fn blob(&self, _: &Digest) -> Result<Box<dyn Read + '_>> {
+            self.asked.set(true);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_path("big").unwrap();
+            h.set_size(1 << 30);
+            h.set_cksum();
+            Ok(Box::new(Endless {
+                head: h.as_bytes().to_vec(),
+                at: 0,
+                read: self.read,
+            }))
+        }
+    }
+
+    fn layer_of(size: u64, compression: Compression) -> Layer {
+        Layer {
+            digest: Digest::of(b"layer"),
+            size,
+            compression,
+        }
+    }
+
+    #[test]
+    fn a_one_gib_layer_is_read_no_further_than_the_bounds_allow() {
+        let read = Cell::new(0);
+        let src = EndlessSource {
+            read: &read,
+            asked: Cell::new(false),
+        };
+        // A blob over the blob bound is refused before a byte of it is read.
+        let e = look(&src, &layer_of(1 << 30, Compression::Gzip))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("refused unread"), "{e}");
+        assert!(!src.asked.get(), "the blob was opened");
+        assert_eq!(read.get(), 0);
+        // A blob inside the bound whose entries run past the unpacked bound stops at it.
+        let limit = 1 << 20;
+        let e = look_within(&src, &layer_of(1 << 20, Compression::None), 1 << 30, limit)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("unpacks to more than"), "{e}");
+        assert!(
+            read.get() <= limit + 1,
+            "read {} bytes of an endless layer",
+            read.get()
+        );
     }
 }

@@ -773,6 +773,9 @@ impl Drop for Run {
         if std::thread::panicking() && self.kept.is_none() {
             self.keep_evidence();
         }
+        // The capture ticker makes `<root>/job-output` as it links a file. Fields drop after this, `_root` first,
+        // so a ticker left running would make the folder again once the root was removed, empty, under `~/tmp`.
+        self.captures.take();
     }
 }
 
@@ -2227,6 +2230,16 @@ fn grant_host_the_reference_app_deploys_serves_scales_and_stops() {
     let on_disk = fs::read_to_string(&run.log_file).unwrap();
     let lines: Vec<String> = on_disk.lines().map(str::to_owned).collect();
     assert_log_order(&lines);
+    // Nothing failed, so nothing is kept: the run's directory goes, and no ticker makes its `job-output` again.
+    let root = run.root();
+    drop(run);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !root.exists(),
+        "{} was left under ~/tmp, as {:?}",
+        root.display(),
+        fs::read_dir(&root).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
 }
 
 #[test]

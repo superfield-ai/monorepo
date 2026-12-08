@@ -25,7 +25,7 @@ runtime:
   cgroup: /sys/fs/cgroup/melt
 jobs:
   # Postgres from the upstream image the Melt tests pin (`melt_runtime::testpg::IMAGE`), imported into the node
-  # registry. The image has no passwd entry for the job's uid, so the shell makes one for libnss_wrapper.
+  # registry. `user: postgres` runs the job as the image's own postgres user, so `initdb` and `postgres` find the passwd entry they look up.
   # Postgres is locked down as for production (deploy.md, "The one password file left" and "Operator order for a new
   # host"): `initdb` requires SCRAM-SHA-256 of every login, and gets only CCSD's verifier of the admin password, set in
   # its environment when it activates. The shell drops the variable and pipes the verifier to initdb, which stores it
@@ -38,11 +38,9 @@ jobs:
       - >-
         set -eu;
         v="$MELT_PG_ADMIN_VERIFIER"; unset MELT_PG_ADMIN_VERIFIER;
-        printf 'pg:x:%s:%s::/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" > /tmp/passwd;
-        printf 'pg:x:%s:\n' "$(id -g)" > /tmp/group;
-        export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libnss_wrapper.so NSS_WRAPPER_PASSWD=/tmp/passwd NSS_WRAPPER_GROUP=/tmp/group;
         printf %s "$v" | /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/data -U app_admin -E UTF8 --locale=C
         --auth=scram-sha-256 --pwfile=/dev/stdin --no-sync
+    user: postgres
     profile: native-service
     volumes: {pgdata: /var/lib/postgresql/data}
     run_once: true
@@ -64,15 +62,20 @@ services:
   - name: postgres
     image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
     entrypoint:
-      - /bin/sh
+      - /usr/lib/postgresql/16/bin/postgres
+      - -D
+      - /var/lib/postgresql/data
+      - -p
+      - '6543'
       - -c
-      - >-
-        set -eu;
-        printf 'pg:x:%s:%s::/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" > /tmp/passwd;
-        printf 'pg:x:%s:\n' "$(id -g)" > /tmp/group;
-        export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libnss_wrapper.so NSS_WRAPPER_PASSWD=/tmp/passwd NSS_WRAPPER_GROUP=/tmp/group;
-        exec /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/data -p 6543 -c listen_addresses=127.0.0.1
-        -c unix_socket_directories= -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap
+      - listen_addresses=127.0.0.1
+      - -c
+      - unix_socket_directories=
+      - -c
+      - shared_memory_type=mmap
+      - -c
+      - dynamic_shared_memory_type=mmap
+    user: postgres
     profile: native-service
     after: [initdb]
     ingress: [pg]
