@@ -1291,6 +1291,203 @@ fn retiring_an_incarnation_by_name_revokes_its_tokens_and_closes_nothing_else() 
     assert!(!w.j.is_revoked(&b.token_id));
 }
 
+// ---- a revoke against a racing request and a racing issue -----------------------------------
+
+/// A test hook that parks the first call at one pause point until the test lets it go.
+struct Parked {
+    reached: std::sync::mpsc::Receiver<()>,
+    resume: std::sync::mpsc::Sender<()>,
+}
+
+impl Parked {
+    fn at(a: &Arc<Authority>, point: Pause) -> Parked {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        let once = AtomicBool::new(false);
+        a.set_pause_hook(Some(Arc::new(move |at| {
+            if at == point && !once.swap(true, Ordering::SeqCst) {
+                reached_tx.send(()).unwrap();
+                resume_rx.lock().unwrap().recv().unwrap();
+            }
+        })));
+        Parked { reached, resume }
+    }
+
+    fn wait(&self) {
+        self.reached
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the paused call was reached");
+    }
+
+    fn go(&self) {
+        self.resume.send(()).unwrap();
+    }
+}
+
+/// What a first request on a new connection did when a revoke of its token returned between the
+/// request's revocation check and the record of its connection.
+struct FirstRequest {
+    reply: String,
+    closed: bool,
+    revoke_ok: bool,
+}
+
+fn first_request_races_a_revoke(defeat: Option<fastenv::socket_grant::Defeat>) -> FirstRequest {
+    let w = world();
+    let t = root(&w, "worker-1", "job-1");
+    let (client, server) = UnixStream::pair().unwrap();
+    client.set_nonblocking(true).unwrap();
+    let mut c =
+        w.a.connect(Box::new(Fake::new(w.w1.1.clone())), Some(server));
+    if let Some(d) = defeat {
+        c.defeat = d;
+    }
+    let parked = Parked::at(&w.a, Pause::AfterVerify);
+    let req = line(json!({"op": "du", "fork": "f"}), &t.token);
+    let request = std::thread::spawn(move || {
+        let reply = reason(c.admit(&req));
+        (c, reply)
+    });
+    parked.wait();
+    // The request passed its revocation check. The revoke now returns before it is recorded.
+    let revoke_ok = w.a.revoke(&t.token_id, "operator").is_ok();
+    parked.go();
+    let (_conn, reply) = request.join().unwrap();
+    let open = Open { _conn, client };
+    FirstRequest {
+        reply,
+        closed: open.is_closed(),
+        revoke_ok,
+    }
+}
+
+#[test]
+fn a_revoke_that_returns_before_a_first_request_is_recorded_still_closes_its_connection() {
+    let r = first_request_races_a_revoke(None);
+    assert!(r.revoke_ok);
+    assert_eq!(r.reply, GRANT_REVOKED, "the request is not admitted");
+    assert!(
+        r.closed,
+        "the connection is closed once the request resumes"
+    );
+}
+
+#[test]
+fn defeat_run_without_the_second_revocation_read_the_racing_request_is_admitted() {
+    let r =
+        first_request_races_a_revoke(Some(fastenv::socket_grant::Defeat::SkipRevocationRecheck));
+    assert!(r.revoke_ok);
+    assert_ne!(r.reply, GRANT_REVOKED, "the old order admits the request");
+    assert!(!r.closed, "and leaves its connection open");
+}
+
+/// One token issued before a bulk revoke, the bulk revoke paused after it selected, then a root
+/// issue for the same job and principal and a child issue under the selected token, both started in
+/// the pause. Returns each issue's outcome as the reason a later request with it is refused, or
+/// `"not issued"`.
+fn issues_race_a_bulk_revoke(
+    defeat: bool,
+    bulk: impl FnOnce(&World) -> Result<usize, Refusal> + Send + 'static,
+) -> (String, String) {
+    let w = Arc::new(world());
+    w.a.set_defeat_issue_exclusion(defeat);
+    let parent = root(&w, "worker-1", "job-1");
+    let parked = Parked::at(&w.a, Pause::AfterSelect);
+    let ending = {
+        let w = w.clone();
+        std::thread::spawn(move || bulk(&w))
+    };
+    parked.wait();
+    let late_root = w.a.issue_root("worker-1", "job-1", grant(), None, None);
+    let late_child = w.a.issue_child(&parent.token_id, "worker-2", grant(), None);
+    parked.go();
+    ending.join().unwrap().unwrap();
+    let outcome = |issued: Result<Issued, Refusal>, peer: &Peer| match issued {
+        Err(_) => "not issued".to_owned(),
+        Ok(i) => {
+            let (mut c, _) = conn(&w, peer);
+            reason(c.admit(&line(json!({"op": "du", "fork": "f"}), &i.token)))
+        }
+    };
+    let root_outcome = outcome(late_root, &w.w1.1);
+    let child_outcome = outcome(late_child, &w.w2.1);
+    (root_outcome, child_outcome)
+}
+
+fn assert_each_issue_is_refused_or_revoked(outcome: (String, String)) {
+    for o in [&outcome.0, &outcome.1] {
+        assert!(
+            o == "not issued" || o == GRANT_REVOKED,
+            "an issue racing a bulk revoke left a usable token: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn an_issue_racing_end_job_is_refused_or_revoked() {
+    assert_each_issue_is_refused_or_revoked(issues_race_a_bulk_revoke(false, |w| {
+        w.a.end_job("job-1", "job ended")
+    }));
+}
+
+#[test]
+fn an_issue_racing_end_job_of_is_refused_or_revoked() {
+    assert_each_issue_is_refused_or_revoked(issues_race_a_bulk_revoke(false, |w| {
+        w.a.end_job_of("worker-1", "job-1", "job ended")
+    }));
+}
+
+#[test]
+fn an_issue_racing_retire_incarnation_is_refused_or_revoked() {
+    assert_each_issue_is_refused_or_revoked(issues_race_a_bulk_revoke(false, |w| {
+        w.a.retire_incarnation(&w.w1.0, "retired")
+    }));
+}
+
+/// A bulk revoke the defeat run calls on a world.
+type BulkRevoke = fn(&World) -> Result<usize, Refusal>;
+
+#[test]
+fn defeat_run_without_the_issue_exclusion_a_racing_root_issue_stays_usable() {
+    let calls: [(&str, BulkRevoke); 3] = [
+        ("end_job", |w| w.a.end_job("job-1", "job ended")),
+        ("end_job_of", |w| {
+            w.a.end_job_of("worker-1", "job-1", "job ended")
+        }),
+        ("retire_incarnation", |w| {
+            w.a.retire_incarnation(&w.w1.0, "retired")
+        }),
+    ];
+    for (name, bulk) in calls {
+        let (root_outcome, _) = issues_race_a_bulk_revoke(true, bulk);
+        assert_ne!(
+            root_outcome, GRANT_REVOKED,
+            "{name}: with the exclusion removed the late root token is not revoked"
+        );
+        assert_ne!(root_outcome, "not issued", "{name}");
+    }
+}
+
+#[test]
+fn an_issue_after_a_bulk_revoke_returned_succeeds_as_before() {
+    let w = world();
+    let usable = |t: &Issued, what: &str| {
+        let (mut c, _) = conn(&w, &w.w1.1);
+        let got = reason(c.admit(&line(json!({"op": "du", "fork": "f"}), &t.token)));
+        // The token passes the gate: only the fork is refused.
+        assert_eq!(got, SCOPE_DENIED, "{what}");
+        assert!(!w.j.is_revoked(&t.token_id), "{what}");
+    };
+    root(&w, "worker-1", "job-1");
+    w.a.end_job("job-1", "job ended").unwrap();
+    usable(&root(&w, "worker-1", "job-1"), "after end_job");
+    w.a.end_job_of("worker-1", "job-1", "job ended").unwrap();
+    usable(&root(&w, "worker-1", "job-1"), "after end_job_of");
+    w.a.retire_incarnation(&w.w1.0, "retired").unwrap();
+    usable(&root(&w, "worker-1", "job-1"), "after retire_incarnation");
+}
+
 #[test]
 fn forged_missing_and_malformed_tokens_are_refused() {
     let w = world();

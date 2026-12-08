@@ -147,6 +147,7 @@ pub fn verdict_for(
         kind: LEDGER_VERDICT_KIND.to_string(),
         matched: None,
         newest_for_sha: None,
+        all_matched: Vec::new(),
     };
     let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
         return answer;
@@ -183,6 +184,7 @@ pub fn verdict_for(
                 .map(str::to_string),
         };
         if parsed.workflow_hash == workflow_hash {
+            answer.all_matched.push(parsed.clone());
             answer.matched = Some(parsed.clone());
         }
         answer.newest_for_sha = Some(parsed);
@@ -367,6 +369,49 @@ mod tests {
         assert_eq!(parsed["exit_code"], 0);
         assert_eq!(parsed["duration_ms"], 41200);
         assert_eq!(parsed["network"], true);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `forgectl-late-ci-record-keeps-counts`: a scoped run is several lines
+    /// under one (project, sha, hash), and the answer lists all of them, oldest
+    /// first, and none of another hash or sha.
+    #[test]
+    fn the_verdict_lists_every_line_of_the_exact_hash() {
+        let dir = scratch_dir("all-matched");
+        let line = |run_id: &str, sha: &str, hash: &str| RunLedgerLine {
+            ts: now_ts(),
+            run_id: run_id.to_string(),
+            uid: 1000,
+            project: "ctl".to_string(),
+            sha: sha.to_string(),
+            workflow_hash: hash.to_string(),
+            step_id: "ci".to_string(),
+            exit_code: Some(0),
+            duration_ms: 1,
+            secrets: vec![],
+            network: false,
+            profile: Default::default(),
+            execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
+            group: None,
+            stopped_by: None,
+        };
+        for (id, sha, hash) in [
+            ("run-1", "abc", "h"),
+            ("run-other-hash", "abc", "x"),
+            ("run-other-sha", "def", "h"),
+            ("run-2", "abc", "h"),
+        ] {
+            append(&dir, &line(id, sha, hash)).unwrap();
+        }
+        let answer = verdict_for(&dir, "ctl", "abc", "h");
+        let ids: Vec<&str> = answer
+            .all_matched
+            .iter()
+            .map(|l| l.run_id.as_str())
+            .collect();
+        assert_eq!(ids, ["run-1", "run-2"]);
+        assert_eq!(answer.matched.unwrap().run_id, "run-2");
         std::fs::remove_dir_all(&dir).ok();
     }
 

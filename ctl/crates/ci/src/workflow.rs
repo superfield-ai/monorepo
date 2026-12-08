@@ -362,6 +362,7 @@ impl forge_flow::RunPort for WorkflowPort<'_, '_> {
                 workflow_source: "",
                 group: "",
                 allow_unconfined: false,
+                run_id: "",
             },
         );
         let ended = now_secs();

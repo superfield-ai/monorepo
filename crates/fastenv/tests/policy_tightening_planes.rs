@@ -22,13 +22,16 @@ use fastenv::activation::fixture::FixtureSigner;
 use fastenv::activation::{
     Activation, ActivationConfig, Enrollment as ActEnrollment, ReceiptFault,
 };
+use fastenv::backend::{DeploymentId, Generation, IncarnationId, Scope};
 use fastenv::journal::{Clock, Journal, Options, SystemClock};
 use fastenv::ns::nest::tighten::{Narrowing, Plane};
+use fastenv::quota::admission::{DomainConfig, Ledger, Resources};
 use fastenv::relay::{
     self, Class, Declarations, Declared, Defeat, Open, Setup, SystemResolver, Target, RELAY_FD_BASE,
 };
+use fastenv::reservations::{ControllerIdentity, DurableRecord, Liveness, Reservations, Settings};
 use fastenv::socket_grant::{Authority, Enrollment, Grant, Peer, PeerProof, POLICY_FENCED};
-use fastenv::tighten_planes::{CredentialPlane, RelayPlane, TokenPlane};
+use fastenv::tighten_planes::{ControllerPlane, CredentialPlane, RelayPlane, TokenPlane};
 
 fn narrowing(txn: &str, scopes: &[&str], revoke: &[&str]) -> Narrowing {
     Narrowing {
@@ -319,4 +322,121 @@ fn the_relay_plane_reports_a_live_pair_after_revoke_as_residue() {
     assert_eq!(relay.live_pairs(), 0);
     assert!(plane.residual(&n).unwrap().is_empty());
     relay.close();
+}
+
+// ---- controller leases -----------------------------------------------------------------------------------
+
+struct NoRecord;
+impl DurableRecord for NoRecord {
+    fn current_generation(&self, _p: &str, _s: &Scope) -> Option<Generation> {
+        None
+    }
+    fn holds(&self, _p: &str, _s: &Scope, _i: &IncarnationId) -> bool {
+        false
+    }
+    fn liveness(&self, _p: &str, _s: &Scope, _i: &IncarnationId) -> Liveness {
+        Liveness::Unknown
+    }
+}
+
+fn some_resources() -> Resources {
+    Resources {
+        memory_bytes: 8 << 30,
+        cpu_millis: 8_000,
+        pids: 4_096,
+        containers: 32,
+        pulls: 4,
+        expanded_bytes: 1 << 34,
+        writable_bytes: 1 << 34,
+        log_bytes: 1 << 24,
+        records: 1 << 16,
+        streams: 16,
+        connections: 64,
+        network_buffer_bytes: 1 << 24,
+    }
+}
+
+fn reserve() -> Resources {
+    Resources {
+        memory_bytes: 1 << 28,
+        cpu_millis: 500,
+        pids: 64,
+        containers: 1,
+        pulls: 1,
+        expanded_bytes: 1 << 28,
+        writable_bytes: 1 << 28,
+        log_bytes: 1 << 16,
+        records: 256,
+        streams: 2,
+        connections: 4,
+        network_buffer_bytes: 1 << 16,
+    }
+}
+
+fn controller_session(deployment: &str, n: u64) -> ControllerIdentity {
+    ControllerIdentity {
+        principal: "ctl".into(),
+        deployment: DeploymentId::parse(deployment).unwrap(),
+        session: fastenv::backend::SessionId::parse(&format!("00000000-0000-4000-8000-{n:012x}"))
+            .unwrap(),
+    }
+}
+
+/// With the first of two selected controller expiries failing to persist, `enforce` still expires the
+/// second lease and its error names the first.
+#[test]
+fn the_controller_plane_expires_every_selected_lease_when_the_first_expiry_fails_to_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let clk = Arc::new(Clk(AtomicU64::new(1_000)));
+    let config = DomainConfig {
+        capacity: some_resources(),
+        control_plane: reserve(),
+        headroom: reserve(),
+    };
+    let ledger = Arc::new(Ledger::open(&dir.path().join("admission"), config).unwrap());
+    let (r, _) = Reservations::open(
+        &dir.path().join("controllers"),
+        ledger,
+        Arc::new(NoRecord),
+        clk.clone(),
+        Settings::new("grant-root", some_resources()),
+    )
+    .unwrap();
+    let r = Arc::new(r);
+    let shop = DeploymentId::parse("shop").unwrap();
+    let blog = DeploymentId::parse("blog").unwrap();
+    r.acquire_controller(&controller_session("shop", 1))
+        .unwrap();
+    r.acquire_controller(&controller_session("blog", 2))
+        .unwrap();
+    assert!(r.controller_live("ctl", &shop) && r.controller_live("ctl", &blog));
+
+    let plane = ControllerPlane {
+        reservations: r.clone(),
+        controllers: vec![
+            ("c1".into(), ("ctl".into(), shop.clone())),
+            ("c2".into(), ("ctl".into(), blog.clone())),
+        ],
+    };
+    let n = narrowing("t-ctl", &["c1", "c2"], &["c1", "c2"]);
+    r.fail_next_writes(1);
+    let err = plane
+        .enforce(&n)
+        .expect_err("the first expiry did not persist");
+    assert!(
+        err.contains("ctl/shop"),
+        "the error names the first controller: {err}"
+    );
+    assert!(!err.contains("ctl/blog"), "the second one succeeded: {err}");
+    assert!(
+        !r.controller_live("ctl", &blog),
+        "the second selected lease is expired although the first failed"
+    );
+    assert!(
+        r.controller_live("ctl", &shop),
+        "the first lease could not be written and stays live"
+    );
+    // The transaction retries: the failed one is attempted again and now expires.
+    plane.enforce(&n).unwrap();
+    assert!(!r.controller_live("ctl", &shop));
 }

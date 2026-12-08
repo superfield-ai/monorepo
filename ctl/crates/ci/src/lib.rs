@@ -95,6 +95,32 @@ fn read_ci_report(path: &Path) -> Option<CiEvidence> {
     serde_json::from_str(&text).ok()
 }
 
+/// The file name of the report of run `run_id`.
+fn report_file_name(run_id: &str) -> String {
+    format!(".forgectl-ci-report-{run_id}.json")
+}
+
+/// `forgectl-late-ci-record-keeps-counts`: where flowd delivered the report of
+/// run `run_id` for a checkout at `base_dir`, which is where a reader that
+/// outlived the run would have read it. `None` outside a git checkout.
+pub fn delivered_report_path(base_dir: &Path, run_id: &str) -> Option<PathBuf> {
+    forge_git::ci_report_delivery_path(&base_dir.join(report_file_name(run_id)))
+}
+
+/// The evidence of run `run_id`, from the report flowd delivered for it while
+/// no forgectl was left to read it. `None`: no such report, or one this build
+/// cannot parse.
+pub fn read_delivered_report(base_dir: &Path, run_id: &str) -> Option<CiEvidence> {
+    read_ci_report(&delivered_report_path(base_dir, run_id)?)
+}
+
+/// Remove the report of run `run_id` once its evidence is recorded.
+pub fn remove_delivered_report(base_dir: &Path, run_id: &str) {
+    if let Some(path) = delivered_report_path(base_dir, run_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// A path to hand a `ci_command` for exactly one run, guaranteed not to
 /// collide with another run using the same `base_dir` concurrently in this
 /// process.
@@ -547,7 +573,18 @@ pub fn run_ci_script_in_with_grants_env(
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(std::env::temp_dir);
-    let report_path = unique_report_path(&base_dir);
+    let step = exec::ci_command_step(command, capabilities, cache);
+    // `forgectl-late-ci-record-keeps-counts`: a real gate run (one that names
+    // its project in the ledger) names its report after its run id, so a
+    // later process that finds only flowd's ledger line finds the report of
+    // that very run.
+    let run_id = ledger_ctx
+        .filter(|ctx| !ctx.project.is_empty() && ctx.run_id.is_empty())
+        .map(|_| exec::mint_run_id(&step.id));
+    let report_path = match &run_id {
+        Some(id) => base_dir.join(report_file_name(id)),
+        None => unique_report_path(&base_dir),
+    };
     // `forgectl-sync-all-survives-caller-timeout`: flowd delivers the report
     // of its private-clone run into this checkout's git directory, never into
     // the worktree.
@@ -566,7 +603,11 @@ pub fn run_ci_script_in_with_grants_env(
     }
     extra_env.extend(env.iter().cloned());
 
-    let step = exec::ci_command_step(command, capabilities, cache);
+    let default_ctx = exec::RunLedgerContext::default();
+    let mut ctx = *ledger_ctx.unwrap_or(&default_ctx);
+    if let Some(id) = &run_id {
+        ctx.run_id = id;
+    }
     let output = exec::RunExecutor.run_full_env_with_grants(
         &step,
         dir.map(std::path::Path::new),
@@ -574,7 +615,7 @@ pub fn run_ci_script_in_with_grants_env(
         &extra_env,
         flowd_socket,
         cache_root,
-        ledger_ctx.unwrap_or(&exec::RunLedgerContext::default()),
+        &ctx,
     );
 
     // The named path still answers for a command that ran on this checkout

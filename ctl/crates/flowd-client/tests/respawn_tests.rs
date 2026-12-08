@@ -153,6 +153,7 @@ fn answer(kind: &str) -> Vec<u8> {
             kind: wire::LEDGER_VERDICT_KIND.to_string(),
             matched: None,
             newest_for_sha: None,
+            all_matched: Vec::new(),
         }),
         _ => serde_json::to_vec(&RunStepResponse::Ran {
             exit_code: Some(0),
