@@ -323,7 +323,9 @@ fn append_line(dir: &Path, line: &serde_json::Value) -> Result<(), String> {
         .append(true)
         .open(dir.join(LOG))
         .map_err(|e| format!("open {LOG}: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("write {LOG}: {e}"))
+    // One write call, so a reader of the log never sees half a line (`writeln!` on a `File` is several writes).
+    f.write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| format!("write {LOG}: {e}"))
 }
 
 /// Build in a `.tmp-` directory, rename on success, then apply the retention. A failure removes the partial
