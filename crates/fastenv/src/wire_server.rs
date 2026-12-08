@@ -292,6 +292,12 @@ pub enum Defeat {
     /// A recovery write the journal refuses leaves the job as recorded, so a dead one reads
     /// `running`.
     NoUnrecordedHold,
+    /// The journal does not hold a job whose move it refused to record (`journal::Defeat::NoRefusedWriteHold`),
+    /// so a job whose own exit or stop could not be saved reads `running`.
+    NoRefusedWriteHold,
+    /// The recheck that records an end gives back what the job held after it lets go of the job's
+    /// gate, so a reader of that end can be answered before the charge is back.
+    ReleaseOutsideGate,
     /// Mount the pinned image tree as the job's root without verifying it against its manifest
     /// (`ImageAdmission::job_root(.., verify = false)`), so a tree edited after the pin becomes the
     /// root of a job that is then launched. The writer-fence half of the defeat run is
@@ -499,6 +505,11 @@ pub struct Config {
     /// for `<dir>/resume`, at most 30 seconds. `None` in every served configuration.
     #[cfg(debug_assertions)]
     pub stop_pause: Option<PathBuf>,
+    /// A test hook: a recheck that has recorded an end writes `<dir>/paused` before it gives back
+    /// what the job held, then waits for `<dir>/resume`, at most 30 seconds. `None` in every served
+    /// configuration.
+    #[cfg(debug_assertions)]
+    pub release_pause: Option<PathBuf>,
     /// A test hook: how often the recheck timer runs. `None`, in every served configuration, is
     /// [`RECHECK_INTERVAL`].
     #[cfg(debug_assertions)]
@@ -597,6 +608,8 @@ impl Config {
             defeat: Defeat::None,
             #[cfg(debug_assertions)]
             stop_pause: None,
+            #[cfg(debug_assertions)]
+            release_pause: None,
             #[cfg(debug_assertions)]
             recheck_interval: None,
         }
@@ -756,6 +769,8 @@ pub struct Server {
     /// Every incarnation the restart left live, which no thread of this daemon watches: it launched
     /// none of them. Each is decided again until it ends ([`Server::settle_recovered`]).
     recovered: Mutex<BTreeSet<String>>,
+    /// Whether the recheck timer thread is running.
+    rechecking: std::sync::atomic::AtomicBool,
     /// The [`Gate`] of each incarnation something is ending or has ended.
     gates: Mutex<BTreeMap<String, Arc<Gate>>>,
     /// The one thread every job's launcher process is started from. It lives exactly as long as this
@@ -979,6 +994,10 @@ impl Server {
                     crate::journal::Defeat::DisableIncarnationChecks
                 }
                 Defeat::NoGenerationCompare => crate::journal::Defeat::DisableGenerationCompare,
+                // The recovery hold is the journal's now: the older defeat turns it off too.
+                Defeat::NoRefusedWriteHold | Defeat::NoUnrecordedHold => {
+                    crate::journal::Defeat::NoRefusedWriteHold
+                }
                 Defeat::None
                 | Defeat::CountRunningReplicasOnly
                 | Defeat::NoEpochFence
@@ -1002,7 +1021,7 @@ impl Server {
                 | Defeat::NoRecheckAfterRestart
                 | Defeat::NoStopHold
                 | Defeat::NoStreamOpenCheck
-                | Defeat::NoUnrecordedHold
+                | Defeat::ReleaseOutsideGate
                 | Defeat::RelayNoRenewal
                 | Defeat::RelayRenewNotRunning
                 | Defeat::RelayRenewDegraded
@@ -1309,6 +1328,7 @@ impl Server {
             recovery: view,
             adopted: Mutex::new(report.adopted),
             recovered: Mutex::new(recovered),
+            rechecking: std::sync::atomic::AtomicBool::new(false),
             gates: Mutex::new(BTreeMap::new()),
             launch,
         });
@@ -1450,14 +1470,15 @@ impl Server {
     /// Start the timer that decides again about every incarnation the restart left live, until none
     /// is left or the server is gone. It holds the server weakly between passes.
     fn start_recheck(self: &Arc<Self>) -> io::Result<()> {
-        if self.recovered_ids().is_empty() {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.recovered_ids().is_empty() || self.rechecking.swap(true, SeqCst) {
             return Ok(());
         }
         let me = self.me.clone();
         let every = RECHECK_INTERVAL;
         #[cfg(debug_assertions)]
         let every = self.cfg.recheck_interval.unwrap_or(every);
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("fastenv-recheck".to_owned())
             .spawn(move || loop {
                 std::thread::sleep(every);
@@ -1466,19 +1487,38 @@ impl Server {
                 };
                 server.settle_recovered(Settle::All);
                 if server.recovered_ids().is_empty() {
-                    return;
+                    server.rechecking.store(false, SeqCst);
+                    // A hold made after the check above still has its timer.
+                    if server.recovered_ids().is_empty() || server.rechecking.swap(true, SeqCst) {
+                        return;
+                    }
                 }
-            })?;
+            });
+        if let Err(e) = started {
+            self.rechecking.store(false, SeqCst);
+            return Err(e);
+        }
         Ok(())
     }
 
+    /// Start the timer for a job whose move the journal refused to record, if it is not running.
+    fn retry_refused_write(&self) {
+        if let Some(server) = self.me.upgrade() {
+            if let Err(e) = server.start_recheck() {
+                tracing::warn!(error = %e, "the recheck timer did not start");
+            }
+        }
+    }
+
+    /// The incarnations the recheck decides again: those the restart left live, and any whose
+    /// move the journal refused to record, which it shows `Uncertain` until a write goes through.
+    /// A held one stays here until its end is recorded and what it held is given back, so a read
+    /// that follows the end waits for the release under the job's gate.
     fn recovered_ids(&self) -> Vec<String> {
-        self.recovered
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .cloned()
-            .collect()
+        let held = self.journal.unrecorded_ids();
+        let mut ids = self.recovered.lock().unwrap_or_else(|p| p.into_inner());
+        ids.extend(held);
+        ids.iter().cloned().collect()
     }
 
     fn gate(&self, inc: &IncarnationId) -> Arc<Gate> {
@@ -1562,13 +1602,25 @@ impl Server {
             };
             let Some(view) = self.journal.recorded(&inc).filter(|v| !ended(v)) else {
                 // Another path recorded its end and gave back what it held.
+                self.journal.clear_hold(&inc);
                 self.forget_recovered(&inc);
                 continue;
             };
             if !uncertain() && !self.adopted_process_exited(&inc) {
                 continue;
             }
-            let jobs = jobs_at_restart(self.launcher.as_ref());
+            // A job the restart left live follows its launcher. A job whose move the journal refused to
+            // record is decided from its process: one still running is never killed for the refusal.
+            let left_by_restart = self
+                .recovered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&id);
+            let jobs = if left_by_restart {
+                jobs_at_restart(self.launcher.as_ref())
+            } else {
+                recovery::JobsAtRestart::MayRunOn
+            };
             let mut report = recovery::Report::default();
             let decided = recovery::reconcile_incarnation(
                 &self.journal,
@@ -1592,17 +1644,36 @@ impl Server {
                 }
                 continue;
             }
-            let name = cgroup_name(&inc);
-            // The charge, the volumes and the deadline go back only on a cgroup proven empty.
-            if let Some(proof) = recovery::confirm_cleanup(self.probe.as_ref(), &name).proof() {
-                self.close_relay(&inc);
-                let _ = self.ledger.release(inc.as_str(), proof);
-                self.detach_volumes(&inc, proof, &Proven { _cleaned: proof });
-                let _ = self.deadlines.release(&inc);
-                self.release_held(&inc);
+            #[cfg(debug_assertions)]
+            if self.cfg.defeat == Defeat::ReleaseOutsideGate {
+                drop(claims);
+                if let Some(dir) = &self.cfg.release_pause {
+                    pause_at(dir);
+                }
+                self.release_recovered(&inc);
+                continue;
             }
-            self.forget_recovered(&inc);
+            #[cfg(debug_assertions)]
+            if let Some(dir) = &self.cfg.release_pause {
+                pause_at(dir);
+            }
+            self.release_recovered(&inc);
+            drop(claims);
         }
+    }
+
+    /// Give back what a recovered incarnation held, once its end is recorded.
+    fn release_recovered(&self, inc: &IncarnationId) {
+        let name = cgroup_name(inc);
+        // The charge, the volumes and the deadline go back only on a cgroup proven empty.
+        if let Some(proof) = recovery::confirm_cleanup(self.probe.as_ref(), &name).proof() {
+            self.close_relay(inc);
+            let _ = self.ledger.release(inc.as_str(), proof);
+            self.detach_volumes(inc, proof, &Proven { _cleaned: proof });
+            let _ = self.deadlines.release(inc);
+            self.release_held(inc);
+        }
+        self.forget_recovered(inc);
     }
 
     /// True when the process this daemon adopted for `inc` is no longer running. A pin that cannot
@@ -2586,7 +2657,11 @@ impl Server {
                 }
                 v
             }
-            Err(e) => journal_error_reply(&e),
+            Err(e) => {
+                // The journal holds a job whose move it refused as `Uncertain`. The timer retries.
+                self.retry_refused_write();
+                journal_error_reply(&e)
+            }
         }
     }
 
@@ -3732,6 +3807,8 @@ impl Server {
                         .is_ok()
                 {
                     self.close_relay(inc);
+                } else {
+                    self.retry_refused_write();
                 }
                 return;
             }
@@ -3740,13 +3817,19 @@ impl Server {
         // before the output it left in the pipe is in the spool.
         self.finish_capture(inc);
         let held = lock_gate(&gate);
-        if !still_running()
-            || self
-                .journal
-                .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
-                .is_err()
-        {
+        if !still_running() {
             // Another path moved the incarnation first. It records the exit.
+            return;
+        }
+        if let Err(e) =
+            self.journal
+                .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
+        {
+            // The journal refused the exit. It shows the job `Uncertain`, with the charge, the volumes
+            // and the deadline kept, and the timer decides it again from the process and the cgroup.
+            tracing::warn!(incarnation = %inc, error = %e, "a job's own exit is not recorded");
+            drop(held);
+            self.retry_refused_write();
             return;
         }
         drop(held);
@@ -3800,7 +3883,11 @@ impl Server {
         if crate::journal::can_transition(view.lifecycle, Lifecycle::Stopping) {
             self.journal
                 .transition(&target, Lifecycle::Stopping, None, None)
-                .map_err(journal_step_error)?;
+                .map_err(|e| {
+                    // The journal shows the job `Uncertain` and the timer decides it again.
+                    self.retry_refused_write();
+                    journal_step_error(e)
+                })?;
             let _ = self.ledger.set_phase(target.as_str(), Phase::Stopping);
         }
         // `Stopping` is recorded: reads may go on.
@@ -4969,12 +5056,18 @@ impl Server {
                 continue;
             }
             self.abandon_prepared(&inc);
-            let _ = self.journal.transition(
-                &inc,
-                Lifecycle::Failed,
-                None,
-                Some("no verified activation receipt before the preparation bound".into()),
-            );
+            if self
+                .journal
+                .transition(
+                    &inc,
+                    Lifecycle::Failed,
+                    None,
+                    Some("no verified activation receipt before the preparation bound".into()),
+                )
+                .is_err()
+            {
+                self.retry_refused_write();
+            }
             a.forget(inc.as_str());
             out.push(inc);
         }
