@@ -1018,3 +1018,52 @@ fn docs_name_the_stage() {
             >= 1
     );
 }
+
+/// The deploy design doc names the two session behaviours an operator meets on
+/// upgrade (feature `deploy-guide-secret-store-names-the-socket`). Both came
+/// with the merge of `ccsd-hand-bound-db-session-renewal` (a0164d3a1).
+#[test]
+fn deploy_doc_names_the_session_changes() {
+    let read = |path: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let design = read("../../docs/design/deploy.md");
+    let between = |from: &str, to: &str| -> String {
+        let start = design
+            .find(from)
+            .unwrap_or_else(|| panic!("deploy.md has no {from:?}"));
+        let rest = &design[start..];
+        let end = rest[from.len()..]
+            .find(to)
+            .unwrap_or_else(|| panic!("deploy.md has no {to:?} after {from:?}"));
+        rest[..from.len() + end].to_string()
+    };
+    let test = "a_kept_session_survives_a_broker_death_a_clean_restart_and_a_crash_with_a_confirmed_reconcile";
+    let keep = between(
+        "**Keeping a hand-bound session**",
+        "**The one password file left.**",
+    );
+    for needle in ["reconcile", "UnknownSession", test] {
+        assert!(
+            keep.contains(needle),
+            "\"Keeping a hand-bound session\" lacks {needle:?}"
+        );
+    }
+    let process_test = read("../../../ccsd/crates/core/tests/session_keep_process.rs");
+    assert!(
+        process_test.contains(&format!("fn {test}()")),
+        "session_keep_process.rs has no function {test}"
+    );
+    let rotation = between(
+        "A spec that declares a ccsd-managed database credential adds a `pg_rotation:` list.",
+        "\n## Stopping a deployment",
+    );
+    for needle in [
+        "owner_uid",
+        "melt deploy plan",
+        "A spec written before a0164d3a1 with another `owner_uid` must change it to the deploying UID.",
+    ] {
+        assert!(rotation.contains(needle), "the pg_rotation text lacks {needle:?}");
+    }
+}
