@@ -57,6 +57,31 @@ pub fn ledger_project(db: &Database) -> String {
 /// light CI profile ran in place of the full command.
 const PROFILE_MARK: &str = " ci-profile=";
 
+/// The suffix a scoped run appends to each group command's ledger line
+/// (`forgectl-late-ci-record-keeps-counts`), so a later reader tells the
+/// lines of one run's commands apart.
+const COMMAND_MARK: &str = " ci-command=";
+
+/// `source` with the mark of `command` appended, for a scoped run only.
+pub(crate) fn with_command_mark(source: &str, command: &str, scoped: bool) -> String {
+    if scoped {
+        format!("{source}{COMMAND_MARK}{}", command_key(command))
+    } else {
+        source.to_string()
+    }
+}
+
+fn command_key(command: &str) -> String {
+    forge_core::config::fnv1a_hex(command.as_bytes())
+}
+
+/// The command key a ledger line's `workflow_source` names, if any.
+fn line_command(source: Option<&str>) -> Option<&str> {
+    let source = source?;
+    let at = source.rfind(COMMAND_MARK)?;
+    source[at + COMMAND_MARK.len()..].split_whitespace().next()
+}
+
 /// The profile label of an adopted line that carries no mark.
 const UNKNOWN_PROFILE: &str = "unknown";
 
@@ -107,15 +132,34 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
     if f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str()) {
         return Adoption::quiet();
     }
-    // A scoped run is several steps, each its own ledger line; one passing
-    // line does not say the others ran. Only an unscoped run is one line.
+    // A scoped run is several steps, each its own ledger line: one passing
+    // line does not say the others ran. Every group command must have one.
     let trunk = db.effective_default_branch().to_string();
-    if !crate::scope::pinned_group_commands(db, &trunk).is_empty() {
-        return Adoption::not(
-            feature_id,
-            "this project scopes CI by group, and one ledger line cannot stand for a scoped run",
-        );
-    }
+    let branch_name = f.branch_name.clone();
+    let group_commands = crate::scope::pinned_group_commands(db, &trunk);
+    let scoped: Option<Vec<forge_core::ci_queue::CiSelection>> = if group_commands.is_empty() {
+        None
+    } else {
+        let dir = forge_git::git_worktree_for_branch(&branch_name).or_else(|| {
+            db.config()
+                .project_root
+                .as_ref()
+                .and_then(|p| p.to_str().map(String::from))
+        });
+        let changed = match crate::scope::changed_paths(dir.as_deref(), &trunk, &sha) {
+            Ok(changed) => changed,
+            Err(why) => return Adoption::not(feature_id, why),
+        };
+        let default = db.effective_ci_command().to_string();
+        let chosen = crate::scope::expected_selection(db, &group_commands, &default, &changed);
+        if chosen.is_empty() {
+            return Adoption::not(
+                feature_id,
+                "this project scopes CI by group, and no command is selected",
+            );
+        }
+        Some(chosen)
+    };
     let project = ledger_project(db);
     let workflow_hash = db.config().ci_cost_workflow_hash();
     let short = &sha[..sha.len().min(8)];
@@ -148,6 +192,7 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             return Adoption::not(feature_id, why);
         }
     };
+    let answer_all = answer.all_matched;
     let Some(line) = answer.matched else {
         return match answer.newest_for_sha {
             Some(other) => Adoption::not(
@@ -164,6 +209,9 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             ),
         };
     };
+    if let Some(chosen) = &scoped {
+        return adopt_scoped(db, feature_id, &sha, &workflow_hash, chosen, &answer_all);
+    }
     // `forgectl-ci-cancel-command`: a cancelled run is not a failed one.
     if let Some(by) = line
         .stopped_by
@@ -251,62 +299,307 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
     // An unmarked line says nothing about which command ran: it may predate
     // the mark. The label never claims more than the ledger recorded.
     let label = profile.as_deref().unwrap_or(UNKNOWN_PROFILE).to_string();
+    let totals = Totals::read(db, feature_id, [&line]);
     let provenance = format!(
         "adopted from flowd ledger: run_id={} ts={} step={} sha={} workflow_hash={} exit=0 \
-         profile={}",
-        line.run_id, line.ts, line.step_id, sha, workflow_hash, label
+         profile={}{}",
+        line.run_id,
+        line.ts,
+        line.step_id,
+        sha,
+        workflow_hash,
+        label,
+        totals.describe()
     );
+    record_adoption(
+        db,
+        feature_id,
+        &Adopted {
+            sha: &sha,
+            workflow_hash: &workflow_hash,
+            ts: &line.ts,
+            label: &label,
+            selection: &[],
+            totals: &totals,
+            provenance: &provenance,
+        },
+    );
+    totals.remove_reports();
+    Adoption {
+        adopted: true,
+        message: Some(format!("{feature_id}: ledger: {provenance}")),
+    }
+}
+
+/// The test evidence of the runs an adoption stands for, read from the reports
+/// flowd delivered for them (`forgectl-late-ci-record-keeps-counts`). A run
+/// whose report is gone, or was never written, adds nothing: that is the
+/// unknown reading `check-merge-ready` already gives a count of `0`.
+struct Totals {
+    base: Option<std::path::PathBuf>,
+    run_ids: Vec<String>,
+    collected: u32,
+    executed: u32,
+    skipped: Vec<forge_core::CiSkip>,
+    per_check: Vec<forge_core::CheckOutcome>,
+    package_selection: Option<forge_core::package_selection::PackageSelection>,
+    reports: usize,
+}
+
+impl Totals {
+    fn read<'a>(
+        db: &Database,
+        feature_id: &str,
+        lines: impl IntoIterator<Item = &'a forge_core::bound::wire::LedgerVerdictLine>,
+    ) -> Self {
+        // The directory the run's reports were named in: its worktree, or this
+        // process's own directory when the branch had none.
+        let base = db
+            .features
+            .get(feature_id)
+            .and_then(|f| forge_git::git_worktree_for_branch(&f.branch_name))
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        let mut totals = Totals {
+            base,
+            run_ids: Vec::new(),
+            collected: 0,
+            executed: 0,
+            skipped: Vec::new(),
+            per_check: Vec::new(),
+            package_selection: None,
+            reports: 0,
+        };
+        for line in lines {
+            totals.run_ids.push(line.run_id.clone());
+            let Some(base) = &totals.base else { continue };
+            let Some(evidence) = forge_ci::read_delivered_report(base, &line.run_id) else {
+                continue;
+            };
+            totals.reports += 1;
+            totals.collected += evidence.collected;
+            totals.executed += evidence.executed;
+            totals.skipped.extend(evidence.skipped);
+            totals.per_check.extend(evidence.per_check);
+            if evidence.selection.is_some() {
+                totals.package_selection = evidence.selection;
+            }
+        }
+        totals
+    }
+
+    /// What the provenance says of the counts, empty when no report was found.
+    fn describe(&self) -> String {
+        if self.reports == 0 {
+            return String::new();
+        }
+        format!(
+            " tests_collected={} tests_executed={} tests_skipped={}",
+            self.collected,
+            self.executed,
+            self.skipped.len()
+        )
+    }
+
+    /// The reports are recorded now, so they are not kept.
+    fn remove_reports(&self) {
+        if let Some(base) = &self.base {
+            for id in &self.run_ids {
+                forge_ci::remove_delivered_report(base, id);
+            }
+        }
+    }
+}
+
+/// What an adoption writes.
+struct Adopted<'a> {
+    sha: &'a str,
+    workflow_hash: &'a str,
+    ts: &'a str,
+    label: &'a str,
+    selection: &'a [forge_core::ci_queue::CiSelection],
+    totals: &'a Totals,
+    provenance: &'a str,
+}
+
+/// Record a green run flowd's ledger vouches for: the config-keyed step
+/// result, then the feature's own CI fields.
+fn record_adoption(db: &mut Database, feature_id: &str, adopted: &Adopted<'_>) {
+    let totals = adopted.totals;
     // The config-keyed result too, so a project on `required_checks` sees
     // the same evidence. No receipt: this node did not watch the run.
     if let Some(store) = db.config().store_path.clone() {
         let record = forge_core::plan::results::StepResultFile {
             format_version: forge_core::plan::results::RESULT_FORMAT_VERSION,
-            sha: sha.clone(),
+            sha: adopted.sha.to_string(),
             workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
-            workflow_hash: workflow_hash.clone(),
+            workflow_hash: adopted.workflow_hash.to_string(),
             image: db.effective_ci_image().to_string(),
             step: "ci".to_string(),
             conclusion: forge_core::StepConclusion::Success,
-            tests_collected: 0,
-            tests_executed: 0,
-            tests_skipped: 0,
-            recorded_at: line.ts.parse().unwrap_or(0),
+            tests_collected: totals.collected,
+            tests_executed: totals.executed,
+            tests_skipped: totals.skipped.len() as u32,
+            recorded_at: adopted.ts.parse().unwrap_or(0),
             receipt: None,
-            selection: Vec::new(),
-            profile: Some(label.clone()),
+            selection: adopted.selection.to_vec(),
+            profile: Some(adopted.label.to_string()),
             job_evidence: None,
             sandbox: None,
             prefetch: None,
-            package_selection: None,
+            package_selection: totals.package_selection.clone(),
             // This node did not watch the run, so it knows no trace of it
-            // either — the same reason there is no receipt above.
+            // either: the same reason there is no receipt above.
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
-            per_check: Vec::new(),
+            per_check: totals.per_check.clone(),
             infrastructure_class: None,
             attempts: Vec::new(),
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);
     }
-    let f = db.features.get_mut(feature_id).expect("looked up above");
+    let f = db
+        .features
+        .get_mut(feature_id)
+        .expect("looked up by the caller");
     f.ci_checks_green = true;
     f.ci_interrupted = false;
     f.ci_infrastructure_class = None;
-    f.ci_tests_collected = 0;
-    f.ci_tests_executed = 0;
-    f.ci_tests_skipped = 0;
-    f.ci_head_sha = Some(sha);
+    f.ci_tests_collected = totals.collected;
+    f.ci_tests_executed = totals.executed;
+    f.ci_tests_skipped = totals.skipped.len() as u32;
+    f.ci_head_sha = Some(adopted.sha.to_string());
     // An adopted line is judged against the branch's own diff above, so it
     // covers the code at this head by itself.
     f.ci_code_sha = None;
     // The ledger's run id is flowd's, not a client log partition: leave the
     // log link empty rather than point it at a log that does not exist.
     f.ci_run_id = None;
-    f.ci_output = Some(provenance.clone());
+    f.ci_output = Some(adopted.provenance.to_string());
     forge_core::recompute_status(f, crate::now_secs());
+}
+
+/// Adopt a scoped run: green only when every selected group command has a
+/// passing ledger line of its own, and the counts are the sum of theirs.
+fn adopt_scoped(
+    db: &mut Database,
+    feature_id: &str,
+    sha: &str,
+    workflow_hash: &str,
+    chosen: &[forge_core::ci_queue::CiSelection],
+    all: &[forge_core::bound::wire::LedgerVerdictLine],
+) -> Adoption {
+    let short = &sha[..sha.len().min(8)];
+    if all.is_empty() {
+        return Adoption::not(
+            feature_id,
+            "flowd too old for ledger adoption of a scoped run: its answer lists no line but the \
+             newest; restart it onto a build that lists every line",
+        );
+    }
+    let mut lines: Vec<&forge_core::bound::wire::LedgerVerdictLine> = Vec::new();
+    for selection in chosen {
+        let key = command_key(&selection.command);
+        let newest = all
+            .iter()
+            .rev()
+            .find(|l| line_command(l.workflow_source.as_deref()) == Some(key.as_str()));
+        let Some(line) = newest else {
+            return Adoption::not(
+                feature_id,
+                format!(
+                    "flowd's ledger has no line for `{}` at {short}: a scoped run is green only \
+                     when every selected command passed",
+                    selection.command
+                ),
+            );
+        };
+        if let Some(by) = line
+            .stopped_by
+            .as_deref()
+            .filter(|s| s.starts_with("cancelled"))
+        {
+            return Adoption::not(
+                feature_id,
+                format!(
+                    "flowd's newest line for `{}` at {short} is a cancelled run (run {}, {by})",
+                    selection.command, line.run_id
+                ),
+            );
+        }
+        if line.exit_code != Some(0) {
+            let code = line
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            return Adoption::not(
+                feature_id,
+                format!(
+                    "flowd's newest line for `{}` at {short} did not pass (run {}, exit {code})",
+                    selection.command, line.run_id
+                ),
+            );
+        }
+        if !lines.iter().any(|l| l.run_id == line.run_id) {
+            lines.push(line);
+        }
+    }
+    let totals = Totals::read(db, feature_id, lines.iter().copied());
+    let last = lines.last().expect("a selection is never empty");
+    let ids: Vec<&str> = lines.iter().map(|l| l.run_id.as_str()).collect();
+    let provenance = format!(
+        "adopted from flowd ledger: run_id={} ts={} step={} sha={} workflow_hash={} exit=0 \
+         profile=scoped groups={}{}",
+        ids.join(","),
+        last.ts,
+        last.step_id,
+        sha,
+        workflow_hash,
+        chosen.len(),
+        totals.describe()
+    );
+    record_adoption(
+        db,
+        feature_id,
+        &Adopted {
+            sha,
+            workflow_hash,
+            ts: &last.ts,
+            label: "scoped",
+            selection: chosen,
+            totals: &totals,
+            provenance: &provenance,
+        },
+    );
+    totals.remove_reports();
     Adoption {
         adopted: true,
         message: Some(format!("{feature_id}: ledger: {provenance}")),
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    /// `forgectl-late-ci-record-keeps-counts`: the mark a scoped run writes is
+    /// the key the reader looks the command up by, and an unscoped run writes
+    /// none.
+    #[test]
+    fn a_scoped_line_names_its_command_and_an_unscoped_line_does_not() {
+        let marked = with_command_mark("the project file", "cargo test -p a", true);
+        assert_eq!(
+            line_command(Some(&marked)),
+            Some(command_key("cargo test -p a").as_str())
+        );
+        assert_ne!(
+            line_command(Some(&marked)),
+            Some(command_key("cargo test -p b").as_str())
+        );
+        let plain = with_command_mark("the project file", "cargo test -p a", false);
+        assert_eq!(plain, "the project file");
+        assert_eq!(line_command(Some(&plain)), None);
+        assert_eq!(line_profile(Some(&marked)), None);
     }
 }

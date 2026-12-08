@@ -113,8 +113,26 @@ impl Fixture {
             .arg(self.repo.join("proj.plan"))
             .args(args)
             .env_remove("FORGECTL_AGENT")
-            .env("XDG_CONFIG_HOME", &self.xdg);
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            // Its own state directory, so the recorder's output files are
+            // this fixture's alone.
+            .env("XDG_STATE_HOME", self.state_home());
         cmd
+    }
+
+    fn state_home(&self) -> PathBuf {
+        self.repo.parent().unwrap().join("state")
+    }
+
+    /// The files the detached recorder keeps its worker's output in.
+    fn recorder_files(&self) -> Vec<String> {
+        std::fs::read_dir(self.state_home().join("forgectl").join("ci-recorder"))
+            .map(|dir| {
+                dir.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn forgectl(&self, args: &[&str]) -> Output {
@@ -309,6 +327,11 @@ fn a_cut_off_sync_all_still_records_its_verdict_and_leaves_no_report() {
         assert!(shown.contains("collected=3 executed=3"), "{shown}");
         assert!(!container_exists(&running.run_id), "container left behind");
         fixture.assert_worktree_clean();
+        // `forgectl-late-ci-record-keeps-counts`: the client that would have
+        // removed the recorder's output files is gone, so the recorder does.
+        wait_for(30, "the recorder's output files to be removed", || {
+            fixture.recorder_files().is_empty()
+        });
     }
 }
 
@@ -351,6 +374,13 @@ fn a_killed_recorder_leaves_no_report_and_the_next_command_records_the_verdict()
         "{}",
         both(&out)
     );
-    assert!(fixture.shown().contains("CI: green=true"));
+    let shown = fixture.shown();
+    assert!(shown.contains("CI: green=true"), "{shown}");
+    // `forgectl-late-ci-record-keeps-counts`: the counts of the run's own
+    // report, found where flowd delivered it.
+    assert!(shown.contains("collected=3 executed=3"), "{shown}");
     fixture.assert_worktree_clean();
+    wait_for(30, "the recorder's output files to be removed", || {
+        fixture.recorder_files().is_empty()
+    });
 }

@@ -1120,6 +1120,7 @@ fn run_ci_attempt(
         workflow_source: &workflow_source,
         group: &group,
         allow_unconfined: false,
+        run_id: "",
     };
     // `export-live-ci-run`: the plan says a run is in flight before the
     // command spawns, so a dashboard reading `forgectl export` can show it.
@@ -1251,13 +1252,21 @@ fn run_ci_attempt(
             let mut sandbox = with_override(sandbox.clone(), run_dir);
             sandbox.docker_args.push("--name".to_string());
             sandbox.docker_args.push(job_name.clone());
+            // `forgectl-late-ci-record-keeps-counts`: a scoped run's ledger
+            // lines name their command, so a later reader of the ledger can
+            // tell that every group ran.
+            let marked = ledger_adopt::with_command_mark(&workflow_source, command, scoped);
+            let command_ctx = forge_ci::exec::RunLedgerContext {
+                workflow_source: &marked,
+                ..ledger_ctx
+            };
             forge_ci::run_ci_script_in_with_grants_env(
                 command,
                 run_dir,
                 Some(&sandbox),
                 &capabilities,
                 &flowd_socket,
-                Some(&ledger_ctx),
+                Some(&command_ctx),
                 &cache,
                 Some(&cache_root),
                 &flake_env,

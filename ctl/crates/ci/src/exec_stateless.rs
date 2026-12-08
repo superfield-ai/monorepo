@@ -276,6 +276,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             workflow_source: request.workflow_source,
             group: "",
             allow_unconfined: false,
+            run_id: "",
         },
     );
     let ended = now_secs();
