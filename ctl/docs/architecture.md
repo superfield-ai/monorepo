@@ -738,8 +738,9 @@ A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build
 - Everything else is deleted with the folder. A log written anywhere else, inside or outside the folder, is not collected. Symlinks are never followed.
 - `logs/adopted` has one size cap of 512 MiB over all features together, so each feature's directory is under it too. Over the cap, the files with the oldest modification time are deleted first. A single file larger than the cap is not kept, and the command says so.
 - The command prints the path and appends a dated note naming it to the feature's handoff. The path is on this node only.
-- A folder whose logs cannot be moved is not deleted. Its ledger record stays and the reason is printed. A symlink at `logs/adopted`, or below it on the way to a log's new place, is such a reason.
-- `build-output release` run by hand moves nothing. A second `adopt-merged` of the same commit releases nothing either. So after a failed move, copy the logs out before you run `build-output release`.
+- A folder whose logs cannot be moved is not deleted. Its ledger record stays and the reason is printed. A symlink at `logs/adopted`, at the feature's directory, or below it on the way to a log's new place is such a reason. The error names the link. Each directory below `logs/adopted` is made one at a time and never through a link, so nothing is created behind one (`build-logs-kept-on-every-cleanup-path`).
+- `build-output release` run by hand moves the logs the same way, prints the path and notes it on the handoff of each feature it frees. A dry run moves nothing. A second `adopt-merged` of the same commit releases nothing, so after a failed move run `build-output release` for the feature.
+- `scripts/ci-image-hand-run.sh` copies the same files to `~/tmp/monorepo-hand-run-logs/<worktree name>/<UTC time>-<pid>/` before it removes its build folder, and prints the path. A failed copy keeps the folder. The script never prunes that directory.
 - `logs.retention_days` and `ci prune` do not touch `logs/adopted`: they walk `logs/ci`.
 
 ### The unified read commands: `show` and `next`

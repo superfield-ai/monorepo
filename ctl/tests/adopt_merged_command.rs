@@ -1246,6 +1246,145 @@ fn a_rerun_after_a_failed_save_records_the_kept_logs() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Adopt `ext` with no folder registered, then register one: the feature is
+/// merged, so `build-output release` may free the folder by hand.
+fn merged_with_registered_build_dir(
+    name: &str,
+    files: &[&str],
+) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let (root, repo, store, on_trunk, _) = setup(name);
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(
+        root.join("home/.gitconfig"),
+        "[user]\n\tname = t\n\temail = t@t\n",
+    )
+    .unwrap();
+    let adopted = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    );
+    assert!(adopted.status.success(), "{}", out(&adopted));
+    let build = registered_build_dir(&root, &repo, &store, files);
+    (root, repo, store, build)
+}
+
+/// `build-logs-kept-on-every-cleanup-path`, criterion 2: a manual release moves
+/// the logs like `adopt-merged` does, prints the path and notes it.
+#[test]
+fn build_output_release_keeps_the_logs_before_it_removes_the_folder() {
+    let (root, repo, store, build) = merged_with_registered_build_dir(
+        "release-keeps-logs",
+        &[
+            "logs/ci.log",
+            "target/nextest/ci/junit.xml",
+            "target/debug/artifact",
+        ],
+    );
+    let released = forgectl_at_home(&root, &repo, &store, &["build-output", "release", "ext"]);
+    let said = out(&released);
+    assert!(released.status.success(), "{said}");
+    assert!(!build.exists(), "the folder is freed: {said}");
+    let kept = root.join("state/forgectl/proj/logs/adopted/ext");
+    for f in ["logs/ci.log", "target/nextest/ci/junit.xml"] {
+        assert_eq!(
+            std::fs::read_to_string(kept.join("wt-ext").join(f))
+                .unwrap_or_else(|e| panic!("{f}: {e}\n{said}")),
+            f
+        );
+    }
+    assert!(!kept.join("wt-ext/target/debug").exists(), "{said}");
+    let path = kept.display().to_string();
+    assert!(said.contains(&path), "the path is printed: {said}");
+    let shown = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["show-feature", "ext"],
+    ));
+    assert!(shown.contains("adopt-merged] Build logs"), "{shown}");
+    assert!(shown.contains(&path), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A dry run moves nothing and notes nothing.
+#[test]
+fn a_dry_run_release_moves_no_logs() {
+    let (root, repo, store, build) =
+        merged_with_registered_build_dir("release-dry-run", &["logs/ci.log"]);
+    let said = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["build-output", "release", "ext", "--dry-run"],
+    ));
+    assert!(build.join("logs/ci.log").is_file(), "{said}");
+    assert!(!root.join("state/forgectl/proj/logs").exists(), "{said}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Criterion 3: a symlink in the log directory is refused by name, nothing is
+/// created through it, the folder and its record stay, and the handoff names
+/// no path. Both release paths.
+#[test]
+fn a_symlink_in_the_log_directory_is_refused_by_name_on_both_release_paths() {
+    for (n, via_release) in [true, false].into_iter().enumerate() {
+        let (root, repo, store, build) = if via_release {
+            merged_with_registered_build_dir(&format!("link-release-{n}"), &["logs/ci.log"])
+        } else {
+            let (root, repo, store, _, _) = setup(&format!("link-adopt-{n}"));
+            let build = registered_build_dir(&root, &repo, &store, &["logs/ci.log"]);
+            (root, repo, store, build)
+        };
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let adopted = root.join("state/forgectl/proj/logs/adopted");
+        std::fs::create_dir_all(&adopted).unwrap();
+        std::os::unix::fs::symlink(&outside, adopted.join("ext")).unwrap();
+
+        let o = if via_release {
+            forgectl_at_home(&root, &repo, &store, &["build-output", "release", "ext"])
+        } else {
+            let on_trunk = git(&repo, &["rev-parse", "HEAD"]);
+            forgectl_at_home(
+                &root,
+                &repo,
+                &store,
+                &["adopt-merged", "ext", "--commit", &on_trunk],
+            )
+        };
+        let said = out(&o);
+        assert!(
+            said.contains(&adopted.join("ext").display().to_string()) && said.contains("symlink"),
+            "the link is named: {said}"
+        );
+        assert!(
+            build.join("logs/ci.log").is_file(),
+            "the folder stays: {said}"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{said}");
+        let shown = out(&forgectl_at_home(
+            &root,
+            &repo,
+            &store,
+            &["show-feature", "ext"],
+        ));
+        assert!(!shown.contains("Build logs of this node"), "{shown}");
+        let listed = out(&forgectl_at_home(
+            &root,
+            &repo,
+            &store,
+            &["build-output", "list"],
+        ));
+        assert!(listed.contains("wt-ext"), "the record stays: {listed}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 /// `setup`, with two acceptance criteria on `ext` and its branch merged into
 /// `main`. Returns the merge commit.
 fn setup_with_criteria(name: &str) -> (PathBuf, PathBuf, PathBuf, String) {
