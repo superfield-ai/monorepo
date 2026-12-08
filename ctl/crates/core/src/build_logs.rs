@@ -13,8 +13,10 @@
 //! Nothing else is read: build artefacts, compile stores and the databases a
 //! test run leaves behind are deleted with the dir. Symlinks are never
 //! followed, moved or deleted here. A symlink at the logs root or below it, on
-//! a path a log would be moved to, is an error: the file would land where the
-//! cap does not count it.
+//! a path a log would be moved to, is an error that names it: the file would
+//! land where the cap does not count it. Directories below the logs root are
+//! made one component at a time (`real_subdir`), so nothing is created through
+//! a link.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -159,16 +161,21 @@ pub fn keep(build_dir: &Path, logs_root: &Path, feature: &str, cap: u64) -> Resu
         ..Kept::default()
     };
     if std::fs::symlink_metadata(logs_root).is_ok_and(|m| m.is_symlink()) {
-        return Err(format!("{} is a symlink", logs_root.display()));
+        return Err(format!("{} is a symlink, refused", logs_root.display()));
+    }
+    // A symlink at the feature directory is refused even when there is
+    // nothing to move: the handoff note would name a path that is not here.
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_symlink()) {
+        return Err(format!("{} is a symlink, refused", dir.display()));
     }
     let logs = logs_of(build_dir)?;
     if !logs.is_empty() {
         let name = build_dir
             .file_name()
             .ok_or_else(|| format!("{} has no name", build_dir.display()))?;
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let root = real_path(logs_root)?;
-        if real_path(&dir)?.starts_with(build_dir) {
+        std::fs::create_dir_all(logs_root).map_err(|e| format!("{}: {e}", logs_root.display()))?;
+        let made = real_subdir(logs_root, [std::ffi::OsStr::new(feature)])?;
+        if real_path(&made)?.starts_with(build_dir) {
             return Err(format!(
                 "the log directory {} is inside the build dir",
                 dir.display()
@@ -182,12 +189,8 @@ pub fn keep(build_dir: &Path, logs_root: &Path, feature: &str, cap: u64) -> Resu
             let relative = from.strip_prefix(build_dir).map_err(|e| e.to_string())?;
             let to = dir.join(name).join(relative);
             if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
-                let below = parent.strip_prefix(logs_root).map_err(|e| e.to_string())?;
-                if real_path(parent)? != root.join(below) {
-                    return Err(format!("{} goes through a symlink", parent.display()));
-                }
+                let below = parent.strip_prefix(&dir).map_err(|e| e.to_string())?;
+                real_subdir(&dir, below.iter())?;
             }
             let to = unused(to);
             if std::fs::rename(&from, &to).is_err() {
@@ -202,6 +205,40 @@ pub fn keep(build_dir: &Path, logs_root: &Path, feature: &str, cap: u64) -> Resu
         kept.dropped = enforce_cap(logs_root, cap)?;
     }
     Ok(kept)
+}
+
+/// Make `base/<components>` one directory at a time and return it. Each
+/// component is read with `symlink_metadata` and made with `create_dir`, which
+/// never follows a link, so a symlink on the way is refused by name and nothing
+/// is created through it.
+fn real_subdir<'a>(
+    base: &Path,
+    components: impl IntoIterator<Item = &'a std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let mut at = base.to_path_buf();
+    for component in components {
+        at.push(component);
+        let kind = |at: &Path| std::fs::symlink_metadata(at).map(|m| (m.is_symlink(), m.is_dir()));
+        let (link, dir) = match kind(&at) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&at) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("{}: {e}", at.display())),
+                }
+                kind(&at).map_err(|e| format!("{}: {e}", at.display()))?
+            }
+            Err(e) => return Err(format!("{}: {e}", at.display())),
+        };
+        if link {
+            return Err(format!("{} is a symlink, refused", at.display()));
+        }
+        if !dir {
+            return Err(format!("{} is not a directory", at.display()));
+        }
+    }
+    Ok(at)
 }
 
 fn real_path(path: &Path) -> Result<PathBuf, String> {

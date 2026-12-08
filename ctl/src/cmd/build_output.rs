@@ -98,6 +98,41 @@ fn describe(l: &build_output::Line) -> String {
     }
 }
 
+/// The keeper both release paths pass: it moves a dir's logs to `logs_root`
+/// and prints what it did.
+fn keeper(logs_root: &Path) -> impl Fn(&OwnerRecord, &Path) -> Result<u64, String> + '_ {
+    move |record, dir| {
+        let kept = build_logs::keep(dir, logs_root, &record.feature, LOG_CAP_BYTES)?;
+        println!(
+            "  build logs of {}: moved {} files ({} bytes) to {}",
+            dir.display(),
+            kept.files,
+            kept.bytes,
+            kept.dir.display()
+        );
+        for file in &kept.too_large {
+            println!(
+                "  build logs: {} is larger than the {LOG_CAP_BYTES} byte cap and is not kept",
+                file.display()
+            );
+        }
+        if !kept.dropped.is_empty() {
+            println!(
+                "  build logs: dropped the {} oldest files to stay under the {LOG_CAP_BYTES} \
+                 byte cap",
+                kept.dropped.len()
+            );
+        }
+        Ok(kept.bytes)
+    }
+}
+
+fn adopted_logs_root(db: &Database) -> PathBuf {
+    forge_ci::log::node_root(db.config())
+        .join("logs")
+        .join("adopted")
+}
+
 /// Release one feature's dirs and print the result. Used by `adopt-merged`.
 /// A missing ledger is not an error: nothing was registered.
 ///
@@ -106,9 +141,7 @@ fn describe(l: &build_output::Line) -> String {
 /// the handoff records it. A rerun after a refused save finds the logs there
 /// and still records them.
 pub(crate) fn release_feature(db: &mut Database, feature: &str, now: u64) {
-    let logs_root = forge_ci::log::node_root(db.config())
-        .join("logs")
-        .join("adopted");
+    let logs_root = adopted_logs_root(db);
     release_dirs(db, feature, &logs_root);
     record_logs(db, feature, &logs_root, now);
 }
@@ -129,30 +162,7 @@ fn release_dirs(db: &Database, feature: &str, logs_root: &Path) {
         &|id| state_of(db, id),
         &build_output::dir_in_use,
         false,
-        &|record, dir| {
-            let kept = build_logs::keep(dir, logs_root, &record.feature, LOG_CAP_BYTES)?;
-            println!(
-                "  build logs of {}: moved {} files ({} bytes) to {}",
-                dir.display(),
-                kept.files,
-                kept.bytes,
-                kept.dir.display()
-            );
-            for file in &kept.too_large {
-                println!(
-                    "  build logs: {} is larger than the {LOG_CAP_BYTES} byte cap and is not kept",
-                    file.display()
-                );
-            }
-            if !kept.dropped.is_empty() {
-                println!(
-                    "  build logs: dropped the {} oldest files to stay under the {LOG_CAP_BYTES} \
-                     byte cap",
-                    kept.dropped.len()
-                );
-            }
-            Ok(kept.bytes)
-        },
+        &keeper(logs_root),
     ) {
         Ok(lines) => {
             for l in lines {
@@ -164,28 +174,31 @@ fn release_dirs(db: &Database, feature: &str, logs_root: &Path) {
 }
 
 /// Note the feature's log directory on its handoff, once.
-fn record_logs(db: &mut Database, feature: &str, logs_root: &Path, now: u64) {
+fn record_logs(db: &mut Database, feature: &str, logs_root: &Path, now: u64) -> bool {
     let Ok(dir) = build_logs::feature_dir(logs_root, feature) else {
-        return;
+        return false;
     };
-    if !dir.is_dir() {
-        return;
+    // A real directory only: a symlink here would name a path that holds nothing.
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return false;
     }
     let path = dir.display().to_string();
     let Some(f) = db.get_feature_mut(feature) else {
-        return;
+        return false;
     };
     let (year, month, day) = forge_core::plan::schema::utc_year_month_day(now);
     let note = format!(
         "[{year:04}-{month:02}-{day:02} adopt-merged] Build logs of this node are kept in {path}"
     );
-    if !f.agent_handoff.lines().any(|l| l.ends_with(&path)) {
+    let new = !f.agent_handoff.lines().any(|l| l.ends_with(&path));
+    if new {
         if !f.agent_handoff.is_empty() {
             f.agent_handoff.push_str("\n\n");
         }
         f.agent_handoff.push_str(&note);
     }
     println!("  build logs of {feature} are in {path}, noted on its handoff");
+    new
 }
 
 fn ledger_or_refuse(given: Option<PathBuf>) -> Result<PathBuf, CommandOutcome> {
@@ -259,7 +272,8 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                 Ok(r) => r,
                 Err(o) => return o,
             };
-            match build_output::release(
+            let logs_root = adopted_logs_root(db);
+            let released = build_output::release_keeping(
                 &ledger,
                 &root,
                 feature.as_deref(),
@@ -267,7 +281,22 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                 &|id| state_of(db, id),
                 &build_output::dir_in_use,
                 dry_run,
-            ) {
+                &keeper(&logs_root),
+            );
+            let mut noted = false;
+            if !dry_run {
+                if let Ok(lines) = &released {
+                    let freed: std::collections::BTreeSet<&str> = lines
+                        .iter()
+                        .filter(|l| l.outcome == Outcome::Freed)
+                        .filter_map(|l| l.feature.as_deref())
+                        .collect();
+                    for id in freed {
+                        noted |= record_logs(db, id, &logs_root, now);
+                    }
+                }
+            }
+            match released {
                 Ok(lines) => {
                     for l in &lines {
                         println!("{}: {}", l.dir.display(), describe(l));
@@ -275,7 +304,11 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                     if dry_run {
                         println!("Dry run. Nothing changed.");
                     }
-                    CommandOutcome::ok()
+                    if noted {
+                        CommandOutcome::changed()
+                    } else {
+                        CommandOutcome::ok()
+                    }
                 }
                 Err(e) => {
                     eprintln!("{e}");
