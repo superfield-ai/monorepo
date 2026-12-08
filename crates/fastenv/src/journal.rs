@@ -141,6 +141,9 @@ pub enum Defeat {
     /// `expected_generation` allocates the next generation anyway, both at
     /// intent and at allocation. Every other check stays on.
     DisableGenerationCompare,
+    /// A refused write that records a job's move leaves the job as recorded, so it can read
+    /// `Running` when its end, or its stop, could not be saved.
+    NoRefusedWriteHold,
 }
 
 pub struct Options {
@@ -1674,8 +1677,72 @@ impl Journal {
         g.append(&rec, Class::Admission)
     }
 
-    /// Move an incarnation along the lifecycle diagram, durably.
+    /// Move an incarnation along the lifecycle diagram, durably. A write the journal refuses for a
+    /// live incarnation's move that is not an admission step leaves it shown `Uncertain`
+    /// ([`Journal::hold_unrecorded`]), so no read shows `Running` for a job whose state could not be
+    /// saved.
     pub fn transition(
+        &self,
+        incarnation: &IncarnationId,
+        to: Lifecycle,
+        exit: Option<ExitView>,
+        note: Option<String>,
+    ) -> Result<(), JournalError> {
+        let moved = self.transition_write(incarnation, to, exit, note);
+        if let Err(e) = &moved {
+            self.hold_if_refused(incarnation, to, e);
+        }
+        moved
+    }
+
+    /// The one rule for every refused write of a job's move: the job reads `Uncertain` until a move
+    /// is recorded. Only a refused write counts, never a refusal of the move itself. A step that
+    /// admits a job (`Preparing`, `Activating`, `Prepared`) is not a change in a running job's state.
+    fn hold_if_refused(&self, incarnation: &IncarnationId, to: Lifecycle, e: &JournalError) {
+        if !matches!(
+            e,
+            JournalError::Io(_) | JournalError::Crashed | JournalError::Degraded(_)
+        ) || matches!(
+            to,
+            Lifecycle::Preparing | Lifecycle::Activating | Lifecycle::Prepared
+        ) {
+            return;
+        }
+        let mut g = self.lock();
+        #[cfg(debug_assertions)]
+        if g.opts.defeat == Defeat::NoRefusedWriteHold {
+            return;
+        }
+        let live = g
+            .state
+            .incarnations
+            .get(incarnation.as_str())
+            .is_some_and(|i| {
+                is_live(i.lifecycle)
+                    && !matches!(i.lifecycle, Lifecycle::Created | Lifecycle::Preparing)
+            });
+        if live {
+            g.unrecorded
+                .entry(incarnation.to_string())
+                .or_insert_with(|| {
+                    format!(
+                        "the journal refused the record of the move to {to:?} and it is retried: {e}"
+                    )
+                });
+        }
+    }
+
+    /// End a hold of an incarnation whose end is recorded.
+    pub fn clear_hold(&self, incarnation: &IncarnationId) {
+        self.lock().unrecorded.remove(incarnation.as_str());
+    }
+
+    /// The incarnations shown `Uncertain` because a move of theirs could not be recorded.
+    pub fn unrecorded_ids(&self) -> Vec<String> {
+        self.lock().unrecorded.keys().cloned().collect()
+    }
+
+    fn transition_write(
         &self,
         incarnation: &IncarnationId,
         to: Lifecycle,
@@ -1787,6 +1854,21 @@ impl Journal {
 
     /// [`Journal::complete`], with the reason the incarnation's move is recorded with.
     pub fn complete_noted(
+        &self,
+        ticket: &Ticket,
+        outcome: Outcome,
+        lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+        note: Option<String>,
+    ) -> Result<Completed, JournalError> {
+        let moves = lifecycle.as_ref().map(|(id, to, _)| (id.clone(), *to));
+        let done = self.complete_write(ticket, outcome, lifecycle, note);
+        if let (Err(e), Some((id, to))) = (&done, moves) {
+            self.hold_if_refused(&id, to, e);
+        }
+        done
+    }
+
+    fn complete_write(
         &self,
         ticket: &Ticket,
         outcome: Outcome,

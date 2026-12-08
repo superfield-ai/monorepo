@@ -393,7 +393,8 @@ pub fn reconcile_as(
 /// The decision [`reconcile_as`] takes for one live incarnation, added to `report`. The server runs
 /// it again, after the restart, on an incarnation the restart left live: a job never reads `Running`
 /// once its process is gone, and an `Uncertain` one is finished once its cgroup reads empty (feature
-/// `fastenv-job-state-after-server-death`). It is never run on an incarnation this daemon launched.
+/// `fastenv-job-state-after-server-death`). The server also runs it on an incarnation whose move the journal refused to
+/// record, whatever launched it (feature `fastenv-refused-journal-write-marks-job-uncertain`).
 pub fn reconcile_incarnation(
     journal: &Journal,
     probe: &dyn ProcessProbe,
