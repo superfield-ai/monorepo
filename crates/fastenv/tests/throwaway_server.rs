@@ -174,7 +174,10 @@ fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() 
     let server = match ThrowawayServer::start(&opts(launcher, &dir)) {
         Ok(s) => s,
         Err(e) => {
-            println!("not run: throwaway server: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("throwaway server: {e}"),
+            );
             return;
         }
     };

@@ -1343,7 +1343,7 @@ fn defeat_delegating_by_default_a_child_creates_a_grandchild_it_was_not_given() 
 fn grant_host_the_served_frames_run_real_children_with_the_installed_launcher() {
     let test = "grant_host_the_served_frames_run_real_children_with_the_installed_launcher";
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: needs FASTENV_HOST_GRANT=1 on a grant host, a fastenv-ns that lists nest-scope, a delegated cgroup v2 subtree with memory and pids, and a merged /usr");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: needs FASTENV_HOST_GRANT=1 on a grant host, a fastenv-ns that lists nest-scope, a delegated cgroup v2 subtree with memory and pids, and a merged /usr"));
         return;
     }
     grant_host::run(test);
@@ -1398,15 +1398,16 @@ mod grant_host {
         );
         let have = features();
         if !have.iter().any(|f| f == "nest-scope") {
-            eprintln!("not run: {test}: the fastenv-ns at {GRANT_PATH} lists `{}` and not `nest-scope`: reinstall", have.join(" "));
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: the fastenv-ns at {GRANT_PATH} lists `{}` and not `nest-scope`: reinstall", have.join(" ")));
             return;
         }
         let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         let Some(delegated) =
             fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup"))
         else {
-            eprintln!(
-                "not run: {test}: this process is not under a delegated user@UID.service cgroup"
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("{test}: this process is not under a delegated user@UID.service cgroup"),
             );
             return;
         };
@@ -1416,13 +1417,13 @@ mod grant_host {
             ..Default::default()
         };
         if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &need) {
-            eprintln!("not run: {test}: {e}");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {e}"));
             return;
         }
         for top in ["bin", "sbin", "lib", "lib64"] {
             let p = Path::new("/").join(top);
             if p.exists() && !p.is_symlink() {
-                eprintln!("not run: {test}: /{top} is a directory here; this rig builds each root from a merged /usr");
+                fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: /{top} is a directory here; this rig builds each root from a merged /usr"));
                 return;
             }
         }
@@ -1673,9 +1674,12 @@ mod grant_host {
             );
             eprintln!("nest_narrow on the real root: {n:?}");
         } else {
-            eprintln!(
-                "not run: {test}: nest_narrow: the launcher lists `{}` and not `nest-narrow`: reinstall",
-                have.join(" ")
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!(
+                    "{test}: nest_narrow: the launcher lists `{}` and not `nest-narrow`: reinstall",
+                    have.join(" ")
+                ),
             );
         }
 

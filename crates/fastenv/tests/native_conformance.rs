@@ -114,7 +114,10 @@ fn open(workload: Workload, faults: bool) -> Option<NativeHarness> {
     match started {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native conformance provider: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native conformance provider: {e}"),
+            );
             None
         }
     }
@@ -658,7 +661,10 @@ fn the_identity_cases_run_against_the_native_provider_at_grant_tier() {
         Outcome::NotCovered { reason, .. } => {
             assert!(reason.contains("registry descriptor socket"), "{reason}");
             assert!(reason.contains("refused 4 unpinned images"), "{reason}");
-            println!("not run: image-admission-at-native-and-ci-backends server half: {reason}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("image-admission-at-native-and-ci-backends server half: {reason}"),
+            );
         }
         Outcome::Asserted { .. } => {}
         other => panic!("image admission: {other:?}"),

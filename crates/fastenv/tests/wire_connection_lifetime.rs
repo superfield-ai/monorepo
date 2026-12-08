@@ -77,9 +77,9 @@ fn start(hooks: &Hooks) -> Option<ThrowawayServer> {
     match ThrowawayServer::start_with(&opts, hooks) {
         Ok(s) => Some(s),
         Err(e) => {
-            println!(
-                "not run: a job outlives its preparing connection: {}",
-                e.name()
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("a job outlives its preparing connection: {}", e.name()),
             );
             None
         }

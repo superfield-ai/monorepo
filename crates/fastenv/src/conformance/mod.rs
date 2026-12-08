@@ -685,17 +685,19 @@ pub struct Overclaim {
 
 // ---- skips ------------------------------------------------------------------
 
-/// The skip-log protocol of `forge_test_skip`: print the line, and append
+/// The skip-log protocol of `forge_test_skip`: print `not run: <test>: <reason>`, and append
 /// `<crate>::<test thread name>` and the reason to `FORGE_TEST_SKIP_LOG`.
-/// `ci/skips.sh` fails the run on a name `ci/skips.tsv` does not declare.
+/// `ci/skips.sh` fails the run on a name `ci/skips.tsv` does not declare. Every early return of a
+/// fastenv test or of a test in a product that links fastenv goes through this function
+/// (`self-skipping-tests-declared-everywhere`; `ci/skip-sites-check.sh` refuses a hand-written line).
 pub fn record_skip(krate: &str, reason: &str) {
-    eprintln!("skipping: {reason}");
-    let Some(log) = std::env::var_os("FORGE_TEST_SKIP_LOG") else {
-        return;
-    };
     let name = match std::thread::current().name() {
         Some(n) if n != "main" => format!("{krate}::{n}"),
         _ => format!("{krate}::<unnamed test thread>"),
+    };
+    eprintln!("not run: {name}: {reason}");
+    let Some(log) = std::env::var_os("FORGE_TEST_SKIP_LOG") else {
+        return;
     };
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let line = format!("{}\t{}\n", clean(&name), clean(reason));

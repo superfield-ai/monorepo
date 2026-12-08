@@ -279,12 +279,13 @@ fn cap_eff_self() -> u64 {
 #[test]
 fn setns_joiner_recheck() {
     if std::env::var("FASTENV_SETNS_RECHECK").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: setns_joiner_recheck: set FASTENV_SETNS_RECHECK=1 on an \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "setns_joiner_recheck: set FASTENV_SETNS_RECHECK=1 on an \
              unconfined host (apparmor_restrict_unprivileged_unconfined 0, where an \
              ordinary process may create a user namespace). The confined CI/agent \
              lane denies unshare(CLONE_NEWUSER) with EPERM; see \
-             setns_joiner_route_blocked_in_confinement and ci/not-run-in-ci.tsv."
+             setns_joiner_route_blocked_in_confinement and ci/not-run-in-ci.tsv.",
         );
         return;
     }

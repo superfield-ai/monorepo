@@ -1185,7 +1185,10 @@ mod tests {
                 if cfg!(target_arch = "x86_64") {
                     panic!("x86_64 has an x32 ABI, so this case must not be skipped: {reason}");
                 }
-                eprintln!("not run: {CASE_ARCH}: {reason}");
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    &format!("{CASE_ARCH}: {reason}"),
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -1305,7 +1308,10 @@ mod tests {
                     "{}: a skip needs a reason",
                     case.id
                 );
-                eprintln!("not run: {}: {reason}", case.id);
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    &format!("{}: {reason}", case.id),
+                );
             }
         }
         assert!(matches!(

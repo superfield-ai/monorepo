@@ -49,7 +49,7 @@ const REASON: &str = "needs named prerequisites: fastenv-ns at the grant path wi
 /// True when the grant-host runs should run. Prints "not run" otherwise.
 fn grant_host(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {REASON}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {REASON}"));
         return false;
     }
     let probe = fastenv::grant::probe();
@@ -682,11 +682,14 @@ fn grant_host_an_x32_syscall_kills_the_job() {
         return;
     }
     if cfg!(not(target_arch = "x86_64")) {
-        eprintln!(
-            "not run: grant_host_an_x32_syscall_kills_the_job: the x32 ABI exists only on \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "grant_host_an_x32_syscall_kills_the_job: the x32 ABI exists only on \
              x86_64 and this host is {}; the filter's foreign-architecture branch is covered by \
              ns::seccomp's static check alone",
-            std::env::consts::ARCH
+                std::env::consts::ARCH
+            ),
         );
         return;
     }
@@ -1493,11 +1496,9 @@ fn installed_launcher_speaks(test: &str, feature: &str) -> bool {
             .split_whitespace()
             .any(|f| f == feature);
     if !speaks {
-        eprintln!(
-            "not run: {test}: needs named prerequisites: the fastenv-ns installed at {GRANT_PATH} \
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: needs named prerequisites: the fastenv-ns installed at {GRANT_PATH} \
              predates the `{feature}` launcher protocol; an operator must reinstall it from this commit \
-             (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"
-        );
+             (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"));
     }
     speaks
 }
@@ -1960,9 +1961,12 @@ fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
     }
     let my_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let Some(delegated) = delegation_root(&my_cgroup, Path::new("/sys/fs/cgroup")) else {
-        eprintln!(
-            "not run: {name}: needs named prerequisites: a cgroup v2 subtree delegated to this uid \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{name}: needs named prerequisites: a cgroup v2 subtree delegated to this uid \
              (user@UID.service) with the cpu, memory and pids controllers"
+            ),
         );
         return;
     };
@@ -1973,7 +1977,10 @@ fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
         cpu_weight: None,
     };
     if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &lim) {
-        eprintln!("not run: {name}: needs named prerequisites: {e}");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{name}: needs named prerequisites: {e}"),
+        );
         return;
     }
     // The reserved root this daemon owns, under the delegated subtree, and the

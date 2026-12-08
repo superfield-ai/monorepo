@@ -80,9 +80,9 @@ fn start(hooks: &Hooks) -> Option<ThrowawayServer> {
     match ThrowawayServer::start_with(&opts, hooks) {
         Ok(s) => Some(s),
         Err(e) => {
-            println!(
-                "not run: the throwaway server's domain watchdog: {}",
-                e.name()
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("the throwaway server's domain watchdog: {}", e.name()),
             );
             None
         }

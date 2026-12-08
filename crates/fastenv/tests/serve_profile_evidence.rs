@@ -65,7 +65,7 @@ fn delegated(test: &str) -> bool {
     match fastenv::wire_serve::delegated_placement() {
         Ok(_) => true,
         Err(e) => {
-            println!("not run: {test}: {e}");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {e}"));
             false
         }
     }
@@ -97,23 +97,24 @@ fn passing_run(test: &str) -> Option<(PathBuf, NativeRun)> {
         .collect();
     found.sort();
     let Some((_, path)) = found.pop() else {
-        println!(
-            "not run: {test}: no recorded {SERVICE} run in {} (record one with \
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: no recorded {SERVICE} run in {} (record one with \
              FASTENV_PROFILE_EVIDENCE_DIR=<dir> cargo test -p fastenv --test native_service_profile)",
-            dir.display()
-        );
+            dir.display()));
         return None;
     };
     let run: NativeRun =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("a recorded run");
     if let Err(e) = proven_profile(&run, Some(&run.evidence.launcher)) {
-        println!(
-            "not run: {test}: the run at {} does not pass on this host and boot: {}",
-            path.display(),
-            e.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{test}: the run at {} does not pass on this host and boot: {}",
+                path.display(),
+                e.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
         );
         return None;
     }

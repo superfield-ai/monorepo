@@ -538,7 +538,10 @@ mod tests {
     #[ignore = "requires KVM, Firecracker binary, and guest kernel; set FASTENV_E2E_SMOKE=1"]
     fn e2e_smoke_full_live_agent_loop() {
         if !e2e_gate_open() {
-            eprintln!("[skip] FASTENV_E2E_SMOKE not set — skipping live-VM smoke test");
+            crate::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                "FASTENV_E2E_SMOKE not set — skipping live-VM smoke test",
+            );
             return;
         }
 
@@ -568,10 +571,13 @@ mod tests {
                 r
             }
             Err(ref e) => {
-                eprintln!(
-                    "[skip] Firecracker boot failed ({}); KVM may be unavailable. \
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    &format!(
+                        "Firecracker boot failed ({}); KVM may be unavailable. \
                      Set FASTENV_E2E_SMOKE=1 on a KVM-enabled host.",
-                    e
+                        e
+                    ),
                 );
                 return;
             }

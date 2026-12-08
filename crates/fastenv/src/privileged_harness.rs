@@ -226,9 +226,10 @@ mod tests {
     macro_rules! require_privileged {
         () => {
             if !privileged_gate_open() {
-                eprintln!(
-                    "[skip] FASTENV_PRIVILEGED_TESTS not set — \
-                     privileged harness tests skipped"
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    "FASTENV_PRIVILEGED_TESTS not set — \
+                     privileged harness tests skipped",
                 );
                 return;
             }
@@ -247,14 +248,20 @@ mod tests {
         require_privileged!();
 
         if !kvm_available() {
-            eprintln!("[skip] /dev/kvm not available — skipping Firecracker boot smoke test");
+            crate::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                "/dev/kvm not available — skipping Firecracker boot smoke test",
+            );
             return;
         }
 
         let fc_bin = match locate_firecracker() {
             Some(p) => p,
             None => {
-                eprintln!("[skip] Firecracker binary not found — skipping boot smoke test");
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    "Firecracker binary not found — skipping boot smoke test",
+                );
                 return;
             }
         };
@@ -352,15 +359,19 @@ mod tests {
                     || msg.contains("EPERM")
                     || msg.contains("permission denied")
                 {
-                    eprintln!(
-                        "[skip] bpf(BPF_PROG_LOAD) returned EPERM — \
-                         insufficient privileges, skipping"
+                    crate::conformance::record_skip(
+                        env!("CARGO_CRATE_NAME"),
+                        "bpf(BPF_PROG_LOAD) returned EPERM — \
+                         insufficient privileges, skipping",
                     );
                     return;
                 }
                 // ENOSYS means the kernel does not support BPF — skip.
                 if msg.contains("Function not implemented") || msg.contains("ENOSYS") {
-                    eprintln!("[skip] kernel does not support bpf(2) — skipping");
+                    crate::conformance::record_skip(
+                        env!("CARGO_CRATE_NAME"),
+                        "kernel does not support bpf(2) — skipping",
+                    );
                     return;
                 }
                 panic!("unexpected BPF load failure: {}", msg);

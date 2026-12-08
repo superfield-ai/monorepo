@@ -90,7 +90,10 @@ fn options() -> NativeOptions {
 /// protection turned off.
 fn start(defeat: Option<Defeat>) -> Option<NativeHarness> {
     if !Path::new("/usr/bin/python3").exists() {
-        println!("not run: native health: the job server needs /usr/bin/python3 on the host");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "native health: the job server needs /usr/bin/python3 on the host",
+        );
         return None;
     }
     match NativeHarness::start_integrated(
@@ -103,7 +106,10 @@ fn start(defeat: Option<Defeat>) -> Option<NativeHarness> {
     ) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native health: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native health: {e}"),
+            );
             None
         }
     }
@@ -376,10 +382,13 @@ fn reuses_probe_pairs(h: &NativeHarness) -> bool {
             .any(|f| f == "relay-probe-reuse")
     });
     if !listed {
-        println!(
-            "not run: native health slow start: the launcher {} does not list relay-probe-reuse; \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "native health slow start: the launcher {} does not list relay-probe-reuse; \
              install this workspace's fastenv-ns (scripts/build-fastenv-ns.sh) to run it",
-            h.server().launcher().display()
+                h.server().launcher().display()
+            ),
         );
     }
     listed

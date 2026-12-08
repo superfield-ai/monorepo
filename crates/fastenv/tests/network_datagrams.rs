@@ -2031,11 +2031,9 @@ fn defeat_run_a_tcp_connect_to_the_job_port_is_refused_as_a_quic_result() {
 fn grant_prerequisites(test: &str) -> bool {
     let grant_path = fastenv::grant::GRANT_PATH;
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: {test}: needs named prerequisites: fastenv-ns at {grant_path} with its AppArmor \
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: needs named prerequisites: fastenv-ns at {grant_path} with its AppArmor \
              userns profile, owned by the protected runner grant profile; set FASTENV_HOST_GRANT=1 on a \
-             grant host"
-        );
+             grant host"));
         return false;
     }
     let probe = fastenv::grant::probe();
