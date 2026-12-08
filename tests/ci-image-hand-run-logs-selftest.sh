@@ -62,6 +62,19 @@ chmod +x "$T/bin2/docker"
 if grep -q 'logs kept' "$T/err"; then fail "a run with no logs printed a path"; fi
 [ ! -e "$T/home/tmp/monorepo-ci-user/wt-sample" ] || fail "an empty build dir stayed"
 
+# A log listing or a log copy that fails keeps the build dir and says so. The fake mktemp or cp fails.
+for tool in mktemp cp; do
+  rm -rf "$T/home/tmp" "$T/bin3"; mkdir -p "$T/bin3"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$T/bin3/$tool"; chmod +x "$T/bin3/$tool"
+  rc=0
+  (cd "$T/wt-sample" && HOME="$T/home" PATH="$T/bin3:$T/bin:$PATH" FAKE_WT="$T/wt-sample" \
+    FAKE_OUTSIDE="$T/outside" FAKE_RC=0 bash "$ROOT/scripts/ci-image-hand-run.sh" true 2>"$T/err") || rc=$?
+  [ "$rc" = 0 ] || fail "$tool failure: exit code $rc, wanted the command's 0"
+  [ -f "$T/home/tmp/monorepo-ci-user/wt-sample/logs/fast.log" ] || fail "$tool failure: the build dir was removed"
+  grep -q 'so the build dir .* is kept' "$T/err" || fail "$tool failure: no message: $(cat "$T/err")"
+  if grep -q 'logs kept in' "$T/err"; then fail "$tool failure: claimed the logs were kept"; fi
+done
+
 # Defeat run: without the keep step the same check must fail.
 sed 's/^    if keep_logs; then$/    if true; then/' "$ROOT/scripts/ci-image-hand-run.sh" >"$T/defeat.sh"
 if cmp -s "$T/defeat.sh" "$ROOT/scripts/ci-image-hand-run.sh"; then fail "the defeat edit changed nothing"; fi
