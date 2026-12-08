@@ -1471,9 +1471,31 @@ fn later_layers_replace_and_white_out_the_layers_below() {
 
 #[test]
 fn a_mount_point_the_image_holds_is_left_as_it_is() {
-    let (tmp, r) = merge(&[vec![It::File("tmp", b"a file", 0o644)]], 100, 1 << 20);
+    let (tmp, r) = merge(
+        &[vec![It::Dir("tmp/"), It::File("tmp/keep", b"k", 0o644)]],
+        100,
+        1 << 20,
+    );
     r.unwrap();
-    assert!(tmp.0.join("tree/tmp").is_file());
+    assert!(tmp.0.join("tree/tmp/keep").is_file());
+}
+
+#[test]
+fn a_launcher_mount_point_that_is_not_a_directory_is_refused() {
+    let cases: Vec<(&str, Vec<It>, &str)> = vec![
+        ("proc", vec![It::Sym("proc", "/x")], "proc"),
+        ("tmp", vec![It::File("tmp", b"a file", 0o644)], "tmp"),
+        ("dev", vec![It::Sym("dev", "elsewhere")], "dev"),
+    ];
+    for (name, layer, mount) in cases {
+        let (_tmp, r) = merge(&[layer], 100, 1 << 20);
+        let e = r.unwrap_err();
+        assert_eq!(e.name(), "unsafe-path", "{name}: {e:?}");
+        assert_eq!(
+            e,
+            CacheRefusal::UnsafePath(format!("launcher mount point {mount} is not a directory"))
+        );
+    }
 }
 
 #[test]

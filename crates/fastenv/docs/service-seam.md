@@ -1280,7 +1280,10 @@ names from that registry over the OCI distribution protocol, by digest only.
   `.wh..wh..opq` empties its directory of them. A later entry replaces a lower one. Two directories merge.
 - `proc`, `dev` and `tmp` are added as empty directories when the image lacks them, because fastenv-ns creates none
   in a pinned root and `melt image build` writes none. This is part of the expansion, before the tree is sealed, so
-  the tree's manifest covers them. Every other mount point (a volume path, a delivered file) must be in the image.
+  the tree's manifest covers them. An image that holds `proc`, `dev` or `tmp` as a link or a file is refused
+  `unsafe-path` with `launcher mount point <name> is not a directory` at expansion, because fastenv-ns could not mount
+  there (feature `melt-upstream-import-hardening`). Every other mount point (a volume path, a delivered file) must be
+  in the image.
   `melt image build` writes them as empty entries (`melt/docs/design/deploy.md`, "Building an image").
 - The cache's archive rules still apply. A device node, a fifo or a hard link to anything but an earlier regular
   file of the same layer is refused (`unsupported-entry`). An absolute symlink target, which many distribution base

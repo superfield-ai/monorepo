@@ -1074,7 +1074,7 @@ const LAUNCHER_MOUNT_POINTS: [&str; 3] = ["proc", "dev", "tmp"];
 /// each layer's whiteouts to the layers below it. Every layer's compressed
 /// bytes are hashed against its digest. The byte, file and time bounds cover
 /// the whole image. A launcher mount point the image lacks is added, so the
-/// published manifest covers it.
+/// published manifest covers it. One that is not a directory is refused `unsafe-path`.
 fn extract_image<'s>(
     layers: &[ImageLayer],
     limits: &ExpansionLimits,
@@ -1092,9 +1092,19 @@ fn extract_image<'s>(
     }
     for name in LAUNCHER_MOUNT_POINTS {
         let dir = tree.join(name);
-        if fs::symlink_metadata(&dir).is_err() {
-            c.add_file()?;
-            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        match fs::symlink_metadata(&dir) {
+            Err(_) => {
+                c.add_file()?;
+                fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            }
+            // A link or a file there cannot take the launcher's mount, so the image is refused now, by name,
+            // not at launch with no name.
+            Ok(m) if !m.is_dir() => {
+                return Err(CacheRefusal::UnsafePath(format!(
+                    "launcher mount point {name} is not a directory"
+                )))
+            }
+            Ok(_) => {}
         }
     }
     check_on_disk(tree, limits)

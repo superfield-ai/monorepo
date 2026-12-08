@@ -418,23 +418,41 @@ fn layout_point_refusals(spec: &Spec) -> Vec<String> {
     out
 }
 
-/// The `name[:port]` of a node registry given as `http://name[:port]`. Anything else is refused by name: another
-/// scheme, a path, a user, an empty host or a bad port. The same rule as the test helpers' `FORGE_OCI_REGISTRY`.
+/// The `host[:port]` of a node registry given as `http://host[:port]`. Anything else is refused by name: another
+/// scheme, a path, a user, an empty host, a bad port, or a host that is not loopback. Loopback is `127.0.0.0/8`,
+/// `[::1]` or `localhost`, the only registries fastenv pulls from (`fastenv::node_registry`), so melt never pushes a
+/// private image in plain text to a host fastenv could not pull it from.
 pub(crate) fn registry_host(value: &str) -> Result<&str, String> {
-    let refuse = |why: &str| format!("{value:?} is refused: {why}; it must be http://name[:port]");
+    let refuse = |why: &str| {
+        format!("{value:?} is refused: {why}; it must be http://<loopback host>[:port], as 127.0.0.1, localhost or [::1]")
+    };
     let host = value
         .strip_prefix("http://")
         .ok_or_else(|| refuse("the scheme is not http://"))?;
-    let (name, port) = match host.rsplit_once(':') {
-        Some((n, p)) => (n, Some(p)),
-        None => (host, None),
+    let (name, port) = if let Some(v6) = host.strip_prefix('[') {
+        let (inner, rest) = v6
+            .split_once(']')
+            .ok_or_else(|| refuse("the bracketed address is not closed"))?;
+        let port = match rest {
+            "" => None,
+            r => Some(
+                r.strip_prefix(':')
+                    .ok_or_else(|| refuse("the host is not a plain name"))?,
+            ),
+        };
+        (inner, port)
+    } else {
+        match host.rsplit_once(':') {
+            Some((n, p)) => (n, Some(p)),
+            None => (host, None),
+        }
     };
     if name.is_empty() {
         return Err(refuse("it names no host"));
     }
     if !name
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ':')
     {
         return Err(refuse("the host is not a plain name"));
     }
@@ -442,6 +460,13 @@ pub(crate) fn registry_host(value: &str) -> Result<&str, String> {
         if p.is_empty() || p.parse::<u16>().is_err() {
             return Err(refuse("the port is not a number from 0 to 65535"));
         }
+    }
+    let loopback = name == "localhost"
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        return Err(refuse("the host is not loopback"));
     }
     Ok(host)
 }
@@ -864,6 +889,11 @@ fn image_ids(w: &Workload, node: Option<&str>, root: &Path) -> Result<Option<Ima
 /// so the lookup and the import after it download it once. A failed pull is left to the lookup, which reports it.
 fn fetch_user_images(spec: &Spec) {
     let node = node_of(spec);
+    let caps = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.import_caps())
+        .unwrap_or_default();
     for w in spec.jobs.iter().chain(&spec.services) {
         if w.user.is_none() || w.layout.is_some() {
             continue;
@@ -877,7 +907,7 @@ fn fetch_user_images(spec: &Spec) {
         let held = node.is_some_and(|n| {
             n == host
                 || melt_runtime::Registry::new(n, melt_runtime::Trust::PlainHttp)
-                    .and_then(|r| r.has_manifest(repository, image.digest()))
+                    .and_then(|r| r.holds_host_image(repository, image.digest()))
                     .unwrap_or(false)
         });
         if held {
@@ -889,7 +919,7 @@ fn fetch_user_images(spec: &Spec) {
         let _ = melt_runtime::ImageStore::open(spec.root.join("images")).and_then(|store| {
             let upstream =
                 melt_runtime::Registry::new(host, melt_runtime::Trust::Authority(roots))?;
-            store.pull(&upstream, &image)
+            store.pull_capped(&upstream, &image, caps)
         });
     }
 }
@@ -1821,7 +1851,8 @@ fn import_images(spec: &Spec, defeat: NativeDefeat) -> Result<Vec<String>, Strin
 }
 
 /// Copy one digest-pinned upstream image into the node registry under its own repository path. An image the node
-/// registry already holds is left alone and its own registry is not asked. Otherwise it is pulled by digest into
+/// registry already holds whole, its top manifest, this host's child manifest and every blob of that child, is left
+/// alone and its own registry is not asked. Otherwise it is pulled by digest into
 /// the image store under `runtime.root`, over TLS that trusts what the legacy pull trusts, and this host's platform
 /// of it is pushed by digest.
 fn import_upstream(
@@ -1839,8 +1870,10 @@ fn import_upstream(
     };
     let digest = image.digest();
     let to = format!("{node}/{repository}@{digest}");
+    // Held means the top manifest, this host's child manifest and every blob of that child, so a registry that lost
+    // a layer is repaired by this deploy and not left to fail every later `prepare`.
     let held = node_registry
-        .has_manifest(repository, digest)
+        .holds_host_image(repository, digest)
         .map_err(|e| format!("{}: node registry {node}: {e}", w.name))?;
     if held {
         return Ok(format!("{}: the node registry already holds {to}", w.name));
@@ -1850,8 +1883,13 @@ fn import_upstream(
     let roots = crate::deploy::system_roots()?;
     let upstream = melt_runtime::Registry::new(host, melt_runtime::Trust::Authority(roots))
         .map_err(|e| format!("{}: registry {host}: {e}", w.name))?;
+    let caps = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.import_caps())
+        .unwrap_or_default();
     store
-        .pull(&upstream, image)
+        .pull_capped(&upstream, image, caps)
         .map_err(|e| format!("{}: pull {}: {e}", w.name, w.image))?;
     node_registry
         .push_host_image(store.root(), repository, digest)
@@ -6056,6 +6094,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_node_registry_missing_a_blob_is_repaired() {
+        with_ssl_cert_file("a_node_registry_missing_a_blob_is_repaired", |ca| {
+            let run = UpstreamRun::new("repair", ca);
+            let r = deploy(&run.spec).unwrap();
+            assert_eq!(r.code, 0, "{:?}", r.lines);
+
+            // The registry keeps the top index and the host child manifest but loses the top layer.
+            let layer = sha(b"the top layer");
+            assert!(run.image.host.contains(&layer));
+            assert!(run.node.blobs.lock().unwrap().remove(&layer).is_some());
+            run.node.log.lock().unwrap().clear();
+            run.upstream.log.lock().unwrap().clear();
+            let r = deploy(&run.spec).unwrap();
+            assert_eq!(r.code, 0, "{:?}", r.lines);
+            assert!(
+                run.node.blobs.lock().unwrap().contains_key(&layer),
+                "the lost layer was not pushed again"
+            );
+            assert!(
+                run.node
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.starts_with("PUT /v2/library/postgres/blobs/uploads/")
+                        && l.contains(&layer)),
+                "{:?}",
+                run.node.log.lock().unwrap()
+            );
+            assert!(
+                !r.lines.iter().any(|l| l.contains("already holds")),
+                "{:?}",
+                r.lines
+            );
+
+            // A registry that holds everything is asked for nothing upstream, even with no local copy.
+            fs::remove_dir_all(run.spec.root.join("images")).unwrap();
+            run.upstream.log.lock().unwrap().clear();
+            let r = deploy(&run.spec).unwrap();
+            assert_eq!(r.code, 0, "{:?}", r.lines);
+            let asked = run.upstream.log.lock().unwrap().clone();
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(
+                r.lines.iter().any(|l| l.contains("already holds")),
+                "{:?}",
+                r.lines
+            );
+        });
+    }
+
+    #[test]
+    fn the_node_registry_must_be_loopback() {
+        for ok in [
+            "http://127.0.0.1:5000",
+            "http://localhost:5000",
+            "http://[::1]:5000",
+            "http://127.0.0.1",
+            "http://127.1.2.3:5000",
+        ] {
+            assert!(registry_host(ok).is_ok(), "{ok}: {:?}", registry_host(ok));
+        }
+        for bad in [
+            "http://10.0.0.5:5000",
+            "http://registry.example:5000",
+            "http://192.168.1.1",
+            "http://[2001:db8::1]:5000",
+            "https://127.0.0.1:5000",
+            "http://127.0.0.1:5000/path",
+            "http://:5000",
+        ] {
+            assert!(registry_host(bad).is_err(), "{bad} was accepted");
+        }
+        for bad in ["http://10.0.0.5:5000", "http://registry.example:5000"] {
+            let e = registry_host(bad).unwrap_err();
+            assert!(e.contains("loopback"), "{e}");
+        }
+    }
+
     // ---- the image user (feature melt-native-first-initdb-guide-and-image-user) -----------------------------
 
     const IMAGE_PASSWD: &str =
@@ -6310,7 +6427,13 @@ mod tests {
                 let mut parts = line.split(' ');
                 let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                 let digest_in = |p: &str| p.rsplit('/').next().unwrap().to_string();
+                let mut out: Vec<u8> = Vec::new();
                 let (status, extra) = match method {
+                    "GET" if b.lock().unwrap().contains_key(&digest_in(path)) => {
+                        out = b.lock().unwrap()[&digest_in(path)].clone();
+                        ("200 OK", String::new())
+                    }
+                    "GET" => ("404 Not Found", String::new()),
                     "HEAD" if b.lock().unwrap().contains_key(&digest_in(path)) => {
                         ("200 OK", String::new())
                     }
@@ -6341,8 +6464,10 @@ mod tests {
                 };
                 let _ = write!(
                     conn,
-                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{extra}\r\n"
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+                    out.len()
                 );
+                let _ = std::io::Write::write_all(&mut conn, &out);
             }
         });
         NodeRegistry { port, blobs, log }

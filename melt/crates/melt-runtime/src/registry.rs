@@ -11,7 +11,9 @@ use rustls::pki_types::CertificateDer;
 
 use crate::error::{Error, Result};
 use crate::reference::{Digest, ImageRef};
-use crate::store::{parse_top, select_platform, BlobSource, ImageStore, Top};
+use crate::store::{
+    parse_top, select_platform, BlobSource, ImageStore, ImportCaps, Top, MANIFEST_LIMIT,
+};
 
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 application/vnd.oci.image.manifest.v1+json, \
@@ -27,6 +29,18 @@ pub enum Trust {
     PlainHttp,
 }
 
+/// The most redirects one request follows. A longer chain is refused by name.
+const MAX_REDIRECTS: u32 = 5;
+
+/// Defeat-run hooks, built only for tests: each puts one refusal back so a test can show the rule is what stops it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Defeat {
+    None,
+    /// The upstream agent follows a redirect to `http://`.
+    NoHttpsOnly,
+}
+
 pub struct Registry {
     base: String,
     agent: ureq::Agent,
@@ -36,6 +50,18 @@ pub struct Registry {
 impl Registry {
     /// A registry at `host` (`name[:port]`), reached as `trust` says.
     pub fn new(host: &str, trust: Trust) -> Result<Registry> {
+        #[cfg(test)]
+        return Registry::build(host, trust, Defeat::None);
+        #[cfg(not(test))]
+        Registry::build(host, trust)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_defeated(host: &str, trust: Trust, defeat: Defeat) -> Result<Registry> {
+        Registry::build(host, trust, defeat)
+    }
+
+    fn build(host: &str, trust: Trust, #[cfg(test)] defeat: Defeat) -> Result<Registry> {
         if host.is_empty() || host.contains('/') {
             return Err(Error::Registry(format!(
                 "registry host {host:?} must be name[:port]"
@@ -44,7 +70,8 @@ impl Registry {
         let builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(60))
-            .redirects(5);
+            // ureq refuses the redirect that reaches this count, so one more lets MAX_REDIRECTS through.
+            .redirects(MAX_REDIRECTS + 1);
         let (scheme, agent) = match trust {
             Trust::PlainHttp => ("http", builder.build()),
             Trust::Authority(pem) => {
@@ -68,7 +95,20 @@ impl Registry {
                     .map_err(|e| Error::Registry(format!("tls: {e}")))?
                     .with_root_certificates(roots)
                     .with_no_client_auth();
-                ("https", builder.tls_config(Arc::new(config)).build())
+                // A redirect to plain `http://` would show image names and contents to the network, so the agent
+                // follows `https://` redirects only. The token is never sent after a redirect (ureq's default,
+                // pinned by a test), and redirects to other HTTPS hosts are followed, as a registry's CDN needs.
+                #[cfg(test)]
+                let https_only = defeat != Defeat::NoHttpsOnly;
+                #[cfg(not(test))]
+                let https_only = true;
+                (
+                    "https",
+                    builder
+                        .https_only(https_only)
+                        .tls_config(Arc::new(config))
+                        .build(),
+                )
             }
         };
         Ok(Registry {
@@ -89,7 +129,25 @@ impl Registry {
                 req = req.set("Authorization", &format!("Bearer {t}"));
             }
             match req.call() {
+                Ok(resp) if (300..400).contains(&resp.status()) => {
+                    return Err(Error::Registry(format!(
+                        "GET {url}: answered {} after the limit of {MAX_REDIRECTS} redirects",
+                        resp.status()
+                    )))
+                }
                 Ok(resp) => return Ok(resp),
+                Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::TooManyRedirects => {
+                    return Err(Error::Registry(format!(
+                        "GET {url}: refused after the limit of {MAX_REDIRECTS} redirects"
+                    )))
+                }
+                Err(ureq::Error::Transport(t))
+                    if t.kind() == ureq::ErrorKind::InsecureRequestHttpsOnly =>
+                {
+                    return Err(Error::Registry(format!(
+                        "GET {url}: refused by the https-only rule, a redirect led to plain http ({t})"
+                    )))
+                }
                 Err(ureq::Error::Status(401, resp)) if !answered_challenge => {
                     let challenge = resp.header("WWW-Authenticate").unwrap_or("").to_string();
                     let token = self.fetch_token(&challenge)?;
@@ -221,6 +279,16 @@ impl BlobSource for RegistrySource<'_> {
 impl ImageStore {
     /// Pull the image named by `reference` from `registry`, by digest. The tag, if any, is never sent.
     pub fn pull(&self, registry: &Registry, reference: &ImageRef) -> Result<Digest> {
+        self.pull_capped(registry, reference, ImportCaps::default())
+    }
+
+    /// [`ImageStore::pull`] within `caps`: the default is 4 GiB a blob and 16 GiB an import.
+    pub fn pull_capped(
+        &self,
+        registry: &Registry,
+        reference: &ImageRef,
+        caps: ImportCaps,
+    ) -> Result<Digest> {
         let repository = reference.repository().ok_or_else(|| {
             Error::Registry(format!(
                 "{reference} names no repository, so it cannot be pulled"
@@ -230,7 +298,7 @@ impl ImageStore {
             registry,
             repository,
         };
-        self.fetch(&src, reference.digest(), None)?;
+        self.fetch(&src, reference.digest(), None, caps)?;
         Ok(reference.digest().clone())
     }
 }
@@ -282,6 +350,65 @@ impl Registry {
             Err(ureq::Error::Status(404, _)) => Ok(false),
             Err(e) => Err(Error::Registry(format!("HEAD {url}: {e}"))),
         }
+    }
+
+    /// Whether this registry holds the blob `digest` under `repository`: `HEAD` answers 200 or 404, and anything
+    /// else is an error.
+    pub fn has_blob(&self, repository: &str, digest: &Digest) -> Result<bool> {
+        let url = format!("{}/v2/{repository}/blobs/{digest}", self.base);
+        match self.agent.head(&url).call() {
+            Ok(r) if r.status() == 200 => Ok(true),
+            Ok(r) => Err(Error::Registry(format!(
+                "HEAD {url}: status {}",
+                r.status()
+            ))),
+            Err(ureq::Error::Status(404, _)) => Ok(false),
+            Err(e) => Err(Error::Registry(format!("HEAD {url}: {e}"))),
+        }
+    }
+
+    /// Whether this registry holds all of the image `digest` under `repository` that a deploy on this host needs:
+    /// the manifest or index `digest`, for an index this host's linux child manifest, and that child's config and
+    /// every layer. A registry that lost any one of them answers `false`, so the caller pushes the image again.
+    pub fn holds_host_image(&self, repository: &str, digest: &Digest) -> Result<bool> {
+        let mut current = digest.clone();
+        for _ in 0..4 {
+            if !self.has_manifest(repository, &current)? {
+                return Ok(false);
+            }
+            let url = format!("{}/v2/{repository}/manifests/{current}", self.base);
+            let mut bytes = Vec::new();
+            self.get(&url, Some(MANIFEST_ACCEPT))?
+                .into_reader()
+                .take(MANIFEST_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| Error::Registry(format!("GET {url}: {e}")))?;
+            if bytes.len() as u64 > MANIFEST_LIMIT || Digest::of(&bytes) != current {
+                // What the registry holds under this name is not the manifest it names, so it needs repair.
+                return Ok(false);
+            }
+            match parse_top(&bytes, &current)? {
+                Top::Index(index) => {
+                    let child = select_platform(&index, &current)?;
+                    current = Digest::parse(child.digest().as_ref())?;
+                }
+                Top::Manifest(manifest) => {
+                    let config = Digest::parse(manifest.config().digest().as_ref())?;
+                    if !self.has_blob(repository, &config)? {
+                        return Ok(false);
+                    }
+                    for layer in manifest.layers() {
+                        if !self.has_blob(repository, &Digest::parse(layer.digest().as_ref())?)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Err(Error::Invalid(format!(
+            "image {digest} nests indexes too deeply"
+        )))
     }
 
     fn push(
@@ -403,6 +530,12 @@ impl Registry {
             .ok_or_else(|| Error::Registry(format!("POST {start}: no Location in the answer")))?
             .to_string();
         let mut url = if location.starts_with("http://") || location.starts_with("https://") {
+            if !same_origin(&self.base, &location) {
+                return Err(Error::Registry(format!(
+                    "POST {start}: the upload Location {location:?} is not on this registry ({}); the blob was not sent",
+                    self.base
+                )));
+            }
             location
         } else {
             format!("{}{location}", self.base)
@@ -418,22 +551,38 @@ impl Registry {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_challenge;
+/// The scheme, host and port of `scheme://host[:port][/...]`, with the default port filled in. `None` for a
+/// URL with a user or an empty host.
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.contains('@') {
+        return None;
+    }
+    let default = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.contains(']') => (h, p.parse::<u16>().ok()?),
+        _ => (authority, default),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host.to_ascii_lowercase(), port))
+}
 
-    #[test]
-    fn challenge_with_a_comma_inside_quotes() {
-        let p = parse_challenge(
-            r#"realm="https://auth.example/token",service="reg.example",scope="repository:a/b:pull,push""#,
-        );
-        assert_eq!(
-            p,
-            vec![
-                ("realm".into(), "https://auth.example/token".into()),
-                ("service".into(), "reg.example".into()),
-                ("scope".into(), "repository:a/b:pull,push".into()),
-            ]
-        );
+/// Whether `url` has the same scheme, host and port as `base`.
+fn same_origin(base: &str, url: &str) -> bool {
+    match (origin(base), origin(url)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests;
