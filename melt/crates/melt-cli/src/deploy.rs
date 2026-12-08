@@ -635,6 +635,21 @@ pub struct FastenvConn {
     /// The node registry (`http://name[:port]`) a workload's `layout` is imported into before the deploy, so the
     /// provider pulls it by digest. Required by a native `layout`, and only allowed with one.
     pub registry: Option<String>,
+    /// The most one blob of an upstream image import may be, in bytes. Absent means 4 GiB. A value of 0 is refused.
+    pub upstream_max_blob_bytes: Option<u64>,
+    /// The most the layers and config of one upstream image import may add up to, in bytes. Absent means 16 GiB.
+    pub upstream_max_import_bytes: Option<u64>,
+}
+
+impl FastenvConn {
+    /// The byte caps of an upstream import: the spec's, else the defaults.
+    pub fn import_caps(&self) -> melt_runtime::ImportCaps {
+        let d = melt_runtime::ImportCaps::default();
+        melt_runtime::ImportCaps {
+            blob: self.upstream_max_blob_bytes.unwrap_or(d.blob),
+            total: self.upstream_max_import_bytes.unwrap_or(d.total),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1930,7 +1945,17 @@ impl Spec {
                     token: parse_fastenv_token(&mut ff)?,
                     deployment: ff.required("deployment")?,
                     registry: ff.string("registry")?,
+                    upstream_max_blob_bytes: ff.number("upstream_max_blob_bytes")?,
+                    upstream_max_import_bytes: ff.number("upstream_max_import_bytes")?,
                 };
+                for (key, v) in [
+                    ("upstream_max_blob_bytes", c.upstream_max_blob_bytes),
+                    ("upstream_max_import_bytes", c.upstream_max_import_bytes),
+                ] {
+                    if v == Some(0) {
+                        return Err(format!("fastenv: {key} must be more than 0"));
+                    }
+                }
                 ff.done()?;
                 if let Some(r) = &c.registry {
                     crate::native_deploy::registry_host(r)
@@ -3935,6 +3960,32 @@ mod tests {
 
     fn one(extra: &str) -> Result<Workload, String> {
         Spec::parse(&spec_text(extra)).map(|s| s.services[0].clone())
+    }
+
+    /// Feature `melt-upstream-import-hardening`: the `fastenv` section may lower or raise the upstream import caps.
+    #[test]
+    fn the_upstream_import_caps_default_to_4_and_16_gib_and_the_spec_may_change_them() {
+        let parse = |extra: &str| {
+            Spec::parse(&format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop{extra}}}\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n"
+            ))
+        };
+        let caps = |extra: &str| parse(extra).unwrap().fastenv.unwrap().import_caps();
+        let d = caps("");
+        assert_eq!((d.blob, d.total), (4 << 30, 16 << 30));
+        let c = caps(", upstream_max_blob_bytes: 1048576, upstream_max_import_bytes: 32212254720");
+        assert_eq!((c.blob, c.total), (1 << 20, 30 << 30));
+        let one = caps(", upstream_max_blob_bytes: 7");
+        assert_eq!((one.blob, one.total), (7, 16 << 30));
+        for key in ["upstream_max_blob_bytes", "upstream_max_import_bytes"] {
+            assert_eq!(
+                parse(&format!(", {key}: 0")).unwrap_err(),
+                format!("fastenv: {key} must be more than 0")
+            );
+            assert!(parse(&format!(", {key}: lots"))
+                .unwrap_err()
+                .contains("must be a whole number"));
+        }
     }
 
     /// Feature `fastenv-deploy-token-from-ccsd`: the `fastenv` section names the token from exactly one source.

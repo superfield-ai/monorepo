@@ -14,7 +14,7 @@ fi
 grep -q '^bash scripts/ci-image-hand-run.sh ' "$f" || fail "$f does not run the CI image through scripts/ci-image-hand-run.sh"
 code=$(grep -v '^[[:space:]]*#' "$s")
 has() { grep -Eq -- "$1" <<<"$code"; }
-has 'trap .*rm -rf' || fail "no trap release in $s"
+has '^trap release_build_dir EXIT' && has 'rm -rf "\$d"' || has 'trap .*rm -rf' || fail "no trap release in $s"
 has 'monorepo-ci-user/\$\(basename "\$PWD"\)' || fail "target dir not derived from worktree in $s"
 has '(^|[ (])--init( |$)' || fail "the docker run recipe has no --init in $s"
 has '(^|[ (])--network none( |$)' || fail "the docker run recipe has no --network none in $s"

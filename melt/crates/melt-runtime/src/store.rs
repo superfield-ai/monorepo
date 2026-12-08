@@ -16,6 +16,30 @@ use crate::reference::{Digest, ImageRef};
 /// Registries cap manifests at 4 MiB. Anything larger is refused before it is parsed.
 pub(crate) const MANIFEST_LIMIT: u64 = 4 << 20;
 
+/// The default byte caps of an import: 4 GiB for one blob, 16 GiB for all the layers and the config of one image.
+const DEFAULT_BLOB_CAP: u64 = 4 << 30;
+const DEFAULT_IMPORT_CAP: u64 = 16 << 30;
+
+/// How many bytes one fetch may take from a source. A blob whose declared size is over `blob`, or an image whose
+/// config and layers add up to more than `total`, is refused before any layer is requested. A layer stream that
+/// runs past what it declared, or past `blob`, is cut off at the cap and stores nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportCaps {
+    /// The most one blob may be.
+    pub blob: u64,
+    /// The most the layers and the config of one image may add up to.
+    pub total: u64,
+}
+
+impl Default for ImportCaps {
+    fn default() -> ImportCaps {
+        ImportCaps {
+            blob: DEFAULT_BLOB_CAP,
+            total: DEFAULT_IMPORT_CAP,
+        }
+    }
+}
+
 const INDEX_TYPES: &[&str] = &[
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -248,7 +272,7 @@ impl ImageStore {
         let src = LayoutSource {
             dir: dir.to_path_buf(),
         };
-        self.fetch(&src, reference.digest(), None)?;
+        self.fetch(&src, reference.digest(), None, ImportCaps::default())?;
         Ok(reference.digest().clone())
     }
 
@@ -258,6 +282,7 @@ impl ImageStore {
         src: &dyn BlobSource,
         digest: &Digest,
         size: Option<u64>,
+        caps: ImportCaps,
     ) -> Result<()> {
         if !self.has_blob(digest) {
             self.put_verified(&mut src.manifest(digest)?, digest, size, MANIFEST_LIMIT)?;
@@ -266,12 +291,29 @@ impl ImageStore {
         match parse_top(&bytes, digest)? {
             Top::Index(index) => {
                 let chosen = select_platform(&index, digest)?;
-                self.fetch(src, &descriptor_digest(&chosen)?, Some(chosen.size()))
+                self.fetch(src, &descriptor_digest(&chosen)?, Some(chosen.size()), caps)
             }
             Top::Manifest(manifest) => {
                 let config = manifest.config();
                 let layers = layers_of(&manifest)?;
                 let config_digest = descriptor_digest(config)?;
+                // Refuse by the declared sizes before any blob is requested.
+                let mut total = config.size();
+                for layer in &layers {
+                    if layer.size > caps.blob {
+                        return Err(Error::Invalid(format!(
+                            "blob {} is {} bytes, over the cap {}",
+                            layer.digest, layer.size, caps.blob
+                        )));
+                    }
+                    total = total.saturating_add(layer.size);
+                }
+                if total > caps.total {
+                    return Err(Error::Invalid(format!(
+                        "image {digest} needs {total} bytes of layers and config, over the import cap {}",
+                        caps.total
+                    )));
+                }
                 if !self.has_blob(&config_digest) {
                     self.put_verified(
                         &mut src.blob(&config_digest)?,
@@ -286,7 +328,7 @@ impl ImageStore {
                             &mut src.blob(&layer.digest)?,
                             &layer.digest,
                             Some(layer.size),
-                            u64::MAX,
+                            caps.blob,
                         )?;
                     }
                 }
@@ -452,4 +494,194 @@ pub(crate) fn select_platform(index: &ImageIndex, digest: &Digest) -> Result<Des
         host_arch(),
         seen.join(", ")
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Scratch {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "melt-runtime-store-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Bytes that never end, counting how many were read.
+    struct Endless<'a>(&'a AtomicU64);
+    impl Read for Endless<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(7);
+            self.0.fetch_add(buf.len() as u64, Ordering::SeqCst);
+            Ok(buf.len())
+        }
+    }
+
+    /// A source holding one manifest and some blobs, logging every blob asked for.
+    struct Fake {
+        manifests: HashMap<Digest, Vec<u8>>,
+        blobs: HashMap<Digest, Vec<u8>>,
+        endless: Option<(Digest, AtomicU64)>,
+        asked: Mutex<Vec<Digest>>,
+    }
+
+    impl BlobSource for Fake {
+        fn manifest(&self, digest: &Digest) -> Result<Box<dyn Read + '_>> {
+            Ok(Box::new(Cursor::new(self.manifests[digest].clone())))
+        }
+        fn blob(&self, digest: &Digest) -> Result<Box<dyn Read + '_>> {
+            self.asked.lock().unwrap().push(digest.clone());
+            if let Some((d, n)) = &self.endless {
+                if d == digest {
+                    return Ok(Box::new(Endless(n)));
+                }
+            }
+            match self.blobs.get(digest) {
+                Some(b) => Ok(Box::new(Cursor::new(b.clone()))),
+                None => Err(Error::NotFound(format!("no {digest}"))),
+            }
+        }
+    }
+
+    const CONFIG: &[u8] = b"{}";
+
+    /// An image of layers `(digest, declared size)`, and the digest of its manifest.
+    fn fake(layers: &[(Digest, u64)], blobs: Vec<(Digest, Vec<u8>)>) -> (Fake, Digest) {
+        let config = Digest::of(CONFIG);
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config.to_string(),
+                "size": CONFIG.len(),
+            },
+            "layers": layers.iter().map(|(d, s)| serde_json::json!({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": d.to_string(),
+                "size": s,
+            })).collect::<Vec<_>>(),
+        });
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let top = Digest::of(&bytes);
+        let mut all: HashMap<Digest, Vec<u8>> = blobs.into_iter().collect();
+        all.insert(config, CONFIG.to_vec());
+        (
+            Fake {
+                manifests: HashMap::from([(top.clone(), bytes)]),
+                blobs: all,
+                endless: None,
+                asked: Mutex::new(Vec::new()),
+            },
+            top,
+        )
+    }
+
+    #[test]
+    fn a_blob_over_the_cap_is_refused_before_it_is_fetched() {
+        let five_gib = 5u64 << 30;
+        let layer = Digest::of(b"a layer that is never sent");
+        let (src, top) = fake(&[(layer.clone(), five_gib)], Vec::new());
+        let dir = Scratch::new();
+        let store = ImageStore::open(&dir.0).unwrap();
+        match store.fetch(&src, &top, None, ImportCaps::default()) {
+            Err(Error::Invalid(m)) => {
+                assert!(m.contains(&layer.to_string()), "{m}");
+                assert!(
+                    m.contains(&format!("is {five_gib} bytes, over the cap {}", 4u64 << 30)),
+                    "{m}"
+                );
+            }
+            other => panic!("expected the cap refusal, got {other:?}"),
+        }
+        assert!(src.asked.lock().unwrap().is_empty(), "a blob was requested");
+        assert!(!store.has_blob(&layer));
+    }
+
+    #[test]
+    fn an_import_over_the_total_cap_is_refused_before_any_layer() {
+        const MIB: usize = 1 << 20;
+        let parts: Vec<Vec<u8>> = (1u8..=3).map(|i| vec![i; 4 * MIB]).collect();
+        let layers: Vec<(Digest, u64)> = parts
+            .iter()
+            .map(|b| (Digest::of(b), b.len() as u64))
+            .collect();
+        let blobs = || {
+            parts
+                .iter()
+                .map(|b| (Digest::of(b), b.clone()))
+                .collect::<Vec<_>>()
+        };
+        let caps = |total: usize| ImportCaps {
+            blob: 8 << 20,
+            total: total as u64,
+        };
+
+        let (src, top) = fake(&layers, blobs());
+        let dir = Scratch::new();
+        let store = ImageStore::open(&dir.0).unwrap();
+        match store.fetch(&src, &top, None, caps(10 * MIB)) {
+            Err(Error::Invalid(m)) => assert!(m.contains("import cap"), "{m}"),
+            other => panic!("expected the total cap refusal, got {other:?}"),
+        }
+        assert!(src.asked.lock().unwrap().is_empty(), "a blob was requested");
+        assert!(layers.iter().all(|(d, _)| !store.has_blob(d)));
+
+        let (src, top) = fake(&layers, blobs());
+        store.fetch(&src, &top, None, caps(16 * MIB)).unwrap();
+        assert!(layers.iter().all(|(d, _)| store.has_blob(d)));
+    }
+
+    #[test]
+    fn a_stream_past_the_cap_stores_nothing() {
+        let dir = Scratch::new();
+        let store = ImageStore::open(&dir.0).unwrap();
+
+        // A layer that declares 100 bytes, within a cap of 100, and streams without end.
+        let layer = Digest::of(b"the declared layer");
+        let (mut src, top) = fake(&[(layer.clone(), 100)], Vec::new());
+        src.endless = Some((layer.clone(), AtomicU64::new(0)));
+        let caps = ImportCaps {
+            blob: 100,
+            total: 1 << 20,
+        };
+        assert!(matches!(
+            store.fetch(&src, &top, None, caps),
+            Err(Error::SizeMismatch { .. })
+        ));
+        let read = src.endless.as_ref().unwrap().1.load(Ordering::SeqCst);
+        assert!(
+            read <= 64 * 1024,
+            "{read} bytes were read past a cap of 100"
+        );
+        assert!(!store.has_blob(&layer));
+
+        // A stream of unknown size stops at the limit.
+        let n = AtomicU64::new(0);
+        let d = Digest::of(b"x");
+        match store.put_verified(&mut Endless(&n), &d, None, 1000) {
+            Err(Error::Invalid(m)) => assert!(m.contains("1000 byte limit"), "{m}"),
+            other => panic!("expected the limit refusal, got {other:?}"),
+        }
+        assert!(n.load(Ordering::SeqCst) <= 64 * 1024);
+        assert!(!store.has_blob(&d));
+        assert_eq!(fs::read_dir(dir.0.join("tmp")).unwrap().count(), 0);
+    }
 }
