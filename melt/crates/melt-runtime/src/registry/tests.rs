@@ -35,7 +35,7 @@ fn an_origin_is_scheme_host_and_port() {
     assert!(same_origin(base, "HTTP://127.0.0.1:5000"));
     assert!(!same_origin(base, "http://127.0.0.1:5001/v2/x"));
     assert!(!same_origin(base, "https://127.0.0.1:5000/v2/x"));
-    assert!(!same_origin(base, "http://localhost:5000/v2/x"));
+    assert!(!same_origin(base, "http://localhost/v2/x"));
     assert!(!same_origin(base, "http://127.0.0.1:5000@evil.example/"));
     assert!(same_origin(
         "http://registry.example",
@@ -462,6 +462,27 @@ fn an_upload_location_on_another_host_is_refused() {
     assert!(elsewhere.seen().is_empty(), "the blob was sent elsewhere");
     assert!(!registry.seen().iter().any(|r| r.method == "PUT"));
 
+    // A Location that is neither an absolute URL nor a path from the root would change the host when joined.
+    for bad in [
+        "@evil.example/up",
+        ".evil.example/up",
+        "//evil.example/up",
+        "up/2",
+    ] {
+        *location.lock().unwrap() = bad.to_string();
+        match reg.push_blob(&dir, "team/app", &d) {
+            Err(Error::Registry(m)) => assert!(m.contains("not on this registry"), "{bad}: {m}"),
+            other => panic!("{bad}: expected the Location refusal, got {other:?}"),
+        }
+    }
+    assert!(!registry.seen().iter().any(|r| r.method == "PUT"));
+
+    // An absolute Location in capitals is the same scheme and host, and one with the registry as userinfo is not.
+    *location.lock().unwrap() = format!("HTTP://{}/upload/4", registry.host());
+    reg.push_blob(&dir, "team/app", &d).unwrap();
+    *location.lock().unwrap() = format!("http://{}@evil.example/up", registry.host());
+    assert!(reg.push_blob(&dir, "team/app", &d).is_err());
+
     // A relative Location, and an absolute one on the registry's own host and port, both push.
     for (n, loc) in [
         (2, "/upload/2".to_string()),
@@ -480,4 +501,67 @@ fn an_upload_location_on_another_host_is_refused() {
     }
     assert!(elsewhere.seen().is_empty());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_image_is_held_only_when_the_child_and_every_blob_are() {
+    let config = b"{}".to_vec();
+    let layer = b"one layer".to_vec();
+    let (cd, ld) = (Digest::of(&config), Digest::of(&layer));
+    let child = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd.to_string(), "size": config.len()},
+        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": ld.to_string(), "size": layer.len()}],
+    }))
+    .unwrap();
+    let child_d = Digest::of(&child);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": child_d.to_string(),
+            "size": child.len(),
+            "platform": {"os": "linux", "architecture": crate::store::host_arch()},
+        }],
+    }))
+    .unwrap();
+    let index_d = Digest::of(&index);
+
+    // What the stand-in holds, by digest, and whether it still answers for the one lost entry.
+    let held: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> = Arc::default();
+    for (d, b) in [
+        (&index_d, &index),
+        (&child_d, &child),
+        (&cd, &config),
+        (&ld, &layer),
+    ] {
+        held.lock().unwrap().insert(d.to_string(), b.clone());
+    }
+    let h = held.clone();
+    let server = serve(None, move |req| {
+        let digest = req.path.rsplit('/').next().unwrap_or("").to_string();
+        match h.lock().unwrap().get(&digest) {
+            Some(b) => Reply::status(200).body(b),
+            None => Reply::status(404),
+        }
+    });
+    let reg = Registry::new(&server.host(), Trust::PlainHttp).unwrap();
+    assert!(reg.holds_host_image("team/app", &index_d).unwrap());
+
+    for lost in [&ld, &cd, &child_d, &index_d] {
+        let kept = held.lock().unwrap().remove(&lost.to_string()).unwrap();
+        assert!(
+            !reg.holds_host_image("team/app", &index_d).unwrap(),
+            "{lost} was lost and the image still counts as held"
+        );
+        held.lock().unwrap().insert(lost.to_string(), kept);
+    }
+
+    // A manifest that does not hash to its name is not held.
+    held.lock()
+        .unwrap()
+        .insert(child_d.to_string(), b"{}".to_vec());
+    assert!(!reg.holds_host_image("team/app", &index_d).unwrap());
 }

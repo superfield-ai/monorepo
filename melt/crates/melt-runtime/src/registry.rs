@@ -529,16 +529,23 @@ impl Registry {
             .header("Location")
             .ok_or_else(|| Error::Registry(format!("POST {start}: no Location in the answer")))?
             .to_string();
-        let mut url = if location.starts_with("http://") || location.starts_with("https://") {
+        // An absolute Location must be on this registry's own scheme, host and port. A relative one must be a path
+        // from the root: any other text would change the host or the port when joined to the base.
+        let off_registry = || {
+            Error::Registry(format!(
+                "POST {start}: the upload Location {location:?} is not on this registry ({}); the blob was not sent",
+                self.base
+            ))
+        };
+        let mut url = if location.contains("://") {
             if !same_origin(&self.base, &location) {
-                return Err(Error::Registry(format!(
-                    "POST {start}: the upload Location {location:?} is not on this registry ({}); the blob was not sent",
-                    self.base
-                )));
+                return Err(off_registry());
             }
-            location
-        } else {
+            location.clone()
+        } else if location.starts_with('/') && !location.starts_with("//") {
             format!("{}{location}", self.base)
+        } else {
+            return Err(off_registry());
         };
         url.push(if url.contains('?') { '&' } else { '?' });
         url.push_str(&format!("digest={digest}"));
