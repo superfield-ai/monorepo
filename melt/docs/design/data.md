@@ -155,6 +155,14 @@ The reader takes a pool connection for each chunk and returns it. Content is wri
 
 `reencrypt_stale` also rewrites every chunk under an older key version, four rows at a time, with the same context. A chunk's version is read from the first bytes of its envelope. A chunk that does not open stops that type's run with `DataError::Chunk`, and no other type's. The returned count is the entities rewritten plus the chunked contents rewritten.
 
+### When damage is caught
+
+A read catches damage in every chunk it returns. Each chunk is opened as it is yielded, so a chunk that is missing or does not authenticate fails that read by name, as `DataError::Chunk`, at the first bad chunk. A reader that stops early, or is dropped before it returns `Ok(None)`, never opens the chunks it did not reach.
+
+A rotation catches damage only in the chunks it re-encrypts. Its query selects the chunks whose key version is older than the current one, or whose row does not start as an envelope. A chunk already under the current key version is not opened by a rotation. Damage to such a chunk stays unseen until the content is read. A second `reencrypt_stale` run that returns `0` therefore does not show that the content is sound.
+
+Nothing scans content at rest. There is no scrub job. To learn whether stored content is intact, read it to the end.
+
 ### Limits
 
 - No form on a caller's transaction, and no replacing or appending content. A new version is a new entity.

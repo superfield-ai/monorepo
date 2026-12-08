@@ -204,12 +204,19 @@ impl Plane for ControllerPlane {
         Ok(())
     }
     fn enforce(&self, n: &Narrowing) -> Result<(), String> {
-        for (p, d) in pick(&self.controllers, &n.revoke_scopes) {
-            self.reservations
-                .expire_controller(p, d)
-                .map_err(|e| format!("{p}/{d}: {e:?}"))?;
+        // Every controller is attempted: one whose expiry cannot be written must not leave the
+        // next selected lease live.
+        let failed: Vec<String> = pick(&self.controllers, &n.revoke_scopes)
+            .filter_map(|(p, d)| {
+                let e = self.reservations.expire_controller(p, d).err()?;
+                Some(format!("{p}/{d}: {e:?}"))
+            })
+            .collect();
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
         }
-        Ok(())
     }
     fn residual(&self, n: &Narrowing) -> Result<Vec<String>, String> {
         Ok(pick(&self.controllers, &n.revoke_scopes)

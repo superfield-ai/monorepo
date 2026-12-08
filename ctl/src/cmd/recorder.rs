@@ -16,7 +16,11 @@
 //!
 //! The worker's output goes to two files under `<state_dir>/ci-recorder/`, never
 //! to a pipe the caller could close. The client removes them once it has
-//! relayed them all, so only a run whose client was cut off leaves them.
+//! relayed them all. A client that was cut off cannot, so the recorder removes
+//! them once the worker has recorded its verdict and the client is gone
+//! (`forgectl-late-ci-record-keeps-counts`). A recorder killed with its
+//! worker leaves them for the sweep: the next detach removes files older than
+//! [`STALE_AFTER`].
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -25,11 +29,19 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
+/// Output files this old belong to a run whose recorder died with it: a live
+/// run appends to its files, and none lasts this long.
+const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// The longest the recorder waits for a client that is still there to go.
+const CLIENT_GRACE: Duration = Duration::from_secs(600);
+
 /// Return in the worker, which goes on to run the command. The client and the
 /// recorder never return: each exits here. Call it while the process has one
 /// thread. An `Err` means nothing was started.
 pub(crate) fn detach(command: &'static str, state_dir: &Path) -> Result<(), String> {
     let output = Output::create(state_dir)?;
+    sweep_stale(&state_dir.join("ci-recorder"), STALE_AFTER);
     let (status_read, status_write) = pipe()?;
     let _ = std::io::stdout().flush();
     // SAFETY: the process has one thread, so the child may run any code.
@@ -122,6 +134,7 @@ fn record(output: Output, status: File) {
             libc::_exit(1);
         }
     }
+    let files = [output.out_path.clone(), output.err_path.clone()];
     drop((null, output));
     // Nothing the caller passed down stays open here: not a pipe it waits on,
     // and not a lock it holds. Only the status pipe is kept.
@@ -142,8 +155,54 @@ fn record(output: Output, status: File) {
         wait_for(worker)
     };
     let _ = status.write_all(&code.to_le_bytes());
+    // The verdict is recorded. A client that is gone, or that goes once it has
+    // relayed everything, never removes the files, so this does.
+    wait_for_reader_to_close(&status, CLIENT_GRACE);
+    for file in &files {
+        let _ = std::fs::remove_file(file);
+    }
     // SAFETY: ends the recorder without running anything of the client's.
     unsafe { libc::_exit(0) }
+}
+
+/// Block until the read end of the pipe `write` belongs to is closed, or
+/// `grace` has passed. A pipe's write end reports `POLLERR` once nobody can
+/// read it any more.
+fn wait_for_reader_to_close(write: &File, grace: Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        let mut fd = libc::pollfd {
+            fd: write.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd`.
+        let ready = unsafe { libc::poll(&mut fd, 1, 200) };
+        if ready > 0 && fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+            return;
+        }
+        if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+/// Remove the files of `dir` last written more than `max_age` ago.
+fn sweep_stale(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old && entry.path().is_file() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The exit code of child `pid`, `128 + signal` when a signal ended it.
@@ -290,5 +349,52 @@ impl StopSignals {
             eprintln!("{message}");
             std::process::exit(128 + number);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("recorder-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `forgectl-late-ci-record-keeps-counts`: a file older than the limit is
+    /// swept and a fresh one is kept.
+    #[test]
+    fn the_sweep_removes_only_files_past_the_age() {
+        let dir = scratch("sweep");
+        std::fs::write(dir.join("old.out"), "x").unwrap();
+        std::fs::write(dir.join("fresh.out"), "x").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(100);
+        File::options()
+            .write(true)
+            .open(dir.join("old.out"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        sweep_stale(&dir, Duration::from_secs(50));
+        assert!(!dir.join("old.out").exists());
+        assert!(dir.join("fresh.out").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The recorder waits while a reader holds the pipe and goes once the
+    /// reader closes it.
+    #[test]
+    fn the_wait_ends_when_the_reader_closes() {
+        let (read, write) = pipe().unwrap();
+        let waiter = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            wait_for_reader_to_close(&write, Duration::from_secs(30));
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        drop(read);
+        assert!(waiter.join().unwrap() < Duration::from_secs(20));
     }
 }

@@ -1724,6 +1724,7 @@ fn real_spec(id: &str, disk: Option<u64>) -> JobSpec {
         source_mount: None,
         output_mount: None,
         broker_mount: None,
+        image_user: None,
     }
 }
 

@@ -16,8 +16,8 @@
 //!    sends it under a request id derived from the persisted session and a persisted sequence, and compares the
 //!    desired spec digest and recorded generation with the observed generation and incarnation. A mutation names
 //!    the exact incarnation it targets, taken from the observation and never from a service name.
-//! 4. A new incarnation passes a health gate before the old one is stopped. An exclusive-write volume stops and
-//!    detaches the old writer first, and the record states the outage.
+//! 4. A new incarnation passes a health gate before the old one is stopped. An exclusive-write volume or a fixed
+//!    ingress port stops and detaches the old process first, and the record states the outage.
 //! 5. A failed gate rolls the code back to the previous recorded spec. The data on a volume is never rolled back,
 //!    and a request that claims it is refused.
 //!
@@ -185,6 +185,17 @@ fn exclusive_volume(spec: &ServiceSpec) -> bool {
     spec.volumes.iter().any(|v| !v.read_only)
 }
 
+/// A spec that names an ingress endpoint holds a fixed host loopback port: the operator's endpoint table gives
+/// every ingress endpoint one, so a second incarnation cannot prepare while the first runs.
+fn fixed_ingress(spec: &ServiceSpec) -> bool {
+    !spec.network.ingress.is_empty()
+}
+
+/// The old incarnation must be stopped and gone before the new one is prepared.
+fn stop_first(spec: &ServiceSpec) -> bool {
+    exclusive_volume(spec) || fixed_ingress(spec)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The persisted state
 // ---------------------------------------------------------------------------------------------------------------
@@ -204,7 +215,7 @@ pub enum Phase {
     Running,
     Failed,
     Stopped,
-    /// An exclusive volume's old writer is stopped and the new one is not yet healthy.
+    /// An exclusive volume's or fixed ingress port's old process is stopped and the new one is not yet healthy.
     Outage,
 }
 
@@ -654,8 +665,7 @@ impl<'a> Deployer<'a> {
                     }
                     if rec.desired.digest != digest {
                         Action::ReplaceSpec {
-                            exclusive: exclusive_volume(&s.spec)
-                                || exclusive_volume(&rec.desired.spec),
+                            exclusive: stop_first(&s.spec) || stop_first(&rec.desired.spec),
                         }
                     } else {
                         match v.lifecycle {
@@ -1710,12 +1720,14 @@ impl<'a> Deployer<'a> {
                 if *exclusive {
                     // One writer at a time: the old one is stopped and gone before the new one is prepared.
                     if let Some(oi) = &observed_inc {
-                        self.stop_exact(st, desired, &svc.name, oi)?;
+                        if p.observed.as_ref().map(|v| v.lifecycle) == Some(Lifecycle::Running) {
+                            self.stop_exact(st, desired, &svc.name, oi)?;
+                        }
                     }
                     let rec = st.services.get_mut(&svc.name).expect("recorded");
                     rec.phase = Phase::Outage;
                     rec.note = Some(
-                        "outage: an exclusive-write volume needs the old writer stopped and detached first"
+                        "outage: an exclusive-write volume or a fixed ingress port needs the old process stopped and detached first"
                             .into(),
                     );
                     st.save().map_err(DeployError::Io)?;
@@ -1754,7 +1766,9 @@ impl<'a> Deployer<'a> {
                 self.start_incarnation(st, desired, svc, g, lines)?;
                 if !*exclusive {
                     if let Some(oi) = &observed_inc {
-                        self.stop_exact(st, desired, &svc.name, oi)?;
+                        if p.observed.as_ref().map(|v| v.lifecycle) == Some(Lifecycle::Running) {
+                            self.stop_exact(st, desired, &svc.name, oi)?;
+                        }
                     }
                 }
                 if let Some(rec) = st.services.get_mut(&svc.name) {
@@ -1851,7 +1865,7 @@ impl<'a> Deployer<'a> {
         if cur.digest != prev.digest {
             if let Some(inc) = &running {
                 // A volume's old writer must be gone before the previous spec's process starts.
-                if exclusive_volume(&cur.spec) || exclusive_volume(&prev.spec) {
+                if stop_first(&cur.spec) || stop_first(&prev.spec) {
                     self.stop_exact(st, desired, name, inc)?;
                 }
             }
@@ -1899,6 +1913,32 @@ impl<'a> Deployer<'a> {
             } else {
                 self.start_incarnation(st, desired, &svc, ng, lines)?;
             }
+        } else if running.is_none() && st.services[name].phase == Phase::Outage {
+            // A refused `replace` after an exclusive-volume stop leaves the recorded spec as it was and nothing
+            // running. The digest matches, but the previous spec does not run: start it again behind its gate.
+            let g = Generation::new(cur.generation)
+                .ok_or_else(|| DeployError::Drift(format!("{name}: no recorded generation")))?;
+            if let Err(e) = self.start_incarnation(st, desired, &svc, g, lines) {
+                if let Some(rec) = st.services.get_mut(name) {
+                    rec.phase = Phase::Outage;
+                    rec.incarnation = None;
+                    rec.note = Some(format!(
+                        "outage: the old writer was stopped and the previous spec did not start again: {e}"
+                    ));
+                }
+                st.save().map_err(DeployError::Io)?;
+                lines.push(format!(
+                    "{name}: stopped, the previous spec did not start again: {e}"
+                ));
+                return Err(e);
+            }
+            if let Some(rec) = st.services.get_mut(name) {
+                rec.note = Some(
+                    "rolled back: the previous spec runs, volume data is as the failed run left it"
+                        .into(),
+                );
+            }
+            st.save().map_err(DeployError::Io)?;
         }
         lines.push(format!("{name}: rolled back to the previous spec"));
         Ok(())

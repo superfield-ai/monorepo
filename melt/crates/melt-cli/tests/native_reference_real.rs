@@ -592,6 +592,12 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
     let dir = Dir::new("nrp");
     let root = dir.0.clone();
     fs::create_dir_all(root.join("melt")).unwrap();
+    // `initdb` and `postgres` name `user: postgres`, which the plan resolves from the pinned image's own passwd
+    // file. The image is read from the image store under the spec's runtime root, so a plan on a host with no
+    // network never pulls it.
+    let store = melt_runtime::testpg::ensure_image()
+        .unwrap_or_else(|e| panic!("the pinned Postgres image is not in the melt store: {e}"));
+    std::os::unix::fs::symlink(store, root.join("melt/images")).unwrap();
     write_inputs(&root);
     // The volumes the operator registers, as the fixture provider serves them: `<root>/vols/<id>`.
     let data = root.join("volumes/data");
@@ -773,6 +779,9 @@ impl Drop for Run {
         if std::thread::panicking() && self.kept.is_none() {
             self.keep_evidence();
         }
+        // The capture ticker makes `<root>/job-output` as it links a file. Fields drop after this, `_root` first,
+        // so a ticker left running would make the folder again once the root was removed, empty, under `~/tmp`.
+        self.captures.take();
     }
 }
 
@@ -2227,6 +2236,15 @@ fn grant_host_the_reference_app_deploys_serves_scales_and_stops() {
     let on_disk = fs::read_to_string(&run.log_file).unwrap();
     let lines: Vec<String> = on_disk.lines().map(str::to_owned).collect();
     assert_log_order(&lines);
+    // Nothing failed, so nothing is kept: the run's directory goes, and no ticker makes its `job-output` again.
+    let root = run.root();
+    drop(run);
+    assert!(
+        !root.exists(),
+        "{} was left under ~/tmp, as {:?}",
+        root.display(),
+        fs::read_dir(&root).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
 }
 
 #[test]

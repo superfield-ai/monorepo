@@ -37,6 +37,7 @@ fn job(id: &str) -> JobSpec {
         source_mount: None,
         output_mount: None,
         broker_mount: None,
+        image_user: None,
     }
 }
 

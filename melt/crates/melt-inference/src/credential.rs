@@ -58,6 +58,15 @@ pub enum CredentialError {
     Unseal,
     /// The unsealed key is not UTF-8.
     NotUtf8,
+    /// A credential lease was refused because its length is not allowed. Not a key file problem. Carries both
+    /// lease times.
+    LeaseTtl {
+        requested: std::time::Duration,
+        allowed: std::time::Duration,
+    },
+    /// A credential lease was refused for another reason. `reason` is the lease error's text, which carries no
+    /// secret. Not a key file problem.
+    Lease { reason: String },
 }
 
 impl fmt::Display for CredentialError {
@@ -73,6 +82,13 @@ impl fmt::Display for CredentialError {
             CredentialError::Exists => write!(f, "sealed key file already exists"),
             CredentialError::Unseal => write!(f, "sealed key did not decrypt"),
             CredentialError::NotUtf8 => write!(f, "sealed key is not UTF-8"),
+            CredentialError::LeaseTtl { requested, allowed } => write!(
+                f,
+                "credential lease refused: requested {}s, the policy allows at most {}s",
+                requested.as_secs(),
+                allowed.as_secs()
+            ),
+            CredentialError::Lease { reason } => write!(f, "credential lease refused: {reason}"),
         }
     }
 }

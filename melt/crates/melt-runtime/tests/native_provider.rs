@@ -59,6 +59,8 @@ struct Inner {
     next: u64,
     wrong_stops: u32,
     unknown_on: Option<&'static str>,
+    /// Operations the double refuses by name before any effect, until cleared.
+    refuse_ops: Vec<&'static str>,
 }
 
 struct Fake {
@@ -186,6 +188,15 @@ impl Fake {
             .unwrap_or_default()
     }
 
+    fn stop_outside(&self, service: &str) {
+        let mut g = self.inner.lock().unwrap();
+        for i in g.svcs.get_mut(service).unwrap().incs.iter_mut() {
+            if i.lifecycle == Lifecycle::Running {
+                i.lifecycle = Lifecycle::Exited;
+            }
+        }
+    }
+
     fn sicken(&self, service: &str) {
         let mut g = self.inner.lock().unwrap();
         for i in g.svcs.get_mut(service).unwrap().incs.iter_mut() {
@@ -193,6 +204,14 @@ impl Fake {
                 i.health = HealthState::Unhealthy;
             }
         }
+    }
+
+    fn refuse(&self, op: &'static str) {
+        self.inner.lock().unwrap().refuse_ops.push(op);
+    }
+
+    fn allow(&self, op: &'static str) {
+        self.inner.lock().unwrap().refuse_ops.retain(|o| *o != op);
     }
 
     fn fail_next(&self, op: &'static str) {
@@ -228,6 +247,13 @@ impl Backend for Fake {
             table.admit_grant(&granted, None)?;
         }
         let mut g = self.inner.lock().unwrap();
+        if g.refuse_ops.contains(&env.body.op()) {
+            return Err(BackendError::Refused(Refusal::new(
+                "op",
+                "the double refuses this operation",
+                Some(env.body.op()),
+            )));
+        }
         let key = (env.session.to_string(), env.request.to_string());
         let digest = env.body_digest();
         if let Some((d, op)) = g.ops.get(&key) {
@@ -292,7 +318,9 @@ impl Backend for Fake {
                         return Ok(failed(env, "generation-conflict"));
                     }
                     let spec = &s.gens[gen as usize - 1];
-                    let exclusive = spec.volumes.iter().any(|v| !v.read_only);
+                    // A writable volume has one writer. An ingress endpoint holds a fixed host port.
+                    let exclusive = spec.volumes.iter().any(|v| !v.read_only)
+                        || !spec.network.ingress.is_empty();
                     if exclusive
                         && s.incs
                             .iter()
@@ -846,6 +874,63 @@ fn an_exclusive_volume_hands_off_with_the_old_writer_stopped_first() {
     assert_eq!(f.running("db").len(), 1);
 }
 
+fn ingress_spec(digest_char: char) -> ServiceSpec {
+    let mut s = wire_spec(digest_char, false);
+    s.network.ingress = vec!["api".into()];
+    s
+}
+
+#[test]
+fn a_changed_spec_after_the_service_was_stopped_sends_no_stop_and_deploys() {
+    for ingress in [false, true] {
+        let dir = TempDir::new("native-replace-after-stop");
+        let f = Fake::typical();
+        let spec = |c| {
+            if ingress {
+                ingress_spec(c)
+            } else {
+                wire_spec(c, false)
+            }
+        };
+        deployer(&f, &dir, opts())
+            .reconcile(&desired(vec![svc("web", spec('a'))]))
+            .unwrap();
+        f.stop_outside("web");
+        let before = f.log().len();
+        deployer(&f, &dir, opts())
+            .reconcile(&desired(vec![svc("web", spec('c'))]))
+            .unwrap();
+        let sent = f.log()[before..].to_vec();
+        assert!(
+            !sent.iter().any(|l| l.starts_with("stop")),
+            "ingress={ingress}: an exited incarnation is never stopped: {sent:?}"
+        );
+        assert_eq!(f.running("web").len(), 1, "ingress={ingress}");
+        assert_eq!(f.wrong_stops(), 0);
+    }
+}
+
+#[test]
+fn a_changed_spec_of_a_fixed_ingress_service_stops_the_old_one_before_the_new_one_prepares() {
+    let dir = TempDir::new("native-replace-ingress");
+    let f = Fake::typical();
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", ingress_spec('a'))]))
+        .unwrap();
+    let before = f.log().len();
+    // The double refuses a second incarnation that holds the ingress port ("volume-writer-live"), so
+    // success proves the order.
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", ingress_spec('c'))]))
+        .unwrap();
+    let sent = f.log()[before..].to_vec();
+    let stop = position(&sent, "stop:web");
+    let prepare = position(&sent, "prepare:web");
+    assert!(stop < prepare, "{sent:?}");
+    assert_eq!(f.running("web").len(), 1);
+    assert_eq!(f.wrong_stops(), 0);
+}
+
 #[test]
 fn a_failed_exclusive_handoff_restores_the_old_spec_and_states_that_data_was_not_rolled_back() {
     let dir = TempDir::new("native-volume-rollback");
@@ -878,6 +963,103 @@ fn a_failed_exclusive_handoff_restores_the_old_spec_and_states_that_data_was_not
         .as_deref()
         .unwrap()
         .contains("data is as the failed run left it"));
+}
+
+/// A deploy of `b` over a recorded `a` on an exclusive volume, with `replace` refused after the old writer stopped.
+fn refused_exclusive_replace(
+    name: &str,
+    refuse_restart: bool,
+) -> (
+    Fake,
+    TempDir,
+    Result<melt_runtime::native::Report, DeployError>,
+) {
+    let dir = TempDir::new(name);
+    let f = Fake::new(true);
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("db", wire_spec('a', true))]))
+        .unwrap();
+    f.refuse("replace");
+    if refuse_restart {
+        f.refuse("prepare");
+    }
+    let r = deployer(&f, &dir, opts()).reconcile(&desired(vec![svc("db", wire_spec('c', true))]));
+    (f, dir, r)
+}
+
+#[test]
+fn a_refused_replace_after_the_old_writer_stopped_starts_the_previous_spec_again() {
+    let (f, dir, r) = refused_exclusive_replace("native-refused-replace", false);
+    let e = r.unwrap_err();
+    let DeployError::Failed { lines, .. } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        lines.iter().any(|l| l.contains("outage begins")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        f.running("db").len(),
+        1,
+        "the previous spec runs again: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "db: rolled back to the previous spec"),
+        "{lines:?}"
+    );
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(st.services["db"].desired.spec, wire_spec('a', true));
+    assert_ne!(st.services["db"].phase, Phase::Outage);
+}
+
+#[test]
+fn a_refused_replace_whose_restart_is_also_refused_reports_the_service_stopped() {
+    let (f, dir, r) = refused_exclusive_replace("native-refused-restart", true);
+    let e = r.unwrap_err();
+    let DeployError::Failed {
+        lines, rolled_back, ..
+    } = &e
+    else {
+        panic!("{e}")
+    };
+    assert!(rolled_back.is_empty(), "{rolled_back:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("rolled back to the previous spec")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("db: stopped") && l.contains("the double refuses")),
+        "{lines:?}"
+    );
+    assert!(f.running("db").is_empty());
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(st.services["db"].phase, Phase::Outage);
+}
+
+#[test]
+fn a_refused_replace_without_an_exclusive_volume_leaves_the_old_one_running_and_starts_nothing() {
+    let dir = TempDir::new("native-refused-shared");
+    let f = Fake::new(true);
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    let before = f.running("web");
+    let prepares = |f: &Fake| f.log().iter().filter(|l| l.starts_with("prepare")).count();
+    let n = prepares(&f);
+    f.refuse("replace");
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('c', false))]))
+        .unwrap_err();
+    assert!(matches!(e, DeployError::Failed { .. }), "{e}");
+    assert_eq!(f.running("web"), before, "the old incarnation still runs");
+    assert_eq!(prepares(&f), n, "no second start");
+    f.allow("replace");
 }
 
 #[test]
@@ -1269,7 +1451,7 @@ mod native_relay_grant {
             "the writer was stopped first: {sent:?}, {e}"
         );
         assert!(e.to_string().contains(relay::HOST_UNSUPPORTED), "{e}");
-        assert_eq!(running, 0, "the app is down until an operator acts");
+        assert_eq!(running, 1, "the unwind starts the previous spec again");
     }
 
     #[cfg(debug_assertions)]

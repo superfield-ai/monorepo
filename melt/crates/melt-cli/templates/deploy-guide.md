@@ -286,7 +286,7 @@ secrets:
 Set CCSD up before the scheduler starts:
 
 - The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
-- A CCSD administrator stores the value for that UID with `ccsd-ctl secret store --path SECRET_PATH --owner-uid UID`, which reads it from standard input or a prompt.
+- A CCSD administrator stores the value for that UID with `ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock secret store --path SECRET_PATH --owner-uid UID`, which reads it from standard input or a prompt.
 - The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
 - CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
 

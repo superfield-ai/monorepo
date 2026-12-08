@@ -38,7 +38,7 @@
 
 use fastenv::backend::{
     Backend, BackendError, Capabilities, Credentials, Cursor, DeploymentId, Envelope, EventStream,
-    ExitView, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
+    ExitView, ImageIds, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
     NetworkSpec, Next, Operation, OperationState, ReadTimeouts, Refusal, RequestId, Scope,
     ServiceId, ServiceSpec, SessionId, Snapshot, StreamItem, UnixStreamDialer, UnixTransport,
     VolumeMount, WireBackend, PROTOCOL_VERSION,
@@ -86,6 +86,9 @@ pub struct JobSpec {
     /// reaches Postgres through those sockets and holds no password (ccsd ADR 0013, step 12). It is never the
     /// source or the output volume, and never shares a path with either.
     pub broker_mount: Option<SourceMount>,
+    /// The numeric identity the job runs as inside its sandbox, resolved from the image's own passwd file. `None`
+    /// runs it as the host user.
+    pub image_user: Option<ImageIds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1113,7 +1116,7 @@ impl NativeJobs {
             files: Vec::new(),
             readiness: None,
             incarnation_env: None,
-            image_user: None,
+            image_user: job.image_user,
         }
     }
 }
