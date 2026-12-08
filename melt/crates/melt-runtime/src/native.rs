@@ -1899,6 +1899,32 @@ impl<'a> Deployer<'a> {
             } else {
                 self.start_incarnation(st, desired, &svc, ng, lines)?;
             }
+        } else if running.is_none() && st.services[name].phase == Phase::Outage {
+            // A refused `replace` after an exclusive-volume stop leaves the recorded spec as it was and nothing
+            // running. The digest matches, but the previous spec does not run: start it again behind its gate.
+            let g = Generation::new(cur.generation)
+                .ok_or_else(|| DeployError::Drift(format!("{name}: no recorded generation")))?;
+            if let Err(e) = self.start_incarnation(st, desired, &svc, g, lines) {
+                if let Some(rec) = st.services.get_mut(name) {
+                    rec.phase = Phase::Outage;
+                    rec.incarnation = None;
+                    rec.note = Some(format!(
+                        "outage: the old writer was stopped and the previous spec did not start again: {e}"
+                    ));
+                }
+                st.save().map_err(DeployError::Io)?;
+                lines.push(format!(
+                    "{name}: stopped, the previous spec did not start again: {e}"
+                ));
+                return Err(e);
+            }
+            if let Some(rec) = st.services.get_mut(name) {
+                rec.note = Some(
+                    "rolled back: the previous spec runs, volume data is as the failed run left it"
+                        .into(),
+                );
+            }
+            st.save().map_err(DeployError::Io)?;
         }
         lines.push(format!("{name}: rolled back to the previous spec"));
         Ok(())
