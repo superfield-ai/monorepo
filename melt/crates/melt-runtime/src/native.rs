@@ -185,6 +185,17 @@ fn exclusive_volume(spec: &ServiceSpec) -> bool {
     spec.volumes.iter().any(|v| !v.read_only)
 }
 
+/// A spec that names an ingress endpoint holds a fixed host loopback port: the operator's endpoint table gives
+/// every ingress endpoint one, so a second incarnation cannot prepare while the first runs.
+fn fixed_ingress(spec: &ServiceSpec) -> bool {
+    !spec.network.ingress.is_empty()
+}
+
+/// The old incarnation must be stopped and gone before the new one is prepared.
+fn stop_first(spec: &ServiceSpec) -> bool {
+    exclusive_volume(spec) || fixed_ingress(spec)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The persisted state
 // ---------------------------------------------------------------------------------------------------------------
@@ -654,8 +665,7 @@ impl<'a> Deployer<'a> {
                     }
                     if rec.desired.digest != digest {
                         Action::ReplaceSpec {
-                            exclusive: exclusive_volume(&s.spec)
-                                || exclusive_volume(&rec.desired.spec),
+                            exclusive: stop_first(&s.spec) || stop_first(&rec.desired.spec),
                         }
                     } else {
                         match v.lifecycle {
@@ -1710,12 +1720,14 @@ impl<'a> Deployer<'a> {
                 if *exclusive {
                     // One writer at a time: the old one is stopped and gone before the new one is prepared.
                     if let Some(oi) = &observed_inc {
-                        self.stop_exact(st, desired, &svc.name, oi)?;
+                        if p.observed.as_ref().map(|v| v.lifecycle) == Some(Lifecycle::Running) {
+                            self.stop_exact(st, desired, &svc.name, oi)?;
+                        }
                     }
                     let rec = st.services.get_mut(&svc.name).expect("recorded");
                     rec.phase = Phase::Outage;
                     rec.note = Some(
-                        "outage: an exclusive-write volume needs the old writer stopped and detached first"
+                        "outage: an exclusive-write volume or a fixed ingress port needs the old process stopped and detached first"
                             .into(),
                     );
                     st.save().map_err(DeployError::Io)?;
@@ -1754,7 +1766,9 @@ impl<'a> Deployer<'a> {
                 self.start_incarnation(st, desired, svc, g, lines)?;
                 if !*exclusive {
                     if let Some(oi) = &observed_inc {
-                        self.stop_exact(st, desired, &svc.name, oi)?;
+                        if p.observed.as_ref().map(|v| v.lifecycle) == Some(Lifecycle::Running) {
+                            self.stop_exact(st, desired, &svc.name, oi)?;
+                        }
                     }
                 }
                 if let Some(rec) = st.services.get_mut(&svc.name) {
@@ -1851,7 +1865,7 @@ impl<'a> Deployer<'a> {
         if cur.digest != prev.digest {
             if let Some(inc) = &running {
                 // A volume's old writer must be gone before the previous spec's process starts.
-                if exclusive_volume(&cur.spec) || exclusive_volume(&prev.spec) {
+                if stop_first(&cur.spec) || stop_first(&prev.spec) {
                     self.stop_exact(st, desired, name, inc)?;
                 }
             }
