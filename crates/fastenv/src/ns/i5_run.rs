@@ -1308,10 +1308,7 @@ mod tests {
                     "{}: a skip needs a reason",
                     case.id
                 );
-                eprintln!(
-                    "part of the test not run: {}",
-                    &format!("{}: {reason}", case.id),
-                );
+                eprintln!("part of the test not run: {}: {reason}", case.id);
             }
         }
         assert!(matches!(

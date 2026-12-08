@@ -409,8 +409,7 @@ fn a_refused_enrollment_names_its_reason_and_enrolls_nothing() {
             assert!(why.contains("host-account-unauthorized"), "{why}");
         }
         None => eprintln!(
-            "part of the test not run: {}",
-            "another-uid refusal: this host shows no process of another uid",
+            "part of the test not run: another-uid refusal: this host shows no process of another uid"
         ),
     }
 
@@ -1081,7 +1080,7 @@ fn unenroll_controller_from_a_foreign_peer_is_refused() {
     // this process asks from inside it.
     let mine = my_cgroup();
     if mine.trim_end_matches('/').is_empty() {
-        eprintln!("part of the test not run: {}", "unenroll_controller_from_a_foreign_peer_is_refused, socket half: this process sits at \
+        eprintln!("part of the test not run: unenroll_controller_from_a_foreign_peer_is_refused, socket half: this process sits at \
              its cgroup namespace root, so no job root can hold it");
         return;
     }
