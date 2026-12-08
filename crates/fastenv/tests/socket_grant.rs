@@ -1445,9 +1445,12 @@ fn an_issue_racing_retire_incarnation_is_refused_or_revoked() {
     }));
 }
 
+/// A bulk revoke the defeat run calls on a world.
+type BulkRevoke = fn(&World) -> Result<usize, Refusal>;
+
 #[test]
 fn defeat_run_without_the_issue_exclusion_a_racing_root_issue_stays_usable() {
-    let calls: [(&str, fn(&World) -> Result<usize, Refusal>); 3] = [
+    let calls: [(&str, BulkRevoke); 3] = [
         ("end_job", |w| w.a.end_job("job-1", "job ended")),
         ("end_job_of", |w| {
             w.a.end_job_of("worker-1", "job-1", "job ended")
