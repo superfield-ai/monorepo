@@ -1182,7 +1182,17 @@ fn the_sweep_keeps_only_the_newest_snapshot_copy_and_the_kept_copy_restores() {
                 .then_some(())
         },
     );
-    // Every other copy that was verified is a removal in the log line and the audit row, with its kind.
+    // Every other copy that was verified is a removal in the log line and the audit row, with its kind. The sweep
+    // removes a copy first and records the removal after, so the directory being down to the newest copy does not
+    // mean the lines are written yet: wait for each line, then check the rest of the log.
+    let removal_logged = |l: &str| {
+        h.backup_log().iter().any(|x| {
+            x["outcome"] == "offhost_pruned"
+                && x["kind"] == "snapshot"
+                && x["result"] == "removed"
+                && x["label"] == json!(l)
+        })
+    };
     let log = h.backup_log();
     let verified: Vec<String> = log
         .iter()
@@ -1191,17 +1201,14 @@ fn the_sweep_keeps_only_the_newest_snapshot_copy_and_the_kept_copy_restores() {
         .collect();
     assert!(verified.len() >= 3, "{log:?}");
     for l in verified.iter().filter(|l| **l != newest) {
-        assert!(
-            log.iter().any(|x| x["outcome"] == "offhost_pruned"
-                && x["kind"] == "snapshot"
-                && x["result"] == "removed"
-                && x["label"] == json!(l)),
-            "no removal line for {l}: {log:?}"
-        );
+        wait_for("the removal line of the copy", 60, || {
+            removal_logged(l).then_some(())
+        });
         wait_for("the audit row of the removal", 30, || {
             (audit_count(&h, "backup.offhost.pruned", l) == 1).then_some(())
         });
     }
+    let log = h.backup_log();
     assert!(
         log.iter()
             .all(|x| x["outcome"] != "offhost_pruned" || x["label"] != json!(newest)),

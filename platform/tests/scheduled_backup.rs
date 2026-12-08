@@ -330,14 +330,15 @@ fn a_failed_run_is_recorded_leaves_no_backup_and_the_server_keeps_serving() {
     let data = tmp.0.join("data");
     let out = tmp.0.join("backups");
     let key = backup_key(&tmp.0.join("key"));
+    // A repository directory that is not a repository: its bundle cannot be made. It is there before the server
+    // starts, so the first run (one second after start) cannot take a good backup before it exists.
+    std::fs::create_dir_all(data.join("repos/acme/broken.git")).unwrap();
     let api = start(
         platform(&data)
             .env("PLATFORM_BACKUP_INTERVAL_SECS", "1")
             .env("PLATFORM_BACKUP_DIR", &out)
             .env("PLATFORM_BACKUP_KEY", &key),
     );
-    // A repository directory that is not a repository: its bundle cannot be made.
-    std::fs::create_dir_all(data.join("repos/acme/broken.git")).unwrap();
     let line = wait_for("a failed run in the log", || {
         std::fs::read_to_string(out.join("backups.jsonl"))
             .ok()?
