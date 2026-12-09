@@ -18,8 +18,9 @@
 //! not fencing of a partitioned host (ADR 0010 item 2, not implemented).
 //!
 //! Replay is bounded by [`MAX_RECORDS`] and [`MAX_BYTES`]. A journal over
-//! either bound is refused, and so is an append that would cross it, because
-//! compaction is not implemented. An incomplete or hash-failing record that
+//! either bound is refused, and so is an append that would cross it. The bound
+//! is taken back by compaction ([`Journal::rotate`], planned by
+//! `journal_compact`, ADR 0024 "Journal compaction and sizing"). An incomplete or hash-failing record that
 //! reaches end of file is a torn tail from a crash: it is dropped and the file
 //! truncated to the last good record. Any other damage refuses the journal.
 
@@ -38,7 +39,40 @@ use crate::latch::Scope;
 
 pub const MAX_RECORDS: u64 = 1 << 20;
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The record bound in force: [`MAX_RECORDS`], or a test's own.
+pub fn max_records() -> u64 {
+    #[cfg(test)]
+    if let Some((_, r)) = TEST_BOUNDS.with(|b| b.get()) {
+        return r;
+    }
+    MAX_RECORDS
+}
+
+/// The byte bound in force: [`MAX_BYTES`], or a test's own.
+pub fn max_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some((b, _)) = TEST_BOUNDS.with(|b| b.get()) {
+        return b;
+    }
+    MAX_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: bounds smaller than the real ones, for the calling thread.
+    pub(crate) static TEST_BOUNDS: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub const MAX_PAYLOAD: usize = 1 << 17;
+/// Core compacts a journal that passes this share of either bound, once its
+/// records are shipped and verified (ADR 0024).
+pub const COMPACT_PERCENT: u64 = 50;
+/// Core warns once a journal passes this share of either bound (ADR 0024).
+pub const WARN_PERCENT: u64 = 75;
+/// The most entries of one list a [`Event::Compacted`] record carries.
+pub const COMPACTED_CHUNK: usize = 64;
 /// The record kind of [`Event::IncidentBlocksCleared`].
 const KIND_BLOCKS_CLEARED: u64 = 30;
 /// The longest a group commit waits for more records before its fsync.
@@ -362,6 +396,33 @@ pub enum Event {
         hash: [u8; 32],
         peer: [u8; 32],
     },
+    /// The state of records a compaction removed (ADR 0024): the audit stream
+    /// epochs they opened (`epochs`, oldest first, with the record count and
+    /// head each held), the newest audit record's hash (`audit_head`), the
+    /// fence step records and the signing refusal summaries they held. A
+    /// compacted journal holds one or more of these right after its
+    /// `Bootstrap`, so that replay, the audit verifier and the epochs answer
+    /// continue the chain across the switch. Journal type 41. Holds no
+    /// secret.
+    Compacted {
+        /// The newest time of the removed records.
+        time: u64,
+        audit_head: [u8; 32],
+        epochs: Vec<SealedEpoch>,
+        fence_records: Vec<(u8, u16, [u8; 32])>,
+        /// Uid, window start and stream epoch of each summary.
+        summaries: Vec<(u32, u64, u64)>,
+    },
+}
+
+/// One audit stream epoch whose records a compaction removed from the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedEpoch {
+    pub epoch: u64,
+    pub audit_key: [u8; 65],
+    pub prev_head: [u8; 32],
+    pub records: u64,
+    pub head_hash: [u8; 32],
 }
 
 /// A hit on a known lease's fingerprint: it denies.
@@ -452,7 +513,8 @@ impl Event {
             | Event::TeamApproval { time, .. }
             | Event::TeamCarried { time, .. }
             | Event::TeamRequested { time, .. }
-            | Event::MigrationStep { time, .. } => *time,
+            | Event::MigrationStep { time, .. }
+            | Event::Compacted { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -842,6 +904,36 @@ impl Event {
                 bytes(hash),
                 bytes(peer),
             ]),
+            Event::Compacted {
+                time,
+                audit_head,
+                epochs,
+                fence_records,
+                summaries,
+            } => {
+                let mut v = vec![uint(41), uint(*time), bytes(audit_head)];
+                v.push(uint(epochs.len() as u64));
+                for e in epochs {
+                    v.push(uint(e.epoch));
+                    v.push(bytes(&e.audit_key));
+                    v.push(bytes(&e.prev_head));
+                    v.push(uint(e.records));
+                    v.push(bytes(&e.head_hash));
+                }
+                v.push(uint(fence_records.len() as u64));
+                for (action, outcome, detail) in fence_records {
+                    v.push(uint(u64::from(*action)));
+                    v.push(uint(u64::from(*outcome)));
+                    v.push(bytes(detail));
+                }
+                v.push(uint(summaries.len() as u64));
+                for (uid, start, epoch) in summaries {
+                    v.push(uint(u64::from(*uid)));
+                    v.push(uint(*start));
+                    v.push(uint(*epoch));
+                }
+                array(v)
+            }
         }
     }
 
@@ -1081,6 +1173,46 @@ impl Event {
                 hash: f.fixed()?,
                 peer: f.fixed()?,
             },
+            41 => {
+                let time = f.u64()?;
+                let audit_head = f.fixed()?;
+                let count = |f: &mut Fields| -> Result<usize, CodecError> {
+                    let n = f.u64()?;
+                    if n > COMPACTED_CHUNK as u64 {
+                        return Err(CodecError::Shape);
+                    }
+                    Ok(n as usize)
+                };
+                let mut epochs = Vec::new();
+                for _ in 0..count(&mut f)? {
+                    epochs.push(SealedEpoch {
+                        epoch: f.u64()?,
+                        audit_key: f.fixed()?,
+                        prev_head: f.fixed()?,
+                        records: f.u64()?,
+                        head_hash: f.fixed()?,
+                    });
+                }
+                let mut fence_records = Vec::new();
+                for _ in 0..count(&mut f)? {
+                    fence_records.push((
+                        f.u8()?,
+                        u16::try_from(f.u64()?).map_err(|_| CodecError::Shape)?,
+                        f.fixed()?,
+                    ));
+                }
+                let mut summaries = Vec::new();
+                for _ in 0..count(&mut f)? {
+                    summaries.push((f.u32()?, f.u64()?, f.u64()?));
+                }
+                Event::Compacted {
+                    time,
+                    audit_head,
+                    epochs,
+                    fence_records,
+                    summaries,
+                }
+            }
             _ => return Err(CodecError::Shape),
         };
         f.finish()?;
@@ -1133,6 +1265,14 @@ fn scan(
     data: &[u8],
     apply: &mut impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
 ) -> Result<Scan, JournalError> {
+    scan_to(data, max_records(), apply)
+}
+
+fn scan_to(
+    data: &[u8],
+    max_records: u64,
+    apply: &mut impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
+) -> Result<Scan, JournalError> {
     let mut off = 0usize;
     let mut prev = [0u8; 32];
     let mut records = 0u64;
@@ -1163,7 +1303,7 @@ fn scan(
         let (event, audit) =
             decode_payload(payload).map_err(|_| JournalError::Corrupt("undecodable record"))?;
         records += 1;
-        if records > MAX_RECORDS {
+        if records > max_records {
             return Err(JournalError::TooLarge);
         }
         apply(&event, audit.as_ref())?;
@@ -1185,7 +1325,7 @@ pub fn replay_readonly(
     mut apply: impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
 ) -> Result<(), JournalError> {
     let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_BYTES {
+    if file.metadata()?.len() > max_bytes() {
         return Err(JournalError::TooLarge);
     }
     let mut data = Vec::new();
@@ -1193,10 +1333,111 @@ pub fn replay_readonly(
     scan(&data, &mut apply).map(|_| ())
 }
 
+/// One record of a journal: the state event and its signed audit record.
+pub type Item = (Event, Option<SignedAudit>);
+
+fn items_of(data: &[u8], max_records: u64) -> Result<Vec<Item>, JournalError> {
+    let mut out = Vec::new();
+    scan_to(data, max_records, &mut |e, a| {
+        out.push((e.clone(), a.cloned()));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The name a new journal is written under before it replaces `path`.
+fn new_name(path: &Path) -> std::path::PathBuf {
+    let mut n = path.as_os_str().to_os_string();
+    n.push(".new");
+    n.into()
+}
+
+/// Writes `items` as a new, locked and fsynced journal under the temporary
+/// name beside `path`. Returns the file, its size, its record count and its
+/// last hash. Refuses a journal over the given bounds.
+fn write_new_file(
+    path: &Path,
+    items: &[Item],
+    max_records: u64,
+    max_bytes: u64,
+) -> Result<(LockedFile, u64, u64, [u8; 32]), JournalError> {
+    if items.len() as u64 > max_records {
+        return Err(JournalError::TooLarge);
+    }
+    let mut buf = Vec::new();
+    let mut prev = [0u8; 32];
+    for (event, audit) in items {
+        let payload = encode_payload(event, audit.as_ref());
+        if payload.len() > MAX_PAYLOAD {
+            return Err(JournalError::TooLarge);
+        }
+        prev = chain(&prev, &payload);
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&payload);
+        buf.extend_from_slice(&prev);
+    }
+    if buf.len() as u64 > max_bytes {
+        return Err(JournalError::TooLarge);
+    }
+    let tmp = new_name(path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let file = LockedFile::lock(file)?;
+    file.write_all_at(&buf, 0)?;
+    file.sync_all()?;
+    Ok((file, buf.len() as u64, items.len() as u64, prev))
+}
+
+/// Compaction of a stopped store's journal, at any size (ADR 0024, the
+/// operator recovery path). Locks `path` (refused as `Locked` when a core
+/// holds it), reads it past the bounds, asks `plan` for the records of the new
+/// journal and writes them beside it. The old journal is kept as `<path>.old`,
+/// which must not exist yet. A torn tail is dropped from the new journal and
+/// stays in the old one. Returns the old and new sizes.
+pub fn rewrite_offline(
+    path: &Path,
+    plan: impl FnOnce(Vec<Item>) -> Result<Vec<Item>, JournalError>,
+) -> Result<(u64, u64), JournalError> {
+    let mut old_name = path.as_os_str().to_os_string();
+    old_name.push(".old");
+    let old_name = std::path::PathBuf::from(old_name);
+    if old_name.exists() {
+        return Err(JournalError::Corrupt(
+            "journal.log.old exists, remove it first",
+        ));
+    }
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file = LockedFile::lock(file)?;
+    let total = file.metadata()?.len();
+    let mut data = vec![0u8; total as usize];
+    file.read_exact_at(&mut data, 0)?;
+    let items = plan(items_of(&data, u64::MAX)?)?;
+    let (new_file, len, _, _) = write_new_file(path, &items, u64::MAX, u64::MAX)?;
+    // A second name for the old journal first, then one atomic rename of the
+    // new file over `journal.log`: a crash between them leaves the old journal
+    // in use.
+    std::fs::hard_link(path, &old_name)?;
+    std::fs::rename(new_name(path), path)?;
+    sync_dir(path)?;
+    drop(new_file);
+    Ok((total, len))
+}
+
 pub struct Journal {
     file: LockedFile,
     durability: std::sync::Arc<Durability>,
+    /// The end of the last record, counted from the start of the first file
+    /// this journal ever had. A compaction keeps it counting up, so that a
+    /// caller waiting on an earlier end is never confused (see
+    /// [`Journal::rotate`]).
     len: u64,
+    /// `len` minus the size of the file now: where the file starts.
+    base: u64,
     records: u64,
     prev: [u8; 32],
     broken: bool,
@@ -1234,7 +1475,8 @@ pub struct Journal {
 /// runtime stops.
 pub struct Durability {
     /// A duplicate descriptor of the journal file, fsynced without the lock.
-    file: File,
+    /// A compaction swaps it for the new file's.
+    file: std::sync::RwLock<File>,
     /// The end of the last record written, durable or not.
     written: std::sync::atomic::AtomicU64,
     synced: std::sync::Mutex<Synced>,
@@ -1273,7 +1515,7 @@ struct Synced {
 impl Durability {
     fn new(file: &File, len: u64) -> io::Result<Durability> {
         Ok(Durability {
-            file: file.try_clone()?,
+            file: std::sync::RwLock::new(file.try_clone()?),
             written: std::sync::atomic::AtomicU64::new(len),
             synced: std::sync::Mutex::new(Synced {
                 durable: len,
@@ -1345,6 +1587,22 @@ impl Durability {
         s.failed |= !ok;
         self.done.notify_all();
         ok
+    }
+
+    /// Replaces the file the fsync runs on, with no fsync running beside the
+    /// swap. Every byte written is durable before the caller asks (see
+    /// [`Journal::rotate`]).
+    fn swap_file(&self, new: File) {
+        let mut s = self.lock();
+        s.urgent += 1;
+        self.done.notify_all();
+        while s.syncing {
+            s = self.done.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+        s.urgent -= 1;
+        *self.file.write().unwrap_or_else(|p| p.into_inner()) = new;
+        drop(s);
+        self.done.notify_all();
     }
 
     /// Returns once every byte before `end` is fsynced, running the fsync at
@@ -1474,7 +1732,10 @@ impl Durability {
         }
         #[cfg(test)]
         self.syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.file.sync_data()?;
+        self.file
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .sync_data()?;
         // Before any waiter learns of it, so the file never trails an answer.
         #[cfg(feature = "test-journal-group-hooks")]
         self.hooks.after_sync(_target);
@@ -1553,6 +1814,7 @@ impl Journal {
             file,
             durability,
             len,
+            base: 0,
             records,
             prev,
             broken: false,
@@ -1574,7 +1836,7 @@ impl Journal {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let file = LockedFile::lock(file)?;
         let total = file.metadata()?.len();
-        if total > MAX_BYTES {
+        if total > max_bytes() {
             return Err(JournalError::TooLarge);
         }
         let mut data = vec![0u8; total as usize];
@@ -1590,6 +1852,49 @@ impl Journal {
         }
         let (records, prev) = (scan.records, scan.prev);
         Self::new(file, off as u64, records, prev, torn_tail)
+    }
+
+    /// Bytes in the file now, and records in it.
+    pub fn fill(&self) -> (u64, u64) {
+        (self.len - self.base, self.records)
+    }
+
+    /// Every record of the file now, in order. Only for a journal with
+    /// nothing written but not durable (the caller waited).
+    pub fn items(&self) -> Result<Vec<Item>, JournalError> {
+        let mut data = vec![0u8; (self.len - self.base) as usize];
+        self.file.read_exact_at(&mut data, 0)?;
+        items_of(&data, max_records())
+    }
+
+    /// Replaces the journal by `items`, which the caller planned from
+    /// [`Journal::items`] (ADR 0024). The new file is written beside the
+    /// old one under its own name, chained from zero, fsynced and locked, and
+    /// then renamed over `path`, and the directory is fsynced. A crash before
+    /// the rename leaves the old journal in use, and a torn new file is never
+    /// read because it never has the journal's name. The end counter keeps
+    /// counting up, so a caller waiting on an end from before the switch
+    /// is satisfied by the fsync of everything before it, which this call
+    /// waits for first.
+    pub fn rotate(&mut self, path: &Path, items: &[Item]) -> Result<(), JournalError> {
+        if self.broken || self.durability.failed() {
+            self.broken = true;
+            return Err(JournalError::Broken);
+        }
+        if self.durability.wait(self.len).is_err() {
+            self.broken = true;
+            return Err(JournalError::Broken);
+        }
+        let (file, len, records, prev) = write_new_file(path, items, max_records(), max_bytes())?;
+        let dup = file.try_clone()?;
+        std::fs::rename(new_name(path), path)?;
+        sync_dir(path)?;
+        self.durability.swap_file(dup);
+        self.file = file;
+        self.base = self.len - len;
+        self.records = records;
+        self.prev = prev;
+        Ok(())
     }
 
     /// The durability of this journal's records, to wait on without the
@@ -1671,13 +1976,14 @@ impl Journal {
         rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         rec.extend_from_slice(&payload);
         rec.extend_from_slice(&hash);
-        if self.records + 1 > MAX_RECORDS || self.len + rec.len() as u64 > MAX_BYTES {
+        if self.records + 1 > max_records() || self.len - self.base + rec.len() as u64 > max_bytes()
+        {
             return Err(JournalError::TooLarge);
         }
-        if let Err(e) = self.file.write_all_at(&rec, self.len) {
+        if let Err(e) = self.file.write_all_at(&rec, self.len - self.base) {
             // A failed cut back, or its fsync, leaves the file unknown. An
             // fsync error also poisons every later fsync (see `Durability`).
-            let (file, len) = (&self.file, self.len);
+            let (file, len) = (&self.file, self.len - self.base);
             if !self
                 .durability
                 .cut_back(|| file.set_len(len).and_then(|()| file.sync_data()))

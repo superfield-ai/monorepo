@@ -362,6 +362,11 @@ impl ReceiptTracker {
         self.high_water
     }
 
+    /// Whose word advances the acknowledged sequence.
+    pub fn trust(&self) -> Trust {
+        self.cfg.trust
+    }
+
     pub fn acknowledged(&self) -> u64 {
         self.acknowledged
     }

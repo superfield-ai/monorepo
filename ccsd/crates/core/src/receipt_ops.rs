@@ -81,6 +81,8 @@ pub struct AuditBatch {
 /// Core's account of retention, for the operator and the shipper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditStatus {
+    /// How full the journal is (ADR 0024).
+    pub journal: crate::runtime::JournalFill,
     pub acknowledged: u64,
     pub head: u64,
     pub health: Health,
@@ -153,6 +155,18 @@ impl Receipts {
             last_advance_audit: None,
             reject_window: (0, 0),
         })
+    }
+
+    /// The sequence a verified receipt acknowledged, or zero. Zero too under
+    /// the development trust, where the shipper's own word is no proof that
+    /// the sink holds the records (ADR 0024, "Journal compaction and
+    /// sizing").
+    pub(super) fn verified_acknowledged(&self) -> u64 {
+        if self.tracker.trust() == Trust::Receipts {
+            self.tracker.acknowledged()
+        } else {
+            0
+        }
     }
 
     /// Core signed record `sequence`.
@@ -390,9 +404,11 @@ impl Runtime {
                 g.receipt_shipper(uid)?;
             }
             let now = g.receipt_now();
+            let journal = g.journal_fill();
             let r = g.receipts.as_mut().ok_or(Refusal::Unauthorized)?;
             let rep = r.tracker.report(now);
             Ok(AuditStatus {
+                journal,
                 acknowledged: rep.acknowledged,
                 head: rep.head,
                 health: rep.health,
@@ -404,7 +420,9 @@ impl Runtime {
     /// Audits the alert and the denial. The daemon calls it every second.
     pub fn receipt_tick(&self) -> Result<(), Refusal> {
         let mut g = self.guard()?;
-        g.receipt_watch()
+        let watched = g.receipt_watch();
+        g.compact_journal_if_due();
+        watched
     }
 
     /// The deadline gate for an operation the daemon runs outside the
