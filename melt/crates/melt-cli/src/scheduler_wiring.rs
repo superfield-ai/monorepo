@@ -6152,6 +6152,9 @@ pub(crate) mod tests {
         }
         // The second run is begun, and then the request is written: a pending request of this run.
         let run = begin_run(spec).unwrap();
+        // The file's modification time is read from a coarser clock than the run's start, so a request written in
+        // the same instant could read as older than the run.
+        std::thread::sleep(Duration::from_millis(50));
         ask_to_stop(spec);
         let report = std::thread::scope(|s| {
             let second = s.spawn(|| {
