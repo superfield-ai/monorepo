@@ -88,7 +88,7 @@ Feature `ccsd-core-journal-group-commit`. The ceiling above was core's own journ
 - **Nothing leaves core before it is durable.** No reply, grant or refusal, goes out before every record it wrote or saw is fsynced. A pull, an epochs answer and a status name durable records only, and a history pull stops at the epochs answer's last record. A failed fsync fails every call of its group as `JournalFault` and stops the runtime. Session views, epochs, pulls and status are then refused ([ADR 0010](0010-denial-durability-and-fencing.md), "Journal faults"), and the restart reconciles.
 - **Kill test.** `crates/core/tests/journal_group_process.rs` kills the real `ccsd` after a group is written and before its fsync, then cuts the journal at the last fsynced offset, as a power loss may. Every answered operation is in it, and both the cut and the uncut journal restart as one contiguous chain. The defeat run (answer before the fsync) loses answered operations. `crates/core/src/journal_group_tests.rs` covers the failed fsync, the shipper's answers and the 2 ms latency bound. This simulates a power loss. It does not prove the disk keeps what fsync reports.
 
-The load run of the criterion, same host, release build, all three load tests at once (`CCSD_LOAD_RECORDS=100000 CCSD_LOAD_RATE=500 cargo test --release -p ccsd-audit --test load_process -- --nocapture`). The test now fails under 400 records a second made. Logs are under `~/tmp/ccsd-group-load/`.
+The load run of the criterion, same host, release build, all three load tests at once (`CCSD_LOAD_RECORDS=100000 CCSD_LOAD_RATE=500 cargo test --release -p ccsd-audit --test load_process -- --nocapture`). The test then failed under 400 records a second made. Logs are under `~/tmp/ccsd-group-load/`.
 
 | Run | Made /s | Shipped /s | Receipt gap | Record age | Refused (code 22) | Host (1 min load, full I/O stall over 10 s) | Result |
 | --- | ------- | ---------- | ----------- | ---------- | ----------------- | ------------------------------------------- | ------ |
@@ -97,7 +97,7 @@ The load run of the criterion, same host, release build, all three load tests at
 
 - **The rate still follows the disk.** Four sequential clients give a group of at most four, so the made rate is about four records per fsync and wait. A busy disk (run 1) stays far below 400. Run 2 passed with a small margin. A single `fdatasync` probe on the same filesystem read 779 a second (median 0.9 ms) just before run 2, and 68 a second (90th percentile 75 ms) shortly after run 1.
 
-Three reruns of the same command on the merged head `ec1183ede`, 26 November 2026. Logs are under `~/tmp/ccsd-group-load/rerun/`. The floor of the criterion is now at least 380 records a second made at normal load (1 minute load under 15, I/O pressure under 20 percent). `load_process.rs` still asserts 400.
+Three reruns of the same command on the merged head `ec1183ede`, 26 November 2026. Logs are under `~/tmp/ccsd-group-load/rerun/`. The floor of the criterion is now at least 380 records a second made at normal load (1 minute load under 15, I/O pressure under 20 percent). `load_process.rs` now asserts the same floor: it samples the 1 minute load and the full I/O stall during the run, requires 380 a second only when the highest of each stays under the bounds, and otherwise prints `not graded: load X, io Y` with the measured rate and checks only code 22 and the receipt gap (feature `ccsd-load-test-grades-by-host-load`).
 
 | Run | Made /s | Max receipt gap | Max record lag | Refused (code 22) | Host                                                      | Against 380 |
 | --- | ------- | --------------- | -------------- | ----------------- | --------------------------------------------------------- | ----------- |
@@ -106,6 +106,19 @@ Three reruns of the same command on the merged head `ec1183ede`, 26 November 202
 | 3   | 397     | 0.41 s          | 0.54 s         | 0                 | load 9 to 13, full I/O stall 4 to 17 percent              | met         |
 
 Run 1's receipt gap passed the 10 s alert and stayed under the 60 s denial.
+
+Runs of the graded test (feature `ccsd-load-test-grades-by-host-load`), 8 December 2026, release build in the CI image on a shared host, `CCSD_LOAD_RECORDS=100000 CCSD_LOAD_RATE=500` unless noted. Logs are under `~/tmp/ccsd-grade-load/`. "Max load" and "max io" are the highest 1 minute load and full I/O stall sampled by the test during the run.
+
+| Run | Made /s | Max receipt gap | Refused (code 22) | Max load, max io | Graded as | Result |
+| --- | ------- | --------------- | ----------------- | ---------------- | --------- | ------ |
+| A   | 310     | 0.12 s          | 0                 | 12.6, 13.8       | required  | failed the 380 floor |
+| B   | 295     | 0.12 s          | 0                 | 27.6, 7.4        | not graded | passed code 22 and gap checks |
+| C   | 265     | 0.14 s          | 0                 | 18.0, 10.7       | not graded | passed code 22 and gap checks |
+| D   | 307     | 0.12 s          | 0                 | 10.8, 17.2       | required  | failed the 380 floor |
+| E   | 254 (20 000 records, 20 `sh` burners for at most 600 s) | 0.90 s | 0 | 38.8, 0.0 | not graded | passed code 22 and gap checks |
+
+- **The test grades as written.** Runs B, C and E are over the load bound and print `not graded: load X, io Y` with the rate. They still check code 22 and the receipt gap. Run E used a load generator of 20 busy loops started and stopped by the run script.
+- **The 380 floor was not reproduced on this host today.** Runs A and D were inside the bounds and made 310 and 307 a second, under the 380 the three reruns above met (415, 397). The disk and the other builds on the shared host were not the same. This is a finding about core's rate on this host, not about the grading. The floor stays at 380 until a run on a quiet host says otherwise.
 
 ## References
 
