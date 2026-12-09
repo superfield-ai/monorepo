@@ -5995,26 +5995,59 @@ pub(crate) mod tests {
             std::fs::create_dir_all(proc.join(pid)).unwrap();
             std::fs::write(proc.join(pid).join("cgroup"), cgroup).unwrap();
         };
+        let selfs = |status: &str, mounts: &str| {
+            std::fs::create_dir_all(proc.join("self")).unwrap();
+            std::fs::write(proc.join("self/status"), status).unwrap();
+            std::fs::write(proc.join("self/mountinfo"), mounts).unwrap();
+        };
+        let plain = "30 22 0:25 / /proc rw,relatime - proc proc rw\n";
         let probe = ProcCgroups::at(&proc);
         // No process is listed: nothing is proven.
-        std::fs::create_dir_all(&proc).unwrap();
+        selfs("Name:\tx\nNSpid:\t77\n", plain);
         assert!(probe.incarnation_gone("abc").is_err());
         put("1", "0::/init.scope\n");
         put("2", "0::/user.slice/user-1000.slice/inc-other\n");
         assert_eq!(probe.incarnation_gone("abc"), Ok(true));
         put("3", "0::/user.slice/user-1000.slice/inc-abc\n");
         assert_eq!(probe.incarnation_gone("abc"), Ok(false));
-        // An incarnation whose id only begins with the name is another one.
-        assert_eq!(probe.incarnation_gone("ab"), Ok(true));
-        // A proc mount that hides other users' processes proves nothing.
+        // A process in a cgroup below the incarnation's still belongs to it.
         std::fs::remove_dir_all(proc.join("3")).unwrap();
-        std::fs::create_dir_all(proc.join("self")).unwrap();
-        std::fs::write(
-            proc.join("self/mountinfo"),
-            "30 22 0:25 / /proc rw,relatime - proc proc rw,hidepid=2\n",
-        )
-        .unwrap();
+        put("4", "0::/user.slice/inc-abc/child/leaf\n");
+        assert_eq!(probe.incarnation_gone("abc"), Ok(false));
+        std::fs::remove_dir_all(proc.join("4")).unwrap();
+        // An incarnation whose id only begins with the name is another one.
+        put("5", "0::/user.slice/inc-abcd\n");
+        assert_eq!(probe.incarnation_gone("abc"), Ok(true));
+        // A proc mount that hides other users' processes proves nothing, in either spelling.
+        for opt in [
+            "hidepid=2",
+            "hidepid=invisible",
+            "hidepid=1",
+            "hidepid=noaccess",
+        ] {
+            selfs(
+                "NSpid:\t77\n",
+                &format!("30 22 0:25 / /proc rw,relatime shared:1 - proc proc rw,{opt}\n"),
+            );
+            assert!(probe.incarnation_gone("abc").is_err(), "{opt}");
+        }
+        selfs(
+            "NSpid:\t77\n",
+            "30 22 0:25 / /proc rw - proc proc rw,hidepid=0\n",
+        );
+        assert_eq!(probe.incarnation_gone("abc"), Ok(true));
+        // A scan from a nested pid namespace sees only part of the host.
+        selfs("NSpid:\t77\t1\n", plain);
         assert!(probe.incarnation_gone("abc").is_err());
+        // A host that cannot show its mount table or its own status is never read as gone.
+        std::fs::remove_file(proc.join("self/mountinfo")).unwrap();
+        selfs_status_only(&proc);
+        assert!(probe.incarnation_gone("abc").is_err());
+    }
+
+    fn selfs_status_only(proc: &Path) {
+        std::fs::write(proc.join("self/status"), "NSpid:\t77\n").unwrap();
+        let _ = std::fs::remove_file(proc.join("self/mountinfo"));
     }
 
     /// A running process under `name` at the socket's provider.

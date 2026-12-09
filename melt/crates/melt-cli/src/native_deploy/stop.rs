@@ -130,35 +130,41 @@ impl ProcCgroups {
         }
     }
 
-    /// `hidepid` on the proc mount hides other users' processes, so an empty scan would prove nothing.
-    fn hides_processes(&self) -> Result<bool, String> {
-        let mounts = match fs::read_to_string(self.proc.join("self/mountinfo")) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("cannot read the mount table: {e}")),
+    /// Whether this scan can see every process of the host: it runs in the host's own pid namespace, and `/proc`
+    /// does not hide other users' processes (`hidepid`). A scan that cannot is no proof that a process is gone.
+    fn sees_every_process(&self) -> Result<(), String> {
+        let read = |name: &str| {
+            fs::read_to_string(self.proc.join(name))
+                .map_err(|e| format!("cannot read {}/{name}: {e}", self.proc.display()))
         };
-        Ok(mounts.lines().any(|l| {
-            let mut f = l.split(' ');
-            let point = f.nth(4);
-            let hidden = |o: &str| {
-                o.split(',').any(|o| {
-                    matches!(
-                        o,
-                        "hidepid=1" | "hidepid=2" | "hidepid=noaccess" | "hidepid=invisible"
-                    )
+        // `NSpid:` lists the pid in each namespace, outermost first. More than one means a nested namespace.
+        let status = read("self/status")?;
+        let nspid = status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))
+            .ok_or("this process reports no NSpid")?;
+        if nspid.split_whitespace().count() != 1 {
+            return Err("this process runs in a nested pid namespace".into());
+        }
+        let mounts = read("self/mountinfo")?;
+        let hidden = mounts.lines().any(|l| {
+            l.split(' ').nth(4) == Some("/proc")
+                && l.split([' ', ',']).any(|o| {
+                    o.strip_prefix("hidepid=")
+                        .is_some_and(|v| !matches!(v, "0" | "off"))
                 })
-            };
-            point == Some("/proc") && l.split(' ').any(hidden)
-        }))
+        });
+        if hidden {
+            return Err("this host hides other users' processes (hidepid on /proc)".into());
+        }
+        Ok(())
     }
 }
 
 impl ProcessProbe for ProcCgroups {
     fn incarnation_gone(&self, incarnation: &str) -> Result<bool, String> {
         let name = format!("inc-{incarnation}");
-        if self.hides_processes()? {
-            return Err("this host hides other users' processes (hidepid on /proc)".into());
-        }
+        self.sees_every_process()?;
         let entries = fs::read_dir(&self.proc)
             .map_err(|e| format!("cannot list {}: {e}", self.proc.display()))?;
         let mut seen = 0usize;
@@ -174,10 +180,7 @@ impl ProcessProbe for ProcCgroups {
             match fs::read_to_string(entry.path().join("cgroup")) {
                 Ok(text) => {
                     seen += 1;
-                    if text
-                        .lines()
-                        .any(|l| l.rsplit('/').next().is_some_and(|last| last == name))
-                    {
+                    if text.lines().any(|l| l.split('/').any(|part| part == name)) {
                         return Ok(false);
                     }
                 }
