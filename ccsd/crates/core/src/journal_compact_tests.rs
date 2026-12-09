@@ -402,7 +402,12 @@ fn more_epochs_than_one_record_holds_are_carried_in_chunks_and_replay() {
     drop(e.store());
     let mut items = items_of_journal(&e);
     // 150 restarts (100 more than a Compacted record holds).
-    let mut head = [0u8; 32];
+    // The newest audit hash of epoch 1, which every later epoch binds to.
+    let head = items
+        .iter()
+        .filter_map(|(_, a)| a.as_ref().map(|a| a.hash()))
+        .next_back()
+        .unwrap();
     for epoch in 2..=150u64 {
         items.push((
             Event::Started {
@@ -413,7 +418,6 @@ fn more_epochs_than_one_record_holds_are_carried_in_chunks_and_replay() {
             },
             None,
         ));
-        head = [epoch as u8; 32];
     }
     let planned = plan(items, Cut::Whole).unwrap();
     let chunks = planned
@@ -427,6 +431,13 @@ fn more_epochs_than_one_record_holds_are_carried_in_chunks_and_replay() {
     }
     assert_eq!(replay.audit_epoch, 150);
     assert_eq!(replay.epochs.len(), 150);
+    // The verifier reads the chunks as one chain, with no false fault.
+    let path = e.dir.path().join("planned.log");
+    let mut j = Journal::create(&path).unwrap();
+    for (ev, a) in &planned {
+        j.append(ev, a.as_ref()).unwrap();
+    }
+    assert!(verify_audit_trail(&path).is_ok());
 }
 
 // ---- the operator path, against a full store -------------------------------

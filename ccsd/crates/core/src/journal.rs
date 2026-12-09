@@ -1408,7 +1408,7 @@ pub fn rewrite_offline(
     let old_name = std::path::PathBuf::from(old_name);
     if old_name.exists() {
         return Err(JournalError::Corrupt(
-            "journal.log.old exists, remove it first",
+            "journal.log.old exists (journal.log is still the journal in use), remove it first",
         ));
     }
     let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -1887,13 +1887,16 @@ impl Journal {
         }
         let (file, len, records, prev) = write_new_file(path, items, max_records(), max_bytes())?;
         let dup = file.try_clone()?;
+        let base = self.len.checked_sub(len).ok_or(JournalError::TooLarge)?;
         std::fs::rename(new_name(path), path)?;
-        sync_dir(path)?;
+        // The journal at `path` is the new file from here on: switch first,
+        // then fsync the directory.
         self.durability.swap_file(dup);
         self.file = file;
-        self.base = self.len - len;
+        self.base = base;
         self.records = records;
         self.prev = prev;
+        sync_dir(path)?;
         Ok(())
     }
 

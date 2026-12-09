@@ -3269,9 +3269,8 @@ pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
                         v.last_record = e.head_hash;
                     }
                 }
-                if *audit_head != v.last_record {
-                    v.fault.get_or_insert(AuditFault::Chain);
-                }
+                // `audit_head` repeats on every chunk, so only the next record's
+                // link to `v.head` checks it.
             }
             Event::ProxyIntent { request_hash, .. } => {
                 // The signed record must bind the hash the event names.
