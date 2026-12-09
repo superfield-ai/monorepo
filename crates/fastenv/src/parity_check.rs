@@ -185,6 +185,18 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "watcher_token::request_unregister_volume — asks the operator socket of serve --wire-config to delete a registered volume, its data and its reservation (docs/service-seam.md, The volume registration, as implemented)",
         },
         CommandParityEntry {
+            command: "list-incarnations",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request_list_incarnations — asks the operator socket of serve --wire-config for every incarnation across principals, with principal, scope, image, state and pid (docs/service-seam.md, The operator list and stop, as implemented)",
+        },
+        CommandParityEntry {
+            command: "stop-incarnation",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request_stop_incarnation — asks the operator socket of serve --wire-config to stop one incarnation by id through the server's own stop, whatever principal started it (docs/service-seam.md, The operator list and stop, as implemented)",
+        },
+        CommandParityEntry {
             command: "record-profile",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
@@ -331,6 +343,8 @@ mod tests {
             "grant-job",
             "register-volume",
             "unregister-volume",
+            "list-incarnations",
+            "stop-incarnation",
             "record-profile",
         ]
         .iter()
@@ -605,6 +619,8 @@ mod tests {
             "grant-job",
             "register-volume",
             "unregister-volume",
+            "list-incarnations",
+            "stop-incarnation",
             // The recorded native-service profile run (docs/service-seam.md).
             "record-profile",
         ]
