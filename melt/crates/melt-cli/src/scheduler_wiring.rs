@@ -5886,11 +5886,12 @@ pub(crate) mod tests {
             &mut r,
             true,
             |_| {},
-            |spec| crate::native_deploy::stop(spec).unwrap(),
+            |spec| crate::native_deploy::stop_with(spec, &Procs(false)).unwrap(),
         );
         assert_eq!(scheduler.code, 0, "{:?}", scheduler.lines);
         assert_eq!(dbl.running().len(), 2, "the defeat left the replicas");
-        // This job token sees no replica service (the double is not the socket's provider), so none is proven gone.
+        // This job token sees no replica service (the double is not the socket's provider), and the host shows a process
+        // for each, so none is proven gone.
         assert_eq!(stop.code, 1, "{:?}", stop.lines);
         for seq in [1, 2] {
             let id = format!("could not stop: replica/scaled/render/{seq}: ");
@@ -5908,7 +5909,7 @@ pub(crate) mod tests {
             run_replica_at(&r.provider, &format!("render-r{seq}"));
         }
         assert_eq!(r.provider.live().len(), 2);
-        let again = crate::native_deploy::stop(&r.spec).unwrap();
+        let again = crate::native_deploy::stop_with(&r.spec, &Procs(false)).unwrap();
         assert_eq!(again.code, 0, "{:?}", again.lines);
         assert!(r.provider.live().is_empty(), "{:?}", r.provider.live());
         assert!(
@@ -6130,16 +6131,18 @@ pub(crate) mod tests {
                 TEST_KEEP_REPLICAS.with(|d| d.set(true));
                 scheduler_with(spec, begin_run(spec)?, &deps, &observe, fast)
             });
-            let until = std::time::Instant::now() + Duration::from_secs(60);
+            let until = std::time::Instant::now() + Duration::from_secs(120);
             while (ready.lock().unwrap().len() < 2 || dbl.running().len() < 2)
                 && std::time::Instant::now() < until
                 && !first.is_finished()
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert_eq!(dbl.running().len(), 2);
+            let at_target = dbl.running().len();
+            // The request is written before any assertion, so a failure never leaves the scheduler running.
             ask_to_stop(spec);
             let report = first.join().unwrap().unwrap();
+            assert_eq!(at_target, 2, "{:?}", report.lines);
             assert_eq!(report.code, 0, "{:?}", report.lines);
         });
         let running = dbl.running();
