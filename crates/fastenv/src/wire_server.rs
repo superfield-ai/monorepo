@@ -115,13 +115,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::activation::{self, Activation};
 use crate::backend::{
     decode_envelope, negotiate, Bounds, Capabilities, DiskBound, DiskUsage, Envelope, ExitView,
-    Generation, IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec,
-    Snapshot, PROTOCOL_VERSION,
+    Generation, IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, RequestId,
+    ServiceSpec, SessionId, Snapshot, PROTOCOL_VERSION,
 };
 use crate::backend::{HealthState, Scope};
 use crate::journal::{
@@ -720,6 +721,21 @@ const NOT_RENEWED_AUTHORITY: &str = "authority-unavailable";
 const NOT_RENEWED_OWNER: &str = "owner-not-enrolled";
 const NOT_RENEWED_TOKEN: &str = "token-revoked";
 const NOT_RENEWED_FENCED: &str = "policy-fenced";
+
+/// One incarnation as the operator lists it (`fastenv list-incarnations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorIncarnation {
+    pub id: String,
+    pub principal: String,
+    pub deployment: String,
+    pub service: String,
+    pub generation: u64,
+    /// `repository@digest`, or `None` when the stored spec cannot be read.
+    pub image: Option<String>,
+    pub state: Lifecycle,
+    /// The journalled process id, shown only while the incarnation may still own a process.
+    pub pid: Option<u32>,
+}
 
 pub struct Server {
     journal: Arc<Journal>,
@@ -1765,6 +1781,100 @@ impl Server {
         &self.deadlines
     }
 
+    /// Every incarnation this server's journal holds, across principals, for the operator
+    /// (`fastenv list-incarnations`). Reads the journal and the stored spec's image name. It
+    /// changes nothing and reads no file bytes a spec delivers.
+    pub fn operator_incarnations(&self) -> Vec<OperatorIncarnation> {
+        let mut rows: Vec<OperatorIncarnation> = self
+            .journal
+            .all_incarnations()
+            .into_iter()
+            .map(|v| {
+                let live = !matches!(
+                    v.lifecycle,
+                    Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                );
+                OperatorIncarnation {
+                    image: self.spec_image(&v.principal, &v.scope, v.generation),
+                    pid: v.identity.as_ref().filter(|_| live).map(|i| i.pid),
+                    id: v.id.to_string(),
+                    deployment: v.scope.deployment_id.as_str().to_owned(),
+                    service: v.scope.service_id.as_str().to_owned(),
+                    generation: v.generation.get(),
+                    state: v.lifecycle,
+                    principal: v.principal,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    /// `repository@digest` of the image a generation's stored spec names. `None` when the spec
+    /// cannot be read: the list still shows the incarnation.
+    fn spec_image(&self, principal: &str, scope: &Scope, g: Generation) -> Option<String> {
+        let bytes = match self.journal.spec_digest_of(principal, scope, g) {
+            Some(d) => match std::fs::read(self.spec_path_of(principal, scope, &d)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::read(self.legacy_spec_path_of(principal, scope, g)).ok()?
+                }
+                other => other.ok()?,
+            },
+            None => std::fs::read(self.legacy_spec_path_of(principal, scope, g)).ok()?,
+        };
+        let v: Value = serde_json::from_slice(&bytes).ok()?;
+        let image = v.get("image")?;
+        Some(format!(
+            "{}@{}",
+            image.get("repository")?.as_str()?,
+            image.get("digest")?.as_str()?
+        ))
+    }
+
+    /// Stop one incarnation by id on the operator's word, whichever principal started it. The stop
+    /// is the wire `stop` itself: it is made as a request of the owning principal under a session of
+    /// its own, so the journal's intent, the pidfd identity check, SIGTERM then SIGKILL, the cgroup
+    /// kill and the release of the reservation are the same code. `actor` is recorded in the
+    /// incarnation's end. The caller proved the operator before calling.
+    pub fn operator_stop(&self, id: &IncarnationId, grace_secs: u64, actor: &str) -> Value {
+        let Some(view) = self.journal.recorded(id) else {
+            return refusal_reply(&Refusal::new("incarnation", "unknown-incarnation", None));
+        };
+        let ids = match (
+            crate::journal::fresh_uuid()
+                .ok()
+                .and_then(|u| SessionId::parse(&u).ok()),
+            crate::journal::fresh_uuid()
+                .ok()
+                .and_then(|u| RequestId::parse(&u).ok()),
+        ) {
+            (Some(s), Some(r)) => (s, r),
+            _ => {
+                return refusal_reply(&Refusal::new(
+                    "request",
+                    "the host could not make a request id",
+                    None,
+                ))
+            }
+        };
+        let env = Envelope {
+            protocol: crate::backend::PROTOCOL_VERSION,
+            session: ids.0.clone(),
+            request: ids.1,
+            scope: view.scope.clone(),
+            expected_generation: None,
+            incarnation: Some(id.clone()),
+            body: Mutation::Stop {
+                grace_secs: grace_secs.min(crate::backend::MAX_STOP_GRACE_SECS),
+            },
+        };
+        tracing::info!(incarnation = %id, principal = %view.principal, %actor, "operator stop");
+        let reply = self.mutate_as(&view.principal, None, &env, Some(actor));
+        // The session was made for this one request.
+        let _ = self.journal.close_session(&view.principal, &ids.0);
+        reply
+    }
+
     fn crash_if(&self, at: CrashPoint, op: &str) {
         let this_op = self.cfg.crash_op.as_deref().is_none_or(|want| want == op);
         if self.cfg.crash_at == Some(at) && this_op {
@@ -2507,6 +2617,18 @@ impl Server {
         admitted: Option<&AdmittedAuthority>,
         env: &Envelope,
     ) -> Value {
+        self.mutate_as(principal, admitted, env, None)
+    }
+
+    /// `mutate`, for a request that the operator made on a principal's behalf. `actor` names who
+    /// (`do_stop` writes it into the incarnation's recorded end). The wire never passes one.
+    fn mutate_as(
+        &self,
+        principal: &str,
+        admitted: Option<&AdmittedAuthority>,
+        env: &Envelope,
+        actor: Option<&str>,
+    ) -> Value {
         // An endpoint the table declares and this launcher cannot serve is not advertised. It is
         // refused here as unsupported, by name, before the shared rule would call it undeclared.
         if let Mutation::Create { spec } | Mutation::Replace { spec } = &env.body {
@@ -2598,7 +2720,9 @@ impl Server {
                 self.do_prepare(&ticket, env, admitted, Some(launch_env))
             }
             Mutation::Activate => self.do_activate(&ticket, env),
-            Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs, held.take()),
+            Mutation::Stop { grace_secs } => {
+                self.do_stop(&ticket, env, *grace_secs, held.take(), actor)
+            }
             Mutation::Exec { command, .. } => self.do_exec(&ticket, env, command),
             Mutation::Remove => self.do_remove(&ticket, env),
             // `Capabilities::admit` refused every other operation above.
@@ -3848,6 +3972,7 @@ impl Server {
         env: &Envelope,
         grace_secs: u64,
         beginning: Option<MutexGuard<'_, u32>>,
+        actor: Option<&str>,
     ) -> Result<Step, StepError> {
         let named = env
             .incarnation
@@ -3903,8 +4028,16 @@ impl Server {
             self.signal_proven(&target, &identity, grace_secs)?
         };
         // `signal_proven` reports `Unobserved` only for a process that was already gone.
-        let note = (exit == ExitView::Unobserved)
+        let mut note = (exit == ExitView::Unobserved)
             .then(|| "the process was already gone when the stop reached it".to_owned());
+        // An operator's stop says so in the record of the end: who asked, and by which socket.
+        if let Some(who) = actor {
+            let by = format!("stopped by the operator ({who}) through the operator socket");
+            note = Some(match note {
+                Some(n) => format!("{by}; {n}"),
+                None => by,
+            });
+        }
         // The cgroup takes whatever the entrypoint left behind. A member is
         // killed by cgroup, never by a PID the daemon read from a file.
         let name = cgroup_name(&target);
@@ -5144,13 +5277,17 @@ impl Server {
     /// generation's spec: keyed by the generation, written after allocation.
     /// Read only, so a journal those daemons wrote keeps its specs.
     fn legacy_spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
+        self.legacy_spec_path_of(principal, &env.scope, g)
+    }
+
+    fn legacy_spec_path_of(&self, principal: &str, scope: &Scope, g: Generation) -> PathBuf {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(principal.as_bytes());
         h.update([0]);
-        h.update(env.scope.deployment_id.as_str().as_bytes());
+        h.update(scope.deployment_id.as_str().as_bytes());
         h.update([0]);
-        h.update(env.scope.service_id.as_str().as_bytes());
+        h.update(scope.service_id.as_str().as_bytes());
         h.update([0]);
         h.update(g.get().to_le_bytes());
         self.cfg
@@ -5163,15 +5300,19 @@ impl Server {
     /// it can be written before its generation is allocated and is the same
     /// bytes whatever generation comes to name it.
     fn spec_path(&self, principal: &str, env: &Envelope, digest: &str) -> PathBuf {
+        self.spec_path_of(principal, &env.scope, digest)
+    }
+
+    fn spec_path_of(&self, principal: &str, scope: &Scope, digest: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(b"spec-by-digest");
         h.update([0]);
         h.update(principal.as_bytes());
         h.update([0]);
-        h.update(env.scope.deployment_id.as_str().as_bytes());
+        h.update(scope.deployment_id.as_str().as_bytes());
         h.update([0]);
-        h.update(env.scope.service_id.as_str().as_bytes());
+        h.update(scope.service_id.as_str().as_bytes());
         h.update([0]);
         h.update(digest.as_bytes());
         self.cfg
