@@ -3248,9 +3248,7 @@ pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
                 v.seq = 0;
                 v.head = genesis_hash(&v.store.unwrap_or([0; 16]), v.inc, *epoch, &v.last_record);
             }
-            Event::Compacted {
-                audit_head, epochs, ..
-            } => {
+            Event::Compacted { epochs, .. } => {
                 // The removed records were shipped and verified, so the chain
                 // continues from what the compaction saved (ADR 0024).
                 for e in epochs {
