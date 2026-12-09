@@ -570,8 +570,15 @@ impl Runtime {
         let defeat = g.cfg.defeat_operator_admin;
         #[cfg(not(any(test, feature = "test-defeat-operator-admin")))]
         let defeat = false;
-        if !defeat {
-            g.require_admin(uid)?;
+        if !defeat && g.require_admin(uid).is_err() {
+            // A workload that tries to replace a secret is refused and audited under its own UID
+            // (ADR 0035, item 14).
+            return g.refuse(
+                uid,
+                AuditAction::VaultImport,
+                [0; 16],
+                Refusal::Unauthorized,
+            );
         }
         // Releasable static secrets enter only through `store_static_secret`,
         // which fixes their tier and audits them as such (ADR 0012).

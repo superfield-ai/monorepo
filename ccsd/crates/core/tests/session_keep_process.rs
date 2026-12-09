@@ -1107,16 +1107,32 @@ fn session_keep_refuses_what_it_cannot_keep() {
         }
         cmd
     };
-    let swapped = |flag: &str, value: &str| {
-        let mut flags = host.session_flags();
-        let at = flags.iter().position(|f| f == flag).unwrap();
-        flags[at + 1] = value.to_string();
-        flags
-    };
     let binds = host.binds();
-    let (code, err) = run(keep(swapped("--uid", &(me() + 1).to_string()), &["true"]));
+    // A UID with no account cannot run a broker (ADR 0035, item 14: `--run-as` names the broker's own account).
+    // Another UID with no `--run-as` would start the broker as the administrator: refused by name.
+    let mut other = host.session_flags();
+    let at = other.iter().position(|f| f == "--uid").unwrap();
+    other[at + 1] = (me() + 1).to_string();
+    let (code, err) = run(keep(other.clone(), &["true"]));
     assert_eq!(code, Some(2), "{err}");
-    assert!(err.contains("only its owner may"), "{err}");
+    assert!(err.contains("name it with --run-as"), "{err}");
+    other.extend(["--run-as".to_string(), (me() + 1).to_string()]);
+    let (code, err) = run(keep(other, &["true"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("name it with --run-as"),
+        "the broker may not run as the workload: {err}"
+    );
+    let mut run_as = host.session_flags();
+    run_as.extend(["--run-as".to_string(), "4000000001".to_string()]);
+    let (code, err) = run(keep(run_as, &["true"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("has no account on this host"), "{err}");
+    let mut root = host.session_flags();
+    root.extend(["--run-as".to_string(), "0".to_string()]);
+    let (code, err) = run(keep(root, &["true"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("never runs as root"), "{err}");
     let (code, err) = run(keep(host.session_flags(), &[]));
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("BROKER_COMMAND"), "{err}");

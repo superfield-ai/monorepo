@@ -495,6 +495,106 @@ fn a_caller_that_is_not_an_administrator_is_refused_by_name() {
     ccsd.stop();
 }
 
+/// Separate accounts (ccsd ADR 0035, item 14): the administrator renews, over core's socket, a session whose principal
+/// is another UID, past the 60 seconds a bound session lasts. The owner's UID is `OTHER`, which this process is not.
+#[test]
+fn an_administrator_renews_the_session_of_another_uid_past_60_seconds() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let id = ccsd.created_store_id();
+    let file = store.path().join("policy.json");
+    std::fs::write(&file, policy_json(&id, 1, &[OTHER])).unwrap();
+    assert!(apply(&ccsd.socket, &file).status.success());
+    let (session, incarnation) = bound_ids(&bind(&ccsd.socket, "seed", OTHER));
+    let bound_at = now();
+    // `session bind` derives the service ID from the workload name. The renewal names the same binding.
+    let service = ccsd_core::broker_supervisor::workload_service_id("seed");
+    let renew = |observed_at: u64| {
+        call(
+            &ccsd.socket,
+            Message::OperatorSessionRenew {
+                owner_uid: OTHER,
+                session_id: session,
+                incarnation_id: incarnation,
+                service_id: service,
+                digest: [8u8; 32],
+                observed_at,
+            },
+        )
+    };
+    // Three renewals, 21 seconds apart: the session is alive 63 seconds after its bind.
+    let mut last = 0;
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_secs(21));
+        match renew(now()) {
+            Message::SessionRenewed {
+                session_id,
+                expires_at,
+            } => {
+                assert_eq!(session_id, session);
+                assert!(expires_at > last, "{expires_at} after {last}");
+                last = expires_at;
+            }
+            other => panic!("the administrator's renewal was refused: {other:?}"),
+        }
+    }
+    assert!(now() >= bound_at + 63);
+    assert!(
+        last > now() + 30,
+        "the session ends at {last}, now {}",
+        now()
+    );
+    // A renewal that names another UID as the owner finds no such session.
+    match call(
+        &ccsd.socket,
+        Message::OperatorSessionRenew {
+            owner_uid: OTHER + 1,
+            session_id: session,
+            incarnation_id: incarnation,
+            service_id: service,
+            digest: [8u8; 32],
+            observed_at: now(),
+        },
+    ) {
+        Message::RuntimeRefused { reason, .. } => assert_eq!(reason, "UnknownSession"),
+        other => panic!("{other:?}"),
+    }
+    ccsd.stop();
+    let renewals = audit(&store.path().join("s"))
+        .into_iter()
+        .filter(|r| r.action == AuditAction::SessionRenew as u8 && r.outcome == OUTCOME_ALLOWED)
+        .collect::<Vec<_>>();
+    assert_eq!(renewals.len(), 3);
+    assert!(renewals.iter().all(|r| r.principal_uid == me()));
+}
+
+/// A peer that is not an administrator cannot renew another UID's session: the refusal is audited under that peer.
+#[test]
+fn a_caller_that_is_not_an_administrator_cannot_renew_for_another_uid() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), false);
+    match call(
+        &ccsd.socket,
+        Message::OperatorSessionRenew {
+            owner_uid: OTHER,
+            session_id: [3u8; 16],
+            incarnation_id: [4u8; 16],
+            service_id: [5u8; 16],
+            digest: [8u8; 32],
+            observed_at: now(),
+        },
+    ) {
+        Message::RuntimeRefused { reason, .. } => assert_eq!(reason, "Unauthorized"),
+        other => panic!("{other:?}"),
+    }
+    ccsd.stop();
+    assert!(audit(&store.path().join("s"))
+        .iter()
+        .any(|r| r.action == AuditAction::SessionRenew as u8
+            && r.principal_uid == me()
+            && r.outcome != OUTCOME_ALLOWED));
+}
+
 /// Core in this process: `OTHER` is its only administrator, so this test's
 /// UID is not one. Binds a session for `OTHER` as this UID with `ccsd-ctl`.
 fn bind_as_a_non_administrator(defeat: bool) -> Output {

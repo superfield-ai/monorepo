@@ -20,6 +20,7 @@ const GATED: &[(&str, &str, &str)] = &[
     ("runtime.rs", "bind_session", "audit_gate"),
     ("runtime.rs", "authorize_use", "audit_gate"),
     ("runtime.rs", "renew_session", "audit_gate"),
+    ("runtime.rs", "operator_renew_session", "renew_session"),
     (
         "operator_ops.rs",
         "operator_bind_session",

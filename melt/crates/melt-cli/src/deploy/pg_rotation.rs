@@ -18,7 +18,7 @@
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -82,6 +82,10 @@ pub struct PgRotationSpec {
     pub scope: String,
     /// The UID of the workload that connects. CCSD holds the entries for it.
     pub owner_uid: u32,
+    /// The UID the broker process runs as, and the UID CCSD names for the provider (`ccsd --pg-broker UID=PROVIDER`).
+    /// The deploying UID when the spec names none, which is the one-account model. A UID of its own is a separate
+    /// account (ccsd ADR 0035, item 14): the deploying UID then needs `CAP_SETUID` and `CAP_SETGID` to start it.
+    pub broker_uid: u32,
     pub group: String,
     pub blue: String,
     pub green: String,
@@ -98,6 +102,65 @@ pub struct PgRotationSpec {
 pub struct GrantTables {
     pub except_tables: Vec<String>,
     pub except_sequences: Vec<String>,
+}
+
+/// Becomes `uid` and `gid` and nothing more, in a child before exec (ccsd ADR 0035, item 14). Drops the supplementary
+/// groups (std drops them only when the parent is root), sets the real, effective and saved IDs, then clears every
+/// capability the deploying account passed on (ambient, permitted, effective, inheritable) and sets `no_new_privs`,
+/// so the broker can regain neither the administrator's account nor another. Async-signal-safe calls only.
+///
+/// # Safety
+/// Call only from a `pre_exec` closure.
+unsafe fn become_account(uid: u32, gid: u32) -> std::io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let ok = |r: libc::c_long| {
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    ok(libc::setgroups(0, std::ptr::null()) as libc::c_long)?;
+    ok(libc::setresgid(gid, gid, gid) as libc::c_long)?;
+    ok(libc::setresuid(uid, uid, uid) as libc::c_long)?;
+    // PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_CLEAR_ALL = 4. A kernel without it has no ambient set, so no failure.
+    let _ = libc::prctl(47, 4, 0, 0, 0);
+    let mut head = Header {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let zero = [Data {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    ok(libc::syscall(
+        libc::SYS_capset,
+        &mut head as *mut Header,
+        zero.as_ptr(),
+    ))?;
+    ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long)?;
+    Ok(())
+}
+
+/// The primary group of `uid`, from the account database. `None` when the UID has no account.
+pub(super) fn primary_gid(uid: u32) -> Option<u32> {
+    // SAFETY: getpwuid returns null or a pointer into libc's static buffer, read at once on this one thread.
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        (!pw.is_null()).then(|| (*pw).pw_gid)
+    }
 }
 
 pub(super) fn me() -> u32 {
@@ -243,6 +306,10 @@ fn parse_entry(i: usize, v: &Value) -> Result<PgRotationSpec, String> {
         None => me(),
         Some(u) => u32::try_from(u).map_err(|_| format!("{what}: owner_uid is not a UID"))?,
     };
+    let broker_uid = match f.number("broker_uid")? {
+        None => me(),
+        Some(u) => u32::try_from(u).map_err(|_| format!("{what}: broker_uid is not a UID"))?,
+    };
     let mut name = |key: &'static str, suffix: &str| -> Result<String, String> {
         let n = f.string(key)?.unwrap_or_else(|| format!("{role}_{suffix}"));
         if valid_role(&n) {
@@ -311,6 +378,7 @@ fn parse_entry(i: usize, v: &Value) -> Result<PgRotationSpec, String> {
         provider,
         scope,
         owner_uid,
+        broker_uid,
         group,
         blue,
         green,
@@ -461,21 +529,100 @@ pub(crate) fn plan_lines(spec: &Spec) -> Vec<String> {
         .collect()
 }
 
-/// The declarations whose `owner_uid` is not the deploying UID, which `melt deploy` and `melt deploy plan` refuse.
-/// Only a session's owner may renew it, so the session supervisor could not keep such a broker serving past its
-/// first session (ccsd ADR 0035).
-pub(crate) fn owner_refusals(spec: &Spec) -> Vec<String> {
-    let me = me();
-    spec.pg_rotation
+/// What `melt deploy` and `melt deploy plan` refuse about the accounts a spec names, one line each, before anything is
+/// changed. The deploying UID is CCSD's administrator (it binds and renews as `--admin`).
+///
+/// * Never root: `ccsd-ctl` refuses root as a session's principal and the broker refuses to run as root.
+/// * With `accounts: separate` (ccsd ADR 0035, item 14, "Separate accounts" in `docs/design/deploy.md`): the
+///   administrator's UID runs no workload and no broker, every workload (job or service) names a numeric `user:` of
+///   its own, no two workloads share a UID, and a broker's UID is no workload's and no administrator's. A spec that
+///   leaves one of them to the deploying UID would be the one-account model under another name.
+pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
+    let admin = me();
+    let mut out = Vec::new();
+    for d in &spec.pg_rotation {
+        for (what, uid) in [("owner_uid", d.owner_uid), ("broker_uid", d.broker_uid)] {
+            if uid == 0 {
+                out.push(format!(
+                    "pg_rotation {}: {what} is root (0). CCSD refuses root as a session's principal and the broker refuses to run as root",
+                    d.role
+                ));
+            }
+        }
+    }
+    if !spec.separate_accounts {
+        return out;
+    }
+    let mut seen: Vec<(u32, String)> = Vec::new();
+    for (kind, w) in spec
+        .jobs
         .iter()
-        .filter(|d| d.owner_uid != me)
-        .map(|d| {
-            format!(
-                "pg_rotation {}: owner_uid {} is not the deploying UID {me}. Only a session's owner may renew it, so omit owner_uid or set it to {me}",
+        .map(|w| ("job", w))
+        .chain(spec.services.iter().map(|w| ("service", w)))
+    {
+        let at = format!("{kind} {}", w.name);
+        let user = w.user.as_deref();
+        // Digits and one colon only: `+5001` parses as a number and is no account name.
+        let strict = user.is_some_and(|u| u.bytes().all(|b| b.is_ascii_digit() || b == b':'));
+        let Some((uid, gid)) = user.filter(|_| strict).and_then(super::numeric_user) else {
+            out.push(format!(
+                "accounts: separate: {at} names no numeric user (uid or uid:gid). Each workload runs as an account of its own"
+            ));
+            continue;
+        };
+        // SAFETY: getgid has no preconditions.
+        let admin_gid = unsafe { libc::getgid() };
+        if gid == 0 || gid == admin_gid {
+            out.push(format!(
+                "accounts: separate: {at} runs with group {gid}, {}. A workload's group is its own",
+                if gid == 0 {
+                    "root's"
+                } else {
+                    "the deploying account's"
+                }
+            ));
+        }
+        if uid == 0 {
+            out.push(format!("accounts: separate: {at} runs as root (0)"));
+        } else if uid == admin {
+            out.push(format!(
+                "accounts: separate: {at} runs as UID {uid}, the deploying UID, which is CCSD's administrator. The administrator's account runs no workload"
+            ));
+        } else if let Some((_, other)) = seen.iter().find(|(u, _)| *u == uid) {
+            out.push(format!(
+                "accounts: separate: {at} and {other} both run as UID {uid}. Each workload runs as an account of its own"
+            ));
+        } else {
+            seen.push((uid, at));
+        }
+    }
+    for d in &spec.pg_rotation {
+        if d.owner_uid == admin {
+            out.push(format!(
+                "accounts: separate: pg_rotation {}: owner_uid is the deploying UID {admin}, which is CCSD's administrator. Name the workload's own UID",
+                d.role
+            ));
+        }
+        if d.broker_uid == admin {
+            out.push(format!(
+                "accounts: separate: pg_rotation {}: broker_uid is the deploying UID {admin}, which is CCSD's administrator. Name an account of the broker's own",
+                d.role
+            ));
+        }
+        if d.broker_uid == d.owner_uid {
+            out.push(format!(
+                "accounts: separate: pg_rotation {}: broker_uid and owner_uid are both {}. The broker and the workload are two accounts",
                 d.role, d.owner_uid
-            )
-        })
-        .collect()
+            ));
+        }
+        if let Some((_, at)) = seen.iter().find(|(u, _)| *u == d.broker_uid) {
+            out.push(format!(
+                "accounts: separate: pg_rotation {}: broker_uid {} is the account of {at}. A broker's account runs no workload",
+                d.role, d.broker_uid
+            ));
+        }
+    }
+    out
 }
 
 /// The sockets the declarations will listen on, which a plan must not call missing.
@@ -881,7 +1028,7 @@ pub(super) fn launch(
     let mut cmd = Command::new(&program);
     cmd.arg("--core-socket")
         .arg(&d.ccsd_socket)
-        .args(["--broker-uid", &me().to_string()])
+        .args(["--broker-uid", &d.broker_uid.to_string()])
         .args(["--session-id", &hex(&session)])
         .args(["--incarnation-id", &hex(&incarnation)])
         .arg("--socket-dir")
@@ -902,11 +1049,55 @@ pub(super) fn launch(
         .stderr(stderr)
         // Its own process group, so it outlives this deploy and a signal to the deploy does not reach it.
         .process_group(0);
+    let separate = d.broker_uid != me();
+    if separate {
+        // A broker under its own account (ccsd ADR 0035, item 14). Starting a process as another UID needs
+        // `CAP_SETUID` and `CAP_SETGID`, which the deploying account holds or the start fails and names them.
+        let gid = primary_gid(d.broker_uid).ok_or_else(|| {
+            format!(
+                "pg_rotation {}: broker_uid {} has no account on this host",
+                d.role, d.broker_uid
+            )
+        })?;
+        // The endpoint directory is the broker's own: the deploying UID cannot give it away (no `CAP_CHOWN`), so the
+        // operator makes it, owned by `broker_uid`, before the first deploy.
+        match fs::metadata(&d.broker.endpoint) {
+            Ok(m) if m.uid() == d.broker_uid => {}
+            Ok(m) => {
+                return Err(format!(
+                    "pg_rotation {}: the endpoint directory {} is owned by UID {}, and the broker runs as UID {}. Make it the broker's own before the deploy",
+                    d.role,
+                    d.broker.endpoint.display(),
+                    m.uid(),
+                    d.broker_uid
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "pg_rotation {}: the endpoint directory {} cannot be read ({e}). The operator makes it before the deploy, owned by UID {}, the broker's account",
+                    d.role,
+                    d.broker.endpoint.display(),
+                    d.broker_uid
+                ))
+            }
+        }
+        let uid = d.broker_uid;
+        // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe system calls.
+        unsafe {
+            cmd.pre_exec(move || become_account(uid, gid));
+        }
+    }
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "pg_rotation {}: cannot start {}: {e}. Name its path with broker_bin",
+            "pg_rotation {}: cannot start {}: {e}. Name its path with broker_bin{}",
             d.role,
-            program.display()
+            program.display(),
+            if separate {
+                ". Running the broker as UID {} needs CAP_SETUID and CAP_SETGID on the deploying account"
+                    .replace("{}", &d.broker_uid.to_string())
+            } else {
+                String::new()
+            }
         )
     })?;
     let mut pid = fs::OpenOptions::new()
@@ -1167,31 +1358,129 @@ mod tests {
         assert!(e.contains("pg_rotation is empty"), "{e}");
     }
 
+    /// A spec with `accounts: separate`, a job and a service each under the numeric user named, and one declaration.
+    fn separate(job: &str, service: &str, owner: u32, broker: u32) -> Spec {
+        let text = format!(
+            "release: r1\naccounts: separate\nruntime: {{root: /nonexistent/pgrot-unit, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    user: '{job}'\n    database: {{role: app_rw, name: appdb, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    user: '{service}'\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\n{ENTRY}    owner_uid: {owner}\n    broker_uid: {broker}\n",
+            d = "0".repeat(64)
+        );
+        Spec::parse(&text).unwrap()
+    }
+
+    /// Separate accounts (ccsd ADR 0035, item 14): the spec names an account per workload and per broker, and the
+    /// deploying UID, which is CCSD's administrator, runs none of them.
     #[test]
-    fn an_owner_uid_other_than_the_deploying_uid_is_refused_by_name_at_deploy_and_plan() {
-        let other = me() + 1;
+    fn separate_accounts_refuse_a_spec_that_leaves_a_workload_or_a_broker_to_the_administrator() {
+        let admin = me();
+        // The control: three accounts and none is the administrator's.
+        let good = separate("5001:5001", "5002:5002", 5001, 5003);
+        assert_eq!(account_refusals(&good), Vec::<String>::new());
+        let (d, root) = (&good.pg_rotation[0], 0);
+        assert_eq!((d.owner_uid, d.broker_uid, root), (5001, 5003, 0));
+        let refused = |spec: &Spec, want: &str| {
+            let got = account_refusals(spec);
+            assert!(got.iter().any(|l| l.contains(want)), "{want}: {got:?}");
+        };
+        // A workload on the administrator's UID is the one-account model under another name.
+        refused(
+            &separate(&format!("{admin}:{admin}"), "5002:5002", 5001, 5003),
+            "the deploying UID, which is CCSD's administrator",
+        );
+        refused(
+            &separate("5001:5001", &admin.to_string(), 5001, 5003),
+            "The administrator's account runs no workload",
+        );
+        // Two workloads on one UID.
+        refused(
+            &separate("5001:5001", "5001:5009", 5001, 5003),
+            "both run as UID 5001",
+        );
+        // A workload with no numeric user.
+        refused(
+            &separate("app", "5002:5002", 5001, 5003),
+            "names no numeric user",
+        );
+        // A broker or an owner on the administrator's UID, a broker on its workload's UID, one UID for both.
+        refused(
+            &separate("5001:5001", "5002:5002", 5001, admin),
+            "broker_uid is the deploying UID",
+        );
+        refused(
+            &separate("5001:5001", "5002:5002", admin, 5003),
+            "owner_uid is the deploying UID",
+        );
+        refused(
+            &separate("5001:5001", "5002:5002", 5001, 5001),
+            "broker_uid and owner_uid are both 5001",
+        );
+        refused(
+            &separate("5001:5001", "5002:5002", 5001, 5002),
+            "A broker's account runs no workload",
+        );
+        // A group of root's or of the administrator's, and a name that only parses as a number.
+        refused(
+            &separate("5001:0", "5002:5002", 5001, 5003),
+            "runs with group 0, root's",
+        );
+        // SAFETY: getgid has no preconditions.
+        let admin_gid = unsafe { libc::getgid() };
+        refused(
+            &separate(&format!("5001:{admin_gid}"), "5002:5002", 5001, 5003),
+            "the deploying account's",
+        );
+        refused(
+            &separate("+5001", "5002:5002", 5001, 5003),
+            "names no numeric user",
+        );
+        // Root is refused in either model.
+        refused(
+            &separate("5001:5001", "5002:5002", 0, 5003),
+            "owner_uid is root",
+        );
+        let one = Spec::parse(&spec_text(&format!("{ENTRY}    broker_uid: 0\n"))).unwrap();
+        refused(&one, "broker_uid is root");
+        // Both sides see the refusals: deploy and plan change nothing.
         let root = std::env::temp_dir().join(format!("pgrot-refused-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let named = |uid: u32| {
-            let text = spec_text(&format!("{ENTRY}    owner_uid: {uid}\n"));
-            let mut spec = Spec::parse(&text).unwrap();
-            spec.root = root.clone();
-            spec
-        };
-        let spec = named(other);
+        let mut spec = separate(&format!("{admin}:{admin}"), "5002:5002", 5001, 5003);
+        spec.root = root.clone();
         let deployed = super::super::deploy(&spec).unwrap();
         let planned = super::super::plan::plan(&spec).unwrap();
         for report in [deployed, planned] {
             assert_eq!(report.code, 2, "{:?}", report.lines);
-            let why = format!("refused: pg_rotation app_rw: owner_uid {other} is not");
-            assert!(report.lines[0].starts_with(&why), "{:?}", report.lines);
+            assert!(
+                report
+                    .lines
+                    .iter()
+                    .any(|l| l.starts_with("refused: accounts: separate: job j runs as UID")),
+                "{:?}",
+                report.lines
+            );
             assert_eq!(report.lines.last().unwrap(), "nothing was changed");
         }
         assert!(!state_dir(&spec).exists());
-        // The control: the deploying UID, named or not, is no refusal.
-        assert!(owner_refusals(&named(me())).is_empty());
-        assert!(owner_refusals(&Spec::parse(&spec_text(ENTRY)).unwrap()).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Defeat run: the one-account model, which the default stays for development, accepts the spec the test above
+    /// refuses. A check that always refused, or never ran, fails one of the two.
+    #[test]
+    fn defeat_run_the_one_account_model_leaves_the_administrators_uid_to_every_workload() {
+        let admin = me();
+        let text = format!(
+            "release: r1\nruntime: {{root: /nonexistent/pgrot-unit, cgroup: /sys/fs/cgroup/x}}\njobs:\n  - name: j\n    image: a@sha256:{d}\n    user: '{admin}:{admin}'\n    database: {{role: app_rw, name: appdb, endpoint: /nonexistent/pgrot-app, socket: 6571}}\nservices:\n  - name: s\n    image: b@sha256:{d}\n    user: '{admin}:{admin}'\n    health: {{kind: tcp, port: 8080, deadline_secs: 5}}\n{ENTRY}",
+            d = "0".repeat(64)
+        );
+        let spec = Spec::parse(&text).unwrap();
+        assert!(!spec.separate_accounts);
+        assert_eq!(account_refusals(&spec), Vec::<String>::new());
+        assert_eq!(spec.pg_rotation[0].owner_uid, admin);
+        assert_eq!(spec.pg_rotation[0].broker_uid, admin);
+        // And `accounts` takes only its two words.
+        let bad = text.replacen("release: r1", "release: r1\naccounts: many", 1);
+        assert!(Spec::parse(&bad)
+            .unwrap_err()
+            .contains("accounts must be one or separate"));
     }
 
     #[test]

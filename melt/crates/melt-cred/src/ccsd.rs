@@ -485,6 +485,34 @@ impl CcsdClient {
         }
     }
 
+    /// Renew a session whose principal is another UID, as an administrator (wire type 222, ccsd ADR 0035, item 14).
+    /// CCSD refuses a caller that is not an `--admin` UID, and checks the session as `owner_uid`'s: the binding, the
+    /// observation and the window are the owner's own renewal's. The other arguments are as for
+    /// [`Self::session_renew`]. Returns the new expiry. `melt deploy`'s broker supervisor sends it when a
+    /// declaration's `owner_uid` is not the deploying UID (feature
+    /// `melt-separate-accounts-for-ccsd-brokers-and-workloads`).
+    pub fn operator_session_renew(
+        &mut self,
+        owner_uid: u32,
+        session: [u8; 16],
+        incarnation_id: [u8; 16],
+        service_id: [u8; 16],
+        digest: [u8; 32],
+        observed_at: u64,
+    ) -> Result<u64, CcsdError> {
+        match self.call(Message::OperatorSessionRenew {
+            owner_uid,
+            session_id: session,
+            incarnation_id,
+            service_id,
+            digest,
+            observed_at,
+        })? {
+            Message::SessionRenewed { expires_at, .. } => Ok(expires_at),
+            _ => Err(protocol("OperatorSessionRenew did not get SessionRenewed")),
+        }
+    }
+
     /// Bind `session` to the prepared incarnation through CCSD's enrolled lifecycle watcher and set each
     /// `(variable, static secret path)` in that incarnation's environment at its activation (wire type 72, the
     /// lower-security opt-in of ccsd ADR 0012). CCSD presents the receipt and the variables to fastenv itself and

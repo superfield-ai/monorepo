@@ -1031,6 +1031,38 @@ async fn serve_connection(
                     })
                     .map_err(DaemonOutcomeError::Refusal)
             }
+            Message::OperatorSessionRenew {
+                owner_uid,
+                session_id,
+                incarnation_id,
+                service_id,
+                digest,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let seen = crate::runtime::Presence {
+                    incarnation_id,
+                    service_id,
+                    digest,
+                    observed_at,
+                };
+                // The caller is the kernel's answer for this connection, never a field.
+                rt.operator_renew_session(peer.uid, owner_uid, session_id, seen)
+                    .map(|ren| Message::SessionRenewed {
+                        session_id: ren.session_id,
+                        expires_at: ren.expires_at,
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::SessionDeny {
                 scope_kind,
                 scope_id,
