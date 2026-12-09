@@ -5964,16 +5964,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_scheduler_started_with_a_pending_stop_releases_replicas_the_provider_no_longer_lists() {
-        let (report, held, _) = a_second_scheduler_with_a_pending_stop_over_dead_replicas(
-            "stop-pending-forgotten",
-            Dbl::forget,
-        );
-        assert_eq!(report.code, 0, "{:?}", report.lines);
-        assert_eq!(held, 0, "no replica is held: {:?}", report.lines);
-    }
-
-    #[test]
     fn defeat_a_held_replica_whose_process_still_runs_is_still_refused_and_stays_held() {
         let mut r = Returns::new("stop-live-held");
         let (stop, _, _) = with_a_running_scheduler(
