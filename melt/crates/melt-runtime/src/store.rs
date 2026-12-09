@@ -374,6 +374,18 @@ impl ImageStore {
         )))
     }
 
+    /// True when the image resolves for this host and every layer blob of it is in the store. [`resolve`] alone
+    /// checks only the manifest and the config, so a pull that stopped before its layers leaves an image that
+    /// resolves and cannot be unpacked.
+    ///
+    /// [`resolve`]: ImageStore::resolve
+    pub fn is_complete(&self, digest: &Digest) -> bool {
+        match self.resolve(digest) {
+            Ok(image) => image.layers.iter().all(|l| self.has_blob(&l.digest)),
+            Err(_) => false,
+        }
+    }
+
     /// Every blob digest in the store.
     pub(crate) fn blobs(&self) -> Result<Vec<Digest>> {
         let mut out = Vec::new();

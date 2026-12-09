@@ -220,7 +220,12 @@ fn pull_from(
     // Checked before the store, so a bad value fails every run, not only the first.
     let node_host = node.map(node_registry_host).transpose()?;
     let _one_pull_at_a_time = PULL.lock().unwrap_or_else(|p| p.into_inner());
-    if store.resolve(&digest).is_ok() {
+    // A second test process on this store waits here, so it never sees a manifest whose layers are still being
+    // written. The lock goes when `_store_pull_lock` is dropped, which includes a process that died mid-pull.
+    let _store_pull_lock = lock_store_pull(store)?;
+    // Present means the manifest, the config and every layer blob: `resolve` alone checks only the first two. An
+    // image a pull left half done is pulled again, and the pull fetches only the blobs that are missing.
+    if store.is_complete(&digest) {
         return Ok(digest);
     }
     let (host, registry) = match node_host {
@@ -251,7 +256,34 @@ fn pull_from(
     store
         .resolve(&digest)
         .map_err(|e| format!("{reference} pulled but does not resolve: {e}"))?;
+    if !store.is_complete(&digest) {
+        return Err(format!(
+            "{reference} pulled but a layer is not in the store"
+        ));
+    }
     Ok(digest)
+}
+
+/// Take an exclusive `flock` on `pull.lock` in the store's root, waiting for a holder in this or another process.
+fn lock_store_pull(store: &crate::store::ImageStore) -> std::result::Result<fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let path = store.root().join("pull.lock");
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    loop {
+        // SAFETY: `f` is an open file for the whole call.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("lock {}: {e}", path.display()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +347,190 @@ mod tests {
         assert!(
             seen.iter().all(|l| !l.contains(":16")),
             "a tag was sent: {seen:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One small image built by hand: a manifest, a config for this host and one layer. Layers are checked by
+    /// digest, never unpacked, by the pull.
+    struct Fixture {
+        reference: String,
+        digest: Digest,
+        layer: Digest,
+        blobs: std::collections::HashMap<String, Vec<u8>>,
+    }
+
+    fn fixture() -> Fixture {
+        let config = serde_json::json!({
+            "architecture": crate::store::host_arch(), "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": []}, "config": {}
+        })
+        .to_string()
+        .into_bytes();
+        let layer = vec![0x1f, 0x8b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let (cd, ld) = (Digest::of(&config), Digest::of(&layer));
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                       "digest": cd.to_string(), "size": config.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                        "digest": ld.to_string(), "size": layer.len()}]
+        })
+        .to_string()
+        .into_bytes();
+        let md = Digest::of(&manifest);
+        let mut blobs = std::collections::HashMap::new();
+        blobs.insert(format!("manifests/{md}"), manifest);
+        blobs.insert(format!("blobs/{cd}"), config);
+        blobs.insert(format!("blobs/{ld}"), layer);
+        Fixture {
+            reference: format!("registry.example/library/fixture:1@{md}"),
+            digest: md,
+            layer: ld,
+            blobs,
+        }
+    }
+
+    /// Serves the fixture, one thread a connection, `delay` before each answer. Returns `host:port` and the log.
+    fn fixture_registry(f: &Fixture, delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let host = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let blobs = Arc::new(f.blobs.clone());
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let (log, blobs) = (log.clone(), blobs.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    log.lock().unwrap().push(path.clone());
+                    std::thread::sleep(delay);
+                    let key = path.strip_prefix("/v2/library/fixture/").unwrap_or("");
+                    let _ = match blobs.get(key) {
+                        Some(body) => {
+                            let _ = write!(
+                                conn,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            conn.write_all(body)
+                        }
+                        None => conn.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        ),
+                    };
+                });
+            }
+        });
+        (host, seen)
+    }
+
+    fn layer_requests(seen: &Arc<Mutex<Vec<String>>>, f: &Fixture) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.ends_with(&f.layer.to_string()))
+            .count()
+    }
+
+    #[test]
+    fn a_store_with_a_manifest_and_config_but_no_layer_is_repaired_by_the_next_pull() {
+        let f = fixture();
+        let (host, seen) = fixture_registry(&f, Duration::ZERO);
+        let dir = scratch("half-pulled");
+        let store = crate::store::ImageStore::open(dir.join("images")).unwrap();
+        // The state a pull leaves when it stops after the config: every blob but the layer.
+        for (k, body) in &f.blobs {
+            if !k.ends_with(&f.layer.to_string()) {
+                fs::write(store.blob_path(&Digest::of(body)), body).unwrap();
+            }
+        }
+        assert!(store.resolve(&f.digest).is_ok(), "resolve alone is fooled");
+        assert!(!store.is_complete(&f.digest));
+        let node = format!("http://{host}");
+        let got = pull_from(&store, &f.reference, Some(&node)).unwrap();
+        assert_eq!(got, f.digest);
+        assert!(
+            store.has_blob(&f.layer),
+            "the missing layer was not fetched"
+        );
+        assert!(store.is_complete(&f.digest));
+        assert_eq!(layer_requests(&seen, &f), 1);
+        // Defeat: a complete store is reused, so a pull that always fetched would fail this.
+        pull_from(&store, &f.reference, Some(&node)).unwrap();
+        assert_eq!(
+            layer_requests(&seen, &f),
+            1,
+            "a complete image was pulled again"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Child half of the two-process test: pulls into the store the parent names, then exits.
+    #[test]
+    fn two_process_pull_child() {
+        let (Some(root), Some(node), Some(r)) = (
+            std::env::var_os("TESTRT_CHILD_ROOT"),
+            std::env::var_os("TESTRT_CHILD_NODE"),
+            std::env::var_os("TESTRT_CHILD_REF"),
+        ) else {
+            return;
+        };
+        let store = crate::store::ImageStore::open(root).unwrap();
+        let d = pull_from(&store, r.to_str().unwrap(), node.to_str()).unwrap();
+        assert!(store.is_complete(&d));
+    }
+
+    #[test]
+    fn two_processes_pulling_one_store_both_get_a_whole_image_and_the_layer_is_fetched_once() {
+        let f = fixture();
+        let (host, seen) = fixture_registry(&f, Duration::from_millis(400));
+        let dir = scratch("two-process");
+        let root = dir.join("images");
+        crate::store::ImageStore::open(&root).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let spawn = || {
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "testrt::tests::two_process_pull_child",
+                    "--nocapture",
+                ])
+                .env("TESTRT_CHILD_ROOT", &root)
+                .env("TESTRT_CHILD_NODE", format!("http://{host}"))
+                .env("TESTRT_CHILD_REF", &f.reference)
+                .output()
+                .unwrap()
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(spawn);
+            let b = s.spawn(spawn);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        for o in [&a, &b] {
+            assert!(
+                o.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        assert_eq!(
+            layer_requests(&seen, &f),
+            1,
+            "the second process pulled the layer again: {:?}",
+            seen.lock().unwrap()
         );
         let _ = fs::remove_dir_all(&dir);
     }
