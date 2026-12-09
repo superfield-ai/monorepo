@@ -220,11 +220,16 @@ fn pull_from(
     // Checked before the store, so a bad value fails every run, not only the first.
     let node_host = node.map(node_registry_host).transpose()?;
     let _one_pull_at_a_time = PULL.lock().unwrap_or_else(|p| p.into_inner());
+    // Present means the manifest, the config and every layer blob: `resolve` alone checks only the first two. A
+    // complete store is reused without a lock, so a read-only store (the seeded one in the CI image) still works.
+    if store.is_complete(&digest) {
+        return Ok(digest);
+    }
     // A second test process on this store waits here, so it never sees a manifest whose layers are still being
     // written. The lock goes when `_store_pull_lock` is dropped, which includes a process that died mid-pull.
     let _store_pull_lock = lock_store_pull(store)?;
-    // Present means the manifest, the config and every layer blob: `resolve` alone checks only the first two. An
-    // image a pull left half done is pulled again, and the pull fetches only the blobs that are missing.
+    // The holder before us may have finished the pull. An image a pull left half done is pulled again, and the
+    // pull fetches only the blobs that are missing.
     if store.is_complete(&digest) {
         return Ok(digest);
     }
@@ -474,6 +479,25 @@ mod tests {
             1,
             "a complete image was pulled again"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_complete_read_only_store_is_reused_without_a_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let (host, seen) = fixture_registry(&f, Duration::ZERO);
+        let dir = scratch("read-only");
+        let root = dir.join("images");
+        let store = crate::store::ImageStore::open(&root).unwrap();
+        let node = format!("http://{host}");
+        pull_from(&store, &f.reference, Some(&node)).unwrap();
+        fs::remove_file(root.join("pull.lock")).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let again = pull_from(&store, &f.reference, Some(&node));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(again.unwrap(), f.digest);
+        assert_eq!(layer_requests(&seen, &f), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
