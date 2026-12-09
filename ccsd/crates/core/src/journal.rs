@@ -46,6 +46,10 @@ pub fn max_records() -> u64 {
     if let Some((_, r)) = TEST_BOUNDS.with(|b| b.get()) {
         return r;
     }
+    #[cfg(feature = "test-journal-bounds")]
+    if let Some((_, r)) = process_bounds() {
+        return r;
+    }
     MAX_RECORDS
 }
 
@@ -55,7 +59,34 @@ pub fn max_bytes() -> u64 {
     if let Some((b, _)) = TEST_BOUNDS.with(|b| b.get()) {
         return b;
     }
+    #[cfg(feature = "test-journal-bounds")]
+    if let Some((b, _)) = process_bounds() {
+        return b;
+    }
     MAX_BYTES
+}
+
+#[cfg(feature = "test-journal-bounds")]
+static PROCESS_BOUNDS: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+);
+
+#[cfg(feature = "test-journal-bounds")]
+fn process_bounds() -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::SeqCst;
+    match PROCESS_BOUNDS.0.load(SeqCst) {
+        0 => None,
+        b => Some((b, PROCESS_BOUNDS.1.load(SeqCst))),
+    }
+}
+
+/// Test-only: smaller bounds for the whole process (every thread).
+#[cfg(feature = "test-journal-bounds")]
+pub fn set_test_bounds(bytes: u64, records: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    PROCESS_BOUNDS.1.store(records, SeqCst);
+    PROCESS_BOUNDS.0.store(bytes, SeqCst);
 }
 
 #[cfg(test)]

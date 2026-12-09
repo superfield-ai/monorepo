@@ -67,6 +67,30 @@ pub struct ReceiptSetup {
     pub defeat_keep_pins: Vec<PinnedKey>,
 }
 
+impl ReceiptSetup {
+    /// A setup with every test-only switch off.
+    pub fn new(
+        pinned: Vec<PinnedKey>,
+        trust: Trust,
+        profile: crate::platform::Profile,
+        shippers: BTreeSet<u32>,
+    ) -> Self {
+        Self {
+            pinned,
+            trust,
+            profile,
+            shippers,
+            verifiers: BTreeSet::new(),
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_trust_unsigned_ack: false,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_skip_hash_match: false,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_keep_pins: Vec::new(),
+        }
+    }
+}
+
 /// What a pull returns.
 #[derive(Debug, Clone)]
 pub struct AuditBatch {
