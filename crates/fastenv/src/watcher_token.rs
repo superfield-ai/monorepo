@@ -279,6 +279,41 @@ pub struct UnregisterVolumeRequest {
 /// The verb name of [`UnregisterVolumeRequest`].
 pub const UNREGISTER_VOLUME: &str = "unregister-volume";
 
+/// The sixth request: list every incarnation the server's journal holds, whatever principal started it
+/// (feature `fastenv-operator-lists-and-stops-any-incarnation`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListIncarnationsRequest {
+    /// Always `list-incarnations`.
+    pub verb: String,
+}
+
+/// The verb name of [`ListIncarnationsRequest`].
+pub const LIST_INCARNATIONS: &str = "list-incarnations";
+
+/// The seventh request: stop one incarnation by id, whatever principal started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopIncarnationRequest {
+    /// Always `stop-incarnation`.
+    pub verb: String,
+    /// The incarnation id, a UUID.
+    pub id: String,
+    /// Seconds between SIGTERM and SIGKILL. `None` is [`DEFAULT_OPERATOR_STOP_GRACE_SECS`]. Capped at
+    /// the wire stop's cap.
+    #[serde(default)]
+    pub grace_secs: Option<u64>,
+}
+
+/// The verb name of [`StopIncarnationRequest`].
+pub const STOP_INCARNATION: &str = "stop-incarnation";
+/// The grace an operator stop gives when the request names none.
+pub const DEFAULT_OPERATOR_STOP_GRACE_SECS: u64 = 10;
+/// The id is not an incarnation id.
+pub const INCARNATION_ID_MALFORMED: &str = "incarnation-id-malformed";
+/// A reply to `list-incarnations` longer than this is refused by the client.
+const MAX_LIST_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+
 /// What a principal's volumes may be, written by the operator (`volume_prefixes`, `volume_max_bytes`
 /// and `volume_max_inodes` of its `controllers` entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -928,6 +963,55 @@ pub fn unregister_volume(
     Ok(req.id.clone())
 }
 
+/// Every incarnation of the server, across principals. The operator socket's peer check already held:
+/// the daemon's own uid, outside the job cgroup root. No principal's job token reaches this socket.
+pub fn list_incarnations(
+    server: &Server,
+    req: &ListIncarnationsRequest,
+) -> Result<Vec<crate::wire_server::OperatorIncarnation>, Refusal> {
+    if req.verb != LIST_INCARNATIONS {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    Ok(server.operator_incarnations())
+}
+
+/// Stop one incarnation through the wire stop (`Server::operator_stop`), naming the operator process in
+/// the record of its end. The reply is the stop's own reply: the wire `stop` result, or its refusal.
+pub fn stop_incarnation(
+    server: &Server,
+    peer: &Peer,
+    req: &StopIncarnationRequest,
+) -> Result<Value, Refusal> {
+    if req.verb != STOP_INCARNATION {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    let id = crate::backend::IncarnationId::parse(&req.id)
+        .map_err(|_| refuse("id", INCARNATION_ID_MALFORMED))?;
+    let actor = format!("uid {} pid {}", peer.uid, peer.pid);
+    let grace = req.grace_secs.unwrap_or(DEFAULT_OPERATOR_STOP_GRACE_SECS);
+    Ok(server.operator_stop(&id, grace, &actor))
+}
+
+/// The wire stop's reply in the operator socket's shape: a refusal carries `field` and `reason` where
+/// every other operator refusal does, so one client reads them all.
+fn stop_reply(reply: Value) -> Value {
+    if reply["ok"] == json!(true) {
+        return reply;
+    }
+    let error = &reply["error"];
+    let (field, reason) = match error.get("refusal") {
+        Some(r) => (
+            r["field"].as_str().unwrap_or("?").to_owned(),
+            r["reason"].as_str().unwrap_or("refused").to_owned(),
+        ),
+        None => (
+            "stop".to_owned(),
+            error["message"].as_str().unwrap_or("failed").to_owned(),
+        ),
+    };
+    json!({"ok": false, "error": {"kind": "refused", "field": field, "reason": reason}})
+}
+
 /// Revoke every token of exactly `req.job` issued to the recorded controller `req.principal`, and return
 /// how many were revoked. The name is held to the shape `grant-job` accepts, so a pattern never reaches
 /// another job. The principal need not be enrolled now: a worker that restarted still ends its jobs.
@@ -999,7 +1083,7 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
     let mut writer = stream.try_clone()?;
     let reply = match check_operator(server, &stream) {
         Err(r) => refusal_value(&r),
-        Ok(()) => {
+        Ok(peer) => {
             let mut line = String::new();
             let read = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
             match read {
@@ -1049,6 +1133,28 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
                             }
                         }
                         Ok(v)
+                            if v.get("verb").and_then(Value::as_str) == Some(LIST_INCARNATIONS) =>
+                        {
+                            match serde_json::from_value::<ListIncarnationsRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match list_incarnations(server, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(rows) => json!({"ok": true, "incarnations": rows}),
+                                },
+                            }
+                        }
+                        Ok(v)
+                            if v.get("verb").and_then(Value::as_str) == Some(STOP_INCARNATION) =>
+                        {
+                            match serde_json::from_value::<StopIncarnationRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match stop_incarnation(server, &peer, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(reply) => stop_reply(reply),
+                                },
+                            }
+                        }
+                        Ok(v)
                             if v.get("verb").and_then(Value::as_str)
                                 == Some(UNENROLL_CONTROLLER) =>
                         {
@@ -1092,12 +1198,13 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
 }
 
 /// The operator is this daemon's uid, outside its job cgroup root.
-fn check_operator(server: &Server, stream: &UnixStream) -> Result<(), Refusal> {
+fn check_operator(server: &Server, stream: &UnixStream) -> Result<Peer, Refusal> {
     let peer = StreamPeer::of(stream)
         .ok()
         .and_then(|p| p.now().ok().flatten())
         .ok_or_else(|| refuse("peer", OPERATOR_PEER_REFUSED))?;
-    check_operator_peer(server, peer.uid, &peer.cgroup)
+    check_operator_peer(server, peer.uid, &peer.cgroup)?;
+    Ok(peer)
 }
 
 /// The rule every operator verb applies to the peer the kernel reports (`SO_PEERCRED` and its cgroup):
@@ -1327,6 +1434,65 @@ pub fn request_unregister_volume(socket: &Path, principal: &str, id: &str) -> Re
     .map(|_| ())
 }
 
+/// Ask the operator socket at `socket` for every incarnation of the running server, across principals.
+pub fn request_list_incarnations(
+    socket: &Path,
+) -> Result<Vec<crate::wire_server::OperatorIncarnation>, String> {
+    let req = ListIncarnationsRequest {
+        verb: LIST_INCARNATIONS.to_owned(),
+    };
+    let v = send_raw_limited(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+        MAX_LIST_REPLY_BYTES,
+        IO_TIMEOUT,
+    )?;
+    serde_json::from_value(v["incarnations"].clone())
+        .map_err(|_| "the operator socket's reply is incomplete".to_owned())
+}
+
+/// What an operator stop reports: the incarnation, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorStopped {
+    pub incarnation: String,
+    /// The recorded exit, as the wire stop reports it (`{"signal":15}`, `{"code":0}`, `"unobserved"`).
+    pub exit: Value,
+}
+
+/// Ask the operator socket at `socket` to stop the incarnation `id`, whatever principal started it. The
+/// wait covers the grace the stop gives the job before SIGKILL.
+pub fn request_stop_incarnation(
+    socket: &Path,
+    id: &str,
+    grace_secs: Option<u64>,
+) -> Result<OperatorStopped, String> {
+    let req = StopIncarnationRequest {
+        verb: STOP_INCARNATION.to_owned(),
+        id: id.to_owned(),
+        grace_secs,
+    };
+    let wait = Duration::from_secs(
+        grace_secs
+            .unwrap_or(DEFAULT_OPERATOR_STOP_GRACE_SECS)
+            .min(crate::backend::MAX_STOP_GRACE_SECS)
+            + 60,
+    );
+    let v = send_raw_limited(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+        MAX_REPLY_BYTES,
+        wait,
+    )?;
+    let result = &v["result"];
+    if result["state"] != json!("succeeded") {
+        return Err(format!("the stop did not succeed: {result}"));
+    }
+    Ok(OperatorStopped {
+        incarnation: id.to_owned(),
+        exit: result["result"]["exit"].clone(),
+    })
+}
+
 /// Ask the operator socket at `socket` to revoke every token of `job` issued to `principal`. The reply
 /// is how many were revoked. A refusal comes back as its reason.
 pub fn request_revoke_job(socket: &Path, principal: &str, job: &str) -> Result<usize, String> {
@@ -1362,8 +1528,17 @@ fn send(socket: &Path, line: &str) -> Result<IssuedToken, String> {
 }
 
 fn send_raw(socket: &Path, line: &str) -> Result<Value, String> {
+    send_raw_limited(socket, line, MAX_REPLY_BYTES, IO_TIMEOUT)
+}
+
+fn send_raw_limited(
+    socket: &Path,
+    line: &str,
+    max_reply: u64,
+    wait: Duration,
+) -> Result<Value, String> {
     let s = UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
-    s.set_read_timeout(Some(IO_TIMEOUT))
+    s.set_read_timeout(Some(wait))
         .and_then(|()| s.set_write_timeout(Some(IO_TIMEOUT)))
         .map_err(|e| format!("{}: {e}", socket.display()))?;
     let mut line = line.to_owned();
@@ -1371,7 +1546,7 @@ fn send_raw(socket: &Path, line: &str) -> Result<Value, String> {
     (&s).write_all(line.as_bytes())
         .map_err(|e| format!("{}: {e}", socket.display()))?;
     let mut out = String::new();
-    BufReader::new((&s).take(MAX_REPLY_BYTES))
+    BufReader::new((&s).take(max_reply))
         .read_line(&mut out)
         .map_err(|e| format!("{}: {e}", socket.display()))?;
     let v: Value = serde_json::from_str(&out)
