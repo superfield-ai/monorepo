@@ -1062,7 +1062,9 @@ fn deploy_doc_names_the_session_changes() {
     for needle in [
         "owner_uid",
         "melt deploy plan",
-        "A spec written before a0164d3a1 with another `owner_uid` must change it to the deploying UID.",
+        "An `owner_uid` other than the deploying UID is served since 9 December 2026",
+        "broker_uid",
+        "OperatorSessionRenew",
     ] {
         assert!(rotation.contains(needle), "the pg_rotation text lacks {needle:?}");
     }
