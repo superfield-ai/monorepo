@@ -179,6 +179,7 @@ impl Runtime {
                             kind: GateKind::Postgres,
                             window_end: auth.expires_at,
                             failed: None,
+                            journaled_epoch: auth.policy_epoch,
                         },
                     );
                     Ok(DbGrant {

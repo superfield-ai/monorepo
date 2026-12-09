@@ -1173,7 +1173,7 @@ fn addresses_that_are_not_public_are_never_dialed() {
 // ---- long-lived streams -------------------------------------------------------------
 
 #[test]
-fn a_long_stream_is_reauthorized_at_least_every_five_seconds() {
+fn a_long_stream_journals_its_start_and_no_unchanged_reauthorization() {
     let e = env();
     let rt = stocked(&e);
     let id = bound(&e, &rt, APP, 1);
@@ -1185,16 +1185,15 @@ fn a_long_stream_is_reauthorized_at_least_every_five_seconds() {
     let run = execute(&e, &rt, id, 1, &v, &mut fake);
     assert_eq!(run.result.unwrap().end, StreamEnd::Completed);
     assert_eq!(run.body.len(), 30);
+    // An unchanged grant writes no record (ADR 0010): only the start is
+    // journaled, signed with the request hash.
     let ev = proxy_events(&e);
     let reauths = ev.iter().filter(|x| x.0 == PROXY_REAUTH).count();
-    assert!(reauths >= 5, "{reauths} reauthorizations over 30 s");
-    // Every reauthorization is signed with the same request hash.
+    assert_eq!(reauths, 0, "{reauths} reauthorization records over 30 s");
+    assert_eq!(ev.len(), 1);
     assert!(ev
         .iter()
         .all(|x| x.1 == request_hash(&v) && x.2.detail == x.1));
-    // Gaps between authorizations never exceed the window.
-    let times: Vec<u64> = ev.iter().map(|x| x.2.time).collect();
-    assert!(times.windows(2).all(|w| w[1] - w[0] <= STREAM_REAUTH_SECS));
     assert!(rt.verify_audit().is_ok());
 }
 
@@ -1537,6 +1536,14 @@ fn an_audit_write_failure_ends_an_open_stream_at_its_next_reauthorization() {
         )
         .unwrap();
     audit_fault(&rt).store(true, Ordering::SeqCst);
+    // An unchanged grant writes no record, so only a changed one meets the fault.
+    rt.inner
+        .lock()
+        .unwrap()
+        .proxy_uses
+        .get_mut(&(id, a.request_hash))
+        .unwrap()
+        .journaled_epoch = 0;
     assert_eq!(
         rt.reauthorize_proxy_stream(BROKER, id, a.request_hash, live(&e, 1)),
         Err(Refusal::JournalFault)
