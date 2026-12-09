@@ -5,7 +5,7 @@
 //
 // REAL: a `wire_server::Server` on a real journal and the real admission ledger, the real operator socket
 // (`watcher_token::bind`, `serve_record`), the shipped `fastenv list-incarnations` and `stop-incarnation`
-// commands, two principals enrolled through the real `enroll-controller` verb, each starting a real child
+// commands, one principal enrolled through the real `enroll-controller` verb and a second answered by `Server::answer`, each starting a real child
 // process (`/bin/sh`) through the server's lifecycle frames with its own job token, and the pidfd identity
 // check, signals and reaping of the server's stop.
 //
@@ -400,10 +400,7 @@ fn the_operator_lists_both_principals_and_stops_one_by_id() {
         ev.contains(&format!("uid {}", unsafe { libc::getuid() })),
         "{ev}"
     );
-    assert!(
-        !ev.contains("stopped by the operator") || ev.contains("pid "),
-        "{ev}"
-    );
+    assert!(ev.contains(" pid "), "{ev}");
     let cg = r.host.cgroup_root().join(format!("inc-{}", a.inc));
     assert!(
         !cg.join("cgroup.procs").exists()
@@ -425,7 +422,7 @@ fn the_operator_lists_both_principals_and_stops_one_by_id() {
 
     // A second stop of the same incarnation is the wire stop's own refusal.
     let e = watcher_token::request_stop_incarnation(&r.operator, &a.inc, Some(1)).unwrap_err();
-    assert!(e.contains("incarnation"), "{e}");
+    assert!(e.contains("incarnation-state"), "{e}");
     assert!(alive(b.pid));
 
     // The operator may stop the second as well, and no wire request of its owner is needed.

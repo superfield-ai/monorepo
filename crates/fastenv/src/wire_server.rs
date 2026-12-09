@@ -1785,6 +1785,8 @@ impl Server {
     /// (`fastenv list-incarnations`). Reads the journal and the stored spec's image name. It
     /// changes nothing and reads no file bytes a spec delivers.
     pub fn operator_incarnations(&self) -> Vec<OperatorIncarnation> {
+        // As every wire read: a recovered job whose process exited is never listed as running.
+        self.settle_recovered(Settle::Exited);
         let mut rows: Vec<OperatorIncarnation> = self
             .journal
             .all_incarnations()
@@ -1837,6 +1839,7 @@ impl Server {
     /// kill and the release of the reservation are the same code. `actor` is recorded in the
     /// incarnation's end. The caller proved the operator before calling.
     pub fn operator_stop(&self, id: &IncarnationId, grace_secs: u64, actor: &str) -> Value {
+        self.settle_recovered(Settle::Exited);
         let Some(view) = self.journal.recorded(id) else {
             return refusal_reply(&Refusal::new("incarnation", "unknown-incarnation", None));
         };
