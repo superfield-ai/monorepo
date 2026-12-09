@@ -1066,6 +1066,9 @@ fn deploy_doc_names_the_session_changes() {
         "broker_uid",
         "OperatorSessionRenew",
     ] {
-        assert!(rotation.contains(needle), "the pg_rotation text lacks {needle:?}");
+        assert!(
+            rotation.contains(needle),
+            "the pg_rotation text lacks {needle:?}"
+        );
     }
 }
