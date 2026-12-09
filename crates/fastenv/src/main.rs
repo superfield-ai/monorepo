@@ -313,6 +313,31 @@ enum Commands {
         #[arg(long)]
         id: String,
     },
+    /// List every incarnation of the running `serve --wire-config FILE`, across principals.
+    ///
+    /// One line each: incarnation id, principal, scope (deployment/service), image, state, pid. Only the
+    /// daemon's own uid, outside its job cgroup root, is answered. The operator file must serve the operator
+    /// socket.
+    ListIncarnations {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+    },
+    /// Stop one incarnation by id on `serve --wire-config FILE`, whatever principal started it.
+    ///
+    /// The server's own stop runs: pidfd identity check, SIGTERM then SIGKILL after the grace, cgroup kill,
+    /// release of the reservation. The journal's record of the end names the operator that asked.
+    StopIncarnation {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        /// The incarnation id, as `list-incarnations` prints it.
+        #[arg(long)]
+        id: String,
+        /// Seconds between SIGTERM and SIGKILL (default 10, at most 600).
+        #[arg(long)]
+        grace_secs: Option<u64>,
+    },
     /// Record the native-service profile run `fastenv serve` advertises the profile from.
     ///
     /// Starts a throwaway server as this user, runs every case the profile requires against it, once,
@@ -979,6 +1004,51 @@ fn main() -> Result<()> {
                 Ok(()) => println!("unregistered {id}"),
             }
         }
+        Commands::ListIncarnations { wire_config } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request_list_incarnations(&socket) {
+                Err(why) => {
+                    eprintln!("fastenv: list-incarnations: {why}");
+                    std::process::exit(1);
+                }
+                Ok(rows) => {
+                    for r in rows {
+                        println!(
+                            "{} principal {} scope {}/{} image {} state {} pid {}",
+                            r.id,
+                            r.principal,
+                            r.deployment,
+                            r.service,
+                            r.image.as_deref().unwrap_or("unknown"),
+                            serde_json::to_string(&r.state)
+                                .unwrap_or_default()
+                                .trim_matches('"'),
+                            r.pid.map_or_else(|| "none".to_owned(), |p| p.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        Commands::StopIncarnation {
+            wire_config,
+            id,
+            grace_secs,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request_stop_incarnation(&socket, &id, grace_secs) {
+                Err(why) => {
+                    eprintln!("fastenv: stop-incarnation: {why}");
+                    std::process::exit(1);
+                }
+                Ok(done) => println!("stopped {} exit {}", done.incarnation, done.exit),
+            }
+        }
         Commands::Probe => {
             std::process::exit(grant::run_probe_command());
         }
@@ -1237,6 +1307,8 @@ mod tests {
             "grant-job",
             "register-volume",
             "unregister-volume",
+            "list-incarnations",
+            "stop-incarnation",
         ];
         let expected: Vec<&str> = gated.iter().chain(always.iter()).copied().collect();
         for name in &expected {
