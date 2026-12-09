@@ -408,9 +408,9 @@ fn a_refused_enrollment_names_its_reason_and_enrolls_nothing() {
             let why = reason(r.enroll(WORKER, pid));
             assert!(why.contains("host-account-unauthorized"), "{why}");
         }
-        None => {
-            eprintln!("not run: another-uid refusal: this host shows no process of another uid")
-        }
+        None => eprintln!(
+            "part of the test not run: another-uid refusal: this host shows no process of another uid"
+        ),
     }
 
     // A malformed or unknown verb.
@@ -614,9 +614,10 @@ fn the_shipped_serve_enrolls_a_worker_that_started_first() {
         fastenv::wire_serve::OperatorConfig::parse(&std::fs::read_to_string(&cfg).unwrap())
             .unwrap();
     if fastenv::wire_serve::delegated_placement().is_err() {
-        eprintln!(
-            "not run: the_shipped_serve_enrolls_a_worker_that_started_first: needs a cgroup v2 subtree \
-             delegated to this uid (user@UID.service), as `fastenv serve` does"
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "the_shipped_serve_enrolls_a_worker_that_started_first: needs a cgroup v2 subtree \
+             delegated to this uid (user@UID.service), as `fastenv serve` does",
         );
         return;
     }
@@ -1079,10 +1080,8 @@ fn unenroll_controller_from_a_foreign_peer_is_refused() {
     // this process asks from inside it.
     let mine = my_cgroup();
     if mine.trim_end_matches('/').is_empty() {
-        eprintln!(
-            "not run: unenroll_controller_from_a_foreign_peer_is_refused, socket half: this process sits at \
-             its cgroup namespace root, so no job root can hold it"
-        );
+        eprintln!("part of the test not run: unenroll_controller_from_a_foreign_peer_is_refused, socket half: this process sits at \
+             its cgroup namespace root, so no job root can hold it");
         return;
     }
     let r = rig("unenrollpeer", |c| c.reported_cgroup_root = mine.clone());

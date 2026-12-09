@@ -23,6 +23,23 @@ macro_rules! not_run_without {
             assert!(!required, "{line}");
             // The process's own stderr, which libtest does not capture.
             let _ = writeln!(std::io::stderr(), "{line}");
+            // And in the run's skip log, as ctl's macro does, so the CI report lists the test as not
+            // run (`self-skipping-tests-declared-everywhere`). The third column `hand` says that
+            // ci/not-run-in-ci.tsv declares it.
+            if let Some(log) = std::env::var_os("FORGE_TEST_SKIP_LOG") {
+                let name = format!(
+                    "{}::{}",
+                    env!("CARGO_CRATE_NAME"),
+                    thread.name().unwrap_or("<unnamed test thread>")
+                );
+                let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+                let row = format!("{}\tneeds {}\thand\n", clean(&name), clean(&$needs.to_string()));
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log)
+                    .and_then(|mut f| f.write_all(row.as_bytes()));
+            }
             return;
         }
     };

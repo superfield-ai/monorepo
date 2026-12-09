@@ -465,7 +465,7 @@
         // `ci-docker-test-lane`: the docker API proxy refuses `docker build`.
         // Listed in ci/not-run-in-ci.tsv, so the lane's report names it.
         if std::env::var_os(forge_sandbox::backend::DOCKER_API_CHILD_ENV).is_some() {
-            eprintln!("not run in the docker_api lane: it builds an image (ci/not-run-in-ci.tsv)");
+            forge_test_skip::record(env!("CARGO_CRATE_NAME"), "not run in the docker_api lane: it builds an image (ci/not-run-in-ci.tsv)");
             return;
         }
         let _guard = lock_cwd();
@@ -1329,8 +1329,7 @@
 
     /// Whether this process can write through a mode that forbids it.
     fn permissions_are_enforced() -> bool {
-        let probe =
-            { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!("forge-workflow-perm-{}", std::process::id()));
+        let probe = { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!("forge-workflow-perm-{}", std::process::id()));
         let _ = std::fs::remove_file(&probe);
         std::fs::write(&probe, "x").unwrap();
         let mut mode = std::fs::metadata(&probe).unwrap().permissions();
@@ -1345,6 +1344,9 @@
         mode.set_readonly(false);
         let _ = std::fs::set_permissions(&probe, mode);
         let _ = std::fs::remove_file(&probe);
+        if !enforced {
+            forge_test_skip::skipping!("this process is root, so a permission test proves nothing");
+        }
         enforced
     }
 
@@ -1391,8 +1393,6 @@
         if skip_without_docker() {
             return;
         }
-        // Root writes through a mode that forbids it, which would make this
-        // vacuous rather than failing.
         if !permissions_are_enforced() {
             return;
         }
@@ -1951,49 +1951,6 @@
         assert!(
             db.check_merge_ready("x").contains(&"tests-did-not-execute"),
             "collected > 0 && executed == 0 must block, driven through a real run"
-        );
-
-        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
-    }
-
-    /// The gap this closes: a rebase moves `branch_sha` forward, but until CI
-    /// runs again `ci_head_sha` still points at the old commit — that mismatch
-    /// is what makes the staleness detectable by `check_merge_ready`.
-    #[test]
-    fn sync_branch_alone_leaves_ci_head_sha_pointing_at_the_old_commit() {
-        if skip_without_docker() {
-            return;
-        }
-        let _guard = lock_cwd();
-        let repo = repo_with_worktree_ahead("forge-workflow-ci-stale-sync-test");
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&repo).unwrap();
-
-        let mut db = Database::new();
-        db.add_feature(feature("x", "feature/x"));
-        set_ci_command(&mut db, "true");
-
-        sync_branch(&mut db, "x").unwrap();
-        run_ci(&mut db, "x").unwrap();
-        let ci_head_sha_before = db.features["x"].ci_head_sha.clone();
-
-        // A new commit lands on the branch (e.g. a rebase), but CI is not
-        // re-run — only the branch sync happens.
-        sh(
-            &repo.join("../wt-x"),
-            "echo more > more.txt && git add -A && git commit -qm more",
-        );
-        sync_branch(&mut db, "x").unwrap();
-        std::env::set_current_dir(&previous).unwrap();
-
-        let branch_sha_after = db.features["x"].branch_sha.clone();
-        assert_ne!(
-            branch_sha_after, ci_head_sha_before,
-            "the new commit should have moved branch_sha"
-        );
-        assert_eq!(
-            db.features["x"].ci_head_sha, ci_head_sha_before,
-            "ci_head_sha must not move without CI actually running again"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());

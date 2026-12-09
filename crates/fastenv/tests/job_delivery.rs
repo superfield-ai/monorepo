@@ -59,7 +59,7 @@ fn digest() -> String {
 
 fn grant_host(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {REASON}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {REASON}"));
         return false;
     }
     let probe = fastenv::grant::probe();

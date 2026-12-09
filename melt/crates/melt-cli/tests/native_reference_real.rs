@@ -89,9 +89,12 @@ const LAUNCHER: &str = "/usr/local/libexec/fastenv/fastenv-ns";
 /// True when the grant-host runs should run. With the grant asked for, a missing prerequisite fails the test.
 fn host_ready(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: {test}: needs the installed fastenv-ns with its AppArmor userns grant, \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{test}: needs the installed fastenv-ns with its AppArmor userns grant, \
              set FASTENV_HOST_GRANT=1 on a grant host"
+            ),
         );
         return false;
     }

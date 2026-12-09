@@ -10,6 +10,9 @@
 //! launcher and needs the fastenv host grant (`FASTENV_HOST_GRANT=1`); it prints
 //! `not run: <test>: <reason>` otherwise. It is listed in `ci/not-run-in-ci.tsv`.
 
+#[path = "../../../ci/skip_log.rs"]
+mod skip_log;
+
 use sharp::cargo_check::{
     CargoOutput, CheckFuture, CheckRequest, CheckRunner, HostCheck, SandboxedCheck,
 };
@@ -219,7 +222,7 @@ fn launcher() -> PathBuf {
 
 fn grant_host(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {REASON}");
+        skip_log::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {REASON}"));
         return false;
     }
     let probe = Command::new(NS)

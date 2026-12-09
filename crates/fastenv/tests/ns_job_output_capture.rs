@@ -49,9 +49,12 @@ fn other_job_name(n: u64) -> String {
 /// True when the grant-host runs should run.
 fn host_ready(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: {test}: needs the installed fastenv-ns with its AppArmor userns grant, \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{test}: needs the installed fastenv-ns with its AppArmor userns grant, \
              set FASTENV_HOST_GRANT=1 on a grant host"
+            ),
         );
         return false;
     }
@@ -59,7 +62,10 @@ fn host_ready(test: &str) -> bool {
         panic!("FASTENV_HOST_GRANT=1, yet the probe refuses: {e}");
     }
     if fastenv::wire_serve::delegated_placement().is_err() {
-        eprintln!("not run: {test}: needs a cgroup v2 subtree delegated to this uid");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: needs a cgroup v2 subtree delegated to this uid"),
+        );
         return false;
     }
     true

@@ -1,10 +1,16 @@
+#[path = "../../../../ci/skip_log.rs"]
+mod skip_log;
+
 /// Helper: launch a browser session from `Config::default()` and return it.
 /// If Chrome is not installed the test is skipped (returns `None`).
 fn launch_or_skip() -> Option<wham_cdp::DemoSession> {
     match wham_cdp::DemoSession::launch(&wham_cdp::Config::default()) {
         Ok(session) => Some(session),
         Err(ref e) if e == "chrome binary not found" => {
-            eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP integration test");
+            skip_log::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                "no Chrome/Chromium binary found, skipping CDP integration test",
+            );
             None
         }
         Err(e) => {
@@ -22,7 +28,10 @@ fn cdp_flow() {
     let result = wham_cdp::run(wham_cdp::Config::default());
     if let Err(ref e) = result {
         if e == "chrome binary not found" {
-            eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP integration test");
+            skip_log::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                "no Chrome/Chromium binary found, skipping CDP integration test",
+            );
             return;
         }
     }
@@ -384,7 +393,10 @@ fn layout_regions_expose_landmarks_and_the_collapsible_toggles() {
 fn file_input_delivers_selected_file_to_app() {
     let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
-        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "examples/web/pkg is not built (wasm-bindgen output missing)",
+        );
         return;
     }
     let mut session = match launch_or_skip() {
@@ -439,7 +451,10 @@ fn find_ax<'a>(
 fn chromium_ax_tree_exposes_each_view_role() {
     let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
-        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "examples/web/pkg is not built (wasm-bindgen output missing)",
+        );
         return;
     }
     let mut session = match launch_or_skip() {
@@ -646,7 +661,10 @@ fn dark_pixels(session: &mut wham_cdp::DemoSession) -> usize {
 fn instanced_solid_draws_do_not_blank_the_text_drawn_after_them() {
     let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
-        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "examples/web/pkg is not built (wasm-bindgen output missing)",
+        );
         return;
     }
     let mut session = match launch_or_skip() {
@@ -676,7 +694,10 @@ fn instanced_solid_draws_do_not_blank_the_text_drawn_after_them() {
 fn an_open_select_does_not_blank_the_text_drawn_after_it() {
     let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
-        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "examples/web/pkg is not built (wasm-bindgen output missing)",
+        );
         return;
     }
     let mut session = match launch_or_skip() {
@@ -708,7 +729,10 @@ fn an_open_select_does_not_blank_the_text_drawn_after_it() {
 fn chromium_banner_mirror_text_is_the_full_message() {
     let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
-        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "examples/web/pkg is not built (wasm-bindgen output missing)",
+        );
         return;
     }
     let mut session = match launch_or_skip() {
@@ -746,7 +770,10 @@ fn chromium_banner_mirror_text_is_the_full_message() {
 fn role_and_name_steps_read_the_canvas_app_through_its_mirror() {
     let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
-        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "examples/web/pkg is not built (wasm-bindgen output missing)",
+        );
         return;
     }
     let mut session = match launch_or_skip() {

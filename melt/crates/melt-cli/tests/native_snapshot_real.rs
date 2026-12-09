@@ -533,7 +533,19 @@ impl Run {
             println!("ran: {s}");
         }
         for (s, why) in &self.not_run {
-            println!("not run: {s}: {why}");
+            println!("step not run: {s}: {why}");
+        }
+        // As in native_typical_real.rs: a run that did no step at all is a test that did not run.
+        if self.ran.is_empty() {
+            let why = self
+                .not_run
+                .first()
+                .map(|(_, why)| why.as_str())
+                .unwrap_or("no step ran");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("no step ran: {why}"),
+            );
         }
         match tier {
             Some(t) => println!("tier: {t}"),

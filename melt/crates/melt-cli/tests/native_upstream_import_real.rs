@@ -138,9 +138,12 @@ impl NodeRegistry {
 /// True when the grant-host runs should run. With the grant asked for, a missing prerequisite fails the test.
 fn host_ready(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: {test}: needs the installed fastenv-ns with its AppArmor userns grant, \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{test}: needs the installed fastenv-ns with its AppArmor userns grant, \
              set FASTENV_HOST_GRANT=1 on a grant host"
+            ),
         );
         return false;
     }
@@ -495,7 +498,10 @@ const POSTGRES: &str = "registry-1.docker.io/library/postgres@sha256:ca0bd484cb9
 fn advisory_the_carbonext_postgres_digest_imports_and_expands() {
     let name = "advisory_the_carbonext_postgres_digest_imports_and_expands";
     if std::env::var("MELT_UPSTREAM_REAL").as_deref() != Ok("1") {
-        eprintln!("not run: {name}: pulls from Docker Hub, set MELT_UPSTREAM_REAL=1");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{name}: pulls from Docker Hub, set MELT_UPSTREAM_REAL=1"),
+        );
         return;
     }
     let dir = Dir::new("nur-");

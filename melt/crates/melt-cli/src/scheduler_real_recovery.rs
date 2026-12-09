@@ -828,7 +828,7 @@ fn real_pg() -> Option<PgScope> {
             panic!("the Postgres harness is required and not usable")
         }
         Err(_) => {
-            eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real-process recovery run did not happen");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), "the Postgres harness cannot start here, so the real-process recovery run did not happen");
             None
         }
     }

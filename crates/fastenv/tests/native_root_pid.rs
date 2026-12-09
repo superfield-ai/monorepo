@@ -79,7 +79,10 @@ fn start(defeat: Option<Defeat>) -> Option<NativeHarness> {
     ) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native root pid: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native root pid: {e}"),
+            );
             None
         }
     }

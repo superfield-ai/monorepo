@@ -24,12 +24,16 @@ const NOW: u64 = 1_000;
 const CAPABILITY: &str = "confined-command/1";
 
 fn have_image() -> bool {
-    forge_sandbox::docker_available()
+    let ok = forge_sandbox::docker_available()
         && Command::new("docker")
             .args(["image", "inspect", "alpine:3"])
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+    if !ok {
+        forge_test_skip::skipping!("no docker, or no alpine:3, on this host");
+    }
+    ok
 }
 
 fn scratch(name: &str) -> PathBuf {

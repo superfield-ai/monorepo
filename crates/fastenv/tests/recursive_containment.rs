@@ -1166,7 +1166,7 @@ static RIG_N: AtomicUsize = AtomicUsize::new(0);
 
 fn grant_rig(test: &str) -> Option<Rig> {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {REASON}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {REASON}"));
         return None;
     }
     let probe = fastenv::grant::probe();
@@ -1181,8 +1181,9 @@ fn grant_rig(test: &str) -> Option<Rig> {
             .split_whitespace()
             .any(|f| f == "nest-scope");
     if !speaks {
-        eprintln!(
-            "not run: {test}: the fastenv-ns installed at {GRANT_PATH} does not list `nest-scope`"
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: the fastenv-ns installed at {GRANT_PATH} does not list `nest-scope`"),
         );
         return None;
     }
@@ -1190,7 +1191,10 @@ fn grant_rig(test: &str) -> Option<Rig> {
     let Some(delegated) =
         fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup"))
     else {
-        eprintln!("not run: {test}: this process is not under a delegated user@UID.service cgroup");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: this process is not under a delegated user@UID.service cgroup"),
+        );
         return None;
     };
     let need = fastenv::run_cgroup::Limits {
@@ -1199,13 +1203,13 @@ fn grant_rig(test: &str) -> Option<Rig> {
         ..Default::default()
     };
     if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &need) {
-        eprintln!("not run: {test}: {e}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {e}"));
         return None;
     }
     for top in ["bin", "sbin", "lib", "lib64"] {
         let p = Path::new("/").join(top);
         if p.exists() && !p.is_symlink() {
-            eprintln!("not run: {test}: /{top} is a directory here; this rig builds each root from a merged /usr");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: /{top} is a directory here; this rig builds each root from a merged /usr"));
             return None;
         }
     }

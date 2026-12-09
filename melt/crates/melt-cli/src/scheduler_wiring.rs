@@ -7551,7 +7551,7 @@ mod real_queue_tests {
                 panic!("the Postgres harness is required and not usable")
             }
             Err(_) => {
-                eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real registry was not exercised");
+                fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), "the Postgres harness cannot start here, so the real registry was not exercised");
                 None
             }
         }
@@ -8258,7 +8258,10 @@ mod manifest_key_on_real_queue {
                 panic!("the Postgres harness is required and not usable")
             }
             Err(_) => {
-                eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real queue was not exercised");
+                fastenv::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    "the Postgres harness cannot start here, so the real queue was not exercised",
+                );
                 return None;
             }
         };

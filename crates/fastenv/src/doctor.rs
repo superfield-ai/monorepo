@@ -1074,7 +1074,10 @@ pub mod tests {
     #[test]
     fn live_host_all_pass() {
         if std::env::var("FASTENV_E2E_SMOKE").as_deref() != Ok("1") {
-            eprintln!("Skipping live_host_all_pass — set FASTENV_E2E_SMOKE=1 to run");
+            crate::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                "live_host_all_pass — set FASTENV_E2E_SMOKE=1 to run",
+            );
             return;
         }
         let env = DoctorEnv::default();

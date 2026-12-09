@@ -393,7 +393,10 @@ fn absent_ready() -> bool {
         && has(JOB_IMAGE)
         && !has(&format!("alpine@{ABSENT_ALPINE}"));
     if !ok {
-        eprintln!("skipping: no docker, no {JOB_IMAGE}, or alpine@{ABSENT_ALPINE} is on this host");
+        forge_test_skip::record(
+            env!("CARGO_CRATE_NAME"),
+            &format!("no docker, no {JOB_IMAGE}, or alpine@{ABSENT_ALPINE} is on this host"),
+        );
     }
     ok
 }

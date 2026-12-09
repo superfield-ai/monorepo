@@ -98,7 +98,10 @@ fn docker_ready() -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false);
     if !ok {
-        eprintln!("skipping: no docker, or no alpine:3, on this host");
+        forge_test_skip::record(
+            env!("CARGO_CRATE_NAME"),
+            "no docker, or no alpine:3, on this host",
+        );
         return false;
     }
     if forge_sandbox::backend::docker_api_child()
@@ -108,7 +111,10 @@ fn docker_ready() -> bool {
     {
         // Inside the docker_api lane the job's docker is the proxy, which
         // serves no `network connect`. Listed in ci/not-run-in-ci.tsv.
-        eprintln!("skipping: inside the docker_api lane, which cannot connect networks");
+        forge_test_skip::record(
+            env!("CARGO_CRATE_NAME"),
+            "inside the docker_api lane, which cannot connect networks",
+        );
         return false;
     }
     true
@@ -150,7 +156,10 @@ fn fake_proxy() -> Option<FakeProxy> {
     let listener = match TcpListener::bind((gw, 0)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("LOUD: skipping: cannot listen on the docker0 gateway {gw}: {e}");
+            forge_test_skip::record(
+                env!("CARGO_CRATE_NAME"),
+                &format!("cannot listen on the docker0 gateway {gw}: {e}"),
+            );
             return None;
         }
     };
@@ -188,7 +197,10 @@ fn run_setup(tag: &str) -> Option<(String, String, Cleanup)> {
         Ok(n) => n,
         Err(refused) => {
             // run_network_tests.rs proves the refusal on such a daemon.
-            eprintln!("LOUD: skipping: this daemon cannot isolate a run network: {refused}");
+            forge_test_skip::record(
+                env!("CARGO_CRATE_NAME"),
+                &format!("this daemon cannot isolate a run network: {refused}"),
+            );
             return None;
         }
     };

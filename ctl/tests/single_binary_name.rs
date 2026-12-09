@@ -30,12 +30,16 @@ fn repo_root() -> PathBuf {
 }
 
 fn git_metadata_available() -> bool {
-    std::process::Command::new("git")
+    let ok = std::process::Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(repo_root())
         .output()
         .map(|output| output.status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !ok {
+        forge_test_skip::skipping!("the repository root is not inside a git work tree");
+    }
+    ok
 }
 
 /// Word-boundary search: `needle` must not be glued to an identifier

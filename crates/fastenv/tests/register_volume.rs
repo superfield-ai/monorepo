@@ -952,9 +952,10 @@ fn the_shipped_serve_registers_and_unregisters_on_its_live_registry() {
         fastenv::wire_serve::OperatorConfig::parse(&std::fs::read_to_string(&cfg).unwrap())
             .unwrap();
     if fastenv::wire_serve::delegated_placement().is_err() {
-        eprintln!(
-            "not run: the_shipped_serve_registers_and_unregisters_on_its_live_registry: needs a \
-             cgroup v2 subtree delegated to this uid (user@UID.service), as `fastenv serve` does"
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "the_shipped_serve_registers_and_unregisters_on_its_live_registry: needs a \
+             cgroup v2 subtree delegated to this uid (user@UID.service), as `fastenv serve` does",
         );
         return;
     }

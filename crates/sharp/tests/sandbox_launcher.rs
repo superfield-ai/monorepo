@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "../../../ci/skip_log.rs"]
+mod skip_log;
 mod support;
 use support::{require_cargo, require_rust_analyzer};
 
@@ -41,7 +43,7 @@ fn launcher() -> PathBuf {
 /// True when the grant-host tests should run. Prints "not run" otherwise.
 fn grant_host(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {REASON}");
+        skip_log::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {REASON}"));
         return false;
     }
     let probe = Command::new(NS)

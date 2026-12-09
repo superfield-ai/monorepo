@@ -57,6 +57,18 @@ pub fn not_run(krate: &str, needs: &str) {
         || std::env::var(REQUIRE_ENV).as_deref() == Ok("1");
     assert!(!required, "{line}");
     let _ = writeln!(std::io::stderr(), "{line}");
+    // libtest counts this test as passed, so the line on stderr is not enough: a run that
+    // sets SKIP_LOG_ENV gets the test in its CI report as not run, with the third column
+    // `hand` (ci/skips.sh), because ci/not-run-in-ci.tsv declares it
+    // (`self-skipping-tests-declared-everywhere`).
+    if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
+        if let Err(e) = append_hand(Path::new(&log), &test_name(krate), needs) {
+            eprintln!(
+                "cannot record the not run in {}: {e}",
+                Path::new(&log).display()
+            );
+        }
+    }
 }
 
 fn not_run_line(test: &str, needs: &str) -> String {
@@ -76,9 +88,10 @@ macro_rules! skipping {
 /// What [`skipping!`] expands to: print the line, and append it to the file
 /// [`SKIP_LOG_ENV`] names, if any.
 pub fn record(krate: &str, reason: &str) {
-    eprintln!("skipping: {reason}");
+    let name = test_name(krate);
+    eprintln!("not run: {name}: {reason}");
     if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
-        if let Err(e) = append(Path::new(&log), &test_name(krate), reason) {
+        if let Err(e) = append(Path::new(&log), &name, reason) {
             eprintln!(
                 "cannot record the skip in {}: {e}",
                 Path::new(&log).display()
@@ -101,8 +114,21 @@ pub fn test_name(krate: &str) -> String {
 /// file opened for append, so lines from tests running in parallel never
 /// interleave.
 pub fn append(log: &Path, test: &str, reason: &str) -> std::io::Result<()> {
+    append_line(log, test, reason, None)
+}
+
+/// Append the line of a test that called [`not_run_without!`]: the reason is `needs <prerequisite>`
+/// and a third column, `hand`, tells `ci/skips.sh` that `ci/not-run-in-ci.tsv` declares it.
+pub fn append_hand(log: &Path, test: &str, needs: &str) -> std::io::Result<()> {
+    append_line(log, test, &format!("needs {needs}"), Some("hand"))
+}
+
+fn append_line(log: &Path, test: &str, reason: &str, kind: Option<&str>) -> std::io::Result<()> {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let line = format!("{}\t{}\n", clean(test), clean(reason));
+    let line = match kind {
+        Some(kind) => format!("{}\t{}\t{kind}\n", clean(test), clean(reason)),
+        None => format!("{}\t{}\n", clean(test), clean(reason)),
+    };
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -130,6 +156,7 @@ mod tests {
             .args(["--exact", "tests::a_not_run_fixture", "--ignored"])
             .env_remove(LANE_ENV)
             .env_remove(REQUIRE_ENV)
+            .env_remove(SKIP_LOG_ENV)
             .envs(env.iter().copied());
         command.output().unwrap()
     }
@@ -162,6 +189,19 @@ mod tests {
                 "{env:?}: {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_not_run_reaches_the_skip_log_as_a_hand_line() {
+        let log = std::env::temp_dir().join(format!("forge-test-hand-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let out = run_fixture(&[(SKIP_LOG_ENV, log.to_str().unwrap())]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "forge_test_skip::tests::a_not_run_fixture\tneeds a thing this fixture never has\thand\n"
+        );
+        let _ = std::fs::remove_file(&log);
     }
 
     #[test]

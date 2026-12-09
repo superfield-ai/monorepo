@@ -1147,9 +1147,12 @@ fn ns_rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Option<Rig
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_else(|e| e.to_string());
     if said != "ok" {
-        println!(
-            "not run: release-env at grant tier: {} probe said {said:?}",
-            path.display()
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "release-env at grant tier: {} probe said {said:?}",
+                path.display()
+            ),
         );
         return None;
     }
@@ -1165,10 +1168,13 @@ fn ns_rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Option<Rig
     std::fs::create_dir_all(&scratch).unwrap();
     let mut ns = fastenv::launcher::ns_hold::NsHold::observe(&path, job.clone(), scratch);
     if !ns.delivers_release_env() {
-        println!(
-            "not run: release-env at grant tier: {} does not list release-env ({:?})",
-            path.display(),
-            ns.features()
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "release-env at grant tier: {} does not list release-env ({:?})",
+                path.display(),
+                ns.features()
+            ),
         );
         return None;
     }

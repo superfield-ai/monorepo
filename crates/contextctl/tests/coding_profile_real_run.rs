@@ -1308,8 +1308,7 @@ mod live {
     }
 
     #[test]
-    #[ignore = "spends real model budget on a real harness: \
-                cargo test -p contextctl --test coding_profile_real_run -- --ignored --nocapture"]
+    #[ignore = "spends real model budget on a real harness: cargo test -p contextctl --test coding_profile_real_run -- --ignored --nocapture"]
     fn the_real_run_spends_the_model_budget_and_writes_the_captures() {
         // Both default outside the whole checkout, not merely outside this
         // crate: `CARGO_TARGET_TMPDIR` is `target/tmp` of this very working

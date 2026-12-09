@@ -10,6 +10,10 @@
 # log, and exit 1 naming every skip not declared in ci/skips.tsv. With
 # --json: a JSON array of {"test","reason"} for the CI report
 # (ci/write-test-report.py).
+# A third column `hand` marks a test that called `not_run_without!`: its row is in
+# ci/not-run-in-ci.tsv with `hand`, which ci/not-run-in-ci-selftest.sh checks, so
+# this gate prints and reports it and does not need a ci/skips.tsv row for it
+# (`self-skipping-tests-declared-everywhere`).
 # No log (the variable unset or the file absent): nothing skipped.
 #
 # The gate also reads the open flake audits beside ci/skips.tsv
@@ -42,7 +46,7 @@ sort -u "$log" | awk -F '\t' -v mode="$mode" -v declared="$declared" '
         if (mode == "--json") { out = out sep "{\"test\":\"" esc($1) "\",\"reason\":\"" esc($2) "\"}"; sep = "," }
         else {
             print "skipped: " $1 " (" $2 ")"
-            if (!($1 in ok)) { bad = bad "\n  " $1 " (" $2 ")"; n++ }
+            if ($3 != "hand" && !($1 in ok)) { bad = bad "\n  " $1 " (" $2 ")"; n++ }
         }
     }
     END {

@@ -20,7 +20,7 @@ fn a_skip_in_a_real_test_run_lands_in_the_log_by_name() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("skipping: no docker on this host"),
+        String::from_utf8_lossy(&out.stderr).contains("no docker on this host"),
         "{out:?}"
     );
     assert_eq!(
