@@ -8,21 +8,25 @@
 //! order. Then the `pg_rotation` brokers those services dialed. Every stop names an exact incarnation, and the
 //! report says by name whatever could not be proven stopped.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fastenv::backend::{Backend, DeploymentId, Lifecycle, Scope, ServiceId};
+use fastenv::backend::{
+    Backend, DeploymentId, IncarnationId, Lifecycle, Scope, ServiceId, SessionId,
+};
 use fastenv::journal::SystemClock;
+use fastenv::reservations::{ControllerIdentity, DurableRecord, Liveness, Replica};
 use melt_runtime::native::{Deployer, Options, State};
 use melt_runtime::scheduler_launcher::service_for;
 
 use super::{
-    backup_worker_left, connect, read_backup_worker_left, scale_config, stop_request, wire_configs,
-    write_backup_worker_left,
+    backup_worker_left, connect, read_backup_worker_left, scale_config, session_id, stop_request,
+    wire_configs, write_backup_worker_left,
 };
 use crate::deploy::{Report, Spec, Step};
 use crate::scheduler_wiring::{
@@ -96,6 +100,171 @@ fn wait_gone(spec: &Spec, name: &str, bound: Duration) -> Result<Option<fs::File
     }
 }
 
+/// Whether the process of one incarnation is gone from this host, whichever principal started it. The job token of
+/// `melt deploy stop` sees only its own principal's services, so an empty provider answer proves nothing about a
+/// replica the scheduler's principal started. This is the evidence that does not depend on a principal.
+pub(crate) trait ProcessProbe {
+    /// `Ok(true)` when no process of the incarnation exists. `Ok(false)` when one does. `Err` when the host cannot
+    /// say, which is never read as gone.
+    fn incarnation_gone(&self, incarnation: &str) -> Result<bool, String>;
+}
+
+/// The kernel's own answer: every process lists its cgroup in `<proc>/<pid>/cgroup`, and fastenv puts each
+/// incarnation's processes in a cgroup named `inc-<incarnation id>`. A process that exists is in it, so a scan that
+/// finds no member proves none runs. It is read for every pid, so a process of another user counts.
+pub(crate) struct ProcCgroups {
+    proc: std::path::PathBuf,
+}
+
+impl ProcCgroups {
+    pub(crate) fn host() -> ProcCgroups {
+        ProcCgroups {
+            proc: "/proc".into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(proc: &Path) -> ProcCgroups {
+        ProcCgroups {
+            proc: proc.to_owned(),
+        }
+    }
+
+    /// `hidepid` on the proc mount hides other users' processes, so an empty scan would prove nothing.
+    fn hides_processes(&self) -> Result<bool, String> {
+        let mounts = match fs::read_to_string(self.proc.join("self/mountinfo")) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot read the mount table: {e}")),
+        };
+        Ok(mounts.lines().any(|l| {
+            let mut f = l.split(' ');
+            let point = f.nth(4);
+            let hidden = |o: &str| {
+                o.split(',').any(|o| {
+                    matches!(
+                        o,
+                        "hidepid=1" | "hidepid=2" | "hidepid=noaccess" | "hidepid=invisible"
+                    )
+                })
+            };
+            point == Some("/proc") && l.split(' ').any(hidden)
+        }))
+    }
+}
+
+impl ProcessProbe for ProcCgroups {
+    fn incarnation_gone(&self, incarnation: &str) -> Result<bool, String> {
+        let name = format!("inc-{incarnation}");
+        if self.hides_processes()? {
+            return Err("this host hides other users' processes (hidepid on /proc)".into());
+        }
+        let entries = fs::read_dir(&self.proc)
+            .map_err(|e| format!("cannot list {}: {e}", self.proc.display()))?;
+        let mut seen = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot list {}: {e}", self.proc.display()))?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            match fs::read_to_string(entry.path().join("cgroup")) {
+                Ok(text) => {
+                    seen += 1;
+                    if text
+                        .lines()
+                        .any(|l| l.rsplit('/').next().is_some_and(|last| last == name))
+                    {
+                        return Ok(false);
+                    }
+                }
+                // It ended while the scan ran.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "cannot read the cgroup of process {}: {e}",
+                        entry.file_name().to_string_lossy()
+                    ))
+                }
+            }
+        }
+        if seen == 0 {
+            return Err(format!(
+                "no process is listed under {}",
+                self.proc.display()
+            ));
+        }
+        Ok(true)
+    }
+}
+
+/// The scheduler's durable record, with the incarnations this stop proved gone by the host's own evidence. The
+/// provider's answer still wins when it says the incarnation is live.
+struct ProvenGone {
+    inner: ProviderRecord,
+    gone: Mutex<BTreeSet<String>>,
+}
+
+impl DurableRecord for ProvenGone {
+    fn current_generation(
+        &self,
+        principal: &str,
+        scope: &Scope,
+    ) -> Option<fastenv::backend::Generation> {
+        self.inner.current_generation(principal, scope)
+    }
+    fn holds(&self, principal: &str, scope: &Scope, inc: &IncarnationId) -> bool {
+        self.inner.holds(principal, scope, inc)
+    }
+    fn liveness(&self, principal: &str, scope: &Scope, inc: &IncarnationId) -> Liveness {
+        match self.inner.liveness(principal, scope, inc) {
+            Liveness::Live => Liveness::Live,
+            other => {
+                let proven = self
+                    .gone
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(inc.as_str());
+                if proven {
+                    Liveness::Gone
+                } else {
+                    other
+                }
+            }
+        }
+    }
+}
+
+/// Release one replica's reservation under a lease of this stop's own. No scheduler runs (the caller holds its lock),
+/// so a lease a killed one left is ended first, and this stop's own is ended after.
+fn release_held(
+    authority: &fastenv::reservations::Reservations,
+    c: &crate::scheduler_wiring::WireConfig,
+    deployment: &DeploymentId,
+    replica: &Replica,
+) -> Result<(), String> {
+    let who = ControllerIdentity {
+        principal: c.principal.clone(),
+        deployment: deployment.clone(),
+        session: SessionId::parse(&session_id(&c.deployment, "stop-release"))
+            .map_err(|e| e.to_string())?,
+    };
+    let refused = |e: fastenv::reservations::ReservationError| format!("{e:?}");
+    authority
+        .expire_controller(&who.principal, deployment)
+        .map_err(refused)?;
+    let lease = authority.acquire_controller(&who).map_err(refused)?;
+    let released = authority
+        .release_replica(&who, lease.epoch, &replica.id)
+        .map(|_| ())
+        .map_err(refused);
+    let _ = authority.expire_controller(&who.principal, deployment);
+    released
+}
+
 /// What a stop has done so far, and what it could not prove stopped.
 #[derive(Default)]
 struct Outcome {
@@ -156,6 +325,7 @@ fn sweep_replicas(
     backend: &Arc<dyn Backend>,
     record: &Path,
     tier: &str,
+    probe: &dyn ProcessProbe,
     out: &mut Outcome,
 ) {
     let held_state = spec.services.iter().any(|w| {
@@ -192,14 +362,26 @@ fn sweep_replicas(
         let held = DeploymentId::parse(&c.deployment)
             .map_err(|e| e.to_string())
             .and_then(|d| {
-                let provider = Arc::new(ProviderRecord {
-                    backend: Arc::clone(backend),
-                    seen: Arc::clone(&seen),
+                let proven = Arc::new(ProvenGone {
+                    inner: ProviderRecord {
+                        backend: Arc::clone(backend),
+                        seen: Arc::clone(&seen),
+                    },
+                    gone: Mutex::new(BTreeSet::new()),
                 });
-                let authority = open_authority(c, provider, Arc::new(SystemClock))?;
-                Ok((authority.replicas_of(&c.principal, &d), d))
+                let authority = open_authority(
+                    c,
+                    Arc::clone(&proven) as Arc<dyn DurableRecord>,
+                    Arc::new(SystemClock),
+                )?;
+                Ok((
+                    authority.replicas_of(&c.principal, &d),
+                    d,
+                    authority,
+                    proven,
+                ))
             });
-        let (held, deployment) = match held {
+        let (held, deployment, authority, proven) = match held {
             Ok(h) => h,
             Err(e) => {
                 out.left.push(format!(
@@ -239,10 +421,56 @@ fn sweep_replicas(
                     continue;
                 }
             };
-            if views.is_empty() {
-                out.left.push(format!(
-                    "{id}: the scheduler's record holds it and this job token sees no service {name}, so it is not proven stopped. Run melt deploy scheduler <spec.yaml>, then melt deploy stop <spec.yaml> again"
-                ));
+            let ended = !views.is_empty()
+                && views.iter().all(|l| {
+                    matches!(
+                        l,
+                        Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                    )
+                });
+            if views.is_empty() || ended {
+                let not_proven = |why: String| {
+                    format!(
+                        "{id}: the scheduler's record holds it and this job token sees no service {name}, so it is not proven stopped{why}. Run melt deploy scheduler <spec.yaml>, then melt deploy stop <spec.yaml> again"
+                    )
+                };
+                let Some(inc) = replica.incarnation.as_ref() else {
+                    out.left.push(not_proven(String::new()));
+                    continue;
+                };
+                let proof = if ended {
+                    Ok(format!("the provider reports incarnation {inc} ended"))
+                } else {
+                    match probe.incarnation_gone(inc.as_str()) {
+                        Ok(true) => {
+                            proven
+                                .gone
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(inc.to_string());
+                            Ok(format!(
+                                "no process of incarnation {inc} exists on this host"
+                            ))
+                        }
+                        Ok(false) => Err(format!(
+                            " (a process of incarnation {inc} still runs on this host)"
+                        )),
+                        Err(e) => Err(format!(
+                            " (the host cannot say whether incarnation {inc} runs: {e})"
+                        )),
+                    }
+                };
+                match proof {
+                    Ok(why) => match release_held(&authority, c, &deployment, replica) {
+                        Ok(()) => out.lines.push(format!(
+                            "{id}: already gone, {why}. Its reservation is released. Its enrolled certificate is not touched by stop"
+                        )),
+                        Err(e) => out.left.push(format!(
+                            "{id}: already gone, {why}, but its reservation could not be released: {e}"
+                        )),
+                    },
+                    Err(why) => out.left.push(not_proven(why)),
+                }
                 continue;
             }
             let grace = crate::scheduler_wiring::launcher_stop_grace_secs(&c.scale);
@@ -329,6 +557,11 @@ fn drain_pause() {
 /// 1 when a process could not be proven stopped, with one `could not stop:` line for each. A `not checked:` line names
 /// what the token cannot see.
 pub fn stop(spec: &Spec) -> Result<Report, String> {
+    stop_with(spec, &ProcCgroups::host())
+}
+
+/// [`stop`] with the host's process evidence named, so a test can say which processes exist.
+pub(crate) fn stop_with(spec: &Spec, probe: &dyn ProcessProbe) -> Result<Report, String> {
     let deployment = spec
         .fastenv
         .as_ref()
@@ -379,7 +612,7 @@ pub fn stop(spec: &Spec) -> Result<Report, String> {
     let mut ended: Vec<String> = Vec::new();
     if let Some(backend) = &backend {
         if scheduler.is_some() {
-            sweep_replicas(spec, backend, &record, &tier, &mut out);
+            sweep_replicas(spec, backend, &record, &tier, probe, &mut out);
         }
         for (name, grace) in &names {
             match stop_name(backend.as_ref(), &record, &deployment, &tier, name, *grace) {
