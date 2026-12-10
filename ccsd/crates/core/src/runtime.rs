@@ -483,6 +483,11 @@ pub struct Config {
     /// Test-only: a reauthorization reports no phase times.
     #[cfg(test)]
     pub(crate) defeat_phase_stamps: bool,
+    /// Test-only: every grant of a reauthorization writes its `ProxyReauth`
+    /// record, as before ADR 0010's "What a journal record is for". The defeat
+    /// run of `proxy_reauth_record_tests`.
+    #[cfg(test)]
+    pub(crate) defeat_unchanged_reauth_record: bool,
     /// Test-only: let any peer act as the broker of a configured Postgres
     /// provider, so a non-broker UID gets a password. The defeat run of the
     /// broker process test (`tests/pg_broker_process.rs`) sets it. It exists
@@ -645,6 +650,8 @@ impl Config {
             fail_appends_after_start: false,
             #[cfg(test)]
             defeat_phase_stamps: false,
+            #[cfg(test)]
+            defeat_unchanged_reauth_record: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
             defeat_db_broker_uid: false,
             #[cfg(any(test, feature = "test-defeat-operator-admin"))]
