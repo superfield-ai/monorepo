@@ -340,7 +340,11 @@ impl Inner {
                 )
             })
             .and_then(|mut a| {
-                a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+                let window = match kind {
+                    GateKind::Postgres => self.cfg.db_window_secs,
+                    GateKind::Http => STREAM_REAUTH_SECS,
+                };
+                a.window_end = a.window_end.min(a.now + window);
                 // A grant of the same session, descriptor and policy epoch as
                 // the last record is unchanged: the window is extended in
                 // memory and nothing is journaled. A changed grant, a refusal
@@ -492,7 +496,7 @@ pub(super) struct Gate {
 
 impl Inner {
     /// The provider identity `broker_uid` is configured for, if it is a broker.
-    fn configured_broker(&self, broker_uid: u32, kind: GateKind) -> Option<String> {
+    pub(super) fn configured_broker(&self, broker_uid: u32, kind: GateKind) -> Option<String> {
         if let Some(p) = self.cfg.brokers.get(&broker_uid) {
             return Some(p.clone());
         }

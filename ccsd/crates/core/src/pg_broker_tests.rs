@@ -26,7 +26,7 @@ use crate::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
 use crate::latch::Scope;
 use crate::policy::tests::{policy, rule};
 use crate::policy::{Constraints, DeliveryMode, RuleKind};
-use crate::runtime::{Config, Evidence, SessionIds};
+use crate::runtime::{Config, Evidence, SessionIds, STREAM_REAUTH_SECS};
 
 const STORE: [u8; 16] = [9; 16];
 const RESPONDER: u32 = 1;
@@ -92,6 +92,11 @@ struct Env {
     dest: std::cell::RefCell<String>,
     /// The broker's upstream TLS. `None` is plaintext loopback.
     upstream_tls: std::cell::RefCell<Option<UpstreamTls>>,
+    /// The seconds a database grant lasts (core's `db_window_secs`). The
+    /// tests that predate the push keep the old 5 s window.
+    window_secs: std::cell::Cell<u64>,
+    /// Hide the push channel from the broker, as a broken one.
+    no_push: std::cell::Cell<bool>,
 }
 
 fn env() -> Env {
@@ -103,6 +108,24 @@ fn env() -> Env {
         http_kind: false,
         dest: std::cell::RefCell::new(String::new()),
         upstream_tls: std::cell::RefCell::new(None),
+        window_secs: std::cell::Cell::new(STREAM_REAUTH_SECS),
+        no_push: std::cell::Cell::new(false),
+    }
+}
+
+/// An authority whose push channel is broken: every call goes to the inner
+/// one, and the broker is given no channel.
+struct NoPush(Arc<dyn Authority>);
+
+impl Authority for NoPush {
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        self.0.connect(c)
+    }
+    fn reauthorize(&self, h: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
+        self.0.reauthorize(h)
+    }
+    fn end(&self, h: [u8; 32]) {
+        self.0.end(h)
     }
 }
 
@@ -141,6 +164,7 @@ impl Env {
         }
         c.clock = Arc::new(move || time.load(Ordering::SeqCst));
         c.defeat_db_authorization = self.defeat;
+        c.db_window_secs = self.window_secs.get();
         c
     }
 
@@ -250,6 +274,11 @@ impl Env {
                 observed_at: time.load(Ordering::SeqCst),
             }),
         });
+        let authority: Arc<dyn Authority> = if self.no_push.get() {
+            Arc::new(NoPush(authority))
+        } else {
+            authority
+        };
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -616,6 +645,188 @@ fn after_revoke_a_new_connection_is_refused_and_an_open_one_is_cut() {
         open.closed_within(Duration::from_secs(STREAM_REAUTH_SECS * 3)),
         "the open connection outlived the revoke"
     );
+}
+
+/// The grant's window and so the backstop poll, far longer than the push
+/// bound the tests assert.
+const LONG_BACKSTOP_SECS: u64 = 60;
+/// ADR 0013 step 5: an open connection outlives a revoke by about a second
+/// while the push works. The tests allow 2 s of scheduling slack.
+const PUSH_BOUND: Duration = Duration::from_secs(2);
+
+/// Opens a connection, then returns it with the broker and runtime.
+fn held_connection(e: &Env) -> (Running, Arc<Runtime>, [u8; 16], Client) {
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let b = e.broker(&rt, session);
+    let mut open = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    assert_eq!(open.query("select current_user").unwrap(), vec![ROLE]);
+    (b, rt, session, open)
+}
+
+/// The production path: core behind its daemon socket pushes the revoke to the
+/// broker process side ([`WireCore`]), with the backstop poll at 30 s.
+#[test]
+fn over_the_wire_a_revoke_is_pushed_and_cuts_long_before_the_backstop_poll() {
+    let h = hold(Load {
+        held: Duration::from_secs(1),
+        window_secs: LONG_BACKSTOP_SECS,
+        ..Load::default()
+    });
+    assert_eq!(h.dropped_at, None, "the held connection dropped on its own");
+    let cut = h.cut_after.expect("the revoke did not cut the connection");
+    println!("cut {cut:?} after the revoke over the wire");
+    assert!(cut < PUSH_BOUND, "cut {cut:?} after the revoke");
+}
+
+/// Defeat run, over the wire: with no push channel the connection survives
+/// the same revoke until the backstop poll.
+#[test]
+fn defeat_run_over_the_wire_without_the_push_the_backstop_cuts_it_much_later() {
+    let h = hold(Load {
+        held: Duration::from_secs(1),
+        window_secs: 8,
+        no_push: true,
+        ..Load::default()
+    });
+    let cut = h
+        .cut_after
+        .expect("the backstop did not cut the connection");
+    println!("cut {cut:?} after the revoke, backstop 8 s");
+    assert!(
+        cut > PUSH_BOUND,
+        "cut {cut:?} after the revoke, with no push"
+    );
+    assert!(
+        cut <= Duration::from_secs(8 + 1),
+        "past the backstop: {cut:?}"
+    );
+}
+
+#[test]
+fn a_revoke_cuts_an_open_connection_by_push_long_before_the_backstop_poll() {
+    let e = env();
+    e.window_secs.set(LONG_BACKSTOP_SECS);
+    let (_b, rt, session, mut open) = held_connection(&e);
+    // The backstop poll is 30 s away, thirty times the asserted bound.
+    assert!(LONG_BACKSTOP_SECS / 2 >= PUSH_BOUND.as_secs() * 10);
+    let revoked = Instant::now();
+    rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+    assert!(
+        open.closed_within(PUSH_BOUND),
+        "the open connection outlived the revoke by more than {PUSH_BOUND:?}"
+    );
+    println!("closed {:?} after the revoke", revoked.elapsed());
+    assert!(revoked.elapsed() < PUSH_BOUND);
+}
+
+#[test]
+fn the_workload_is_told_why_a_pushed_cut_closed_it() {
+    let e = env();
+    e.window_secs.set(LONG_BACKSTOP_SECS);
+    let (_b, rt, session, mut open) = held_connection(&e);
+    rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+    let begun = Instant::now();
+    let err = loop {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Err(err) = open.query("select 1") {
+            break err;
+        }
+        assert!(begun.elapsed() < PUSH_BOUND, "the connection stayed open");
+    };
+    assert!(err.contains("core revoked the connection"), "{err:?}");
+    // The end of the connection leaves the refusal record a failed
+    // reauthorization would have (ADR 0010).
+    let denied = crate::runtime::refusal_code(&crate::runtime::Refusal::Denied);
+    let begun = Instant::now();
+    loop {
+        let recorded = e
+            .audit()
+            .iter()
+            .any(|a| a.action == AuditAction::ProxyReauth as u8 && a.outcome == denied);
+        if recorded {
+            break;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "no refusal record for the pushed cut"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Defeat run: without the push channel the same revoke is not seen until
+/// the backstop poll, which is thirty seconds away.
+#[test]
+fn defeat_run_without_the_push_the_connection_survives_until_the_backstop() {
+    let e = env();
+    e.window_secs.set(LONG_BACKSTOP_SECS);
+    e.no_push.set(true);
+    let (_b, rt, session, mut open) = held_connection(&e);
+    rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+    assert!(
+        !open.closed_within(PUSH_BOUND + Duration::from_secs(2)),
+        "the connection closed with no push, before the backstop poll"
+    );
+    assert_eq!(open.query("select current_user").unwrap(), vec![ROLE]);
+}
+
+/// With the channel broken the backstop still cuts the connection, inside its
+/// own interval (the grant's window).
+#[test]
+fn with_the_push_channel_broken_the_backstop_cuts_within_its_interval() {
+    let e = env();
+    let backstop = 6;
+    e.window_secs.set(backstop);
+    e.no_push.set(true);
+    let (_b, rt, session, mut open) = held_connection(&e);
+    let revoked = Instant::now();
+    rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+    assert!(
+        open.closed_within(Duration::from_secs(backstop + 2)),
+        "the backstop poll did not cut the connection within its interval"
+    );
+    let after = revoked.elapsed();
+    println!("closed {after:?} after the revoke, backstop {backstop} s");
+    assert!(after <= Duration::from_secs(backstop + 1), "{after:?}");
+}
+
+#[test]
+fn a_session_that_ends_at_its_expiry_is_cut_by_push_too() {
+    let e = env();
+    e.window_secs.set(LONG_BACKSTOP_SECS);
+    let (_b, _rt, _session, mut open) = held_connection(&e);
+    e.time.fetch_add(61, Ordering::SeqCst);
+    assert!(
+        open.closed_within(PUSH_BOUND),
+        "an expired session's connection stayed open"
+    );
+}
+
+#[test]
+fn only_a_postgres_broker_may_ask_for_its_connections_to_cut() {
+    let e = env();
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    assert!(matches!(
+        rt.db_revoke_subscribe(BROKER + 1, session),
+        Err(crate::runtime::Refusal::Unauthorized)
+    ));
+    assert_eq!(
+        rt.db_connections_to_cut(BROKER + 1, session),
+        Err(crate::runtime::Refusal::Unauthorized)
+    );
+    // One broker UID and session holds a few channels, then is refused.
+    let held: Vec<_> = (0..crate::runtime::MAX_PUSH_CHANNELS)
+        .map(|_| rt.db_revoke_subscribe(BROKER, session).expect("a channel"))
+        .collect();
+    assert!(matches!(
+        rt.db_revoke_subscribe(BROKER, session),
+        Err(crate::runtime::Refusal::Unavailable)
+    ));
+    drop(held);
+    assert!(rt.db_revoke_subscribe(BROKER, session).is_ok());
+    assert_eq!(rt.db_connections_to_cut(BROKER, session), Ok(vec![]));
 }
 
 #[test]
@@ -1606,6 +1817,8 @@ struct Held {
     /// Whether the broker closed the held connection within three windows of
     /// a revoke. `None` when it had dropped before the revoke.
     closed_after_revoke: Option<bool>,
+    /// How long after the revoke the broker closed the held connection.
+    cut_after: Option<Duration>,
     /// Reauthorizations core refused as `StaleLiveness` before the revoke.
     stale_reauths: usize,
 }
@@ -1628,6 +1841,11 @@ struct Load {
     defeat_keep_alive: bool,
     /// Hold the state lock through each broker call's fsync, one per call.
     defeat_group_commit: bool,
+    /// The grant's window in seconds, and so the backstop poll. 0 keeps the
+    /// 5 s window of the runs that predate the push.
+    window_secs: u64,
+    /// The broker is given no push channel.
+    no_push: bool,
 }
 
 /// The production path end to end: core on the system clock behind the real
@@ -1662,6 +1880,12 @@ fn hold(l: Load) -> Held {
     cfg.brokers = [(me(), PROVIDER.to_string())].into_iter().collect();
     cfg.defeat_keep_alive_priority = defeat;
     cfg.defeat_group_commit = l.defeat_group_commit;
+    // The load test keeps the poll that predates the push.
+    cfg.db_window_secs = if l.window_secs == 0 {
+        STREAM_REAUTH_SECS
+    } else {
+        l.window_secs
+    };
     let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
     let mut r = rule(
         "app-db",
@@ -1746,16 +1970,18 @@ fn hold(l: Load) -> Held {
         let _g = broker_rt.enter();
         let mut bc = e.broker_cfg();
         bc.socket_dir = endpoint.path().to_path_buf();
-        let broker = PgBroker::bind(
-            bc,
-            Arc::new(WireCore {
-                socket,
-                session_id: session,
-                incarnation_id: incarnation,
-                timeout: Duration::from_secs(10),
-            }),
-        )
-        .unwrap();
+        let wire: Arc<dyn Authority> = Arc::new(WireCore {
+            socket,
+            session_id: session,
+            incarnation_id: incarnation,
+            timeout: Duration::from_secs(10),
+        });
+        let wire = if l.no_push {
+            Arc::new(NoPush(wire))
+        } else {
+            wire
+        };
+        let broker = PgBroker::bind(bc, wire).unwrap();
         let s = broker.socket_path();
         broker_rt.spawn(broker.run());
         s
@@ -1833,12 +2059,17 @@ fn hold(l: Load) -> Held {
         .iter()
         .filter(|a| a.action == AuditAction::ProxyReauth as u8 && a.outcome == stale)
         .count();
+    let revoked_at = Instant::now();
     let closed_after_revoke = if dropped_at.is_none() {
         rt.deny(RESPONDER, Scope::Session(session)).unwrap();
-        Some(held.closed_within(Duration::from_secs(STREAM_REAUTH_SECS * 3)))
+        let wait = (l.window_secs + 3).max(STREAM_REAUTH_SECS * 3);
+        Some(held.closed_within(Duration::from_secs(wait)))
     } else {
         None
     };
+    let cut_after = closed_after_revoke
+        .filter(|closed| *closed)
+        .map(|_| revoked_at.elapsed());
 
     stop.store(true, Ordering::SeqCst);
     rt.journal_append_delay().store(0, Ordering::SeqCst);
@@ -1855,6 +2086,7 @@ fn hold(l: Load) -> Held {
         new_opened,
         load_done: load_done.load(Ordering::SeqCst),
         closed_after_revoke,
+        cut_after,
         stale_reauths,
     }
 }
@@ -2308,21 +2540,22 @@ fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
 /// 3 s. Returns how long the query took.
 fn query_during_a_slow_reauthorization(defeat: bool) -> Result<Duration, String> {
     let e = env();
-    let (b, authority) =
-        scripted_broker(&e, &[Step::Slow(Duration::from_secs(3))], Some(30), |b| {
-            if defeat {
-                b.defeat_reauthorize_inline()
-            } else {
-                b
-            }
-        });
+    // The poll is half the window: 6 s in, with the 3 s call inside it.
+    e.window_secs.set(12);
+    let (b, authority) = scripted_broker(&e, &[Step::Slow(Duration::from_secs(3))], None, |b| {
+        if defeat {
+            b.defeat_reauthorize_inline()
+        } else {
+            b
+        }
+    });
     let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
     assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
-    // The first reauthorization starts 2.5 s in and takes 3 s.
+    // The first reauthorization starts 6 s in and takes 3 s.
     let begun = Instant::now();
     while authority.reauths.load(Ordering::SeqCst) == 0 {
         assert!(
-            begun.elapsed() < Duration::from_secs(10),
+            begun.elapsed() < Duration::from_secs(15),
             "no reauthorization"
         );
         std::thread::sleep(Duration::from_millis(20));

@@ -125,6 +125,10 @@ pub use custody::{
     PriorLatch, RestoreReport, RestoreRequest, SealMigrationReport, SealTarget,
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
+pub use db_ops::{
+    DbPushChannel, BACKSTOP_REAUTH_SECS, MAX_PUSH_CHANNELS, MAX_PUSH_CHANNELS_PER_UID,
+    REVOKE_PUSH_SWEEP_MS,
+};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
 pub use journal_compact::{
@@ -248,6 +252,11 @@ pub struct Config {
     /// ([`crate::pg_broker`]). Such a provider has no HTTP adapter, and an
     /// HTTP broker never authorizes for it.
     pub pg_providers: BTreeSet<String>,
+    /// How long a Postgres broker's grant lasts: the backstop interval of
+    /// ADR 0013 step 5 ([`BACKSTOP_REAUTH_SECS`]). Core pushes a revoke to the
+    /// broker, so this is only how long an open connection outlives a revoke
+    /// when that push does not arrive.
+    pub db_window_secs: u64,
     /// UIDs of monitor workers that may report source health (ADR 0006).
     pub monitors: BTreeSet<u32>,
     /// Sources that must be healthy for any proxy authorization (ADR 0006
@@ -540,6 +549,7 @@ impl Config {
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
             pg_providers: BTreeSet::new(),
+            db_window_secs: BACKSTOP_REAUTH_SECS,
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             rotation_providers: BTreeSet::new(),
@@ -1162,6 +1172,9 @@ pub struct Runtime {
     /// seal service's mark included, which is sent without the state lock: no
     /// second one starts before that mark is answered.
     seal_steps: Mutex<()>,
+    /// Open database revoke-push channels per broker UID and session
+    /// ([`Runtime::db_revoke_subscribe`]).
+    db_push_channels: Mutex<HashMap<(u32, [u8; 16]), usize>>,
 }
 
 /// The calls that keep access already granted alive (a reauthorization of an
@@ -1677,6 +1690,7 @@ impl Runtime {
         Ok(Runtime {
             history_cache: Mutex::new(None),
             seal_steps: Mutex::new(()),
+            db_push_channels: Mutex::new(HashMap::new()),
             mcp_peers: inner.cfg.mcp_peers.clone(),
             keep_alive: KeepAliveGate::new(&inner.cfg),
             durable: inner.journal.durability(),
@@ -1893,6 +1907,7 @@ impl Runtime {
             Runtime {
                 history_cache: Mutex::new(None),
                 seal_steps: Mutex::new(()),
+                db_push_channels: Mutex::new(HashMap::new()),
                 mcp_peers: inner.cfg.mcp_peers.clone(),
                 keep_alive: KeepAliveGate::new(&inner.cfg),
                 durable: inner.journal.durability(),

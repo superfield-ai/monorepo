@@ -88,6 +88,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ("restore", "admin"),
     ("reauthorize_db_connection", "delegate"),
     ("end_db_connection", "defense"),
+    // Names the connections core would cut and counts push channels: it only
+    // ends grants (ADR 0013 step 5), and releases no secret.
+    ("db_connections_to_cut", "defense"),
+    ("db_revoke_subscribe", "defense"),
     ("fence_view", "view"),
     ("fence_submit", "admin"),
     ("admit_incarnation", "admin"),
