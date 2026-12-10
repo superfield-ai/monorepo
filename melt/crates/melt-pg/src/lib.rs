@@ -22,7 +22,9 @@ use sha2::Sha256;
 pub use config::{CredentialMode, DbDefaults, CONFIG_KEYS};
 pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows, Transaction};
 pub use grants::{Grants, Rights};
-pub use pool::{Pool, PoolSetError, Pooled, Pools};
+pub use pool::{
+    Clock, Pool, PoolSetError, Pooled, Pools, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_LIFETIME,
+};
 pub use tls::{TlsConfig, TlsError};
 
 /// A SCRAM-SHA-256 verifier of `password`, in the form Postgres stores in `pg_authid.rolpassword`, with a fresh random

@@ -6,11 +6,28 @@ use crate::grants::Grants;
 use crate::tls::TlsConfig;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+/// How long a connection may sit idle before the pool closes it.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How old a connection may be before the pool closes it instead of reusing it.
+pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// The pool's source of "now". Tests supply their own so no test sleeps.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+struct Idle {
+    conn: Connection,
+    /// When the connection was opened.
+    born: Instant,
+    /// When it was last returned to the pool.
+    since: Instant,
+}
+
 struct State {
-    idle: VecDeque<Connection>,
+    idle: VecDeque<Idle>,
     /// Idle plus checked out. Never above `max`.
     open: usize,
 }
@@ -19,6 +36,12 @@ struct Shared {
     options: ConnectOptions,
     tls: Option<TlsConfig>,
     max: usize,
+    /// Close a connection idle this long. `None` keeps idle connections open.
+    idle_timeout: Option<Duration>,
+    /// Close a connection this old when it is returned or checked out. `None` never retires one for age.
+    max_lifetime: Option<Duration>,
+    clock: Clock,
+    reaper_started: AtomicBool,
     /// The rights the role holds, as the caller declares them. `Pools` compares them.
     grants: Grants,
     state: Mutex<State>,
@@ -30,6 +53,7 @@ pub struct Pool(Arc<Shared>);
 
 pub struct Pooled {
     conn: Option<Connection>,
+    born: Instant,
     pool: Arc<Shared>,
 }
 
@@ -55,6 +79,10 @@ impl Pool {
             options,
             tls,
             max,
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            max_lifetime: Some(DEFAULT_MAX_LIFETIME),
+            clock: Arc::new(Instant::now),
+            reaper_started: AtomicBool::new(false),
             grants,
             state: Mutex::new(State {
                 idle: VecDeque::new(),
@@ -62,6 +90,29 @@ impl Pool {
             }),
             freed: Condvar::new(),
         }))
+    }
+
+    fn tune(mut self, f: impl FnOnce(&mut Shared)) -> Pool {
+        f(Arc::get_mut(&mut self.0).expect("set pool timings before the pool is shared"));
+        self
+    }
+
+    /// Close a connection that has sat idle this long. The default is `DEFAULT_IDLE_TIMEOUT` (60 s). `None` keeps
+    /// idle connections open. Call it on a new pool, before any clone.
+    pub fn idle_timeout(self, d: Option<Duration>) -> Pool {
+        self.tune(|s| s.idle_timeout = d)
+    }
+
+    /// Close a connection this old when it is returned or checked out. The default is `DEFAULT_MAX_LIFETIME`
+    /// (30 min). `None` never retires one for age. Call it on a new pool, before any clone.
+    pub fn max_lifetime(self, d: Option<Duration>) -> Pool {
+        self.tune(|s| s.max_lifetime = d)
+    }
+
+    /// Replace the pool's clock. For tests that move time by hand.
+    #[doc(hidden)]
+    pub fn with_clock(self, clock: Clock) -> Pool {
+        self.tune(|s| s.clock = clock)
     }
 
     pub fn user(&self) -> &str {
@@ -81,18 +132,33 @@ impl Pool {
         let deadline = Instant::now().checked_add(wait);
         let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            while let Some(c) = st.idle.pop_front() {
-                if !c.is_broken() && !c.idle_peer_closed() {
-                    return Ok(Pooled {
-                        conn: Some(c),
-                        pool: self.0.clone(),
-                    });
+            let now = (self.0.clock)();
+            let mut retired = Vec::new();
+            let mut found = None;
+            while let Some(i) = st.idle.pop_front() {
+                if !self.0.expired(&i, now) && !i.conn.is_broken() && !i.conn.idle_peer_closed() {
+                    found = Some(i);
+                    break;
                 }
                 st.open -= 1;
+                retired.push(i);
+            }
+            if let Some(i) = found {
+                drop(st);
+                drop(retired);
+                return Ok(Pooled {
+                    conn: Some(i.conn),
+                    born: i.born,
+                    pool: self.0.clone(),
+                });
+            }
+            if !retired.is_empty() {
+                self.0.freed.notify_one();
             }
             if st.open < self.0.max {
                 st.open += 1;
                 drop(st);
+                drop(retired);
                 let opened = match &self.0.tls {
                     Some(tls) => Connection::connect_tls(&self.0.options, tls),
                     None => Connection::connect(&self.0.options),
@@ -100,6 +166,7 @@ impl Pool {
                 return match opened {
                     Ok(c) => Ok(Pooled {
                         conn: Some(c),
+                        born: (self.0.clock)(),
                         pool: self.0.clone(),
                     }),
                     Err(e) => {
@@ -110,6 +177,7 @@ impl Pool {
                     }
                 };
             }
+            drop(retired);
             if let Some(deadline) = deadline {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -138,9 +206,72 @@ impl Pool {
             .map_err(|e| PgError::Protocol(format!("pool checkout task failed: {e}")))?
     }
 
+    /// Close every idle connection that is past the idle timeout or the maximum lifetime. A checked-out connection is
+    /// never touched. A background thread calls this about twice per idle timeout, and a test may call it directly.
+    pub fn sweep(&self) {
+        self.0.sweep();
+    }
+
     /// Connections currently open, idle or in use.
     pub fn open(&self) -> usize {
         self.0.state.lock().unwrap_or_else(|p| p.into_inner()).open
+    }
+}
+
+impl Shared {
+    fn expired(&self, i: &Idle, now: Instant) -> bool {
+        let past = |since: Instant, limit: Option<Duration>| {
+            limit.is_some_and(|l| now.saturating_duration_since(since) >= l)
+        };
+        past(i.since, self.idle_timeout) || past(i.born, self.max_lifetime)
+    }
+
+    fn sweep(&self) {
+        let now = (self.clock)();
+        let mut retired = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut keep = VecDeque::with_capacity(st.idle.len());
+            while let Some(i) = st.idle.pop_front() {
+                if self.expired(&i, now) {
+                    retired.push(i);
+                } else {
+                    keep.push_back(i);
+                }
+            }
+            st.idle = keep;
+            st.open -= retired.len();
+            if !retired.is_empty() {
+                self.freed.notify_all();
+            }
+        }
+        // Closing a socket happens outside the lock.
+        drop(retired);
+    }
+}
+
+/// Close idle connections in the background. It holds the pool weakly and ends when the pool is gone.
+fn start_reaper(shared: &Arc<Shared>) {
+    let Some(idle) = shared.idle_timeout else {
+        return;
+    };
+    if shared.reaper_started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let every = (idle / 2).clamp(Duration::from_millis(10), Duration::from_secs(5));
+    let weak: Weak<Shared> = Arc::downgrade(shared);
+    let spawned = std::thread::Builder::new()
+        .name("melt-pg-pool-reaper".into())
+        .spawn(move || loop {
+            std::thread::sleep(every);
+            match weak.upgrade() {
+                Some(s) => s.sweep(),
+                None => return,
+            }
+        });
+    if spawned.is_err() {
+        // Checkout still retires an expired connection, so the pool stays correct without the thread.
+        shared.reaper_started.store(false, Ordering::Release);
     }
 }
 
@@ -163,13 +294,29 @@ impl Drop for Pooled {
             return;
         };
         let reusable = c.ready_for_reuse();
+        let now = (self.pool.clock)();
+        let aged = self
+            .pool
+            .max_lifetime
+            .is_some_and(|l| now.saturating_duration_since(self.born) >= l);
         let mut st = self.pool.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !reusable {
+        let mut closing = None;
+        if !reusable || aged {
             st.open -= 1;
+            closing = Some(c);
         } else {
-            st.idle.push_back(c);
+            st.idle.push_back(Idle {
+                conn: c,
+                born: self.born,
+                since: now,
+            });
         }
         self.pool.freed.notify_one();
+        drop(st);
+        drop(closing);
+        if reusable && !aged {
+            start_reaper(&self.pool);
+        }
     }
 }
 
