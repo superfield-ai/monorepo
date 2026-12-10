@@ -103,7 +103,7 @@
 //! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
 //! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
 //! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
-//! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
+//! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, journal fill percent, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
 //! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 221 are taken) | shipper or verifier → daemon, daemon → reader |
 //! | 213 | `AuditKeyRotate` (an administrator starts a new audit epoch under a new key while core runs, answered by `AuditEpochs`; ADR 0036) | administrator → daemon |
 //! | 214 | `SigningKeyCreate` (a durable code-signing key made inside core; array `[name, owner_uid, tier]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |

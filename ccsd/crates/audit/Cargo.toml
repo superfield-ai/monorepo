@@ -48,3 +48,5 @@ libc = "0.2"
 [dev-dependencies]
 ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper", "test-defeat-checkpoint-head", "test-defeat-checkpoint-auth", "test-skip-scan", "test-reset-heights", "test-sink-fsync-faults"] }
 zeroize = "1.9.0"
+tempfile = { workspace = true }
+ccsd-core = { path = "../core", features = ["test-journal-bounds"] }
