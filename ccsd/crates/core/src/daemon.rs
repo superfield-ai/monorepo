@@ -358,6 +358,67 @@ pub(crate) fn slow_reauth_line<T>(
     ))
 }
 
+/// Pushes the end of each open database connection of `broker_uid` and
+/// `session_id` that core would now refuse, on a connection the broker
+/// subscribed with (ADR 0013 step 5). Core's own state decides, every
+/// [`REVOKE_PUSH_SWEEP_MS`]: a revoke, a lease expiry, a session end and a
+/// denial all show there, and no call of the broker is waited for. Each
+/// connection is pushed once per subscription, so a broker that resubscribes
+/// is told again of every connection still open and refused. Returns when the
+/// broker closes the channel, writes to it, or a write fails. Nothing here
+/// changes core's state: the broker closes the connection and ends it.
+async fn push_db_revokes(
+    stream: &mut UnixStream,
+    config: &Config,
+    rt: &Arc<Runtime>,
+    broker_uid: u32,
+    session_id: [u8; 16],
+    log: &LogSink,
+) {
+    let mut sent: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    let mut tick =
+        tokio::time::interval(Duration::from_millis(crate::runtime::REVOKE_PUSH_SWEEP_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut unread = [0u8; 1];
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let cut = match off_worker(rt, move |rt| {
+                    rt.db_connections_to_cut(broker_uid, session_id)
+                })
+                .await
+                {
+                    Ok(cut) => cut,
+                    Err(r) => {
+                        log(format_args!("revoke push for uid {broker_uid} ended: {r:?}"));
+                        return;
+                    }
+                };
+                sent.retain(|h| cut.iter().any(|(c, _)| c == h));
+                for (hash, code) in cut {
+                    if !sent.insert(hash) {
+                        continue;
+                    }
+                    let frame = Frame {
+                        request_id: ZERO_REQUEST_ID,
+                        message: Message::DbConnectionRevoked {
+                            session_id,
+                            connection_hash: hash,
+                            code,
+                        },
+                    };
+                    if write_frame(stream, config, &frame).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            // The channel is one way. Anything the broker sends, or its end,
+            // closes it.
+            _ = stream.read(&mut unread) => return,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // one connection task takes the daemon's shared parts
 async fn serve_connection(
     mut stream: UnixStream,
@@ -1803,6 +1864,35 @@ async fn serve_connection(
                 .await;
                 Ok(Message::ControlOk)
             }
+            Message::SubscribeDbRevokes { session_id } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let broker_uid = peer.uid;
+                match off_worker(rt, move |rt| rt.db_revoke_subscribe(broker_uid)).await {
+                    Err(r) => Err(DaemonOutcomeError::Refusal(r)),
+                    Ok(()) => {
+                        let ack = Frame {
+                            request_id: frame.request_id,
+                            message: Message::ControlOk,
+                        };
+                        if write_frame(&mut stream, &config, &ack).await.is_err() {
+                            return;
+                        }
+                        // The connection is a push channel from here on.
+                        push_db_revokes(&mut stream, &config, rt, broker_uid, session_id, &log)
+                            .await;
+                        return;
+                    }
+                }
+            }
             Message::Pong(_)
             | Message::ActivationReceipt(_)
             | Message::ActivationReceiptEnv(_)
@@ -1849,6 +1939,7 @@ async fn serve_connection(
             | Message::AuditBatch { .. }
             | Message::AuditEpochs { .. }
             | Message::AuditStatus { .. }
+            | Message::DbConnectionRevoked { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {
                 log(format_args!(

@@ -125,6 +125,7 @@ pub use custody::{
     PriorLatch, RestoreReport, RestoreRequest, SealMigrationReport, SealTarget,
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
+pub use db_ops::{BACKSTOP_REAUTH_SECS, REVOKE_PUSH_SWEEP_MS};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
 pub use journal_compact::{
@@ -248,6 +249,11 @@ pub struct Config {
     /// ([`crate::pg_broker`]). Such a provider has no HTTP adapter, and an
     /// HTTP broker never authorizes for it.
     pub pg_providers: BTreeSet<String>,
+    /// How long a Postgres broker's grant lasts: the backstop interval of
+    /// ADR 0013 step 5 ([`BACKSTOP_REAUTH_SECS`]). Core pushes a revoke to the
+    /// broker, so this is only how long an open connection outlives a revoke
+    /// when that push does not arrive.
+    pub db_window_secs: u64,
     /// UIDs of monitor workers that may report source health (ADR 0006).
     pub monitors: BTreeSet<u32>,
     /// Sources that must be healthy for any proxy authorization (ADR 0006
@@ -535,6 +541,7 @@ impl Config {
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
             pg_providers: BTreeSet::new(),
+            db_window_secs: BACKSTOP_REAUTH_SECS,
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             rotation_providers: BTreeSet::new(),
