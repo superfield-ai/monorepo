@@ -332,6 +332,10 @@ melt dev check-clean --base "$HOME/tmp"
 
 Each exits 1 when it finds something or cannot check something. `melt dev scan` passes over processes older than the secrets whose environment Linux hides, and counts them in its last line. It prints no secret value. The other two print paths and never file contents. The rules and limits are in melt's `docs/design/deploy.md`, "Dev run checks".
 
+## Pools behind a CCSD broker
+
+An app behind a CCSD broker builds one pool for each database role it uses, such as one `app_rw` pool, and shares it across the app. It never builds a pool for each module or handler. Each broker serves one role of one database, so each extra pool adds open connections that CCSD authorizes and rechecks. A carbonext api that built about 18 pools held about 30 open idle connections after a busy spell, and a staging host's CCSD journal filled in about 6 hours because of it. `melt-pg` closes an idle connection after 60 seconds and any connection older than 30 minutes by default (`docs/design/pg.md`, "Pools and roles"), so set a smaller maximum for a pool that serves few requests.
+
 ## Limits
 
 - Each broker of this guide runs under `ccsd-ctl session keep`. The command renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). Nothing starts the command itself again. After a reboot, start `ccsd` and then each broker of steps 4 and 7, or run them all under your host's process supervisor. When CCSD stopped without closing its store, as on a power loss, it first needs `--responder` and a reconcile (ccsd ADR 0010), and grants nothing until then.

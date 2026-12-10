@@ -29,8 +29,11 @@
 //!    the connection's `BackendKeyData` under the workload that owns it, and
 //!    hands the workload the same process ID with a secret the broker mints,
 //! 6. sends the workload `AuthenticationOk` and relays bytes both ways,
-//!    reauthorizing with core every half [`STREAM_REAUTH_SECS`]. Bytes keep
-//!    moving while a reauthorization is in flight. A call core did not
+//!    reauthorizing with core every half of the grant's window
+//!    ([`crate::runtime::BACKSTOP_REAUTH_SECS`]), as a backstop: core pushes the
+//!    end of a revoked, expired or denied connection on a channel the broker
+//!    subscribes to ([`Authority::push_channel`]), and the relay closes it at
+//!    once. Bytes keep moving while a reauthorization is in flight. A call core did not
 //!    answer, or answered `StaleLiveness`, is tried again inside the current
 //!    authorization window. The broker closes both sides when the window
 //!    ends with no successful reauthorization, or at once on any other
@@ -70,6 +73,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -86,7 +90,6 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::runtime::{
     db_connect_hash, BrokerSecret, DbConnect, DbGrant, Liveness, ProxyAuthorization, Runtime,
-    STREAM_REAUTH_SECS,
 };
 
 /// Protocol 3.0 in a startup packet.
@@ -182,6 +185,90 @@ pub trait Authority: Send + Sync + 'static {
     fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined>;
     fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Declined>;
     fn end(&self, connection_hash: [u8; 32]);
+    /// Runs the push channel of ADR 0013 step 5: reports each connection core
+    /// says to close to `revoked` until `stop` is set or the channel breaks,
+    /// then returns. The broker calls it again after a pause, so a channel
+    /// that drops costs only the backstop poll. `false` means this authority
+    /// has no channel, and it is not asked again.
+    fn push_channel(&self, _revoked: &Revocations, _stop: &AtomicBool) -> bool {
+        false
+    }
+}
+
+/// What core's push channel tells the relays of one broker instance: a
+/// connection to close at once, by its hash. A relay registers its hash
+/// before asking core to authorize it, so a push that races the grant is
+/// kept for it.
+#[derive(Default)]
+pub struct Revocations {
+    open: Mutex<HashMap<[u8; 32], Arc<Revoked>>>,
+}
+
+/// One registered connection's mark: the refusal code core pushed, or none.
+#[derive(Default)]
+pub(crate) struct Revoked {
+    code: std::sync::atomic::AtomicU32,
+    wake: tokio::sync::Notify,
+}
+
+const NOT_REVOKED: u32 = u32::MAX;
+
+impl Revoked {
+    fn new() -> Revoked {
+        Revoked {
+            code: std::sync::atomic::AtomicU32::new(NOT_REVOKED),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// The code core pushed for this connection, if it did.
+    fn code(&self) -> Option<u16> {
+        match self.code.load(Ordering::Acquire) {
+            NOT_REVOKED => None,
+            c => Some(c as u16),
+        }
+    }
+}
+
+impl Revocations {
+    /// Core says close `hash`. A hash no relay holds is ignored.
+    pub fn revoke(&self, hash: [u8; 32], code: u16) {
+        let open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = open.get(&hash) {
+            r.code.store(u32::from(code), Ordering::Release);
+            r.wake.notify_one();
+        }
+    }
+
+    fn register(self: &Arc<Self>, hash: [u8; 32]) -> Registration {
+        let revoked = Arc::new(Revoked::new());
+        self.open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(hash, Arc::clone(&revoked));
+        Registration {
+            all: Arc::clone(self),
+            hash,
+            revoked,
+        }
+    }
+}
+
+/// A connection's place in [`Revocations`], removed on drop.
+pub(crate) struct Registration {
+    all: Arc<Revocations>,
+    hash: [u8; 32],
+    revoked: Arc<Revoked>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.all
+            .open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.hash);
+    }
 }
 
 /// A lifecycle observation for each call to core.
@@ -216,6 +303,21 @@ impl Authority for InProcessCore {
     fn end(&self, connection_hash: [u8; 32]) {
         self.rt
             .end_db_connection(self.broker_uid, self.session_id, connection_hash);
+    }
+
+    fn push_channel(&self, revoked: &Revocations, stop: &AtomicBool) -> bool {
+        // Core is in this process: the same sweep the daemon pushes from.
+        while !stop.load(Ordering::Acquire) {
+            match self
+                .rt
+                .db_connections_to_cut(self.broker_uid, self.session_id)
+            {
+                Ok(cut) => cut.into_iter().for_each(|(h, c)| revoked.revoke(h, c)),
+                Err(_) => return true,
+            }
+            std::thread::sleep(Duration::from_millis(crate::runtime::REVOKE_PUSH_SWEEP_MS));
+        }
+        true
     }
 }
 
@@ -370,6 +472,98 @@ impl Authority for WireCore {
             connection_hash,
         });
     }
+
+    fn push_channel(&self, revoked: &Revocations, stop: &AtomicBool) -> bool {
+        // Any failure ends this try. The broker asks again after a pause and
+        // the backstop reauthorization runs meanwhile.
+        let _ = self.listen(revoked, stop);
+        true
+    }
+}
+
+impl WireCore {
+    /// One subscription: connects, subscribes for this session, then reads
+    /// pushed frames until the channel ends or `stop` is set. Core's socket
+    /// is the only peer, and it names the broker by the kernel UID, so a
+    /// frame here is core's.
+    fn listen(&self, revoked: &Revocations, stop: &AtomicBool) -> Result<(), ()> {
+        use ccsd_protocol::Message;
+        use std::io::Write;
+        let mut s = std::os::unix::net::UnixStream::connect(&self.socket).map_err(|_| ())?;
+        s.set_write_timeout(Some(self.timeout)).map_err(|_| ())?;
+        s.set_read_timeout(Some(self.timeout)).map_err(|_| ())?;
+        let mut request_id = [0u8; 16];
+        getrandom::fill(&mut request_id).map_err(|_| ())?;
+        let subscribe = ccsd_protocol::Frame {
+            request_id,
+            message: Message::SubscribeDbRevokes {
+                session_id: self.session_id,
+            },
+        };
+        s.write_all(&subscribe.encode()).map_err(|_| ())?;
+        let ack = read_push_frame(&mut s, stop, true)?;
+        if ack.request_id != request_id || !matches!(ack.message, Message::ControlOk) {
+            return Err(());
+        }
+        // Wake often enough to see `stop`. A timeout between frames is not
+        // an error.
+        s.set_read_timeout(Some(PUSH_POLL)).map_err(|_| ())?;
+        loop {
+            let frame = read_push_frame(&mut s, stop, false)?;
+            match frame.message {
+                Message::DbConnectionRevoked {
+                    session_id,
+                    connection_hash,
+                    code,
+                } if session_id == self.session_id => revoked.revoke(connection_hash, code),
+                _ => return Err(()),
+            }
+        }
+    }
+}
+
+/// How often a waiting push channel looks at its stop flag.
+const PUSH_POLL: Duration = Duration::from_millis(500);
+/// How long the broker waits before it subscribes again.
+const PUSH_RESUBSCRIBE: Duration = Duration::from_millis(500);
+
+/// Reads one frame. Between frames a read timeout is a wait (unless
+/// `first`, where it is the reply's deadline); inside a frame the same
+/// timeout, repeated, ends the channel.
+fn read_push_frame(
+    s: &mut std::os::unix::net::UnixStream,
+    stop: &AtomicBool,
+    first: bool,
+) -> Result<ccsd_protocol::Frame, ()> {
+    use std::io::Read;
+    let mut prefix = [0u8; ccsd_protocol::LENGTH_PREFIX_LEN];
+    let mut have = 0;
+    while have < prefix.len() {
+        match s.read(&mut prefix[have..]) {
+            Ok(0) => return Err(()),
+            Ok(n) => have += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && !first =>
+            {
+                if stop.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                if have > 0 {
+                    // A frame began and stalled for a whole wait.
+                    return Err(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(()),
+        }
+    }
+    let len = ccsd_protocol::check_length(prefix).map_err(|_| ())?;
+    let mut payload = vec![0u8; len];
+    s.read_exact(&mut payload).map_err(|_| ())?;
+    ccsd_protocol::Frame::decode_payload(&payload).map_err(|_| ())
 }
 
 /// One broker instance: one provider identity, one session, one role.
@@ -822,6 +1016,8 @@ struct Shared {
     keys: Arc<CancelKeys>,
     instance: [u8; 16],
     log: BrokerLog,
+    /// What core's push channel closes.
+    revokes: Arc<Revocations>,
     /// Test-only defeat: forward a cancel for any live key, whoever asks.
     #[cfg(test)]
     defeat_cancel_owner: bool,
@@ -861,12 +1057,22 @@ impl Shared {
     }
 }
 
+/// Stops the push channel thread when the broker drops.
+struct PushStop(Arc<AtomicBool>);
+
+impl Drop for PushStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// A bound broker endpoint.
 pub struct PgBroker {
     listener: UnixListener,
     shared: Shared,
     /// Removes the socket file when the broker, or its running task, drops.
     _unlink: Unlink,
+    _push: PushStop,
 }
 
 impl PgBroker {
@@ -890,15 +1096,38 @@ impl PgBroker {
         // Any local UID may reach the socket. Core decides every connection
         // by the peer's kernel UID, and the directory is the workload's only.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+        let revokes = Arc::new(Revocations::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let (a, r, st) = (
+                Arc::clone(&authority),
+                Arc::clone(&revokes),
+                Arc::clone(&stop),
+            );
+            std::thread::Builder::new()
+                .name("ccsd-pg-broker-push".into())
+                .spawn(move || {
+                    // A channel that ends is opened again. Meanwhile the
+                    // backstop reauthorization of each relay still runs.
+                    while !st.load(Ordering::Acquire) {
+                        if !a.push_channel(&r, &st) {
+                            return;
+                        }
+                        std::thread::sleep(PUSH_RESUBSCRIBE);
+                    }
+                })?;
+        }
         Ok(PgBroker {
             listener,
             _unlink: Unlink(path),
+            _push: PushStop(stop),
             shared: Shared {
                 cfg,
                 authority,
                 keys: CancelKeys::new(),
                 instance,
                 log: Arc::new(log_to_stderr),
+                revokes,
                 #[cfg(test)]
                 defeat_cancel_owner: false,
                 #[cfg(test)]
@@ -980,6 +1209,7 @@ impl PgBroker {
             listener,
             shared,
             _unlink,
+            _push,
         } = self;
         let shared = Arc::new(shared);
         loop {
@@ -1480,7 +1710,8 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
             return;
         }
     };
-    let (hash, asked, decided) = match authorize(&shared, cred.uid(), deadline).await {
+    let (hash, registration, asked, decided) = match authorize(&shared, cred.uid(), deadline).await
+    {
         Some(v) => v,
         None => return,
     };
@@ -1563,6 +1794,7 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
         Relay {
             authority: Arc::clone(authority),
             hash,
+            revoked: Arc::clone(&registration.revoked),
             window,
             framing,
             log: Arc::clone(&shared.log),
@@ -1589,14 +1821,14 @@ async fn authorize(
     shared: &Arc<Shared>,
     uid: u32,
     deadline: Instant,
-) -> Option<([u8; 32], Instant, Result<DbGrant, Declined>)> {
+) -> Option<([u8; 32], Registration, Instant, Result<DbGrant, Declined>)> {
     let mut retries = 0;
     loop {
         let mut connection_id = [0u8; 16];
         getrandom::fill(&mut connection_id).ok()?;
         let s2 = Arc::clone(shared);
         let asked = Instant::now();
-        let (hash, decided) = tokio::task::spawn_blocking(move || {
+        let (hash, reg, decided) = tokio::task::spawn_blocking(move || {
             let c2 = &s2.cfg;
             let destination = c2.destination();
             let c = DbConnect {
@@ -1609,13 +1841,15 @@ async fn authorize(
                 connection_id,
             };
             let hash = db_connect_hash(&c);
-            (hash, s2.authority.connect(c))
+            // Before core can know the connection, so a push cannot miss it.
+            let reg = s2.revokes.register(hash);
+            (hash, reg, s2.authority.connect(c))
         })
         .await
         .ok()?;
         #[cfg(feature = "test-defeat-connect-retry")]
         if shared.defeat_connect_retry {
-            return Some((hash, asked, decided));
+            return Some((hash, reg, asked, decided));
         }
         match decided {
             Err(why)
@@ -1631,7 +1865,7 @@ async fn authorize(
                 ));
                 tokio::time::sleep(REAUTH_RETRY).await;
             }
-            decided => return Some((hash, asked, decided)),
+            decided => return Some((hash, reg, asked, decided)),
         }
     }
 }
@@ -1675,6 +1909,12 @@ impl Window {
             asked,
         }
     }
+}
+
+/// The backstop poll interval: half the grant's window, so a poll is asked
+/// and answered inside the window it renews.
+fn poll_every(w: &Window) -> Duration {
+    (w.ends - w.asked).div_f64(2.0).max(REAUTH_RETRY)
 }
 
 /// Whether a reauthorization that did not pass may be tried again inside the
@@ -1737,6 +1977,8 @@ impl Framing {
 struct Relay {
     authority: Arc<dyn Authority>,
     hash: [u8; 32],
+    /// Set by core's push channel: close this connection now.
+    revoked: Arc<Revoked>,
     window: Window,
     framing: Framing,
     log: BrokerLog,
@@ -1782,6 +2024,7 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
     let Relay {
         authority,
         hash,
+        revoked,
         mut window,
         mut framing,
         log,
@@ -1790,7 +2033,8 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
     } = r;
     #[cfg(test)]
     let transient = |d| transient(d) && !defeat.close_on_first_miss;
-    let every = Duration::from_millis(STREAM_REAUTH_SECS * 1000 / 2);
+    // The backstop poll: every half of the grant's window.
+    let mut every = poll_every(&window);
     let (mut client_read, mut client_write) = client.split();
     let (mut up_read, mut up_write) = tokio::io::split(up);
     // True while a chunk is being written to the workload, so a cut in the
@@ -1841,6 +2085,24 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
         loop {
             tokio::select! {
                 _ = &mut copy, if !paused => break None,
+                // Core pushed the end of this connection (ADR 0013 step 5):
+                // close now, whatever the window says and whatever a
+                // reauthorization in flight answers.
+                _ = revoked.wake.notified() => {
+                    let code = revoked.code().unwrap_or(0);
+                    log(format_args!(
+                        "held connection {} cut: core pushed its end (refusal {code}), {} ms since the last successful reauthorization",
+                        short(&hash),
+                        last_ok.elapsed().as_millis(),
+                    ));
+                    crate::bound_timing::record("broker-window", "pushed", window.asked.into_std(), false);
+                    break Some(Cut {
+                        sqlstate: "57P01",
+                        message: format!(
+                            "ccsd broker: access ended: core revoked the connection (refusal {code})"
+                        ),
+                    });
+                }
                 _ = &mut ends, if !paused => {
                     // No byte moves past the window's end. One call decides:
                     // the one in flight, or one asked now, as when this
@@ -1886,6 +2148,7 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
                             // How much of the window the next grant used.
                             crate::bound_timing::record("broker-window", "grant", window.asked.into_std(), true);
                             window = Window::of(&auth, asked);
+                            every = poll_every(&window);
                             ends.as_mut().reset(window.ends);
                             last_ok = Instant::now();
                             next_at = asked + every;

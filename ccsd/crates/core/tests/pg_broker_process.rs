@@ -178,6 +178,9 @@ fn core(configured_broker: u32, defeat: bool) -> Core {
         .into_iter()
         .collect();
     cfg.pg_providers = BTreeSet::from([PROVIDER.to_string()]);
+    // These tests time the 5 s window and its 2.5 s poll that predate the push
+    // (ADR 0013 step 5): the grant is the backstop interval by default.
+    cfg.db_window_secs = ccsd_core::runtime::STREAM_REAUTH_SECS;
     cfg.defeat_db_broker_uid = defeat;
     let rt = Runtime::bootstrap(cfg).unwrap();
 
@@ -542,6 +545,44 @@ fn connect_and_ask(socket: &Path) -> Result<Vec<String>, String> {
 
 // ---- tests ------------------------------------------------------------------
 
+/// ADR 0013 step 5, with the real `ccsd-pg-broker` process and core's daemon:
+/// a revoke reaches the broker by push, so an open connection closes well
+/// before the next backstop reauthorization. The grant here is 5 s and the
+/// poll 2.5 s after the connection opened, and the revoke comes right after
+/// it opened, so only the push can close it inside 1.5 s.
+#[test]
+fn a_revoke_reaches_the_broker_process_by_push_before_its_backstop_poll() {
+    let (_, broker_uid) = broker_launch();
+    let core = core(broker_uid, false);
+    let _broker = Broker::start(&core);
+    let mut c = Client::connect(&core.endpoint()).expect("connect through the broker");
+    assert_eq!(
+        c.query("select current_user").unwrap(),
+        vec![ROLE.to_string()]
+    );
+    let opened = Instant::now();
+    core.rt
+        .deny(ADMIN, Scope::Session(core.session))
+        .expect("deny the session");
+    let err = loop {
+        match c.query("select 1") {
+            Err(err) => break err,
+            Ok(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+        assert!(
+            opened.elapsed() < Duration::from_secs(8),
+            "the revoked connection stayed open"
+        );
+    };
+    let took = opened.elapsed();
+    println!("closed {took:?} after it opened, revoke right after: {err}");
+    assert!(
+        took < Duration::from_millis(2_000),
+        "closed {took:?} after the revoke: the backstop poll cut it, not the push"
+    );
+    assert!(err.contains("core revoked the connection"), "{err}");
+}
+
 #[test]
 fn the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket() {
     let (_, broker_uid) = broker_launch();
@@ -578,13 +619,19 @@ fn the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket(
     assert_ne!(connects[0].detail, [0; 32], "the descriptor hash is bound");
     let hash = connects[0].detail;
 
-    // Hold the connection past one reauthorization window: the broker
-    // reauthorizes over the wire, and the connection stays usable.
-    std::thread::sleep(Duration::from_millis(3_500));
+    // Hold the connection past a whole 5 s grant window. The broker cuts a
+    // connection at the end of its window unless core granted it again, so a
+    // query that still works proves the broker reauthorized over the wire.
+    // Core grants an unchanged grant again with no journal record (ADR 0010,
+    // "What a journal record is for"), so the journal holds none.
+    std::thread::sleep(Duration::from_millis(6_500));
     assert_eq!(c.query("select 1").unwrap(), vec!["1".to_string()]);
     let reauths = core.allowed(AuditAction::ProxyReauth);
-    assert!(!reauths.is_empty(), "the broker reauthorized over the wire");
-    assert!(reauths.iter().all(|r| r.principal_uid == broker_uid));
+    assert!(
+        reauths.is_empty(),
+        "an unchanged grant journaled {} reauthorization records",
+        reauths.len()
+    );
 
     // Closing the workload ends the connection in core: a later
     // reauthorization of the same hash is refused.

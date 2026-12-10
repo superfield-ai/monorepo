@@ -185,6 +185,16 @@ pub enum Action {
     /// a fixed domain and each cleared latch sequence, scope kind and scope
     /// ID; a refusal has zeros.
     IncidentBlockClear = 117,
+    /// The journal passed 75 percent of a bound (ADR 0024, "Journal compaction
+    /// and sizing"). One record per episode. Principal 0, outcome 0. `detail`
+    /// holds the journal's bytes (8 bytes big endian) and its records (8
+    /// bytes big endian), then zeros.
+    JournalNearBound = 118,
+    /// Core compacted its journal after the records up to the acknowledged
+    /// sequence were shipped and verified (ADR 0024). Principal 0, outcome 0.
+    /// `detail` holds the bytes and the records before (the first 16 bytes)
+    /// and after (the next 16 bytes) the switch, each 8 bytes big endian.
+    JournalCompacted = 119,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

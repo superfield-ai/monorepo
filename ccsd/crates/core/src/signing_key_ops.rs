@@ -61,6 +61,15 @@ pub(super) struct Summary {
 }
 
 impl Summary {
+    /// A summary of a removed record, from a compaction's saved state.
+    pub(super) fn from_parts(uid: u32, start: u64, epoch: u64) -> Summary {
+        Summary { uid, start, epoch }
+    }
+
+    pub(super) fn parts(&self) -> (u32, u64, u64) {
+        (self.uid, self.start, self.epoch)
+    }
+
     /// The summary `rec` is, if it is one.
     pub(super) fn of(rec: &AuditRecord) -> Option<Summary> {
         let summary = rec.action == AuditAction::ReleaseManifestSign as u8

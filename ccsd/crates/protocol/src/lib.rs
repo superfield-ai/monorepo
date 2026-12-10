@@ -81,6 +81,7 @@
 //! | 112     | `RotationReconcile` (orders the broker to `inspect` an unknown outcome; answered by `RotationJob`) | administrator → daemon |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
+//! | 184, 185 | `SubscribeDbRevokes` (answered by `ControlOk`, then the connection stays open), `DbConnectionRevoked` (pushed, never answered) | broker → daemon, daemon → broker |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
 //! | 66      | `ActivationReceipt` (carried to fastenv; the daemon's answer to type 67, never a request to it) | CCSD → runtime |
 //! | 67      | `WatcherSessionBind` (answered by `ActivationReceipt`) | client → daemon |
@@ -103,7 +104,7 @@
 //! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
 //! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
 //! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
-//! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
+//! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, journal fill percent, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
 //! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 221 are taken) | shipper or verifier → daemon, daemon → reader |
 //! | 213 | `AuditKeyRotate` (an administrator starts a new audit epoch under a new key while core runs, answered by `AuditEpochs`; ADR 0036) | administrator → daemon |
 //! | 214 | `SigningKeyCreate` (a durable code-signing key made inside core; array `[name, owner_uid, tier]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
@@ -154,7 +155,11 @@
 //! provider gets `RuntimeRefused` and no password. `ReauthorizeDbConnection`
 //! body is `[session_id, connection_hash, incarnation_id, observed_at]`.
 //! `EndDbConnection` body is `[session_id, connection_hash]`. The secret field
-//! is [`SecretBytes`].
+//! is [`SecretBytes`]. `SubscribeDbRevokes` (184, body `[session_id]`) turns the
+//! connection into a push channel (ADR 0013 step 5): core answers `ControlOk`,
+//! then writes a `DbConnectionRevoked` (185, body `[session_id,
+//! connection_hash, code]`, request ID all zero) for each open connection of
+//! that broker and session it would now refuse, and reads nothing more.
 //!
 //! The activation receipt, added 6 November 2026 (decided from canon: runtime
 //! chapter 7 says the receipt "is a new typed credential-protocol message, not
@@ -397,6 +402,8 @@ pub mod message_type {
     pub const DB_CONNECTION_AUTHORIZED: u64 = 62;
     pub const REAUTHORIZE_DB_CONNECTION: u64 = 63;
     pub const END_DB_CONNECTION: u64 = 64;
+    pub const SUBSCRIBE_DB_REVOKES: u64 = 184;
+    pub const DB_CONNECTION_REVOKED: u64 = 185;
     pub const OPERATOR_SESSION_BIND: u64 = 65;
     pub const ACTIVATION_RECEIPT: u64 = 66;
     pub const WATCHER_SESSION_BIND: u64 = 67;
@@ -504,7 +511,8 @@ pub mod message_type {
     pub const FENCE_STATUS: u64 = 177;
     pub const FENCE_SUBMIT: u64 = 178;
     // 180 to 183: seal migration, KEK rotation and the retired-seal erase
-    // (`seal_wire`). 179 and 184 to 189 stay free.
+    // (`seal_wire`). 179 and 186 to 189 stay free (184 and 185: the broker's
+    // revoke push, ADR 0013 step 5).
     pub const SEAL_RUN: u64 = 180;
     pub const SEAL_RESULT: u64 = 181;
     pub const SEAL_QUORUM_REQUEST: u64 = 182;
@@ -948,6 +956,19 @@ pub enum Message {
     EndDbConnection {
         session_id: [u8; 16],
         connection_hash: [u8; 32],
+    },
+    /// A Postgres broker asks core to push the end of its open connections
+    /// of one session on this connection (ADR 0013 step 5); answered by
+    /// `ControlOk`. The broker is the connection's kernel peer UID.
+    SubscribeDbRevokes {
+        session_id: [u8; 16],
+    },
+    /// Pushed by core on a subscribed connection: the broker must close this
+    /// open connection now. `code` is the refusal core would give.
+    DbConnectionRevoked {
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+        code: u16,
     },
     /// A provider broker asks core to reserve one mint (ADR 0002); answered by
     /// `ProviderMintIntent`. The broker is the connection's kernel peer UID.
@@ -1456,6 +1477,8 @@ impl Message {
             Self::TeamPending { .. } => message_type::TEAM_PENDING,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
+            Self::SubscribeDbRevokes { .. } => message_type::SUBSCRIBE_DB_REVOKES,
+            Self::DbConnectionRevoked { .. } => message_type::DB_CONNECTION_REVOKED,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
             Self::WatcherSessionBind { .. } => message_type::WATCHER_SESSION_BIND,
             Self::ActivationReceiptEnv(_) => message_type::ACTIVATION_RECEIPT_ENV,
@@ -2393,6 +2416,18 @@ impl Frame {
             } => Value::Array(vec![
                 Value::Bytes(session_id.to_vec()),
                 Value::Bytes(connection_hash.to_vec()),
+            ]),
+            Message::SubscribeDbRevokes { session_id } => {
+                Value::Array(vec![Value::Bytes(session_id.to_vec())])
+            }
+            Message::DbConnectionRevoked {
+                session_id,
+                connection_hash,
+                code,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(connection_hash.to_vec()),
+                Value::Integer((*code).into()),
             ]),
             Message::ActivationReceipt(r) => receipt_value(r),
             Message::ActivationReceiptEnv(e) => Value::Array(vec![
@@ -3488,6 +3523,22 @@ impl Frame {
                     connection_hash: fixed(hash_v)?,
                 }
             }
+            message_type::SUBSCRIBE_DB_REVOKES => {
+                let [sid_v] = array_n(body)?;
+                Message::SubscribeDbRevokes {
+                    session_id: fixed(sid_v)?,
+                }
+            }
+            message_type::DB_CONNECTION_REVOKED => {
+                let [sid_v, hash_v, code_v] = array_n(body)?;
+                Message::DbConnectionRevoked {
+                    session_id: fixed(sid_v)?,
+                    connection_hash: fixed(hash_v)?,
+                    code: as_u64(&code_v)
+                        .and_then(|c| u16::try_from(c).ok())
+                        .ok_or(DecodeError::Shape("code is not a u16"))?,
+                }
+            }
             message_type::ACTIVATION_RECEIPT => Message::ActivationReceipt(receipt_of(body)?),
             message_type::ACTIVATION_RECEIPT_ENV => {
                 let [rec_v, inc_v, nonce_v, ent_v] = array_n(body)?;
@@ -4553,9 +4604,17 @@ mod tests {
                 session_id: [1; 16],
                 connection_hash: [7; 32],
             },
+            Message::SubscribeDbRevokes {
+                session_id: [1; 16],
+            },
+            Message::DbConnectionRevoked {
+                session_id: [1; 16],
+                connection_hash: [7; 32],
+                code: 9,
+            },
         ];
         // Appended numbers: no existing type was renumbered.
-        let types = [61, 62, 63, 64];
+        let types = [61, 62, 63, 64, 184, 185];
         for (message, ty) in messages.into_iter().zip(types) {
             assert_eq!(message.message_type(), ty);
             assert!(!format!("{message:?}").contains("SYNTHETIC"));

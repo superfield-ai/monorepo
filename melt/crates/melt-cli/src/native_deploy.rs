@@ -1384,6 +1384,8 @@ thread_local! {
 mod stop;
 pub use stop::stop;
 pub(crate) use stop::{running, BACKUP_WORKER_LOCK, SCHEDULER_LOCK};
+#[cfg(test)]
+pub(crate) use stop::{stop_with, ProcCgroups, ProcessProbe};
 
 /// The scheduler wiring of every scaled service of a native spec. Every refusal is returned at once.
 pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
