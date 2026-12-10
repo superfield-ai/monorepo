@@ -125,7 +125,7 @@ pub use custody::{
     PriorLatch, RestoreReport, RestoreRequest, SealMigrationReport, SealTarget,
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
-pub use db_ops::{BACKSTOP_REAUTH_SECS, REVOKE_PUSH_SWEEP_MS};
+pub use db_ops::{DbPushChannel, BACKSTOP_REAUTH_SECS, MAX_PUSH_CHANNELS, REVOKE_PUSH_SWEEP_MS};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
 pub use journal_compact::{
@@ -1162,6 +1162,9 @@ pub struct Runtime {
     /// seal service's mark included, which is sent without the state lock: no
     /// second one starts before that mark is answered.
     seal_steps: Mutex<()>,
+    /// Open database revoke-push channels per broker UID and session
+    /// ([`Runtime::db_revoke_subscribe`]).
+    db_push_channels: Mutex<HashMap<(u32, [u8; 16]), usize>>,
 }
 
 /// The calls that keep access already granted alive (a reauthorization of an
@@ -1677,6 +1680,7 @@ impl Runtime {
         Ok(Runtime {
             history_cache: Mutex::new(None),
             seal_steps: Mutex::new(()),
+            db_push_channels: Mutex::new(HashMap::new()),
             mcp_peers: inner.cfg.mcp_peers.clone(),
             keep_alive: KeepAliveGate::new(&inner.cfg),
             durable: inner.journal.durability(),
@@ -1893,6 +1897,7 @@ impl Runtime {
             Runtime {
                 history_cache: Mutex::new(None),
                 seal_steps: Mutex::new(()),
+                db_push_channels: Mutex::new(HashMap::new()),
                 mcp_peers: inner.cfg.mcp_peers.clone(),
                 keep_alive: KeepAliveGate::new(&inner.cfg),
                 durable: inner.journal.durability(),

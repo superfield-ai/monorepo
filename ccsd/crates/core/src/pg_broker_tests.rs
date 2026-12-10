@@ -735,6 +735,24 @@ fn the_workload_is_told_why_a_pushed_cut_closed_it() {
         assert!(begun.elapsed() < PUSH_BOUND, "the connection stayed open");
     };
     assert!(err.contains("core revoked the connection"), "{err:?}");
+    // The end of the connection leaves the refusal record a failed
+    // reauthorization would have (ADR 0010).
+    let denied = crate::runtime::refusal_code(&crate::runtime::Refusal::Denied);
+    let begun = Instant::now();
+    loop {
+        let recorded = e
+            .audit()
+            .iter()
+            .any(|a| a.action == AuditAction::ProxyReauth as u8 && a.outcome == denied);
+        if recorded {
+            break;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "no refusal record for the pushed cut"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Defeat run: without the push channel the same revoke is not seen until
@@ -790,15 +808,24 @@ fn only_a_postgres_broker_may_ask_for_its_connections_to_cut() {
     let e = env();
     let rt = e.stocked(me(), &upstream().to_string());
     let session = e.bound(&rt, me());
-    assert_eq!(
-        rt.db_revoke_subscribe(BROKER + 1),
+    assert!(matches!(
+        rt.db_revoke_subscribe(BROKER + 1, session),
         Err(crate::runtime::Refusal::Unauthorized)
-    );
+    ));
     assert_eq!(
         rt.db_connections_to_cut(BROKER + 1, session),
         Err(crate::runtime::Refusal::Unauthorized)
     );
-    assert_eq!(rt.db_revoke_subscribe(BROKER), Ok(()));
+    // One broker UID and session holds a few channels, then is refused.
+    let held: Vec<_> = (0..crate::runtime::MAX_PUSH_CHANNELS)
+        .map(|_| rt.db_revoke_subscribe(BROKER, session).expect("a channel"))
+        .collect();
+    assert!(matches!(
+        rt.db_revoke_subscribe(BROKER, session),
+        Err(crate::runtime::Refusal::Unavailable)
+    ));
+    drop(held);
+    assert!(rt.db_revoke_subscribe(BROKER, session).is_ok());
     assert_eq!(rt.db_connections_to_cut(BROKER, session), Ok(vec![]));
 }
 

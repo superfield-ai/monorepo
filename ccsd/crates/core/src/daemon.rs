@@ -1876,9 +1876,14 @@ async fn serve_connection(
                     return;
                 };
                 let broker_uid = peer.uid;
-                match off_worker(rt, move |rt| rt.db_revoke_subscribe(broker_uid)).await {
+                let subscribing = Arc::clone(rt);
+                let subscribed = off_worker(rt, move |_| {
+                    subscribing.db_revoke_subscribe(broker_uid, session_id)
+                })
+                .await;
+                match subscribed {
                     Err(r) => Err(DaemonOutcomeError::Refusal(r)),
-                    Ok(()) => {
+                    Ok(_channel) => {
                         let ack = Frame {
                             request_id: frame.request_id,
                             message: Message::ControlOk,

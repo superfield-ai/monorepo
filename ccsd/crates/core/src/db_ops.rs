@@ -322,37 +322,93 @@ impl Runtime {
     }
 }
 
+/// The most push channels one broker UID may hold for one session at once.
+/// A broker that resubscribes while core has not yet seen its old channel
+/// close needs a second, so the cap is small and not one.
+pub const MAX_PUSH_CHANNELS: usize = 4;
+
+/// One push channel's place in core's count, released on drop.
+pub struct DbPushChannel {
+    rt: Arc<Runtime>,
+    key: (u32, [u8; 16]),
+}
+
+impl Drop for DbPushChannel {
+    fn drop(&mut self) {
+        let mut n = self
+            .rt
+            .db_push_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = n.get_mut(&self.key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                n.remove(&self.key);
+            }
+        }
+    }
+}
+
 impl Runtime {
     /// Whether `broker_uid` may subscribe to the pushed end of its database
     /// connections of `session_id`: a configured broker UID of a Postgres
-    /// provider, and nobody else (ADR 0013 step 5).
-    pub fn db_revoke_subscribe(&self, broker_uid: u32) -> Result<(), Refusal> {
-        let g = self.lock_state()?;
-        g.pg_broker_provider(broker_uid).map(|_| ())
+    /// provider, and nobody else (ADR 0013 step 5). At most
+    /// [`MAX_PUSH_CHANNELS`] are open for one UID and session. The channel
+    /// counts until the returned value drops.
+    pub fn db_revoke_subscribe(
+        self: &Arc<Self>,
+        broker_uid: u32,
+        session_id: [u8; 16],
+    ) -> Result<DbPushChannel, Refusal> {
+        self.lock_state()?.pg_broker_provider(broker_uid)?;
+        let key = (broker_uid, session_id);
+        let mut n = self
+            .db_push_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let held = n.entry(key).or_insert(0);
+        if *held >= MAX_PUSH_CHANNELS {
+            return Err(Refusal::Unavailable);
+        }
+        *held += 1;
+        Ok(DbPushChannel {
+            rt: Arc::clone(self),
+            key,
+        })
     }
 
     /// The open database connections of `broker_uid` and `session_id` that
-    /// core would refuse now, with the refusal code each would get. Changes
-    /// nothing and writes no record: the broker closes each connection and
-    /// ends it with [`Runtime::end_db_connection`], and a connection whose
-    /// push was lost is cut by its own reauthorization (the backstop).
+    /// core would refuse now, with the refusal code each would get. Writes no
+    /// record and changes no grant. Each connection returned is marked as
+    /// failed in memory, so the broker's `EndDbConnection` leaves the refusal
+    /// record that a failed reauthorization would have (ADR 0010). The broker
+    /// closes the connection, and one whose push was lost is cut by its own
+    /// reauthorization (the backstop).
     pub fn db_connections_to_cut(
         &self,
         broker_uid: u32,
         session_id: [u8; 16],
     ) -> Result<Vec<([u8; 32], u16)>, Refusal> {
-        let g = self.lock_state()?;
+        let mut g = self.lock_state()?;
         g.pg_broker_provider(broker_uid)?;
-        let mut cut: Vec<([u8; 32], u16)> = g
-            .proxy_uses
-            .iter()
-            .filter(|((sid, _), u)| {
-                *sid == session_id && u.broker_uid == broker_uid && u.kind == GateKind::Postgres
-            })
-            .filter_map(|((_, hash), u)| g.db_use_refusal(session_id, u).map(|r| (*hash, r.code())))
-            .collect();
-        cut.sort_unstable();
-        Ok(cut)
+        let mut cut = Vec::new();
+        for ((sid, hash), u) in &g.proxy_uses {
+            if *sid != session_id || u.broker_uid != broker_uid || u.kind != GateKind::Postgres {
+                continue;
+            }
+            if let Some(r) = g.db_use_refusal(session_id, u) {
+                cut.push((*hash, r));
+            }
+        }
+        cut.sort_unstable_by_key(|(h, _)| *h);
+        let mut out = Vec::with_capacity(cut.len());
+        for (hash, why) in cut {
+            out.push((hash, why.code()));
+            if let Some(u) = g.proxy_uses.get_mut(&(session_id, hash)) {
+                u.failed.get_or_insert(why);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -366,12 +422,18 @@ impl Inner {
     }
 
     /// The refusal a reauthorization of this open connection would get now,
-    /// from state alone: the same session, denial, expiry, epoch and secret
-    /// checks as [`Inner::proxy_gate`], with no journal record and no change.
-    /// `None` while the connection stays authorized. Liveness is the broker's
-    /// own observation and is not judged here.
+    /// from state alone: the session, denial, expiry, epoch, source freeze
+    /// and secret checks of [`Inner::proxy_gate`], with no journal record and
+    /// no change. `None` while the connection stays authorized. Left to the
+    /// backstop poll: the broker's liveness (its own observation), a
+    /// source's health pause (it lifts by itself, so one pause between two
+    /// polls would cut what the poll never saw), and the audit receipt
+    /// deadline (its gate counts time and changes state).
     fn db_use_refusal(&self, session_id: [u8; 16], u: &ProxyUse) -> Option<Refusal> {
         if let Err(r) = self.require_normal() {
+            return Some(r);
+        }
+        if let Err(r) = self.vault_ready() {
             return Some(r);
         }
         let Some(s) = self.sessions.get(&session_id) else {
@@ -396,14 +458,25 @@ impl Inner {
         if s.status != Status::Bound {
             return Some(Refusal::Replay);
         }
-        let secret_held = self
+        if let Err(Refusal::SourceFrozen) = self.source_gate(now) {
+            return Some(Refusal::SourceFrozen);
+        }
+        let provider = self.configured_broker(u.broker_uid, GateKind::Postgres)?;
+        let held = self
             .vault
             .as_ref()
             .and_then(|v| v.latest_active(&u.path))
-            .is_some_and(|e| e.owner_uid == owner);
-        if !secret_held {
-            return Some(Refusal::Vault(VaultFault::NoSuchSecret));
+            .filter(|e| e.owner_uid == owner);
+        match held {
+            None => Some(Refusal::Vault(VaultFault::NoSuchSecret)),
+            Some(e)
+                if e.provider == STATIC_RELEASE_PROVIDER
+                    || e.provider == PASSWORD_HASH_PROVIDER =>
+            {
+                Some(Refusal::Vault(VaultFault::NoSuchSecret))
+            }
+            Some(e) if e.provider != provider => Some(Refusal::Unauthorized),
+            Some(_) => None,
         }
-        None
     }
 }
