@@ -326,6 +326,8 @@ impl Runtime {
 /// A broker that resubscribes while core has not yet seen its old channel
 /// close needs a second, so the cap is small and not one.
 pub const MAX_PUSH_CHANNELS: usize = 4;
+/// The most push channels one broker UID holds across all sessions.
+pub const MAX_PUSH_CHANNELS_PER_UID: usize = 16;
 
 /// One push channel's place in core's count, released on drop.
 pub struct DbPushChannel {
@@ -360,12 +362,27 @@ impl Runtime {
         broker_uid: u32,
         session_id: [u8; 16],
     ) -> Result<DbPushChannel, Refusal> {
-        self.lock_state()?.pg_broker_provider(broker_uid)?;
+        {
+            let g = self.lock_state()?;
+            g.pg_broker_provider(broker_uid)?;
+            // A session core does not know has no connection to push.
+            if !g.sessions.contains_key(&session_id) {
+                return Err(Refusal::UnknownSession);
+            }
+        }
         let key = (broker_uid, session_id);
         let mut n = self
             .db_push_channels
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let of_uid: usize = n
+            .iter()
+            .filter(|((uid, _), _)| *uid == broker_uid)
+            .map(|(_, c)| *c)
+            .sum();
+        if of_uid >= MAX_PUSH_CHANNELS_PER_UID {
+            return Err(Refusal::Unavailable);
+        }
         let held = n.entry(key).or_insert(0);
         if *held >= MAX_PUSH_CHANNELS {
             return Err(Refusal::Unavailable);

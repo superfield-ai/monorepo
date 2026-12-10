@@ -125,7 +125,10 @@ pub use custody::{
     PriorLatch, RestoreReport, RestoreRequest, SealMigrationReport, SealTarget,
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
-pub use db_ops::{DbPushChannel, BACKSTOP_REAUTH_SECS, MAX_PUSH_CHANNELS, REVOKE_PUSH_SWEEP_MS};
+pub use db_ops::{
+    DbPushChannel, BACKSTOP_REAUTH_SECS, MAX_PUSH_CHANNELS, MAX_PUSH_CHANNELS_PER_UID,
+    REVOKE_PUSH_SWEEP_MS,
+};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
 pub use journal_compact::{
