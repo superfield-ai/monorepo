@@ -67,7 +67,10 @@ fn start(volumes: Option<PathBuf>) -> Option<NativeHarness> {
     match NativeHarness::start(&opts) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native volumes: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native volumes: {e}"),
+            );
             None
         }
     }

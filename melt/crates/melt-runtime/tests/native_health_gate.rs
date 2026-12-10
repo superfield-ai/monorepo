@@ -67,7 +67,10 @@ fn start() -> Option<NativeHarness> {
 /// The harness with an ingress and a health endpoint, optionally with a server protection turned off.
 fn start_with(defeat: Option<fastenv::wire_server::Defeat>) -> Option<NativeHarness> {
     if !Path::new("/usr/bin/python3").exists() {
-        println!("not run: native health gate: the job server needs /usr/bin/python3 on the host");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "native health gate: the job server needs /usr/bin/python3 on the host",
+        );
         return None;
     }
     let opts = NativeOptions {
@@ -101,7 +104,10 @@ fn start_with(defeat: Option<fastenv::wire_server::Defeat>) -> Option<NativeHarn
     match NativeHarness::start_integrated(&opts, with) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native health gate: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native health gate: {e}"),
+            );
             None
         }
     }
@@ -217,9 +223,12 @@ fn reuses_probe_pairs(h: &NativeHarness) -> bool {
             .any(|f| f == "relay-probe-reuse")
     });
     if !listed {
-        println!(
-            "not run: native health gate slow start: the launcher {} does not list relay-probe-reuse",
-            h.server().launcher().display()
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "native health gate slow start: the launcher {} does not list relay-probe-reuse",
+                h.server().launcher().display()
+            ),
         );
     }
     listed

@@ -667,7 +667,10 @@ mod tests {
             let state_tmp = tempfile::TempDir::new().unwrap();
             let rootfs = std::path::PathBuf::from("/tmp/fastenv-test-rootfs");
             if !rootfs.exists() {
-                eprintln!("SKIP: /tmp/fastenv-test-rootfs not found");
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    "/tmp/fastenv-test-rootfs not found",
+                );
                 return;
             }
             // Workload: `sh -c 'exit 7'` — exit code 7 must propagate through
@@ -736,7 +739,10 @@ mod tests {
             let state_tmp = tempfile::TempDir::new().unwrap();
             let rootfs = std::path::PathBuf::from("/tmp/fastenv-test-rootfs");
             if !rootfs.exists() {
-                eprintln!("SKIP: /tmp/fastenv-test-rootfs not found");
+                crate::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    "/tmp/fastenv-test-rootfs not found",
+                );
                 return;
             }
             // Write minimal OCI config.json

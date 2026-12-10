@@ -296,6 +296,8 @@ const USAGE: &str = "usage:
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
   ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH
+  ccsd-ctl journal compact --store DIR
+      (offline: the store must be stopped; keeps the vault, roster and policy; keeps the old journal as journal.log.old)
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
@@ -1517,6 +1519,26 @@ fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
     }
 }
 
+/// `journal compact --store DIR` (ADR 0024, "Journal compaction and sizing"):
+/// the operator's way back from a full journal. Offline: the store must be
+/// stopped. The vault, roster, policy and first-admin hash stay.
+fn journal_command(args: Vec<String>) -> Result<(), Failure> {
+    let usage = || Failure::Usage("journal compact --store DIR".into());
+    let [verb, flag, dir] = <[String; 3]>::try_from(args).map_err(|_| usage())?;
+    if verb != "compact" || flag != "--store" {
+        return Err(usage());
+    }
+    let r = ccsd_core::runtime::compact_store(Path::new(&dir)).map_err(Failure::Core)?;
+    println!(
+        "journal compacted from {} to {} bytes. The old journal is {}: ship its audit records to the \
+         sink, then remove it",
+        r.old_bytes,
+        r.new_bytes,
+        r.old_journal.display()
+    );
+    Ok(())
+}
+
 fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut it = args.into_iter().peekable();
     let mut socket: Option<PathBuf> = None;
@@ -1555,6 +1577,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             Err(ccsd_core::restore_cli::Failure::Usage(m)) => Err(Failure::Usage(m)),
             Err(ccsd_core::restore_cli::Failure::Refused(m)) => Err(Failure::Core(m)),
         };
+    }
+    if it.peek().map(String::as_str) == Some("journal") {
+        it.next();
+        return journal_command(it.collect());
     }
     if matches!(
         it.peek().map(String::as_str),

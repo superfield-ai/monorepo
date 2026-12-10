@@ -286,7 +286,7 @@ secrets:
 Set CCSD up before the scheduler starts:
 
 - The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
-- A CCSD administrator stores the value for that UID with `ccsd-ctl secret store --path SECRET_PATH --owner-uid UID`, which reads it from standard input or a prompt.
+- A CCSD administrator stores the value for that UID with `ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock secret store --path SECRET_PATH --owner-uid UID`, which reads it from standard input or a prompt.
 - The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
 - CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
 
@@ -331,6 +331,10 @@ melt dev check-clean --base "$HOME/tmp"
 - `melt dev check-clean` names each runtime root, process, cgroup and socket of a dev run that is left.
 
 Each exits 1 when it finds something or cannot check something. `melt dev scan` passes over processes older than the secrets whose environment Linux hides, and counts them in its last line. It prints no secret value. The other two print paths and never file contents. The rules and limits are in melt's `docs/design/deploy.md`, "Dev run checks".
+
+## Pools behind a CCSD broker
+
+An app behind a CCSD broker builds one pool for each database role it uses, such as one `app_rw` pool, and shares it across the app. It never builds a pool for each module or handler. Each broker serves one role of one database, so each extra pool adds open connections that CCSD authorizes and rechecks. A carbonext api that built about 18 pools held about 30 open idle connections after a busy spell, and a staging host's CCSD journal filled in about 6 hours because of it. `melt-pg` closes an idle connection after 60 seconds and any connection older than 30 minutes by default (`docs/design/pg.md`, "Pools and roles"), so set a smaller maximum for a pool that serves few requests.
 
 ## Limits
 

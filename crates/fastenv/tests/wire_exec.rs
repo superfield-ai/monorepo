@@ -771,7 +771,7 @@ fn native(what: &str) -> Option<NativeHarness> {
     match NativeHarness::start_with_faults(&opts) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: {what}: {e}");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{what}: {e}"));
             None
         }
     }

@@ -152,6 +152,10 @@ fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
     // SAFETY: geteuid takes no arguments.
     if unsafe { libc::geteuid() } == 0 {
         // Root takes the first tier, which the launcher tests cover. The order itself is a unit test.
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "this process is root, which takes the first tier; the launcher tests cover that",
+        );
         return;
     }
     let cache = scratch("probe").join("cache");
@@ -1342,7 +1346,10 @@ fn a_busy_workload_under_a_limit_reports_its_usage_on_the_stop_span_and_as_metri
     host.rt().deploy(&s).unwrap();
     if host.rt().status("hello").unwrap().cgroup.is_none() {
         // The host delegates no cgroup to this user, so there is no usage to read.
-        eprintln!("no delegated cgroup: usage cannot be read on this host");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "no delegated cgroup: usage cannot be read on this host",
+        );
         return;
     }
     host.get("hello", port, "/burn/400");

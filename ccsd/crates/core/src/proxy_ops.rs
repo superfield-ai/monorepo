@@ -97,6 +97,11 @@ pub(crate) struct ProxyUse {
     /// A reauthorization failed with no record and the request was kept for a
     /// retry. Its end owes that record.
     pub(super) failed: Option<Refusal>,
+    /// The policy epoch of the last grant that was journaled for this request
+    /// (its start, or a reauthorization that changed it). A grant again at
+    /// this epoch is unchanged and writes no record (ADR 0010, "What a
+    /// journal record is for").
+    pub(super) journaled_epoch: u64,
 }
 
 /// Which static-key broker kind asks. An HTTP broker needs a valid adapter
@@ -259,6 +264,7 @@ impl Runtime {
                     kind: GateKind::Http,
                     window_end: out.expires_at,
                     failed: None,
+                    journaled_epoch: out.policy_epoch,
                 },
             );
             Ok(out)
@@ -334,8 +340,47 @@ impl Inner {
                 )
             })
             .and_then(|mut a| {
-                a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
-                self.commit_proxy_intent(broker_uid, session_id, PROXY_REAUTH, request_hash, &a)
+                let window = match kind {
+                    GateKind::Postgres => self.cfg.db_window_secs,
+                    GateKind::Http => STREAM_REAUTH_SECS,
+                };
+                a.window_end = a.window_end.min(a.now + window);
+                // A grant of the same session, descriptor and policy epoch as
+                // the last record is unchanged: the window is extended in
+                // memory and nothing is journaled. A changed grant, a refusal
+                // and an end still leave their record.
+                #[cfg(test)]
+                let always = self.cfg.defeat_unchanged_reauth_record;
+                #[cfg(not(test))]
+                let always = false;
+                let unchanged = !always
+                    && self
+                        .proxy_uses
+                        .get(&(session_id, request_hash))
+                        .is_some_and(|u| u.journaled_epoch == a.epoch);
+                if unchanged {
+                    // The clock's high-water mark still moves, so a rollback
+                    // below an unjournaled recheck is refused as before.
+                    self.high_water = self.high_water.max(a.now);
+                    return Ok(ProxyAuthorization {
+                        session_id,
+                        request_hash,
+                        authorized_at: a.now,
+                        expires_at: a.window_end,
+                        policy_epoch: a.epoch,
+                    });
+                }
+                let auth = self.commit_proxy_intent(
+                    broker_uid,
+                    session_id,
+                    PROXY_REAUTH,
+                    request_hash,
+                    &a,
+                )?;
+                if let Some(u) = self.proxy_uses.get_mut(&(session_id, request_hash)) {
+                    u.journaled_epoch = auth.policy_epoch;
+                }
+                Ok(auth)
             });
         match &out {
             Ok(auth) => {
@@ -451,7 +496,7 @@ pub(super) struct Gate {
 
 impl Inner {
     /// The provider identity `broker_uid` is configured for, if it is a broker.
-    fn configured_broker(&self, broker_uid: u32, kind: GateKind) -> Option<String> {
+    pub(super) fn configured_broker(&self, broker_uid: u32, kind: GateKind) -> Option<String> {
         if let Some(p) = self.cfg.brokers.get(&broker_uid) {
             return Some(p.clone());
         }

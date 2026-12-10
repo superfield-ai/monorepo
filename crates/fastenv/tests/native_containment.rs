@@ -1960,7 +1960,7 @@ struct Rig {
 
 fn nest_grant_host(test: &str) -> Option<Rig> {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {REASON}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {REASON}"));
         return None;
     }
     let probe = fastenv::grant::probe();
@@ -1975,16 +1975,17 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
             .split_whitespace()
             .any(|f| f == "nest-scope");
     if !speaks {
-        eprintln!(
-            "not run: {test}: the fastenv-ns installed at {GRANT_PATH} predates the `nest-scope` launcher protocol; an operator must \
-             reinstall it from this commit (scripts/build-fastenv-ns.sh and the host grant install) first"
-        );
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: the fastenv-ns installed at {GRANT_PATH} predates the `nest-scope` launcher protocol; an operator must \
+             reinstall it from this commit (scripts/build-fastenv-ns.sh and the host grant install) first"));
         return None;
     }
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
     let Some(cg_root) = fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup"))
     else {
-        eprintln!("not run: {test}: this process is not under a delegated user@UID.service cgroup");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: this process is not under a delegated user@UID.service cgroup"),
+        );
         return None;
     };
     let need = fastenv::run_cgroup::Limits {
@@ -1993,13 +1994,13 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
         ..Default::default()
     };
     if let Err(e) = fastenv::run_cgroup::check_controllers(&cg_root, &need) {
-        eprintln!("not run: {test}: {e}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: {e}"));
         return None;
     }
     for top in ["bin", "sbin", "lib", "lib64"] {
         let p = Path::new("/").join(top);
         if p.exists() && !p.is_symlink() {
-            eprintln!("not run: {test}: /{top} is a directory here; this rig builds each scope's root from a merged /usr");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("{test}: /{top} is a directory here; this rig builds each scope's root from a merged /usr"));
             return None;
         }
     }

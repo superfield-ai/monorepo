@@ -102,7 +102,10 @@ fn start_full() -> Option<NativeHarness> {
     match NativeHarness::start_integrated(&opts, Integrated::native_service()) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native-service profile harness: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native-service profile harness: {e}"),
+            );
             None
         }
     }
@@ -280,7 +283,10 @@ fn defeat_a_forged_native_service_claim_with_no_run_is_refused() {
     let plain = match NativeHarness::start(&options(Integrations::default())) {
         Ok(h) => h,
         Err(e) => {
-            println!("not run: native harness: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native harness: {e}"),
+            );
             return;
         }
     };
@@ -324,7 +330,7 @@ fn defeat_an_unreadable_evidence_file_refuses_the_server() {
     }) {
         Ok(_) => panic!("a server named an absent run started"),
         Err(e) if e.name() == "profile-evidence" => {}
-        Err(e) => println!("not run: throwaway server: {e}"),
+        Err(e) => eprintln!("part of the test not run: throwaway server: {e}"),
     }
 }
 

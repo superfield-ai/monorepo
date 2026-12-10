@@ -44,6 +44,10 @@ Added 28 November 2026 (`ccsd-power-loss-recovery-completes`). `ccsd-ctl reconci
 
 Evidence: `ccsd/crates/core/tests/reconcile_confirm_process.rs`, with the real `ccsd` and `ccsd-ctl`, a simulated power loss (`SIGKILL`) and one real UID. Advisory.
 
+### What a journal record is for
+
+Added 9 December 2026 (`ccsd-broker-connection-design-docs`, decided from canon). Core writes a journal record when a decision changes, and for no other reason. The decisions that change are a grant (a new session, a new database connection, a new proxy request), a refusal, a revoke (including lease expiry, session end and emergency denial), and the end of a connection. A recheck of an unchanged grant writes none: a reauthorization of an open database connection or proxy stream that core grants again, with the same session, policy epoch, descriptor and window rules as the last record, extends the grant in memory and journals nothing. A replay then needs no such record, because the grant's last journaled state is the connection's start, and a restart ends every open connection anyway (the broker authorizes again at step 3 of [ADR 0013](0013-postgres-static-key-broker.md)). A reauthorization that changes the answer, a refusal or an end, still writes its `ProxyReauth` record, as the "A failed reauthorization is recorded" rule below says. The reason is the bound of the journal: on carbonext staging on 8 December 2026 every open connection wrote about 0.4 records a second, and the 64 MiB journal filled in about 6.4 hours ([ADR 0024](0024-audit-shipper-wire-and-daemon.md), "Journal compaction and sizing"). Implemented by `ccsd-reauth-of-unchanged-grant-writes-no-journal-record`.
+
 ### Journal faults
 
 Added 26 November 2026 (`ccsd-audit-durability-after-journal-fault`). Core never answers with a grant, or an audited refusal, receipt event or session close, whose record it could not write. After any journal write or fsync failure it fails closed:

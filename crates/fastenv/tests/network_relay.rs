@@ -3759,7 +3759,10 @@ const GRANT_REASON: &str = "needs named prerequisites: fastenv-ns at the grant p
 fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
     let test = "grant_host_relay_carries_a_job_in_its_own_network_namespace";
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {GRANT_REASON}");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: {GRANT_REASON}"),
+        );
         return;
     }
     let probe = fastenv::grant::probe();
@@ -3930,7 +3933,10 @@ fn network_relay_thousand_service_helper() {
 fn grant_host_a_long_running_service_takes_a_thousand_connections() {
     let test = "grant_host_a_long_running_service_takes_a_thousand_connections";
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {GRANT_REASON}");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: {GRANT_REASON}"),
+        );
         return;
     }
     let probe = fastenv::grant::probe();
@@ -4111,7 +4117,10 @@ fn shipped_serve(dir: &Path, config: &Value) -> (Serve, WireBackend<UnixTranspor
 fn grant_host_a_job_follows_another_services_absolute_url_on_the_same_port() {
     let test = "grant_host_a_job_follows_another_services_absolute_url_on_the_same_port";
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: {test}: {GRANT_REASON}");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("{test}: {GRANT_REASON}"),
+        );
         return;
     }
     let probe = fastenv::grant::probe();

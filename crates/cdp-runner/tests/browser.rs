@@ -1,6 +1,9 @@
 //! Browser tests of the generic driver: a real Chromium and no app page. They need no Wham crate.
 //! A missing Chromium skips the test on a developer host. In the CI image `CDP_CHROME_BIN` names one.
 
+#[path = "../../../ci/skip_log.rs"]
+mod skip_log;
+
 /// Launch Chromium and capture a screenshot of its blank page. This runs the
 /// bought transport end to end: `ureq` reads /json/list, `tungstenite` opens the
 /// CDP socket, and `base64` decodes the PNG that Chromium sends.
@@ -13,7 +16,10 @@ fn chromium_session_captures_a_blank_page() {
     ) {
         Ok(session) => session,
         Err(ref e) if e == cdp_runner::NO_BROWSER => {
-            eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP transport test");
+            skip_log::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                "no Chrome/Chromium binary found, skipping CDP transport test",
+            );
             return;
         }
         Err(e) => panic!("browser session launch failed: {}", e),
@@ -27,7 +33,10 @@ fn chromium_session_captures_a_blank_page() {
 #[test]
 fn eight_parallel_launches_reach_their_own_pages() {
     if cdp_runner::find_chrome_bin().is_none() {
-        eprintln!("SKIP: no Chrome/Chromium binary found, skipping parallel launch test");
+        skip_log::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "no Chrome/Chromium binary found, skipping parallel launch test",
+        );
         return;
     }
     let handles: Vec<_> = (0..8)

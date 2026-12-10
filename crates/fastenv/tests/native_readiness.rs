@@ -83,13 +83,19 @@ fn options() -> NativeOptions {
 /// The harness with an ingress and a health endpoint declared for a job server.
 fn start_with_ingress() -> Option<NativeHarness> {
     if !Path::new("/usr/bin/python3").exists() {
-        println!("not run: native readiness: the job server needs /usr/bin/python3 on the host");
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            "native readiness: the job server needs /usr/bin/python3 on the host",
+        );
         return None;
     }
     match NativeHarness::start_with_ingress(&options()) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native readiness: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native readiness: {e}"),
+            );
             None
         }
     }
@@ -133,7 +139,10 @@ fn defeat_without_a_declared_ingress_the_case_is_not_covered() {
     let h = match NativeHarness::start(&options()) {
         Ok(h) => h,
         Err(e) => {
-            println!("not run: native readiness: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native readiness: {e}"),
+            );
             return;
         }
     };

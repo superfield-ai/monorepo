@@ -68,6 +68,17 @@ fn scan(
                 records: 0,
                 head_hash: [0; 32],
             }),
+            Event::Compacted { epochs: sealed, .. } => {
+                epochs.extend(sealed.iter().map(|e| AuditEpoch {
+                    store_id,
+                    incarnation,
+                    epoch: e.epoch,
+                    audit_key: e.audit_key,
+                    prev_head: e.prev_head,
+                    records: e.records,
+                    head_hash: e.head_hash,
+                }));
+            }
             _ => {}
         }
         if let Some(sa) = a {
@@ -221,9 +232,15 @@ impl Runtime {
             .ok_or(Refusal::Unavailable)?
             .clone();
         let newest = epochs.iter().map(|e| e.epoch).max().unwrap_or(0);
+        // By sequence, not by place: a compacted journal no longer holds the
+        // records the sink retained (ADR 0024), so the first it holds of an
+        // epoch need not be the first the epoch wrote.
         let take = |all: &[SignedAudit]| -> Vec<SignedAudit> {
-            let from = usize::try_from(after).unwrap_or(usize::MAX).min(all.len());
-            all[from..].iter().take(max).cloned().collect()
+            all.iter()
+                .filter(|sa| AuditRecord::decode(&sa.bytes).is_ok_and(|r| r.sequence > after))
+                .take(max)
+                .cloned()
+                .collect()
         };
         let records = if epoch < newest {
             let mut cache = self.history_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -242,7 +259,7 @@ impl Runtime {
                 }
             };
             let out = take(&all);
-            if after + out.len() as u64 >= all.len() as u64 {
+            if out.len() < max {
                 *cache = None;
             }
             out

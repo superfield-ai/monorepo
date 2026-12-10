@@ -857,6 +857,7 @@ dependencies = [
  "ccsd-protocol",
  "libc",
  "sha2 0.11.0",
+ "tempfile",
  "zeroize",
 ]
 

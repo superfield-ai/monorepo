@@ -73,6 +73,10 @@ pub mod testreap;
 pub mod testregistry;
 
 pub use error::Error;
+/// The skip log of a test that returns early (`self-skipping-tests-declared-everywhere`): it prints
+/// `not run: <test>: <reason>` and appends the test to `FORGE_TEST_SKIP_LOG`, so the CI report lists the
+/// test as not run. Platform links FastEnv only through this crate, so its tests reach the function here.
+pub use fastenv::conformance::record_skip;
 pub use health::{Health, HealthCheck, Probe};
 pub use image_user::{image_passwd, passwd_user, ImageSource};
 pub use launch::{Container, Exit, Limits, Mount, Network, Published, MAX_MOUNTS};

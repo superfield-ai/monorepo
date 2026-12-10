@@ -76,9 +76,12 @@ fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serv
     let name =
         "grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serve_accepts";
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!(
-            "not run: {name}: needs the installed fastenv-ns with its AppArmor userns grant, \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{name}: needs the installed fastenv-ns with its AppArmor userns grant, \
              set FASTENV_HOST_GRANT=1 on a grant host"
+            ),
         );
         return;
     }
@@ -181,9 +184,12 @@ fn grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases
         "grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases_or_names_the_io_pressure";
     let set = |k: &str| std::env::var(k).as_deref() == Ok("1");
     if !set("FASTENV_HOST_GRANT") || !set("FASTENV_IO_LOAD") {
-        eprintln!(
-            "not run: {name}: loads the host's disk and needs the installed fastenv-ns with its \
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "{name}: loads the host's disk and needs the installed fastenv-ns with its \
              AppArmor userns grant, set FASTENV_HOST_GRANT=1 and FASTENV_IO_LOAD=1 on a grant host"
+            ),
         );
         return;
     }

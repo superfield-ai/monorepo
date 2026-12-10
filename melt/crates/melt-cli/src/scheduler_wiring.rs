@@ -5886,11 +5886,12 @@ pub(crate) mod tests {
             &mut r,
             true,
             |_| {},
-            |spec| crate::native_deploy::stop(spec).unwrap(),
+            |spec| crate::native_deploy::stop_with(spec, &Procs(false)).unwrap(),
         );
         assert_eq!(scheduler.code, 0, "{:?}", scheduler.lines);
         assert_eq!(dbl.running().len(), 2, "the defeat left the replicas");
-        // This job token sees no replica service (the double is not the socket's provider), so none is proven gone.
+        // This job token sees no replica service (the double is not the socket's provider), and the host shows a process
+        // for each, so none is proven gone.
         assert_eq!(stop.code, 1, "{:?}", stop.lines);
         for seq in [1, 2] {
             let id = format!("could not stop: replica/scaled/render/{seq}: ");
@@ -5908,7 +5909,7 @@ pub(crate) mod tests {
             run_replica_at(&r.provider, &format!("render-r{seq}"));
         }
         assert_eq!(r.provider.live().len(), 2);
-        let again = crate::native_deploy::stop(&r.spec).unwrap();
+        let again = crate::native_deploy::stop_with(&r.spec, &Procs(false)).unwrap();
         assert_eq!(again.code, 0, "{:?}", again.lines);
         assert!(r.provider.live().is_empty(), "{:?}", r.provider.live());
         assert!(
@@ -5919,6 +5920,134 @@ pub(crate) mod tests {
             "{:?}",
             again.lines
         );
+    }
+
+    /// The host's process evidence, as a test names it: every incarnation's process is gone, or every one runs.
+    struct Procs(bool);
+
+    impl crate::native_deploy::ProcessProbe for Procs {
+        fn incarnation_gone(&self, _: &str) -> Result<bool, String> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_stop_releases_a_held_replica_whose_process_is_gone_and_whose_service_its_token_cannot_see()
+    {
+        let mut r = Returns::new("stop-dead-held");
+        let (stop, scheduler, dbl) = with_a_running_scheduler(
+            &mut r,
+            true,
+            |_| {},
+            |spec| crate::native_deploy::stop_with(spec, &Procs(true)).unwrap(),
+        );
+        assert_eq!(scheduler.code, 0, "{:?}", scheduler.lines);
+        assert_eq!(dbl.running().len(), 2, "the defeat left the replicas");
+        assert_eq!(stop.code, 0, "{:?}", stop.lines);
+        for seq in [1, 2] {
+            let id = format!("replica/scaled/render/{seq}: already gone, ");
+            assert!(
+                stop.lines.iter().any(|l| l.starts_with(&id)),
+                "{:?}",
+                stop.lines
+            );
+        }
+        assert!(
+            !stop.lines.iter().any(|l| l.starts_with("could not stop:")),
+            "{:?}",
+            stop.lines
+        );
+        assert_eq!(held_replicas_of(&r.spec), 0, "{:?}", stop.lines);
+        // A second stop finds nothing held and still exits 0.
+        let again = crate::native_deploy::stop_with(&r.spec, &Procs(true)).unwrap();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+    }
+
+    #[test]
+    fn defeat_a_held_replica_whose_process_still_runs_is_still_refused_and_stays_held() {
+        let mut r = Returns::new("stop-live-held");
+        let (stop, _, _) = with_a_running_scheduler(
+            &mut r,
+            true,
+            |_| {},
+            |spec| crate::native_deploy::stop_with(spec, &Procs(false)).unwrap(),
+        );
+        assert_eq!(stop.code, 1, "{:?}", stop.lines);
+        for seq in [1, 2] {
+            let id = format!("could not stop: replica/scaled/render/{seq}: ");
+            assert!(
+                stop.lines.iter().any(|l| l.starts_with(&id)
+                    && l.contains("not proven stopped")
+                    && l.contains("still runs on this host")),
+                "{:?}",
+                stop.lines
+            );
+        }
+        assert_eq!(held_replicas_of(&r.spec), 2, "{:?}", stop.lines);
+    }
+
+    #[test]
+    fn the_host_probe_reads_every_process_cgroup_and_never_calls_an_unreadable_host_gone() {
+        use crate::native_deploy::{ProcCgroups, ProcessProbe};
+        let dir = tmp("procs");
+        let proc = dir.0.join("proc");
+        let put = |pid: &str, cgroup: &str| {
+            std::fs::create_dir_all(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("cgroup"), cgroup).unwrap();
+        };
+        let selfs = |status: &str, mounts: &str| {
+            std::fs::create_dir_all(proc.join("self")).unwrap();
+            std::fs::write(proc.join("self/status"), status).unwrap();
+            std::fs::write(proc.join("self/mountinfo"), mounts).unwrap();
+        };
+        let plain = "30 22 0:25 / /proc rw,relatime - proc proc rw\n";
+        let probe = ProcCgroups::at(&proc);
+        // No process is listed: nothing is proven.
+        selfs("Name:\tx\nNSpid:\t77\n", plain);
+        assert!(probe.incarnation_gone("abc").is_err());
+        put("1", "0::/init.scope\n");
+        put("2", "0::/user.slice/user-1000.slice/inc-other\n");
+        assert_eq!(probe.incarnation_gone("abc"), Ok(true));
+        put("3", "0::/user.slice/user-1000.slice/inc-abc\n");
+        assert_eq!(probe.incarnation_gone("abc"), Ok(false));
+        // A process in a cgroup below the incarnation's still belongs to it.
+        std::fs::remove_dir_all(proc.join("3")).unwrap();
+        put("4", "0::/user.slice/inc-abc/child/leaf\n");
+        assert_eq!(probe.incarnation_gone("abc"), Ok(false));
+        std::fs::remove_dir_all(proc.join("4")).unwrap();
+        // An incarnation whose id only begins with the name is another one.
+        put("5", "0::/user.slice/inc-abcd\n");
+        assert_eq!(probe.incarnation_gone("abc"), Ok(true));
+        // A proc mount that hides other users' processes proves nothing, in either spelling.
+        for opt in [
+            "hidepid=2",
+            "hidepid=invisible",
+            "hidepid=1",
+            "hidepid=noaccess",
+        ] {
+            selfs(
+                "NSpid:\t77\n",
+                &format!("30 22 0:25 / /proc rw,relatime shared:1 - proc proc rw,{opt}\n"),
+            );
+            assert!(probe.incarnation_gone("abc").is_err(), "{opt}");
+        }
+        selfs(
+            "NSpid:\t77\n",
+            "30 22 0:25 / /proc rw - proc proc rw,hidepid=0\n",
+        );
+        assert_eq!(probe.incarnation_gone("abc"), Ok(true));
+        // A scan from a nested pid namespace sees only part of the host.
+        selfs("NSpid:\t77\t1\n", plain);
+        assert!(probe.incarnation_gone("abc").is_err());
+        // A host that cannot show its mount table or its own status is never read as gone.
+        std::fs::remove_file(proc.join("self/mountinfo")).unwrap();
+        selfs_status_only(&proc);
+        assert!(probe.incarnation_gone("abc").is_err());
+    }
+
+    fn selfs_status_only(proc: &Path) {
+        std::fs::write(proc.join("self/status"), "NSpid:\t77\n").unwrap();
+        let _ = std::fs::remove_file(proc.join("self/mountinfo"));
     }
 
     /// A running process under `name` at the socket's provider.
@@ -5987,6 +6116,115 @@ pub(crate) mod tests {
             );
         }
         assert!(out.contains("provider-keeps-the-replica"), "{out}");
+    }
+
+    /// A scheduler that left its replicas at a stop (the defeat hook), then the replicas die: the scheduler's record
+    /// still holds them. Then `melt deploy scheduler` starts with a stop request already pending. `held_at_the_end` is
+    /// what the record holds when it exits, and the report is the second run's.
+    fn a_second_scheduler_with_a_pending_stop_over_dead_replicas(
+        tag: &str,
+        end: fn(&Dbl, &IncarnationId),
+    ) -> (crate::deploy::Report, usize, Dbl) {
+        let mut r = Returns::new(tag);
+        let (code, out) = deploy_within(&r.spec_path, 120).expect("melt deploy returned");
+        assert_eq!(code, 0, "{out}");
+        let dbl = Dbl::default();
+        let deps = test_deps(
+            &dbl,
+            r.stb.server.local_addr(),
+            r.client_id.take().unwrap(),
+            &r.pki,
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&r.stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&done),
+        );
+        let ready = Mutex::new(BTreeSet::new());
+        let spec = &r.spec;
+        let observe = |_: &str, t: &TickReport, _: &[OrphanFinding]| {
+            ready.lock().unwrap().extend(t.ready.iter().cloned());
+            deps.clock.pass();
+        };
+        // The first run starts two replicas and leaves them at the stop request.
+        std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                TEST_KEEP_REPLICAS.with(|d| d.set(true));
+                scheduler_with(spec, begin_run(spec)?, &deps, &observe, fast)
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(120);
+            while (ready.lock().unwrap().len() < 2 || dbl.running().len() < 2)
+                && std::time::Instant::now() < until
+                && !first.is_finished()
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let at_target = dbl.running().len();
+            // The request is written before any assertion, so a failure never leaves the scheduler running.
+            ask_to_stop(spec);
+            let report = first.join().unwrap().unwrap();
+            assert_eq!(at_target, 2, "{:?}", report.lines);
+            assert_eq!(report.code, 0, "{:?}", report.lines);
+        });
+        let running = dbl.running();
+        assert_eq!(running.len(), 2, "the first run left its replicas");
+        for (_, inc) in &running {
+            end(&dbl, inc);
+        }
+        // The second run is begun, and then the request is written: a pending request of this run.
+        let run = begin_run(spec).unwrap();
+        // The file's modification time is read from a coarser clock than the run's start, so a request written in
+        // the same instant could read as older than the run.
+        std::thread::sleep(Duration::from_millis(50));
+        ask_to_stop(spec);
+        let report = std::thread::scope(|s| {
+            let second = s.spawn(|| {
+                TEST_KEEP_REPLICAS.with(|d| d.set(false));
+                scheduler_with(spec, run, &deps, &observe, fast)
+            });
+            second.join().unwrap().unwrap()
+        });
+        done.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let held = held_replicas_of(spec);
+        (report, held, dbl)
+    }
+
+    /// How many replicas the scheduler's record of `spec` holds.
+    fn held_replicas_of(spec: &crate::deploy::Spec) -> usize {
+        let configs = crate::native_deploy::wire_configs(spec).unwrap();
+        let c = &configs[0];
+        let seen = Arc::new(SeenIncarnations::open(&c.state_dir.join("seen-held.json")).unwrap());
+        let dbl = Dbl::default();
+        let record = Arc::new(ProviderRecord {
+            backend: Arc::new(dbl),
+            seen,
+        });
+        let authority = open_authority(c, record, Arc::new(fastenv::journal::SystemClock)).unwrap();
+        authority
+            .replicas_of(&c.principal, &DeploymentId::parse(&c.deployment).unwrap())
+            .len()
+    }
+
+    #[test]
+    fn a_scheduler_started_with_a_pending_stop_releases_every_held_replica_whose_process_is_gone() {
+        let (report, held, dbl) = a_second_scheduler_with_a_pending_stop_over_dead_replicas(
+            "stop-pending-dead",
+            Dbl::crash,
+        );
+        assert_eq!(report.code, 0, "{:?}", report.lines);
+        assert_eq!(held, 0, "no replica is held: {:?}", report.lines);
+        assert!(dbl.running().is_empty(), "{:?}", dbl.running());
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l == "render: every replica is stopped and released"),
+            "{:?}",
+            report.lines
+        );
     }
 
     #[test]
@@ -7551,7 +7789,7 @@ mod real_queue_tests {
                 panic!("the Postgres harness is required and not usable")
             }
             Err(_) => {
-                eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real registry was not exercised");
+                fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), "the Postgres harness cannot start here, so the real registry was not exercised");
                 None
             }
         }
@@ -8258,7 +8496,10 @@ mod manifest_key_on_real_queue {
                 panic!("the Postgres harness is required and not usable")
             }
             Err(_) => {
-                eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real queue was not exercised");
+                fastenv::conformance::record_skip(
+                    env!("CARGO_CRATE_NAME"),
+                    "the Postgres harness cannot start here, so the real queue was not exercised",
+                );
                 return None;
             }
         };

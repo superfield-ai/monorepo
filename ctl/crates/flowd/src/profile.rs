@@ -779,6 +779,9 @@ mod tests {
         let euid = unsafe { libc::geteuid() };
         let flowd_uid = crate::selfcheck::uid_of("flowd").ok();
         if flowd_uid == Some(euid) && euid != 0 {
+            forge_test_skip::skipping!(
+                "this process runs as the flowd user, which is a flowd process"
+            );
             return;
         }
         let q = qualify_real(

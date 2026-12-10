@@ -58,6 +58,10 @@ pub struct AuditBatchWire {
 pub struct AuditStatusWire {
     pub acknowledged: u64,
     pub head: u64,
+    /// How full core's journal is, in whole percent of the larger of its two
+    /// bounds. Core warns at 75 and compacts once the sink holds the records
+    /// (ADR 0024, "Journal compaction and sizing").
+    pub journal_percent: u64,
     pub health: u8,
     pub trust: u8,
 }
@@ -227,18 +231,20 @@ pub(crate) fn status_value(s: &AuditStatusWire) -> Value {
     Value::Array(vec![
         uint(s.acknowledged),
         uint(s.head),
+        uint(s.journal_percent),
         uint(u64::from(s.health)),
         uint(u64::from(s.trust)),
     ])
 }
 
 pub(crate) fn status_of(body: Value) -> Result<AuditStatusWire, DecodeError> {
-    let [a, h, health, trust] = array_n(body)?;
+    let [a, h, journal, health, trust] = array_n(body)?;
     let byte =
         |v: &Value| u8::try_from(num(v)?).map_err(|_| DecodeError::Shape("uint overflows u8"));
     Ok(AuditStatusWire {
         acknowledged: num(&a)?,
         head: num(&h)?,
+        journal_percent: num(&journal)?,
         health: byte(&health)?,
         trust: byte(&trust)?,
     })
@@ -303,6 +309,7 @@ mod tests {
             status: AuditStatusWire {
                 acknowledged: 3,
                 head: 8,
+                journal_percent: 77,
                 health: HEALTH_ALERT,
                 trust: TRUST_RECEIPTS,
             },

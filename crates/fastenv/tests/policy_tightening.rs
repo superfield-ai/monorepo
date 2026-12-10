@@ -1315,7 +1315,7 @@ impl Drop for CgGuard {
 fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
     use fastenv::ns::{Bind, RunSpec};
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
-        eprintln!("not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: {GRANT_REASON}");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: {GRANT_REASON}"));
         return;
     }
     let probe = fastenv::grant::probe();
@@ -1327,7 +1327,7 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
     let out = Command::new(GRANT_PATH).arg("features").output().unwrap();
     let features = String::from_utf8_lossy(&out.stdout).to_string();
     if !out.status.success() || !features.split_whitespace().any(|f| f == "nest-scope") {
-        eprintln!("not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: the fastenv-ns installed at {GRANT_PATH} does not list `nest-scope`");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: the fastenv-ns installed at {GRANT_PATH} does not list `nest-scope`"));
         return;
     }
     let narrow = features.split_whitespace().any(|f| f == "nest-narrow");
@@ -1336,7 +1336,7 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
     let Some(delegated) =
         fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup"))
     else {
-        eprintln!("not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: this process is not under a delegated user@UID.service cgroup");
+        fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), "grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: this process is not under a delegated user@UID.service cgroup");
         return;
     };
     let need = fastenv::run_cgroup::Limits {
@@ -1345,15 +1345,16 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
         ..Default::default()
     };
     if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &need) {
-        eprintln!(
-            "not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: {e}"
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!("grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: {e}"),
         );
         return;
     }
     for top in ["bin", "sbin", "lib", "lib64"] {
         let p = Path::new("/").join(top);
         if p.exists() && !p.is_symlink() {
-            eprintln!("not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: /{top} is a directory here; this rig builds each root from a merged /usr");
+            fastenv::conformance::record_skip(env!("CARGO_CRATE_NAME"), &format!("grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: /{top} is a directory here; this rig builds each root from a merged /usr"));
             return;
         }
     }

@@ -70,7 +70,10 @@ fn start() -> Option<NativeHarness> {
     match NativeHarness::start_with_registry(&opts) {
         Ok(h) => Some(h),
         Err(e) => {
-            println!("not run: native harness with a local authorized registry: {e}");
+            fastenv::conformance::record_skip(
+                env!("CARGO_CRATE_NAME"),
+                &format!("native harness with a local authorized registry: {e}"),
+            );
             None
         }
     }

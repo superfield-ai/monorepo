@@ -1828,6 +1828,7 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     include!("tests/sync.rs");
     include!("tests/sync_sweep.rs");
+    include!("tests/sync_stale_head.rs");
     // See that file's own header comment for why this is a separate file
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");

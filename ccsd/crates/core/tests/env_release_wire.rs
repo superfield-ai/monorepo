@@ -154,9 +154,12 @@ fn throwaway_ns(job: &Path, scratch: &Path) -> Option<fastenv::launcher::ns_hold
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_default();
     if said != "ok" {
-        println!(
-            "FASTENV_THROWAWAY_NS {}: probe said {said:?}",
-            path.display()
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "FASTENV_THROWAWAY_NS {}: probe said {said:?}",
+                path.display()
+            ),
         );
         return None;
     }
@@ -166,9 +169,12 @@ fn throwaway_ns(job: &Path, scratch: &Path) -> Option<fastenv::launcher::ns_hold
         scratch.to_path_buf(),
     );
     if !ns.delivers_release_env() {
-        println!(
-            "FASTENV_THROWAWAY_NS {}: does not list release-env",
-            path.display()
+        fastenv::conformance::record_skip(
+            env!("CARGO_CRATE_NAME"),
+            &format!(
+                "FASTENV_THROWAWAY_NS {}: does not list release-env",
+                path.display()
+            ),
         );
         return None;
     }
