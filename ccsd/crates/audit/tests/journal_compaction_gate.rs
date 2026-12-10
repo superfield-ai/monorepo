@@ -314,10 +314,9 @@ fn defeat_run_without_the_epoch_gate_unshipped_records_are_dropped() {
     let (s1, i1) = info(&epochs[0]);
     assert!(i1.records > 0);
     let mut gated = w.verifier(true);
-    assert!(matches!(
-        gated.request_receipt(s1, i1.records, i1.head_hash, now()),
-        Err(_)
-    ));
+    assert!(gated
+        .request_receipt(s1, i1.records, i1.head_hash, now())
+        .is_err());
     assert!(w
         .rt
         .audit_history(SHIPPER, 1, 0, 256)
