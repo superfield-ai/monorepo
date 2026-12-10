@@ -465,3 +465,7 @@ mod tests {
         assert_eq!(p.open(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "pool_idle_tests.rs"]
+mod idle_tests;

@@ -2,8 +2,8 @@
 //! A fake local server that answers the startup with `AuthenticationOk` counts the sockets it holds. A test clock moves
 //! time by hand, so only the background-thread test waits, and it waits about three seconds.
 
+use crate::{Clock, ConnectOptions, Pool, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_LIFETIME};
 use melt_core::Redacted;
-use melt_pg::{Clock, ConnectOptions, Pool, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_LIFETIME};
 use std::io::Read;
 use std::io::Write;
 use std::os::unix::net::UnixListener;
