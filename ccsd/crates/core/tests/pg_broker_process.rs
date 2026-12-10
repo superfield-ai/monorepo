@@ -619,13 +619,19 @@ fn the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket(
     assert_ne!(connects[0].detail, [0; 32], "the descriptor hash is bound");
     let hash = connects[0].detail;
 
-    // Hold the connection past one reauthorization window: the broker
-    // reauthorizes over the wire, and the connection stays usable.
-    std::thread::sleep(Duration::from_millis(3_500));
+    // Hold the connection past a whole 5 s grant window. The broker cuts a
+    // connection at the end of its window unless core granted it again, so a
+    // query that still works proves the broker reauthorized over the wire.
+    // Core grants an unchanged grant again with no journal record (ADR 0010,
+    // "What a journal record is for"), so the journal holds none.
+    std::thread::sleep(Duration::from_millis(6_500));
     assert_eq!(c.query("select 1").unwrap(), vec!["1".to_string()]);
     let reauths = core.allowed(AuditAction::ProxyReauth);
-    assert!(!reauths.is_empty(), "the broker reauthorized over the wire");
-    assert!(reauths.iter().all(|r| r.principal_uid == broker_uid));
+    assert!(
+        reauths.is_empty(),
+        "an unchanged grant journaled {} reauthorization records",
+        reauths.len()
+    );
 
     // Closing the workload ends the connection in core: a later
     // reauthorization of the same hash is refused.

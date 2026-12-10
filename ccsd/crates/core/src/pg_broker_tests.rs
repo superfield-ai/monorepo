@@ -2653,6 +2653,63 @@ fn a_stale_reauthorization_inside_the_window_keeps_the_connection_for_a_retry() 
     );
 }
 
+/// An idle open database connection writes no record for an unchanged
+/// grant (ADR 0010), and a refusal still writes its own.
+#[test]
+fn an_idle_open_database_connection_journals_no_reauthorization() {
+    use crate::runtime::Refusal;
+    let e = env();
+    let (rt, session) = granting(&e, false);
+    let c = DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [5; 16],
+    };
+    let hash = db_connect_hash(&c);
+    let live = || Liveness {
+        incarnation_id: [101; 16],
+        observed_at: e.now(),
+    };
+    rt.authorize_db_connection(BROKER, session, c, live())
+        .unwrap();
+    let count = |want_reauth: bool| -> usize {
+        let mut n = 0;
+        crate::journal::replay_readonly(&e.dir.path().join("journal.log"), |_, a| {
+            if let Some(a) = a {
+                let r = crate::audit::AuditRecord::decode(&a.bytes).unwrap();
+                let reauth = r.action == AuditAction::ProxyReauth as u8;
+                n += usize::from(reauth == want_reauth);
+            }
+            Ok(())
+        })
+        .unwrap();
+        n
+    };
+    let total = || count(true) + count(false);
+    let before = total();
+    for _ in 0..29 {
+        e.time.fetch_add(2, Ordering::SeqCst);
+        rt.reauthorize_db_connection(BROKER, session, hash, live())
+            .expect("the unchanged grant is granted again");
+    }
+    assert_eq!(count(true), 0, "no reauthorization record in 58 s");
+    assert_eq!(total(), before, "nothing was journaled while idle");
+    rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+    assert_eq!(
+        rt.reauthorize_db_connection(BROKER, session, hash, live()),
+        Err(Refusal::Denied)
+    );
+    assert_eq!(
+        count(true),
+        1,
+        "the refusal ending the connection is recorded"
+    );
+}
+
 // ---- core's phase times of a slow reauthorization ---------------------------
 
 /// A reauthorization whose fsync takes `sync_ms`: its phase times and the
@@ -2662,7 +2719,12 @@ fn timed_reauth_with_slow_sync(
     defeat_stamps: bool,
 ) -> (crate::runtime::ReauthPhases, Option<String>) {
     let e = env();
-    let (rt, session) = granting_with(&e, |cfg| cfg.defeat_phase_stamps = defeat_stamps);
+    let (rt, session) = granting_with(&e, |cfg| {
+        cfg.defeat_phase_stamps = defeat_stamps;
+        // The sync is the sync of a record: an unchanged grant writes none, so
+        // the per-recheck record is restored to give the sync something to do.
+        cfg.defeat_unchanged_reauth_record = true;
+    });
     let c = DbConnect {
         path: PATH,
         destination: "127.0.0.1:6549",
