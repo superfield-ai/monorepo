@@ -125,6 +125,7 @@ pub fn serve(rt: &Runtime, uid: u32, message: Message) -> Result<Message, Refusa
                 status: AuditStatusWire {
                     acknowledged: s.acknowledged,
                     head: s.head,
+                    journal_percent: s.journal.percent,
                     health: match s.health {
                         Health::Ok => HEALTH_OK,
                         Health::Alert => HEALTH_ALERT,

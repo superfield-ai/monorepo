@@ -168,6 +168,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("denial_report", "view"),
     ("shutdown_clean", "admin"),
     ("verify_audit", "view"),
+    ("journal_fill", "view"),
     ("seal_migrate", "admin"),
     ("seal_migration_request", "view"),
     ("seal_migrate_approved", "admin"),

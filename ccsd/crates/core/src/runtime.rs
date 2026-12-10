@@ -87,6 +87,8 @@ mod db_ops;
 mod env_release;
 #[path = "fence_ops.rs"]
 mod fence_ops;
+#[path = "journal_compact.rs"]
+mod journal_compact;
 #[path = "mcp_ops.rs"]
 mod mcp_ops;
 #[path = "migration.rs"]
@@ -125,6 +127,9 @@ pub use custody::{
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
+pub use journal_compact::{
+    compact_store, plan as plan_compaction, CompactReport, Cut, JournalFill,
+};
 pub use migration::{
     BeginReceipt, MigrationStanding, ReceiveReport, TargetSession, ENROLLMENT_TOKEN_TTL_SECS,
 };
@@ -1086,6 +1091,11 @@ struct Inner {
     /// A journal write or fsync failed and the journal holds no record of it
     /// yet (ADR 0010). Nothing more is written or answered until it does.
     journal_fault: bool,
+    /// Core warned that the journal passed the warning share of a bound, and
+    /// has not compacted below it since (ADR 0024).
+    journal_warned: bool,
+    /// The acknowledged sequence of the last compaction try: one try each.
+    compact_tried: (u64, u64),
     /// Records of things that took effect and could not be written, oldest
     /// first. Written after the record of the failure (ADR 0010).
     owed: VecDeque<(Event, Meta)>,
@@ -1325,6 +1335,37 @@ impl Replay {
                 }
                 self.store_id = Some(*store_id);
                 self.incarnation = *incarnation;
+            }
+            Event::Compacted {
+                audit_head,
+                epochs,
+                fence_records,
+                summaries,
+                ..
+            } => {
+                // Only after the bootstrap and before any epoch of its own or
+                // an audit record, or after another chunk of the same state.
+                for e in epochs {
+                    if e.epoch != self.audit_epoch + 1 {
+                        return Err(corrupt("compacted epoch not sequential"));
+                    }
+                    self.audit_epoch = e.epoch;
+                    self.epochs.push(AuditEpoch {
+                        store_id: self.store_id.unwrap_or([0; 16]),
+                        incarnation: self.incarnation,
+                        epoch: e.epoch,
+                        audit_key: e.audit_key,
+                        prev_head: e.prev_head,
+                        records: e.records,
+                        head_hash: e.head_hash,
+                    });
+                }
+                self.audit_head = *audit_head;
+                self.fence_records.extend(fence_records.iter().copied());
+                self.summaries
+                    .extend(summaries.iter().map(|&(uid, start, epoch)| {
+                        signing_key_ops::Summary::from_parts(uid, start, epoch)
+                    }));
             }
             Event::Started {
                 epoch,
@@ -1601,6 +1642,8 @@ impl Runtime {
             vault: None,
             leases: HashMap::new(),
             journal_fault: false,
+            journal_warned: false,
+            compact_tried: (0, 0),
             owed: VecDeque::new(),
             reauth_records: 0,
             #[cfg(test)]
@@ -1772,6 +1815,8 @@ impl Runtime {
             vault,
             leases: replay.leases,
             journal_fault: false,
+            journal_warned: false,
+            compact_tried: (0, 0),
             owed: VecDeque::new(),
             reauth_records: 0,
             #[cfg(test)]
@@ -3079,6 +3124,7 @@ impl Inner {
             self.reauth_records += 1;
         }
         self.high_water = self.high_water.max(time);
+        self.note_journal_fill();
         Ok(())
     }
 
@@ -3202,6 +3248,28 @@ pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
                 v.seq = 0;
                 v.head = genesis_hash(&v.store.unwrap_or([0; 16]), v.inc, *epoch, &v.last_record);
             }
+            Event::Compacted { epochs, .. } => {
+                // The removed records were shipped and verified, so the chain
+                // continues from what the compaction saved (ADR 0024).
+                for e in epochs {
+                    if e.prev_head != v.last_record || e.epoch != v.epoch + 1 {
+                        v.fault.get_or_insert(AuditFault::Chain);
+                    }
+                    v.epoch = e.epoch;
+                    v.key = audit::verifying_key(&e.audit_key);
+                    v.seq = e.records;
+                    v.head = if e.records > 0 {
+                        e.head_hash
+                    } else {
+                        genesis_hash(&v.store.unwrap_or([0; 16]), v.inc, e.epoch, &e.prev_head)
+                    };
+                    if e.records > 0 {
+                        v.last_record = e.head_hash;
+                    }
+                }
+                // `audit_head` repeats on every chunk, so only the next record's
+                // link to `v.head` checks it.
+            }
             Event::ProxyIntent { request_hash, .. } => {
                 // The signed record must bind the hash the event names.
                 let bound = a.is_some_and(|sa| {
@@ -3284,6 +3352,10 @@ mod refusal_codes_tests;
 #[cfg(test)]
 #[path = "receipt_ops_tests.rs"]
 mod receipt_ops_tests;
+
+#[cfg(test)]
+#[path = "journal_compact_tests.rs"]
+mod journal_compact_tests;
 
 #[cfg(test)]
 #[path = "audit_gate_tests.rs"]
