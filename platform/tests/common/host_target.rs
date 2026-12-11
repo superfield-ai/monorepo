@@ -1,7 +1,9 @@
 //! The host target shared by the hosted-deploy tests (`hosted_host_target.rs`, `hosted_blueprint_audit.rs`): an
 //! address and a DNS name that are not `127.0.0.1`, a certificate authority the deploy mounts as secrets, and
 //! outside clients (`curl`, `git`) that resolve the name to the address and verify TLS. See `hosted_host_target.rs`
-//! for the two environment values that name the target.
+//! for the two environment values that name the target. `PLATFORM_HOST_TARGET_ACME_DIR` selects the
+//! `local-acme-separate-host` tier: the certificate an ACME client got from a local authority, and the name
+//! resolved by the host's DNS resolver (`platform/tests/real_host/run.sh`).
 
 use std::fs;
 use std::io::Write as _;
@@ -37,6 +39,34 @@ pub struct HostTarget {
     pub name: String,
     pub port: u16,
     pub ca: PathBuf,
+    /// The ACME directory the certificate came from, on the `local-acme-separate-host` tier. The name then resolves
+    /// through the host's DNS resolver, never through a client-side override.
+    pub acme: Option<String>,
+}
+
+/// The ACME-issued files of a `local-acme-separate-host` run: `PLATFORM_HOST_TARGET_ACME_DIR` holds `cert.pem` (the
+/// leaf and its chain), `key.pem`, `root.pem` (the ACME authority's root) and `directory-url`. The key is copied
+/// 0600 into `scratch`, since the edge mounts it as a secret.
+pub fn acme_from_env(scratch: &Path) -> Option<(Tls, String)> {
+    let dir = PathBuf::from(std::env::var("PLATFORM_HOST_TARGET_ACME_DIR").ok()?);
+    let directory = fs::read_to_string(dir.join("directory-url"))
+        .unwrap_or_else(|e| panic!("{}: no directory-url: {e}", dir.display()));
+    let key = scratch.join("acme-edge.key");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key)
+        .and_then(|mut f| f.write_all(&fs::read(dir.join("key.pem"))?))
+        .unwrap();
+    Some((
+        Tls {
+            ca: dir.join("root.pem"),
+            cert: dir.join("cert.pem"),
+            key,
+        },
+        directory.trim().to_string(),
+    ))
 }
 
 impl HostTarget {
@@ -53,12 +83,62 @@ impl HostTarget {
         format!("{} ({}:{})", self.name, self.addr, self.port)
     }
 
-    pub fn tier(&self) -> &'static str {
+    pub fn tier(&self) -> String {
+        if self.acme.is_some() {
+            return crate::common::acceptance::evidence::separate_host_tier();
+        }
         if self.addr.starts_with("127.") {
             "loopback-range address other than 127.0.0.1, name resolved by the client"
         } else {
             "non-loopback address, name resolved by the client"
         }
+        .to_string()
+    }
+
+    /// What clients put in a URL: the DNS name on the ACME tier, where DNS resolves it, else the address.
+    #[allow(dead_code)]
+    pub fn host(&self) -> &str {
+        if self.acme.is_some() {
+            &self.name
+        } else {
+            &self.addr
+        }
+    }
+
+    /// The record fields every hosted run prints: the address, the name, the authority, and the chain the edge
+    /// served on the wire, read with `openssl s_client` and verified against `ca` for the name.
+    pub fn chain_note(&self, scratch: &Path) -> String {
+        use crate::common::acceptance::evidence;
+        let name = if self.acme.is_some() {
+            &self.name
+        } else {
+            &self.addr
+        };
+        let (chain, verified) = evidence::observe(&self.addr, name, self.port, &self.ca, scratch)
+            .unwrap_or_else(|e| panic!("cannot read the chain served by {}: {e}", self.named()));
+        let chain: Vec<String> = chain
+            .iter()
+            .map(|c| {
+                format!(
+                    "[subject={} issuer={} sha256={}]",
+                    c.subject, c.issuer, c.sha256
+                )
+            })
+            .collect();
+        assert!(
+            verified,
+            "the served chain did not verify for {name}: {chain:?}"
+        );
+        format!(
+            "address={} name={} authority={} chain-verified={verified} chain={}",
+            self.addr,
+            self.name,
+            self.acme
+                .as_deref()
+                .map(|d| format!("acme({d})"))
+                .unwrap_or_else(|| "deploy-configured".into()),
+            chain.join(" ")
+        )
     }
 
     pub fn origin(&self) -> String {
@@ -91,10 +171,12 @@ impl HostTarget {
         crate::common::acceptance::loopback_only(&mut cmd);
         cmd.env("NO_PROXY", format!("{},{}", self.name, self.addr))
             .env("no_proxy", format!("{},{}", self.name, self.addr));
-        cmd.args(["--silent", "--show-error", "--max-time", "20"])
-            .arg("--resolve")
-            .arg(format!("{}:{}:{}", self.name, self.port, self.addr))
-            .arg("--cacert")
+        cmd.args(["--silent", "--show-error", "--max-time", "20"]);
+        if self.acme.is_none() {
+            cmd.arg("--resolve")
+                .arg(format!("{}:{}:{}", self.name, self.port, self.addr));
+        }
+        cmd.arg("--cacert")
             .arg(ca)
             .args(["-X", method, "-H", "Content-Type: application/json"]);
         if !bearer.is_empty() {
@@ -127,14 +209,15 @@ impl HostTarget {
         crate::common::acceptance::loopback_only(&mut cmd);
         cmd.env("NO_PROXY", format!("{},{}", self.name, self.addr))
             .env("no_proxy", format!("{},{}", self.name, self.addr));
-        let out = cmd
-            .arg("-c")
-            .arg(format!("http.sslCAInfo={}", self.ca.display()))
-            .arg("-c")
-            .arg(format!(
+        cmd.arg("-c")
+            .arg(format!("http.sslCAInfo={}", self.ca.display()));
+        if self.acme.is_none() {
+            cmd.arg("-c").arg(format!(
                 "http.curloptResolve={}:{}:{}",
                 self.name, self.port, self.addr
-            ))
+            ));
+        }
+        let out = cmd
             .arg("-c")
             .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
             .args(["-c", "user.email=host@example.com", "-c", "user.name=Host"])
@@ -195,12 +278,16 @@ pub fn authority_for(dir: &Path, name: &str, addr: &str) -> Tls {
 pub fn host_target() -> (Host, HostTarget) {
     let mut h = Host::new_tls();
     let (addr, name) = (HostTarget::addr_from_env(), HostTarget::name_from_env());
-    let tls = authority_for(&h.scratch, &name, &addr);
+    let (tls, acme) = match acme_from_env(&h.scratch) {
+        Some((tls, directory)) => (tls, Some(directory)),
+        None => (authority_for(&h.scratch, &name, &addr), None),
+    };
     let target = HostTarget {
         addr,
         name,
         port: h.edge_port,
         ca: tls.ca.clone(),
+        acme,
     };
     h.tls = Some(tls);
     (h, target)

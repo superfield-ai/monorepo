@@ -494,9 +494,10 @@ fn a_blueprint_audit_through_the_hosted_public_api_returns_the_fixture_findings_
     assert_eq!(ledger(&mut db), vec!["5".to_string()]);
 
     record(&format!(
-        "target={} tier=\"{}\" blueprint-audit: release-pin=sha256:{pin} bun-in-image=yes fixture={SCENARIO} findings={} labels-match=yes billed=1x5",
+        "target={} tier=\"{}\" {} blueprint-audit: release-pin=sha256:{pin} bun-in-image=yes fixture={SCENARIO} findings={} labels-match=yes billed=1x5",
         t.named(),
         t.tier(),
+        t.chain_note(&h.scratch),
         got.len()
     ));
     h.stop(&spec);
