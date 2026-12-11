@@ -899,3 +899,30 @@ mod defeat {
         );
     }
 }
+
+/// Review of 11 December 2026, finding F5: one key pinned under two key ids
+/// is one signer, so it cannot meet a threshold of two alone.
+#[test]
+fn one_key_under_two_ids_counts_once_toward_the_quorum() {
+    let a = FenceSigner::from_seed(&[30; 32], [30; 16]).unwrap();
+    let mut alias = a.pinned();
+    alias.key_id = [31; 16];
+    let roster = Roster {
+        keys: vec![a.pinned(), alias],
+        threshold: 2,
+    };
+    let body = b"body";
+    let sig = a.sign(b"domain", body);
+    let sigs = [([30; 16], sig), ([31; 16], sig)];
+    assert_eq!(quorum_count(&roster, b"domain", body, &sigs), 1);
+    let b = &ops()[0];
+    let roster = Roster {
+        keys: vec![a.pinned(), b.pinned()],
+        threshold: 2,
+    };
+    let sigs = [
+        ([30; 16], sig),
+        (b.pinned().key_id, b.sign(b"domain", body)),
+    ];
+    assert_eq!(quorum_count(&roster, b"domain", body, &sigs), 2);
+}

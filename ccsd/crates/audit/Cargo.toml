@@ -4,6 +4,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ci]
+# `tests/review_record.rs` runs the review record checker over the security
+# review records (feature ccsd-human-security-review-optional).
+scans = ["ccsd/docs/code-reviews"]
+
 [features]
 # Test-only. Adds `Verifier::sign_without_readback`, the defeat run of
 # `tests/verifier.rs`. No binary and no default build has it.

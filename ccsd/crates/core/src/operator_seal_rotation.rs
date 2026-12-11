@@ -178,7 +178,7 @@ impl SealService {
         }
         let had = SoftwareSeal::has_retired(&self.dir);
         kill_point("svc_erase_before");
-        SoftwareSeal::erase_retired(&self.dir);
+        SoftwareSeal::erase_retired(&self.dir)?;
         kill_point("svc_erase_after");
         Ok(vec![codec::uint(u64::from(had))])
     }

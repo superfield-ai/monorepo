@@ -108,7 +108,9 @@ impl VerifierServer {
 
     fn handle(&self, c: &mut UnixStream) -> io::Result<()> {
         let mut req = [0u8; REQUEST_LEN];
-        c.read_exact(&mut req)?;
+        // One whole-request deadline, not one per read (finding R3).
+        let end = std::time::Instant::now() + crate::sink::REQUEST_DEADLINE;
+        crate::sink::read_by(c, &mut req, end)?;
         let stream = StreamId::from_wire(&req[..32]).ok_or(io::ErrorKind::InvalidData)?;
         let seq = u64::from_le_bytes(req[32..40].try_into().unwrap());
         let hash: [u8; 32] = req[40..].try_into().unwrap();

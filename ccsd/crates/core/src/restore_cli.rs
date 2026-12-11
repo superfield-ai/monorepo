@@ -164,9 +164,7 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
     };
     let mut cfg = Config::new(&store, store_id);
     cfg.fencing = fencing;
-    if let Some(sock) = v.get("--seal-socket") {
-        cfg.seal_service = Some(PathBuf::from(sock));
-    }
+    seal_setup(&mut cfg, v.get("--seal-socket").map(String::as_str))?;
     let prior_seal_instance = match v.get("--prior-seal-instance") {
         Some(h) => Some(unhex::<16>("--prior-seal-instance", h)?),
         None => None,
@@ -231,6 +229,30 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
     ) + &fence_report)
 }
 
+/// Points the restore at the seal service. With a fencing config the custody
+/// calls use the config's authenticated peer (service UID and pinned key, ADR
+/// 0038), the same one the fence probes use, and `--seal-socket` must name the
+/// config's `seal_socket`: a restore sends plaintext data keys to this socket,
+/// so it never talks to an unauthenticated or a second service.
+fn seal_setup(cfg: &mut Config, seal_socket: Option<&str>) -> Result<(), Failure> {
+    let Some(sock) = seal_socket else {
+        return Ok(());
+    };
+    let sock = PathBuf::from(sock);
+    if let Some(f) = &cfg.fencing {
+        if f.item1.seal_socket != sock {
+            return Err(Failure::Usage(format!(
+                "--seal-socket {} differs from the fencing config's seal_socket {}",
+                sock.display(),
+                f.item1.seal_socket.display()
+            )));
+        }
+        cfg.seal_peer = f.item1.seal_peer.clone();
+    }
+    cfg.seal_service = Some(sock);
+    Ok(())
+}
+
 /// The fence state and the evidence still owed, or the plain statement that
 /// the old writer is not fenced.
 fn fence_lines(rt: &Runtime, uid: u32, unfenced: bool) -> String {
@@ -263,5 +285,55 @@ fn fence_lines(rt: &Runtime, uid: u32, unfenced: bool) -> String {
             )
         }
         Err(e) => format!("writer_fence unreadable: {e:?}\n"),
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    fn fencing(dir: &std::path::Path) -> crate::runtime::FencingSetup {
+        let k = format!(
+            r#"{{"key_id":"{}","public_key":"{}"}}"#,
+            "01".repeat(16),
+            "02".repeat(32)
+        );
+        let body = format!(
+            r#"{{"mode":"manual","infrastructure_keys":[{k}],"quorum":{{"threshold":1,"keys":[{k}]}},
+            "max_credential_lifetime_secs":900,"seal_socket":"/s","seal_service_uid":990,"seal_service_key":"{}","provider_dir":"/p","gateway_dir":"/g",
+            "old_instance":"{}","new_instance":"{}"}}"#,
+            "03".repeat(32),
+            "aa".repeat(16),
+            "bb".repeat(16)
+        );
+        let p = dir.join("f.json");
+        std::fs::write(&p, body).unwrap();
+        crate::fencing_config::load(&p, Profile::Hardened).unwrap()
+    }
+
+    /// The restore's custody calls carry plaintext data keys to the seal
+    /// service, so they must use the fencing config's authenticated peer.
+    #[test]
+    fn a_fenced_restore_talks_to_the_seal_service_as_the_pinned_peer() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(d.path(), [7; 16]);
+        cfg.fencing = Some(fencing(d.path()));
+        assert!(seal_setup(&mut cfg, Some("/s")).is_ok());
+        assert_eq!(cfg.seal_service, Some(PathBuf::from("/s")));
+        assert_eq!(cfg.seal_peer.uid, 990);
+        assert_eq!(cfg.seal_peer.key, Some([3; 32]));
+    }
+
+    #[test]
+    fn a_seal_socket_other_than_the_fencing_configs_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(d.path(), [7; 16]);
+        cfg.fencing = Some(fencing(d.path()));
+        let refused = matches!(
+            seal_setup(&mut cfg, Some("/other")),
+            Err(Failure::Usage(m)) if m.contains("differs")
+        );
+        assert!(refused, "a second seal socket must be refused");
+        assert_eq!(cfg.seal_service, None);
     }
 }
