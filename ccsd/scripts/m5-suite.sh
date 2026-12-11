@@ -44,6 +44,7 @@ steps=(
   "fence-wire|ccsd-core|fence_wire_process|ADR 0027 each evidence kind activates, serve-before-activation defeat"
   "fencing-partition|ccsd-core|fencing_partition_process|D-11/AR-06 partitioned writer, two live daemons, defeat"
   "install|ccsd-core|install_process|ADR 0030 hardened startup aborts by name, install check from real facts"
+  "hardened-custody|ccsd-core|hardened_custody_process|I1 hardened start needs the seal service and the hardened checkpoint store, software KEK defeat"
   "release-artifacts|ccsd-core|release_artifacts|ADR 0028 verified manifest, each defect refused, wrong key defeat"
   "shard-access|ccsd-core|shard_access_enrollment_process|D-01 D-02 D-04 D-08 two shards, clone, token expiry, wrong binding"
   "shard-recovery|ccsd-core|shard_recovery_process|D-05 D-09 provisioning crash, replaced host, fail closed, fallback defeat"

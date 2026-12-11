@@ -200,6 +200,11 @@ test-defeat-macos-refusal = []
 # Test-only. Makes `install::check` skip the store directory control, for the
 # defeat run of `tests/install_process.rs`. No binary and no default build has it.
 test-defeat-skip-install-check = []
+# Test-only. `CCSD_TEST_DEFEAT_HARDENED_CUSTODY` drops the hardened profile's
+# requirement of `--seal-service` and the hardened external checkpoint store,
+# for the defeat run of `tests/hardened_custody_process.rs`. No binary and no
+# default build has it.
+test-defeat-hardened-custody = []
 test-defeat-rotation-policy = []
 # Test-only. Adds `runtime::Config::unopenable_signing_key` and the `ccsd`
 # environment variable `CCSD_TEST_UNOPENABLE_SIGNING_KEY`: every code-signing
@@ -318,7 +323,7 @@ test-journal-group-hooks = []
 test-startup-pause = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
+ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-defeat-hardened-custody", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency
