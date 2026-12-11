@@ -32,6 +32,8 @@
 //! opens the socket 0660 to that group (ADR 0038), and `--allow-uid U1,U2`
 //! names the peers answered (default: the verifier's own UID). The test-only
 //! `--test-skip-sink-peer-check 1` skips the sink check (the defeat run).
+//! The test-only `--test-incarnation-by-name` counts any stream id the sink
+//! holds as proof of its incarnation, the rule before review finding R1.
 
 use std::path::PathBuf;
 
@@ -112,18 +114,33 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         let seed = arr::<32>(seed_text.trim());
         let key_id = arr(&get("--key-id"));
         let skip = cfg!(feature = "test-skip-scan") && m.contains_key("--test-skip-scan");
+        let by_name = m.contains_key("--test-incarnation-by-name");
+        // The alarm thread reads the same key source as the receipt path.
+        let alarm_keys = keys.clone();
         // The verifier is built in the thread: its sink handle is not Send.
         std::thread::spawn(move || {
             let issuer = ReceiptIssuer::from_seed(&seed, key_id).expect("seed");
             let store = FrozenStore::open(&dir, false).expect("state dir");
-            let v =
+            #[allow(unused_mut)]
+            let mut v =
                 Verifier::new(Box::new(sink), [0; 65], [0; 32], issuer).with_frozen_store(store);
-            let mut watch = AlarmWatch::new(v, &file).expect("alarm file");
+            #[cfg(feature = "test-defeat-incarnation-by-name")]
+            {
+                v.incarnation_by_name = by_name;
+            }
+            let _ = by_name;
+            let mut watch = AlarmWatch::new(v, &file)
+                .expect("alarm file")
+                .with_keys(alarm_keys);
             loop {
                 watch.tick(skip);
                 std::thread::sleep(every);
             }
         });
+    }
+    #[cfg(feature = "test-defeat-incarnation-by-name")]
+    {
+        v.incarnation_by_name = m.contains_key("--test-incarnation-by-name");
     }
     let gid: Option<u32> = m.get("--socket-gid").map(|g| {
         g.parse().unwrap_or_else(|_| {

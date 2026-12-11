@@ -31,6 +31,7 @@ fn now_secs() -> u64 {
 }
 
 /// Where the verifier learns the audit keys of core's stream epochs.
+#[derive(Clone)]
 pub enum KeySource {
     /// A file of 130 hex digits, read before every request, so an operator can
     /// pin the audit key of a restarted core. Kept for a verifier that has no
@@ -99,6 +100,26 @@ pub fn fetch_epochs(socket: &Path, core_uid: u32) -> Result<Vec<(StreamId, Epoch
     }
 }
 
+/// Gives `v` what `keys` names now: the key file's key, or core's epochs
+/// read over its checked socket. The receipt path and the alarm thread both
+/// call it, so a newer incarnation counts the same in each (review finding R1).
+pub fn load_keys(keys: &KeySource, v: &mut Verifier) -> Result<(), String> {
+    match keys {
+        KeySource::File(f) => {
+            let key = std::fs::read_to_string(f)
+                .ok()
+                .and_then(|t| unhex(t.trim()))
+                .and_then(|b| <[u8; 65]>::try_from(b).ok())
+                .ok_or("audit key file unreadable")?;
+            v.set_audit_key(key);
+            Ok(())
+        }
+        KeySource::Core { socket, core_uid } => v
+            .set_epochs(fetch_epochs(socket, *core_uid)?)
+            .map_err(|e| format!("{e:?}")),
+    }
+}
+
 impl VerifierServer {
     pub fn new(verifier: Verifier, keys: Option<KeySource>) -> Self {
         Self {
@@ -128,26 +149,10 @@ impl VerifierServer {
         let seq = u64::from_le_bytes(req[32..40].try_into().unwrap());
         let hash: [u8; 32] = req[40..].try_into().unwrap();
         let mut v = self.verifier.lock().unwrap_or_else(|p| p.into_inner());
-        match &self.keys {
-            Some(KeySource::File(f)) => {
-                let key = std::fs::read_to_string(f)
-                    .ok()
-                    .and_then(|t| unhex(t.trim()))
-                    .and_then(|b| <[u8; 65]>::try_from(b).ok());
-                match key {
-                    Some(k) => v.set_audit_key(k),
-                    None => return reply(c, 1, b"audit key file unreadable"),
-                }
+        if let Some(keys) = &self.keys {
+            if let Err(e) = load_keys(keys, &mut v) {
+                return reply(c, 1, e.as_bytes());
             }
-            Some(KeySource::Core { socket, core_uid }) => match fetch_epochs(socket, *core_uid) {
-                Ok(list) => {
-                    if let Err(e) = v.set_epochs(list) {
-                        return reply(c, 1, format!("{e:?}").as_bytes());
-                    }
-                }
-                Err(e) => return reply(c, 1, e.as_bytes()),
-            },
-            None => {}
         }
         match v.request_receipt(stream, seq, hash, now_secs()) {
             Ok(r) => {
