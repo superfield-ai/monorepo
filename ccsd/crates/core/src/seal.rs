@@ -439,29 +439,7 @@ impl SealBackend for SoftwareSeal {
         {
             return Err(SealError::InvalidBinding);
         }
-        let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| SealError::Unavailable)?;
-        let cipher = XChaCha20Poly1305::new((&self.kek[..]).into());
-        let aad = if defeat_binding() {
-            Vec::new()
-        } else {
-            binding.aad()
-        };
-        let ct = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: key,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| SealError::Unavailable)?;
-        let mut out = Vec::with_capacity(HEADER_LEN + ct.len());
-        out.push(BLOB_VERSION);
-        out.extend_from_slice(&binding.hash());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        Ok(out)
+        seal_blob(&self.kek, key, binding)
     }
 
     fn unseal(
@@ -470,35 +448,11 @@ impl SealBackend for SoftwareSeal {
         binding: &Binding,
         _auth: &UnsealAuth,
     ) -> Result<Zeroizing<Vec<u8>>, SealError> {
-        if blob.len() < HEADER_LEN + TAG_LEN
-            || blob.len() > HEADER_LEN + MAX_PLAINTEXT + TAG_LEN
-            || blob[0] != BLOB_VERSION
-        {
-            return Err(SealError::CorruptBlob);
-        }
+        check_blob_shape(blob)?;
         if binding.config_digest != self.config_digest() || binding.epoch != self.epoch {
             return Err(SealError::InvalidBinding);
         }
-        if !defeat_binding() && blob[1..33] != binding.hash() {
-            return Err(SealError::InvalidBinding);
-        }
-        let nonce = &blob[33..HEADER_LEN];
-        let cipher = XChaCha20Poly1305::new((&self.kek[..]).into());
-        let aad = if defeat_binding() {
-            Vec::new()
-        } else {
-            binding.aad()
-        };
-        cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: &blob[HEADER_LEN..],
-                    aad: &aad,
-                },
-            )
-            .map(Zeroizing::new)
-            .map_err(|_| SealError::CorruptBlob)
+        open_blob(&self.kek, blob, binding)
     }
 
     fn health(&self) -> Health {
@@ -508,6 +462,80 @@ impl SealBackend for SoftwareSeal {
             Health::Unavailable
         }
     }
+}
+
+/// Wraps `key` under `kek` for `binding`: `version || binding hash || nonce
+/// || ciphertext || tag`. The caller has checked the epoch, the configuration
+/// digest and the length. Shared by every backend that holds a KEK in memory
+/// while it works ([`SoftwareSeal`], `crate::pkcs11_seal::Pkcs11Seal`).
+pub(crate) fn seal_blob(
+    kek: &[u8; KEY_LEN],
+    key: &[u8],
+    binding: &Binding,
+) -> Result<Vec<u8>, SealError> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| SealError::Unavailable)?;
+    let cipher = XChaCha20Poly1305::new((&kek[..]).into());
+    let aad = if defeat_binding() {
+        Vec::new()
+    } else {
+        binding.aad()
+    };
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: key,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| SealError::Unavailable)?;
+    let mut out = Vec::with_capacity(HEADER_LEN + ct.len());
+    out.push(BLOB_VERSION);
+    out.extend_from_slice(&binding.hash());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Refuses a blob whose length or version is wrong before any key is used.
+pub(crate) fn check_blob_shape(blob: &[u8]) -> Result<(), SealError> {
+    if blob.len() < HEADER_LEN + TAG_LEN
+        || blob.len() > HEADER_LEN + MAX_PLAINTEXT + TAG_LEN
+        || blob[0] != BLOB_VERSION
+    {
+        return Err(SealError::CorruptBlob);
+    }
+    Ok(())
+}
+
+/// Opens a blob made by [`seal_blob`] under `kek` for `binding`.
+pub(crate) fn open_blob(
+    kek: &[u8; KEY_LEN],
+    blob: &[u8],
+    binding: &Binding,
+) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    check_blob_shape(blob)?;
+    if !defeat_binding() && blob[1..33] != binding.hash() {
+        return Err(SealError::InvalidBinding);
+    }
+    let nonce = &blob[33..HEADER_LEN];
+    let cipher = XChaCha20Poly1305::new((&kek[..]).into());
+    let aad = if defeat_binding() {
+        Vec::new()
+    } else {
+        binding.aad()
+    };
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: &blob[HEADER_LEN..],
+                aad: &aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| SealError::CorruptBlob)
 }
 
 /// An AEAD key built for one entry. Exposed to the vault only.
