@@ -106,7 +106,9 @@ impl HostTarget {
     }
 
     /// The record fields every hosted run prints: the address, the name, the authority, and the chain the edge
-    /// served on the wire, read with `openssl s_client` and verified against `ca` for the name.
+    /// served on the wire, read with `openssl s_client` and verified against `ca` for the name. A test binary that
+    /// shares this module without printing a record leaves it unused.
+    #[allow(dead_code)]
     pub fn chain_note(&self, scratch: &Path) -> String {
         use crate::common::acceptance::evidence;
         let name = if self.acme.is_some() {
