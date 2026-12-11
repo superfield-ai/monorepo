@@ -112,29 +112,52 @@ fn tmpdir(tag: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
-/// Ports already handed out in this process. The kernel may hand the same
-/// ephemeral port back as soon as it is released, and two declarations of one
-/// table may not share a loopback port, so a port is never handed out twice.
+/// Ports already handed out in this process, so a port is never handed out twice:
+/// two declarations of one table may not share a loopback port.
 static TAKEN_PORTS: std::sync::Mutex<BTreeSet<u16>> = std::sync::Mutex::new(BTreeSet::new());
 
-/// A free loopback port, found by binding and releasing one. A declaration
-/// names a port, so a test that runs beside others has to pick one that is
-/// free rather than hard-code it.
+/// The relay window `fastenv serve` gives, 24 hours. A test that is not about expiry
+/// uses it, so its relay cannot end while the test runs, however loaded the host. A
+/// fixed 120 s window ended `an_egress_pair_is_reused_after_each_connection` at
+/// connection 197 of 200 at a load of 40 (`fastenv-network-relay-tests-hold-under-host-load`).
+const SERVED_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The lowest port handed out. The fixed ports of this file (8091 to 8093) are below it.
+const PORT_FLOOR: u16 = 10_000;
+
+/// A free loopback port, found by binding and releasing one. A declaration names a
+/// port, so a test that runs beside others has to pick one that is free rather than
+/// hard-code it.
+///
+/// The port comes from below the kernel's ephemeral range. The fixture agent shares
+/// the host's network namespace, and it binds the port only at prepare, long after
+/// this returns. Every peer, daemon and worker this binary starts binds port 0 or
+/// connects out, and the kernel gives those ports from the ephemeral range only. A
+/// port from that range could go to another test's peer in the gap, and the agent
+/// then cannot listen, so the job's connection reaches that peer instead
+/// (`fastenv-network-relay-tests-hold-under-host-load`).
 fn free_port() -> u16 {
-    for _ in 0..256 {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-            l.local_addr().expect("the bound address").port()
-        };
-        if TAKEN_PORTS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(port)
-        {
-            return port;
+    let ephemeral_low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32_768);
+    assert!(
+        ephemeral_low > PORT_FLOOR + 1_000,
+        "the ephemeral range starts at {ephemeral_low}, which leaves no room below it"
+    );
+    let span = u32::from(ephemeral_low - PORT_FLOOR);
+    // Start where this process's id says, so two copies of the binary rarely meet.
+    let start = std::process::id().wrapping_mul(7_919) % span;
+    let mut taken = TAKEN_PORTS.lock().unwrap_or_else(|p| p.into_inner());
+    for i in 0..span {
+        let port = PORT_FLOOR + ((start + i) % span) as u16;
+        if taken.contains(&port) || TcpListener::bind(localhost(port)).is_err() {
+            continue;
         }
+        taken.insert(port);
+        return port;
     }
-    panic!("no unused loopback port was found");
+    panic!("no unused loopback port was found below {ephemeral_low}");
 }
 
 fn localhost(port: u16) -> SocketAddr {
@@ -1902,7 +1925,7 @@ fn a_first_outbound_connection_at_31_seconds_after_prepare_succeeds() {
         &["app-db"],
         None,
         Arc::new(SystemResolver),
-        120_000,
+        SERVED_TTL_MS,
         None,
         relay::Defeat::None,
     )
@@ -1970,7 +1993,7 @@ fn a_destination_reset_ends_the_pump_thread() {
         &["app-db"],
         None,
         Arc::new(SystemResolver),
-        120_000,
+        SERVED_TTL_MS,
         None,
         relay::Defeat::None,
     )
@@ -2066,7 +2089,7 @@ fn a_revoke_during_connect_lets_no_byte_flow() {
         &["app-db"],
         None,
         Arc::clone(&resolver) as Arc<dyn Resolve>,
-        120_000,
+        SERVED_TTL_MS,
         None,
         relay::Defeat::None,
     )
@@ -3052,7 +3075,7 @@ fn ingress_relay(tag: &str, decl: Declared, reuse: bool, defeat: relay::Defeat) 
         &["web"],
         None,
         Arc::new(SystemResolver),
-        120_000,
+        SERVED_TTL_MS,
         None,
         defeat,
         reuse,
@@ -3259,7 +3282,7 @@ fn an_egress_pair_is_reused_after_each_connection() {
         &["app-db"],
         None,
         Arc::new(SystemResolver),
-        120_000,
+        SERVED_TTL_MS,
         None,
         relay::Defeat::None,
         true,
@@ -3331,7 +3354,7 @@ fn max_connections_and_a_bad_frame_still_spend() {
         &["app-db"],
         None,
         Arc::new(SystemResolver),
-        60_000,
+        SERVED_TTL_MS,
         None,
         relay::Defeat::None,
         true,
@@ -3800,7 +3823,7 @@ fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
         declarations: Arc::new(Declarations::load(decls).expect("the table")),
         granted: vec!["app-db".to_owned()],
         health: None,
-        expires_unix_ms: clock.now_ms() + 120_000,
+        expires_unix_ms: clock.now_ms() + SERVED_TTL_MS,
         clock,
         resolver: Arc::new(SystemResolver),
         ledger: None,
