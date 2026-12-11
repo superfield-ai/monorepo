@@ -76,4 +76,4 @@ S1, S2, C1, F5, R3, R5 and I4 are fixed in `e96cfb12b` with tests. Defeat runs: 
 
 ## Human sign-off
 
-None. No human has reviewed this record or the code at `4baccebb9`. When a human signs, replace this paragraph with one line in the form `- **Signed:** <name>, <day> <month> <year>, commit <sha in backticks>`, naming the commit they reviewed. `python3 scripts/check-ccsd-review-record.py` checks this record: every finding has a closer, the reviewed commit resolves, and a human reviewer needs a signed line.
+None. No human has reviewed this record or the code at `4baccebb9`. When a human signs, replace this paragraph with one line in the form `- **Signed:** <name>, <day> <month> <year>, commit <sha in backticks>`, naming the commit they reviewed. `python3 ccsd/crates/audit/tests/check-review-record.py` checks this record: every finding has a closer, the reviewed commit resolves, and a human reviewer needs a signed line.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check-ccsd-review-record.py: checks a ccsd security review record (feature ccsd-human-security-review-optional).
+"""check-review-record.py: checks a ccsd security review record (feature ccsd-human-security-review-optional).
 
 Contract, for the record named on the command line:
   1. It names its tier and its reviewer. An `ai-agent-review` record names the reviewer as an AI agent with a model.
@@ -9,10 +9,11 @@ Contract, for the record named on the command line:
   4. It has a `## Human sign-off` section. The section says `None.` or holds a line that names a human, a date and a
      commit. A record that claims a human reviewer must carry such a line.
 
-Run:      python3 scripts/check-ccsd-review-record.py ccsd/docs/code-reviews/2026-12-11-m5-ai-agent-security-review.md
-Selftest: python3 scripts/check-ccsd-review-record.py --selftest (the defeat runs: a finding with no closer, and a
+Run:      python3 ccsd/crates/audit/tests/check-review-record.py ccsd/docs/code-reviews/2026-12-11-m5-ai-agent-security-review.md
+Selftest: python3 ccsd/crates/audit/tests/check-review-record.py --selftest (the defeat runs: a finding with no closer, and a
           human reviewer with no sign-off line, each fail)
-Exits 0 when every check passes, 1 otherwise.
+--no-git skips resolving shas in git (the CI image test, ccsd/crates/audit/tests/review_record.rs): a closer must
+still be a sha or a feature id. Exits 0 when every check passes, 1 otherwise.
 """
 
 import os
@@ -82,7 +83,7 @@ def check(text, resolve=True):
 
 
 def selftest():
-    path = os.path.join(os.path.dirname(__file__), "..", "ccsd", "docs", "code-reviews",
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "docs", "code-reviews",
                         "2026-12-11-m5-ai-agent-security-review.md")
     good = open(path).read()
     fails = 0
@@ -104,10 +105,15 @@ def selftest():
 def main():
     if sys.argv[1:] == ["--selftest"]:
         return selftest()
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    resolve = True
+    if args[:1] == ["--no-git"]:
+        resolve, args = False, args[1:]
+    if len(args) != 1:
         print(__doc__)
         return 2
-    errs = check(open(sys.argv[1]).read())
+    sys.argv[1:] = args
+    errs = check(open(sys.argv[1]).read(), resolve=resolve)
     for e in errs:
         print("FAIL:", e)
     print("FAIL" if errs else "PASS", sys.argv[1])
