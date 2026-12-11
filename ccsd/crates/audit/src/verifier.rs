@@ -274,8 +274,8 @@ impl Verifier {
             let obj = match ahead.pop_front().ok_or(SinkError::NotFound) {
                 Ok(o) => o,
                 Err(SinkError::NotFound) => {
-                    let later = self.sink.sequences(stream).map_err(Refusal::Sink)?;
-                    return Err(if later.iter().any(|s| *s > n) {
+                    let highest = self.sink.span(stream).map_err(Refusal::Sink)?.highest;
+                    return Err(if highest > n {
                         Refusal::Gap { sequence: n }
                     } else {
                         Refusal::NotRetained { sequence: n }
@@ -398,13 +398,7 @@ impl Verifier {
             if s.incarnation >= newest {
                 continue;
             }
-            let high = self
-                .sink
-                .sequences(*s)
-                .map_err(Refusal::Sink)?
-                .last()
-                .copied()
-                .unwrap_or(0);
+            let high = self.sink.span(*s).map_err(Refusal::Sink)?.highest;
             seen.push((*s, high));
         }
         let frozen = match &self.store {
