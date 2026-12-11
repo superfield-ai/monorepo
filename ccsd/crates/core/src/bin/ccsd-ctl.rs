@@ -41,7 +41,7 @@
 //! ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR]
-//!     --checkpoint-socket SOCKET --checkpoint-key HEX64
+//!     [--checkpoint-socket SOCKET --checkpoint-key HEX64] (hardened: from the install config)
 //!     [--checkpoint-hardened] [--development-reset] [--profile development|hardened]
 //!     [--fencing-config FILE] [--seal-socket SOCKET] [--development-unfenced] (ADR 0039)
 //! ccsd-ctl receipt-key create FILE
@@ -340,7 +340,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
   ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
-  ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
+  ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] [--checkpoint-socket SOCKET --checkpoint-key HEX64] [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
   ccsd-ctl receipt-key create FILE";
 
 /// Longest workload name.

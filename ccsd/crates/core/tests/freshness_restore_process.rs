@@ -28,6 +28,14 @@
 //! check cannot refuse it: the live head is the check that does, so that is the
 //! switch used.
 //!
+//! OLD INCARNATION (review of 11 December 2026, finding C2). A at incarnation
+//! 1 is backed up and restored as B at incarnation 2. A is not fenced out and
+//! commits twice more, past B's counter. The checkpoint store refuses A's
+//! publishes, a restore of A's later vault is `StaleBackup`, and B's backup
+//! still restores. DEFEAT RUN: `ccsd-ctl restore --test-defeat-restore-incarnation`
+//! (feature `test-defeat-restore-incarnation`) drops the incarnation comparison,
+//! and A's later vault restores with freshness proven.
+//!
 //! ONE UID. A second user needs sudo, which is root, and was not used.
 //! Processes are separated by process, 0700 directory and key only.
 //!
@@ -565,4 +573,64 @@ fn a_peer_without_the_pinned_publisher_key_cannot_raise_the_counter() {
         CheckpointSigner::from_seed(&PUBLISHER_SEED).unwrap(),
     ));
     assert_eq!(pinned.publish(&body), Ok(1));
+}
+
+/// Finding C2: A (incarnation 1) commits after B (incarnation 2) was restored
+/// from A's backup. Returns the restore of A's later vault and, outside the
+/// defeat run, the restore of B's backup.
+fn old_incarnation(defeat: bool) -> ((bool, String), Option<(bool, String)>) {
+    let w = world();
+    let primary = primary_store(&w);
+    let a = Ccsd::start(&w, &primary);
+    a.import("/db/one");
+    let a_backup = w.p("a1.vault");
+    std::fs::copy(primary.join("vault.db"), &a_backup).unwrap();
+    let (ok, text) = ctl_restore(&w, &primary, &a_backup, "b", &["--checkpoint-hardened"]);
+    assert!(ok, "B restores from A's backup: {text}");
+    assert!(text.contains("restored incarnation 1 -> 2"), "{text}");
+    assert_eq!(checkpoint_count(&w), 2, "B's restore commit published");
+    let b_backup = w.p("b.vault");
+    std::fs::copy(w.p("b").join("vault.db"), &b_backup).unwrap();
+    // A is not fenced out: it commits twice more, past B's counter.
+    a.import("/db/two");
+    a.import("/db/three");
+    assert_eq!(
+        checkpoint_count(&w),
+        2,
+        "the store refuses the old incarnation's publishes"
+    );
+    let a_late = w.p("a2.vault");
+    std::fs::copy(primary.join("vault.db"), &a_late).unwrap();
+    drop(a);
+    let mut extra = vec!["--checkpoint-hardened"];
+    if defeat {
+        extra.push("--test-defeat-restore-incarnation");
+    }
+    let a_restore = ctl_restore(&w, &primary, &a_late, "ta", &extra);
+    let b_restore =
+        (!defeat).then(|| ctl_restore(&w, &primary, &b_backup, "tb", &["--checkpoint-hardened"]));
+    (a_restore, b_restore)
+}
+
+#[test]
+fn an_old_incarnation_that_publishes_after_a_newer_one_cannot_restore() {
+    let ((ok, text), b) = old_incarnation(false);
+    assert!(
+        !ok && text.contains("StaleBackup"),
+        "A's later vault: {text}"
+    );
+    let (ok, text) = b.unwrap();
+    assert!(ok, "B's backup still restores: {text}");
+    assert!(text.contains("restored incarnation 2 -> 3"), "{text}");
+    assert!(text.contains("freshness proven"), "{text}");
+}
+
+/// The defeat run: without the incarnation comparison A's later vault passes
+/// on its counter, so the refusal asserted above fails against it.
+#[test]
+fn defeat_run_without_the_incarnation_comparison_the_old_lineage_restores() {
+    let ((ok, text), _) = old_incarnation(true);
+    assert!(ok, "the defeated restore must pass: {text}");
+    assert!(text.contains("restored incarnation 1 -> 2"), "{text}");
+    assert!(text.contains("freshness proven"), "{text}");
 }

@@ -299,6 +299,12 @@ pub struct Config {
     /// `audit_rotation_tests.rs`.
     #[cfg(any(test, feature = "test-defeat-audit-rotation"))]
     pub defeat_skip_epoch_publication: bool,
+    /// Test-only: a restore skips the incarnation comparison of
+    /// `Freshness::Checkpoint`, so a backup of a superseded incarnation passes
+    /// on its counter alone. The defeat run of
+    /// `tests/freshness_restore_process.rs` (ADR 0031, finding C2).
+    #[cfg(any(test, feature = "test-defeat-restore-incarnation"))]
+    pub defeat_restore_incarnation: bool,
     /// Test-only: `rotation_start` skips the administrator and `Rotate` policy
     /// check. The defeat run of `tests/rotation_process.rs` sets it (feature
     /// `test-defeat-rotation-policy`, this crate's own dev-dependency).
@@ -570,6 +576,8 @@ impl Config {
             defeat_enrollment_expiry: false,
             #[cfg(any(test, feature = "test-defeat-audit-rotation"))]
             defeat_skip_epoch_publication: false,
+            #[cfg(any(test, feature = "test-defeat-restore-incarnation"))]
+            defeat_restore_incarnation: false,
             #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
             defeat_app_jwt_check: false,
             #[cfg(any(test, feature = "test-defeat-rotation-policy"))]

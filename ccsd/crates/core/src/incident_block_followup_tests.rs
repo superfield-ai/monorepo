@@ -248,6 +248,7 @@ fn restore_with(source: &Env, info: &BackupInfo, latch: &Path, defeat: bool) -> 
             uid: ADMIN,
             evidence: FencingEvidence::DevelopmentUnfenced,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },
@@ -382,6 +383,7 @@ fn a_store_of_a_newer_format_is_refused_by_name_and_left_as_it_was() {
             uid: ADMIN,
             evidence: FencingEvidence::DevelopmentUnfenced,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },

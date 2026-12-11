@@ -16,6 +16,15 @@
 //! `--development-reset` and `--development-unfenced`, and a hardened restore
 //! checks freshness from the store.
 //!
+//! PINNED CHECKPOINT STORE (review of 11 December 2026, finding C3). Under
+//! `--profile hardened` the checkpoint socket, its UID and the verifier key come
+//! from the fencing config, the install config. A `--checkpoint-key` on argv
+//! that differs from it is refused, a config that root does not own is refused,
+//! and a config that pins another UID for the checkpoint store is refused
+//! before the restore sends it anything. A test cannot make a root-owned file,
+//! so the passing runs name their own UID with `--test-install-config-owner`
+//! (feature `test-install-config-owner`).
+//!
 //! DEFEAT RUN. `--development-unfenced` is the old behavior (no fence). The
 //! same daemon on that store reaches the policy check, not the fence gate: the
 //! old writer is not fenced. This is what a build that skipped the refusal would leave.
@@ -183,6 +192,11 @@ impl World {
 
     /// `ccsd-ctl restore` into a new directory `name`: (ok, output).
     fn restore(&self, name: &str, extra: &[&str]) -> (bool, String, PathBuf) {
+        self.restore_with_key(name, &self.ckpt_key, extra)
+    }
+
+    /// The same with `key` as the `--checkpoint-key` on argv.
+    fn restore_with_key(&self, name: &str, key: &str, extra: &[&str]) -> (bool, String, PathBuf) {
         let t = private(&self.p(name));
         let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
             .arg("restore")
@@ -190,7 +204,7 @@ impl World {
             .args(["--store", t.to_str().unwrap()])
             .args(["--store-id", &hex(&STORE)])
             .args(["--checkpoint-socket", self.ckpt_sock.to_str().unwrap()])
-            .args(["--checkpoint-key", &self.ckpt_key])
+            .args(["--checkpoint-key", key])
             .args([
                 "--checkpoint-publisher-seed-file",
                 self.p("pub.seed").to_str().unwrap(),
@@ -397,7 +411,8 @@ fn world() -> World {
         format!(
             r#"{{"mode":"infrastructure","infrastructure_keys":[{}],"quorum":{{"threshold":2,"keys":[{}]}},
 "max_credential_lifetime_secs":900,"seal_socket":"{}","seal_service_uid":{},"seal_service_key":"{}","provider_dir":"{}","gateway_dir":"{}",
-"old_instance":"{}","new_instance":"{}"}}"#,
+"old_instance":"{}","new_instance":"{}",
+"checkpoint_socket":"{}","checkpoint_service_uid":{},"checkpoint_key":"{}"}}"#,
             key_json(&infra.pinned()),
             ops.iter()
                 .map(|s| key_json(&s.pinned()))
@@ -409,10 +424,15 @@ fn world() -> World {
             private(&r.join("providers")).display(),
             private(&r.join("gateway")).display(),
             hex(&old),
-            hex(&new)
+            hex(&new),
+            ckpt_sock.display(),
+            me(),
+            ckpt_key
         ),
     )
     .unwrap();
+    // The install config: not group or other writable, whatever the umask.
+    std::fs::set_permissions(&fence_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
     World {
         root,
         _sink: sink,
@@ -502,6 +522,7 @@ fn the_hardened_profile_restores_fenced_with_freshness_from_the_store() {
     let w = world();
     let mut a = fa(&w);
     a.extend(["--profile".into(), "hardened".into()]);
+    a.extend(["--test-install-config-owner".into(), me().to_string()]);
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     let (ok, text, t) = w.restore("hardened", &a);
     assert!(ok, "hardened restore: {text}");
@@ -532,4 +553,62 @@ fn defeat_the_unfenced_restore_serves_without_evidence() {
         matches!(&m, Message::RuntimeRefused { code, .. } if *code != CODE_FENCED),
         "without a fence nothing holds the restored store: {m:?}"
     );
+}
+
+/// Finding C3: under hardened nothing the caller says picks the checkpoint
+/// store. An operator's own verifier key on argv, a config root does not own,
+/// and a config that pins another UID for the store are each refused, and
+/// none leaves a restored store behind.
+#[test]
+fn a_hardened_restore_trusts_only_the_install_configs_checkpoint_store() {
+    let w = world();
+    let me_s = me().to_string();
+    let hardened = |cfg: &Path, owner: bool| {
+        let mut a = vec![
+            "--fencing-config".to_string(),
+            cfg.display().to_string(),
+            "--profile".into(),
+            "hardened".into(),
+        ];
+        if owner {
+            a.extend(["--test-install-config-owner".into(), me_s.clone()]);
+        }
+        a
+    };
+    let run = |name: &str, key: &str, a: &[String]| {
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        w.restore_with_key(name, key, &a)
+    };
+    // An operator's own checkpoint store has its own verifier key.
+    let own_key = hex(&CheckpointSigner::from_seed(&[0x5a; 32])
+        .unwrap()
+        .public_key());
+    let (ok, text, t) = run("hkey", &own_key, &hardened(&w.fence_cfg, true));
+    assert!(
+        !ok && text.contains("--checkpoint-key differs from the install config"),
+        "{text}"
+    );
+    assert!(!t.join("vault.db").exists() && !t.join("fence.log").exists());
+    // Production asks for root's file. This one is the test user's.
+    let (ok, text, t) = run("hroot", &w.ckpt_key, &hardened(&w.fence_cfg, false));
+    assert!(
+        !ok && text.contains("must be a file owned by UID 0"),
+        "{text}"
+    );
+    assert!(!t.join("vault.db").exists());
+    // The config pins another UID for the checkpoint store: the restore sends
+    // nothing to the socket and no freshness is proven.
+    let foreign = w.p("foreign.json");
+    let body = std::fs::read_to_string(&w.fence_cfg).unwrap().replace(
+        &format!(r#""checkpoint_service_uid":{}"#, me()),
+        &format!(r#""checkpoint_service_uid":{}"#, me() + 1),
+    );
+    std::fs::write(&foreign, body).unwrap();
+    std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (ok, text, t) = run("huid", &w.ckpt_key, &hardened(&foreign, true));
+    assert!(!ok && text.contains("CheckpointUnavailable"), "{text}");
+    assert!(!t.join("vault.db").exists());
+    // The install config's own store restores.
+    let (ok, text, _) = run("hok", &w.ckpt_key, &hardened(&w.fence_cfg, true));
+    assert!(ok && text.contains("freshness proven"), "{text}");
 }

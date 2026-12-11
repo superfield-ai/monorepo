@@ -245,15 +245,19 @@ impl CheckpointStore for CheckpointService {
                 // restore trusts, so a lower one would let an older backup pass.
                 // A later incarnation (a restore) may start lower. The same
                 // position needs the same manifest (a retry), else it is a fork.
-                // An older incarnation keeps publishing until fenced out: its
-                // checkpoints are retained, and its lower counters are refused.
-                // (Review finding, ADR 0031.)
+                // Once a later incarnation has published, an older one is
+                // refused whatever its counter: an old writer that keeps
+                // committing until it is fenced out would otherwise become
+                // newest, make the restored store's backups stale and let its
+                // own superseded lineage restore as a second copy of the new
+                // incarnation (review of 11 December 2026, finding C2, ADR
+                // 0031). Its commits stand and stay unpublished.
                 if self.jump_too_far(body, Some(&c)) {
                     return Err(CheckpointError::Invalid);
                 }
                 let b = &body;
                 let w = &c.body;
-                if b.incarnation < w.incarnation && b.vault_counter < w.vault_counter {
+                if b.incarnation < w.incarnation {
                     return Err(CheckpointError::Stale);
                 }
                 // With publisher authentication (the hardened store) a later
