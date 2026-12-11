@@ -795,9 +795,14 @@ fn print_ratios(label: &str, rows: &[(usize, u64)]) {
 
 const FIXTURE_BYTES: usize = 256 << 20;
 
+// legacy-4 as restated by the planner on 10 December 2026: at 99 percent identical the measured
+// ratio is within 1 percent of the ideal 1 + (N-1)u, and at 99.9 percent identical it is at most
+// 1.05, for N of 2, 8 and 32, by allocated blocks on a 256 MiB or larger incompressible fixture.
+
 #[test]
 fn storage_ratio_for_n_near_identical_vms_is_near_one_point_oh_one() {
     // 1023 of 1024 chunks identical (99.9 percent), incompressible, 256 MiB per VM.
+    assert!(FIXTURE_BYTES >= 256 << 20);
     let fx = Fixture::new(FIXTURE_BYTES);
     let rows = ingest_vms(&fx, 1, &[2, 8, 32], Sharing::Shared);
     print_ratios("99.9% identical, allocated blocks", &rows);
@@ -820,8 +825,10 @@ fn storage_ratio_for_n_near_identical_vms_is_near_one_point_oh_one_at_99_percent
     // 99 percent identical means about 1 percent of every VM is its own. N VMs then hold the base
     // plus (N-1) unique shares, so the ideal ratio is 1 + (N-1) * 0.0098, which is 1.0098 at
     // N=2, 1.07 at N=8 and 1.30 at N=32. No store can do better on incompressible content, so the
-    // 1.05 bound cannot hold at N=8 and N=32 for this fixture. The assertion is the ideal plus
-    // 1 percent for manifests and directories.
+    // 1.05 bound cannot hold at N=8 and N=32 for this fixture. The assertion is the restated
+    // legacy-4: the measured ratio is within 1 percent of the ideal (relative), with u the unique
+    // fraction after chunk rounding (10 of 1024 chunks).
+    assert!(FIXTURE_BYTES >= 256 << 20);
     let fx = Fixture::new(FIXTURE_BYTES);
     let unique = 10; // 10 of 1024 chunks
     let rows = ingest_vms(&fx, unique, &[2, 8, 32], Sharing::Shared);
@@ -833,8 +840,8 @@ fn storage_ratio_for_n_near_identical_vms_is_near_one_point_oh_one_at_99_percent
         let ideal = 1.0 + (*n as f64 - 1.0) * share;
         println!("[advisory] N={n}: measured {ratio:.4}, ideal {ideal:.4}");
         assert!(
-            ratio <= ideal + 0.01,
-            "N={n}: {ratio:.4} vs ideal {ideal:.4}"
+            (ratio - ideal).abs() <= 0.01 * ideal,
+            "N={n}: {ratio:.4} is not within 1 percent of the ideal {ideal:.4}"
         );
         assert!(
             ratio >= ideal - 0.001,
