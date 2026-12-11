@@ -91,6 +91,9 @@ pub struct Workload {
     pub after: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub user: Option<String>,
+    /// The spec says `accounts: separate`: the workload runs as its numeric `user`, an account of its own, on every
+    /// tier ("Separate accounts" in `docs/design/deploy.md`, `ServiceSpec::own_account`).
+    pub own_account: bool,
     pub network: Network,
     /// With `network: bridge`, the names of the other jobs and services of this spec that this one may reach, and
     /// that may reach it (docs/design/runtime.md, "Bridge network"). Refused on any other network.
@@ -1335,6 +1338,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
     }
     Ok(Workload {
+        own_account: false,
         name,
         image,
         layout,
@@ -2015,8 +2019,8 @@ impl Spec {
                 )),
             }
         };
-        let jobs = list(f.get("jobs"), true)?;
-        let services = list(f.get("services"), false)?;
+        let mut jobs = list(f.get("jobs"), true)?;
+        let mut services = list(f.get("services"), false)?;
         // The legacy launcher gives host files to the workload's user, so it needs the numbers. The native
         // provider owns no host file by this name: it resolves the name in the image (`native_deploy`).
         if !matches!(selection, melt_runtime::native::Selection::Native { .. }) {
@@ -2045,6 +2049,9 @@ impl Spec {
                 ))
             }
         };
+        for w in jobs.iter_mut().chain(services.iter_mut()) {
+            w.own_account = separate_accounts;
+        }
         let pg_rotation = match f.get("pg_rotation") {
             None => Vec::new(),
             Some(v) => pg_rotation::parse_list(v)?,
@@ -2691,6 +2698,7 @@ impl Workload {
         s.read_only_root = self.read_only_root;
         s.stop_grace = Duration::from_secs(self.stop_grace_secs);
         s.user = self.user.clone();
+        s.own_account = self.own_account;
         s.mounts = self.mounts(root);
         s.tcp_ports = self.ports.clone();
         if let Some(h) = self

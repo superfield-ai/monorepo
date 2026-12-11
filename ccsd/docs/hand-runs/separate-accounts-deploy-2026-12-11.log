@@ -1,0 +1,95 @@
+Hand run, 11 December 2026: feature melt-separate-accounts-for-ccsd-brokers-and-workloads, criterion 1 (legacy-1):
+melt deploy with `accounts: separate` starts each workload and the broker under its own UID, and CCSD's administrator
+UID runs no workload. Advisory, never run in CI (ci/not-run-in-ci.tsv).
+Host: a throwaway container (monorepo-ci image, Debian 13, --network none, default capabilities, no --privileged,
+a tmpfs at /w). Its root made four accounts with useradd: ccadmin 52001 (CCSD's administrator, runs melt deploy),
+ccbroker 52002 (the rotation broker), wlalpha 52003 (the probe job) and wlbeta 52004 (the web service), then ran the
+test as ccadmin with setpriv, holding CAP_SETUID, CAP_SETGID, CAP_CHOWN and CAP_KILL as ambient capabilities and
+nothing else. melt, ccsd, ccsd-ctl, ccsd-pg-broker and the test were built on the developer host and mounted read-only;
+the static probe and hello fixtures were built there with rustc. Postgres is melt_runtime::testpg (the test's fixture,
+run as ccadmin; not a workload of the deploy).
+Command (inside the container, as root):
+  setpriv --reuid 52001 --regid 52001 --clear-groups --inh-caps +setuid,+setgid,+chown,+kill \
+    --ambient-caps +setuid,+setgid,+chown,+kill env -i ... SEPARATE_ACCOUNTS_UIDS=52001,52002,52003,52004 \
+    SEPARATE_ACCOUNTS_WORK=/w/work SEPARATE_ACCOUNTS_FIXTURES=/fx MELT_TEST_RUNTIME_ROOT=/w/m \
+    <separate_accounts_deploy_hand_run test binary> --ignored --test-threads=1 --nocapture
+Test file: melt/crates/melt-cli/tests/separate_accounts_deploy_hand_run.rs
+What it shows: the broker melt deploy started runs as 52002 and the web service as 52004 (all four UIDs, no
+supplementary group, no capability, no_new_privs), the probe job ran as 52003 and logged in to Postgres through the
+broker with no password, no process of 52001 runs a program from a container tree, and melt deploy stop ends both and
+leaves no container directory. Defeat run: the same spec with the web service on 52001 is refused and starts nothing;
+without `accounts: separate` the web service that names 52004 runs as 52001, as the one-account model always did.
+Before this run's fixes, two earlier runs failed with "container launch failed at start the service: Permission
+denied": the runtime entered the service's data directory as the administrator after giving it to the service's
+account. The launcher now enters it after the switch.
+----
+accounts:
+uid=52001(ccadmin) gid=52001(ccadmin) groups=52001(ccadmin)
+uid=52002(ccbroker) gid=52002(ccbroker) groups=52002(ccbroker)
+uid=52003(wlalpha) gid=52003(wlalpha) groups=52003(wlalpha)
+uid=52004(wlbeta) gid=52004(wlbeta) groups=52004(wlbeta)
+kernel: 6.8.0-147-generic  image: Debian GNU/Linux 13 (trixie)
+runs as: setpriv --reuid 52001 --regid 52001 --clear-groups --inh-caps +setuid,+setgid,+chown,+kill --ambient-caps +setuid,+setgid,+chown,+kill
+----
+
+running 2 tests
+test defeat_run_a_workload_on_the_administrators_uid_is_refused_and_one_account_runs_it_as_the_administrator ... $ melt deploy -> 2
+refused: accounts: separate: service web runs with group 52001, the deploying account's. A workload's group is its own
+refused: accounts: separate: service web runs as UID 52001, the deploying UID, which is CCSD's administrator. The administrator's account runs no workload
+nothing was changed
+$ melt deploy -> 0
+launcher tier: unprivileged
+warning: services run on the unprivileged tier. There are no namespaces, so isolation is weak. Landlock, seccomp, and cgroup limits are a confinement aid, not a security boundary. Do not run an image you do not trust. no cgroup limits: cannot make a child of /sys/fs/cgroup/ with memory and pids limits (Read-only file system (os error 30)); services run without memory, process, or CPU limits
+web: imported sha256:b91960811ca6c5c40448f0af6cf2d6faa6fd5864a8570b7883450121eb291f9b from /w/work/run-53_defeat/layout
+web: will deploy (new in this release)
+web: running sha256:b91960811ca6c5c40448f0af6cf2d6faa6fd5864a8570b7883450121eb291f9b (pid 163)
+release r1 is running
+one-account web service: pid 163 Uid 52001	52001	52001	52001 Gid 52001	52001	52001	52001 Groups [] CapEff 0000000000000000 CapAmb 0000000000000000 NoNewPrivs 1
+$ melt deploy stop -> 0
+web stopped (Unobserved)
+ok
+test separate_accounts_deploy_starts_each_workload_and_the_broker_under_its_own_uid ... accounts: Accounts { admin: 52001, broker: 52002, work_a: 52003, work_b: 52004 }
+$ melt deploy -> 0
+pg_rotation app_rw: provisioned rotation admin a_53_own, group g_53_own and logins b_53_own (active) and n_53_own, and stored /melt/db/app_rw and /melt/db/app_rw-rotation-admin in CCSD
+pg_rotation app_rw: started ccsd-pg-broker in rotation mode at /w/work/run-53_own/app/.s.PGSQL.6571 (pair b_53_own and n_53_own, group g_53_own)
+pg_rotation app_rw: started the session supervisor (pid 254), which renews the broker's session and rebinds it after a core restart
+launcher tier: unprivileged
+warning: services run on the unprivileged tier. There are no namespaces, so isolation is weak. Landlock, seccomp, and cgroup limits are a confinement aid, not a security boundary. Do not run an image you do not trust. no cgroup limits: cannot make a child of /sys/fs/cgroup/ with memory and pids limits (Read-only file system (os error 30)); services run without memory, process, or CPU limits
+probe: imported sha256:4f76b36095c250b201ea7c4c5f91c1502d7bf6c248322dd67cde8d13b2640b25 from /w/work/run-53_own/layout
+web: imported sha256:b91960811ca6c5c40448f0af6cf2d6faa6fd5864a8570b7883450121eb291f9b from /w/work/run-53_own/layout
+web: will deploy (new in this release)
+job probe: done
+web: running sha256:b91960811ca6c5c40448f0af6cf2d6faa6fd5864a8570b7883450121eb291f9b (pid 262)
+release r1 is running
+broker: pid 234 Uid 52002	52002	52002	52002 Gid 52002	52002	52002	52002 Groups [] CapEff 0000000000000000 CapAmb 0000000000000000 NoNewPrivs 1
+web service: pid 262 Uid 52004	52004	52004	52004 Gid 52004	52004	52004	52004 Groups [] CapEff 0000000000000000 CapAmb 0000000000000000 NoNewPrivs 1
+probe job: /out/result owned by UID 52003: user=b_53_own
+processes of the administrator's account (ADMIN 52001):
+  191 ccsd --socket /w/work/run-53_own/sock/core.sock --store /w/work/run-53_own/store/s
+  209 ccsd-ctl --socket /w/work/run-53_own/sock/core.sock session keep
+  211 ccsd-pg-broker --core-socket /w/work/run-53_own/sock/core.sock --broker-uid 52001
+  230 sleep 1 
+  254 melt deploy pg-supervise /w/work/run-53_own/src/deploy.yaml app_rw
+  53 separate_accounts_deploy_hand_run-941817235a51712b --ignored --test-threads=1 --nocapture 
+  71 sh -c 
+trap '' HUP INT
+pattern=$MELT_REAP_PATTERN
+case $pattern in
+/*/*) ;;
+*) echo
+  86 postgres -D /w/m/run/53-1/data -c listen_addresses=127.0.0.1
+  87 postgres: checkpointer     
+  88 postgres: background writer     
+  90 postgres: walwriter     
+  91 postgres: autovacuum launcher     
+  92 postgres: logical replication launcher     
+$ melt deploy stop -> 0
+web stopped (Unobserved)
+pg_rotation app_rw: stopped the session supervisor (pid 254)
+pg_rotation app_rw: stopped the broker (pid 234)
+stopped: the web service and the broker exited, no container directory left
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.39s
+
+rc=0

@@ -71,6 +71,12 @@ pub struct ServiceSpec {
     /// Accept weak isolation. The unprivileged tier has no network, user, or PID namespace, so it refuses a spec
     /// that asks for a private network or another user unless this is set. The other tiers ignore it.
     pub weak_isolation_ok: bool,
+    /// Run as the numeric `user` itself, an account of its own (`accounts: separate`, "Separate accounts" in
+    /// `docs/design/deploy.md`). The unprivileged tier, which otherwise runs every service as the invoking user,
+    /// then switches to that UID and GID with no supplementary group and gives it the service's own directories.
+    /// That needs `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN` and `CAP_KILL` on the invoking account. A user that is not
+    /// numeric, root or the invoking UID is refused. The root tier always runs as `user`.
+    pub own_account: bool,
 }
 
 impl ServiceSpec {
@@ -91,6 +97,7 @@ impl ServiceSpec {
             mounts: Vec::new(),
             tcp_ports: Vec::new(),
             weak_isolation_ok: false,
+            own_account: false,
         }
     }
 }
@@ -406,7 +413,12 @@ impl Runtime {
                     if let Some(cg) = self.container_cgroups() {
                         let _ = Cgroup::existing(cg.join(&record.id)).remove();
                     }
-                    let _ = remove_tree(&containers.join(&record.id));
+                    let dir = containers.join(&record.id);
+                    let _ = if self.tier == Tier::Unprivileged {
+                        crate::unpriv::remove_container_dir(&dir)
+                    } else {
+                        remove_tree(&dir)
+                    };
                     why
                 }
                 (Adoption::Refused(why), _) => why,
@@ -445,7 +457,12 @@ impl Runtime {
             let cg = Cgroup::existing(e.path());
             cg.kill();
             let _ = cg.remove();
-            let _ = remove_tree(&self.root.join("containers").join(&id));
+            let dir = self.root.join("containers").join(&id);
+            let _ = if self.tier == Tier::Unprivileged {
+                crate::unpriv::remove_container_dir(&dir)
+            } else {
+                remove_tree(&dir)
+            };
         }
     }
 

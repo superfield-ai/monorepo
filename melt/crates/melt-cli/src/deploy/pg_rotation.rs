@@ -1377,6 +1377,14 @@ mod tests {
         assert_eq!(account_refusals(&good), Vec::<String>::new());
         let (d, root) = (&good.pg_rotation[0], 0);
         assert_eq!((d.owner_uid, d.broker_uid, root), (5001, 5003, 0));
+        // Every workload's launch asks the runtime for its own account, as the numeric user named.
+        for w in good.jobs.iter().chain(&good.services) {
+            let s = w
+                .service_spec(Path::new("/nonexistent/pgrot-unit"))
+                .unwrap();
+            assert!(s.own_account, "{}", w.name);
+            assert_eq!(s.user, w.user);
+        }
         let refused = |spec: &Spec, want: &str| {
             let got = account_refusals(spec);
             assert!(got.iter().any(|l| l.contains(want)), "{want}: {got:?}");
@@ -1474,6 +1482,14 @@ mod tests {
         let spec = Spec::parse(&text).unwrap();
         assert!(!spec.separate_accounts);
         assert_eq!(account_refusals(&spec), Vec::<String>::new());
+        // The one-account model asks the runtime for no account switch: the invoking user runs every workload.
+        for w in spec.jobs.iter().chain(&spec.services) {
+            assert!(
+                !w.service_spec(Path::new("/nonexistent/pgrot-unit"))
+                    .unwrap()
+                    .own_account
+            );
+        }
         assert_eq!(spec.pg_rotation[0].owner_uid, admin);
         assert_eq!(spec.pg_rotation[0].broker_uid, admin);
         // And `accounts` takes only its two words.

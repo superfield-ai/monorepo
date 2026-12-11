@@ -464,11 +464,23 @@ impl Image {
         &self,
         dir: &Path,
     ) -> std::result::Result<Option<Identity>, String> {
-        let uid = unsafe { libc::geteuid() };
+        // SAFETY: geteuid and getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        self.service_identity_for(dir, uid, gid)
+    }
+
+    /// [`Image::service_identity`] for a service that runs as `uid` and `gid`, an account of its own
+    /// (`ServiceSpec::own_account`), and not as the invoking user.
+    pub(crate) fn service_identity_for(
+        &self,
+        dir: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> std::result::Result<Option<Identity>, String> {
         if no_identity() || self.names_uid(uid) || self.nss_wrapper().is_none() {
             return Ok(None);
         }
-        self.supply_identity(dir).map(Some)
+        self.supply_identity_for(dir, uid, gid).map(Some)
     }
 
     /// Whether the image's own `/etc/passwd` has an entry for `uid`.
@@ -495,8 +507,17 @@ impl Image {
 
     /// Write a passwd and a group file in `dir` that name the invoking uid and gid, with `dir` as the home.
     fn supply_identity(&self, dir: &Path) -> std::result::Result<Identity, String> {
-        let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
+        // SAFETY: geteuid and getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        self.supply_identity_for(dir, uid, gid)
+    }
+
+    fn supply_identity_for(
+        &self,
+        dir: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> std::result::Result<Identity, String> {
         let passwd = dir.join("nss-passwd");
         let group = dir.join("nss-group");
         let home = dir.to_string_lossy();

@@ -1509,7 +1509,11 @@ impl Container {
                 ))
             })?;
         }
-        remove_tree(&self.dir)?;
+        if self.tier == Tier::Unprivileged {
+            crate::unpriv::remove_container_dir(&self.dir)?;
+        } else {
+            remove_tree(&self.dir)?;
+        }
         if self.network == Network::Bridge {
             let _net = net::lock();
             let containers = self.dir.parent().unwrap_or(&self.dir);
