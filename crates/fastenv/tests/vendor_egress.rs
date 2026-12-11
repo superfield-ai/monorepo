@@ -53,24 +53,65 @@ fn tmpdir(tag: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
+/// Ports already handed out in this process, so a port is never handed out twice.
 static TAKEN_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 
+/// The lowest port handed out.
+const PORT_FLOOR: u16 = 10_000;
+
+/// The low bound of the kernel's ephemeral range: ports a port-0 bind or an
+/// outbound connect can be given.
+fn ephemeral_low() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32_768)
+}
+
 /// A free loopback port no other test of this process was handed.
+///
+/// The port comes from below the kernel's ephemeral range. The relay agent binds
+/// it only after the fork, long after this returns. Every fixture and echo server
+/// this binary starts binds port 0 or connects out, and the kernel gives those
+/// ports from the ephemeral range only. A port from that range could go to another
+/// peer in the gap, and the agent then cannot listen
+/// (`fastenv-vendor-egress-test-ports-below-ephemeral-range`, the same fix as
+/// network_relay.rs got in `fastenv-network-relay-tests-hold-under-host-load`).
 fn free_port() -> u16 {
-    for _ in 0..256 {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-            l.local_addr().expect("the bound address").port()
-        };
-        if TAKEN_PORTS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(port)
+    let ephemeral_low = ephemeral_low();
+    assert!(
+        ephemeral_low > PORT_FLOOR + 1_000,
+        "the ephemeral range starts at {ephemeral_low}, which leaves no room below it"
+    );
+    let span = u32::from(ephemeral_low - PORT_FLOOR);
+    // Start where this process's id says, so two copies of the binary rarely meet.
+    let start = std::process::id().wrapping_mul(7_919) % span;
+    let mut taken = TAKEN_PORTS.lock().unwrap_or_else(|p| p.into_inner());
+    for i in 0..span {
+        let port = PORT_FLOOR + ((start + i) % span) as u16;
+        if taken.contains(&port)
+            || TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).is_err()
         {
-            return port;
+            continue;
         }
+        taken.insert(port);
+        return port;
     }
-    panic!("no unused loopback port was found");
+    panic!("no unused loopback port was found below {ephemeral_low}");
+}
+
+/// Every port handed out is below the ephemeral range and handed out once. The
+/// defeat run of `fastenv-vendor-egress-test-ports-below-ephemeral-range`: a
+/// free_port that binds port 0 fails here.
+#[test]
+fn free_port_hands_out_unique_ports_below_the_ephemeral_range() {
+    let low = ephemeral_low();
+    let ports: Vec<u16> = (0..8).map(|_| free_port()).collect();
+    for &p in &ports {
+        assert!(p < low, "port {p} is in the ephemeral range from {low}");
+    }
+    let unique: BTreeSet<u16> = ports.iter().copied().collect();
+    assert_eq!(unique.len(), ports.len(), "{ports:?}");
 }
 
 // ---- the loopback TLS fixture -----------------------------------------------
