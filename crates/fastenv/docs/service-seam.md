@@ -1247,8 +1247,9 @@ two servers running at once on one host (parallel tests) each need their own nam
   mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
-- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes` plus 64 KiB) and
-  optional absolute `spool_dir` (default `<state_dir>/state/logs`). It sets `wire_server::LogCapture` on the
+- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes` plus 64 KiB),
+  optional `ended_retention_secs` (above zero, default 604800, 7 days: how long an ended job's closed capture stays
+  readable, "What an ended job's capture costs") and optional absolute `spool_dir` (default `<state_dir>/state/logs`). It sets `wire_server::LogCapture` on the
   declared-gap profile with a per-start redaction key, so the daemon advertises `logs` and captures every job's
   output. Absent: output is drained and discarded and `logs` is not advertised ("The job output capture").
 - `relay`: the bounded TCP relay table, a list of `relay::Declared` entries (feature
@@ -3144,6 +3145,38 @@ work-class capacity is taken and capture never draws on it, so closing a
 capture, recording its gaps and releasing it stay possible with the work budget
 exhausted; a spool bound the headroom cannot cover refuses the capture as
 `cleanup-headroom` and charges nothing.
+
+What an ended job's capture costs (feature `fastenv-log-budget-released-when-job-ends`, 11 December 2026).
+`open_capture` charges the whole spool bound (`max_raw_bytes` plus `max_public_bytes`) as `log:<inc>`. Before this
+feature only `release_capture` gave it back, and only `remove` called that. The melt scheduler removes only prepared
+jobs that never ran, so every job that exited or was stopped kept its bound for ever, and a restart kept it too. On
+carbonext staging 63 ended jobs held 1061093376 of the 1071644672 `log_bytes` budget while their spools held 37 MB,
+and every later job ran with its output discarded (`no capture spool for this job`). Now:
+
+- `close_capture` lowers the `log:<inc>` charge to the raw and public bytes the spool still retains, with
+  `Ledger::shrink`. A shrink only lowers a charge, refuses a raise as `shrink-raises`, and is never refused by a
+  budget. A publication after the close settles the charge again, and never raises it. The closed capture stays
+  readable through `logs` until it is released.
+- `Pipeline::open` closes what did not survive, then sets each closed capture's charge to its retained bytes, so a
+  restart frees what a closed spool no longer holds.
+- `retain` releases every closed capture that closed `ended_retention_secs` ago or earlier: both reservations are
+  released and its `raw/` and `public/` dirs are deleted. `open_capture` runs it first. A new capture that still does
+  not fit, in the work budget or the cleanup headroom, releases the oldest closed captures one at a time until it
+  fits. A capture that is still open is never shrunk or released for room.
+
+Closed is the pipeline's word for ended: `pump` closes a capture at the end of file of the job's output pipe. Not
+claimed: a publication after the close can leave the retained bytes up to one raw segment plus the markers above
+the charge, because a shrink never raises it. The melt scheduler still does not remove exited replicas; that is a
+melt change and out of scope.
+
+| Case                                                                                            | What it asserts                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `log_pipeline::tests::closed_captures_never_exhaust_the_log_budget`                             | 20 captures open, write and close in turn on a budget of 4 spools, every one is charged its retained bytes after close, none is released for room, and the first one's output is still readable                                                                 |
+| `log_pipeline::tests::defeat_run_a_closed_capture_that_keeps_its_bound_exhausts_the_log_budget` | Defeat run (`Defeat::ClosedCaptureKeepsItsBound`): with no shrink at close and no release for room, the fifth open fails `Budget(Exhausted { dim: LogBytes })` with four ended jobs holding the whole budget                                                    |
+| `log_pipeline::tests::a_restart_charges_closed_captures_by_their_retained_bytes`                | Captures that kept their bound, one of them never closed, are charged exactly their retained bytes after a reopen, which match the files on disk, and the cleanup records are unchanged                                                                         |
+| `log_pipeline::tests::retention_reclaims_the_oldest_ended_capture_for_a_new_one`                | A new capture that does not fit releases the oldest closed capture and deletes its dirs; a retention pass on a test clock releases the captures older than `ended_retention_secs` and keeps the younger ones; the live capture keeps its whole bound throughout |
+| `quota::admission::tests::shrink_lowers_a_charge_and_never_refuses`                             | A shrink lowers a charge with the budget full, the freed room admits new work, a raise is refused by name, and the lower charge is durable                                                                                                                      |
+| `runtime_log_pipeline::a_restart_over_closed_captures_charges_only_what_their_spools_hold`      | Real `/bin/sh` jobs pumped through real pipes keep their bounds under the defeat; the restart charges only what their spools hold and a new capture fits at once                                                                                                |
 
 Restart. `Pipeline::open` bumps the capture generation and reconciles every
 segment file against its durable length before anything is served. A file
