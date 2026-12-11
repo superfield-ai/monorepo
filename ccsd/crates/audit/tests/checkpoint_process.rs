@@ -220,7 +220,7 @@ fn commits_publish_restore_reads_freshness_and_a_stale_sink_is_refused() {
     let info = rt.backup_vault(me(), &backup).unwrap();
 
     // The backup is the newest commit: a hardened restore from the store passes.
-    let (_rt, report) = Runtime::restore(
+    let (rt1, report) = Runtime::restore(
         target(&w, &primary, "t1", true),
         &backup,
         request(Freshness::External),
@@ -230,12 +230,20 @@ fn commits_publish_restore_reads_freshness_and_a_stale_sink_is_refused() {
     assert_eq!(report.from_counter, info.counter);
     // The restore's commit published too.
     assert_eq!(objects(&w).len(), 3);
-    drop(_rt);
 
-    // Criterion 2: the primary commits again, so the backup is now older than
-    // the newest checkpoint and is refused as rolled back.
+    // The primary is now the older incarnation. Its commit stands but the
+    // service refuses to publish it, so it cannot become newest (review of
+    // 11 December 2026, finding C2, ADR 0031).
     secret(&rt, "/app/b");
-    assert_eq!(objects(&w).len(), 4);
+    assert_eq!(objects(&w).len(), 3);
+
+    // Criterion 2: the restored incarnation commits again, so the backup is
+    // now older than the newest checkpoint and is refused as rolled back.
+    rt1.confirm_reconcile(me()).unwrap();
+    let before = objects(&w).len();
+    secret(&rt1, "/app/c");
+    assert_eq!(objects(&w).len(), before + 1);
+    drop(rt1);
     let t2 = w.root.join("t2");
     let err = Runtime::restore(
         target(&w, &primary, "t2", true),
