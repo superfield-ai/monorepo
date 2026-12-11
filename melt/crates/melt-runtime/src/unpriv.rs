@@ -380,6 +380,10 @@ pub(crate) struct Launch<'a> {
 
 pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
     let process = l.image.process();
+    let account = own_account(l.spec).map_err(|reason| Error::Refused {
+        step: "switch to the service's own account",
+        reason,
+    })?;
     let refused = refusals(l.spec);
     if !refused.is_empty() {
         return Err(Error::Refused {
@@ -414,9 +418,9 @@ pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
         tmp: dir.join("tmp"),
         volumes: volumes.iter().map(|v| dir.join("root").join(v)).collect(),
     };
-    let outcome = start(&l, &layout, &dir, &layer_dirs, &volumes);
+    let outcome = start(&l, &layout, &dir, &layer_dirs, &volumes, account);
     if outcome.is_err() {
-        let _ = fs::remove_dir_all(&dir);
+        let _ = remove_container_dir(&dir);
     }
     outcome
 }
@@ -427,6 +431,7 @@ fn start(
     dir: &Path,
     layer_dirs: &[PathBuf],
     volumes: &[String],
+    account: Option<(u32, u32)>,
 ) -> Result<Container> {
     let process = l.image.process();
     for d in [&layout.data, &layout.tmp] {
@@ -498,10 +503,11 @@ fn start(
     // The service runs as the invoking uid, and its programs read the image's own user database, which seldom names
     // that uid. The image's libnss_wrapper then serves an entry for it, the way `testpg` does (`plain::Image`).
     let image = plain::Image { root: root.clone() };
-    if let Some(id) = image
-        .service_identity(&layout.data)
-        .map_err(Error::Invalid)?
-    {
+    let identity = match account {
+        Some((uid, gid)) => image.service_identity_for(&layout.data, uid, gid),
+        None => image.service_identity(&layout.data),
+    };
+    if let Some(id) = identity.map_err(Error::Invalid)? {
         for (k, mut v) in id.vars() {
             // A preload the image or the spec names stays, after the wrapper.
             if k == "LD_PRELOAD" {
@@ -543,7 +549,18 @@ fn start(
         .and_then(|w| plain::resolve_in(root, &w))
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| layout.data.clone());
-    cmd.current_dir(workdir);
+    // A service of its own account enters its directory once it is that account: the data directory is its own and
+    // closed to the invoking account. The C string is made here, so the child only makes the system call.
+    let own_workdir = match account {
+        Some(_) => Some(
+            std::ffi::CString::new(workdir.as_os_str().as_encoded_bytes())
+                .map_err(|_| Error::Invalid(format!("{} holds a NUL byte", workdir.display())))?,
+        ),
+        None => {
+            cmd.current_dir(workdir);
+            None
+        }
+    };
 
     // Everything the child needs is made here, so the code between fork and exec only makes system calls.
     let ruleset = landlock::build(&policy_for(l.spec, layout)).map_err(|e| Error::Refused {
@@ -589,6 +606,16 @@ fn start(
         .stdout(log.try_clone()?)
         .stderr(log)
         .process_group(0);
+    if let Some((uid, gid)) = account {
+        // The service's own directories become its account's: its data and temporary directories, and the image's
+        // volumes, which are copies. The tree stays the invoking user's and read-only to the service.
+        for d in [&layout.data, &layout.tmp] {
+            sys::lchown(d, uid, gid)?;
+        }
+        for v in &layout.volumes {
+            chown_tree(v, uid, gid)?;
+        }
+    }
     let ruleset_fd = ruleset.as_raw_fd();
     let procs_fd = procs.as_ref().map(|f| f.as_raw_fd());
     // SAFETY: the closure makes only system calls on descriptors that stay open until `spawn` returns, and reads
@@ -605,8 +632,25 @@ fn start(
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // The service's own account, while the invoking account's CAP_SETUID and CAP_SETGID are still held.
+            if let Some((uid, gid)) = account {
+                become_account(uid, gid)?;
+            }
+            if let Some(w) = &own_workdir {
+                if libc::chdir(w.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             // After the cgroup write, and before the supervisor forks, so it holds none either.
             drop_capabilities()?;
+            if account.is_some() {
+                // The UID change made this process not dumpable, so the path supervisor, of the same account, could
+                // not read its memory at the first system call it stops. Exec would set it again; with no capability
+                // left there is nothing to guard until then.
+                if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             landlock::restrict(ruleset_fd)?;
             // After Landlock, so the supervisor is inside the service's domain. Before the service's seccomp, so
             // no path call stops before it is attached. The supervisor installs its own filter once attached.
@@ -685,6 +729,175 @@ struct CapData {
 
 const CAP_VERSION_3: u32 = 0x2008_0522;
 const CAP_SETPCAP: u32 = 8;
+const CAP_CHOWN: u32 = 0;
+const CAP_KILL: u32 = 5;
+const CAP_SETGID: u32 = 6;
+const CAP_SETUID: u32 = 7;
+
+/// What running a service as an account of its own takes from the invoking account: `CAP_SETUID` and `CAP_SETGID`
+/// to start it as that account, `CAP_CHOWN` to give it its directories, `CAP_KILL` to stop it.
+const OWN_ACCOUNT_CAPS: [(u32, &str); 4] = [
+    (CAP_SETUID, "CAP_SETUID"),
+    (CAP_SETGID, "CAP_SETGID"),
+    (CAP_CHOWN, "CAP_CHOWN"),
+    (CAP_KILL, "CAP_KILL"),
+];
+
+/// `uid` or `uid:gid`, as numbers. A bare `uid` is its own group, as `melt deploy` reads it.
+fn numeric_account(user: &str) -> Option<(u32, u32)> {
+    match user.split_once(':') {
+        Some((u, g)) => Some((u.parse().ok()?, g.parse().ok()?)),
+        None => {
+            let u = user.parse().ok()?;
+            Some((u, u))
+        }
+    }
+}
+
+/// The account a service with `own_account` runs as, given the invoking UID and its effective capability set
+/// (capabilities 0 to 31). `None` when the spec does not ask for one. Refuses, by name, a user that is not numeric,
+/// root (UID or group 0), the invoking UID, and an invoking account that lacks a capability it takes.
+pub(crate) fn account_for(
+    spec: &ServiceSpec,
+    euid: u32,
+    effective: u32,
+) -> std::result::Result<Option<(u32, u32)>, String> {
+    if !spec.own_account {
+        return Ok(None);
+    }
+    let user = spec.user.as_deref().unwrap_or("");
+    let (uid, gid) = numeric_account(user).ok_or_else(|| {
+        format!(
+            "service {} runs as an account of its own and names no numeric user (uid or uid:gid), got {user:?}",
+            spec.name
+        )
+    })?;
+    if uid == 0 || gid == 0 {
+        return Err(format!(
+            "service {} would run as root ({user}). An account of its own is never root",
+            spec.name
+        ));
+    }
+    if uid == euid {
+        return Err(format!(
+            "service {} would run as UID {uid}, the invoking account. An account of its own is another account",
+            spec.name
+        ));
+    }
+    let missing: Vec<&str> = OWN_ACCOUNT_CAPS
+        .iter()
+        .filter(|(c, _)| effective & (1 << c) == 0)
+        .map(|(_, n)| *n)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "service {} runs as UID {uid}, which needs {} on the invoking account (UID {euid}), and it does not hold {}",
+            spec.name,
+            OWN_ACCOUNT_CAPS.map(|(_, n)| n).join(", "),
+            missing.join(", ")
+        ));
+    }
+    Ok(Some((uid, gid)))
+}
+
+/// [`account_for`] for this process.
+fn own_account(spec: &ServiceSpec) -> std::result::Result<Option<(u32, u32)>, String> {
+    if !spec.own_account {
+        return Ok(None);
+    }
+    // SAFETY: geteuid has no preconditions, and capget writes only the two structs it is given.
+    let (euid, caps) = unsafe { (libc::geteuid(), capget()) };
+    let caps = caps.map_err(|e| format!("read this process's capabilities: {e}"))?;
+    account_for(spec, euid, caps[0].effective)
+}
+
+/// Give a directory and everything under it to `uid` and `gid`. Symbolic links are changed, never followed.
+fn chown_tree(dir: &Path, uid: u32, gid: u32) -> Result<()> {
+    sys::lchown(dir, uid, gid)?;
+    if fs::symlink_metadata(dir)?.is_dir() {
+        for e in fs::read_dir(dir)? {
+            chown_tree(&e?.path(), uid, gid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Become `uid` and `gid` with no supplementary group, between `fork` and `exec`. Raw system calls, as the root
+/// tier makes them. The capabilities are dropped after it, by [`drop_capabilities`].
+///
+/// # Safety
+///
+/// Only between `fork` and `exec`, in the child.
+unsafe fn become_account(uid: u32, gid: u32) -> std::io::Result<()> {
+    let empty: [libc::gid_t; 0] = [];
+    for r in [
+        libc::syscall(libc::SYS_setgroups, 0usize, empty.as_ptr()),
+        libc::syscall(libc::SYS_setresgid, gid, gid, gid),
+        libc::syscall(libc::SYS_setresuid, uid, uid, uid),
+    ] {
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Remove a container directory. When a service ran as an account of its own, the directories it owns hold its
+/// files, which the invoking account cannot remove: `rm` runs as their owner first to empty them, and the invoking
+/// account then removes the rest. The common case, every directory the invoking account's, is one removal.
+pub(crate) fn remove_container_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if fs::symlink_metadata(dir.join("data")).is_ok_and(|m| m.uid() != me) {
+        let mut foreign = Vec::new();
+        foreign_dirs(dir, me, &mut foreign);
+        let rm = ["/usr/bin/rm", "/bin/rm"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file());
+        for (path, uid, gid) in foreign {
+            let Some(rm) = rm else { break };
+            let mut cmd = Command::new(rm);
+            cmd.args(["-rf", "--one-file-system", "--"])
+                .arg(&path)
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: the closure makes only raw system calls.
+            unsafe {
+                cmd.pre_exec(move || become_account(uid, gid));
+            }
+            // It cannot unlink the directory itself, whose parent is not its own. The invoking account takes the
+            // emptied directory back (CAP_CHOWN), so the removal below can list it and unlink it.
+            let _ = cmd.status();
+            // SAFETY: getegid has no preconditions.
+            let _ = sys::lchown(&path, me, unsafe { libc::getegid() });
+        }
+    }
+    crate::unpack::remove_tree(dir)
+}
+
+/// The directories under `dir` that another account owns, not descending into them.
+fn foreign_dirs(dir: &Path, me: u32, out: &mut Vec<(PathBuf, u32, u32)>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Ok(m) = fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        if !m.is_dir() {
+            continue;
+        }
+        if m.uid() != me && m.uid() != 0 {
+            out.push((e.path(), m.uid(), m.gid()));
+        } else {
+            foreign_dirs(&e.path(), me, out);
+        }
+    }
+}
 
 /// The calling process's effective, permitted, and inheritable sets.
 unsafe fn capget() -> std::io::Result<[CapData; 2]> {
@@ -889,6 +1102,78 @@ mod tests {
     fn spec() -> ServiceSpec {
         let d = Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
         ServiceSpec::new("svc", d, HealthCheck::http(8080, "/healthz"))
+    }
+
+    /// `own_account` (separate accounts): the unprivileged tier runs the service as its numeric user only when the
+    /// invoking account may, and refuses by name every other case. The one-UID CI host checks the rules; a hand run
+    /// on a host with separate accounts checks the kernel (`melt-cli/tests/separate_accounts_deploy_hand_run.rs`).
+    #[test]
+    fn an_own_account_service_runs_as_its_numeric_user_only_with_the_four_capabilities() {
+        let all = (1 << CAP_SETUID) | (1 << CAP_SETGID) | (1 << CAP_CHOWN) | (1 << CAP_KILL);
+        let mut s = spec();
+        s.user = Some("5003:5004".into());
+        // Without the flag nothing switches, as before: the invoking user runs it, whatever it names.
+        assert_eq!(account_for(&s, 1000, 0), Ok(None));
+        s.own_account = true;
+        assert_eq!(account_for(&s, 1000, all), Ok(Some((5003, 5004))));
+        s.user = Some("5003".into());
+        assert_eq!(account_for(&s, 1000, all), Ok(Some((5003, 5003))));
+        let refused = |user: Option<&str>, euid: u32, caps: u32, want: &str| {
+            let mut s = spec();
+            s.own_account = true;
+            s.user = user.map(Into::into);
+            let e = account_for(&s, euid, caps).unwrap_err();
+            assert!(e.contains(want), "{user:?}: {e}");
+        };
+        refused(None, 1000, all, "names no numeric user");
+        refused(Some("app"), 1000, all, "names no numeric user");
+        refused(Some("0"), 1000, all, "root");
+        refused(Some("5003:0"), 1000, all, "root");
+        refused(Some("1000"), 1000, all, "the invoking account");
+        // Each of the four is named when it is missing, and only the missing ones are.
+        for (cap, name) in OWN_ACCOUNT_CAPS {
+            let mut s = spec();
+            s.own_account = true;
+            s.user = Some("5003".into());
+            let e = account_for(&s, 1000, all & !(1 << cap)).unwrap_err();
+            assert!(e.ends_with(&format!("does not hold {name}")), "{e}");
+        }
+        refused(
+            Some("5003"),
+            1000,
+            0,
+            "does not hold CAP_SETUID, CAP_SETGID, CAP_CHOWN, CAP_KILL",
+        );
+    }
+
+    /// This process's own check: a CI process holds none of the four, so an own-account service is refused before
+    /// anything is made, naming them.
+    #[test]
+    fn this_process_without_the_capabilities_is_refused_before_any_launch() {
+        // SAFETY: capget writes only its two structs.
+        let held = unsafe { capget() }.unwrap()[0].effective;
+        let mut s = spec();
+        s.own_account = true;
+        s.user = Some("54321".into());
+        let r = own_account(&s);
+        if OWN_ACCOUNT_CAPS.iter().all(|(c, _)| held & (1 << c) != 0) {
+            assert_eq!(r, Ok(Some((54321, 54321))));
+        } else {
+            assert!(r.unwrap_err().contains("does not hold"));
+        }
+    }
+
+    /// The removal of a container directory that only the invoking account owns is the plain removal.
+    #[test]
+    fn a_container_directory_of_the_invoking_account_is_removed_whole() {
+        let dir = std::env::temp_dir().join(format!("melt-unpriv-rm-{}", std::process::id()));
+        fs::create_dir_all(dir.join("data/sub")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::write(dir.join("data/sub/f"), b"x").unwrap();
+        remove_container_dir(&dir).unwrap();
+        assert!(!dir.exists());
+        // A directory that is already gone is not an error.
+        remove_container_dir(&dir).unwrap();
     }
 
     fn layout() -> Layout {

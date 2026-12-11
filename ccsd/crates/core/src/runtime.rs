@@ -2159,7 +2159,14 @@ impl Runtime {
     pub fn apply_policy(&self, uid: u32, bytes: &[u8]) -> Result<u64, Refusal> {
         let mut g = self.guard()?;
         if !g.cfg.admins.contains(&uid) {
-            return Err(Refusal::Unauthorized);
+            // A workload that asks for a policy change is refused and audited under its own UID
+            // (ADR 0035, item 14).
+            return g.refuse(
+                uid,
+                AuditAction::PolicyApply,
+                [0; 16],
+                Refusal::Unauthorized,
+            );
         }
         g.require_normal()?;
         let now = g.now()?;
@@ -2382,13 +2389,46 @@ impl Runtime {
         seen: Presence,
     ) -> Result<Renewal, Refusal> {
         let g = self.lock_for_keep_alive()?;
-        self.deferred(g, |g| g.renew_session(uid, id, seen))
+        self.deferred(g, |g| g.renew_session(uid, uid, id, seen))
+    }
+
+    /// Renews a session whose principal is `owner_uid` on behalf of the
+    /// administrator `operator_uid` (ccsd ADR 0035, item 14). The session is
+    /// still the owner's: it is not the administrator's, and core checks it
+    /// as the owner's (`UnknownSession` for another UID's session, the
+    /// binding, the freshness and the window as for the owner's own
+    /// renewal). Any peer that is not an administrator is refused
+    /// `Unauthorized` and the refusal is audited under that peer's UID.
+    pub fn operator_renew_session(
+        &self,
+        operator_uid: u32,
+        owner_uid: u32,
+        id: [u8; 16],
+        seen: Presence,
+    ) -> Result<Renewal, Refusal> {
+        let g = self.lock_for_keep_alive()?;
+        self.deferred(g, |g| {
+            #[cfg(any(test, feature = "test-defeat-operator-admin"))]
+            let defeat = g.cfg.defeat_operator_admin;
+            #[cfg(not(any(test, feature = "test-defeat-operator-admin")))]
+            let defeat = false;
+            if !defeat && !g.cfg.admins.contains(&operator_uid) {
+                return g.refuse(
+                    operator_uid,
+                    AuditAction::SessionRenew,
+                    id,
+                    Refusal::Unauthorized,
+                );
+            }
+            g.renew_session(operator_uid, owner_uid, id, seen)
+        })
     }
 }
 
 impl Inner {
     fn renew_session(
         &mut self,
+        actor: u32,
         uid: u32,
         id: [u8; 16],
         seen: Presence,
@@ -2396,7 +2436,7 @@ impl Inner {
         let g = self;
         // No renewal while retention is lost (ADR 0032).
         if let Err(r) = g.audit_gate() {
-            return g.refuse(uid, AuditAction::SessionRenew, id, r);
+            return g.refuse(actor, AuditAction::SessionRenew, id, r);
         }
         #[cfg(test)]
         let weak = g.cfg.defeat_renewal;
@@ -2405,9 +2445,14 @@ impl Inner {
         let now = if weak {
             g.now()?
         } else if g.ended_by_restart(uid, &id) {
-            return g.refuse(uid, AuditAction::SessionRenew, id, Refusal::UnknownSession);
+            return g.refuse(
+                actor,
+                AuditAction::SessionRenew,
+                id,
+                Refusal::UnknownSession,
+            );
         } else {
-            g.check_session(uid, &id, AuditAction::SessionRenew)?
+            g.check_session_for(actor, uid, &id, AuditAction::SessionRenew)?
         };
         let s = &g.sessions[&id];
         let window_end = now.saturating_add(s.rec.window_secs);
@@ -2433,10 +2478,10 @@ impl Inner {
             None
         };
         if let Some(r) = fail {
-            return g.refuse(uid, AuditAction::SessionRenew, id, r);
+            return g.refuse(actor, AuditAction::SessionRenew, id, r);
         }
         let epoch = s.rec.policy_epoch;
-        let meta = Meta::new(uid, AuditAction::SessionRenew, id, epoch, OUTCOME_ALLOWED);
+        let meta = Meta::new(actor, AuditAction::SessionRenew, id, epoch, OUTCOME_ALLOWED);
         g.commit(
             Event::SessionRenewed {
                 id,
@@ -3363,6 +3408,10 @@ fn check_audit(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "separate_accounts_tests.rs"]
+mod separate_accounts_tests;
 
 #[cfg(test)]
 #[path = "lease_tests.rs"]

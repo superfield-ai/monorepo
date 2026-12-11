@@ -7,7 +7,7 @@
 //! ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH
 //!     --destination HOST:PORT --digest sha256:HEX64
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
-//! ccsd-ctl --socket PATH session keep (the flags of session bind) -- BROKER_COMMAND [ARG ...]
+//! ccsd-ctl --socket PATH session keep (the flags of session bind, and --run-as UID) -- BROKER_COMMAND [ARG ...]
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
 //! ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
@@ -84,9 +84,11 @@
 //!   journal, which is bounded, has room (ADR 0035). It binds a new
 //!   session and starts the broker again when core no longer holds the old
 //!   one, as after a restart of core. After a denial it ends the broker, binds
-//!   nothing more and waits to be stopped. `--uid` must be this process's UID,
-//!   because only a session's owner may renew it, and `--lifetime-secs` is at
-//!   least 30. Core audits every bind and renewal. Code:
+//!   nothing more and waits to be stopped. A `--uid` other than this
+//!   process's own is a separate account (item 14): this command, an
+//!   administrator, renews with `OperatorSessionRenew` for the owner.
+//!   `--run-as UID` runs the broker command as that account, which needs
+//!   `CAP_SETUID` and `CAP_SETGID`. `--lifetime-secs` is at least 30. Core audits every bind and renewal. Code:
 //!   `ccsd_core::session_keep` (ADR 0035, items 11 and 12).
 //! * `vault import` stores one password or key in core's vault for the owner
 //!   UID, at the tier, for the provider whose broker reads it (feature
@@ -301,7 +303,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
-  ccsd-ctl --socket PATH session keep (the flags of session bind) -- BROKER_COMMAND [ARG ...]
+  ccsd-ctl --socket PATH session keep (the flags of session bind, and --run-as UID) -- BROKER_COMMAND [ARG ...]
       (runs the broker on the session and renews it until stopped; --uid is this UID)
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
@@ -627,8 +629,23 @@ fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String
 
 /// `session keep`'s arguments: the flags of `session bind`, `--`, and the
 /// broker command.
-fn parse_keep(mut args: impl Iterator<Item = String>) -> Result<(BindArgs, Vec<String>), String> {
-    let flags: Vec<String> = args.by_ref().take_while(|a| a != "--").collect();
+fn parse_keep(
+    mut args: impl Iterator<Item = String>,
+) -> Result<(BindArgs, Option<u32>, Vec<String>), String> {
+    let mut flags: Vec<String> = args.by_ref().take_while(|a| a != "--").collect();
+    // `--run-as UID`: the account the broker command runs as (ADR 0035, item 14). Not a flag of `session bind`.
+    let mut run_as = None;
+    if let Some(at) = flags.iter().position(|a| a == "--run-as") {
+        let v = flags.get(at + 1).ok_or("--run-as needs a value")?.clone();
+        let u: u32 = v
+            .parse()
+            .map_err(|_| format!("--run-as: invalid UID {v:?}"))?;
+        if u == 0 {
+            return Err("--run-as: a broker never runs as root (0)".into());
+        }
+        flags.drain(at..=at + 1);
+        run_as = Some(u);
+    }
     let program: Vec<String> = args.collect();
     if program.is_empty() {
         return Err("session keep needs `-- BROKER_COMMAND [ARG ...]` after its flags".into());
@@ -645,19 +662,48 @@ fn parse_keep(mut args: impl Iterator<Item = String>) -> Result<(BindArgs, Vec<S
             "session keep renews every 20 seconds, so --lifetime-secs must be {KEEP_MIN_LIFETIME_SECS} to {SESSION_MAX_LIFETIME_SECS}"
         ));
     }
-    if b.uid != me() {
-        return Err(format!(
-            "session keep renews the session, and only its owner may: --uid must be {}, the UID that runs this command",
-            me()
-        ));
-    }
-    Ok((b, program))
+    Ok((b, run_as, program))
 }
 
-fn session_keep(socket: &Path, b: BindArgs, program: Vec<String>) -> Result<(), Failure> {
+/// The primary group of `uid`, from the account database. `None` when the UID has no account.
+fn primary_gid(uid: u32) -> Option<u32> {
+    // SAFETY: getpwuid returns null or a pointer into libc's static buffer, read at once on this one thread.
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        (!pw.is_null()).then(|| (*pw).pw_gid)
+    }
+}
+
+fn session_keep(
+    socket: &Path,
+    b: BindArgs,
+    run_as: Option<u32>,
+    program: Vec<String>,
+) -> Result<(), Failure> {
+    // A `--uid` other than this command's own is a separate account: this command renews for it as an
+    // administrator. `--run-as` starts the broker as an account of its own (ADR 0035, item 14).
+    if b.uid != me() && run_as.is_none_or(|u| u == b.uid || u == me()) {
+        return Err(Failure::Usage(format!(
+            "session keep: --uid {} is another account, so the broker needs an account of its own: name it with --run-as. The broker runs as neither the administrator (UID {}) nor the workload",
+            b.uid,
+            me()
+        )));
+    }
+    let run_as = match run_as.filter(|u| *u != me()) {
+        None => None,
+        Some(uid) => {
+            let gid = primary_gid(uid).ok_or_else(|| {
+                Failure::Usage(format!(
+                    "session keep: --run-as {uid} has no account on this host, so the broker cannot run as it"
+                ))
+            })?;
+            Some((uid, gid))
+        }
+    };
     let keep = Keep {
         socket: socket.to_path_buf(),
         owner_uid: b.uid,
+        run_as,
         service_id: service_id(&b.workload),
         digest: b.digest,
         path: b.path,
@@ -1751,8 +1797,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         (Some("session"), Some("keep")) => {
             let socket = need_socket(socket)?;
-            let (b, program) = parse_keep(it).map_err(Failure::Usage)?;
-            session_keep(&socket, b, program)
+            let (b, run_as, program) = parse_keep(it).map_err(Failure::Usage)?;
+            session_keep(&socket, b, run_as, program)
         }
         _ => Err(Failure::Usage("unknown command".into())),
     }

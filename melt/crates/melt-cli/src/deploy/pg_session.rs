@@ -208,21 +208,26 @@ enum Renewal {
 type Judge = fn(u16) -> RenewRefusal;
 
 fn renew(d: &PgRotationSpec, session: [u8; 16], incarnation: [u8; 16], judge: Judge) -> Renewal {
-    // Core answers a UID that does not own a session 12 whether or not it is denied, so a supervisor that is not the
-    // owner never learns of a denial, and binds nothing again.
-    if d.owner_uid != me() {
-        return Renewal::Later(format!(
-            "owner_uid {} is not the deploying UID {}, so the session cannot be renewed (ccsd ADR 0035)",
-            d.owner_uid,
-            me()
-        ));
-    }
     let (service_id, digest) = binding_of(d);
     let mut c = match CcsdClient::connect(&d.ccsd_socket, RENEW_TIMEOUT) {
         Ok(c) => c,
         Err(e) => return Renewal::Later(format!("cannot reach the CCSD daemon: {e}")),
     };
-    match c.session_renew(session, incarnation, service_id, digest, now_unix()) {
+    // The deploying UID is CCSD's administrator. A session of another UID (separate accounts, ccsd ADR 0035, item
+    // 14) is renewed for its owner as the administrator. The owner's own UID renews its own as before.
+    let renewed = if d.owner_uid == me() {
+        c.session_renew(session, incarnation, service_id, digest, now_unix())
+    } else {
+        c.operator_session_renew(
+            d.owner_uid,
+            session,
+            incarnation,
+            service_id,
+            digest,
+            now_unix(),
+        )
+    };
+    match renewed {
         Ok(_) => Renewal::Renewed,
         Err(e @ CcsdError::RuntimeRefused { .. }) => {
             let why = format!("CCSD refused the session renewal: {e}");
@@ -877,6 +882,8 @@ mod tests {
         script: Arc<Mutex<VecDeque<Message>>>,
         then: Arc<AtomicU16>,
         renews: Arc<AtomicUsize>,
+        /// The renewals that were `OperatorSessionRenew`, which `renews` counts as well.
+        operator_renews: Arc<AtomicUsize>,
         binds: Arc<AtomicUsize>,
     }
 
@@ -893,6 +900,7 @@ mod tests {
                 script: Arc::new(Mutex::new(script.into())),
                 then: Arc::new(AtomicU16::new(then)),
                 renews: Arc::default(),
+                operator_renews: Arc::default(),
                 binds: Arc::default(),
             };
             let listener = UnixListener::bind(socket).unwrap();
@@ -905,7 +913,11 @@ mod tests {
                         continue;
                     };
                     let message = match frame.message {
-                        Message::SessionRenew { .. } => {
+                        m @ (Message::SessionRenew { .. }
+                        | Message::OperatorSessionRenew { .. }) => {
+                            if matches!(m, Message::OperatorSessionRenew { .. }) {
+                                at.operator_renews.fetch_add(1, Ordering::SeqCst);
+                            }
                             at.renews.fetch_add(1, Ordering::SeqCst);
                             let next = at.script.lock().unwrap().pop_front();
                             next.unwrap_or_else(|| refusal(at.then.load(Ordering::SeqCst)))
@@ -1042,17 +1054,44 @@ mod tests {
         s.end();
     }
 
-    /// A session another UID owns is never replaced: core would answer 12 for it, denied or not.
+    /// Separate accounts (ccsd ADR 0035, item 14): a session whose owner is another UID is renewed for it as the
+    /// administrator, so no renewal waits for the owner and no session is bound again.
     #[test]
-    fn a_session_of_another_uid_is_never_bound_again() {
-        let s = Supervised::start_owned("owner", vec![], 12, judge_renewal, me() + 1);
-        s.until("recorded why", |s| {
-            s.state().is_some_and(|r| r.detail.contains("owner_uid"))
+    fn a_session_of_another_uid_is_renewed_by_the_administrator_for_its_owner() {
+        let renewed = |n: u64| Message::SessionRenewed {
+            session_id: [0x55; 16],
+            expires_at: n,
+        };
+        let s = Supervised::start_owned(
+            "owner",
+            vec![renewed(1), renewed(2)],
+            8,
+            judge_renewal,
+            me() + 1,
+        );
+        s.until("renewed as the administrator", |s| {
+            s.core.operator_renews.load(Ordering::SeqCst) >= 2
+                && s.state().is_some_and(|r| r.detail == "session renewed")
         });
-        std::thread::sleep(Duration::from_secs(3));
+        // Every renewal was the administrator's, none was sent as the owner, and nothing was bound or restarted.
+        assert_eq!(
+            s.core.operator_renews.load(Ordering::SeqCst),
+            s.core.renews.load(Ordering::SeqCst)
+        );
         assert_eq!(s.core.binds.load(Ordering::SeqCst), 0, "{:?}", s.state());
-        assert_eq!(s.state().unwrap().state, "degraded");
-        // The record goes while the broker is not renewed, so end the thread by hand: nothing rebinds.
+        assert!(s.broker_is_the_first(), "the broker was restarted");
+        s.end();
+    }
+
+    /// The control: the deploying UID's own session is renewed as its owner, so the test above can tell the models
+    /// apart.
+    #[test]
+    fn defeat_run_a_session_of_the_deploying_uid_is_renewed_as_its_owner() {
+        let s = Supervised::start("ownrenew", vec![], 8, judge_renewal);
+        s.until("renewed twice", |s| {
+            s.core.renews.load(Ordering::SeqCst) >= 2
+        });
+        assert_eq!(s.core.operator_renews.load(Ordering::SeqCst), 0);
         s.end();
     }
 

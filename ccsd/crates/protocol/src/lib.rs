@@ -112,6 +112,7 @@
 //! | 216 | `SigningKeyPublic` (array `[name]`; answered by `KeyInfo` or `RuntimeRefused`; ADR 0040) | owner or administrator → daemon |
 //! | 217 | `SigningKeyDelete` (array `[name]`; crypto-erases the key; answered by `ControlOk` or `RuntimeRefused`; ADR 0040) | administrator → daemon |
 //! | 218, 219 | `IncidentBlocksClear` (an administrator clears the saved blocks of refused `TooManyIncidents` reports; the body is the quorum bundle, empty outside team mode; ADR 0010), `IncidentBlocksCleared` (array `[leases, sources]`: the 16-byte lease IDs and the source IDs lifted; or `RuntimeRefused`) | administrator → daemon, daemon → administrator |
+//! | 222 | `OperatorSessionRenew` (an administrator renews a session whose principal is another UID, as `OperatorSessionBind` binds one; body `[owner_uid, session_id, incarnation_id, service_id, digest, observed_at]`; answered by `SessionRenewed`; ADR 0035 item 14) | administrator → daemon |
 //! | 220, 221 | `IncidentClearRequest` (array `[validity_secs]`), `IncidentClearReply` (array `[request, payload]`: what the approvers sign for a team-mode clear; ADR 0010) | administrator → daemon, daemon → administrator |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
@@ -503,6 +504,8 @@ pub mod message_type {
     // 220 and 221: the request approvers sign for a team-mode clear (ADR 0010).
     pub const INCIDENT_CLEAR_REQUEST: u64 = 220;
     pub const INCIDENT_CLEAR_REPLY: u64 = 221;
+    // 222: an administrator renews another UID's session (ADR 0035 item 14).
+    pub const OPERATOR_SESSION_RENEW: u64 = 222;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
@@ -773,6 +776,19 @@ pub enum Message {
     },
     /// Extends a bound session within its policy-approved window; answered by `SessionRenewed`.
     SessionRenew {
+        session_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        service_id: [u8; 16],
+        digest: [u8; 32],
+        observed_at: u64,
+    },
+    /// An administrator extends a bound session whose principal is `owner_uid`,
+    /// with the observation the administrator states, as `OperatorSessionBind`
+    /// bound it; answered by `SessionRenewed`. Core refuses any peer that is
+    /// not an administrator. It serves a broker or workload under another UID
+    /// that has no renewer of its own (ADR 0035 item 14).
+    OperatorSessionRenew {
+        owner_uid: u32,
         session_id: [u8; 16],
         incarnation_id: [u8; 16],
         service_id: [u8; 16],
@@ -1363,6 +1379,7 @@ impl Message {
             Self::SessionUses { .. } => message_type::SESSION_USES,
             Self::OperatorSessionBind { .. } => message_type::OPERATOR_SESSION_BIND,
             Self::SessionRenew { .. } => message_type::SESSION_RENEW,
+            Self::OperatorSessionRenew { .. } => message_type::OPERATOR_SESSION_RENEW,
             Self::SessionRenewed { .. } => message_type::SESSION_RENEWED,
             Self::SessionDeny { .. } => message_type::SESSION_DENY,
             Self::EmergencyStop { .. } => message_type::EMERGENCY_STOP,
@@ -1912,6 +1929,21 @@ impl Frame {
                 digest,
                 observed_at,
             } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::OperatorSessionRenew {
+                owner_uid,
+                session_id,
+                incarnation_id,
+                service_id,
+                digest,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Integer((*owner_uid).into()),
                 Value::Bytes(session_id.to_vec()),
                 Value::Bytes(incarnation_id.to_vec()),
                 Value::Bytes(service_id.to_vec()),
@@ -2784,6 +2816,18 @@ impl Frame {
             message_type::SESSION_RENEW => {
                 let [sid_v, inc_v, srv_v, dig_v, obs_v] = array_n(body)?;
                 Message::SessionRenew {
+                    session_id: fixed(sid_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    service_id: fixed(srv_v)?,
+                    digest: fixed(dig_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::OPERATOR_SESSION_RENEW => {
+                let [uid_v, sid_v, inc_v, srv_v, dig_v, obs_v] = array_n(body)?;
+                Message::OperatorSessionRenew {
+                    owner_uid: u32_val(&uid_v)?,
                     session_id: fixed(sid_v)?,
                     incarnation_id: fixed(inc_v)?,
                     service_id: fixed(srv_v)?,
@@ -4189,6 +4233,14 @@ mod tests {
                 policy_epoch: 1,
             },
             Message::SessionRenew {
+                session_id: [1; 16],
+                incarnation_id: [2; 16],
+                service_id: [1; 16],
+                digest: [4; 32],
+                observed_at: 110,
+            },
+            Message::OperatorSessionRenew {
+                owner_uid: 65532,
                 session_id: [1; 16],
                 incarnation_id: [2; 16],
                 service_id: [1; 16],

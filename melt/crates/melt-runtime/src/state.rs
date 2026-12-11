@@ -106,6 +106,9 @@ pub(crate) struct SpecRecord {
     pub entrypoint: Option<Vec<String>>,
     #[serde(default)]
     pub peers: Vec<String>,
+    /// The service ran as its own account (`ServiceSpec::own_account`). Older state reads as false.
+    #[serde(default)]
+    pub own_account: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -180,6 +183,7 @@ impl From<&ServiceSpec> for SpecRecord {
             weak_isolation_ok: s.weak_isolation_ok,
             entrypoint: s.entrypoint.clone(),
             peers: s.peers.clone(),
+            own_account: s.own_account,
         }
     }
 }
@@ -261,6 +265,7 @@ impl SpecRecord {
             tcp_ports: self.tcp_ports.clone(),
             weak_isolation_ok: self.weak_isolation_ok,
             peers: self.peers.clone(),
+            own_account: self.own_account,
         })
     }
 }

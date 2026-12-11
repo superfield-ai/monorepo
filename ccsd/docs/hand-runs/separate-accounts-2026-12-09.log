@@ -1,0 +1,30 @@
+Hand run, 9 December 2026: feature melt-separate-accounts-for-ccsd-brokers-and-workloads (ccsd ADR 0035, item 14).
+Advisory, never run in CI. Host: a throwaway container (monorepo-ci image, Debian 13, root inside, default capabilities,
+no --privileged) with four accounts made by useradd: ccadmin 52001 (CCSD's administrator), ccbroker 52002,
+wlalpha 52003 and wlbeta 52004 (workloads). Binaries and the test were built on the developer host and mounted read-only.
+Command: SEPARATE_ACCOUNTS_UIDS=52001,52002,52003,52004 <test binary> --ignored --test-threads=1 --nocapture
+Test file: ccsd/crates/core/tests/separate_accounts_hand_run.rs (after the review fixes: the broker's /proc status shows
+no supplementary group, no capability, no_new_privs set, all four UIDs its own)
+Not run here: Postgres (the broker's upstream is a closed port), a native-provider workload under its own account.
+----
+accounts:
+uid=52001(ccadmin) gid=52001(ccadmin) groups=52001(ccadmin)
+uid=52002(ccbroker) gid=52002(ccbroker) groups=52002(ccbroker)
+uid=52003(wlalpha) gid=52003(wlalpha) groups=52003(wlalpha)
+uid=52004(wlbeta) gid=52004(wlbeta) groups=52004(wlbeta)
+kernel: 6.8.0-147-generic  image: Debian GNU/Linux 13 (trixie)
+
+running 3 tests
+test defeat_run_separate_accounts_with_the_workload_on_the_administrators_uid ... ok
+test separate_accounts_a_broker_under_its_own_uid_is_kept_past_60_seconds ... session keep log:
+ccsd-ctl: session keep: bound a 60-second session b40c9630f464203e8e87723d4c0f5ed0 on /melt/db/app_rw for UID 52003
+ccsd-ctl: session keep: started /drive2/home/lucas/tmp/monorepo-ci-user/melt-separate-accounts-for-ccsd-brokers-and-workloads/host-target/debug/ccsd-pg-broker (pid 83) on session b40c9630f464203e8e87723d4c0f5ed0
+ccsd-pg-broker: listening on /tmp/.tmpH8jdcL/pg/.s.PGSQL.6571
+ccsd-ctl: session keep: renewed session b40c9630f464203e8e87723d4c0f5ed0, which now ends at unix 1796786885. It is renewed every 20 seconds
+
+ok
+test separate_accounts_a_workload_uid_is_refused_and_audited_and_reads_no_key_file ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 152.81s
+
+rc=0

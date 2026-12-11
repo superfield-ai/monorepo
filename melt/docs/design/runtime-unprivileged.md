@@ -39,7 +39,7 @@ For each service the launcher:
 - No mount namespace. The service does not get its own `/`. A path supervisor moves the absolute image paths its programs use into the tree ("Absolute image paths"). The host paths that Landlock allows stay reachable at their real paths.
 - No network namespace. Landlock limits TCP bind and connect by port, not by address. UDP, Unix sockets and ICMP are not covered by ABI v4 network rules. Seccomp denies what it can.
 - No UTS or IPC namespace. Host names and SysV/POSIX IPC are shared.
-- No user remap. The service runs as the invoking user, whatever user the image names, so it can read that user's files wherever Landlock allows. A program that insists on switching uid or dropping privileges fails at that step, because the invoking user cannot.
+- No user remap. The service runs as the invoking user, whatever user the image names, so it can read that user's files wherever Landlock allows. A program that insists on switching uid or dropping privileges fails at that step, because the invoking user cannot. The one exception is a service of its own account (`ServiceSpec::own_account`, `accounts: separate` of `melt deploy`): an invoking account that holds `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN` and `CAP_KILL` starts it as its numeric user with no supplementary group and no capability (`docs/design/deploy.md`, "Separate accounts").
 - Cgroup limits depend on the user's delegation. Where cpu, memory and pids are not delegated, limits are absent and `Runtime::open` says so.
 - Resource and escape bounds rest on seccomp and Landlock, which are kernel features with their own bugs. This tier is a confinement aid, not a security boundary against a hostile image.
 

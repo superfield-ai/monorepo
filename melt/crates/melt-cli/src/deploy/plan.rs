@@ -42,7 +42,7 @@ pub(crate) enum Reach {
 /// `melt deploy plan <spec>`. Exit code 0 with a line for every workload when the spec would deploy, 2 naming every
 /// refusal and unplanned step when it would not or a database broker is down.
 pub fn plan(spec: &Spec) -> Result<Report, String> {
-    let owners = super::pg_rotation::owner_refusals(spec);
+    let owners = super::pg_rotation::account_refusals(spec);
     if !owners.is_empty() {
         return Ok(refused(owners));
     }

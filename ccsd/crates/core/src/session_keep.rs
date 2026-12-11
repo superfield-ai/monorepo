@@ -1,7 +1,8 @@
 //! `ccsd-ctl session keep`: an administrator's broker session that stays alive (feature
 //! `ccsd-hand-bound-db-session-renewal`, ADR 0035, items 11 and 12).
 //!
-//! A session lasts at most 60 seconds and only its owner may renew it. [`run`] binds one as `ccsd-ctl session bind`
+//! A session lasts at most 60 seconds and only its owner may renew it, or an administrator for it
+//! (`OperatorSessionRenew`, item 14). [`run`] binds one as `ccsd-ctl session bind`
 //! does, starts the broker command on it with `--session-id HEX --incarnation-id HEX` added at the end, and then
 //! reads each renewal's answer through [`ccsd_protocol::renewal::judge`]:
 //!
@@ -20,6 +21,12 @@
 //!
 //! No session is served without limit: every renewal is a record in core's journal, which is bounded and never
 //! compacted (ADR 0035, "Consequences and limits").
+//!
+//! Separate accounts (item 14): when `owner_uid` is not this process's UID, the administrator's UID runs only this
+//! command. It renews the session with `OperatorSessionRenew`, and core still checks every renewal as the owner's.
+//! `run_as` names the account the broker command runs as, which is the broker's own and neither the administrator's
+//! nor the owner's (`--run-as` of `ccsd-ctl`). Starting a process as another UID needs `CAP_SETUID` and `CAP_SETGID`,
+//! or the start fails and names them.
 //!
 //! The broker is started with `PR_SET_PDEATHSIG` set to `SIGTERM`, so it ends with this process. No secret passes
 //! through here: the broker asks core for the password of every connection.
@@ -64,8 +71,11 @@ const END_GRACE: Duration = Duration::from_secs(10);
 pub struct Keep {
     /// Core's socket.
     pub socket: PathBuf,
-    /// The session's principal. It must be this process's UID, because only the owner may renew.
+    /// The session's principal. When it is not this process's UID, this process is an administrator that renews for
+    /// the owner (`OperatorSessionRenew`).
     pub owner_uid: u32,
+    /// The UID and GID the broker command runs as, when it is not this process's own account.
+    pub run_as: Option<(u32, u32)>,
     pub service_id: [u8; 16],
     pub digest: [u8; 32],
     pub path: String,
@@ -193,17 +203,26 @@ fn renew(k: &Keep, held: &Held) -> Answer {
     let observed_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let reply = ask(
-        k,
+    // SAFETY: getuid has no preconditions.
+    let message = if k.owner_uid != unsafe { libc::getuid() } {
+        Message::OperatorSessionRenew {
+            owner_uid: k.owner_uid,
+            session_id: held.session,
+            incarnation_id: held.incarnation,
+            service_id: k.service_id,
+            digest: k.digest,
+            observed_at,
+        }
+    } else {
         Message::SessionRenew {
             session_id: held.session,
             incarnation_id: held.incarnation,
             service_id: k.service_id,
             digest: k.digest,
             observed_at,
-        },
-        CALL_TIMEOUT,
-    );
+        }
+    };
+    let reply = ask(k, message, CALL_TIMEOUT);
     match reply {
         Ok(Message::SessionRenewed { expires_at, .. }) => Answer::Extended(expires_at),
         Ok(Message::RuntimeRefused { code, reason }) => {
@@ -223,6 +242,57 @@ fn renew(k: &Keep, held: &Held) -> Answer {
     }
 }
 
+/// Becomes `uid` and `gid` and nothing more, in the child before exec (ADR 0035, item 14): the supplementary groups
+/// are dropped (std drops them only when the parent is root), the real, effective and saved IDs are set, and then every
+/// capability the administrator's account passed on is cleared (ambient, permitted, effective, inheritable) with
+/// `no_new_privs` set, so the broker can neither regain the administrator's account nor another. Only system calls
+/// that are async-signal-safe run here. The parent-death signal is set last, since a credential change clears it.
+///
+/// # Safety
+/// Call only from a `pre_exec` closure.
+unsafe fn become_account(uid: u32, gid: u32) -> std::io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let ok = |r: libc::c_long| {
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    ok(libc::setgroups(0, std::ptr::null()) as libc::c_long)?;
+    ok(libc::setresgid(gid, gid, gid) as libc::c_long)?;
+    ok(libc::setresuid(uid, uid, uid) as libc::c_long)?;
+    // PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_CLEAR_ALL = 4. An old kernel without it is no failure: it has no ambient set.
+    let _ = libc::prctl(47, 4, 0, 0, 0);
+    let mut head = Header {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let zero = [Data {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    ok(libc::syscall(
+        libc::SYS_capset,
+        &mut head as *mut Header,
+        zero.as_ptr(),
+    ))?;
+    ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long)?;
+    Ok(())
+}
+
 /// Starts the broker command on `held`.
 fn start(k: &Keep, held: &Held) -> Result<Child, String> {
     let (program, args) = k
@@ -236,18 +306,27 @@ fn start(k: &Keep, held: &Held) -> Result<Child, String> {
         .arg("--incarnation-id")
         .arg(hex(&held.incarnation))
         .stdin(Stdio::null());
-    // SAFETY: the closure runs in the forked child before exec and calls only prctl, which is async-signal-safe.
+    let run_as = k.run_as;
+    // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe system calls.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            if let Some((uid, gid)) = run_as {
+                become_account(uid, gid)?;
+            }
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", program.to_string_lossy()))?;
+    let child = cmd.spawn().map_err(|e| {
+        let hint = if k.run_as.is_some() {
+            ". Running the broker as another UID needs CAP_SETUID and CAP_SETGID"
+        } else {
+            ""
+        };
+        format!("cannot start {}: {e}{hint}", program.to_string_lossy())
+    })?;
     say(format_args!(
         "started {} (pid {}) on session {}",
         program.to_string_lossy(),
