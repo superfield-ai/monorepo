@@ -553,3 +553,73 @@ fn a_start_stopped_by_a_journal_fault_names_the_files() {
     assert_eq!(named, start::refusal_name(&Refusal::Unavailable));
     assert!(named.contains("journal"), "{named}");
 }
+
+/// The hardened flags that pass the custody checks: the seal service with its
+/// pinned key, and the external checkpoint store in its hardened profile.
+const HARDENED_CUSTODY: [&str; 15] = [
+    "--profile",
+    "hardened",
+    "--service-uid",
+    "65534",
+    "--seal-service",
+    "seal.sock",
+    "--seal-service-key",
+    "3333333333333333333333333333333333333333333333333333333333333333",
+    "--checkpoint-socket",
+    "cp.sock",
+    "--checkpoint-key",
+    "4444444444444444444444444444444444444444444444444444444444444444",
+    "--checkpoint-publisher-seed-file",
+    "seed",
+    "--checkpoint-hardened",
+];
+
+#[test]
+fn hardened_needs_the_seal_service_whatever_else_is_given() {
+    use ccsd_core::platform::Profile;
+    let e = seal_peer_of(Profile::Hardened, Some(65534), false, None, None).unwrap_err();
+    assert!(e.contains("needs --seal-service"), "{e}");
+    let e = seal_peer_of(Profile::Hardened, Some(65534), false, None, Some([3; 32])).unwrap_err();
+    assert!(e.contains("needs --seal-service"), "{e}");
+    let e = seal_peer_of(Profile::Hardened, None, false, None, None).unwrap_err();
+    assert!(e.contains("needs --service-uid"), "{e}");
+    let p = seal_peer_of(Profile::Hardened, Some(65534), true, None, Some([3; 32])).unwrap();
+    assert_eq!((p.uid, p.key), (65534, Some([3; 32])));
+    // Development keeps the software KEK.
+    assert!(seal_peer_of(Profile::Development, None, false, None, None).is_ok());
+}
+
+#[test]
+fn hardened_needs_the_checkpoint_store_in_its_hardened_profile() {
+    use ccsd_core::platform::Profile;
+    let e = hardened_checkpoint_check(Profile::Hardened, None).unwrap_err();
+    assert!(e.contains("needs --checkpoint-socket"), "{e}");
+    let e = hardened_checkpoint_check(Profile::Hardened, Some(false)).unwrap_err();
+    assert!(e.contains("--checkpoint-hardened"), "{e}");
+    assert!(hardened_checkpoint_check(Profile::Hardened, Some(true)).is_ok());
+    assert!(hardened_checkpoint_check(Profile::Development, None).is_ok());
+}
+
+#[test]
+fn hardened_parse_refuses_a_kek_dir_and_a_missing_custody_flag() {
+    // Each custody refusal comes before the audit shipper check, so no
+    // shipper file is needed here.
+    let mut a = vec!["--store", "d", "--create-store"];
+    a.extend_from_slice(&HARDENED_CUSTODY[..4]);
+    let e = err(&a);
+    assert!(e.contains("needs --seal-service"), "{e}");
+    let mut b = a.clone();
+    b.extend(["--kek-dir", "k"]);
+    assert!(
+        err(&b).contains("--kek-dir is refused under --profile hardened"),
+        "{}",
+        err(&b)
+    );
+    let mut c = vec!["--store", "d", "--create-store"];
+    c.extend_from_slice(&HARDENED_CUSTODY[..8]);
+    // The seal service passes. Then the audit shipper check (ADR 0011) runs
+    // before the checkpoint one, so give no shipper and see that refusal.
+    assert!(err(&c).contains("--audit-shipper"), "{}", err(&c));
+    // Development still takes a software KEK directory.
+    assert!(with(&["--store", "d", "--create-store", "--kek-dir", "k"]).is_ok());
+}

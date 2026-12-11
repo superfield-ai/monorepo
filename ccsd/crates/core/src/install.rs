@@ -303,12 +303,14 @@ pub fn check(s: &Spec, f: &dyn HostFacts) -> Vec<Outcome> {
         res(CONTROLS[8], no_writable_exec(f, s)),
     ];
     v.push(res(EGRESS, egress_launcher_ok(f)));
-    // Test-only. `CCSD_TEST_SKIP_INSTALL_CHECK=<control name>` skips that
-    // control, to show hardened startup then proceeds (defeat run of the
-    // process test). Without the feature the variable is not read.
+    // Test-only. `CCSD_TEST_SKIP_INSTALL_CHECK=<control name>[,<name>...]`
+    // skips those controls, and `all` skips every one, to show hardened startup
+    // then proceeds (defeat runs of the process tests). Without the feature
+    // the variable is not read.
     #[cfg(feature = "test-defeat-skip-install-check")]
     if let Ok(skip) = std::env::var("CCSD_TEST_SKIP_INSTALL_CHECK") {
-        for c in v.iter_mut().filter(|c| c.name == skip) {
+        let skipped = |name: &str| skip.split(',').any(|n| n == "all" || n == name);
+        for c in v.iter_mut().filter(|c| skipped(c.name)) {
             c.failed = None;
         }
     }
