@@ -833,8 +833,17 @@ fn only_a_postgres_broker_may_ask_for_its_connections_to_cut() {
 fn defeat_run_without_per_connection_authorization_a_revoked_session_still_connects() {
     // The revoke test's refusal comes from the per-connection check. With it
     // turned off the same steps connect after the revoke.
+    //
+    // Only that check is turned off. The push channel and the backstop poll
+    // cut an open connection of a revoked session, which is a different
+    // property, and left on they race this test's one query: on a loaded host
+    // the push cut (refusal 13) landed before the answer. The push is hidden
+    // and the backstop is a minute away, so neither can end the connection
+    // while the query runs.
     let mut e = env();
     e.defeat = true;
+    e.no_push.set(true);
+    e.window_secs.set(LONG_BACKSTOP_SECS);
     let rt = e.stocked(me(), &upstream().to_string());
     let session = e.bound(&rt, me());
     let b = e.broker(&rt, session);
