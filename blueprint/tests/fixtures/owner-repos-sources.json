@@ -1,0 +1,43 @@
+{
+  "format": "owner-repo-sources/1",
+  "dataset": "owner-repos-1",
+  "note": "Each source is Blueprint's rules tree at one commit of the owner's own repositories. Commits before 23 October 2026 are Blueprint's own repository, imported into this monorepo with its history (199fc7332). Later commits are this monorepo, with Blueprint under blueprint/.",
+  "sources": {
+    "blueprint-b7774f59": {
+      "repository": "blueprint",
+      "commit": "b7774f59bc0f595d3fb4aacde44ae14132e69dee",
+      "path": "rules",
+      "split": "train"
+    },
+    "blueprint-066af609": {
+      "repository": "monorepo",
+      "commit": "066af609e5e10d6fa57250a82f6467bf0ec11316",
+      "path": "blueprint/rules",
+      "split": "train"
+    },
+    "blueprint-f9a86faa": {
+      "repository": "blueprint",
+      "commit": "f9a86faa229398116c906583139d5186b87ac82a",
+      "path": "rules",
+      "split": "validation"
+    },
+    "blueprint-59ac043a": {
+      "repository": "monorepo",
+      "commit": "59ac043ab2e7a19bf72fba9d1015dc15fcec2a35",
+      "path": "blueprint/rules",
+      "split": "validation"
+    },
+    "blueprint-4687aadf": {
+      "repository": "blueprint",
+      "commit": "4687aadfb1b2038be62b28a2317eace066b5c7eb",
+      "path": "rules",
+      "split": "held_out"
+    },
+    "blueprint-5f3a0b04": {
+      "repository": "monorepo",
+      "commit": "5f3a0b04b3c18aae9c32e89cb8d5bcf03d1344a4",
+      "path": "blueprint/rules",
+      "split": "held_out"
+    }
+  }
+}
