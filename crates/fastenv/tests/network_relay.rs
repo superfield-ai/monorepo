@@ -79,6 +79,9 @@ use fastenv::wire_server::{self, fixture};
 use serde_json::{json, Value};
 
 const CALLER: &str = "caller";
+/// How long the test daemon's `activate` waits for a job's readiness probe
+/// (`readiness_wait_ms`). The relay-window tests derive their window from it.
+const READINESS_WAIT: Duration = Duration::from_secs(10);
 const JOB: &str = "job-network-relay";
 const DEPLOYMENT: &str = "shop";
 const SERVICE: &str = "render";
@@ -1019,7 +1022,7 @@ fn network_relay_daemon_helper() {
     cfg.relay = Some(Arc::new(
         Declarations::from_json(&text).expect("the operator's relay table"),
     ));
-    cfg.readiness_wait_ms = 10_000;
+    cfg.readiness_wait_ms = READINESS_WAIT.as_millis() as u64;
     if let Ok(v) = std::env::var("FASTENV_NR_TTL_MS") {
         cfg.relay_ttl_ms = v.parse().expect("a ttl");
     }
@@ -4222,12 +4225,24 @@ fn grant_host_a_job_follows_another_services_absolute_url_on_the_same_port() {
 
 // ---- the relay window, renewed ----------------------------------------------
 //
-// Feature `fastenv-relay-window-renews-for-a-live-service`. The window is 4 s here
-// (`relay_ttl_ms`) and 24 hours served. Each named case is a function of the one
+// Feature `fastenv-relay-window-renews-for-a-live-service`. The window is `WINDOW`
+// here (`relay_ttl_ms`) and 24 hours served. Each named case is a function of the one
 // protection it turns off: `None` is the case, which also reads FASTENV_NR_DEFEAT
 // from its own environment, and a defeat run expects the named failure.
+//
+// The relay opens at prepare with one window, and only a job recorded running is
+// renewed. So the first window has to cover prepare, activate with its readiness
+// probe through the relay, and the first renewal tick. `activate` waits at most
+// `READINESS_WAIT` for readiness, and a slower setup fails there anyway. So the
+// window is that wait plus `SETUP_SLACK` for create, prepare and the first tick on a
+// loaded host. A fixed 4 s window ran out during setup at a load of 16 to 20 on 16
+// cores (`fastenv-network-relay-tests-hold-under-host-load`).
 
-const WINDOW: Duration = Duration::from_millis(4_000);
+const SETUP_SLACK: Duration = Duration::from_secs(4);
+const WINDOW: Duration = READINESS_WAIT.saturating_add(SETUP_SLACK);
+/// The daemon's renewal tick for `WINDOW`: `RECHECK_INTERVAL` (1 s) or an eighth
+/// of the window, whichever is shorter (wire_server.rs, `start_relay_renewal`).
+const TICK: Duration = Duration::from_secs(1);
 
 /// The daemon serving [`table`] with the window above, and the worker prepared and,
 /// unless a case says otherwise, activated.
@@ -4235,6 +4250,8 @@ struct Windowed {
     _tmp: tempfile::TempDir,
     dir: PathBuf,
     d: Daemon,
+    /// When the daemon was seen ready: it issued the caller's token before then.
+    ready: Instant,
     t: Table,
     session: SessionId,
     inc: IncarnationId,
@@ -4273,6 +4290,7 @@ impl Windowed {
         }
         let done = dir.join("worker.report");
         let d = start_daemon(&dir, &t, &done, &env);
+        let ready = Instant::now();
         let c = d.client();
         let session = SessionId::parse(&uuid(970)).unwrap();
         let mut s = spec(&t, &["queue-api", "app-db", "collector"], &["web"], None);
@@ -4313,6 +4331,7 @@ impl Windowed {
             _tmp: tmp,
             dir,
             d,
+            ready,
             t,
             session,
             inc,
@@ -4413,23 +4432,28 @@ fn failure_of(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
 }
 
 fn running_service_over_three_windows(defeat: Option<&str>) {
-    // The preparing token outlives the setup and is long expired at the end.
+    // The preparing token outlives the setup, which one window bounds, and is
+    // expired at the end.
+    let token_ttl = WINDOW * 2;
+    let ttl = token_ttl.as_millis().to_string();
     let w = Windowed::start(
         "renew",
         Case {
             defeat,
-            env: &[("FASTENV_NR_TOKEN_TTL_MS", "8000")],
+            env: &[("FASTENV_NR_TOKEN_TTL_MS", ttl.as_str())],
             ..Case::default()
         },
     );
-    let prepared = Instant::now();
+    let activated = Instant::now();
     let charged: Vec<_> = Daemon::ledger_holders(&w.dir)
         .into_iter()
         .filter(|h| h.1 == "relay")
         .collect();
     assert_eq!(charged.len(), 1, "{charged:?}");
     assert!(w.answers(), "the ingress never answered: {}", w.relay());
-    std::thread::sleep((WINDOW * 3 + Duration::from_secs(1)).saturating_sub(prepared.elapsed()));
+    // Three windows after activation, and past the token's latest expiry.
+    let until = (activated + WINDOW * 3).max(w.ready + token_ttl) + Duration::from_secs(1);
+    std::thread::sleep(until.saturating_duration_since(Instant::now()));
 
     let stale = w.d.raw(json!({"protocol": 1, "query": "capabilities"}));
     assert!(
@@ -4489,7 +4513,8 @@ fn unenrolled_owner(defeat: Option<&str>) {
     // Nothing revives an expired relay, the owner's return included.
     let expired = w.expires();
     w.operator("enroll");
-    std::thread::sleep(Duration::from_millis(1_500));
+    // Past one renewal tick and a half.
+    std::thread::sleep(TICK * 3 / 2);
     assert!(!w.answers());
     assert_eq!(w.expires(), expired);
 }
@@ -4633,7 +4658,7 @@ fn fenced_job(defeat: Option<&str>) {
     w.operator("fence-job");
     let held = w.expires();
     // Past the half window, and short of the expiry.
-    std::thread::sleep(Duration::from_millis(2_800));
+    std::thread::sleep(WINDOW * 7 / 10);
     assert_eq!(w.expires(), held, "a fenced job's relay was renewed");
     assert_eq!(w.logged("not renewed: policy-fenced"), 1, "{}", w.log());
     // The fence lifts before the expiry, so a later tick renews.
@@ -4658,9 +4683,9 @@ fn defeat_run_without_the_job_fence_check_a_fenced_jobs_relay_is_renewed() {
 #[test]
 fn stop_ends_a_renewed_relay_at_once() {
     let w = Windowed::start("stop-renewed", Case::default());
-    let prepared = Instant::now();
+    let activated = Instant::now();
     w.wait_for_renewals(1);
-    std::thread::sleep((WINDOW + Duration::from_millis(500)).saturating_sub(prepared.elapsed()));
+    std::thread::sleep((WINDOW + Duration::from_millis(500)).saturating_sub(activated.elapsed()));
     // A pair that is carrying: the job waits for the rest of the line.
     let mut live = client(w.t.host_ingress);
     live.write_all(b"half-a-line").unwrap();
