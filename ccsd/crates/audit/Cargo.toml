@@ -49,6 +49,11 @@ test-defeat-sink-peer-check = []
 # durable, the defeat run of `tests/ship_process.rs`). No default build has it.
 test-sink-fsync-faults = []
 
+# Test-only. Adds `RemoteSink::whole_list` and the sink's whole-list op: a
+# stream's sequences come back in one reply, as before the review finding,
+# the defeat run of `tests/sink_paging.rs`. No default build has it.
+test-defeat-sink-whole-list = []
+
 [dependencies]
 # The audit record, the receipt and the receipt issuer are core's own types, so
 # the verifier's receipts are the ones core's `ReceiptTracker` checks (ADR 0023).
@@ -61,7 +66,7 @@ sha2 = "0.11.0"
 libc = "0.2"
 
 [dev-dependencies]
-ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper", "test-defeat-checkpoint-head", "test-defeat-checkpoint-auth", "test-skip-scan", "test-reset-heights", "test-sink-fsync-faults", "test-defeat-sink-peer-check", "test-defeat-incarnation-by-name"] }
+ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper", "test-defeat-checkpoint-head", "test-defeat-checkpoint-auth", "test-skip-scan", "test-reset-heights", "test-sink-fsync-faults", "test-defeat-sink-peer-check", "test-defeat-incarnation-by-name", "test-defeat-sink-whole-list"] }
 zeroize = "1.9.0"
 tempfile = { workspace = true }
 ccsd-core = { path = "../core", features = ["test-journal-bounds"] }

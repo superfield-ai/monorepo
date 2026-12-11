@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// One stream: a store, its incarnation and a stream epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,6 +104,35 @@ impl From<io::Error> for SinkError {
 
 pub const MAX_OBJECT_BYTES: usize = 2048;
 
+/// Most sequences one [`AuditSink::sequences_from`] answer carries: 512 KiB on
+/// the wire, under the 1 MiB a [`RemoteSink`] reply may be. (Review finding
+/// R2 and C4, 11 December 2026: the whole list of a stream past 131,072
+/// records was over the bound, so every caller failed for good.)
+pub const MAX_SEQUENCES_PAGE: usize = 65_536;
+
+/// What a stream holds, in two numbers: the end of the run from 1 and the
+/// highest sequence. Equal when the stream has no gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    /// The longest run 1, 2, ... retained. Zero when 1 is not retained.
+    pub contiguous: u64,
+    /// The highest sequence retained. Zero when the stream is empty.
+    pub highest: u64,
+}
+
+impl Span {
+    fn of(ascending: impl IntoIterator<Item = u64>) -> Self {
+        let mut s = Span::default();
+        for n in ascending {
+            if n == s.contiguous + 1 {
+                s.contiguous = n;
+            }
+            s.highest = n;
+        }
+        s
+    }
+}
+
 /// Where retained records live. An implementation never lets a retained
 /// object change.
 pub trait AuditSink {
@@ -144,8 +174,35 @@ pub trait AuditSink {
         }
         Ok(out)
     }
-    /// The retained sequences of one stream, ascending.
-    fn sequences(&self, stream: StreamId) -> Result<Vec<u64>, SinkError>;
+    /// Up to `max` retained sequences of one stream from `start` on,
+    /// ascending. A caller never asks for more than
+    /// [`MAX_SEQUENCES_PAGE`] at once.
+    fn sequences_from(
+        &self,
+        stream: StreamId,
+        start: u64,
+        max: usize,
+    ) -> Result<Vec<u64>, SinkError>;
+    /// The run from 1 and the highest sequence, in one bounded answer.
+    fn span(&self, stream: StreamId) -> Result<Span, SinkError> {
+        Ok(Span::of(self.sequences(stream)?))
+    }
+    /// Every retained sequence of one stream, ascending, read a page at a
+    /// time. For tests and tools: a service asks for [`Self::span`].
+    fn sequences(&self, stream: StreamId) -> Result<Vec<u64>, SinkError> {
+        let mut all = Vec::new();
+        let mut start = 0;
+        loop {
+            let page = self.sequences_from(stream, start, MAX_SEQUENCES_PAGE)?;
+            let Some(&last) = page.last() else { break };
+            all.extend(page);
+            match last.checked_add(1) {
+                Some(n) => start = n,
+                None => break,
+            }
+        }
+        Ok(all)
+    }
     fn streams(&self) -> Result<Vec<StreamId>, SinkError>;
     /// Always [`SinkError::Immutable`] for a retained object.
     fn overwrite(&self, stream: StreamId, sequence: u64, bytes: &[u8]) -> Result<(), SinkError>;
@@ -186,6 +243,23 @@ impl LocalSink {
 
     fn object(&self, s: StreamId, seq: u64) -> PathBuf {
         self.stream_dir(s).join(format!("{seq:020}.rec"))
+    }
+
+    /// Every retained sequence of one stream, ascending, from the directory.
+    fn listing(&self, stream: StreamId) -> Result<BTreeSet<u64>, SinkError> {
+        let mut out = BTreeSet::new();
+        let dir = match fs::read_dir(self.stream_dir(stream)) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for e in dir {
+            let name = e?.file_name().to_string_lossy().into_owned();
+            if let Some(n) = name.strip_suffix(".rec").and_then(|n| n.parse().ok()) {
+                out.insert(n);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -293,20 +367,22 @@ impl AuditSink for LocalSink {
         Ok(fs::read(self.object(stream, sequence))?)
     }
 
-    fn sequences(&self, stream: StreamId) -> Result<Vec<u64>, SinkError> {
-        let mut out = BTreeSet::new();
-        let dir = match fs::read_dir(self.stream_dir(stream)) {
-            Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(e.into()),
-        };
-        for e in dir {
-            let name = e?.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name.strip_suffix(".rec").and_then(|n| n.parse().ok()) {
-                out.insert(n);
-            }
-        }
-        Ok(out.into_iter().collect())
+    fn sequences_from(
+        &self,
+        stream: StreamId,
+        start: u64,
+        max: usize,
+    ) -> Result<Vec<u64>, SinkError> {
+        Ok(self
+            .listing(stream)?
+            .range(start..)
+            .take(max.min(MAX_SEQUENCES_PAGE))
+            .copied()
+            .collect())
+    }
+
+    fn span(&self, stream: StreamId) -> Result<Span, SinkError> {
+        Ok(Span::of(self.listing(stream)?))
     }
 
     fn streams(&self) -> Result<Vec<StreamId>, SinkError> {
@@ -365,6 +441,7 @@ fn sync_all_parallel(files: &[fs::File]) -> io::Result<()> {
 
 const OP_APPEND: u8 = 1;
 const OP_READ: u8 = 2;
+#[cfg(feature = "test-defeat-sink-whole-list")]
 const OP_SEQUENCES: u8 = 3;
 const OP_STREAMS: u8 = 4;
 const OP_OVERWRITE: u8 = 5;
@@ -372,6 +449,10 @@ const OP_TRUNCATE: u8 = 6;
 const OP_DELETE: u8 = 7;
 const OP_APPEND_BATCH: u8 = 8;
 const OP_READ_BATCH: u8 = 9;
+/// Up to a u32 count of sequences from the request's sequence on.
+const OP_SEQUENCES_FROM: u8 = 10;
+/// The stream's [`Span`]: two u64, the run from 1 and the highest.
+const OP_SPAN: u8 = 11;
 /// Most records one batch request carries.
 pub const MAX_BATCH: usize = 256;
 const MAX_BATCH_BYTES: usize = MAX_BATCH * (MAX_OBJECT_BYTES + 4);
@@ -524,10 +605,29 @@ impl<S: AuditSink> SinkServer<S> {
         let r: Result<Vec<u8>, SinkError> = match op {
             OP_APPEND => self.sink.append(s, seq, &payload).map(|_| vec![]),
             OP_READ => self.sink.read(s, seq),
+            // Op 3 answered a stream's whole list, which a long stream made
+            // larger than a reply may be. It is answered only in the defeat
+            // build of `tests/sink_paging.rs`.
+            #[cfg(feature = "test-defeat-sink-whole-list")]
             OP_SEQUENCES => self
                 .sink
                 .sequences(s)
                 .map(|v| v.iter().flat_map(|n| n.to_le_bytes()).collect()),
+            OP_SEQUENCES_FROM => {
+                let max = payload
+                    .get(..4)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .map_or(0, |b| u32::from_le_bytes(b) as usize)
+                    .min(MAX_SEQUENCES_PAGE);
+                self.sink
+                    .sequences_from(s, seq, max)
+                    .map(|v| v.iter().flat_map(|n| n.to_le_bytes()).collect())
+            }
+            OP_SPAN => self.sink.span(s).map(|p| {
+                let mut b = p.contiguous.to_le_bytes().to_vec();
+                b.extend_from_slice(&p.highest.to_le_bytes());
+                b
+            }),
             OP_STREAMS => self
                 .sink
                 .streams()
@@ -558,6 +658,15 @@ impl<S: AuditSink> SinkServer<S> {
     }
 }
 
+/// The longest a [`RemoteSink`] call may take, the answer included. A sink
+/// that stalls is then an error, and a caller holding a lock lets it go.
+/// (Review finding C4, 11 December 2026: a call had no deadline, so a stalled
+/// sink held the checkpoint service's lock.)
+pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The most bytes one reply may carry.
+const MAX_REPLY_BYTES: usize = 1 << 20;
+
 /// An [`AuditSink`] reached over a socket.
 ///
 /// Before it sends a byte, every call checks the kernel's answer for who is at
@@ -572,6 +681,30 @@ pub struct RemoteSink {
     /// compared, the defeat run of `tests/sink_peer_auth_process.rs`.
     #[cfg(feature = "test-defeat-sink-peer-check")]
     pub skip_peer_check: bool,
+    deadline: Duration,
+    /// Test-only defeat: [`AuditSink::span`] and
+    /// [`AuditSink::sequences_from`] read the stream's whole list in one reply,
+    /// as before the review finding.
+    #[cfg(feature = "test-defeat-sink-whole-list")]
+    pub whole_list: bool,
+}
+
+/// Reads `buf` full by `deadline`, however slowly the peer sends.
+fn read_exact_by(c: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        c.set_read_timeout(Some(left))?;
+        match c.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl RemoteSink {
@@ -582,6 +715,9 @@ impl RemoteSink {
             sink_uid: unsafe { libc::geteuid() },
             #[cfg(feature = "test-defeat-sink-peer-check")]
             skip_peer_check: false,
+            deadline: DEFAULT_CALL_DEADLINE,
+            #[cfg(feature = "test-defeat-sink-whole-list")]
+            whole_list: false,
         }
     }
 
@@ -607,7 +743,14 @@ impl RemoteSink {
         Ok(())
     }
 
+    /// Sets how long one call may take in all.
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
     fn call(&self, op: u8, s: StreamId, seq: u64, payload: &[u8]) -> Result<Vec<u8>, SinkError> {
+        let deadline = Instant::now() + self.deadline;
         let mut c = UnixStream::connect(&self.socket)?;
         self.check_peer(&c)?;
         let mut req = vec![op];
@@ -615,15 +758,16 @@ impl RemoteSink {
         req.extend_from_slice(&seq.to_le_bytes());
         req.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         req.extend_from_slice(payload);
+        c.set_write_timeout(Some(self.deadline))?;
         c.write_all(&req)?;
         let mut head = [0u8; 5];
-        c.read_exact(&mut head)?;
+        read_exact_by(&mut c, &mut head, deadline)?;
         let len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
-        if len > 1 << 20 {
+        if len > MAX_REPLY_BYTES {
             return Err(SinkError::TooLarge);
         }
         let mut body = vec![0u8; len];
-        c.read_exact(&mut body)?;
+        read_exact_by(&mut c, &mut body, deadline)?;
         match head[0] {
             ST_OK => Ok(body),
             ST_IMMUTABLE => Err(SinkError::Immutable),
@@ -631,6 +775,18 @@ impl RemoteSink {
             ST_TOO_LARGE => Err(SinkError::TooLarge),
             other => Err(SinkError::Io(format!("sink status {other}"))),
         }
+    }
+}
+
+#[cfg(feature = "test-defeat-sink-whole-list")]
+impl RemoteSink {
+    fn read_whole_list(&self, s: StreamId) -> Result<Vec<u64>, SinkError> {
+        let b = self.call(OP_SEQUENCES, s, 0, &[])?;
+        Ok(b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect())
     }
 }
 
@@ -658,13 +814,41 @@ impl AuditSink for RemoteSink {
         split_batch(&b).ok_or_else(|| SinkError::Io("malformed batch reply".into()))
     }
 
-    fn sequences(&self, s: StreamId) -> Result<Vec<u64>, SinkError> {
-        let b = self.call(OP_SEQUENCES, s, 0, &[])?;
+    fn sequences_from(&self, s: StreamId, start: u64, max: usize) -> Result<Vec<u64>, SinkError> {
+        #[cfg(feature = "test-defeat-sink-whole-list")]
+        if self.whole_list {
+            return Ok(self
+                .read_whole_list(s)?
+                .into_iter()
+                .filter(|n| *n >= start)
+                .take(max)
+                .collect());
+        }
+        let n = max.min(MAX_SEQUENCES_PAGE) as u32;
+        let b = self.call(OP_SEQUENCES_FROM, s, start, &n.to_le_bytes())?;
         Ok(b.as_chunks::<8>()
             .0
             .iter()
             .map(|c| u64::from_le_bytes(*c))
             .collect())
+    }
+
+    fn span(&self, s: StreamId) -> Result<Span, SinkError> {
+        #[cfg(feature = "test-defeat-sink-whole-list")]
+        if self.whole_list {
+            return Ok(Span::of(self.read_whole_list(s)?));
+        }
+        let b = self.call(OP_SPAN, s, 0, &[])?;
+        let n = |i: usize| -> Result<u64, SinkError> {
+            b.get(i..i + 8)
+                .and_then(|x| <[u8; 8]>::try_from(x).ok())
+                .map(u64::from_le_bytes)
+                .ok_or_else(|| SinkError::Io("malformed span reply".into()))
+        };
+        Ok(Span {
+            contiguous: n(0)?,
+            highest: n(8)?,
+        })
     }
 
     fn streams(&self) -> Result<Vec<StreamId>, SinkError> {
