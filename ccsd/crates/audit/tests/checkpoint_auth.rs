@@ -217,3 +217,38 @@ fn a_hardened_service_needs_the_core_uid_and_the_pinned_key() {
     assert_eq!(uid_only.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&uid_only.stderr).contains("--publisher-key"));
 }
+
+/// Review of 11 December 2026, finding C2: an old writer (incarnation 1) that
+/// keeps publishing after the restored store (incarnation 2) did is refused
+/// whatever its counter, so it never becomes newest.
+#[test]
+fn an_older_incarnation_may_not_publish_after_a_newer_one() {
+    let root = scratch("auth-old-inc");
+    let s = serve(&root, auth(me()), |_| {});
+    let c = client(&s, Some(core_key()));
+    assert_eq!(c.publish(&body(1, 4)), Ok(1));
+    // The restore's own commit: the backup's counter plus one.
+    assert_eq!(c.publish(&body(2, 5)), Ok(2));
+    // The fenced-out writer goes on committing at incarnation 1.
+    assert_eq!(c.publish(&body(1, 5)), Err(CheckpointError::Stale));
+    assert_eq!(c.publish(&body(1, 6)), Err(CheckpointError::Stale));
+    let n = s.svc.newest(STORE).unwrap().unwrap().checkpoint().unwrap();
+    assert_eq!((n.body.incarnation, n.body.vault_counter), (2, 5));
+    assert_eq!(c.publish(&body(2, 6)), Ok(3));
+}
+
+/// Review of 11 December 2026, finding C3: a client pinned to the service's
+/// UID sends nothing to a socket held by another UID. One UID is available,
+/// so the foreign service is a pin that is not ours.
+#[test]
+fn a_client_pinned_to_another_uid_refuses_the_service() {
+    let root = scratch("auth-peer-pin");
+    let s = serve(&root, auth(me()), |_| {});
+    let foreign = client(&s, Some(core_key())).with_peer_uid(me() + 1);
+    assert_eq!(foreign.publish(&body(1, 1)), Err(CheckpointError::Invalid));
+    assert_eq!(foreign.newest(STORE), Err(CheckpointError::Invalid));
+    assert_eq!(newest_counter(&s), None, "nothing reached the service");
+    let pinned = client(&s, Some(core_key())).with_peer_uid(me());
+    assert_eq!(pinned.publish(&body(1, 1)), Ok(1));
+    assert!(pinned.newest(STORE).unwrap().is_some());
+}

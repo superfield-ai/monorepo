@@ -261,6 +261,7 @@ fn a_hardened_restore_takes_no_caller_value_and_development_reset_reports_unprov
     for f in [
         Freshness::DevelopmentReset,
         Freshness::Checkpoint {
+            incarnation: info.incarnation,
             counter: 0,
             manifest_hash: info.manifest_hash,
         },

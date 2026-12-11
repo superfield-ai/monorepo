@@ -558,6 +558,7 @@ fn pair(tag: u8, mode: FencingMode, lifetime: u64, defeat: bool) -> Pair {
             uid: me(),
             evidence: FencingEvidence::TrustedInfrastructure,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },

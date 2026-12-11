@@ -1125,6 +1125,7 @@ fn restore_of(
             uid: ADMIN,
             evidence: FencingEvidence::DevelopmentUnfenced,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },
@@ -1348,6 +1349,7 @@ fn a_backup_whose_sealed_team_anchor_is_invalid_is_not_restored() {
             uid: ADMIN,
             evidence: FencingEvidence::DevelopmentUnfenced,
             freshness: Freshness::Checkpoint {
+                incarnation: v.incarnation,
                 counter: v.counter,
                 manifest_hash: hash,
             },

@@ -258,6 +258,16 @@ test-fail-random = []
 # client's peer UID and service key checks are skipped, for the defeat run of
 # `operator_seal_peer_tests.rs`. No binary and no default build has it.
 test-defeat-seal-peer-check = []
+# Test-only. Adds `runtime::Config::defeat_restore_incarnation` and the
+# `ccsd-ctl restore` flag `--test-defeat-restore-incarnation`: a restore skips
+# the incarnation comparison of `Freshness::Checkpoint`, for the defeat run of
+# `tests/freshness_restore_process.rs` (review of 11 December 2026, finding C2).
+# No default build has it.
+test-defeat-restore-incarnation = []
+# Test-only. Adds the `ccsd-ctl restore` flag `--test-install-config-owner UID`:
+# the hardened install config may belong to that UID instead of root, because a
+# test cannot make a root-owned file (finding C3). No default build has it.
+test-install-config-owner = []
 
 # Test-only. Adds `receipt::ReceiptConfig::defeat_trust_unsigned_ack`, the defeat
 # run of `receipt_tests.rs`. No binary and no default build has it.
@@ -318,7 +328,7 @@ test-journal-group-hooks = []
 test-startup-pause = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
+ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-restore-incarnation", "test-install-config-owner", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency
