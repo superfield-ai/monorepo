@@ -145,6 +145,9 @@ fn main() -> ExitCode {
     // Step env files go under run_root, never the shared temp folder
     // (`ctl-unprivileged-by-default`).
     forge_flowd::spawn::install_env_file_dir(&config.run_root);
+    // `flowd-start-tail-latency`: each startup step's time goes to the log.
+    let mut startup = forge_flowd::startup_timing::StartupClock::starting_at(startup_start);
+    eprintln!("{}", startup.step("config"));
     // `ci-docker-test-lane`: a flowd that died mid-run left its docker_api
     // objects and bound directories; this instance's are swept and returned
     // before anything new can start (`docs/technical/ci-docker-proxy.md`).
@@ -164,6 +167,7 @@ fn main() -> ExitCode {
         }
     }
 
+    eprintln!("{}", startup.step("docker_api_reconcile"));
     // `ci-node-oci-registry`: serve the node registry on loopback for docker
     // and FastEnv, then stock it from its pins on the host. A listener that
     // cannot bind refuses the start, since a configured registry nobody can
@@ -195,6 +199,7 @@ fn main() -> ExitCode {
         });
     }
 
+    eprintln!("{}", startup.step("oci_registry"));
     // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
     // on every start, owned by the unit's `Group=flowd` — not the
     // `flowd-clients` group §3 lists, since `RuntimeDirectory=` has no
@@ -230,6 +235,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    eprintln!("{}", startup.step("self_check"));
     // `protected-install-profile` (`daemon.md` §9): the active install
     // profile is what this process can prove about itself right now, never
     // `config.yaml`'s `profile:` label. One line names the result and, for
@@ -249,6 +255,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    eprintln!("{}", startup.step("profile_qualification"));
     // `execution-profiles-limits`: the named profiles every attempt runs
     // under, what this runtime can enforce of them, and how many `ci-small`
     // attempts this host fits after the authority reserve. Logged, never
@@ -316,6 +323,7 @@ fn main() -> ExitCode {
         eprintln!("flowd: host capacity for ci-small: {hint}");
     }
 
+    eprintln!("{}", startup.step("execution_profiles"));
     let durable_dir = config
         .durable_root
         .clone()
@@ -358,6 +366,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    eprintln!("{}", startup.step("durable_probe"));
     // §3's self-check table defers "docker answers --version" to this
     // feature (`flowd-bound-scaffold`'s own doc comment on
     // `crate::selfcheck`: "none of those mechanisms ... exist in this
@@ -373,6 +382,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    eprintln!("{}", startup.step("docker_probe"));
     // §3 / `flowd-network-egress-self-provisioned`: "flowd provisions (not
     // merely checks for) the named egress network ... itself, at startup,
     // rather than refusing over their absence." Checked here, after
@@ -395,6 +405,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    eprintln!("{}", startup.step("egress_network"));
     if let Some(line) = config.legacy_authority_diagnostic(forge_flowd::config::unix_now()) {
         eprintln!("{line}");
     }
@@ -429,6 +440,7 @@ fn main() -> ExitCode {
         }
     };
 
+    eprintln!("{}", startup.step("socket_bind"));
     // `concurrent-ci-runs-killed-together`: the sweep below runs only once
     // this process holds the socket (the `bind` above, which a second flowd
     // loses and exits on). It used to run first, so a flowd started against
@@ -500,6 +512,7 @@ fn main() -> ExitCode {
         }
     }
 
+    eprintln!("{}", startup.step("orphan_reconcile"));
     // `ci-ephemeral-target-partitions`: per-run build directories under flowd's
     // own cache root whose owning run is gone (a killed run, this daemon's
     // previous incarnation) are removed now. Cache roots chosen by clients
@@ -524,6 +537,7 @@ fn main() -> ExitCode {
         }
     }
 
+    eprintln!("{}", startup.step("cache_sweep"));
     // `egress_enforcement` (default `shared_proxy`) picks how a grant with
     // no `proxy:` is confined; see `forge_flowd::egress_enforcement`.
     let policy_mode = config.egress_enforcement.is_policy_proxy();
@@ -667,6 +681,7 @@ fn main() -> ExitCode {
             None
         };
 
+    eprintln!("{}", startup.step("egress_proxy"));
     let roots = ServerRoots {
         run_root: config.run_root.clone(),
         cache_root: config.cache_root.clone(),
@@ -757,6 +772,7 @@ fn main() -> ExitCode {
         }
     };
 
+    eprintln!("{}", startup.step("receipt_key"));
     let durable = match forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_dir,
         &installation,
@@ -790,6 +806,7 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|d| forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::clone(d)));
 
+    eprintln!("{}", startup.step("durable_store"));
     // `flowd-gate-authority`, §5.2: "Both files are re-read from disk on
     // every request" — `policy.yaml` here, alongside `config.yaml`'s own
     // `push`/`repos_root` above, both fresh on every `gate` request, exactly
@@ -1032,6 +1049,7 @@ fn main() -> ExitCode {
         None
     };
 
+    eprintln!("{}", startup.step("v2_authority"));
     // Criterion 10: The daemon startup budget is measured and recorded (<= 2.0s).
     let startup_elapsed = startup_start.elapsed();
     eprintln!(
