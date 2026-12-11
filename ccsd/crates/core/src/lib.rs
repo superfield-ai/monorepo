@@ -75,6 +75,7 @@ pub mod operator_seal;
 pub mod pg_broker;
 pub mod pg_issue;
 pub mod pg_rotation;
+pub mod pkcs11_approver;
 pub mod platform;
 pub mod policy;
 pub mod provider;

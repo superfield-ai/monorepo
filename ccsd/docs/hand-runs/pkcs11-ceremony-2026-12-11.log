@@ -1,0 +1,100 @@
+# ccsd-m3-hardware-approver-ceremony-optional hand run, 11 December 2026, tier pkcs11-software-token
+# SoftHSM2 2.7.0 built from source (github.com/softhsm/SoftHSMv2 tag 2.7.0, tarball sha256 be14a5820ec457eac5154462ffae51ba5d8a643f6760514d4b4b83a77be91573) into $HOME/.local, as the user, no root
+## 1. the ceremony
+$ CCSD_PKCS11_MODULE=$HOME/.local/lib/softhsm/libsofthsm2.so cargo test -p ccsd-core --test pkcs11_ceremony -- --ignored --nocapture
+
+running 1 test
+
+running 1 test
+test pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token ... ccsd pkcs11 approval ceremony run record
+tier pkcs11-software-token
+commit b81d653d3591f51a977dd29d24f9ca5197684d8b
+library_path $HOME/.local/lib/softhsm/libsofthsm2.so
+library SoftHSM / Implementation of PKCS11 version 2.7 (cryptoki 3.2)
+slot 0 token "ccsd-alice" manufacturer "SoftHSM project" model "SoftHSM v2" serial ad2416459279e9c2 approver alice
+slot 1 token "ccsd-bob" manufacturer "SoftHSM project" model "SoftHSM v2" serial 67b0d947e4292ca0 approver bob
+slot 2 token "ccsd-carol" manufacturer "SoftHSM project" model "SoftHSM v2" serial 470dcf56d9f9b8a3 approver carol
+slot 3 token "ccsd-mallory" manufacturer "SoftHSM project" model "SoftHSM v2" serial 42d88a4a8b9109fc approver mallory (not on the roster)
+keys generated inside each token: CKA_LOCAL true, CKA_NEVER_EXTRACTABLE true, CKA_VALUE unreadable
+ceremony tier2_export /team/t2 version 1 signers alice,bob threshold 2 of 3: approved (runtime tier software)
+defeat one_share_missing signers carol: refused BelowQuorum
+defeat same_share_twice signers carol,carol: refused BelowQuorum
+defeat key_not_on_roster signers alice,mallory: refused UnknownApprover
+defeat key_not_on_roster signers alice,carol(mallory's token key): refused RevokedOrWrongKey
+defeat other_target_version export /team/t1 approved at version 1, executed at version 2: refused StalePrecondition
+defeat other_expected_state policy apply approved on the epoch 1 base, executed after another change: refused StalePrecondition
+not proven: hardware tamper resistance. SoftHSM2 is a software token that keeps its keys in files of this UID; hardware approver resistance is unproven until a hardware token runs this suite
+
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.04s
+
+test pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.04s
+
+exit 0
+## 2. defeat run: a module path that does not exist
+$ CCSD_PKCS11_MODULE=$HOME/tmp/does-not-exist/libsofthsm2.so cargo test -p ccsd-core --test pkcs11_ceremony -- --ignored --nocapture
+
+running 1 test
+
+running 1 test
+test pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token ... 
+thread 'pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token' (1091794) panicked at ccsd/crates/core/tests/pkcs11_ceremony.rs:82:29:
+pkcs11_ceremony: pkcs11 module $HOME/tmp/does-not-exist/libsofthsm2.so did not load: libloading error ($HOME/tmp/does-not-exist/libsofthsm2.so: cannot open shared object file: No such file or directory). The test never skips.
+FAILED
+
+failures:
+
+failures:
+    pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+thread 'pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token' (1091792) panicked at ccsd/crates/core/tests/pkcs11_ceremony.rs:262:9:
+pkcs11_ceremony: the ceremony process failed: exit status: 101
+test pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token ... FAILED
+
+failures:
+
+failures:
+    pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p ccsd-core --test pkcs11_ceremony`
+exit 101
+## 3. defeat run: no module named
+$ cargo test -p ccsd-core --test pkcs11_ceremony -- --ignored --nocapture
+
+running 1 test
+
+running 1 test
+test pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token ... 
+thread 'pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token' (1091829) panicked at ccsd/crates/core/tests/pkcs11_ceremony.rs:76:9:
+pkcs11_ceremony: CCSD_PKCS11_MODULE is not set: it must name the PKCS#11 module (e.g. $HOME/.local/lib/softhsm/libsofthsm2.so). The test never skips.
+FAILED
+
+failures:
+
+failures:
+    pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+thread 'pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token' (1091827) panicked at ccsd/crates/core/tests/pkcs11_ceremony.rs:262:9:
+pkcs11_ceremony: the ceremony process failed: exit status: 101
+test pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token ... FAILED
+
+failures:
+
+failures:
+    pkcs11_m_of_n_tier2_ceremony_and_its_refusals_through_a_software_token
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p ccsd-core --test pkcs11_ceremony`
+exit 101
