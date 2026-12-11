@@ -1168,7 +1168,7 @@ fn request<T: serde::de::DeserializeOwned>(body: &str) -> Result<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Pay as you go against a real Postgres seeded by Platform's master seed, with the mock provider.
     //! The prices are test prices.
 
@@ -1192,7 +1192,7 @@ mod tests {
         }
     }
 
-    fn seeded(pg: &TestPg, db: &str) -> Connection {
+    pub(crate) fn seeded(pg: &TestPg, db: &str) -> Connection {
         pg.psql(&format!("create database {db}")).unwrap();
         let mut c = Connection::connect(&options(pg, db)).unwrap();
         crate::seed::apply(&mut c).unwrap();
@@ -1659,7 +1659,7 @@ mod tests {
     // against `TagProvider`, a second provider with another notice format and another authenticity check.
 
     /// A provider and its test counterpart. The suite knows nothing else about either.
-    trait Rig: Sync {
+    pub(crate) trait Rig: Sync {
         fn provider(&self) -> &dyn PaymentProvider;
         /// The genuine notice for `session_id`, settling `amount_minor` of `currency`, dated `issued_at`.
         fn notice(
@@ -1828,7 +1828,7 @@ mod tests {
         }
     }
 
-    fn credits(c: &mut Connection) -> String {
+    pub(crate) fn credits(c: &mut Connection) -> String {
         c.query("select count(*)::text from balance_credits", &[])
             .unwrap()
             .rows[0][0]
@@ -1838,7 +1838,7 @@ mod tests {
 
     /// Criteria legacy-2 and legacy-3 for any provider. Each refusal is a named error and credits nothing. A
     /// settled payment credits once, whether the notice comes again later or at the same moment.
-    fn settlement_suite(pg: &TestPg, db: &str, rig: &dyn Rig) {
+    pub(crate) fn settlement_suite(pg: &TestPg, db: &str, rig: &dyn Rig) {
         let mut c = seeded(pg, db);
         let p = rig.provider();
         let now = unix_now();
@@ -2048,8 +2048,43 @@ mod tests {
         assert_eq!(credits(&mut c), "2");
     }
 
-    /// Criterion legacy-5: no source file names a vendor, except an adapter. An adapter is a file in `src/`
-    /// named `payment_adapter_<name>.rs`, the one place a vendor may be named. None exists yet.
+    /// The heading of the one part of `billing.md` that may name a vendor: the dated record of the pick.
+    const VENDOR_RECORD: &str = "## Vendor adapter record, ";
+
+    /// The vendor `text` names outside the places a vendor may be named, if any. An adapter
+    /// (`payment_adapter_<name>.rs`) may name its vendor anywhere. Any file may name an adapter module
+    /// (`payment_adapter_<name>`), because that names the adapter, not the vendor. `billing.md` may name a vendor
+    /// only under [`VENDOR_RECORD`], up to the next heading.
+    fn vendor_named(file_name: &str, text: &str, vendors: &[String]) -> Option<String> {
+        if file_name.starts_with("payment_adapter_") && file_name.ends_with(".rs") {
+            return None;
+        }
+        let mut scanned = String::new();
+        let mut in_record = false;
+        for line in text.lines() {
+            if file_name == "billing.md" && line.starts_with('#') {
+                in_record = line.starts_with(VENDOR_RECORD);
+            }
+            if in_record {
+                continue;
+            }
+            let mut rest = line.to_ascii_lowercase();
+            // Drop each adapter module name, `payment_adapter_` and the identifier after it.
+            while let Some(at) = rest.find("payment_adapter_") {
+                let tail = &rest[at + "payment_adapter_".len()..];
+                let len = tail
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .unwrap_or(tail.len());
+                rest = format!("{}{}", &rest[..at], &tail[len..]);
+            }
+            scanned.push_str(&rest);
+            scanned.push('\n');
+        }
+        vendors.iter().find(|v| scanned.contains(v.as_str())).cloned()
+    }
+
+    /// Criterion legacy-2 of `platform-payment-vendor-adapter-optional`: no source file and no part of
+    /// `billing.md` names a vendor, except an adapter and the dated record of the pick.
     #[test]
     fn no_vendor_is_named_outside_an_adapter() {
         // Built from parts, so this test does not name them either.
@@ -2074,22 +2109,32 @@ mod tests {
                 }
             }
         }
-        let is_adapter = |p: &std::path::Path| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("payment_adapter_") && n.ends_with(".rs"))
-        };
         let mut scanned = 0;
-        for path in files.iter().filter(|p| !is_adapter(p)) {
-            let lower = std::fs::read_to_string(path).unwrap().to_ascii_lowercase();
+        for path in &files {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let text = std::fs::read_to_string(path).unwrap();
             scanned += 1;
-            for v in &vendors {
-                assert!(!lower.contains(v.as_str()), "{} names {v}", path.display());
+            if let Some(v) = vendor_named(name, &text, &vendors) {
+                panic!("{} names {v}", path.display());
             }
         }
         assert!(scanned > 10, "the scan found only {scanned} files");
-        // The check bites: a file named like an adapter is exempt, and any other is not.
-        assert!(is_adapter(std::path::Path::new("src/payment_adapter_x.rs")));
-        assert!(!is_adapter(std::path::Path::new("src/payments.rs")));
+        // The record exists, so the exemption for billing.md is in use and bounded.
+        let billing = std::fs::read_to_string(root.join("docs/billing.md")).unwrap();
+        assert!(billing.lines().any(|l| l.starts_with(VENDOR_RECORD)));
+
+        // The check bites. `v` is a vendor name made at run time.
+        let v = &vendors[0];
+        let named = |file: &str, text: &str| vendor_named(file, text, &vendors).is_some();
+        assert!(!named("payment_adapter_x.rs", &format!("// {v}")));
+        assert!(named("payments.rs", &format!("// {v}")));
+        assert!(named("main.rs", &format!("let k = \"{}\";", v.to_uppercase())));
+        assert!(!named("main.rs", &format!("mod payment_adapter_{v};")));
+        assert!(named("main.rs", &format!("mod payment_adapter_{v}; // {v}")));
+        assert!(!named("billing.md", &format!("# Billing\n\n{VENDOR_RECORD}today\n\n{v} was picked.")));
+        assert!(named("billing.md", &format!("# Billing\n\n{v} was picked.\n\n{VENDOR_RECORD}today")));
+        assert!(named("billing.md", &format!("{VENDOR_RECORD}today\n\n## Next\n\n{v}")));
+        // The record's exemption is billing.md's alone.
+        assert!(named("payments.rs", &format!("{VENDOR_RECORD}today\n{v}")));
     }
 }
