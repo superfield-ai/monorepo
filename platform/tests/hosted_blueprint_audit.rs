@@ -25,6 +25,8 @@ mod common;
 mod deployed;
 #[path = "common/host_target.rs"]
 mod host_target;
+#[path = "common/hosted_blueprint.rs"]
+mod hosted_blueprint;
 #[path = "../../melt/crates/melt-runtime/tests/support/mod.rs"]
 mod support;
 
@@ -36,161 +38,12 @@ use std::time::{Duration, Instant};
 
 use deployed::*;
 use host_target::*;
+use hosted_blueprint::*;
 use melt_runtime::Digest;
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 use support::*;
 
 const SCENARIO: &str = "retired-in-normative-text";
-const PROFILE: &str = "blueprint-deterministic";
-const PRICES_JSON: &str = r#"{"version":1,"currency":"USD","prices":[{"service":"audit","unit":"run","unit_price_minor":5}]}"#;
-const RELEASE_AT: &str = "opt/blueprint-release";
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn head_of(repo: &Path) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
-}
-
-/// Where the release cut finds the `yaml` package: this checkout's `blueprint/node_modules`, then `NODE_PATH`.
-fn node_path() -> String {
-    let mut paths = vec![repo_root().join("blueprint/node_modules")];
-    if let Some(p) = std::env::var_os("NODE_PATH") {
-        paths.extend(std::env::split_paths(&p));
-    }
-    std::env::join_paths(paths)
-        .unwrap()
-        .to_string_lossy()
-        .to_string()
-}
-
-/// Cut a release of this checkout's commit with the real command. Answers the manifest digest to pin.
-fn cut_release(out: &Path) -> String {
-    let res = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("NODE_PATH", node_path())
-        .args(["blueprint-release", "--repo"])
-        .arg(repo_root())
-        .args(["--rev", &head_of(&repo_root()), "--out"])
-        .arg(out)
-        .output()
-        .unwrap();
-    assert!(
-        res.status.success(),
-        "{}",
-        String::from_utf8_lossy(&res.stderr)
-    );
-    hex::encode(Sha256::digest(
-        fs::read(out.join("blueprint-release.json")).unwrap(),
-    ))
-}
-
-fn path_of(e: &Entry) -> &str {
-    match e {
-        Entry::Dir(p) | Entry::Whiteout(p) | Entry::Opaque(p) | Entry::Symlink(p, _) => p,
-        Entry::File(p, _, _) => p,
-    }
-}
-
-/// The Platform image with the Blueprint release in a layer of its own, and bun with its libraries when
-/// `with_bun`. The libraries the Platform layer already holds are not added twice.
-fn image_with_release(release: &Path, with_bun: bool) -> Image {
-    let mut image = platform_image("blueprint-1");
-    let have: BTreeSet<String> = image
-        .layers
-        .iter()
-        .flatten()
-        .map(|e| path_of(e).to_string())
-        .collect();
-    let mut seen = have.clone();
-    let mut layer: Vec<Entry> = Vec::new();
-    let mut dir = |layer: &mut Vec<Entry>, at: &str| {
-        if seen.insert(at.to_string()) {
-            layer.push(Entry::Dir(leak(at.to_string())));
-        }
-    };
-    dir(&mut layer, "opt");
-    dir(&mut layer, RELEASE_AT);
-    let mut names: Vec<_> = fs::read_dir(release)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    for n in names {
-        layer.push(file(
-            &format!("{RELEASE_AT}/{n}"),
-            &fs::read(release.join(&n)).unwrap(),
-            0o644,
-        ));
-    }
-    if with_bun {
-        let bun = fs::canonicalize(which("bun")).unwrap();
-        let mut files: Vec<(PathBuf, String)> = vec![(bun.clone(), "usr/bin/bun".into())];
-        let mut links: Vec<(String, String)> = Vec::new();
-        for (printed, real) in libraries(&bun) {
-            let real_at = real
-                .strip_prefix("/")
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            if !have.contains(&real_at) && !files.iter().any(|(_, at)| *at == real_at) {
-                files.push((real.clone(), real_at.clone()));
-            }
-            let by_name = through_top_link(&printed);
-            let by_name_at = by_name
-                .strip_prefix("/")
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            if by_name_at != real_at && !have.contains(&by_name_at) {
-                links.push((by_name_at.clone(), relative_link(&by_name_at, &real_at)));
-            }
-        }
-        for (_, at) in &files {
-            let mut parent = Path::new(at).parent();
-            while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
-                dir(&mut layer, &p.to_string_lossy());
-                parent = p.parent();
-            }
-        }
-        for (host, at) in &files {
-            layer.push(file(at, &fs::read(host).unwrap(), 0o755));
-        }
-        let mut done = BTreeSet::new();
-        for (at, target) in links {
-            if done.insert(at.clone()) {
-                layer.push(Entry::Symlink(leak(at), leak(target)));
-            }
-        }
-    }
-    image.layers.push(layer);
-    image
-}
-
-/// The edge on the host target with the release pinned by manifest hash. The release directory is in the image.
-fn blueprint_edge(h: &Host, t: &HostTarget, digest: &Digest, token: &Path, pin: &str) -> String {
-    edge(
-        h,
-        t,
-        digest,
-        token,
-        &format!(
-            "      PLATFORM_BLUEPRINT_RELEASE_DIR: /{RELEASE_AT}\n      PLATFORM_BLUEPRINT_RELEASE_DIGEST: {pin}\n      PLATFORM_BLUEPRINT_TIMEOUT_SECS: '60'\n      PLATFORM_DISPATCH_CLAIM_TTL_SECS: '120'\n"
-        ),
-    )
-}
 
 fn bun_json(script: &str, arg: &Path) -> Value {
     let out = Command::new("bun")
@@ -236,49 +89,6 @@ fn labels() -> BTreeSet<(String, String, u64, String, String, String)> {
         .collect()
 }
 
-fn ok(r: Result<(u16, String), String>) -> (u16, Value) {
-    let (s, b) = r.unwrap_or_else(|e| panic!("{e}"));
-    (s, serde_json::from_str(&b).unwrap_or(Value::String(b)))
-}
-
-/// A customer on the target: a paired browser, a claimed agent, and its tenant.
-struct Customer {
-    token: String,
-    tenant: String,
-}
-
-fn claim(t: &HostTarget) -> Customer {
-    let browser = common::browser::Browser::new();
-    let (s, paired) = ok(t.curl(
-        &t.ca,
-        "POST",
-        "/v1/pairings",
-        "",
-        &json!({ "public_key": browser.public_b64() }).to_string(),
-    ));
-    assert_eq!(s, 201, "pair: {paired}");
-    let address = paired["address"].as_str().unwrap().to_string();
-    let token = common::recovery::claim_with(&address, |path, body| {
-        t.curl(&t.ca, "POST", path, "", &body.to_string())
-            .unwrap_or_else(|e| panic!("{e}"))
-    })
-    .token;
-    let (s, me) = ok(t.curl(&t.ca, "GET", "/v1/me", &token, ""));
-    assert_eq!(s, 200, "{me}");
-    Customer {
-        token,
-        tenant: me["tenant_id"].as_str().unwrap().to_string(),
-    }
-}
-
-fn post(t: &HostTarget, c: &Customer, path: &str, body: Value) -> (u16, Value) {
-    ok(t.curl(&t.ca, "POST", path, &c.token, &body.to_string()))
-}
-
-fn get(t: &HostTarget, c: &Customer, path: &str) -> (u16, Value) {
-    ok(t.curl(&t.ca, "GET", path, &c.token, ""))
-}
-
 /// A project with one repository, `rules`, audits enabled, and the fixture pushed to `main`. Answers the commit.
 fn push_fixture(t: &HostTarget, c: &Customer, work: &Path) -> String {
     let (s, proj) = post(t, c, "/v1/projects", json!({ "name": "rules-project" }));
@@ -319,12 +129,6 @@ fn push_fixture(t: &HostTarget, c: &Customer, work: &Path) -> String {
     let url = format!("{}/git/{}/rules.git", t.origin(), c.tenant);
     git(&["push", "-q", &url, "HEAD:refs/heads/main"]);
     git(&["rev-parse", "HEAD"]).trim().to_string()
-}
-
-fn deploy_ok(h: &Host, spec: &str) {
-    let run = h.deploy(spec);
-    assert_eq!(run.code, 0, "{}", run.text);
-    assert!(run.text.contains("is running"), "{}", run.text);
 }
 
 #[test]
