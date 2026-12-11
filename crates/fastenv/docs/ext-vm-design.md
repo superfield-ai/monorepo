@@ -200,7 +200,7 @@ Status: designed. Prototype: persistence across crash and reboot is proven on a 
   extended attribute option was not chosen. A real guest doing this is unobserved.
 - **Retention and deletion of an org volume** are not designed here. They are tenant offboarding
   policy, which Platform owns. Until Platform records it, no operation deletes a volume.
-- Firecracker snapshots are out of scope.
+- Firecracker snapshots are an optional experimental extension (section 9). They are off by default. The default tier boots, stops and adopts exactly as before and keeps no snapshot.
 
 ### Owner decision: the VMM
 
@@ -415,3 +415,108 @@ layer is reached by a direct library call because no provider lists the profile.
 manifest or policy that names `org-vm` by name (`deploy_profile_unsupported`), before any side effect. The
 record and the matrix are in `platform/docs/architecture.md`, "Org VM acceptance". This section is not a runtime
 claim.
+
+## 9. The optional experimental extension: snapshot, resume and deduplicated storage
+
+Written 8 December 2026 for `fastenv-vm-snapshot-resume-dedup`. **Evidence tier: advisory and
+experimental.** It ran under the developer's uid against the stand-in VMM of section 5. Real
+Firecracker and KVM evidence is a separate tier that nothing records yet. This section is not a
+runtime, density or production claim.
+
+**Why.** A stopped org VM cold boots, and N near-identical parked VMs would store N full images.
+Quick resume and scale-to-zero density need both a snapshot and a store that keeps each distinct
+chunk once. The deduplicated store is part of the extension, so the snapshot code never ships without it.
+
+**How it is switched on.** Two switches, both explicit, and both off by default.
+
+- The cargo feature `vm-snapshot`. Without it, `fastenv::vm_snapshot` and the `park` and `resume`
+  methods are not compiled. `tests/org_vm_default_build.rs` reads its own executable and finds no
+  snapshot symbol in the default build, and finds them in the feature build as its control.
+- The run-time flag `SnapshotProfile { enabled: true }`, passed to every `park` and `resume`. With
+  the feature built and the flag unset, both refuse by name with
+  `SnapshotError::Refused { prerequisite: OperatorConfiguration }` before any side effect.
+
+A refused request never falls back. A refused `resume` does not leave a cold-booted org running, and it does not
+read another store. Every refusal that is found before the VMM starts leaves the org's state record, volume and processes unchanged. The default
+`boot`, `stop` and `adopt` are not edited: the feature adds one `#[path]` module declaration to
+`org_vm.rs` and nothing else there, and `tests/org_vm_per_org.rs` passes unmodified without the feature.
+
+**What is stored.** A parked VM is two streams, its guest memory file and its data volume. Each is
+cut into fixed `CHUNK_BYTES` (256 KiB) chunks. Each distinct chunk is stored once, as a 0400 file
+named by the SHA-256 of its content, in the org's own store `<org>/snapshot/chunks/`. An all-zero chunk
+is a hole and has no file. A snapshot is a manifest `<org>/snapshot/manifests/g<generation>.json`
+that lists the chunk addresses, binds the org, the canary and the generation, and carries a digest of
+itself. A snapshot shares every chunk it has in common with an earlier one, so it is a shared base
+plus the differing chunks. Fixed chunks fit VM memory and block images, which change in place.
+They would not fit a stream that shifts. That is a stated limit.
+
+**The VMM contract the prototype defines.** The VMM keeps guest memory in `snapshot/live/vm.mem`. To
+load a snapshot it is started by the same launcher with `snapshot/restore/vm.mem` present, and it
+moves that file into place before it answers on its vsock. `resume` refuses (`NotLoaded`) and stops the
+VMM when the restore file is still there, because that VMM cold booted. A real Firecracker would
+be driven by `PUT /snapshot/create` and `PUT /snapshot/load` on its API socket. That is not
+implemented and not observed.
+
+**Park and resume.** `park` pauses the VMM (SIGSTOP), stores memory and volume as one consistent cut,
+writes the manifest, then discards the paused VMM and records the org `Stopped`. A failed capture
+resumes the VMM where it stood. `resume` checks the flag and the host prerequisites, then reads the
+manifest for the org's current generation. It verifies every chunk into temporary files and moves them
+into place only when all of them verified. It then boots as the next generation, with a rotated key.
+The manifest of a consumed snapshot is stale at once, so a second `resume` has nothing to resume
+until the next `park`.
+
+**Decision: the store is per org, not shared.** Per-org isolation (N-5's tenancy rule, and OD-1
+widened to the org) wins over density across orgs. A store shared across orgs lets org B learn that
+org A holds a chunk: by a put that reports "already present", by timing, or by an address that
+resolves. A per-org store has none of those. The cost is stated: two orgs that boot the same guest
+image each store their own copy of the common chunks, so dedup holds across the snapshots of one org
+(for example successive generations, and forks of one org's VM) and not across orgs. Cross-org chunk
+sharing, for instance of one operator-approved base layer, is out of scope until the owner decides
+it. The refusal for a chunk address that is org A's, asked by org B, is the same `ChunkUnavailable` as for an
+address that exists nowhere, by the same code path. The test states a bound of 2 ms on the difference of the median
+refusal times and prints the measured difference.
+
+**What the advisory tests showed** (`tests/org_vm_snapshot.rs`, stand-in VMM, 8 December 2026):
+
+| Probe                                                                                | Result                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Option off (feature built, flag unset)                                               | `park` and `resume` refused by `OperatorConfiguration`. No process, no state change, no memory file. `boot`, `adopt`, `stop` still pass on the same org                                                                                                                                                                                          |
+| Resume                                                                               | A marker written to the stand-in guest memory before the park is read after the resume. A disk marker overwritten while parked is restored. The generation advances. A plain cold boot has no marker (control)                                                                                                                                   |
+| Resume time                                                                          | Printed by the test, labeled advisory, bound 5 s. About 70 ms total on the development host for 3 MiB. It is a stand-in's start, not a Firecracker restore                                                                                                                                                                                       |
+| Storage, 256 MiB per VM, 99.9 percent identical (one chunk in 1024 is each VM's own) | Allocated blocks, N of 2, 8 and 32, at most 1.05 times one VM's (the test prints the ratios)                                                                                                                                                                                                                                                     |
+| Storage, 99 percent identical                                                        | The ratio follows the ideal 1 + (N-1) x 0.0098 and is asserted against it: it is within 1.05 only at N of 2. See below                                                                                                                                                                                                                           |
+| Defeat, sharing off                                                                  | Ratio near 2 at N of 2, and the 1.05 bound fails                                                                                                                                                                                                                                                                                                 |
+| Isolation                                                                            | B cannot read, resume from or probe A's chunks. A symlinked store, a copied manifest and a forged manifest that lists A's addresses are each refused                                                                                                                                                                                             |
+| Fallback                                                                             | A missing chunk, a damaged chunk, a foreign manifest or store and no snapshot are each refused before the VMM starts, and the org's state record, volume and processes are unchanged. A VMM that does not consume the restore file is refused after it started: it is stopped, the generation it spent stays spent, and its snapshot is consumed |
+
+**A criterion that cannot hold as written.** The plan asks for at most 1.05 times one VM's storage for
+N of 2, 8 and 32 VMs that are 99 percent identical. N VMs that each keep 1 percent of their own
+incompressible content hold at least the base plus (N-1) percent, which is 1.07 at N of 8 and 1.30 at N of 32, and no
+store can beat that. The 1.05 bound is therefore asserted on a fixture whose VMs differ by 0.1 percent
+(about 1.03 at N of 32), and the 99 percent fixture is asserted against its mathematical ideal. The plan item stays
+unticked until the owner restates it.
+
+**Not done, and not claimed.**
+
+- The 99.9 percent fixture differs in whole, aligned 256 KiB chunks. A real VM dirties scattered 4 KiB pages,
+  and each dirty page makes its whole chunk differ, so a real near-identical pair can cost up to 64 times
+  more unique chunks than the fixture does. The ratios above are a property of the fixture and the
+  mechanism, not a measurement of real VMs. A smaller chunk size trades manifest size for sharing. It was not tuned.
+- The "VMM consumes the restore file" check detects a stand-in that ignores the file. A real VMM that
+  deletes the file and still cold boots would pass it. The real load check belongs to the real tier.
+- `resume` holds the org lock while it restores and drops it before it boots, because `boot` takes the
+  lock itself. Two concurrent resumes of one org are not serialized across that gap. Callers must not run them.
+- The 2 ms timing bound is a regression guard. Both refusals are one failed open on the org's own
+  directory by one code path, and that is the argument. The bound is far above any difference a test can see.
+- No Firecracker, no KVM and no guest ran. Snapshot files of a real VMM are unseen. Real resume latency is unknown.
+- A resume copies the chunks into the org's working files. It does not map them from the store
+  without a per-VM copy. A reflink or a userfaultfd based lazy restore is not implemented
+  ("Buy versus build" in [engineering-strategy.md](../../../docs/engineering-strategy.md)
+  records why). The storage claim is about the parked store, not about a running VM's working set.
+- Reclamation: no snapshot or chunk is ever deleted. A garbage collector needs a retention policy,
+  which is Platform's offboarding policy and is not recorded.
+- Parking pauses the VMM with a signal. A guest-coordinated quiesce is not designed.
+- The wake-on-request proxy and controller are a follow-up.
+- The snapshot and its store carry guest memory, which can hold the per-boot key and workload secrets.
+  They are 0400 and 0600 files in the org's own 0700 directory, with no encryption at rest. That
+  is the same trust base as the volume (section 3, "Image and kernel trust", residual risk).
