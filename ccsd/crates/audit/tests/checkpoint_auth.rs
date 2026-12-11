@@ -174,6 +174,23 @@ fn a_body_that_jumps_further_than_the_journal_could_is_refused() {
     assert_eq!(c.publish(&body(2, 10)), Ok(3));
 }
 
+/// Review of 11 December 2026, finding C1: a later incarnation that starts at
+/// a lower counter would reset the freshness floor, so every old backup would
+/// pass. A proven restore always starts above the newest counter.
+#[test]
+fn a_later_incarnation_may_not_lower_the_counter() {
+    let root = scratch("auth-reset");
+    let s = serve(&root, auth(me()), |_| {});
+    let c = client(&s, Some(core_key()));
+    assert_eq!(c.publish(&body(1, 1)), Ok(1));
+    assert_eq!(c.publish(&body(1, 5)), Ok(2));
+    assert_eq!(c.publish(&body(2, 0)), Err(CheckpointError::Stale));
+    assert_eq!(c.publish(&body(2, 5)), Err(CheckpointError::Stale));
+    assert_eq!(newest_counter(&s), Some(5), "the floor stays");
+    // The restore's own commit: the backup's counter plus one.
+    assert_eq!(c.publish(&body(2, 6)), Ok(3));
+}
+
 #[cfg(feature = "test-defeat-checkpoint-auth")]
 #[test]
 fn defeat_run_without_the_peer_check_a_foreign_publish_raises_the_counter() {

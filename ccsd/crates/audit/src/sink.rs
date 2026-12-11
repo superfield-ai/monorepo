@@ -120,7 +120,8 @@ pub trait AuditSink {
         records: &[Vec<u8>],
     ) -> Result<(), SinkError> {
         for (i, r) in records.iter().enumerate() {
-            self.append(stream, first + i as u64, r)?;
+            let seq = first.checked_add(i as u64).ok_or(SinkError::TooLarge)?;
+            self.append(stream, seq, r)?;
         }
         Ok(())
     }
@@ -233,7 +234,9 @@ impl AuditSink for LocalSink {
         first: u64,
         records: &[Vec<u8>],
     ) -> Result<(), SinkError> {
-        if records.iter().any(|r| r.len() > MAX_OBJECT_BYTES) {
+        if records.iter().any(|r| r.len() > MAX_OBJECT_BYTES)
+            || first.checked_add(records.len() as u64).is_none()
+        {
             return Err(SinkError::TooLarge);
         }
         let dir = self.stream_dir(stream);
@@ -380,11 +383,41 @@ const ST_TOO_LARGE: u8 = 3;
 const ST_IO: u8 = 4;
 const ST_BAD_REQUEST: u8 = 5;
 
+/// How long a server waits for one whole request.
+pub(crate) const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Fills `buf` before `end`. The read timeout is set to the time left before
+/// each read, so a peer that trickles one byte at a time cannot hold a
+/// single-threaded server past the deadline (review of 11 December 2026,
+/// finding R3: a per-read timeout alone let 5 bytes hold the sink 20 s).
+pub(crate) fn read_by(
+    c: &mut UnixStream,
+    buf: &mut [u8],
+    end: std::time::Instant,
+) -> io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        c.set_read_timeout(Some(left))?;
+        match c.read(&mut buf[got..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Request: op, 32 stream bytes, u64 sequence, u32 length, payload.
 /// Reply: status, u32 length, payload.
 fn read_request(c: &mut UnixStream) -> io::Result<(u8, Vec<u8>, u64, Vec<u8>)> {
+    let end = std::time::Instant::now() + REQUEST_DEADLINE;
     let mut head = [0u8; 1 + 32 + 8 + 4];
-    c.read_exact(&mut head)?;
+    read_by(c, &mut head, end)?;
     let len = u32::from_le_bytes(head[41..45].try_into().unwrap()) as usize;
     let limit = if head[0] == OP_APPEND_BATCH {
         MAX_BATCH_BYTES
@@ -395,7 +428,7 @@ fn read_request(c: &mut UnixStream) -> io::Result<(u8, Vec<u8>, u64, Vec<u8>)> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut payload = vec![0u8; len];
-    c.read_exact(&mut payload)?;
+    read_by(c, &mut payload, end)?;
     Ok((
         head[0],
         head[1..33].to_vec(),

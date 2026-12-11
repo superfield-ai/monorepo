@@ -227,15 +227,26 @@ impl std::fmt::Debug for SoftwareSeal {
 }
 
 /// Zero-fills, syncs and removes a key file. Best effort on a copy-on-write
-/// disk: the overwrite is not a guarantee against forensic recovery.
-fn erase_file(path: &Path) {
+/// disk: the overwrite is not a guarantee against forensic recovery. Errors
+/// when the file is still there afterwards, or the removal was not synced, so
+/// a caller never reports a KEK erased that a backup could still open (review
+/// of 11 December 2026, finding S2). A missing file is erased.
+fn erase_file(path: &Path) -> std::io::Result<()> {
     if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
         let zeros = [0u8; 8 + 8 + KEY_LEN];
         let _ = f.write_all(&zeros).and_then(|_| f.sync_all());
     }
-    let _ = fs::remove_file(path);
-    if let Some(d) = path.parent() {
-        let _ = File::open(d).and_then(|d| d.sync_all());
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::other("key file still present after erase"));
+    }
+    match path.parent() {
+        Some(d) => File::open(d).and_then(|d| d.sync_all()),
+        None => Ok(()),
     }
 }
 
@@ -391,18 +402,19 @@ impl SoftwareSeal {
 
     /// Removes a staged KEK that no committed vault uses.
     pub(crate) fn discard_next(dir: &Path) {
-        erase_file(&dir.join(KEK_NEXT_FILE));
+        let _ = erase_file(&dir.join(KEK_NEXT_FILE));
     }
 
-    /// Overwrites and removes the retired KEK. Missing is fine.
-    pub(crate) fn erase_retired(dir: &Path) {
-        erase_file(&dir.join(KEK_RETIRED_FILE));
+    /// Overwrites and removes the retired KEK. Missing is fine. Errors when
+    /// the file survives.
+    pub(crate) fn erase_retired(dir: &Path) -> Result<(), SealError> {
+        erase_file(&dir.join(KEK_RETIRED_FILE)).map_err(|_| SealError::Unavailable)
     }
 
     /// Overwrites and removes the KEK file itself (a migration to another
-    /// backend leaves it as the retired material).
-    pub(crate) fn erase_current(dir: &Path) {
-        erase_file(&dir.join(KEK_FILE));
+    /// backend leaves it as the retired material). Errors when it survives.
+    pub(crate) fn erase_current(dir: &Path) -> Result<(), SealError> {
+        erase_file(&dir.join(KEK_FILE)).map_err(|_| SealError::Unavailable)
     }
 
     pub fn path(&self) -> &Path {
@@ -557,6 +569,29 @@ pub(crate) const AEAD_NONCE_LEN: usize = NONCE_LEN;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retired KEK that cannot be removed is reported, never claimed erased.
+    #[test]
+    fn an_erase_that_leaves_the_key_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kek");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(KEK_RETIRED_FILE), [1u8; 48]).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let r = SoftwareSeal::erase_retired(&dir);
+        let left = SoftwareSeal::has_retired(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(left, "the directory is read-only, so the file stays");
+        assert_eq!(r, Err(SealError::Unavailable));
+        assert_eq!(SoftwareSeal::erase_retired(&dir), Ok(()));
+        assert!(!SoftwareSeal::has_retired(&dir));
+        assert_eq!(
+            SoftwareSeal::erase_retired(&dir),
+            Ok(()),
+            "missing is erased"
+        );
+    }
 
     fn seal() -> (tempfile::TempDir, SoftwareSeal) {
         let d = tempfile::tempdir().unwrap();

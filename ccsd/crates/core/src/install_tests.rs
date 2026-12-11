@@ -300,3 +300,43 @@ fn an_egress_launcher_the_core_or_others_can_write_fails() {
         assert_eq!(failed(&f), vec!["egress-launcher"], "{path}");
     }
 }
+
+/// Review of 11 December 2026, finding I4: a permitted or ambient capability
+/// counts even when the effective set is empty.
+#[test]
+fn a_permitted_or_ambient_capability_counts_as_held() {
+    let clean = "Name:\tccsd\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n\
+                 CapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n";
+    assert_eq!(
+        status_caps(clean, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        Some(0)
+    );
+    let prm = clean.replace("CapPrm:\t0000000000000000", "CapPrm:\t000001ffffffffff");
+    assert_eq!(
+        status_caps(&prm, &["CapEff:"]),
+        Some(0),
+        "CapEff alone misses it"
+    );
+    assert_eq!(
+        status_caps(&prm, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        Some(0x1ff_ffff_ffff)
+    );
+    let amb = clean.replace("CapAmb:\t0000000000000000", "CapAmb:\t0000000000000400");
+    assert_eq!(
+        status_caps(&amb, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        Some(0x400)
+    );
+    let no_amb = clean.replace("CapAmb:\t0000000000000000\n", "");
+    assert_eq!(
+        status_caps(&no_amb, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        None
+    );
+}
+
+/// The real host check: this test process holds no capability and no root id.
+#[test]
+fn this_unprivileged_test_process_passes_the_real_capability_check() {
+    let f = RealFacts;
+    assert!(!f.any_root_id(), "tests never run as root");
+    assert_eq!(f.caps_held(), Some(0));
+}

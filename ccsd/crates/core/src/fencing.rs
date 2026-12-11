@@ -432,13 +432,15 @@ fn quorum_count(
     body: &[u8],
     sigs: &[([u8; 16], [u8; 64])],
 ) -> usize {
-    let mut seen: Vec<[u8; 16]> = Vec::new();
+    // Distinct by public key, not by key id: one key pinned under two ids is
+    // one signer (review of 11 December 2026, finding F5).
+    let mut seen: Vec<[u8; 32]> = Vec::new();
     for (id, sig) in sigs {
         let Some(key) = roster.keys.iter().find(|k| &k.key_id == id) else {
             continue;
         };
-        if !seen.contains(id) && verify_one(key, domain, body, sig) {
-            seen.push(*id);
+        if !seen.contains(&key.public_key) && verify_one(key, domain, body, sig) {
+            seen.push(key.public_key);
         }
     }
     seen.len()

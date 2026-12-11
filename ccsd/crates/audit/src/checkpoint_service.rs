@@ -256,6 +256,18 @@ impl CheckpointStore for CheckpointService {
                 if b.incarnation < w.incarnation && b.vault_counter < w.vault_counter {
                     return Err(CheckpointError::Stale);
                 }
+                // With publisher authentication (the hardened store) a later
+                // incarnation must also move the counter forward. A proven
+                // restore starts at the backup's counter plus one, which is
+                // above the newest, so only a reset would start lower, and a
+                // reset would let every old backup pass as fresh (review of
+                // 11 December 2026, finding C1).
+                if self.auth.is_some()
+                    && b.incarnation > w.incarnation
+                    && b.vault_counter <= w.vault_counter
+                {
+                    return Err(CheckpointError::Stale);
+                }
                 if b.incarnation == w.incarnation {
                     if b.vault_counter < w.vault_counter {
                         return Err(CheckpointError::Stale);

@@ -100,6 +100,22 @@ pub fn load(path: &Path, profile: Profile) -> Result<FencingSetup, String> {
     if quorum.threshold == 0 || quorum.threshold > quorum.keys.len() {
         return Err("--fencing-config: quorum threshold must be 1 to the number of keys".into());
     }
+    // One signer listed twice would meet a threshold alone.
+    for (i, k) in quorum.keys.iter().enumerate() {
+        if quorum.keys[..i]
+            .iter()
+            .any(|o| o.key_id == k.key_id || o.public_key == k.public_key)
+        {
+            return Err("--fencing-config: a quorum key is listed twice".into());
+        }
+    }
+    // A zero wait would satisfy item 2 with no termination evidence.
+    if profile == Profile::Hardened && f.max_credential_lifetime_secs == 0 {
+        return Err(
+            "--fencing-config: the hardened profile needs max_credential_lifetime_secs above 0"
+                .into(),
+        );
+    }
     let old_instance = hex_fixed::<16>("old_instance", &f.old_instance)?;
     let new_instance = hex_fixed::<16>("new_instance", &f.new_instance)?;
     if old_instance == new_instance {
@@ -181,6 +197,34 @@ mod tests {
         assert!(load(&short, Profile::Hardened).is_err());
         let junk = file(d.path(), "{}");
         assert!(load(&junk, Profile::Hardened).is_err());
+    }
+
+    /// Review of 11 December 2026, finding F5.
+    #[test]
+    fn a_duplicated_quorum_key_or_a_zero_wait_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let same_key = format!(
+            r#"{{"key_id":"{}","public_key":"{}"}}"#,
+            "04".repeat(16),
+            "02".repeat(32)
+        );
+        let two = good(&"aa".repeat(16)).replace(
+            r#""quorum":{"threshold":1,"keys":["#,
+            &format!(r#""quorum":{{"threshold":2,"keys":[{same_key},"#),
+        );
+        let e = load(&file(d.path(), &two), Profile::Development)
+            .err()
+            .unwrap();
+        assert!(e.contains("listed twice"), "{e}");
+        let zero = good(&"aa".repeat(16)).replace(
+            r#""max_credential_lifetime_secs":900"#,
+            r#""max_credential_lifetime_secs":0"#,
+        );
+        let e = load(&file(d.path(), &zero), Profile::Hardened)
+            .err()
+            .unwrap();
+        assert!(e.contains("above 0"), "{e}");
+        assert!(load(&file(d.path(), &zero), Profile::Development).is_ok());
     }
 
     #[test]
