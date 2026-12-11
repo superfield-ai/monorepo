@@ -2080,7 +2080,10 @@ pub(crate) mod tests {
             scanned.push_str(&rest);
             scanned.push('\n');
         }
-        vendors.iter().find(|v| scanned.contains(v.as_str())).cloned()
+        vendors
+            .iter()
+            .find(|v| scanned.contains(v.as_str()))
+            .cloned()
     }
 
     /// Criterion legacy-2 of `platform-payment-vendor-adapter-optional`: no source file and no part of
@@ -2128,12 +2131,27 @@ pub(crate) mod tests {
         let named = |file: &str, text: &str| vendor_named(file, text, &vendors).is_some();
         assert!(!named("payment_adapter_x.rs", &format!("// {v}")));
         assert!(named("payments.rs", &format!("// {v}")));
-        assert!(named("main.rs", &format!("let k = \"{}\";", v.to_uppercase())));
+        assert!(named(
+            "main.rs",
+            &format!("let k = \"{}\";", v.to_uppercase())
+        ));
         assert!(!named("main.rs", &format!("mod payment_adapter_{v};")));
-        assert!(named("main.rs", &format!("mod payment_adapter_{v}; // {v}")));
-        assert!(!named("billing.md", &format!("# Billing\n\n{VENDOR_RECORD}today\n\n{v} was picked.")));
-        assert!(named("billing.md", &format!("# Billing\n\n{v} was picked.\n\n{VENDOR_RECORD}today")));
-        assert!(named("billing.md", &format!("{VENDOR_RECORD}today\n\n## Next\n\n{v}")));
+        assert!(named(
+            "main.rs",
+            &format!("mod payment_adapter_{v}; // {v}")
+        ));
+        assert!(!named(
+            "billing.md",
+            &format!("# Billing\n\n{VENDOR_RECORD}today\n\n{v} was picked.")
+        ));
+        assert!(named(
+            "billing.md",
+            &format!("# Billing\n\n{v} was picked.\n\n{VENDOR_RECORD}today")
+        ));
+        assert!(named(
+            "billing.md",
+            &format!("{VENDOR_RECORD}today\n\n## Next\n\n{v}")
+        ));
         // The record's exemption is billing.md's alone.
         assert!(named("payments.rs", &format!("{VENDOR_RECORD}today\n{v}")));
     }

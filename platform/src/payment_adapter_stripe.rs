@@ -351,7 +351,11 @@ mod tests {
     #[test]
     fn the_signature_is_stripes_published_scheme() {
         assert_eq!(
-            signature_header("whsec_test_vector_secret", 1_700_000_000, r#"{"id":"evt_1"}"#),
+            signature_header(
+                "whsec_test_vector_secret",
+                1_700_000_000,
+                r#"{"id":"evt_1"}"#
+            ),
             "t=1700000000,v1=badac81e2c6f6428bad5ac0b02c605d3b7d54bf37b9377c4a358c1119ffccb5c"
         );
     }
@@ -381,7 +385,10 @@ mod tests {
         let two = format!(
             "{},v1={}\n{body}",
             signature_header(&random("whsec_"), now, &body),
-            signature_header(&secret, now, &body).rsplit_once("v1=").unwrap().1
+            signature_header(&secret, now, &body)
+                .rsplit_once("v1=")
+                .unwrap()
+                .1
         );
         assert!(p.settlement_at(&two, now).is_ok());
 
@@ -390,7 +397,10 @@ mod tests {
         assert!(forged(&notice(&random("whsec_"), now, &body)));
         // A tampered body under a genuine header.
         let header = signature_header(&secret, now, &body);
-        assert!(forged(&format!("{header}\n{}", body.replace("2001", "50000"))));
+        assert!(forged(&format!(
+            "{header}\n{}",
+            body.replace("2001", "50000")
+        )));
         // A genuine signature moved to another time.
         let sig = header.rsplit_once("v1=").unwrap().1;
         assert!(forged(&format!("t={},v1={sig}\n{body}", now - 1)));
@@ -459,7 +469,14 @@ mod tests {
     impl StripeMock {
         fn start() -> StripeMock {
             let out = std::process::Command::new("docker")
-                .args(["run", "-d", "--rm", "-p", "127.0.0.1::12111", STRIPE_MOCK_IMAGE])
+                .args([
+                    "run",
+                    "-d",
+                    "--rm",
+                    "-p",
+                    "127.0.0.1::12111",
+                    STRIPE_MOCK_IMAGE,
+                ])
                 .output()
                 .expect("docker runs");
             assert!(
@@ -527,7 +544,10 @@ mod tests {
             k.session.session_id, k.session.pay_url, k.amount_minor, k.currency
         );
         assert!(k.session.session_id.starts_with("cs_test_"));
-        assert!(k.session.pay_url.starts_with("https://checkout.stripe.com/"));
+        assert!(k
+            .session
+            .pay_url
+            .starts_with("https://checkout.stripe.com/"));
         let genuine = rig.notice(&k.session.session_id, 500, "USD", unix_now());
         println!("notice {genuine}");
         let Applied::New(credit) = apply_settlement(&mut c, p, &genuine).unwrap() else {
@@ -573,7 +593,7 @@ mod tests {
         drop(c);
 
         // The provider-neutral suite, over the adapter. Its expired notice is a day old, past the tolerance too.
-        assert!(NOTICE_TTL_SECS > TOLERANCE_SECS);
+        const { assert!(NOTICE_TTL_SECS > TOLERANCE_SECS) };
         let rig = StripeRig {
             provider: provider(&mock.api, &secret),
             secret,
