@@ -137,12 +137,14 @@ x509-parser = { version = "0.18", default-features = false }
 # The fastenv wire client (src/fastenv_source.rs) reads fastenv's hex fields with the codec
 # the workspace already pins ("Buy versus build", step 5). ccsd does not link fastenv's library.
 hex = { workspace = true }
-# The PKCS#11 approver adapter (src/pkcs11_approver.rs, ADR 0001) loads a
-# PKCS#11 module and signs through the OASIS PKCS#11 interface with the bought
-# `cryptoki` crate (0.12, Apache-2.0, Parsec project), never a hand-written FFI
-# layer ("Buy versus build", `docs/engineering-strategy.md` section 3, steps 4
-# and 5, entry of 11 December 2026). It loads the module at run time
-# (`libloading`), so no build links a token library.
+# The PKCS#11 approver adapter (src/pkcs11_approver.rs, ADR 0001) and the
+# PKCS#11 seal backend (src/pkcs11_seal.rs, ADR 0005, ADR 0022 item 8) go
+# through the OASIS PKCS#11 interface of the bought `cryptoki` crate (0.12,
+# Apache-2.0, the Parsec project), never a hand-written FFI layer ("Buy versus
+# build", `docs/engineering-strategy.md` section 3, steps 4 and 5, entry of 11
+# December 2026). The approver signs inside the token. The seal backend wraps
+# the KEK with an AES key held inside the token. Both load the module at run
+# time (`libloading`), so no build links a token library.
 cryptoki = "0.12.1"
 # The administrator's hash release (src/password_hash.rs, ADR 0012, "The
 # administrator's hash release") derives an Argon2id PHC string with the bought
