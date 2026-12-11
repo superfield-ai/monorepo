@@ -266,6 +266,20 @@ const STOP_ROUNDS: usize = 3;
 /// The note a job's record carries once it ran to exit 0.
 pub const JOB_EXITED_0: &str = "exited 0";
 
+/// The note `melt deploy forget-job` leaves on a job's record in place of [`JOB_EXITED_0`].
+pub const NOTE_FORGOTTEN: &str = "forgotten by melt deploy forget-job, the next deploy runs it";
+
+/// What [`State::forget_job`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forget {
+    /// The record showed the job ran to exit 0, and no longer does.
+    Cleared,
+    /// The record holds no entry for the job.
+    NoRecord,
+    /// The record holds the job, and does not show it ran to exit 0, so the next deploy runs it already.
+    NotDone,
+}
+
 impl State {
     /// Whether the record shows that the job `name` ran to exit 0 in an earlier run of this deployment. A run-once
     /// job (`run_once: true` in `melt deploy`) is skipped when it did. It reads only the record, never a host path.
@@ -273,6 +287,28 @@ impl State {
         self.services
             .get(name)
             .is_some_and(|r| r.phase == Phase::Stopped && r.note.as_deref() == Some(JOB_EXITED_0))
+    }
+
+    /// Clear the mark that the job `name` ran to exit 0, so the next deploy runs a `run_once` job again (`melt deploy
+    /// forget-job`, `docs/design/deploy.md` "Native replacements"). Only that record's note changes: its spec,
+    /// generation and incarnation stay, because the provider still knows the job and a deploy refuses a job it
+    /// knows that the record does not hold. The session, the sequence and every other record stay too. A record
+    /// whose phase is not `stopped` or `failed` may still be live, so it is refused and kept. The caller saves.
+    pub fn forget_job(&mut self, name: &str) -> Result<Forget, String> {
+        let Some(r) = self.services.get_mut(name) else {
+            return Ok(Forget::NoRecord);
+        };
+        if !matches!(r.phase, Phase::Stopped | Phase::Failed) {
+            return Err(format!(
+                "job {name}: the deployment record shows phase {:?}, so it may still run. Wait for it to end, or stop it, then forget it",
+                r.phase
+            ));
+        }
+        if r.note.as_deref() != Some(JOB_EXITED_0) {
+            return Ok(Forget::NotDone);
+        }
+        r.note = Some(NOTE_FORGOTTEN.into());
+        Ok(Forget::Cleared)
     }
 
     /// The record file of one deployment under a runtime root.
@@ -1979,4 +2015,100 @@ impl<'a> Deployer<'a> {
 fn stale_of(of: &IncarnationId) -> IncarnationId {
     let d = Sha256::digest(format!("stale:{of}").as_bytes());
     IncarnationId::parse(&uuid_from(&d)).expect("a formatted digest is a UUID")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(files: &[(&str, &str)]) -> ServiceSpec {
+        let mut s: ServiceSpec = serde_json::from_value(serde_json::json!({
+            "image": {"repository": "registry.example/app", "digest": format!("sha256:{}", "a".repeat(64))},
+            "command": ["/app"],
+            "tier": NATIVE_TIER,
+            "profile": "native-service",
+            "credentials": {"mode": "none"},
+        }))
+        .unwrap();
+        s.files = files
+            .iter()
+            .map(|(path, content)| fastenv::backend::FileMount {
+                path: (*path).into(),
+                content: (*content).into(),
+                mode: None,
+            })
+            .collect();
+        s
+    }
+
+    fn record(spec: ServiceSpec, phase: Phase, note: Option<&str>) -> ServiceRecord {
+        ServiceRecord {
+            desired: Applied {
+                digest: spec_digest(&spec),
+                spec,
+                generation: 3,
+            },
+            incarnation: None,
+            phase,
+            note: note.map(Into::into),
+            previous: None,
+            intent: None,
+            rollback_incarnation: None,
+        }
+    }
+
+    /// `melt deploy forget-job` clears the one named job's exit-0 mark and nothing else. The session, the sequence,
+    /// every other record and its files load back as they were saved.
+    #[test]
+    fn forget_job_removes_only_the_named_record() {
+        let dir = std::env::temp_dir().join(format!("mrt-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = State::path_for(&dir, &DeploymentId::parse("nr").unwrap());
+        let mut st = State {
+            provider: ProviderKind::Fastenv,
+            tier: NATIVE_TIER.into(),
+            deployment: "nr".into(),
+            release: "r1".into(),
+            session: "5b2f4c1e-0000-4000-8000-000000000001".into(),
+            seq: 17,
+            services: BTreeMap::new(),
+            path: path.clone(),
+        };
+        st.services.insert(
+            "migrate".into(),
+            record(spec(&[]), Phase::Stopped, Some(JOB_EXITED_0)),
+        );
+        st.services.insert(
+            "api".into(),
+            record(
+                spec(&[("/etc/app.conf", "secret = 1\n")]),
+                Phase::Running,
+                None,
+            ),
+        );
+        st.save().unwrap();
+        let mut loaded = State::load(&path).unwrap().unwrap();
+        assert!(loaded.job_ran_to_exit_0("migrate"));
+        assert_eq!(loaded.forget_job("migrate"), Ok(Forget::Cleared));
+        loaded.save().unwrap();
+        let back = State::load(&path).unwrap().unwrap();
+        assert!(!back.job_ran_to_exit_0("migrate"));
+        let mut want = st.clone();
+        want.services.get_mut("migrate").unwrap().note = Some(NOTE_FORGOTTEN.into());
+        assert_eq!(back, want, "only the named job's note changed");
+        assert_eq!(
+            back.services["api"].desired.spec.files[0].content,
+            "secret = 1\n"
+        );
+        // A job already forgotten, or a key the record does not hold, changes nothing.
+        let mut again = back.clone();
+        assert_eq!(again.forget_job("migrate"), Ok(Forget::NotDone));
+        assert_eq!(again.forget_job("seed"), Ok(Forget::NoRecord));
+        assert_eq!(again, back);
+        // A record that may still run is refused and kept.
+        let e = again.forget_job("api").unwrap_err();
+        assert!(e.contains("phase Running"), "{e}");
+        assert_eq!(again, back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

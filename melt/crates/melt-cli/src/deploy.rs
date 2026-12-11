@@ -3530,6 +3530,12 @@ impl Drop for DeployLock {
     }
 }
 
+/// `melt deploy forget-job`'s hold: exclusive, as a stop's. It waits for every deploy and stop of the runtime root,
+/// and none starts while it rewrites the deployment record.
+pub(crate) fn hold_exclusive(spec: &Spec) -> Result<impl Drop, String> {
+    DeployLock::stopping(spec)?.ok_or_else(|| "the deploy lock was not taken".to_string())
+}
+
 /// The hold of a command a stop excludes, for a test that releases it while a stop waits.
 #[cfg(test)]
 pub(crate) fn hold_for_test(spec: &Spec) -> impl Drop {
@@ -3886,11 +3892,11 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy resume <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy resume <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml> | melt deploy forget-job <spec.yaml> <job>";
     if args == ["--help"] {
         return Ok((
             0,
-            format!("{usage}\nresume: after a host restart, start the session supervisor and broker of each pg_rotation entry again\n"),
+            format!("{usage}\nresume: after a host restart, start the session supervisor and broker of each pg_rotation entry again\nforget-job: after emptying a volume a run_once job writes, remove the job from the deployment record so the next deploy runs it\n"),
         ));
     }
     if let [sub, file, role] = args {
@@ -3914,7 +3920,9 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         {
             (sub.as_str(), file, None)
         }
-        [sub, file, label] if sub == "restore" => ("restore", file, Some(label.as_str())),
+        [sub, file, label] if sub == "restore" || sub == "forget-job" => {
+            (sub.as_str(), file, Some(label.as_str()))
+        }
         _ => return Err(usage.into()),
     };
     let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
@@ -3940,6 +3948,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         }
         "restore" => {
             let r = snapshot::restore(&spec, label.unwrap_or_default())?;
+            Ok((r.code, join(r.lines)))
+        }
+        "forget-job" => {
+            let r = crate::native_deploy::forget_job(&spec, label.unwrap_or_default())?;
             Ok((r.code, join(r.lines)))
         }
         "backup" => {
@@ -4662,6 +4674,29 @@ mod tests {
         assert!(cli(&["/nonexistent/spec.yaml".into()])
             .unwrap_err()
             .contains("cannot read"));
+    }
+
+    /// `melt deploy forget-job <spec.yaml> <job>` reaches the command, and a missing job name prints the usage
+    /// (feature `melt-deploy-forget-job-reruns-run-once-setup`).
+    #[test]
+    fn the_cli_parses_forget_job_with_a_spec_and_a_job_name() {
+        let dir = std::env::temp_dir().join(format!("mcli-forget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("spec.yaml");
+        fs::write(&file, spec_text("")).unwrap();
+        let file = file.display().to_string();
+        // A legacy spec reaches forget-job, which refuses it by name.
+        let (code, out) = cli(&["forget-job".into(), file.clone(), "migrate".into()]).unwrap();
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("forget-job needs provider: fastenv"), "{out}");
+        let usage = cli(&["forget-job".into(), file]).unwrap_err();
+        assert!(
+            usage.starts_with("usage: ")
+                && usage.contains("melt deploy forget-job <spec.yaml> <job>"),
+            "{usage}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ---- worker scaling: `scale` and `drain_grace` (feature melt-deploy-worker-scaling) ------------------------
