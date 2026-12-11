@@ -72,6 +72,11 @@ docker = []
 # decisions"). `scripts/ci-gates.sh full` builds and tests it ("fastenv redesign-pending feature").
 # It adds no dependency.
 redesign-pending = []
+# Optional, experimental snapshot and resume of an org VM, with deduplicated storage
+# (`fastenv::vm_snapshot`, fastenv-vm-snapshot-resume-dedup). Off by default, and a second explicit
+# profile flag (`SnapshotProfile`) is still needed at run time. It adds no dependency: the hash is
+# the `sha2` already here. Evidence is advisory and experimental, against a stand-in VMM.
+vm-snapshot = []
 
 [dependencies]
 libcontainer = { version = "0.7", optional = true }
@@ -139,6 +144,11 @@ required-features = ["redesign-pending"]
 name = "service_seam"
 path = "tests/service_seam.rs"
 required-features = ["redesign-pending"]
+
+[[test]]
+name = "org_vm_snapshot"
+path = "tests/org_vm_snapshot.rs"
+required-features = ["vm-snapshot"]
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
