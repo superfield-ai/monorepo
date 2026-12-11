@@ -24,6 +24,8 @@
 //! verifier refuse every receipt and name the file.
 //! The test-only `--test-skip-scan` runs the timer and never scans, and
 //! `--test-reset-heights` empties the persisted heights at start.
+//! The test-only `--test-incarnation-by-name` counts any stream id the sink
+//! holds as proof of its incarnation, the rule before review finding R1.
 
 use std::path::PathBuf;
 
@@ -91,18 +93,33 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         let seed = arr::<32>(seed_text.trim());
         let key_id = arr(&get("--key-id"));
         let skip = cfg!(feature = "test-skip-scan") && m.contains_key("--test-skip-scan");
+        let by_name = m.contains_key("--test-incarnation-by-name");
+        // The alarm thread reads the same key source as the receipt path.
+        let alarm_keys = keys.clone();
         // The verifier is built in the thread: its sink handle is not Send.
         std::thread::spawn(move || {
             let issuer = ReceiptIssuer::from_seed(&seed, key_id).expect("seed");
             let store = FrozenStore::open(&dir, false).expect("state dir");
-            let v = Verifier::new(Box::new(RemoteSink::new(&sink)), [0; 65], [0; 32], issuer)
+            #[allow(unused_mut)]
+            let mut v = Verifier::new(Box::new(RemoteSink::new(&sink)), [0; 65], [0; 32], issuer)
                 .with_frozen_store(store);
-            let mut watch = AlarmWatch::new(v, &file).expect("alarm file");
+            #[cfg(feature = "test-defeat-incarnation-by-name")]
+            {
+                v.incarnation_by_name = by_name;
+            }
+            let _ = by_name;
+            let mut watch = AlarmWatch::new(v, &file)
+                .expect("alarm file")
+                .with_keys(alarm_keys);
             loop {
                 watch.tick(skip);
                 std::thread::sleep(every);
             }
         });
+    }
+    #[cfg(feature = "test-defeat-incarnation-by-name")]
+    {
+        v.incarnation_by_name = m.contains_key("--test-incarnation-by-name");
     }
     let _ = std::fs::remove_file(socket);
     let listener = ccsd_peercred::bind_private(std::path::Path::new(socket)).expect("bind");

@@ -224,6 +224,13 @@ fn the_verifier_alarms_when_an_older_incarnation_advances() {
     fill(&sink, &old, 2);
     sink.append(new.stream, 1, &new.object(1)).unwrap();
     let mut v = verifier(sink, &old);
+    // The newer stream counts only once its record 1 verifies under a key
+    // the verifier was given: here the pinned key of the restarted core.
+    assert_eq!(
+        v.scan().unwrap(),
+        vec![Alarm::UnverifiedStream { stream: new.stream }]
+    );
+    v.set_audit_key(new.signer.public_key());
     // First sight of the old stream: frozen at 2, no alarm.
     assert_eq!(v.scan().unwrap(), vec![]);
     old.push();
@@ -260,4 +267,68 @@ fn defeat_a_verifier_that_signs_without_reading_back_signs_for_a_missing_record(
     let mut t = tracker(1);
     t.note_head(3, NOW);
     assert_eq!(t.accept(&r, &c, NOW), Ok(3));
+}
+
+/// Review finding R1 (ccsd-review-verifier-newer-incarnation-from-authenticated-source):
+/// a stream id any sink peer names at incarnation `u64::MAX` once made every
+/// receipt for the live stream `OldIncarnation` and froze it. Now a newer
+/// incarnation counts only when its record 1 verifies under a key the verifier
+/// holds from an authenticated source.
+#[test]
+fn junk_at_a_newer_incarnation_refuses_no_receipt_and_freezes_nothing() {
+    let d = scratch("junk-newer");
+    let sink = LocalSink::open(&d).unwrap();
+    let mut live = Chain::new(1, 2);
+    fill(&sink, &live, 2);
+    let junk = ccsd_audit::sink::StreamId {
+        store_id: STORE,
+        incarnation: u64::MAX,
+        epoch: 0,
+    };
+    sink.append(junk, 1, b"junk").unwrap();
+    // A record signed by a key nobody named, at every future epoch, is junk too.
+    let evil = Chain::new(u64::MAX, 1);
+    sink.append(evil.stream, 1, &evil.object(1)).unwrap();
+    let mut v = verifier(sink, &live);
+    assert!(v.request_receipt(live.stream, 2, live.hash(2), NOW).is_ok());
+    let unverified = vec![
+        Alarm::UnverifiedStream { stream: junk },
+        Alarm::UnverifiedStream {
+            stream: evil.stream,
+        },
+    ];
+    let mut got = v.scan().unwrap();
+    got.sort_by_key(|a| format!("{a:?}"));
+    assert_eq!(got, unverified);
+    // The live stream advances: no OldIncarnationAdvanced, still receipted.
+    live.push();
+    let sink2 = LocalSink::open(&d).unwrap();
+    sink2.append(live.stream, 3, &live.object(3)).unwrap();
+    sink2.append(junk, 2, b"more junk").unwrap();
+    let mut got = v.scan().unwrap();
+    got.sort_by_key(|a| format!("{a:?}"));
+    assert_eq!(got, unverified, "the live stream is not frozen");
+    assert!(v.request_receipt(live.stream, 3, live.hash(3), NOW).is_ok());
+}
+
+#[cfg(feature = "test-defeat-incarnation-by-name")]
+#[test]
+fn defeat_the_directory_name_rule_refuses_the_live_stream_for_junk() {
+    let d = scratch("junk-defeat");
+    let sink = LocalSink::open(&d).unwrap();
+    let live = Chain::new(1, 2);
+    fill(&sink, &live, 2);
+    let junk = ccsd_audit::sink::StreamId {
+        store_id: STORE,
+        incarnation: u64::MAX,
+        epoch: 0,
+    };
+    sink.append(junk, 1, b"junk").unwrap();
+    let mut v = verifier(sink, &live);
+    v.incarnation_by_name = true;
+    // The test above would fail: the live stream is refused for good.
+    assert_eq!(
+        v.request_receipt(live.stream, 2, live.hash(2), NOW),
+        Err(Refusal::OldIncarnation)
+    );
 }

@@ -1,6 +1,6 @@
 # ADR 0024: Audit shipper wire and daemon
 
-**Status:** Proposed. Built and proven on a local two-process deployment (one UID): real `ccsd`, shipper, sink and verifier processes. No two UIDs, no two hosts, no real object-lock store, no hardware seal.
+**Status:** Proposed. Built and proven on a local two-process deployment (one UID): real `ccsd`, shipper, sink and verifier processes. No two UIDs, no two hosts, no real object-lock store, no hardware seal. Since 11 December 2026 (review finding R1) the verifier counts a newer incarnation only when its record 1 verifies under a key core named over its checked socket or the pinned key file, in the receipt path and in the alarm thread alike ([ADR 0023](0023-offhost-audit-sink-and-verifier.md), `tests/alarm_process.rs`).
 **Date:** 2026-11-15
 **Scope:** [ADR 0011](0011-audit-receipts.md), [ADR 0021](0021-receipt-verification-in-core.md), [ADR 0023](0023-offhost-audit-sink-and-verifier.md), [architecture §5](../architecture.md#5-audit-and-availability), feature `ccsd-m5-audit-shipper-wire-and-daemon`.
 **Reviewers / acceptance evidence:** `crates/audit/tests/ship_process.rs`, `crates/audit/tests/load_process.rs`, `crates/core/tests/audit_shipper_process.rs`, `crates/core/src/receipt_ops_tests.rs`. Advisory, local development host. Tier: local two-process.
