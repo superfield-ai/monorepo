@@ -81,6 +81,7 @@ pub mod provider;
 pub mod provider_aws_sts;
 pub mod provider_broker;
 pub mod provider_client;
+pub mod provider_forgejo;
 pub mod provider_github;
 pub mod provider_wire;
 pub mod proxy;
