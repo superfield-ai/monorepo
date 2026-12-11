@@ -17,9 +17,17 @@
 //!   same run with a verifier that was never told core's epochs (no ADR 0032
 //!   gate). It signs the receipt for epoch 2, core compacts, and epoch 1's
 //!   signed records are in neither core's journal nor the sink.
+//!
+//! Core runs on a test clock that stands still. Core denies new grants once
+//! 60 s pass with no receipt (ADR 0011), and these tests ship nothing until
+//! setup ends. A debug build writing 330 sessions on a loaded host took longer
+//! than that on the wall clock, so core refused with `AuditDeadline` before the
+//! gate was ever asked. The deadline is not what these tests prove.
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ccsd_audit::sink::{AuditSink, LocalSink, StreamId};
 use ccsd_audit::verifier::{object_bytes, EpochInfo, Refusal, Verifier};
@@ -41,9 +49,11 @@ const SEED: [u8; 32] = [1; 32];
 const BOUND: u64 = 200 * 1024;
 const SESSIONS: u32 = 330;
 
-fn cfg(dir: &Path) -> Config {
+fn cfg(dir: &Path, clock: &Arc<AtomicU64>) -> Config {
     let issuer = ReceiptIssuer::from_seed(&SEED, KEY_ID).unwrap();
     let mut c = Config::new(dir, STORE);
+    let clock = Arc::clone(clock);
+    c.clock = Arc::new(move || clock.load(Ordering::SeqCst));
     c.admins = BTreeSet::from([ADMIN]);
     c.receipts = Some(ReceiptSetup::new(
         vec![PinnedKey {
@@ -97,7 +107,7 @@ fn request() -> Request {
     }
 }
 
-fn now() -> u64 {
+fn wall_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -162,6 +172,8 @@ struct World {
     sink_dir: std::path::PathBuf,
     rt: Runtime,
     epoch1_records: u64,
+    /// Core's clock: the wall time when the world was made, never advanced.
+    clock: Arc<AtomicU64>,
 }
 
 /// A store that ran one epoch past the compaction share and restarted.
@@ -177,12 +189,13 @@ fn world() -> World {
     .unwrap();
     let store = dir.path().join("store");
     std::fs::create_dir_all(&store).unwrap();
-    let rt = Runtime::bootstrap(cfg(&store)).unwrap();
+    let clock = Arc::new(AtomicU64::new(wall_now()));
+    let rt = Runtime::bootstrap(cfg(&store, &clock)).unwrap();
     rt.apply_policy(ADMIN, &policy().encode()).unwrap();
     sessions(&rt, 0, SESSIONS);
     let epoch1_records = rt.audit_epochs(SHIPPER).unwrap()[0].records;
     rt.shutdown_clean().map_err(|e| e.why).unwrap();
-    let (rt, _) = Runtime::open(cfg(&store)).unwrap();
+    let (rt, _) = Runtime::open(cfg(&store, &clock)).unwrap();
     sessions(&rt, SESSIONS, 5);
     let fill = rt.journal_fill(ADMIN).unwrap();
     assert!(fill.percent >= 50 && fill.percent < 75, "{fill:?}");
@@ -191,10 +204,16 @@ fn world() -> World {
         sink_dir,
         rt,
         epoch1_records,
+        clock,
     }
 }
 
 impl World {
+    /// Core's time, for the receipt's `retained_at`.
+    fn now(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
+    }
+
     fn store(&self) -> std::path::PathBuf {
         self.dir.path().join("store")
     }
@@ -247,7 +266,7 @@ impl World {
         let epochs = self.rt.audit_epochs(SHIPPER).unwrap();
         let cur = epochs.last().unwrap();
         let (stream, i) = info(cur);
-        let r = v.request_receipt(stream, i.records, i.head_hash, now())?;
+        let r = v.request_receipt(stream, i.records, i.head_hash, self.now())?;
         self.rt
             .submit_receipt(SHIPPER, &r.bytes, r.signature)
             .unwrap();
@@ -315,7 +334,7 @@ fn defeat_run_without_the_epoch_gate_unshipped_records_are_dropped() {
     assert!(i1.records > 0);
     let mut gated = w.verifier(true);
     assert!(gated
-        .request_receipt(s1, i1.records, i1.head_hash, now())
+        .request_receipt(s1, i1.records, i1.head_hash, w.now())
         .is_err());
     assert!(w
         .rt
