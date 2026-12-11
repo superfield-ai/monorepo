@@ -8,6 +8,9 @@
 //! - `APP_VERSION`: the release it is, in its answers and in every span it exports (`app.version`).
 //! - `APP_HEALTHY`: `0` makes `/healthz` answer 503, which is how a broken release is made.
 //! - `OTEL_EXPORTER_OTLP_ENDPOINT`: the collector base, such as `https://<host>:<port>/v1/telemetry`.
+//! - `OTEL_EXPORTER_OTLP_CONNECT`: optional `<address>:<port>` to connect to instead of resolving the endpoint's host.
+//!   TLS still verifies the endpoint's host name. A workload on the unprivileged tier reaches only the ports its spec
+//!   names, so it has no DNS server to ask (the `local-acme-separate-host` run of `hosted_app_hosting.rs`).
 //! - `OTEL_TOKEN_FILE`: the ingest token, a mounted secret file, never an environment variable.
 //! - `OTEL_CA_FILE`: the one authority the collector's certificate must chain to. The app trusts nothing else.
 //! - `APP_TRACE_ID`: 32 hex digits, the trace every span of this app joins.
@@ -49,7 +52,10 @@ fn post(
     let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("{host}: {e}"))?;
-    let tcp = TcpStream::connect(authority).map_err(|e| format!("connect {authority}: {e}"))?;
+    let connect =
+        std::env::var("OTEL_EXPORTER_OTLP_CONNECT").unwrap_or_else(|_| authority.to_string());
+    let tcp = TcpStream::connect(&connect)
+        .map_err(|e| format!("connect {connect} ({authority}): {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let conn = rustls::ClientConnection::new(tls.clone(), name).map_err(|e| e.to_string())?;

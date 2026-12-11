@@ -136,12 +136,53 @@ fn hosted_target_serves_health_and_a_git_clone_over_tls_by_name() {
         "hosted\n"
     );
 
+    let outside = from_another_host(&t, &url, &agent);
     record(&format!(
-        "target={} tier=\"{}\" tls=verified-by-deploy-configured-authority health=200 git-clone=ok",
+        "target={} tier=\"{}\" {} health=200 git-clone=ok{outside}",
         t.named(),
-        t.tier()
+        t.tier(),
+        t.chain_note(&h.scratch)
     ));
     h.stop(&spec);
+}
+
+/// The probe and the clone from ANOTHER host (`platform/tests/real_host/run.sh`, tier `local-acme-separate-host`).
+/// When `PLATFORM_HOST_TARGET_HANDOFF_DIR` names a directory shared with the client host, the deployed edge stays
+/// up while the client host runs its own `curl` health probe and `git clone` by name over TLS, validating against
+/// the ACME root, and writes `client-result`. The edge waits for that file and fails unless it reports both. With no
+/// handoff directory the run is the single-host tier and this adds nothing to the record.
+fn from_another_host(t: &HostTarget, url: &str, token: &str) -> String {
+    let Ok(dir) = std::env::var("PLATFORM_HOST_TARGET_HANDOFF_DIR") else {
+        return String::new();
+    };
+    let dir = Path::new(&dir);
+    let result = dir.join("client-result");
+    let _ = fs::remove_file(&result);
+    let ready = format!(
+        "origin={}\nurl={url}\ntoken={token}\nport={}\n",
+        t.origin(),
+        t.port
+    );
+    fs::write(dir.join("ready.tmp"), ready).unwrap();
+    fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !result.exists() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the client host wrote no {} in 10 minutes",
+            result.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    fs::remove_file(dir.join("ready")).ok();
+    let text = fs::read_to_string(&result).unwrap();
+    for must in ["client-health=200", "client-git-clone=ok", "client-host="] {
+        assert!(
+            text.contains(must),
+            "the client host did not report `{must}`: {text}"
+        );
+    }
+    format!(" {}", text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 #[test]
