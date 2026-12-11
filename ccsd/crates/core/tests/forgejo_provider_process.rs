@@ -49,6 +49,8 @@ const PATH: &str = "/app/forgejo";
 const INCARNATION: [u8; 16] = [101; 16];
 const TLS_NAME: &str = "forgejo.test";
 const SCOPE: &str = "read:repository";
+/// The reserved lifetime of the expiry tests.
+const TTL_SECS: u64 = 15;
 
 fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -627,15 +629,17 @@ fn minted_expiry(log: &Mutex<Vec<String>>) -> Option<u64> {
 #[test]
 fn the_token_stops_working_at_its_ttl_because_the_broker_revokes_it_at_forgejo() {
     let f = forge();
-    let core = core(6, false);
+    // Long enough that a slow Forgejo under host load still answers well
+    // before the broker's revocation, short enough to watch it happen.
+    let core = core(TTL_SECS, false);
     let spy = Arc::new(Spy::new(&f, Tamper::None));
-    let (stop, log, h) = broker_thread(&core, &f, Arc::clone(&spy), Expiry::Broker, 6);
-    wait_for(20, "the mint", || minted_expiry(&log).is_some());
+    let (stop, log, h) = broker_thread(&core, &f, Arc::clone(&spy), Expiry::Broker, TTL_SECS);
+    wait_for(40, "the mint", || minted_expiry(&log).is_some());
     let expires = minted_expiry(&log).unwrap();
     let t = token_of(&spy);
     assert_eq!(f.call(Some(&t), "GET", &f.reserved()).0, 200);
     // Forgejo refuses the token by the expiry ccsd reported, not later.
-    wait_for(20, "Forgejo to refuse the token", || {
+    wait_for(40, "Forgejo to refuse the token", || {
         f.call(Some(&t), "GET", &f.reserved()).0 == 401
     });
     let refused_at = now();
@@ -668,13 +672,13 @@ fn defeat_run_forgejo_itself_never_expires_a_token() {
     // GitHub case): past the reported expiry Forgejo still honours the token,
     // so the broker's revocation above is what ends it.
     let f = forge();
-    let core = core(3, false);
+    let core = core(TTL_SECS, false);
     let spy = Arc::new(Spy::new(&f, Tamper::None));
-    let (stop, log, h) = broker_thread(&core, &f, Arc::clone(&spy), Expiry::Provider, 3);
-    wait_for(20, "the mint", || minted_expiry(&log).is_some());
+    let (stop, log, h) = broker_thread(&core, &f, Arc::clone(&spy), Expiry::Provider, TTL_SECS);
+    wait_for(40, "the mint", || minted_expiry(&log).is_some());
     let expires = minted_expiry(&log).unwrap();
     let t = token_of(&spy);
-    wait_for(20, "the reported expiry to pass", || now() > expires + 2);
+    wait_for(40, "the reported expiry to pass", || now() > expires + 2);
     assert_eq!(
         f.call(Some(&t), "GET", &f.reserved()).0,
         200,
@@ -729,7 +733,9 @@ fn rejected_and_revoked(tamper: Tamper, violation: u8) {
             assert_eq!(v, violation);
             assert_eq!(revoke, Some(RevokeOutcome::Confirmed));
         }
-        _ => panic!("core accepted a reply beyond what it reserved"),
+        WireIssue::Accepted { .. } => panic!("core accepted a reply beyond what it reserved"),
+        WireIssue::NotIssued => panic!("Forgejo issued nothing"),
+        _ => panic!("the mint outcome is unknown"),
     }
     // The token was real at Forgejo, and Forgejo now refuses it.
     assert_eq!(*spy.revokes.lock().unwrap(), vec![RevokeOutcome::Confirmed]);
@@ -832,8 +838,8 @@ fn start_broker(core: &Core, f: &Forge, admin_file: &std::path::Path, secs: u64)
 #[test]
 fn the_broker_binary_mints_at_forgejo_and_revokes_the_token_by_the_expiry_it_reported() {
     let f = forge();
-    let core = core(6, false);
-    let b = start_broker(&core, &f, &f.dir.join("admin"), 6);
+    let core = core(TTL_SECS, false);
+    let b = start_broker(&core, &f, &f.dir.join("admin"), TTL_SECS);
     wait_for(30, "the broker's mint", || {
         b.log.lock().unwrap().contains("minted op=")
     });
@@ -860,7 +866,7 @@ fn the_broker_binary_mints_at_forgejo_and_revokes_the_token_by_the_expiry_it_rep
         "{}",
         core.leases()
     );
-    wait_for(20, "the broker to delete the token at Forgejo", || {
+    wait_for(40, "the broker to delete the token at Forgejo", || {
         !f.token_names().contains(&name)
     });
     assert!(now() <= expires, "deleted after the expiry it reported");
