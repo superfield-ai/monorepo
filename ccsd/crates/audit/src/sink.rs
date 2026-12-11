@@ -559,19 +559,57 @@ impl<S: AuditSink> SinkServer<S> {
 }
 
 /// An [`AuditSink`] reached over a socket.
+///
+/// Before it sends a byte, every call checks the kernel's answer for who is at
+/// the other end: the peer must run as the sink's UID. A process that bound the
+/// sink path first is refused, so it cannot serve records the real sink never
+/// kept (review finding R4). The sink's UID is this process's own effective UID
+/// unless [`RemoteSink::with_sink_uid`] names another.
 pub struct RemoteSink {
     socket: PathBuf,
+    sink_uid: u32,
+    /// Test-only (feature `test-defeat-sink-peer-check`): the peer UID is not
+    /// compared, the defeat run of `tests/sink_peer_auth_process.rs`.
+    #[cfg(feature = "test-defeat-sink-peer-check")]
+    pub skip_peer_check: bool,
 }
 
 impl RemoteSink {
     pub fn new(socket: &Path) -> Self {
         Self {
             socket: socket.to_path_buf(),
+            // SAFETY: geteuid has no preconditions.
+            sink_uid: unsafe { libc::geteuid() },
+            #[cfg(feature = "test-defeat-sink-peer-check")]
+            skip_peer_check: false,
         }
+    }
+
+    /// The sink runs as `uid` (a deployment with a sink account of its own).
+    pub fn with_sink_uid(mut self, uid: u32) -> Self {
+        self.sink_uid = uid;
+        self
+    }
+
+    fn check_peer(&self, c: &UnixStream) -> Result<(), SinkError> {
+        #[cfg(feature = "test-defeat-sink-peer-check")]
+        if self.skip_peer_check {
+            return Ok(());
+        }
+        let peer = ccsd_peercred::peer_credentials(c)
+            .map_err(|e| SinkError::Io(format!("peer of the sink: {e}")))?;
+        if peer.uid != self.sink_uid {
+            return Err(SinkError::Io(format!(
+                "the process at the sink socket runs as uid {}, not the sink's {}",
+                peer.uid, self.sink_uid
+            )));
+        }
+        Ok(())
     }
 
     fn call(&self, op: u8, s: StreamId, seq: u64, payload: &[u8]) -> Result<Vec<u8>, SinkError> {
         let mut c = UnixStream::connect(&self.socket)?;
+        self.check_peer(&c)?;
         let mut req = vec![op];
         req.extend_from_slice(&s.to_wire());
         req.extend_from_slice(&seq.to_le_bytes());

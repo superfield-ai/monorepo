@@ -45,6 +45,7 @@ pub enum KeySource {
 pub struct VerifierServer {
     verifier: Mutex<Verifier>,
     keys: Option<KeySource>,
+    allowed_uids: Vec<u32>,
 }
 
 /// Asks core for its epochs over `socket`. Refuses unless the kernel says the
@@ -103,7 +104,19 @@ impl VerifierServer {
         Self {
             verifier: Mutex::new(verifier),
             keys,
+            // SAFETY: geteuid has no preconditions.
+            allowed_uids: vec![unsafe { libc::geteuid() }],
         }
+    }
+
+    /// The UIDs whose requests are answered (the shipper's account). Every
+    /// other peer is refused before its request is handled. The default is this
+    /// process's own effective UID. With the socket open to a group
+    /// (`--socket-gid`), the group decides who may connect and this list
+    /// decides who is answered.
+    pub fn with_allowed_uids(mut self, uids: Vec<u32>) -> Self {
+        self.allowed_uids = uids;
+        self
     }
 
     fn handle(&self, c: &mut UnixStream) -> io::Result<()> {
@@ -146,15 +159,32 @@ impl VerifierServer {
         }
     }
 
-    /// Serves until the listener fails. The caller binds the socket 0600.
+    /// Serves until the listener fails. The caller binds the socket 0600, or
+    /// 0660 to a group. Only a peer whose kernel UID is allowed is answered.
     pub fn serve(&self, listener: &UnixListener) -> io::Result<()> {
         for conn in listener.incoming() {
             let mut c = conn?;
             let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-            let _ = self.handle(&mut c);
+            let _ = c.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            match ccsd_peercred::peer_credentials(&c) {
+                Ok(p) if self.allowed_uids.contains(&p.uid) => {
+                    let _ = self.handle(&mut c);
+                }
+                Ok(p) => refuse(&mut c, &format!("peer uid {} is not allowed", p.uid)),
+                Err(e) => refuse(&mut c, &format!("peer credentials: {e}")),
+            }
         }
         Ok(())
     }
+}
+
+/// Refuses a peer with no request handled. The reason is written first, then
+/// the request is drained (bounded), so closing with unread bytes does not
+/// reset the connection before the peer reads the reason.
+fn refuse(c: &mut UnixStream, why: &str) {
+    let _ = reply(c, 1, why.as_bytes());
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.read(&mut [0u8; REQUEST_LEN]);
 }
 
 fn reply(c: &mut UnixStream, status: u8, payload: &[u8]) -> io::Result<()> {

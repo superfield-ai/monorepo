@@ -114,6 +114,8 @@ Paths are in `ccsd/crates`. All tests named here passed on this host as UID 1003
 | Database broker's workload socket | `a_workload_process_queries_through_the_broker_and_never_holds_the_password`, `core/src/pg_broker_tests.rs` | `a_workload_of_another_uid_is_refused`, same file |
 | Monitor's proxy event socket | `a_proxy_that_dies_is_a_source_unavailable_and_one_that_ends_cleanly_is_not`, `core/tests/proxy_event_transport.rs` | `a_peer_with_another_uid_is_refused_and_a_foreign_file_at_the_path_is_not_removed`, same file |
 | fastenv socket: core checks who serves it | `a_complete_enrollment_pins_the_serving_uid_and_the_receipt_key`, `core/src/fastenv_watch_tests.rs` | `a_missing_or_foreign_socket_is_refused_by_name`, same file |
+| Audit sink client: the verifier checks who serves the sink, before a byte | `a_fake_sink_under_a_uid_that_is_not_the_sinks_is_refused`, `the_refusal_comes_before_a_byte_is_sent`, `audit/tests/sink_peer_auth_process.rs` | `defeat_without_the_peer_check_the_fake_sinks_record_is_receipted`, same file |
+| Audit verifier server's allowed UIDs, and sink and verifier 0660 group path (`--allow-uid`, `--socket-gid`) | `the_verifier_server_answers_only_allowed_uids`, `the_sink_and_verifier_bind_0660_to_the_socket_gid`, `audit/tests/sink_peer_auth_process.rs` | `a_socket_gid_they_cannot_set_leaves_no_socket`: exit status 2, the gid named, no file left |
 | Seal service 0660 group path (`--socket-gid`, mode and group, not a peer check) | `the_socket_gid_path_binds_0660_to_a_supplementary_group`, `core/tests/seal_service_socket_group_process.rs`; library call `the_socket_mode_is_0600_or_0660_for_a_named_group`, `core/src/operator_seal_peer_tests.rs` | `a_socket_gid_the_service_cannot_set_leaves_no_socket`: exit status 2, the gid named, no file left |
 
 The group test picks a supplementary group of the test process. An account with no other group, such as the CI image's user, uses its effective group, so there the mode is the only thing the chown run changes.
@@ -126,6 +128,7 @@ cargo test -p ccsd-core --lib operator_seal::peer_tests
 cargo test -p ccsd-audit --test checkpoint_auth
 cargo test -p ccsd-audit --test ship_process
 cargo test -p ccsd-core --test seal_service_socket_group_process
+cargo test -p ccsd-audit --test sink_peer_auth_process
 cargo test -p ccsd-core --test signing_key_process --test provider_broker_process --test pg_broker_process --test proxy_event_transport --test audit_shipper_process
 cargo test -p ccsd-core --lib -- runtime::tests runtime::receipt_ops_tests monitor_wire::tests mcp::tests fastenv_watch::fastenv_watch_tests pg_broker::pg_broker_tests
 ```

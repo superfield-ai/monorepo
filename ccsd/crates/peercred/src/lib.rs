@@ -199,6 +199,18 @@ pub fn peer_credentials<Fd: AsFd>(_socket: Fd) -> io::Result<PeerCredentials> {
 /// `path` is removed first. No process-wide umask is touched, so it is safe
 /// beside other threads.
 pub fn bind_private(path: &std::path::Path) -> io::Result<std::os::unix::net::UnixListener> {
+    bind_private_group(path, None)
+}
+
+/// [`bind_private`] that may open the socket to one group (ADR 0038): with
+/// `Some(gid)` the socket is given that group and mode 0660 while it is still
+/// inside the private 0700 directory, so the chown and chmod never act on a
+/// path another account can replace. A group this process cannot set is an
+/// error, and no socket is left at `path`. `None` is mode 0600.
+pub fn bind_private_group(
+    path: &std::path::Path,
+    gid: Option<u32>,
+) -> io::Result<std::os::unix::net::UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let parent = path
         .parent()
@@ -210,7 +222,14 @@ pub fn bind_private(path: &std::path::Path) -> io::Result<std::os::unix::net::Un
     let inner = dir.join("s");
     let result = (|| {
         let listener = std::os::unix::net::UnixListener::bind(&inner)?;
-        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o600))?;
+        let mode = match gid {
+            Some(g) => {
+                std::os::unix::fs::chown(&inner, None, Some(g))?;
+                0o660
+            }
+            None => 0o600,
+        };
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode))?;
         let _ = std::fs::remove_file(path);
         std::fs::rename(&inner, path)?;
         Ok(listener)
@@ -239,6 +258,33 @@ mod bind_tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "only the socket remains: {names:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_group_bind_is_0660_to_that_group() {
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("pc-bind-g-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("x.sock");
+        // SAFETY: getegid has no preconditions.
+        let gid = unsafe { libc::getegid() };
+        let _l = bind_private_group(&sock, Some(gid)).unwrap();
+        let meta = std::fs::metadata(&sock).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(meta.gid(), gid);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_group_this_process_cannot_set_leaves_no_socket() {
+        let d = std::env::temp_dir().join(format!("pc-bind-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("x.sock");
+        // A GID this account does not belong to. The CI image refuses uid 0,
+        // which could set any group.
+        assert!(bind_private_group(&sock, Some(u32::MAX - 7)).is_err());
+        assert!(std::fs::read_dir(&d).unwrap().next().is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
