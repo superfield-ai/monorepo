@@ -1857,7 +1857,12 @@ fn step_quic_task(run: &mut Run) -> Step {
 
 fn started(log: &str) -> BTreeSet<String> {
     log.lines()
-        .filter_map(|l| l.strip_prefix("worker: started "))
+        // Each scheduler line starts with a UTC timestamp and a space.
+        .filter_map(|l| {
+            let want = "worker: started ";
+            l.strip_prefix(want)
+                .or_else(|| l.split_once(' ')?.1.strip_prefix(want))
+        })
         .map(str::to_owned)
         .collect()
 }

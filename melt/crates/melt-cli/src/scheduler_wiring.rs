@@ -626,6 +626,142 @@ pub fn event_lines(service: &str, r: &TickReport) -> Vec<String> {
     out
 }
 
+/// How long an observation that repeats every pass is held back after it is printed. The next print of it after the
+/// window states how many repeats were held back.
+pub const OBSERVATION_WINDOW: Duration = Duration::from_secs(60);
+
+/// `time` as a UTC RFC 3339 timestamp with milliseconds, such as `2026-12-11T00:02:59.123Z`.
+pub fn utc_rfc3339(time: std::time::SystemTime) -> String {
+    let ms = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let (secs, milli) = (ms.div_euclid(1000), ms.rem_euclid(1000));
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (h, m, s) = (rem / 3600, rem % 3600 / 60, rem % 60);
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{milli:03}Z")
+}
+
+/// A scheduler line as `melt deploy scheduler` prints it: the UTC time, a space, the line.
+pub fn stamped(time: std::time::SystemTime, line: &str) -> String {
+    format!("{} {line}", utc_rfc3339(time))
+}
+
+/// A printed scheduler line without its leading timestamp. A line with none is returned as it is.
+pub fn unstamped(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((stamp, rest))
+            if stamp.len() >= 20
+                && stamp.ends_with('Z')
+                && stamp.as_bytes()[4] == b'-'
+                && stamp.as_bytes()[10] == b'T' =>
+        {
+            rest
+        }
+        _ => line,
+    }
+}
+
+/// The observations a [`TickPrinter`] printed, by service and exact text.
+type HeldBack = BTreeMap<(String, String), Held>;
+
+/// When an observation was last printed, and how many repeats of it were held back since.
+struct Held {
+    printed: std::time::SystemTime,
+    repeats: u64,
+}
+
+/// What `melt deploy scheduler` prints for each pass of each scaled service: every event line, every observation of
+/// the controller (such as why a replica start failed) and every orphan finding, each prefixed by the service and a
+/// UTC timestamp. An observation that repeats inside [`OBSERVATION_WINDOW`] is held back and counted. The binary
+/// passes stdout and the system clock ([`scheduler`]). The tests pass a buffer and a fake clock.
+pub struct TickPrinter<W, C> {
+    out: Mutex<(W, HeldBack)>,
+    clock: C,
+}
+
+impl<W: std::io::Write + Send, C: Fn() -> std::time::SystemTime + Sync> TickPrinter<W, C> {
+    pub fn new(out: W, clock: C) -> TickPrinter<W, C> {
+        TickPrinter {
+            out: Mutex::new((out, BTreeMap::new())),
+            clock,
+        }
+    }
+
+    /// Print one line with the time now. A write that fails is dropped: the scheduler keeps running.
+    pub fn line(&self, line: &str) {
+        let now = (self.clock)();
+        let mut g = self.out.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = writeln!(g.0, "{}", stamped(now, line));
+        let _ = g.0.flush();
+    }
+
+    /// Print one pass of `service`.
+    pub fn observe(&self, service: &str, r: &TickReport, orphans: &[OrphanFinding]) {
+        let now = (self.clock)();
+        let mut g = self.out.lock().unwrap_or_else(|p| p.into_inner());
+        let (out, held) = &mut *g;
+        let mut lines = event_lines(service, r);
+        for o in &r.observations {
+            let key = (service.to_owned(), o.clone());
+            match held.get_mut(&key) {
+                Some(h) if within(h.printed, now) => h.repeats += 1,
+                Some(h) => {
+                    lines.push(match h.repeats {
+                        0 => format!("{service}: {o}"),
+                        n => format!("{service}: {o} ({n} repeats held back)"),
+                    });
+                    *h = Held {
+                        printed: now,
+                        repeats: 0,
+                    };
+                }
+                None => {
+                    lines.push(format!("{service}: {o}"));
+                    held.insert(
+                        key,
+                        Held {
+                            printed: now,
+                            repeats: 0,
+                        },
+                    );
+                }
+            }
+        }
+        // An observation that stopped repeating is forgotten once its window is over and nothing is held back. One
+        // whose repeats are held back is kept for 10 windows, so its count reaches a print if it comes back, and the
+        // record stays bounded by what those windows saw.
+        held.retain(|_, h| {
+            within(h.printed, now)
+                || (h.repeats > 0
+                    && now
+                        .duration_since(h.printed)
+                        .is_ok_and(|d| d < OBSERVATION_WINDOW * 10))
+        });
+        lines.extend(orphans.iter().map(|o| format!("{service}: orphan {o:?}")));
+        for l in lines {
+            let _ = writeln!(out, "{}", stamped(now, &l));
+        }
+        let _ = out.flush();
+    }
+}
+
+/// Whether `now` is still inside the observation window that began at `printed`.
+fn within(printed: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(printed)
+        .map_or(true, |d| d < OBSERVATION_WINDOW)
+}
+
 /// How long ending the replicas of one scaled service may take: the drain grace, one start still in flight, one
 /// stop grace for each replica it may hold, and a minute for the provider.
 pub fn replica_stop_bound(scale: &ScaleConfig) -> Duration {
@@ -957,15 +1093,17 @@ pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, St
         Err(e) => return Ok(failed(e)),
     };
     let deps = production_deps(spec, keys)?;
-    let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
-        for l in event_lines(svc, r) {
-            println!("{l}");
-        }
-        for o in f {
-            println!("{svc}: orphan {o:?}");
-        }
-    };
+    let printer = stdout_printer();
+    let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| printer.observe(svc, r, f);
     scheduler_with(spec, run, &deps, &observe, |_| {})
+}
+
+/// The clock of the binary's [`TickPrinter`].
+pub type SystemClockFn = fn() -> std::time::SystemTime;
+
+/// The [`TickPrinter`] of `melt deploy scheduler`: stdout and the system clock.
+pub fn stdout_printer() -> TickPrinter<std::io::Stdout, SystemClockFn> {
+    TickPrinter::new(std::io::stdout(), std::time::SystemTime::now)
 }
 
 /// One run of the scheduler process, begun before it calls out ([`begin_run`]).
@@ -1358,14 +1496,14 @@ impl ScaleDeps for ProductionDeps {
             .refusal(&self.fastenv.socket, self.timeouts)
     }
     fn abandon(&self, why: &str) {
-        println!("error: the scheduler stopped: {why}. A pass is still waiting, so the process ends now and its replicas are left as they are");
+        stdout_printer().line(&format!("error: the scheduler stopped: {why}. A pass is still waiting, so the process ends now and its replicas are left as they are"));
         std::process::exit(1);
     }
     fn report(&self, line: &str) {
-        println!("{line}");
+        stdout_printer().line(line);
     }
     fn ready(&self) {
-        println!("{READY_LINE}");
+        stdout_printer().line(READY_LINE);
     }
     fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
         let record = Arc::new(ProviderRecord {
@@ -3993,6 +4131,42 @@ pub(crate) mod tests {
         pub(super) stop_bound: Option<Duration>,
         /// Set once the run reports every service wired ([`ScaleDeps::ready`]).
         pub(super) ready: AtomicBool,
+        /// When set, the provider fails every prepare with this reason ([`RefusesPrepare`]).
+        pub(super) refuse_prepare: Option<String>,
+    }
+
+    /// The double with a provider whose every prepare fails with one reason, as fastenv's did when its relay
+    /// budget could not open a socket pair.
+    struct RefusesPrepare(Dbl, String);
+
+    impl Backend for RefusesPrepare {
+        fn capabilities(&self) -> Result<Capabilities, BackendError> {
+            self.0.capabilities()
+        }
+        fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+            if matches!(env.body, Mutation::Prepare | Mutation::PrepareLaunch { .. }) {
+                return Ok(Operation {
+                    request: env.request.clone(),
+                    digest: String::new(),
+                    state: OperationState::Failed {
+                        reason: self.1.clone(),
+                    },
+                });
+            }
+            self.0.submit(env)
+        }
+        fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+            self.0.operation(s, r)
+        }
+        fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+            self.0.snapshot(scope)
+        }
+        fn events(&self, scope: &Scope, c: Cursor) -> Result<EventStream, BackendError> {
+            self.0.events(scope, c)
+        }
+        fn logs(&self, i: &IncarnationId, c: LogCursor) -> Result<LogStream, BackendError> {
+            self.0.logs(i, c)
+        }
     }
 
     /// The double with a provider that refuses every stop.
@@ -4087,6 +4261,7 @@ pub(crate) mod tests {
             refuse_stop: false,
             stop_bound: None,
             ready: AtomicBool::new(false),
+            refuse_prepare: None,
         }
     }
 
@@ -4189,6 +4364,9 @@ pub(crate) mod tests {
             self.stop_bound.unwrap_or_else(|| replica_stop_bound(scale))
         }
         fn backend(&self) -> Arc<dyn Backend> {
+            if let Some(why) = &self.refuse_prepare {
+                return Arc::new(RefusesPrepare(self.dbl.clone(), why.clone()));
+            }
             if self.refuse_stop {
                 return Arc::new(RefusesStop(self.dbl.clone()));
             }
@@ -4441,6 +4619,134 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             self.disarm();
         }
+    }
+
+    /// A writer the test reads back: what a [`TickPrinter`] printed.
+    #[derive(Clone, Default)]
+    struct Printed(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Printed {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Printed {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Feature `melt-scheduler-logs-why-a-replica-failed`: a replica start the provider refuses is printed with the
+    /// provider's reason, and every printed line starts with a UTC timestamp. `melt deploy scheduler` prints through
+    /// the same [`TickPrinter`] ([`stdout_printer`]).
+    #[test]
+    fn a_failed_start_prints_its_reason_with_a_timestamp() {
+        let why = "relay-budget: a setup-time socketpair cannot be made: Too many open files (os error 24)";
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        deps.refuse_prepare = Some(why.to_owned());
+        let dir = tmp("melt-sched-failed-start");
+        let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 1}\n");
+
+        let printed = Printed::default();
+        let printer = TickPrinter::new(printed.clone(), std::time::SystemTime::now);
+        let stop = Arc::new(AtomicBool::new(false));
+        let passes = AtomicUsize::new(0);
+        let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
+            printer.observe(svc, r, f);
+            // The first pass starts the replica. A printer that leaves the reason out never prints it.
+            if printed.text().contains(" failed: ") || passes.fetch_add(1, Ordering::SeqCst) >= 20 {
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        let deadline = Deadline::arm(&stop);
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("a failed start to be printed");
+        let text = printed.text();
+        let line = text
+            .lines()
+            .find(|l| l.contains(": start of replica/") && l.contains(" failed: "))
+            .unwrap_or_else(|| panic!("no failed start was printed:\n{text}"));
+        assert!(
+            line.contains("render: start of replica/")
+                && line.ends_with(&format!("failed: prepare refused: {why}")),
+            "{line}"
+        );
+        let stamp = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z ").unwrap();
+        assert!(!text.is_empty());
+        for l in text.lines() {
+            assert!(stamp.is_match(l), "a line with no UTC timestamp: {l:?}");
+        }
+    }
+
+    /// The same observation every pass inside one window is printed once. The first print after the window states
+    /// how many repeats were held back.
+    #[test]
+    fn repeated_observations_are_rate_limited_with_a_count() {
+        let start = std::time::UNIX_EPOCH + Duration::from_secs(1_765_411_379);
+        let now = Arc::new(Mutex::new(start));
+        let clock = {
+            let now = Arc::clone(&now);
+            move || *now.lock().unwrap()
+        };
+        let printed = Printed::default();
+        let printer = TickPrinter::new(printed.clone(), clock);
+        let report = TickReport {
+            observations: vec![
+                "start of replica/shop/render/7 failed: prepare refused: busy".into(),
+            ],
+            ..TickReport::default()
+        };
+        for _ in 0..10 {
+            printer.observe("render", &report, &[]);
+            *now.lock().unwrap() += Duration::from_secs(1);
+        }
+        let first = printed.text();
+        assert_eq!(
+            first.lines().collect::<Vec<_>>(),
+            ["2025-12-11T00:02:59.000Z render: start of replica/shop/render/7 failed: prepare refused: busy"],
+            "printed once in the window"
+        );
+        *now.lock().unwrap() = start + OBSERVATION_WINDOW;
+        printer.observe("render", &report, &[]);
+        let after: Vec<String> = printed.text()[first.len()..]
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            after,
+            ["2025-12-11T00:03:59.000Z render: start of replica/shop/render/7 failed: prepare refused: busy (9 repeats held back)"],
+        );
+        // Another observation is not held back by the first one's window.
+        printer.observe(
+            "render",
+            &TickReport {
+                observations: vec!["queue unobserved".into()],
+                ..TickReport::default()
+            },
+            &[],
+        );
+        assert!(printed.text().ends_with("render: queue unobserved\n"));
+    }
+
+    #[test]
+    fn a_stamped_line_reads_back_as_the_line() {
+        let t = std::time::UNIX_EPOCH + Duration::from_millis(951_782_400_123);
+        assert_eq!(
+            stamped(t, READY_LINE),
+            format!("2000-02-29T00:00:00.123Z {READY_LINE}")
+        );
+        assert_eq!(unstamped(&stamped(t, READY_LINE)), READY_LINE);
+        assert_eq!(unstamped(READY_LINE), READY_LINE);
     }
 
     #[test]
@@ -7348,7 +7654,7 @@ pub(crate) mod tests {
         // A running replica was enrolled and its lease socket served before its activation.
         let started = eventually(Duration::from_secs(60), || {
             process.exited()
-                || (process.output().lines().any(|l| l == READY_LINE)
+                || (process.output().lines().any(|l| unstamped(l) == READY_LINE)
                     && fx.dbl.running().len() == 1)
         });
         assert!(
