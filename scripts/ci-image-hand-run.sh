@@ -3,18 +3,32 @@
 # docs/engineering-strategy.md, "Running the gates in the CI image by hand", says why each mount is here.
 #
 #   bash scripts/ci-image-hand-run.sh seed            # once per host, on the host, with network
+#   bash scripts/ci-image-hand-run.sh warm-store [-p <package>...]   # after each merge to main, from the warm worktree
 #   bash scripts/ci-image-hand-run.sh <command...>    # in the image, such as: bash scripts/ci-gates.sh docs
 #
 # Run it from the worktree or checkout under test. Build the image first: docker build -t monorepo-ci -f ci/Dockerfile .
-# The build dir is removed when the script ends. Its logs are copied first to
+# The build dir ~/tmp/monorepo-ci-user/<worktree name> is kept between runs of one worktree, so its target/ is
+# compiled once (owner decision, 11 December 2026). Each run ends by removing only its HOME, its melt runtime
+# root and its own compile store. `forgectl adopt-merged` or `forgectl build-output release` frees the whole dir
+# once the feature is merged or abandoned. A run refuses to start under the disk floor (40 GB free, or
+# MONOREPO_HAND_RUN_FLOOR_GB) after one `forgectl build-output release`, which frees merged or abandoned
+# features' dirs only. Runs of one worktree take turns on a lock in the build dir.
+# Every compile in the image has CARGO_INCREMENTAL=0: the shared compile store passes an incremental compile
+# through and stores nothing (ctl/docs/technical/rustc-cache.md), so the worktree's own crates would never hit.
+# Each run's logs are copied to
 # ~/tmp/monorepo-hand-run-logs/<worktree name>/<UTC time>-<pid>/, and the script prints that path
 # (build-logs-kept-on-every-cleanup-path). A log is what `forgectl adopt-merged` keeps: a file directly in the
 # build dir or in its target/ with the extension log, out, txt, md, json, jsonl, tsv or xml (hidden files
 # excluded), and every file under a logs, ccsd-evidence or nextest directory there. Symlinks are never followed.
+# A copied log is removed from the build dir, so the next run does not copy it again.
+#
+# warm-store builds merged main's tests (`cargo test --no-run`) in the image and writes them to the host compile
+# store, so a new worktree restores main's crates instead of compiling them. It runs only on a clean tree whose
+# HEAD is main's commit. Branch code never writes the host store: every other run mounts it read-only.
 set -euo pipefail
 
 if [ $# -eq 0 ]; then
-    echo "usage: ci-image-hand-run.sh seed | <command...>" >&2
+    echo "usage: ci-image-hand-run.sh seed | warm-store | <command...>" >&2
     exit 2
 fi
 
@@ -25,15 +39,40 @@ name=$(basename "$PWD")
 images=${MELT_TEST_RUNTIME_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/melt}/images
 mkdir -p "$d/home" "$d/target" "$d/melt/images" "$d/rustc-store"
 
+# Runs of one worktree share its build dir, so they take turns.
+exec 9>"$d/.hand-run.lock"
+if ! flock -n 9; then
+    echo "ci-image-hand-run: another run of $name holds $d/.hand-run.lock; waiting" >&2
+    flock 9
+fi
+
+# The disk floor. A kept build dir costs disk, so a run below the floor first frees the dirs of merged or abandoned
+# features (never a live feature's dir, never by age), then refuses if that was not enough.
+floor_gb=${MONOREPO_HAND_RUN_FLOOR_GB:-40}
+free_gb() { df -P -BG "$d" | awk 'NR == 2 { sub("G", "", $4); print $4 }'; }
+if [ "$(free_gb)" -lt "$floor_gb" ]; then
+    echo "ci-image-hand-run: $(free_gb) GB free is under the $floor_gb GB floor; freeing merged and abandoned build dirs" >&2
+    if command -v forgectl >/dev/null; then
+        forgectl build-output release >&2 || true
+    fi
+    if [ "$(free_gb)" -lt "$floor_gb" ]; then
+        echo "ci-image-hand-run: refused: $(free_gb) GB free is still under the $floor_gb GB floor." \
+            "Free disk by hand (merged worktrees, their build dirs), then run again." >&2
+        exit 3
+    fi
+fi
+
 # Copy the run's logs out of the build dir, then print where they are. Never fails the run.
 keep_logs() (
     set +e
     [ -d "$d" ] || exit 0
     cd "$d" || exit 0
-    chmod -R u+rwX . 2>/dev/null
+    # Directories only. A file may be a hardlink into the host compile store (a host build's restore), and a chmod
+    # through it would make the store's file writable, which the wrapper then refuses as restore-failed.
+    find . -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null
     dest=$HOME/tmp/monorepo-hand-run-logs/$name/$(date -u +%Y%m%dT%H%M%SZ)-$$
     list=$(mktemp "$HOME/tmp/hand-run-logs.XXXXXX") || {
-        echo "ci-image-hand-run: cannot list the logs, so the build dir $d is kept" >&2
+        echo "ci-image-hand-run: cannot list the logs, so they stay in the build dir $d" >&2
         exit 1
     }
     found=0
@@ -49,33 +88,58 @@ keep_logs() (
         done
     done >"$list"
     if [ "$found" != 0 ]; then
-        echo "ci-image-hand-run: cannot read every log, so the build dir $d is kept" >&2
+        echo "ci-image-hand-run: cannot read every log, so they stay in the build dir $d" >&2
         rm -f "$list"
         exit 1
     fi
     if [ -s "$list" ]; then
         if mkdir -p "$dest" && xargs -0 -a "$list" cp --parents -P -p -t "$dest"; then
+            xargs -0 -a "$list" rm -f
             echo "ci-image-hand-run: logs kept in $dest" >&2
         else
-            echo "ci-image-hand-run: could not copy the logs to $dest, so the build dir $d is kept" >&2
+            echo "ci-image-hand-run: could not copy the logs to $dest, so they stay in the build dir $d" >&2
             rm -f "$list"
             exit 1
         fi
     fi
     rm -f "$list"
 )
-# Release the build dir, but only after its logs are safe: a failed copy keeps the dir.
-release_build_dir() {
-    if keep_logs; then
-        chmod -R u+rwX "$d" 2>/dev/null || true
-        rm -rf "$d"
-    fi
+# End the run: keep its logs, then remove what one run owns. target/ stays for the next run of this worktree.
+end_run() {
+    keep_logs || true
+    find "$d" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null || true
+    rm -rf "${d:?}/home" "$d/melt" "$d/rustc-store" "$d/seed-target"
+    if [ "${warm:-0}" = 1 ]; then rm -rf "$d"; fi
 }
-trap release_build_dir EXIT
+trap end_run EXIT
 
 if [ "$1" = seed ] && [ $# -eq 1 ]; then
-    CARGO_TARGET_DIR="$d/target" cargo run --locked -q -p melt-runtime --example seed_test_images
+    # A host build: its own target dir, so the image's target/ never mixes with a host compile.
+    CARGO_TARGET_DIR="$d/seed-target" cargo run --locked -q -p melt-runtime --example seed_test_images
     exit
+fi
+
+warm=0
+if [ "$1" = warm-store ]; then
+    # Only merged main may write the host store. The tree must be main's commit with nothing changed or added.
+    main=$(git rev-parse --verify -q 'main^{commit}') || { echo "ci-image-hand-run: warm-store: no main branch" >&2; exit 2; }
+    if [ "$(git rev-parse HEAD)" != "$main" ]; then
+        echo "ci-image-hand-run: warm-store refused: HEAD $(git rev-parse --short HEAD) is not main ($(git rev-parse --short "$main"))" >&2
+        exit 2
+    fi
+    if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+        echo "ci-image-hand-run: warm-store refused: the tree has changes or untracked files" >&2
+        exit 2
+    fi
+    shift
+    for a in "$@"; do
+        case "$a" in -p | --package | [a-z]*) ;; *)
+            echo "ci-image-hand-run: warm-store takes only -p <package> arguments" >&2
+            exit 2
+            ;;
+        esac
+    done
+    warm=1
 fi
 
 g=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -87,6 +151,7 @@ args=(--rm --init --pull never --network none --user "$(id -u):$(id -g)"
     -v "$d:$d" -v "$d/home:/h" -e HOME=/h
     -v "$d/target:/target" -e CARGO_TARGET_DIR=/target
     -v "$d/melt:/m" -e MELT_TEST_RUNTIME_ROOT=/m
+    -e CARGO_INCREMENTAL=0
     -v "$HOME/.cargo/registry:/usr/local/cargo/registry:ro"
     -v "$HOME/.cargo/git:/usr/local/cargo/git:ro")
 
@@ -102,9 +167,26 @@ wrapper=$HOME/.local/bin/forge-rustc-cache
 if [ -x "$wrapper" ]; then
     store=$HOME/.cache/forge-rustc-cache
     mkdir -p "$store"
-    args+=(-v "$wrapper:/usr/local/bin/forge-rustc-cache:ro" -e RUSTC_WRAPPER=/usr/local/bin/forge-rustc-cache
-        -v "$store:$store:ro" -e FORGE_RUSTC_CACHE_READ_ONLY_DIR="$store"
-        -e FORGE_RUSTC_CACHE_DIR="$d/rustc-store")
+    args+=(-v "$wrapper:/usr/local/bin/forge-rustc-cache:ro" -e RUSTC_WRAPPER=/usr/local/bin/forge-rustc-cache)
+    if [ "$warm" = 1 ]; then
+        args+=(-v "$store:$store" -e FORGE_RUSTC_CACHE_DIR="$store")
+    else
+        args+=(-v "$store:$store:ro" -e FORGE_RUSTC_CACHE_READ_ONLY_DIR="$store"
+            -e FORGE_RUSTC_CACHE_DIR="$d/rustc-store")
+    fi
+elif [ "$warm" = 1 ]; then
+    echo "ci-image-hand-run: warm-store needs $wrapper" >&2
+    exit 2
+fi
+
+if [ "$warm" = 1 ]; then
+    # The packages and excludes of the ci lane (scripts/ci-gates.sh): the workspace without nexum and Wham.
+    excludes=(--exclude nexum)
+    for p in wham-core wham-elements wham-font wham-ui ui-core ui-wasm wham-test wham-cdp melt-example-wham-demo; do
+        excludes+=(--exclude "$p")
+    done
+    if [ $# -eq 0 ]; then set -- --workspace "${excludes[@]}"; fi
+    set -- cargo test --locked --offline "$@" --no-run
 fi
 
 docker run "${args[@]}" monorepo-ci "$@"

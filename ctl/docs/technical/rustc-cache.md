@@ -111,6 +111,22 @@ to the host store from inside the container fails with "Read-only file
 system". Mounted read-write, as the command did before, branch code could
 replace an entry's files and a later host build would restore them.
 
+One CI-image build may write the host store: a build of merged main
+(`hand-runs-hit-the-shared-compile-store`). The monorepo's
+`scripts/warm-compile-store.sh` runs it after each merge to main, as
+`ci-image-hand-run.sh warm-store`, from one detached worktree at main's
+commit. That mode refuses a tree whose `HEAD` is not main's commit or that
+has any change or untracked file, and only then mounts the host store
+writable as `FORGE_RUSTC_CACHE_DIR`. Merged main is the code every worktree
+already starts from, so its entries carry no code a branch chose. Branch
+code still never writes the host store. The warm build and every hand run
+set `CARGO_INCREMENTAL=0`: an incremental compile passes through
+(`args.rs`, the `-C incremental` rule) and stores nothing, so without it
+no workspace crate is ever stored or restored. Warm entries are keyed like
+any image build: the image's compiler, the worktree as `/forge/workspace`,
+`/target` as the build directory, so a hand run in any other worktree
+restores them read-only.
+
 An entry's output names are data whoever wrote the store chose, and each is
 joined to the out-dir on restore. `Store::lookup` treats an entry as absent
 unless every name is one plain file name (no `/`, not `.` or `..`), so the
