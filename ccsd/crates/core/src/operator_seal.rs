@@ -876,8 +876,13 @@ impl UnixTransport {
             codec::bytes(&nonce),
         ]));
         let no = SealError::ServiceNotAuthenticated;
-        write_frame(s, &hello).map_err(|_| no)?;
-        let resp = read_frame(s).map_err(|_| no)?;
+        // No answer at all is a peer that cannot be reached, not one that
+        // failed the proof: a stalled or cut forward (an ssh `-R` socket whose
+        // far side is gone) times out here after IO_TIMEOUT. Only the nonce
+        // was sent. An answer that does not prove the key is refused by name
+        // below (feature `ccsd-operator-seal-remote-over-ssh`).
+        write_frame(s, &hello).map_err(|_| SealError::Unavailable)?;
+        let resp = read_frame(s).map_err(|_| SealError::Unavailable)?;
         let v = codec::decode_canonical(&resp, MAX_FRAME).map_err(|_| no)?;
         let mut f = Fields::new(&v).map_err(|_| no)?;
         if f.u8().map_err(|_| no)? != 0 {

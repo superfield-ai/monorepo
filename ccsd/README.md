@@ -11,7 +11,7 @@ The first milestone is a Linux development workflow: import a sandbox credential
 
 One eventual distribution can launch several processes: a privileged core, disposable execution and monitor guards, and narrowly trusted provider/identity services where required. The core has no network listener. An adapter handling provider authentication is a different trust boundary from a disposable guard.
 
-Development mode requires no external storage, key service, or database server: a local file audit sink and software sealing backend suffice. Calling a cloud API still requires that provider. Hardened deployment adds operator-managed sealing, off-host immutable audit retention, and, for remote callers, workload identity infrastructure. Linux is the first isolation target; macOS is a later convenience target with explicitly weaker isolation.
+Development mode requires no external storage, key service, or database server: a local file audit sink and software sealing backend suffice. The software seal keeps its KEK beside the vault and is for development only: the owner set the goal of retiring it (ADR 0005, 12 December 2026). A host that is not a development host keeps the KEK in `ccsd-seal-service`, which may run on the operator's control host behind an ssh-forwarded socket (profile `operator-seal-remote-ssh`, ADR 0022). Calling a cloud API still requires that provider. Hardened deployment adds operator-managed sealing, off-host immutable audit retention, and, for remote callers, workload identity infrastructure. Linux is the first isolation target; macOS is a later convenience target with explicitly weaker isolation.
 
 ## Documentation
 
