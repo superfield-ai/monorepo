@@ -1365,7 +1365,12 @@ fn step_ccsd(run: &mut Run) -> Step {
         c.env_clear()
             .arg("--socket")
             .arg(&sock)
-            .args(["--allow-uid", &me().to_string(), "--store"])
+            .args([
+                "--allow-uid",
+                &me().to_string(),
+                "--dev-software-seal",
+                "--store",
+            ])
             .arg(store.join("s"))
             .args(extra);
         let p = Proc::spawn("ccsd", c, &root.join(log));

@@ -62,7 +62,7 @@ impl Ccsd {
             .arg(&socket)
             .args(["--allow-uid", &uid.to_string(), "--admin", &uid.to_string()])
             .arg("--create-store")
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(dir.0.join("store"))
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())

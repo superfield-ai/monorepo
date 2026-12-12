@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
-[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] [--seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64]] \
+[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) (--seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64] | --dev-software-seal [--kek-dir DIR]) \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
@@ -25,6 +25,8 @@ pub(crate) struct StoreArgs {
     pub(crate) dir: PathBuf,
     pub(crate) mode: StoreMode,
     pub(crate) kek_dir: Option<PathBuf>,
+    /// The seal the start named: `--seal-service` or `--dev-software-seal`.
+    pub(crate) seal: SealChoice,
     /// The operator seal service's socket (ADR 0022).
     pub(crate) seal_service: Option<PathBuf>,
     /// Who core accepts behind the seal socket (ADR 0038).
@@ -334,6 +336,92 @@ pub(crate) fn seal_peer_of(
     })
 }
 
+/// The seal a start with `--store` uses. There is no implicit default: the
+/// start names the operator seal service (ADR 0022) or the software KEK of a
+/// development host whose store is thrown away (ADR 0005). Feature
+/// `ccsd-software-seal-refuses-non-dev-host`, the interim step that
+/// `ccsd-software-seal-retired` ends by removing the software seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealChoice {
+    /// `--dev-software-seal`: the software KEK in `--kek-dir`, default `DIR/kek`.
+    DevSoftware,
+    /// `--seal-service SOCKET`: the KEK lives in `ccsd-seal-service`.
+    Service,
+}
+
+impl SealChoice {
+    /// The start line that names the seal in use, from the backend's
+    /// capability profile label.
+    pub(crate) fn start_line(self) -> String {
+        match self {
+            SealChoice::DevSoftware => format!(
+                "seal: {} (--dev-software-seal)",
+                ccsd_core::seal::SOFTWARE_PROFILE
+            ),
+            SealChoice::Service => format!("seal: {}", ccsd_core::operator_seal::PROFILE),
+        }
+    }
+}
+
+/// The refusal of a store start that names no seal.
+pub(crate) const NO_SEAL_CHOICE: &str = "seal: a start with --store must name its seal: \
+pass --seal-service SOCKET (the operator seal service, ADR 0022), or --dev-software-seal for a \
+development host whose store is thrown away (the software KEK beside the store, ADR 0005)";
+
+/// Test-only defeat switch: `CCSD_TEST_DEFEAT_SEAL_CHOICE` restores the old
+/// implicit software default, for the defeat run of
+/// `tests/seal_choice_process.rs`. Without the feature it is always false.
+pub(crate) fn defeat_seal_choice() -> bool {
+    #[cfg(feature = "test-defeat-seal-choice")]
+    if std::env::var_os("CCSD_TEST_DEFEAT_SEAL_CHOICE").is_some() {
+        return true;
+    }
+    false
+}
+
+/// Chooses the seal of a store start from its flags, or names the refusal.
+/// `--dev-software-seal` goes with neither `--seal-service` nor
+/// `--profile hardened`, and `--kek-dir` needs it. A hardened start with no
+/// service is left to `seal_peer_of`, which names `--seal-service`.
+pub(crate) fn seal_choice(
+    profile: Profile,
+    dev_software_seal: bool,
+    has_service: bool,
+    has_kek_dir: bool,
+) -> Result<SealChoice, String> {
+    if dev_software_seal && has_service {
+        return Err(
+            "--dev-software-seal and --seal-service are exclusive: a store has one \
+                    seal"
+                .into(),
+        );
+    }
+    if dev_software_seal && profile == Profile::Hardened {
+        return Err(
+            "hardened startup aborted: dev-software-seal: --dev-software-seal is \
+                    refused under --profile hardened (the KEK lives in --seal-service)"
+                .into(),
+        );
+    }
+    if has_kek_dir && !dev_software_seal {
+        return Err(
+            "--kek-dir needs --dev-software-seal: a software KEK directory is the \
+                    development seal only (ADR 0005)"
+                .into(),
+        );
+    }
+    if has_service {
+        return Ok(SealChoice::Service);
+    }
+    if dev_software_seal
+        || defeat_seal_choice()
+        || (profile == Profile::Hardened && defeat_hardened_custody())
+    {
+        return Ok(SealChoice::DevSoftware);
+    }
+    Err(NO_SEAL_CHOICE.into())
+}
+
 pub(crate) fn uid(flag: &str, v: &str) -> Result<u32, String> {
     v.parse().map_err(|_| format!("{flag}: invalid UID {v:?}"))
 }
@@ -381,6 +469,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
     let mut store_id = None;
     let mut create_store = false;
     let mut kek_dir = None;
+    let mut dev_software_seal = false;
     let mut seal_service = None;
     let mut seal_service_uid: Option<u32> = None;
     let mut seal_service_key: Option<[u8; 32]> = None;
@@ -475,6 +564,10 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 }
                 kek_dir = Some(PathBuf::from(v));
                 store_flags.push("--kek-dir");
+            }
+            "--dev-software-seal" => {
+                dev_software_seal = true;
+                store_flags.push("--dev-software-seal");
             }
             "--seal-service" => {
                 if seal_service.is_some() {
@@ -866,6 +959,22 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
             if profile == Profile::Hardened && kek_dir.is_some() {
                 return Err(HARDENED_REFUSES_KEK_DIR.into());
             }
+            if profile == Profile::Hardened && !dev_software_seal && seal_service.is_none() {
+                // A hardened start with no seal is named by seal_peer_of.
+                seal_peer_of(
+                    profile,
+                    service_uid,
+                    false,
+                    seal_service_uid,
+                    seal_service_key,
+                )?;
+            }
+            let seal = seal_choice(
+                profile,
+                dev_software_seal,
+                seal_service.is_some(),
+                kek_dir.is_some(),
+            )?;
             let seal_peer = seal_peer_of(
                 profile,
                 service_uid,
@@ -908,6 +1017,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 dir,
                 mode,
                 kek_dir,
+                seal,
                 seal_service,
                 seal_peer,
                 admins,

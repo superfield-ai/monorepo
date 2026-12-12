@@ -217,6 +217,7 @@ fn a_release_manifest_signed_by_a_real_ccsd_verifies() {
         dir,
         uid,
         &[
+            "--dev-software-seal".as_ref(),
             "--store".as_ref(),
             store.as_os_str(),
             "--create-store".as_ref(),

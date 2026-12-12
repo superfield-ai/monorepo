@@ -197,9 +197,10 @@ impl Ccsd {
             .arg(s.socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--store"])
             .arg(s.store);
-        if let Some(sock) = s.seal_socket {
-            cmd.arg("--seal-service").arg(sock);
-        }
+        match s.seal_socket {
+            Some(sock) => cmd.arg("--seal-service").arg(sock),
+            None => cmd.arg("--dev-software-seal"),
+        };
         match s.store_id {
             None => cmd.arg("--create-store"),
             Some(id) => cmd.arg("--store-id").arg(hex(&id)),

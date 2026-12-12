@@ -366,9 +366,10 @@ impl Node {
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
             .arg("--store")
             .arg(&self.store);
-        if let Some(s) = &self.seal {
-            cmd.arg("--seal-service").arg(s);
-        }
+        match &self.seal {
+            Some(s) => cmd.arg("--seal-service").arg(s),
+            None => cmd.arg("--dev-software-seal"),
+        };
         if create {
             cmd.arg("--create-store");
         } else {

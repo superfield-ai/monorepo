@@ -165,6 +165,11 @@ pub fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];
+    // A store with no seal service is the software-sealed development host
+    // (feature `ccsd-software-seal-refuses-non-dev-host`, ccsd ADR 0005).
+    if !extra.iter().any(|x| x == "--seal-service") {
+        a.push("--dev-software-seal".to_string());
+    }
     a.extend(extra.iter().cloned());
     a
 }

@@ -305,7 +305,11 @@ fn reconcile_confirm_finishes_a_power_loss_recovery_and_the_audit_shows_it() {
     // The denied outcomes core records: no code of its own for a state.
     let (not_responder, not_pending) = (OUTCOME_DENIED_BASE + 41, OUTCOME_DENIED_BASE);
     let args = |extra: &[&str]| -> Vec<String> {
-        let mut a = vec!["--store".to_string(), store.display().to_string()];
+        let mut a = vec![
+            "--dev-software-seal".to_string(),
+            "--store".to_string(),
+            store.display().to_string(),
+        ];
         a.extend(extra.iter().map(|s| s.to_string()));
         a
     };

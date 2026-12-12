@@ -368,6 +368,7 @@ fn provision(
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
+        "--dev-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -879,6 +880,7 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
     let mut args = roles.clone();
     args.extend(
         [
+            "--dev-software-seal",
             "--store",
             store_arg.as_str(),
             "--create-store",
@@ -943,6 +945,7 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
     let mut args = roles.clone();
     args.extend(
         [
+            "--dev-software-seal",
             "--store",
             store_arg.as_str(),
             "--store-id",
@@ -1014,34 +1017,74 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     let s = store.path().display().to_string();
     let id = "00112233445566778899aabbccddeeff";
 
-    refused(&["--store", &s], "--store needs --store-id");
+    refused(
+        &["--dev-software-seal", "--store", &s],
+        "--store needs --store-id",
+    );
     refused(
         &["--pg-broker", &format!("{uid}=pg")],
         "--pg-broker needs --store",
     );
     refused(
-        &["--store", &s, "--store-id", "xyz"],
+        &["--dev-software-seal", "--store", &s, "--store-id", "xyz"],
         "--store-id must be 32 hex digits",
     );
     refused(
-        &["--store", &s, "--store-id", id, "--create-store"],
+        &[
+            "--dev-software-seal",
+            "--store",
+            &s,
+            "--store-id",
+            id,
+            "--create-store",
+        ],
         "exclusive",
     );
-    refused(&["--store", &s, "--store-id", id], "holds no store");
     refused(
-        &["--store", &format!("{s}/absent"), "--store-id", id],
+        &["--dev-software-seal", "--store", &s, "--store-id", id],
+        "holds no store",
+    );
+    refused(
+        &[
+            "--dev-software-seal",
+            "--store",
+            &format!("{s}/absent"),
+            "--store-id",
+            id,
+        ],
         "does not exist",
     );
     refused(
-        &["--store", &s, "--create-store", "--pg-broker", "4242=pg"],
+        &[
+            "--dev-software-seal",
+            "--store",
+            &s,
+            "--create-store",
+            "--pg-broker",
+            "4242=pg",
+        ],
         "--pg-broker UID 4242 is not an --allow-uid",
     );
     refused(
-        &["--store", &s, "--create-store", "--pg-broker", "0=pg"],
+        &[
+            "--dev-software-seal",
+            "--store",
+            &s,
+            "--create-store",
+            "--pg-broker",
+            "0=pg",
+        ],
         "never root",
     );
     refused(
-        &["--store", &s, "--create-store", "--admin", "4242"],
+        &[
+            "--dev-software-seal",
+            "--store",
+            &s,
+            "--create-store",
+            "--admin",
+            "4242",
+        ],
         "--admin UID 4242 is not an --allow-uid",
     );
 
@@ -1050,6 +1093,7 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     refused(
         &[
+            "--dev-software-seal",
             "--store",
             &open.path().display().to_string(),
             "--create-store",
@@ -1062,15 +1106,24 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     // wrong ID.
     let ccsd = Ccsd::start(
         Path::new(&socket),
-        &base(&["--store", &s, "--create-store"])[2..],
+        &base(&["--dev-software-seal", "--store", &s, "--create-store"])[2..],
     );
     let real = ccsd.created_store_id();
     ccsd.stop();
-    refused(&["--store", &s, "--create-store"], "already holds a store");
+    refused(
+        &["--dev-software-seal", "--store", &s, "--create-store"],
+        "already holds a store",
+    );
     let mut wrong = real;
     wrong[0] ^= 1;
     refused(
-        &["--store", &s, "--store-id", &hex(&wrong)],
+        &[
+            "--dev-software-seal",
+            "--store",
+            &s,
+            "--store-id",
+            &hex(&wrong),
+        ],
         "--store-id does not name the store",
     );
 }
@@ -1287,6 +1340,7 @@ fn a_broker_under_another_uid_without_the_capabilities_refuses_to_start_by_name(
             uid.clone(),
             "--allow-uid".into(),
             other.to_string(),
+            "--dev-software-seal".into(),
             "--store".into(),
             store.path().display().to_string(),
             "--create-store".into(),

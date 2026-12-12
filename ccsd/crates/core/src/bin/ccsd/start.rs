@@ -90,6 +90,9 @@ fn check_seal_socket_owner(s: &StoreArgs) -> Result<(), String> {
 
 fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     let create = s.mode == StoreMode::Create;
+    // The seal was chosen at parse, so a start that names none never gets here
+    // and writes nothing. This line names the seal in use.
+    eprintln!("ccsd: {}", s.seal.start_line());
     check_store_dir(&s.dir, create)?;
     check_seal_socket_owner(&s)?;
     let store_id = match s.mode {

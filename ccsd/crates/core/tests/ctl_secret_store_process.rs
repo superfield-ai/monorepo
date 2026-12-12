@@ -131,7 +131,7 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &me().to_string()])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(dir.join("s"));
         match store_id {
             Some(id) => cmd.args(["--store-id", id]),
