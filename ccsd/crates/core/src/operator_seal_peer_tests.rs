@@ -297,6 +297,15 @@ fn the_socket_mode_is_0600_or_0660_for_a_named_group() {
     assert_eq!(fs::metadata(&sock).unwrap().gid(), gid);
     set_socket_access(&sock, None).unwrap();
     assert_eq!(mode(&sock), 0o600);
+    // Finding I6: a symlink planted at the path is refused, never followed.
+    let target = root.path().join("target");
+    fs::write(&target, b"").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    let link = root.path().join("link.sock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(set_socket_access(&link, Some(gid)).is_err());
+    assert!(set_socket_access(&link, None).is_err());
+    assert_eq!(mode(&target), 0o640);
 }
 
 /// A rule that lets `uid` release `/db/role` over the socket.

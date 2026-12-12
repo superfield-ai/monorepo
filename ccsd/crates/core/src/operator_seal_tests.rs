@@ -353,3 +353,51 @@ mod defeat {
         assert_eq!(&unseal(&a, &blob, &old).unwrap()[..], KEY);
     }
 }
+
+/// Review finding L6: a save whose directory sync fails is rolled back on disk
+/// as well as in memory, so a restart never finds a registration the caller
+/// was told failed. Defeat run: drop the rollback in `save` and the disk keeps
+/// the second instance, which fails the assertions on `load_registry`.
+#[test]
+fn a_failed_directory_sync_rolls_the_registry_back_on_disk_and_in_memory() {
+    let rig = Rig::new();
+    let dir = rig.dir.clone();
+    let svc = SealService::open_or_create(&dir).unwrap();
+    let path = dir.join(REGISTRY_FILE);
+    let on_disk = || load_registry(&path).unwrap();
+
+    // The first save, which may find no registry on disk, leaves no trace.
+    let fresh = rig._root.path().join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700)).unwrap();
+    let first = SealService::open_or_create(&fresh).unwrap();
+    first.fail_dir_sync.store(true, Ordering::SeqCst);
+    assert_eq!(
+        first.register(false, [7; 16], STORE, 1, None),
+        Err(SealError::Unavailable)
+    );
+    let left = fresh.join(REGISTRY_FILE);
+    assert!(!left.exists() || load_registry(&left).unwrap().is_empty());
+    assert!(first.registry.lock().unwrap().is_empty());
+
+    svc.register(false, [1; 16], STORE, 1, None).unwrap();
+    svc.fail_dir_sync.store(true, Ordering::SeqCst);
+    assert_eq!(
+        svc.register(false, [2; 16], OTHER_STORE, 1, None),
+        Err(SealError::Unavailable)
+    );
+    let reg = on_disk();
+    assert!(
+        reg.contains_key(&[1; 16]),
+        "the earlier registration is kept"
+    );
+    assert!(!reg.contains_key(&[2; 16]), "the disk is ahead of memory");
+    assert!(!svc.registry.lock().unwrap().contains_key(&[2; 16]));
+    assert!(!dir.join(REGISTRY_PREV_FILE).exists());
+
+    // Once the sync works again the same registration lands everywhere.
+    svc.fail_dir_sync.store(false, Ordering::SeqCst);
+    svc.register(false, [2; 16], OTHER_STORE, 1, None).unwrap();
+    assert!(on_disk().contains_key(&[2; 16]));
+    assert!(!dir.join(REGISTRY_PREV_FILE).exists());
+}
