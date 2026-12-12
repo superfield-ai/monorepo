@@ -95,8 +95,9 @@ rules:
     name: merge-gating
     type: threat
     description: >
-      CI allows merge despite failing tests. No code merges without all test
-      suites passing.
+      CI allows merge despite failing tests. No code merges without every
+      suite its change affects passing, and no release ships without every
+      suite passing (TEST-C-008).
     links:
       - {target: e01fc87ad565, rel: depends_on}
       - {target: fab7da1aaf57, rel: depends_on}
@@ -725,11 +726,17 @@ rules:
 
   - number: TEST-C-008
     hash: 7a6de39eeb2e
-    name: ci-runs-all-suites
+    name: ci-runs-affected-suites
     type: checklist
     description: >
-      CI executes all defined suites (unit, integration, component, E2E) on
-      every merge-gated change.
+      Owner decision, 11 December 2026: a merge-gated change runs only the
+      suites it affects. A selector decides which suites a change affects. It
+      reads the change against a dependency graph or an area map that places
+      every file, and it is read from the default branch, never from the change.
+      A change the selector cannot place runs every suite. Every defined suite
+      (unit, integration, component, E2E) runs on the default branch and for
+      every release. This replaces the earlier rule that every merge-gated
+      change runs every suite.
     links:
       - {target: 3450e2a1cbdb, rel: verifies}
     deprecated: false
