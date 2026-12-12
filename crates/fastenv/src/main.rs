@@ -680,6 +680,14 @@ fn main() -> Result<()> {
             wire_socket,
             wire_config,
         } => {
+            // The soft open-file limit goes up to the hard limit before anything is opened, and
+            // both values are logged once (redesign-architecture.md, "The open-file limit of
+            // fastenv serve"). A failed raise is logged: the headroom check at prepare still
+            // refuses a job by name before the limit is hit.
+            match fastenv::fd_headroom::raise_open_file_limit() {
+                Ok(raised) => eprintln!("{}", raised.log_line()),
+                Err(e) => eprintln!("fastenv serve: open-file limit: the raise failed: {e}"),
+            }
             // The default build has no version 0 seam (service::v0 is behind `redesign-pending`), so
             // it serves only version 1 and needs both of its flags.
             #[cfg(not(feature = "redesign-pending"))]

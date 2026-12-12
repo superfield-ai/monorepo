@@ -125,6 +125,7 @@ use crate::backend::{
     ServiceSpec, SessionId, Snapshot, PROTOCOL_VERSION,
 };
 use crate::backend::{HealthState, Scope};
+use crate::fd_headroom;
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
 };
@@ -338,6 +339,10 @@ pub enum Defeat {
     /// Write each delivered file's bytes into the journaled spec, the way the daemon did before
     /// `fastenv-journal-keeps-no-secret-file-bytes`. The scan of the specs directory then finds them.
     JournalKeepsFileBytes,
+    /// Skip the descriptor headroom check of `prepare` (`fastenv-serve-raises-its-file-limit`): a
+    /// job is prepared whatever the server's open count, the way the daemon did before. A server
+    /// near its soft limit then fails part way with a bare "Too many open files".
+    NoFdHeadroom,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -1050,7 +1055,8 @@ impl Server {
                 | Defeat::RelayRenewUnenrolled
                 | Defeat::RelayRenewRevoked
                 | Defeat::RelayRenewFencedJob
-                | Defeat::KeepJobDescriptorsUntilRemove => crate::journal::Defeat::None,
+                | Defeat::KeepJobDescriptorsUntilRemove
+                | Defeat::NoFdHeadroom => crate::journal::Defeat::None,
             };
         }
         let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -2348,7 +2354,13 @@ impl Server {
                 })
                 .collect(),
         };
-        json!({"ok": true, "result": snap})
+        let mut result = json!(snap);
+        // The server's open-file use, so an operator sees the limit before jobs fail. Optional: a
+        // reply with no `fd` field still parses into `Snapshot`.
+        if let Ok(fd) = fd_headroom::observe() {
+            result["fd"] = json!(fd);
+        }
+        json!({"ok": true, "result": result})
     }
 
     // ---- the nesting frames -----------------------------------------------------
@@ -2895,6 +2907,18 @@ impl Server {
             }
         }
 
+        // Descriptor headroom before anything is made for the job: no pipe, no socketpair, no
+        // launcher. A server too near its soft open-file limit refuses by name with its count, the
+        // limit and the job's need, instead of failing part way with "Too many open files".
+        if let Err(refusal) = self.admit_fd_headroom(&spec) {
+            self.telemetry_refused(&incarnation, &refusal);
+            self.release_held(&incarnation);
+            return Err(StepError::RefusedWithLifecycle {
+                refusal,
+                lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+            });
+        }
+
         // Image admission and volumes come before any charge or launch. A refusal fails the
         // incarnation, gives back whatever was taken, and never falls back to an unadmitted image.
         if let Err(refusal) = self.admit_image(admitted, &incarnation, &spec) {
@@ -3255,6 +3279,40 @@ impl Server {
         self.cfg.relay.as_deref().map_or(Ok(()), |table| {
             table.admit_grant(&spec.relay_granted(), spec.readiness_port())
         })
+    }
+
+    /// The descriptor headroom check of `prepare` (`crate::fd_headroom`): the server's open count
+    /// plus the job's need, per job and per relay slot, must be at or below its soft limit.
+    fn admit_fd_headroom(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoFdHeadroom {
+            return Ok(());
+        }
+        let slots = self.cfg.relay.as_deref().map_or(0, |table| {
+            table.slots_for(&spec.relay_granted(), spec.readiness_port())
+        });
+        let need = fd_headroom::need(slots);
+        let soft = fd_headroom::soft_limit().map_err(|e| {
+            Refusal::new(
+                "fds",
+                &format!(
+                    "{}: the soft open-file limit cannot be read: {e}",
+                    fd_headroom::FD_HEADROOM
+                ),
+                None,
+            )
+        })?;
+        let open = fd_headroom::open_count(soft).map_err(|e| {
+            Refusal::new(
+                "fds",
+                &format!(
+                    "{}: the open files cannot be counted: {e}",
+                    fd_headroom::FD_HEADROOM
+                ),
+                None,
+            )
+        })?;
+        fd_headroom::admit(open, need, soft)
     }
 
     /// Make every pair this incarnation's spec is granted, charged to the
