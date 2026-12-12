@@ -6263,6 +6263,16 @@ pub(crate) mod tests {
     const EVENT_BOUND: Duration = Duration::from_secs(60);
     /// The renewal interval the lapsed-token run gives the scheduler: the default of a scale block.
     const LAPSED_RENEW_MS: u64 = 5_000;
+    /// The lifetime of each token a renewing run is given. The renewer asks for the next token when two thirds of it
+    /// has passed, so a third of it is the margin a loaded host may eat before the old token lapses. At 6 seconds that
+    /// margin was 2: in a full melt-cli run pinned to 4 CPUs the token lapsed and the scheduler exited 1, and with one
+    /// starved CPU a renewal the operator issued on time reached the token file 9.1 seconds later (feature
+    /// `melt-tests-hold-under-host-load`). At 30 seconds the margin is 10.
+    const RENEW_TTL_SECS: u64 = 30;
+    /// The lifetime of the one token a run without renewal is given. The replicas must start under it, after a start
+    /// that the slow-start defeat run delays by 8 seconds. At 20 seconds a full melt-cli run pinned to 4 CPUs started
+    /// no replica before it lapsed (feature `melt-tests-hold-under-host-load`).
+    const NO_RENEW_TTL_SECS: u64 = 40;
 
     /// Runs only when `run_enrolled` re-executes this binary with the spec to run: it is the `melt deploy scheduler`
     /// process, with the reconcile timings the other tests use. In an ordinary run it returns at once.
@@ -6302,6 +6312,11 @@ pub(crate) mod tests {
             Ok(r) => {
                 if let Some(path) = &report {
                     std::fs::write(path, r.lines.join("\n")).unwrap();
+                }
+                // A scheduler that ended with an error says why on the test's standard error, so a failure on a
+                // loaded host can be read from the log. A run with a report path says it there.
+                if r.code != 0 && report.is_none() {
+                    eprintln!("child_scheduler exited {}: {}", r.code, r.lines.join(" | "));
                 }
                 r.code
             }
@@ -6413,9 +6428,9 @@ pub(crate) mod tests {
     }
 
     /// Run the scheduler process under a token file, crash one replica 9 seconds after the first token expires, and
-    /// say whether a new replica started within `within` of that. With `renew` the token lives 6 seconds and is
-    /// renewed. Without it the token lives 20, so a start that a loaded host slows by many seconds still finds the
-    /// token valid, and the scheduler ends itself when it lapses.
+    /// say whether a new replica started within `within` of that. With `renew` the token lives [`RENEW_TTL_SECS`] and is
+    /// renewed. Without it the token lives [`NO_RENEW_TTL_SECS`], so a start that a loaded host slows by many seconds
+    /// still finds the token valid, and the scheduler ends itself when it lapses.
     fn replica_started_after_15s(
         tag: &str,
         renew: bool,
@@ -6441,14 +6456,29 @@ pub(crate) mod tests {
                 watcher_token::run_enrolled_renewing(
                     &operator,
                     principal,
-                    Some(6),
+                    Some(RENEW_TTL_SECS),
                     &to,
                     &argv,
                     announce,
-                    &mut |_| {},
+                    // Each renewal and its time go to the test's output, so a token that lapsed under load shows
+                    // whether its renewal failed or came late.
+                    &mut |r| {
+                        let at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis();
+                        eprintln!("{at}: renewal {:?}", r.map(|t| t.expires_ms));
+                    },
                 )
             } else {
-                watcher_token::run_enrolled(&operator, principal, Some(20), &to, &argv, announce)
+                watcher_token::run_enrolled(
+                    &operator,
+                    principal,
+                    Some(NO_RENEW_TTL_SECS),
+                    &to,
+                    &argv,
+                    announce,
+                )
             }
         })
     }
@@ -6754,7 +6784,7 @@ pub(crate) mod tests {
     }
 
     /// ADVISORY (fixture): the real `ccsd` on a scratch store, the real operator socket and grant gate, `run-enrolled
-    /// --renew --ttl-secs 6` as a library call, and this binary as the scheduler process. The provider is the double.
+    /// --renew --ttl-secs 30` as a library call, and this binary as the scheduler process. The provider is the double.
     #[test]
     fn the_scheduler_takes_its_fastenv_token_from_ccsd_and_reads_no_token_file() {
         use fastenv::watcher_token::{self, TokenDestination};
@@ -6776,7 +6806,7 @@ pub(crate) mod tests {
             watcher_token::run_enrolled_renewing(
                 &operator,
                 "scheduler",
-                Some(6),
+                Some(RENEW_TTL_SECS),
                 &TokenDestination::Ccsd {
                     socket: &socket,
                     path: TOKEN_PATH,
@@ -6880,20 +6910,22 @@ pub(crate) mod tests {
         ));
     }
 
-    /// A start a loaded host slows by more seconds than the first token of the renewing run lives (6) still ends with
-    /// the replicas up, and the scheduler still outlives that token. The earlier tests waited 5 seconds for the first
-    /// replicas, so a loaded host failed them with "no replica started under the first token".
+    /// A start a loaded host slows by more seconds than the first token of the renewing run lives
+    /// ([`RENEW_TTL_SECS`]) still ends with the replicas up, and the scheduler still outlives that token. The earlier
+    /// tests waited 5 seconds for the first replicas, so a loaded host failed them with "no replica started under the
+    /// first token".
     #[test]
     fn a_scheduler_that_starts_slowly_outlives_its_first_token() {
         assert!(replica_started_after_15s(
             "outlive-slow",
             true,
             Duration::from_secs(20),
-            8_000
+            (RENEW_TTL_SECS + 2) * 1000
         ));
     }
 
-    /// The same slow start without renewal: the replicas still come up under the longer token, and none starts after it
+    /// A slow start without renewal: the replicas still come up under the [`NO_RENEW_TTL_SECS`] token, and none starts
+    /// after it
     /// lapses.
     #[test]
     fn defeat_run_a_slow_start_without_renew_starts_no_replica_after_its_token_expires() {

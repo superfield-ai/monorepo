@@ -378,6 +378,48 @@ fn socket_dir() -> melt_test::socket::SocketDir {
     melt_test::socket::SocketDir::new("fastenv.sock").unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// Polls `what` until it holds or `limit` passes, and says whether it held.
+fn eventually(limit: std::time::Duration, what: impl Fn() -> bool) -> bool {
+    let until = std::time::Instant::now() + limit;
+    while !what() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    what()
+}
+
+/// The fixture keeps a handle to a connection only while it serves it: a closed connection holds no descriptor of
+/// the test process. A handle kept for every connection ever made ran a long scheduler test process out of
+/// descriptors on a loaded host (feature `melt-tests-hold-under-host-load`). A live connection is still held, so
+/// `drop_connections` can still cut it.
+#[test]
+fn a_closed_connection_leaves_no_handle_and_a_live_one_can_still_be_dropped() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let dir = socket_dir();
+    let d = Dbl::new();
+    let sock = dir.join("f.sock");
+    let control = serve_controlled(&sock, Arc::new(d.clone())).unwrap();
+    for _ in 0..200 {
+        let mut c = UnixStream::connect(&sock).unwrap();
+        writeln!(c, "{{}}").unwrap();
+        let mut line = String::new();
+        BufReader::new(&c).read_line(&mut line).unwrap();
+    }
+    let wait = std::time::Duration::from_secs(30);
+    assert!(
+        eventually(wait, || control.open_connections() == 0),
+        "{} closed connections are still held",
+        control.open_connections()
+    );
+    let live = UnixStream::connect(&sock).unwrap();
+    assert!(eventually(wait, || control.open_connections() == 1));
+    control.drop_connections();
+    let mut line = String::new();
+    let read = BufReader::new(&live).read_line(&mut line).unwrap();
+    assert_eq!(read, 0, "the dropped connection reads end of file");
+    drop(dir);
+}
+
 #[test]
 fn a_dropped_connection_is_dialed_again_and_the_job_is_observed() {
     let dir = socket_dir();

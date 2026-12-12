@@ -621,26 +621,57 @@ fn a_success_clears_the_failure_count() {
     }
 }
 
+/// A recovery for an unknown user runs the same key derivation, against a decoy shard, as one for a known user, so
+/// its cost does not reveal which users exist. The two kinds of attempt alternate, and each round flips which kind
+/// goes first, so a burst of host load lands on both kinds alike rather than on one batch. Each class is judged by its
+/// fastest attempt: load only ever adds time, so the fastest of [`ROUNDS`] is that class's own cost. Three known users
+/// take [`ROUNDS`] attempts between them, three each, so none passes the account's free failures and is turned away
+/// cheaply by the rate limit, which would make a known user look fast.
 #[test]
 fn an_unknown_user_costs_about_the_same_as_a_known_one() {
+    const ROUNDS: usize = 9;
+    const KNOWN: [&str; 3] = ["ada", "bea", "cyd"];
     let env = Env::new();
     let svc = env.service(devices());
-    let phrase = enrolled(&env, &svc);
-    let time = |user: &str, ip: &str| {
+    let phrases: Vec<String> = KNOWN
+        .iter()
+        .map(|u| {
+            svc.enroll(&env.person(TokenKind::User, u), u, FACTOR)
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let time = |user: &str, phrase: &str, ip: &str| {
         let t = std::time::Instant::now();
-        let _ = svc.recover(ip, user, &phrase, "wrong wrong wrong");
-        t.elapsed()
+        let r = svc.recover(ip, user, phrase, "wrong wrong wrong");
+        let took = t.elapsed();
+        // A rate-limited or otherwise cut-short attempt would measure the limiter, not the check.
+        assert!(matches!(r, Err(FlowError::Refused)), "{user}: {r:?}");
+        took
     };
-    let known = (0..3)
-        .map(|i| time("ada", &format!("10.11.0.{i}")))
-        .min()
-        .unwrap();
-    let unknown = (0..3)
-        .map(|i| time(&format!("ghost{i}"), &format!("10.12.0.{i}")))
-        .min()
-        .unwrap();
+    let (mut known, mut unknown) = (Vec::new(), Vec::new());
+    for round in 0..ROUNDS {
+        let k = round % KNOWN.len();
+        let known_attempt = || time(KNOWN[k], &phrases[k], &format!("10.11.0.{round}"));
+        let unknown_attempt = || {
+            time(
+                &format!("ghost{round}"),
+                &phrases[k],
+                &format!("10.12.0.{round}"),
+            )
+        };
+        if round % 2 == 0 {
+            known.push(known_attempt());
+            unknown.push(unknown_attempt());
+        } else {
+            unknown.push(unknown_attempt());
+            known.push(known_attempt());
+        }
+    }
+    let (k, u) = (*known.iter().min().unwrap(), *unknown.iter().min().unwrap());
     assert!(
-        unknown * 2 >= known,
-        "unknown {unknown:?} is much faster than known {known:?}, so timing reveals which users exist"
+        u * 2 >= k,
+        "unknown {u:?} is much faster than known {k:?}, so timing reveals which users exist \
+         (known {known:?}, unknown {unknown:?})"
     );
 }
