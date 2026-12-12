@@ -46,6 +46,17 @@ impl Runtime {
         self.mcp_peers.contains(&uid)
     }
 
+    /// Refuses, by name, every message a store opened by
+    /// `ccsd --migrate-from-software-kek` does not serve
+    /// ([`crate::seal_wire::migrate_only_admits`]). Any other store admits
+    /// everything here. Read without the state lock.
+    pub fn migrate_only_admit(&self, message: &Message) -> Result<(), Refusal> {
+        if self.migrate_only && !crate::seal_wire::migrate_only_admits(message) {
+            return Err(Refusal::Vault(crate::vault::VaultFault::MigrateOnly));
+        }
+        Ok(())
+    }
+
     /// Admits or refuses `message` from `uid` and audits the decision.
     /// Returns `Ok` at once for a UID that is not an MCP interface UID.
     pub fn mcp_admit(&self, uid: u32, message: &Message) -> Result<(), Refusal> {

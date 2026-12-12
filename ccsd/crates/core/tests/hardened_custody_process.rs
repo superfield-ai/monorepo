@@ -6,7 +6,8 @@
 //! A hardened start needs `--seal-service` (with `--service-uid` and the pinned
 //! `--seal-service-key`), and `--checkpoint-socket` with `--checkpoint-key`,
 //! `--checkpoint-publisher-seed-file` and `--checkpoint-hardened`. `--kek-dir`
-//! is refused, so no software KEK directory exists under hardened. Each refusal
+//! is an unknown flag since the software seal was retired (feature
+//! `ccsd-software-seal-retired`), so no software KEK directory exists. Each refusal
 //! exits 2, names the flag, and binds no socket.
 //!
 //! One UID. No hardened start passes every install control on this host (the
@@ -52,6 +53,9 @@ impl Env {
     /// The hardened base: store, service UID, and the audit shipper flags of
     /// ADR 0011, so the start reaches the custody checks.
     fn base(&self) -> Command {
+        // software-seal-scan: expects a refusal. Each hardened start adds its
+        // own `--seal-service` (`seal`), and one without it is refused; only
+        // the defeat run serves without it.
         let f = self.t.path().join("shipper.json");
         std::fs::write(
             &f,
@@ -186,7 +190,12 @@ fn hardened_refuses_a_software_kek_directory() {
     a.extend(e.checkpoint(true));
     a.extend(["--kek-dir".into(), e.path("kek")]);
     let o = e.run(&a, &[]);
-    refused_naming(&e, &o, "--kek-dir is refused under --profile hardened");
+    // `--kek-dir` is retired with the software seal (feature
+    // `ccsd-software-seal-retired`): no build knows the flag.
+    let s = err(&o);
+    assert_eq!(o.status.code(), Some(2), "{s}");
+    assert!(s.contains("unknown argument \"--kek-dir\""), "{s}");
+    assert!(!e.sock.exists(), "the socket was bound: {s}");
     assert!(!Path::new(&e.path("kek")).exists());
 }
 

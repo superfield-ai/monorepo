@@ -11,7 +11,12 @@ use melt_cred::ccsd::CcsdClient;
 
 /// The `ccsd` binary, built once per test process.
 pub fn ccsd_bin() -> &'static PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    &bins().0
+}
+
+/// `ccsd` and `ccsd-seal-service`, built once per test process.
+fn bins() -> &'static (PathBuf, PathBuf) {
+    static BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     BIN.get_or_init(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)
@@ -22,6 +27,8 @@ pub fn ccsd_bin() -> &'static PathBuf {
                 "ccsd-core",
                 "--bin",
                 "ccsd",
+                "--bin",
+                "ccsd-seal-service",
                 "--message-format=json",
             ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -30,15 +37,60 @@ pub fn ccsd_bin() -> &'static PathBuf {
             .expect("run cargo build for ccsd");
         assert!(out.status.success(), "cargo build -p ccsd-core failed");
         let stdout = String::from_utf8(out.stdout).unwrap();
-        PathBuf::from(
-            stdout
-                .lines()
-                .filter_map(|l| l.split("\"executable\":\"").nth(1))
-                .filter_map(|r| r.split('"').next())
-                .find(|p| p.ends_with("/ccsd"))
-                .expect("cargo reported no ccsd executable"),
-        )
+        let find = |name: &str| {
+            let end = format!("/{name}");
+            PathBuf::from(
+                stdout
+                    .lines()
+                    .filter_map(|l| l.split("\"executable\":\"").nth(1))
+                    .filter_map(|r| r.split('"').next())
+                    .find(|p| p.ends_with(&end))
+                    .unwrap_or_else(|| panic!("cargo reported no {name} executable")),
+            )
+        };
+        (find("ccsd"), find("ccsd-seal-service"))
     })
+}
+
+/// Starts `ccsd-seal-service` with its KEK in `dir/seal` and its socket at `dir/seal.sock`, and returns it with the
+/// flags that make `ccsd` keep no KEK and ask it, pinned to `uid`: no software seal is left (feature
+/// `ccsd-software-seal-retired`, ccsd ADR 0022).
+fn seal_service(dir: &Path, uid: u32) -> (Child, Vec<String>) {
+    use std::io::BufRead;
+    let socket = dir.join("seal.sock");
+    let mut child = Command::new(&bins().1)
+        .arg("--dir")
+        .arg(dir.join("seal"))
+        .arg("--socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let (mut key, mut line) = (None, String::new());
+    while err.read_line(&mut line).unwrap_or(0) > 0 {
+        if let Some(k) = line.strip_prefix("ccsd-seal-service: public key ") {
+            key = Some(k.trim().to_owned());
+        }
+        if line.contains("listening on") {
+            break;
+        }
+        line.clear();
+    }
+    let key = key.unwrap_or_else(|| panic!("ccsd-seal-service printed no public key: {line}"));
+    // Keep its stderr open, so a later line never meets a closed pipe.
+    std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+    let flags = vec![
+        "--seal-service".into(),
+        socket.display().to_string(),
+        "--seal-service-uid".into(),
+        uid.to_string(),
+        "--seal-service-key".into(),
+        key,
+    ];
+    (child, flags)
 }
 
 pub struct Ccsd {
@@ -46,6 +98,8 @@ pub struct Ccsd {
     pub socket: PathBuf,
     dir: PathBuf,
     store: bool,
+    /// The seal service of a daemon with a store.
+    seal: Option<Child>,
 }
 
 impl Ccsd {
@@ -57,12 +111,13 @@ impl Ccsd {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("ccsd.sock");
-        let child = Ccsd::spawn(&socket, false);
+        let (child, seal) = Ccsd::spawn(&socket, false);
         Ccsd {
             child,
             socket,
             dir,
             store: false,
+            seal,
         }
     }
 
@@ -76,12 +131,13 @@ impl Ccsd {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("ccsd.sock");
-        let child = Ccsd::spawn(&socket, true);
+        let (child, seal) = Ccsd::spawn(&socket, true);
         Ccsd {
             child,
             socket,
             dir,
             store: true,
+            seal,
         }
     }
 
@@ -96,10 +152,10 @@ impl Ccsd {
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket);
         assert!(!self.store, "a daemon with a store is not restarted here");
-        self.child = Ccsd::spawn(&self.socket, false);
+        self.child = Ccsd::spawn(&self.socket, false).0;
     }
 
-    fn spawn(socket: &Path, store: bool) -> Child {
+    fn spawn(socket: &Path, store: bool) -> (Child, Option<Child>) {
         let uid = std::fs::metadata(socket.parent().unwrap()).unwrap().uid();
         let mut command = Command::new(ccsd_bin());
         command
@@ -107,11 +163,15 @@ impl Ccsd {
             .arg(socket)
             .arg("--allow-uid")
             .arg(uid.to_string());
+        let mut seal = None;
         if store {
             let dir = socket.parent().unwrap().join("store");
+            let (child, flags) = seal_service(socket.parent().unwrap(), uid);
+            seal = Some(child);
             command
-                .args(["--dev-software-seal", "--store"])
+                .arg("--store")
                 .arg(&dir)
+                .args(&flags)
                 .arg("--create-store")
                 .arg("--admin")
                 .arg(uid.to_string());
@@ -129,14 +189,16 @@ impl Ccsd {
             assert!(started.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
         }
-        child
+        (child, seal)
     }
 }
 
 impl Drop for Ccsd {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        for child in std::iter::once(&mut self.child).chain(self.seal.as_mut()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

@@ -1,5 +1,5 @@
 //! The CCSD stage of `melt dev`: its golden policies and refusals, which start no process, and its setup, renewal,
-//! password scan and teardown against the real `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built with
+//! password scan and teardown against the real `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service`, built with
 //! `cargo build -p ccsd-core --bins` into this test's target dir, and a real Postgres (`melt_runtime::testpg`). No
 //! fastenv server runs here (`fastenv` is `None`). Advisory developer-host or CI-image evidence, never
 //! protected-runner proof.
@@ -94,7 +94,7 @@ pub(super) fn search_path() -> OsString {
         .unwrap_or_else(|| ccsd_bins().into())
 }
 
-/// `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built once into the target directory this test binary is in.
+/// `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service`, built once into the target directory this test binary is in.
 pub(crate) fn ccsd_bins() -> &'static Path {
     static BINS: OnceLock<PathBuf> = OnceLock::new();
     BINS.get_or_init(|| {
@@ -114,6 +114,74 @@ pub(crate) fn ccsd_bins() -> &'static Path {
         }
         bins
     })
+}
+
+/// A real `ccsd-seal-service` from [`ccsd_bins`], for a test `ccsd` started outside the stage: no software seal is
+/// left (feature `ccsd-software-seal-retired`, ccsd ADR 0022). Killed on drop.
+pub(crate) struct TestSeal {
+    child: Child,
+    /// `--seal-service SOCKET --seal-service-uid UID --seal-service-key HEX`, for the `ccsd` start.
+    pub(crate) flags: Vec<String>,
+}
+
+impl TestSeal {
+    /// Start the service with its KEK in `dir/seal` and its socket at `dir/seal.sock`.
+    pub(crate) fn start(dir: &Path) -> TestSeal {
+        let (key_dir, socket, log) = (
+            dir.join("seal"),
+            dir.join("seal.sock"),
+            dir.join("seal.log"),
+        );
+        let mut child = daemon(
+            &ccsd_bins().join("ccsd-seal-service"),
+            &[
+                OsStr::new("--dir"),
+                key_dir.as_os_str(),
+                OsStr::new("--socket"),
+                socket.as_os_str(),
+            ],
+            &log,
+            libc::SIGKILL,
+        )
+        .expect("start ccsd-seal-service");
+        let text = match wait_line(
+            &mut child,
+            &log,
+            "ccsd-seal-service: listening on ",
+            START_WAIT,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ccsd-seal-service did not listen: {e}");
+            }
+        };
+        let key = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SEAL_KEY_LINE))
+            .map(|k| k.trim().to_owned())
+            .unwrap_or_else(|| panic!("no public key line: {text}"));
+        let uid = me().to_string();
+        TestSeal {
+            child,
+            flags: vec![
+                "--seal-service".into(),
+                socket.display().to_string(),
+                "--seal-service-uid".into(),
+                uid,
+                "--seal-service-key".into(),
+                key,
+            ],
+        }
+    }
+}
+
+impl Drop for TestSeal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 // ---- fixtures ------------------------------------------------------------------------------------
@@ -569,10 +637,14 @@ fn refusals() {
 
 // ---- the real stage ------------------------------------------------------------------------------
 
-/// The vault entries of the run's store, `(path, provider)`, read from its files with CCSD's own code.
+/// The vault entries of the run's store, `(path, provider)`, read from its files with CCSD's own code and unsealed by
+/// the run's own seal service, which must still run.
 fn vault_entries(root: &Path) -> Vec<(String, String)> {
+    use ccsd_core::operator_seal::{load_instance, OperatorSeal, SealPeer};
     let store = root.join("ccsd/store");
-    let seal = ccsd_core::seal::SoftwareSeal::open(&store.join("kek")).expect("the store's KEK");
+    let instance = load_instance(&store, false).expect("the store's seal instance");
+    let seal = OperatorSeal::connect_peer(&root.join("ccsd/seal.sock"), instance, &SealPeer::own())
+        .expect("the run's seal service");
     let bytes = ccsd_core::vault::read_file(&store.join("vault.db")).expect("the vault file");
     let (vault, _) = ccsd_core::vault::Vault::decode(&bytes, &seal).expect("a vault");
     vault
@@ -828,7 +900,8 @@ fn scanned(leak: bool) -> Found {
             "ccsd-ctl",
             "ccsd-pg-broker",
             "ccsd-pg-broker",
-            "ccsd-pg-broker"
+            "ccsd-pg-broker",
+            "ccsd-seal-service"
         ]
     );
     assert_eq!(ccsd_processes(&root.0).len(), 4);
@@ -858,37 +931,122 @@ fn scanned(leak: bool) -> Found {
     found
 }
 
-/// `melt dev`'s store is thrown away at teardown, so its `ccsd` start names the software seal of a development host
-/// (`--dev-software-seal`, feature `ccsd-software-seal-refuses-non-dev-host`), and `ccsd` says so. No broker needs
-/// the database server to run.
+/// Every live `ccsd-seal-service` whose arguments name a path under `root`.
+fn seal_processes(root: &Path) -> Vec<(u32, String)> {
+    let under = format!("{}/", root.display());
+    pids()
+        .filter_map(|pid| {
+            let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let line = String::from_utf8_lossy(&raw);
+            let program = line.split('\0').next()?.rsplit('/').next()?;
+            (program == "ccsd-seal-service" && line.contains(&under))
+                .then(|| (pid, line.replace('\0', " ")))
+        })
+        .collect()
+}
+
+/// The arguments one spawned program was given, word by word.
+fn words(s: &Spawned) -> Vec<String> {
+    s.given
+        .split(|b| *b == 0)
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+        .collect()
+}
+
+/// No software seal is left (feature `ccsd-software-seal-retired`, ccsd ADR 0022): `melt dev` starts
+/// `ccsd-seal-service` under the run root first, and `ccsd` with `--seal-service`, `--seal-service-uid` and the
+/// service's `--seal-service-key`. No KEK file is under `<root>/ccsd/store`, and the teardown leaves no `<root>/ccsd`
+/// and no seal service. No broker needs the database server to run.
 #[test]
-fn ccsd_argv_carries_the_dev_software_seal() {
+fn melt_dev_seals_ccsd_with_a_local_seal_service() {
     let root = Root::new();
     let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
     SPAWNED.with(|s| s.borrow_mut().clear());
     let guard = stand(&spec, &root.0);
-    let ccsd: Vec<Spawned> = SPAWNED.with(|s| {
-        s.borrow()
-            .iter()
-            .filter(|s| s.program == "ccsd")
-            .cloned()
-            .collect()
-    });
-    assert_eq!(ccsd.len(), 1, "one ccsd start");
-    let words: Vec<&[u8]> = ccsd[0].given.split(|b| *b == 0).collect();
+    let spawned: Vec<Spawned> = SPAWNED.with(|s| s.borrow().clone());
+    let seal_at = spawned
+        .iter()
+        .position(|s| s.program == "ccsd-seal-service")
+        .expect("a ccsd-seal-service start");
+    let ccsd_at = spawned
+        .iter()
+        .position(|s| s.program == "ccsd")
+        .expect("a ccsd start");
+    assert!(seal_at < ccsd_at, "the seal service starts before ccsd");
+    let seal_dir = root.0.join("ccsd/seal").display().to_string();
+    let seal_sock = root.0.join("ccsd/seal.sock").display().to_string();
+    let service = words(&spawned[seal_at]);
     assert!(
-        words.contains(&&b"--dev-software-seal"[..]),
-        "{}",
-        String::from_utf8_lossy(&ccsd[0].given)
+        service
+            .windows(2)
+            .any(|w| w == ["--dir", seal_dir.as_str()])
+            && service
+                .windows(2)
+                .any(|w| w == ["--socket", seal_sock.as_str()]),
+        "{service:?}"
     );
-    assert!(!words.contains(&&b"--seal-service"[..]));
+    let ccsd = words(&spawned[ccsd_at]);
+    assert!(
+        ccsd.windows(2)
+            .any(|w| w == ["--seal-service", seal_sock.as_str()]),
+        "{ccsd:?}"
+    );
+    let me = me().to_string();
+    assert!(
+        ccsd.windows(2)
+            .any(|w| w == ["--seal-service-uid", me.as_str()]),
+        "{ccsd:?}"
+    );
+    let key = ccsd
+        .windows(2)
+        .find(|w| w[0] == "--seal-service-key")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| panic!("no --seal-service-key: {ccsd:?}"));
+    assert!(
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{key}"
+    );
+    assert!(
+        !ccsd.iter().any(|w| w.contains("software")),
+        "a software seal flag: {ccsd:?}"
+    );
     let log = read(&guard.log);
     assert!(
-        log.lines()
-            .any(|l| l == "ccsd: seal: software-sealed-development (--dev-software-seal)"),
+        log.lines().any(|l| l == "ccsd: seal: operator-seal-local"),
         "{log}"
     );
+    assert_eq!(seal_processes(&root.0).len(), 1, "one seal service runs");
+    assert_eq!(
+        kek_and_store_paths(&root.0.join("ccsd/store")),
+        [root.0.join("ccsd/store/vault.db")],
+        "a KEK file under the store"
+    );
     assert!(guard.teardown().is_empty());
+    assert!(!root.0.join("ccsd").exists(), "<root>/ccsd remains");
+    assert!(
+        seal_processes(&root.0).is_empty(),
+        "the seal service still runs"
+    );
+}
+
+/// A `PATH` that holds every CCSD program but `ccsd-seal-service` is refused by name before anything starts.
+#[test]
+fn a_missing_seal_service_is_refused_by_name() {
+    let root = Root::new();
+    let bins = Root::new();
+    for program in ["ccsd", "ccsd-ctl", "ccsd-pg-broker"] {
+        std::os::unix::fs::symlink(ccsd_bins().join(program), bins.0.join(program)).unwrap();
+    }
+    SEARCH.with(|s| *s.borrow_mut() = Some(bins.0.clone().into()));
+    let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
+    let why = refusal(setup(&spec, &root.0, me(), None));
+    SEARCH.with(|s| *s.borrow_mut() = None);
+    assert!(
+        why.contains("ccsd: ccsd-seal-service is not on PATH"),
+        "{why}"
+    );
+    assert!(!root.0.join("ccsd").exists(), "{why}");
+    assert!(ccsd_processes(&root.0).is_empty(), "{why}");
 }
 
 #[test]
@@ -1001,13 +1159,18 @@ fn teardown_removes_everything() {
     let root = Root::new();
     let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
     let guard = stand(&spec, &root.0);
-    // The development-only exception (melt `docs/design/deploy.md`, "The CCSD stage of a dev run"): the run's CCSD
-    // keeps the software key beside its throwaway store, under the run root, and the teardown removes both.
+    // No software key is left (melt `docs/design/deploy.md`, "The CCSD stage of a dev run"): the run's own seal
+    // service holds the KEK under `<root>/ccsd/seal`, and the teardown removes it with the store.
     assert!(
-        root.0.join("ccsd/store/kek/software.kek").is_file(),
-        "{:?}",
-        kek_and_store_paths(&root.0)
+        root.0.join("ccsd/seal").is_dir(),
+        "no seal service directory"
     );
+    assert_eq!(
+        kek_and_store_paths(&root.0.join("ccsd/store")),
+        [root.0.join("ccsd/store/vault.db")]
+    );
+    let seals = seal_processes(&root.0);
+    assert_eq!(seals.len(), 1, "{seals:?}");
     let running = ccsd_processes(&root.0);
     assert_eq!(running.len(), 4, "ccsd and three brokers: {running:?}");
     let sockets: Vec<PathBuf> = guard.brokers.iter().map(|b| b.socket.clone()).collect();
@@ -1029,6 +1192,10 @@ fn teardown_removes_everything() {
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "{line}");
     }
     assert!(!root.0.join("ccsd").exists(), "<root>/ccsd remains");
+    assert!(
+        seal_processes(&root.0).is_empty(),
+        "the seal service still runs"
+    );
     assert_eq!(kek_and_store_paths(&root.0), Vec::<PathBuf>::new());
     for socket in sockets.iter().chain([&root.0.join("ccsd.sock")]) {
         assert!(!socket.exists(), "{} remains", socket.display());

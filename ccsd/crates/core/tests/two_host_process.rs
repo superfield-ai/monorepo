@@ -49,6 +49,11 @@
 //! (none exists in ccsd's wires; the relay is a test transport), a second UID,
 //! a hardware seal, a real object-lock sink.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 #[path = "support/two_host.rs"]
 mod two_host;
@@ -495,7 +500,7 @@ fn daemon_argv(sock: &Path, store: &Path, extra: &[String]) -> Vec<String> {
     ];
     // A daemon with no seal service is the software-sealed development host.
     if !extra.iter().any(|a| a == "--seal-service") {
-        v.push("--dev-software-seal".into());
+        v.push("--test-software-seal".into());
     }
     v.extend(extra.iter().cloned());
     v

@@ -7,6 +7,11 @@
 //!
 //! - `ccsd_survives_emfile_on_accept_and_serves_the_next_connection`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -67,7 +72,7 @@ impl Daemon {
             .arg("--store")
             .arg(&store)
             .arg("--create-store")
-            .arg("--dev-software-seal")
+            .arg("--test-software-seal")
             .env_clear()
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())

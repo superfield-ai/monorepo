@@ -37,6 +37,11 @@
 //!   a workload whose broker UID is not this process's, with no `CAP_SETUID`
 //!   or `CAP_SETGID`, refuses to start naming both, before any store exists.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -368,7 +373,7 @@ fn provision(
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
-        "--dev-software-seal".into(),
+        "--test-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -861,11 +866,9 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
     let value = b"ccsd-daemon-release-value-7f3a".to_vec();
     let uid = me().to_string();
     let store = private_dir();
-    let kek = private_dir();
     let sock_dir = private_dir();
     let socket = sock_dir.path().join("core.sock");
     let store_arg = store.path().display().to_string();
-    let kek_arg = kek.path().display().to_string();
     let roles: Vec<String> = [
         "--allow-uid",
         uid.as_str(),
@@ -880,12 +883,10 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
     let mut args = roles.clone();
     args.extend(
         [
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             store_arg.as_str(),
             "--create-store",
-            "--kek-dir",
-            &kek_arg,
         ]
         .map(String::from),
     );
@@ -937,21 +938,19 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
     }
     let out = ccsd.stop();
     assert!(out.contains("store closed cleanly"), "{out}");
-    // The KEK lives where --kek-dir said, not in the store.
-    assert!(std::fs::read_dir(kek.path()).unwrap().next().is_some());
-    assert!(!store.path().join("kek").exists());
+    // The test build's software KEK lives in the store's `kek` directory:
+    // `--kek-dir` is retired with the software seal.
+    assert!(store.path().join("kek").join("software.kek").exists());
 
     // The same store, opened by its ID, still releases.
     let mut args = roles.clone();
     args.extend(
         [
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             store_arg.as_str(),
             "--store-id",
             &hex(&store_id),
-            "--kek-dir",
-            &kek_arg,
         ]
         .map(String::from),
     );
@@ -1018,7 +1017,7 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     let id = "00112233445566778899aabbccddeeff";
 
     refused(
-        &["--dev-software-seal", "--store", &s],
+        &["--test-software-seal", "--store", &s],
         "--store needs --store-id",
     );
     refused(
@@ -1026,12 +1025,12 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
         "--pg-broker needs --store",
     );
     refused(
-        &["--dev-software-seal", "--store", &s, "--store-id", "xyz"],
+        &["--test-software-seal", "--store", &s, "--store-id", "xyz"],
         "--store-id must be 32 hex digits",
     );
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &s,
             "--store-id",
@@ -1041,12 +1040,12 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
         "exclusive",
     );
     refused(
-        &["--dev-software-seal", "--store", &s, "--store-id", id],
+        &["--test-software-seal", "--store", &s, "--store-id", id],
         "holds no store",
     );
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &format!("{s}/absent"),
             "--store-id",
@@ -1056,7 +1055,7 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     );
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &s,
             "--create-store",
@@ -1067,7 +1066,7 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     );
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &s,
             "--create-store",
@@ -1078,7 +1077,7 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     );
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &s,
             "--create-store",
@@ -1093,7 +1092,7 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &open.path().display().to_string(),
             "--create-store",
@@ -1106,19 +1105,19 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     // wrong ID.
     let ccsd = Ccsd::start(
         Path::new(&socket),
-        &base(&["--dev-software-seal", "--store", &s, "--create-store"])[2..],
+        &base(&["--test-software-seal", "--store", &s, "--create-store"])[2..],
     );
     let real = ccsd.created_store_id();
     ccsd.stop();
     refused(
-        &["--dev-software-seal", "--store", &s, "--create-store"],
+        &["--test-software-seal", "--store", &s, "--create-store"],
         "already holds a store",
     );
     let mut wrong = real;
     wrong[0] ^= 1;
     refused(
         &[
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             &s,
             "--store-id",
@@ -1340,7 +1339,7 @@ fn a_broker_under_another_uid_without_the_capabilities_refuses_to_start_by_name(
             uid.clone(),
             "--allow-uid".into(),
             other.to_string(),
-            "--dev-software-seal".into(),
+            "--test-software-seal".into(),
             "--store".into(),
             store.path().display().to_string(),
             "--create-store".into(),

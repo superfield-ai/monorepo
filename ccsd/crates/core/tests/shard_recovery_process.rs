@@ -36,6 +36,11 @@
 //! No secret value may appear in a refusal, a log, a journal or any file but
 //! the sealed vault: every test ends in `no_secret_leaked`.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -199,7 +204,7 @@ impl Ccsd {
             .arg(s.store);
         match s.seal_socket {
             Some(sock) => cmd.arg("--seal-service").arg(sock),
-            None => cmd.arg("--dev-software-seal"),
+            None => cmd.arg("--test-software-seal"),
         };
         match s.store_id {
             None => cmd.arg("--create-store"),

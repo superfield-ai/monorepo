@@ -426,14 +426,54 @@ fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
     Proc::spawn(cmd, "listening on")
 }
 
-fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
+/// The shipped `ccsd-seal-service`, holding core's KEK under `dir/key`: no software seal is left (feature
+/// `ccsd-software-seal-retired`, ccsd ADR 0022).
+struct SealService {
+    _proc: Proc,
+    flags: Vec<String>,
+}
+
+impl SealService {
+    fn start(dir: &Path) -> SealService {
+        let socket = dir.join("seal.sock");
+        let mut cmd = Command::new(ccsd_bin("ccsd-seal-service"));
+        cmd.arg("--dir")
+            .arg(dir.join("key"))
+            .arg("--socket")
+            .arg(&socket);
+        let proc = Proc::spawn(cmd, "listening on");
+        let log = proc.log();
+        let key = log
+            .lines()
+            .find_map(|l| l.strip_prefix("ccsd-seal-service: public key "))
+            .unwrap_or_else(|| panic!("no public key line: {log}"))
+            .trim()
+            .to_string();
+        let flags = vec![
+            "--seal-service".to_string(),
+            socket.display().to_string(),
+            "--seal-service-uid".to_string(),
+            me().to_string(),
+            "--seal-service-key".to_string(),
+            key,
+        ];
+        SealService { _proc: proc, flags }
+    }
+}
+
+fn ccsd_args(store: &Path, seal: &SealService, extra: &[String]) -> Vec<String> {
     let mut a = vec![
         "--allow-uid".to_string(),
         me().to_string(),
-        "--dev-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];
+    // Core keeps no KEK: the seal service's flags start with `--seal-service`.
+    assert_eq!(
+        seal.flags.first().map(String::as_str),
+        Some("--seal-service")
+    );
+    a.extend(seal.flags.iter().cloned());
     a.extend(extra.iter().cloned());
     a
 }
@@ -448,6 +488,7 @@ struct Host {
     store: Dir,
     endpoint_dir: Dir,
     ccsd: Proc,
+    _seal: SealService,
     broker: Option<Proc>,
     seen_text: Mutex<Vec<String>>,
     platform: Option<Platform>,
@@ -517,10 +558,12 @@ impl Host {
         let (sock_dir, store, endpoint_dir) = (Dir::new("sock"), Dir::new("store"), Dir::new("ep"));
         let upstream = format!("{}:{}", pg().host, pg().port);
         let sock = sock_dir.0.join("core.sock");
+        let seal = SealService::start(&store.0);
         let mut first = start_ccsd(
             &sock,
             &ccsd_args(
                 &store.0,
+                &seal,
                 &["--create-store".into(), "--admin".into(), me().to_string()],
             ),
         );
@@ -575,7 +618,7 @@ impl Host {
             "--rotation-provider".to_string(),
             PROV.to_string(),
         ];
-        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
+        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &seal, &extra));
         let mut h = Host {
             n,
             old_pw,
@@ -584,6 +627,7 @@ impl Host {
             store,
             endpoint_dir,
             ccsd,
+            _seal: seal,
             broker: None,
             seen_text: Mutex::new(Vec::new()),
             platform: None,

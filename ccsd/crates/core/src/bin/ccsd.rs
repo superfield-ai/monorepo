@@ -4,7 +4,7 @@
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--profile development|hardened] [--service-uid UID]
 //!      [--store DIR (--store-id HEX32 | --create-store)
-//!       (--seal-service SOCKET ... | --dev-software-seal [--kek-dir DIR])
+//!       --seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
 //!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
 //!       [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...]
@@ -13,6 +13,9 @@
 //!       [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]]
 //!       [--mcp-peer UID ...]]
 //!      [--typed-sign FILE]
+//! ccsd --socket PATH --allow-uid UID ... --store DIR --store-id HEX32
+//!      --migrate-from-software-kek KEKDIR [--seal-service-uid UID]
+//!      [--seal-service-key HEX64] [--admin UID ...] [--responder UID ...]
 //! ```
 //!
 //! `--typed-sign FILE` is the typed signing policy and its ledger path (ADR
@@ -25,7 +28,7 @@
 //! naming every control that fails (ADR 0030). It never falls back to development.
 //! On macOS the daemon runs the development convenience mode only: it prints a
 //! banner saying so, uses `LOCAL_PEERCRED` through `ccsd-peercred` and the
-//! software-sealed development vault, and refuses `--pg-workload`,
+//! operator seal service, and refuses `--pg-workload`,
 //! `--proxy-workload`, `--monitor` and `--fastenv` by name
 //! (`ccsd_core::platform`). That mode is built and tested on Linux with a fake
 //! host and has not been run on a Mac.
@@ -55,20 +58,32 @@
 //!   key. A backup is refused while the last commit is unpublished.
 //! * `--seal-service SOCKET` keeps the KEK in the separate `ccsd-seal-service`
 //!   process (ADR 0022, profile `operator-seal-local`, not hardened). Core then
-//!   holds no KEK and never falls back to a local key. Restore and migration
-//!   import are refused under it.
-//! * `--dev-software-seal` keeps the software-sealed development KEK beside
-//!   the store (ADR 0005), for a development host whose store is thrown away,
-//!   such as `melt dev`. A start with `--store` names `--seal-service` or this
-//!   flag, never neither: there is no implicit seal, and the refusal writes
-//!   nothing. It is refused with `--seal-service` and under
-//!   `--profile hardened`. It is the interim exception that
-//!   `ccsd-software-seal-retired` removes. Every store start prints one line
-//!   naming the seal in use: `seal: software-sealed-development
-//!   (--dev-software-seal)` or `seal: operator-seal-local`.
-//! * `--kek-dir DIR` holds the software-sealed development KEK (ADR 0005), and
-//!   needs `--dev-software-seal`. The default is `DIR/kek`. `VaultInit`
-//!   creates the KEK there.
+//!   holds no KEK and never falls back to a local key. A start with `--store`
+//!   needs it: the software seal is retired from every supported path (feature
+//!   `ccsd-software-seal-retired`, ADR 0005). A start without it exits 2 before
+//!   it touches the store, naming `--seal-service` and ADR 0022, and writes no
+//!   KEK, vault or journal. `--dev-software-seal` and `--kek-dir` are unknown
+//!   flags. Restore and migration import work under it (ADR 0029, ADR 0022
+//!   item 7). Every store start prints one line naming the seal in use:
+//!   `seal: operator-seal-local`.
+//! * `--migrate-from-software-kek KEKDIR` is the one way out of a store still
+//!   sealed by a software KEK (ADR 0005, ADR 0026). It opens the store with
+//!   `--store-id` and the KEK in KEKDIR, normally `DIR/kek`, and the store
+//!   then serves only `Ping`, `ConfirmReconcile`, `ccsd-ctl seal migrate
+//!   SOCKET` to a seal service and `ccsd-ctl seal erase-retired`. Every other
+//!   message, a release included, is refused `Vault(MigrateOnly)`. After the
+//!   erase the operator restarts the store with `--seal-service`. A start with
+//!   no KEK in KEKDIR refuses, so the way out is one way. It is refused with
+//!   `--seal-service`, `--create-store`, `--profile hardened`,
+//!   `--pg-workload`, `--proxy-workload`, `--monitor`, `--fastenv`,
+//!   `--rotation-schedule`, `--audit-shipper`, `--checkpoint-socket` and
+//!   `--fencing-config`. `--seal-service-uid` and `--seal-service-key` pin
+//!   the migration's target service. The start line reads
+//!   `seal: software-sealed-development (--migrate-from-software-kek: ...)`.
+//! * `--test-software-seal` exists only in a build with the test-only feature
+//!   `test-software-seal`: the software KEK in `DIR/kek`, for ccsd's own tests
+//!   whose subject is the software seal or that predate the seal service. No
+//!   default or release build has it.
 //! * `--admin UID` may apply policy, initialize the vault and store secrets.
 //! * `--responder UID` may deny and confirm reconciliation (ADR 0010).
 //! * `--mcp-peer UID` is the UID of the optional MCP interface process

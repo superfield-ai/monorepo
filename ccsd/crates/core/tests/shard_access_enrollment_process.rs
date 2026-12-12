@@ -24,6 +24,11 @@
 //! No secret value may appear in a refusal, a log, a journal or any file but
 //! the sealed vault: every test ends in `no_secret_leaked`.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -187,7 +192,7 @@ impl Ccsd {
             .arg(s.store);
         match s.seal_socket {
             Some(sock) => cmd.arg("--seal-service").arg(sock),
-            None => cmd.arg("--dev-software-seal"),
+            None => cmd.arg("--test-software-seal"),
         };
         match s.store_id {
             None => cmd.arg("--create-store"),
@@ -1015,6 +1020,7 @@ mod tokens {
     //! MAC covered bundle header (ADR 0019). An expired token is refused by
     //! name and leaves the target empty.
     use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
 
     use ccsd_core::runtime::TargetSession;
     use ccsd_core::runtime::{Config, Refusal, Runtime};
@@ -1075,6 +1081,72 @@ mod tokens {
             }
         }
         (r, seen)
+    }
+
+    /// A migration import into a target under the operator seal service (ADR
+    /// 0022 item 7, feature `ccsd-software-seal-retired`): the target's
+    /// instance is registered for the store at the new incarnation, so the
+    /// target keeps no KEK. The source erases, the target activates, and the
+    /// real daemon opens the imported store under the service.
+    pub fn into_seal_service() {
+        let src = super::private_dir("svc-src");
+        let rt = Runtime::bootstrap(cfg(src.path())).unwrap();
+        rt.init_vault(ADMIN).unwrap();
+        rt.import_secret(
+            ADMIN,
+            5,
+            "/app/k",
+            1,
+            "p",
+            Zeroizing::new(super::PW_A.to_vec()),
+        )
+        .unwrap();
+        let begin = rt.migrate_begin(ADMIN).unwrap();
+        let session = TargetSession::new().unwrap();
+        let bundle = rt.migrate_export(ADMIN, session.public()).unwrap();
+
+        let h = super::private_dir("svc-t");
+        let seal_sock = h.path().join("seal.sock");
+        let _svc = super::Service::start(
+            &h.path().join("seal"),
+            &seal_sock,
+            &h.path().join("seal.log"),
+        );
+        let target = h.path().join("store");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = cfg(&target);
+        c.seal_service = Some(seal_sock.clone());
+        let (t, report) = Runtime::migrate_receive(c, ADMIN, &bundle, session, &begin)
+            .expect("the import under the seal service");
+        assert_eq!(report.entries_verified, 1);
+        assert_eq!(report.new_incarnation, 2);
+        let kek_files: Vec<_> = super::files(&target)
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains("kek"))
+            .collect();
+        assert!(
+            kek_files.is_empty(),
+            "KEK files under the target: {kek_files:?}"
+        );
+        assert!(!target.join("kek").exists(), "a kek dir under the target");
+        assert!(target
+            .join(ccsd_core::operator_seal::INSTANCE_FILE)
+            .exists());
+
+        let erased = rt.migrate_erase(ADMIN, &report.activation_receipt).unwrap();
+        t.migrate_activate(ADMIN, &erased).unwrap();
+        drop(t);
+        let c = super::clone_start(&super::Start {
+            socket: &h.path().join("core.sock"),
+            store: &target,
+            seal_socket: Some(&seal_sock),
+            store_id: Some(STORE),
+            extra: Vec::new(),
+        })
+        .expect("the imported store serves under the seal service");
+        drop(c);
+        assert!(!target.join("kek").exists(), "a kek dir under the target");
     }
 
     pub fn run() {
@@ -1141,6 +1213,12 @@ mod tokens {
             VaultFault::Tampered
         );
     }
+}
+
+#[test]
+fn d04_a_migration_import_into_a_seal_service_target_keeps_no_kek() {
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
+    tokens::into_seal_service();
 }
 
 #[test]

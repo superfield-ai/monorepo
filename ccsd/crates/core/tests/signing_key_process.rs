@@ -9,6 +9,11 @@
 //! - `delete_erases_the_key_for_good`
 //! - `a_start_with_an_unopenable_key_names_it`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::io::Write;
@@ -108,7 +113,7 @@ impl Site {
             .args(["--admin", &self.admin.to_string()])
             .args(["--allow-uid", &self.admin.to_string()])
             .args(["--responder", &me().to_string()])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(self.store())
             .arg("--typed-sign")
             .arg(self.path("policy.json"));

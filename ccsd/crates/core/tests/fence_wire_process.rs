@@ -30,6 +30,11 @@
 //! provider and gateway interfaces, a connection or an audit record carrying
 //! an incarnation over the wire (no wire message carries one).
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -180,7 +185,7 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(store)
             .arg("--store-id")
             .arg(hex(&id))
@@ -687,7 +692,7 @@ fn infrastructure_evidence_activates_a_restored_store() {
             "--responder",
             &me().to_string(),
         ])
-        .args(["--dev-software-seal", "--store"])
+        .args(["--test-software-seal", "--store"])
         .arg(&b_dir)
         .arg("--store-id")
         .arg(hex(&store))

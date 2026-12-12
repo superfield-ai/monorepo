@@ -17,7 +17,7 @@ Only a ciphertext backup and a restore drill exist. Restore needs the old KEK an
 ### Terms
 
 * **Source** is the store that holds the shard. **Target** is the store that will. They have the same store ID. The target's store incarnation is the source's plus one (ADR 0010).
-* **Enrollment** is the target's one act before a migration: it creates its own KEK (`SoftwareSeal::create`) and a one-time X25519 key pair (`TargetSession`). The operator carries the public key to the source. The source journals its SHA-256, so the operator can compare it with the target's. The KEK never leaves the target host.
+* **Enrollment** is the target's one act before a migration: it creates its own KEK (`SoftwareSeal::create`) and a one-time X25519 key pair (`TargetSession`). Since 12 December 2026 (`ccsd-software-seal-retired`, ADR 0022 item 7) a target under `--seal-service` creates no KEK: `migrate_receive` registers a new service instance for the store at the import's incarnation after the bundle verifies. The operator carries the public key to the source. The source journals its SHA-256, so the operator can compare it with the target's. The KEK never leaves the target host.
 * **Authoritative** names the one store that may hold the secrets as the live copy: the source until its `ERASED` record exists, the target after. At most one store serves at any instant. At some instants none does.
 
 ### Steps and durable records

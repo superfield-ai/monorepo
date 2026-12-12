@@ -716,7 +716,7 @@ fn refused_a_host_with_no_delegated_cgroup() {
 fn stub_ccsd_programs(dir: &Path) -> PathBuf {
     let bins = dir.join("bins");
     std::fs::create_dir(&bins).unwrap();
-    for name in ["ccsd", "ccsd-ctl", "ccsd-pg-broker"] {
+    for name in ["ccsd", "ccsd-ctl", "ccsd-pg-broker", "ccsd-seal-service"] {
         std::fs::write(bins.join(name), "").unwrap();
         std::fs::set_permissions(bins.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }

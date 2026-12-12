@@ -28,6 +28,11 @@
 //! (ADR 0014 section 3). The invariant every test checks is that the
 //! credential core would issue now logs in to Postgres directly.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeMap;
@@ -586,7 +591,7 @@ fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
     let mut a = vec![
         "--allow-uid".to_string(),
         me().to_string(),
-        "--dev-software-seal".to_string(),
+        "--test-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];

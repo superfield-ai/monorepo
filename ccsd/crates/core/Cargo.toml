@@ -306,10 +306,18 @@ test-defeat-seal-erase-quorum = []
 # default build has it.
 test-defeat-seal-fallback = []
 # Test-only. `CCSD_TEST_DEFEAT_SEAL_CHOICE` restores the implicit software
-# seal of a `ccsd` start that names neither `--seal-service` nor
-# `--dev-software-seal`, for the defeat run of `tests/seal_choice_process.rs`
-# (feature `ccsd-software-seal-refuses-non-dev-host`). No default build has it.
+# seal of a `ccsd` start that names no `--seal-service`, for the defeat run of
+# `tests/software_seal_retired_process.rs` (feature
+# `ccsd-software-seal-retired`). No default build has it.
 test-defeat-seal-choice = []
+# Test-only. Adds the `ccsd` flag `--test-software-seal`: a store start keeps
+# the software KEK beside the store, in `DIR/kek` (ADR 0005). The software seal
+# is retired from every supported path (feature `ccsd-software-seal-retired`):
+# only tests whose subject is the software seal, or that predate the seal
+# service and run here, turn it on, through this crate's own dev-dependency on
+# itself. No default build and no release build has it
+# (`tests/software_seal_retired_process.rs` checks both).
+test-software-seal = []
 # Test-only. Builds the `ccsd-idgw-fixture` binary, the fixture admission server
 # for `tests/identity_gateway_process.rs`. No default build has it.
 test-fixture-identity-gateway = []
@@ -347,7 +355,7 @@ test-journal-group-hooks = []
 test-startup-pause = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-restore-incarnation", "test-install-config-owner", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-seal-choice", "test-defeat-skip-install-check", "test-defeat-hardened-custody", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
+ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-restore-incarnation", "test-install-config-owner", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-seal-choice", "test-software-seal", "test-defeat-skip-install-check", "test-defeat-hardened-custody", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency

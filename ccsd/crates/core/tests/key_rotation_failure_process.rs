@@ -61,6 +61,11 @@
 //! window between the registration of a new host identity and the revoke of
 //! the old one outside the fencing path.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -368,7 +373,7 @@ impl Node {
             .arg(&self.store);
         match &self.seal {
             Some(s) => cmd.arg("--seal-service").arg(s),
-            None => cmd.arg("--dev-software-seal"),
+            None => cmd.arg("--test-software-seal"),
         };
         if create {
             cmd.arg("--create-store");

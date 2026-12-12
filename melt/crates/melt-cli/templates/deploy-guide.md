@@ -284,6 +284,8 @@ A host set up before this guide used the remote seal started `ccsd` with no `--s
    ccsd-ctl --socket "$sock" seal erase-retired
    ```
 
+Do this move before you install a `ccsd` that no longer has the software seal (ccsd feature `ccsd-software-seal-retired`). Such a `ccsd` refuses the old command line, because a start with `--store` needs `--seal-service`. If it is already installed, step 2 and step 4 run against a one-way start instead of the old `ccsd`: `--socket`, `--allow-uid`, `--admin`, `--responder`, `--store` and `--store-id` from the old command line, the remote seal's `--seal-service-uid` and `--seal-service-key`, and `--migrate-from-software-kek /var/lib/ccsd/__NAME__/store/kek`. It refuses the old line's broker, proxy, monitor, fastenv, schedule, shipper, checkpoint and fencing flags. That start serves only `seal migrate` and `seal erase-retired`, and refuses every other call by name. Run step 2 against it, then step 4, then stop it and do step 3. Once the old key is erased, that start refuses to run again.
+
 Under a `team` policy, a plain `seal migrate` and a plain `seal erase-retired` are refused `QuorumRequired`. For each, write the request with `ccsd-ctl --socket "$sock" seal request migrate /var/lib/ccsd/__NAME__/seal.sock --out-dir DIR`, or `seal request erase-retired --out-dir DIR`. The roster's approvers read it with `ccsd-approver show` and sign it with `ccsd-approver sign`. `ccsd-approver bundle` joins the signatures into one file. Then run the step with `--bundle FILE` added (ccsd ADR 0029).
 
 ## A dev deployment

@@ -10,6 +10,11 @@
 //! - `a_stop_while_a_new_store_starts_leaves_a_store_that_needs_no_reconcile`
 //! - `defeat_run_a_handler_installed_after_the_bind_lets_a_startup_stop_kill_ccsd`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::os::unix::fs::PermissionsExt;
@@ -63,7 +68,7 @@ impl Site {
         c.arg("--socket")
             .arg(self.path("s"))
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(self.path("store"));
         match store_id {
             Some(id) => c.args(["--store-id", id]),

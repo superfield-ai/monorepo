@@ -29,6 +29,11 @@
 //!   `--pg-broker` and no adapter ends in `NoAdapter` with nothing upstream.
 //! - `a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name`.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -265,7 +270,7 @@ fn deploy(
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
-        "--dev-software-seal".into(),
+        "--test-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -695,7 +700,7 @@ fn a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name()
             .args(["--socket", &socket.display().to_string()])
             .args(["--allow-uid", &uid, "--allow-uid", &other.to_string()])
             .args([
-                "--dev-software-seal",
+                "--test-software-seal",
                 "--store",
                 &store.path().display().to_string(),
                 "--create-store",

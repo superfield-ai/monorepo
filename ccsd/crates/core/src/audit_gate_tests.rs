@@ -98,6 +98,9 @@ const EXEMPT: &[(&str, &str)] = &[
     ("admit_incarnation", "admin"),
     ("is_mcp_peer", "view"),
     ("mcp_admit", "delegate"),
+    // Refuses what a `--migrate-from-software-kek` store does not serve: it
+    // only narrows authority, and releases no secret.
+    ("migrate_only_admit", "defense"),
     ("migration_standing", "view"),
     ("migrate_begin", "admin"),
     ("migrate_begin_receipt", "admin"),
