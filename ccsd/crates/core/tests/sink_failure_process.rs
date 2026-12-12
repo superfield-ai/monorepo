@@ -36,6 +36,11 @@
 //! Not proven: two UIDs, two hosts, a real object-lock store, a hardware seal,
 //! a real sink-full condition (modelled as no receipt), load.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -102,7 +107,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
         sock.display().to_string(),
         "--allow-uid".into(),
         uid.clone(),
-        "--dev-software-seal".into(),
+        "--test-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),

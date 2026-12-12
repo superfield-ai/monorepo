@@ -159,18 +159,16 @@ pub fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
     Proc::spawn(cmd, "listening on")
 }
 
-pub fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
+/// Core's flags for the store under `store`, sealed by `seal`: no software seal is left (feature
+/// `ccsd-software-seal-retired`, ccsd ADR 0022), so every store start names `--seal-service`.
+pub fn ccsd_args(store: &Path, seal: &SealService, extra: &[String]) -> Vec<String> {
     let mut a = vec![
         "--allow-uid".to_string(),
         me().to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];
-    // A store with no seal service is the software-sealed development host
-    // (feature `ccsd-software-seal-refuses-non-dev-host`, ccsd ADR 0005).
-    if !extra.iter().any(|x| x == "--seal-service") {
-        a.push("--dev-software-seal".to_string());
-    }
+    a.extend(seal.ccsd_flags());
     a.extend(extra.iter().cloned());
     a
 }
@@ -238,7 +236,7 @@ impl SealService {
 }
 
 /// [`start_ccsd`] on the operator seal: the seal service starts first, in `seal_dir`, and core opens `store` with
-/// [`ccsd_args`], `extra` and the service's flags, so it gets no `--dev-software-seal`.
+/// [`ccsd_args`] and `extra`, with the service's flags.
 #[allow(dead_code)]
 pub fn start_ccsd_sealed(
     sock: &Path,
@@ -247,9 +245,7 @@ pub fn start_ccsd_sealed(
     seal_dir: &Path,
 ) -> (Proc, SealService) {
     let seal = SealService::start(seal_dir);
-    let mut all = extra.to_vec();
-    all.extend(seal.ccsd_flags());
-    (start_ccsd(sock, &ccsd_args(store, &all)), seal)
+    (start_ccsd(sock, &ccsd_args(store, &seal, extra)), seal)
 }
 
 /// Every path under `dir` that is a software KEK: a `kek` directory, a file whose name starts with `software.kek`, or

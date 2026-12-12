@@ -46,7 +46,8 @@ use crate::journal::{
     MIGRATION_ABORTED, MIGRATION_ACTIVATED, MIGRATION_BEGUN, MIGRATION_ERASED, MIGRATION_EXPORTED,
     MIGRATION_RECEIVED, VAULT_RESTORE,
 };
-use crate::seal::{SoftwareSeal, KEK_FILE};
+use crate::operator_seal::{self, OperatorSeal};
+use crate::seal::{DynSeal, SoftwareSeal, KEK_FILE};
 use crate::vault::{self, MigrationHeader, VAULT_FILE, VAULT_NEW_FILE};
 
 /// The transport MAC key of one migration, kept in the store's directory
@@ -694,9 +695,13 @@ impl Runtime {
         Ok(())
     }
 
-    /// Target, step 3. `cfg` names an empty directory and the target's own KEK
-    /// in `cfg.kek_dir`. The store keeps the source's store ID and starts as
-    /// incarnation + 1. It serves nothing until `migrate_activate`.
+    /// Target, step 3. `cfg` names an empty directory and the target's own
+    /// seal: under `cfg.seal_service` a new service instance registered for
+    /// the store at incarnation + 1 (ADR 0022 item 7, feature
+    /// `ccsd-software-seal-retired`), so the target keeps no KEK. Otherwise
+    /// the target's own software KEK in `cfg.kek_dir`. The store keeps the
+    /// source's store ID and starts as incarnation + 1. It serves nothing until
+    /// `migrate_activate`.
     pub fn migrate_receive(
         cfg: Config,
         uid: u32,
@@ -713,16 +718,15 @@ impl Runtime {
             cfg.dir.join(VAULT_FILE),
             cfg.dir.join(VAULT_NEW_FILE),
             cfg.dir.join(KEY_FILE),
+            cfg.dir.join(operator_seal::INSTANCE_FILE),
         ];
         if occupied.iter().any(|p| p.exists()) {
             return Err(vf(VaultFault::TargetNotEmpty));
         }
-        // The destination keeps its own software KEK. The operator seal
-        // service is not wired to a migration import yet (ADR 0022).
-        if cfg.seal_service.is_some() {
-            return Err(vf(VaultFault::Unsupported));
-        }
-        let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+        let software = match cfg.seal_service {
+            None => Some(SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?),
+            Some(_) => None,
+        };
         if bundle.len() < 12 + TAG_LEN || &bundle[..8] != BUNDLE_MAGIC {
             return Err(vf(VaultFault::Corrupt));
         }
@@ -763,8 +767,32 @@ impl Runtime {
         ) {
             return Err(vf(VaultFault::Tampered));
         }
+        // The bundle verified. Under the service the target's instance is
+        // registered only now, for the incarnation the import gives the store,
+        // as a restore's is (ADR 0029). The instance file is removed again if
+        // the service refuses, so the target directory stays empty.
+        let seal: DynSeal = match (software, &cfg.seal_service) {
+            (Some(s), _) => Box::new(s),
+            (None, Some(sock)) => {
+                let inc = header
+                    .source_incarnation
+                    .checked_add(1)
+                    .ok_or(vf(VaultFault::Corrupt))?;
+                let registered = operator_seal::load_instance(&cfg.dir, true)
+                    .and_then(|id| OperatorSeal::connect_peer(sock, id, &cfg.seal_peer))
+                    .and_then(|s| s.register(cfg.store_id, inc).map(|_| s));
+                match registered {
+                    Ok(s) => Box::new(s),
+                    Err(e) => {
+                        let _ = fs::remove_file(cfg.dir.join(operator_seal::INSTANCE_FILE));
+                        return Err(vf(VaultFault::Seal(e)));
+                    }
+                }
+            }
+            (None, None) => return Err(vf(VaultFault::NotInitialized)),
+        };
         let (vault, header, verified) =
-            Vault::import_migration(body, &keys.aead, &seal).map_err(vf)?;
+            Vault::import_migration(body, &keys.aead, seal.as_ref()).map_err(vf)?;
         let digest = vault.content_digest();
         let new_inc = vault.incarnation;
         let counter = vault.counter;
@@ -787,7 +815,7 @@ impl Runtime {
             )?;
             g.migration = MigState::Incoming(header.id);
             g.crash_at("receive_after_received")?;
-            g.seal = Some(Box::new(seal));
+            g.seal = Some(seal);
             g.commit_vault(
                 vault,
                 VAULT_RESTORE,

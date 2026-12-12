@@ -125,6 +125,11 @@ pub enum VaultFault {
     /// A seal migration left old key material that has not been erased yet
     /// (ADR 0026). Erase it after the restore drill before the next one.
     SealRetirePending,
+    /// The store was opened by `ccsd --migrate-from-software-kek`: it serves
+    /// only `seal migrate` to a seal service and `seal erase-retired`. Restart
+    /// it with `--seal-service` once the KEK is erased (feature
+    /// `ccsd-software-seal-retired`).
+    MigrateOnly,
     /// There is no retired seal material to erase.
     NothingToRetire,
     /// A migration or rotation of a vault that the operator seal service

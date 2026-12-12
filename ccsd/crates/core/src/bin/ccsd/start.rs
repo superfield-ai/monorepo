@@ -104,8 +104,19 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
         }
     };
     let mut cfg = RuntimeConfig::new(&s.dir, store_id);
-    if let Some(k) = s.kek_dir {
+    if s.seal == SealChoice::MigrateFromSoftwareKek {
+        let k = s.kek_dir.clone().expect("parse names the KEK directory");
+        // The way out is one way: once the software KEK is erased, the store
+        // opens under --seal-service only.
+        if !ccsd_core::seal::SoftwareSeal::exists(&k) {
+            return Err(format!(
+                "--migrate-from-software-kek: {} holds no software KEK: it was erased or never \
+                 made. Start the store with --seal-service",
+                k.display()
+            ));
+        }
         cfg.kek_dir = k;
+        cfg.migrate_only = true;
     }
     cfg.seal_service = s.seal_service;
     cfg.seal_peer = s.seal_peer;

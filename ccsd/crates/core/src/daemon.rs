@@ -496,7 +496,10 @@ async fn serve_connection(
         // The optional MCP interface's UID is answered three messages only,
         // each audited (ADR 0016). Any other UID passes through.
         if let Some(rt) = runtime.as_ref() {
-            let admitted = match rt.mcp_admit(peer.uid, &frame.message) {
+            let admitted = match rt
+                .migrate_only_admit(&frame.message)
+                .and_then(|()| rt.mcp_admit(peer.uid, &frame.message))
+            {
                 // A workload key call writes no record and never reaches the
                 // runtime. It is refused under a journal fault too (ADR 0010).
                 Ok(())

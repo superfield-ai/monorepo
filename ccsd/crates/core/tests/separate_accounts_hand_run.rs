@@ -27,6 +27,11 @@
 //! - `defeat_run_separate_accounts_with_the_workload_on_the_administrators_uid`: the same requests from a workload
 //!   that is CCSD's administrator, as in the one-account model, succeed, and it reads every key file.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -201,7 +206,7 @@ impl Host {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket")
             .arg(&socket)
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(store.join("s"))
             .arg("--create-store")
             .args(["--admin", &admin_uid.to_string()])

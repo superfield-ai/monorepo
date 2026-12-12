@@ -22,6 +22,11 @@
 //!   the same kill with `CCSD_TEST_JOURNAL_ACK_FIRST` finds answered
 //!   operations that the cut journal does not hold.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -90,7 +95,7 @@ impl Ccsd {
             .arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(store)
             .args(how)
             .env_clear()

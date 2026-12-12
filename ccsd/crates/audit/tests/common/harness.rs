@@ -46,20 +46,66 @@ pub fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T
 
 /// `target/<profile>/ccsd`, building it if this test run did not.
 fn ccsd_bin() -> PathBuf {
+    core_bin("ccsd")
+}
+
+/// `target/<profile>/<name>` of a `ccsd-core` binary, building it if this test run did not.
+fn core_bin(name: &str) -> PathBuf {
     let me = std::env::current_exe().unwrap();
     let dir = me.parent().unwrap().parent().unwrap();
-    let p = dir.join("ccsd");
+    let p = dir.join(name);
     if !p.is_file() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut b = Command::new(cargo);
-        b.args(["build", "--offline", "-p", "ccsd-core", "--bin", "ccsd"]);
+        b.args(["build", "--offline", "-p", "ccsd-core", "--bin", name]);
         if dir.file_name().is_some_and(|n| n == "release") {
             b.arg("--release");
         }
-        assert!(b.status().unwrap().success(), "cannot build ccsd");
+        assert!(b.status().unwrap().success(), "cannot build {name}");
     }
-    assert!(p.is_file(), "no ccsd at {}", p.display());
+    assert!(p.is_file(), "no {name} at {}", p.display());
     p
+}
+
+/// Starts `ccsd-seal-service` with its KEK in `root/seal` and its socket at `root/seal.sock`, and returns it with the
+/// flags that make `ccsd` keep no KEK and ask it: no software seal is left (feature `ccsd-software-seal-retired`,
+/// ccsd ADR 0022).
+fn seal_service(root: &Path) -> (Proc, Vec<String>) {
+    let socket = root.join("seal.sock");
+    let mut child = Command::new(core_bin("ccsd-seal-service"))
+        .arg("--dir")
+        .arg(root.join("seal"))
+        .arg("--socket")
+        .arg(&socket)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start ccsd-seal-service");
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let (mut key, mut line) = (None, String::new());
+    while err.read_line(&mut line).unwrap_or(0) > 0 {
+        if let Some(k) = line.strip_prefix("ccsd-seal-service: public key ") {
+            key = Some(k.trim().to_owned());
+        }
+        if line.contains("listening on") {
+            break;
+        }
+        line.clear();
+    }
+    let key = key.unwrap_or_else(|| panic!("ccsd-seal-service printed no public key: {line}"));
+    // Keep its stderr open, so a later line never meets a closed pipe.
+    std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+    let flags = vec![
+        "--seal-service".into(),
+        socket.display().to_string(),
+        "--seal-service-uid".into(),
+        me().to_string(),
+        "--seal-service-key".into(),
+        key,
+    ];
+    (Proc(child), flags)
 }
 
 pub struct Proc(Child);
@@ -93,6 +139,8 @@ pub struct Stack {
     pub sink: Option<Proc>,
     pub verifier: Proc,
     pub ccsd: Child,
+    /// The seal service that holds the store's KEK, kept across core's restarts.
+    pub seal: Proc,
     pub sock: PathBuf,
     pub journal: PathBuf,
     pub log: Arc<Mutex<String>>,
@@ -178,12 +226,12 @@ pub fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
     )
     .unwrap();
     let uid = me().to_string();
+    let (seal, seal_flags) = seal_service(&root);
     let mut args: Vec<String> = vec![
         "--socket".into(),
         sock.display().to_string(),
         "--allow-uid".into(),
         uid.clone(),
-        "--dev-software-seal".into(),
         "--store".into(),
         store.display().to_string(),
         "--admin".into(),
@@ -193,6 +241,7 @@ pub fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         "--audit-shipper-bin".into(),
         prog.display().to_string(),
     ];
+    args.extend(seal_flags);
     if trusted_issuer {
         let issuer = ReceiptIssuer::from_seed(&SEED, KEY_ID).unwrap();
         args.push("--receipt-issuer-key".into());
@@ -208,6 +257,7 @@ pub fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         sink,
         verifier,
         ccsd,
+        seal,
         sock,
         journal: store.join("journal.log"),
         log,

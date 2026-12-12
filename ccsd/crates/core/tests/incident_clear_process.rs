@@ -9,6 +9,11 @@
 //! No monitor process runs, so no source is healthy: the test observes the
 //! freeze through the frozen-sources read, never through a grant.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,7 +130,7 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(store)
             .arg("--store-id")
             .arg(hex(&STORE));

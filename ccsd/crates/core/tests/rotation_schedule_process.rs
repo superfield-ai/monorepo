@@ -23,6 +23,11 @@
 //! - `an_unsupported_schedule_is_refused_shown_by_ctl_and_audited_once`
 //! - `the_daemon_refuses_a_bad_schedule_flag_at_start_naming_it`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeMap;
@@ -295,7 +300,7 @@ impl World {
             let mut a = vec![
                 "--allow-uid".to_string(),
                 me().to_string(),
-                "--dev-software-seal".to_string(),
+                "--test-software-seal".to_string(),
                 "--store".to_string(),
                 store.path().join("s").display().to_string(),
             ];
@@ -560,7 +565,7 @@ fn the_daemon_refuses_a_bad_schedule_flag_at_start_naming_it() {
         cmd.arg("--socket")
             .arg(dir.path().join("x.sock"))
             .args(["--allow-uid", &me().to_string()])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(dir.path().join("st"))
             .arg("--create-store")
             .args(["--admin", &me().to_string()])

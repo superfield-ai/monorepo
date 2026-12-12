@@ -126,6 +126,7 @@ fn hardened_aborts_by_name_when_core_dumps_are_enabled() {
 
 #[test]
 fn hardened_with_no_service_uid_or_no_store_aborts_and_never_runs_as_development() {
+    // software-seal-scan: expects a refusal
     let (t, store, sock) = dirs(0o700);
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .args([

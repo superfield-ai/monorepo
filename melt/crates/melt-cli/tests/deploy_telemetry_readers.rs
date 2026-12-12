@@ -35,7 +35,9 @@ use melt_telemetry::store::Store;
 use serde_json::{json, Value};
 use support::*;
 use support_ccsd::{me, Dir};
-use support_ccsd_proc::{ccsd_args, ccsd_bin, ctl_cmd, hex, start_ccsd, text, unhex16, Proc};
+use support_ccsd_proc::{
+    ccsd_args, ccsd_bin, ctl_cmd, hex, start_ccsd, text, unhex16, Proc, SealService,
+};
 
 const ADMIN_PATH: &str = "/melt/db/postgres";
 const READER_PATH: &str = "/melt/db/telemetry_ro";
@@ -83,6 +85,8 @@ struct Host {
     ro_ep: Dir,
     adm_ep: Dir,
     _ccsd: Proc,
+    /// The seal service that holds the store's KEK.
+    _seal: SealService,
     /// The operator's `ccsd-ctl session keep` command, whose child is the administrator's broker.
     _adm_broker: Proc,
     /// Last, so Postgres stops after everything that reaches it.
@@ -121,10 +125,13 @@ impl Host {
         );
         let upstream = format!("{}:{}", pg.host, pg.port);
         let sock = sock_dir.0.join("core.sock");
+        // No software seal is left: the store's KEK lives in a seal service (feature `ccsd-software-seal-retired`).
+        let seal = SealService::start(&store.0);
         let mut first = start_ccsd(
             &sock,
             &ccsd_args(
                 &store.0,
+                &seal,
                 &["--create-store".into(), "--admin".into(), me().to_string()],
             ),
         );
@@ -174,7 +181,7 @@ impl Host {
             "--responder".to_string(),
             me().to_string(),
         ];
-        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
+        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &seal, &extra));
 
         // The administrator's own broker on the database, under `ccsd-ctl session keep`.
         let mut cmd = Command::new(ccsd_bin("ccsd-ctl"));
@@ -203,6 +210,7 @@ impl Host {
             ro_ep,
             adm_ep,
             _ccsd: ccsd,
+            _seal: seal,
             _adm_broker: adm_broker,
             pg,
         }

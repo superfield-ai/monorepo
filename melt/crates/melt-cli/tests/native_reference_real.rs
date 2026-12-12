@@ -740,6 +740,8 @@ struct Run {
     scheduler: Option<Proc>,
     admin_broker: Option<Proc>,
     ccsd: Option<Proc>,
+    /// The seal service that holds ccsd's KEK (feature `ccsd-software-seal-retired`), dropped after ccsd.
+    seal: Option<Proc>,
     serve: Vec<Proc>,
     cfg: Option<Value>,
     registry: Option<Proc>,
@@ -767,6 +769,7 @@ impl Drop for Run {
         self.scheduler.take();
         self.admin_broker.take();
         self.ccsd.take();
+        self.seal.take();
         for c in &mut self.serve {
             c.kill();
         }
@@ -1088,6 +1091,7 @@ fn run_reference(tag: &str, opts: Opts) -> (Run, Result<(), Stopped>) {
         scheduler: None,
         admin_broker: None,
         ccsd: None,
+        seal: None,
         serve: Vec::new(),
         cfg: None,
         registry: None,
@@ -1136,6 +1140,7 @@ fn step_build(run: &mut Run) -> Step {
         ("ccsd-core", "ccsd"),
         ("ccsd-core", "ccsd-ctl"),
         ("ccsd-core", "ccsd-pg-broker"),
+        ("ccsd-core", "ccsd-seal-service"),
     ] {
         workspace_bin(package, bin);
     }
@@ -1360,18 +1365,42 @@ fn step_ccsd(run: &mut Run) -> Step {
     fs::create_dir_all(&store).map_err(|e| e.to_string())?;
     let ctl = ccsd_bin("ccsd-ctl");
     let upstream = format!("127.0.0.1:{}", run.names.pg);
+    // No software seal is left: the store's KEK lives in a seal service (feature `ccsd-software-seal-retired`, ccsd
+    // ADR 0022), started first and kept for the run.
+    let seal_sock = root.join("seal.sock");
+    let mut c = Command::new(ccsd_bin("ccsd-seal-service"));
+    c.env_clear()
+        .arg("--dir")
+        .arg(root.join("seal"))
+        .arg("--socket")
+        .arg(&seal_sock);
+    let seal = Proc::spawn("ccsd-seal-service", c, &root.join("seal.log"));
+    let seal_key = wait_for("the seal service to listen", 60, || {
+        let t = seal.text();
+        t.contains("listening on").then(|| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("ccsd-seal-service: public key "))
+                .map(|k| k.trim().to_owned())
+                .unwrap_or_default()
+        })
+    })?;
+    run.seal = Some(seal);
+    let seal_flags = [
+        "--seal-service".to_string(),
+        seal_sock.display().to_string(),
+        "--seal-service-uid".to_string(),
+        me().to_string(),
+        "--seal-service-key".to_string(),
+        seal_key,
+    ];
     let start = |extra: &[String], log: &str| -> Result<Proc, String> {
         let mut c = Command::new(ccsd_bin("ccsd"));
         c.env_clear()
             .arg("--socket")
             .arg(&sock)
-            .args([
-                "--allow-uid",
-                &me().to_string(),
-                "--dev-software-seal",
-                "--store",
-            ])
+            .args(["--allow-uid", &me().to_string(), "--store"])
             .arg(store.join("s"))
+            .args(&seal_flags)
             .args(extra);
         let p = Proc::spawn("ccsd", c, &root.join(log));
         wait_for("ccsd to listen", 60, || {
@@ -2050,11 +2079,13 @@ fn step_cleanup(run: &mut Run) -> Step {
         .iter()
         .chain(&run.registry)
         .chain(&run.ccsd)
+        .chain(&run.seal)
         .chain(&run.admin_broker)
         .map(|p| p.child.id().to_string())
         .collect();
-    if operator.len() != 5 {
-        return Err(format!("the run holds {} servers, not 5", operator.len()));
+    // Two servers, the registry, ccsd, its seal service and the administrator's `session keep`.
+    if operator.len() != 6 {
+        return Err(format!("the run holds {} servers, not 6", operator.len()));
     }
     // The administrator's broker is the one child of the operator's `session keep` command.
     let keeper = run.admin_broker.as_ref().map_or(0, |p| p.child.id());

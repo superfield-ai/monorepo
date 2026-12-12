@@ -46,18 +46,19 @@ fn path_str(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// Builds `ccsd` and `ccsd-ctl` once per test binary and returns their paths.
-fn binaries() -> &'static (PathBuf, PathBuf) {
-    static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+/// Builds `ccsd`, `ccsd-ctl` and `ccsd-seal-service` once per test binary and returns their paths.
+fn binaries() -> &'static (PathBuf, PathBuf, PathBuf) {
+    static BINS: OnceLock<(PathBuf, PathBuf, PathBuf)> = OnceLock::new();
     BINS.get_or_init(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)
             .args(["build", "-q", "-p", "ccsd-core", "--bin", "ccsd"])
-            .args(["--bin", "ccsd-ctl", "--message-format=json"])
+            .args(["--bin", "ccsd-ctl", "--bin", "ccsd-seal-service"])
+            .arg("--message-format=json")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stderr(Stdio::inherit())
             .output()
-            .expect("run cargo build for ccsd and ccsd-ctl");
+            .expect("run cargo build for ccsd, ccsd-ctl and ccsd-seal-service");
         assert!(out.status.success(), "cargo build -p ccsd-core failed");
         let stdout = String::from_utf8(out.stdout).unwrap();
         let find = |name: &str| {
@@ -70,7 +71,7 @@ fn binaries() -> &'static (PathBuf, PathBuf) {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| panic!("cargo reported no {name} executable"))
         };
-        (find("ccsd"), find("ccsd-ctl"))
+        (find("ccsd"), find("ccsd-ctl"), find("ccsd-seal-service"))
     })
 }
 
@@ -78,13 +79,57 @@ fn binaries() -> &'static (PathBuf, PathBuf) {
 struct Site {
     dir: tempfile::TempDir,
     child: Child,
+    /// The seal service that holds CCSD's KEK (feature `ccsd-software-seal-retired`).
+    seal: Child,
 }
 
 impl Drop for Site {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        for child in [&mut self.child, &mut self.seal] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+/// Starts `ccsd-seal-service` with its KEK in `dir/seal` and its socket at `dir/seal.sock`, and returns it with the
+/// flags that make `ccsd` keep no KEK and ask it: no software seal is left (ccsd ADR 0022).
+fn seal_service(dir: &Path) -> (Child, Vec<String>) {
+    let socket = dir.join("seal.sock");
+    let mut child = Command::new(&binaries().2)
+        .arg("--dir")
+        .arg(dir.join("seal"))
+        .arg("--socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut key = None;
+    let mut line = String::new();
+    while std::io::BufRead::read_line(&mut err, &mut line).unwrap_or(0) > 0 {
+        if let Some(k) = line.strip_prefix("ccsd-seal-service: public key ") {
+            key = Some(k.trim().to_owned());
+        }
+        if line.contains("listening on") {
+            break;
+        }
+        line.clear();
+    }
+    let key = key.unwrap_or_else(|| panic!("ccsd-seal-service printed no public key: {line}"));
+    // Keep its stderr open, so a later line never meets a closed pipe.
+    std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+    let flags = vec![
+        "--seal-service".into(),
+        socket.display().to_string(),
+        "--seal-service-uid".into(),
+        me().to_string(),
+        "--seal-service-key".into(),
+        key,
+    ];
+    (child, flags)
 }
 
 impl Site {
@@ -110,6 +155,7 @@ impl Site {
         .unwrap();
         let socket = at("s");
         let (uid, admin) = (me().to_string(), admin.to_string());
+        let (seal, seal_flags) = seal_service(&at("ccsd"));
         let child = Command::new(&binaries().0)
             .arg("--socket")
             .arg(&socket)
@@ -121,8 +167,9 @@ impl Site {
                 "--admin",
                 &admin,
             ])
-            .args(["--dev-software-seal", "--store"])
+            .arg("--store")
             .arg(at("ccsd/store"))
+            .args(&seal_flags)
             .arg("--create-store")
             .arg("--typed-sign")
             .arg(at("ccsd/policy.json"))
@@ -131,7 +178,7 @@ impl Site {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut site = Site { dir, child };
+        let mut site = Site { dir, child, seal };
         let started = Instant::now();
         while UnixStream::connect(&socket).is_err() {
             if let Some(status) = site.child.try_wait().unwrap() {

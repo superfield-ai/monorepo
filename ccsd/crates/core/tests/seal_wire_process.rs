@@ -21,6 +21,11 @@
 //! - `team_mode_needs_a_quorum_bundle_for_the_retired_seal_erase`
 //! - `defeat_the_erase_runs_without_the_quorum_bundle`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -132,7 +137,7 @@ impl Ccsd {
             .arg(hex(&STORE));
         match seal {
             Some(s) => cmd.arg("--seal-service").arg(s),
-            None => cmd.arg("--dev-software-seal"),
+            None => cmd.arg("--test-software-seal"),
         };
         if defeat {
             cmd.arg("--test-defeat-seal-erase-quorum");
@@ -327,7 +332,7 @@ fn a_store_rotates_migrates_restarts_restores_from_backup_and_serves() {
             "--allow-uid",
             &me().to_string(),
         ])
-        .args(["--dev-software-seal", "--store"])
+        .args(["--test-software-seal", "--store"])
         .arg(&store)
         .arg("--store-id")
         .arg(hex(&STORE))

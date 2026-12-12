@@ -15,6 +15,11 @@
 //! NOT PROVEN (evidence tier: advisory, local): one UID is administrator, session owner, broker, workload and
 //! responder. A crash of core is simulated with SIGKILL. No host is rebooted. No real ssh forward.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -281,7 +286,7 @@ impl Host {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket")
             .arg(self.socket())
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(self.store.path().join("s"))
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
             .args(["--pg-broker", &format!("{uid}={PROVIDER}")])

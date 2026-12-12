@@ -57,6 +57,26 @@ fn erased() -> w::SealResultWire {
     }
 }
 
+/// Whether a store opened by `ccsd --migrate-from-software-kek` answers `m`
+/// (feature `ccsd-software-seal-retired`). It answers `Ping`, the responder's
+/// `ConfirmReconcile`, and the two seal steps of its move: a migration to the
+/// operator seal service and the erase of the retired software KEK, each as a
+/// run or as the request its approvers sign. A KEK rotation is not one of them.
+pub fn migrate_only_admits(m: &p::Message) -> bool {
+    use p::Message as M;
+    let step = |op: u8, target: u8| match op {
+        w::SEAL_OP_MIGRATE => target == w::SEAL_TARGET_OPERATOR,
+        w::SEAL_OP_ERASE_RETIRED => target == 0,
+        _ => false,
+    };
+    match m {
+        M::Ping(_) | M::ConfirmReconcile => true,
+        M::SealRun { run } => step(run.op, run.target),
+        M::SealQuorumRequest { request } => step(request.op, request.target),
+        _ => false,
+    }
+}
+
 /// Serves one seal message for the caller `uid`.
 pub fn serve(rt: &Runtime, uid: u32, m: p::Message) -> Result<p::Message, Refusal> {
     use p::Message as M;

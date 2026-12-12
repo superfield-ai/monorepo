@@ -6,12 +6,15 @@
 //! for one binding therefore never opens under another: a backup restored into
 //! a later store incarnation cannot reuse a wrapped key from an earlier one.
 //!
-//! [`SoftwareSeal`] is the only backend. It is a development profile
-//! ("software-sealed development"). Its key encryption key (KEK) is a file
-//! protected only by file permissions, so a user or root who can read both the
-//! KEK and the vault can open every secret. It says so in its
-//! [`Capabilities`]. Nothing here is a hardened or operator-seal claim, and
-//! there is no fallback to another backend.
+//! [`SoftwareSeal`] is the software backend ("software-sealed development").
+//! Its key encryption key (KEK) is a file protected only by file permissions,
+//! so a user or root who can read both the KEK and the vault can open every
+//! secret. It says so in its [`Capabilities`]. Nothing here is a hardened or
+//! operator-seal claim, and there is no fallback to another backend. The
+//! operator seal service keeps its own KEK in this format, in its own
+//! directory (ADR 0022). As the seal of a `ccsd` store it is retired (feature
+//! `ccsd-software-seal-retired`): `ccsd` opens it only for the one-way exit
+//! `--migrate-from-software-kek`, or in a `test-software-seal` build.
 //!
 //! The AEAD is XChaCha20-Poly1305 from the RustCrypto `chacha20poly1305`
 //! crate with a fresh random 192-bit nonce per blob. Key material lives in
@@ -115,7 +118,8 @@ pub enum SealError {
 }
 
 /// The profile label of the software KEK backend (`SoftwareSeal`). `ccsd`
-/// names it on a `--dev-software-seal` start.
+/// names it on a `--migrate-from-software-kek` or `--test-software-seal`
+/// start.
 pub const SOFTWARE_PROFILE: &str = "software-sealed-development";
 
 /// What a backend is and does not do (ADR 0005: "state whether key bytes

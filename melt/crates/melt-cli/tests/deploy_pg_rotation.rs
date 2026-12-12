@@ -49,7 +49,9 @@ use melt_runtime::testpg::{TestPg, USER};
 use melt_runtime::{testreap, Digest, TIER_CAP};
 use support::*;
 use support_ccsd::{files_holding, me, Dir};
-use support_ccsd_proc::{ccsd_args, ccsd_bin, ctl_cmd, hex, start_ccsd, text, unhex16, Proc};
+use support_ccsd_proc::{
+    ccsd_args, ccsd_bin, ctl_cmd, hex, start_ccsd, text, unhex16, Proc, SealService,
+};
 
 const PATH: &str = "/melt/db/app_rw";
 const ADMIN_PATH: &str = "/melt/db/postgres";
@@ -166,6 +168,8 @@ struct Host {
     adm_ep: Dir,
     ccsd: Option<Proc>,
     ccsd_extra: Vec<String>,
+    /// The seal service that holds the store's KEK, kept across core's restarts.
+    seal: SealService,
     /// Core was killed, so its next start waits for a responder.
     crashed: bool,
     /// The operator's `ccsd-ctl session keep` command, whose child is the administrator's broker.
@@ -255,10 +259,13 @@ impl Host {
         );
         let upstream = format!("{}:{}", pg().host, pg().port);
         let sock = sock_dir.0.join("core.sock");
+        // No software seal is left: the store's KEK lives in a seal service (feature `ccsd-software-seal-retired`).
+        let seal = SealService::start(&store.0);
         let mut first = start_ccsd(
             &sock,
             &ccsd_args(
                 &store.0,
+                &seal,
                 &["--create-store".into(), "--admin".into(), me().to_string()],
             ),
         );
@@ -311,7 +318,7 @@ impl Host {
             "--responder".to_string(),
             me().to_string(),
         ];
-        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
+        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &seal, &extra));
         let ccsd_extra = extra;
         let mut h = Host {
             dir,
@@ -323,6 +330,7 @@ impl Host {
             adm_ep,
             ccsd: Some(ccsd),
             ccsd_extra,
+            seal,
             crashed: false,
             _adm_broker: None,
         };
@@ -351,7 +359,7 @@ impl Host {
     /// Starts core again on the same store and socket.
     fn start_ccsd_again(&mut self) {
         let _ = fs::remove_file(self.socket());
-        let args = ccsd_args(&self.store.0, &self.ccsd_extra);
+        let args = ccsd_args(&self.store.0, &self.seal, &self.ccsd_extra);
         self.ccsd = Some(start_ccsd(&self.socket(), &args));
         if std::mem::take(&mut self.crashed) {
             // The responder confirms the unclean store, so core grants again.
@@ -1810,7 +1818,7 @@ fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
         let mut cmd = Command::new(bin.join("ccsd"));
         cmd.arg("--socket")
             .arg(h.socket())
-            .args(ccsd_args(&h.store.0, &h.ccsd_extra));
+            .args(ccsd_args(&h.store.0, &h.seal, &h.ccsd_extra));
         Proc::spawn(cmd, "listening on")
     };
     h.stop_ccsd();

@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Build `ccsd` once per test binary and return its path. Fails loudly: this test may not skip.
-fn ccsd_bin() -> &'static PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
+/// Build `ccsd` and `ccsd-seal-service` once per test binary and return their paths. Fails loudly: this test may not
+/// skip.
+fn bins() -> &'static (PathBuf, PathBuf) {
+    static BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     BIN.get_or_init(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)
@@ -35,6 +36,8 @@ fn ccsd_bin() -> &'static PathBuf {
                 "ccsd-core",
                 "--bin",
                 "ccsd",
+                "--bin",
+                "ccsd-seal-service",
                 "--message-format=json",
             ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -43,19 +46,69 @@ fn ccsd_bin() -> &'static PathBuf {
             .expect("run cargo build for ccsd");
         assert!(out.status.success(), "cargo build -p ccsd-core failed");
         let stdout = String::from_utf8(out.stdout).unwrap();
-        let path = stdout
-            .lines()
-            .filter_map(|line| line.split("\"executable\":\"").nth(1))
-            .filter_map(|rest| rest.split('"').next())
-            .find(|p| p.ends_with("/ccsd"))
-            .expect("cargo reported no ccsd executable");
-        PathBuf::from(path)
+        let find = |name: &str| {
+            let end = format!("/{name}");
+            stdout
+                .lines()
+                .filter_map(|line| line.split("\"executable\":\"").nth(1))
+                .filter_map(|rest| rest.split('"').next())
+                .find(|p| p.ends_with(&end))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("cargo reported no {name} executable"))
+        };
+        (find("ccsd"), find("ccsd-seal-service"))
     })
+}
+
+fn ccsd_bin() -> &'static PathBuf {
+    &bins().0
+}
+
+/// Starts `ccsd-seal-service` with its KEK in `dir/seal` and its socket at `dir/seal.sock`, and returns it with the
+/// flags that make `ccsd` keep no KEK and ask it: no software seal is left (feature `ccsd-software-seal-retired`).
+fn seal_service(dir: &std::path::Path, uid: u32) -> (Child, Vec<String>) {
+    let socket = dir.join("seal.sock");
+    let mut child = Command::new(&bins().1)
+        .arg("--dir")
+        .arg(dir.join("seal"))
+        .arg("--socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut key = None;
+    let mut line = String::new();
+    while std::io::BufRead::read_line(&mut err, &mut line).unwrap_or(0) > 0 {
+        if let Some(k) = line.strip_prefix("ccsd-seal-service: public key ") {
+            key = Some(k.trim().to_owned());
+        }
+        if line.contains("listening on") {
+            break;
+        }
+        line.clear();
+    }
+    let key = key.unwrap_or_else(|| panic!("ccsd-seal-service printed no public key: {line}"));
+    // Keep its stderr open, so a later line never meets a closed pipe.
+    std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+    let flags = vec![
+        "--seal-service".into(),
+        socket.display().to_string(),
+        "--seal-service-uid".into(),
+        uid.to_string(),
+        "--seal-service-key".into(),
+        key,
+    ];
+    (child, flags)
 }
 
 struct Daemon {
     child: Child,
     socket: PathBuf,
+    /// The seal service of a daemon with a store.
+    seal: Option<Child>,
     _dir: tempfile::TempDir,
 }
 
@@ -87,6 +140,7 @@ impl Daemon {
         Daemon {
             child,
             socket,
+            seal: None,
             _dir: dir,
         }
     }
@@ -98,8 +152,10 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        for child in std::iter::once(&mut self.child).chain(self.seal.as_mut()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -213,13 +269,19 @@ fn a_release_manifest_signed_by_a_real_ccsd_verifies() {
     )
     .unwrap();
     let admin = uid.to_string();
-    let daemon = Daemon::start_in(
+    let (seal, seal_flags) = seal_service(dir.path(), uid);
+    let mut daemon = Daemon::start_in(
         dir,
         uid,
         &[
-            "--dev-software-seal".as_ref(),
             "--store".as_ref(),
             store.as_os_str(),
+            seal_flags[0].as_ref(),
+            seal_flags[1].as_ref(),
+            seal_flags[2].as_ref(),
+            seal_flags[3].as_ref(),
+            seal_flags[4].as_ref(),
+            seal_flags[5].as_ref(),
             "--create-store".as_ref(),
             "--admin".as_ref(),
             admin.as_ref(),
@@ -227,6 +289,7 @@ fn a_release_manifest_signed_by_a_real_ccsd_verifies() {
             policy.as_os_str(),
         ],
     );
+    daemon.seal = Some(seal);
     daemon.client().vault_init().unwrap();
     // Melt has no call that makes a key: an operator does, with `ccsd-ctl`.
     let mut operator = UnixStream::connect(&daemon.socket).unwrap();

@@ -10,6 +10,11 @@
 //! - `a_refused_clean_stop_exits_non_zero_and_the_next_start_sees_the_count`
 //! - `ccsd_refuses_a_store_of_a_newer_format_by_name`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -81,7 +86,7 @@ impl Site {
         c.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(self.path("store"))
             .arg("--typed-sign")
             .arg(self.path("policy.json"));

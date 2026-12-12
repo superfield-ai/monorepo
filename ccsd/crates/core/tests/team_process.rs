@@ -34,6 +34,11 @@
 //! available to this test, so "another UID cannot sign as the requester" is
 //! covered by the library test, not here.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
@@ -118,7 +123,7 @@ impl Ccsd {
             .arg(&socket)
             .args(["--allow-uid", &me().to_string()])
             .args([
-                "--dev-software-seal",
+                "--test-software-seal",
                 "--store",
                 &store.join("s").display().to_string(),
             ])

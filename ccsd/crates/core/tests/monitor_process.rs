@@ -38,6 +38,11 @@
 //! between the incident store and the cursor record (that crash is
 //! `tests/container_log_monitor.rs`), a daemon restart, and a real agent log.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -274,7 +279,7 @@ fn deploy(extra: &[String], monitor_bin: Option<&Path>) -> Deploy {
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
-        "--dev-software-seal".into(),
+        "--test-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -658,7 +663,7 @@ fn without_a_monitor_flag_no_source_is_registered_and_no_monitor_runs() {
         &[
             "--allow-uid".into(),
             uid.clone(),
-            "--dev-software-seal".into(),
+            "--test-software-seal".into(),
             "--store".into(),
             store.path().display().to_string(),
             "--create-store".into(),

@@ -58,6 +58,11 @@
 //!   `reconcile` section at the end of this file. The fixture's operation
 //!   lookup is a fixture, not a claim that any real provider has one.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeMap;
@@ -472,7 +477,7 @@ fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
         me().to_string(),
         "--allow-uid".to_string(),
         OTHER.to_string(),
-        "--dev-software-seal".to_string(),
+        "--test-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];
@@ -1168,7 +1173,7 @@ fn the_daemon_refuses_an_unknown_rotation_provider_at_start() {
             sock_dir.path().join("core.sock").display().to_string(),
             "--allow-uid".to_string(),
             me().to_string(),
-            "--dev-software-seal".to_string(),
+            "--test-software-seal".to_string(),
             "--store".to_string(),
             store.path().join("s").display().to_string(),
             "--create-store".to_string(),

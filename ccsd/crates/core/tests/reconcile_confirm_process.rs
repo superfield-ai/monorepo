@@ -8,6 +8,11 @@
 //! tier: advisory, local, ONE UID. A second responder UID is only named by a
 //! flag, so the test's own UID can be refused as a non-responder.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::io::{BufRead, BufReader};
@@ -306,7 +311,7 @@ fn reconcile_confirm_finishes_a_power_loss_recovery_and_the_audit_shows_it() {
     let (not_responder, not_pending) = (OUTCOME_DENIED_BASE + 41, OUTCOME_DENIED_BASE);
     let args = |extra: &[&str]| -> Vec<String> {
         let mut a = vec![
-            "--dev-software-seal".to_string(),
+            "--test-software-seal".to_string(),
             "--store".to_string(),
             store.display().to_string(),
         ];
