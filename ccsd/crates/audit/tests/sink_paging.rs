@@ -123,7 +123,11 @@ fn fixture() -> Fixture {
     let newer = sid(2, 2);
     let genesis = genesis_hash(&STORE, newer.incarnation, newer.epoch, &[0; 32]);
     let signed = audit.sign(&record(newer, 1, genesis));
-    write_objects(&sink_root, newer, std::iter::once((1, object_bytes(&signed))));
+    write_objects(
+        &sink_root,
+        newer,
+        std::iter::once((1, object_bytes(&signed))),
+    );
 
     let signer = CheckpointSigner::from_seed(&CKPT_SEED).unwrap();
     let mut prev = [0u8; 32];
