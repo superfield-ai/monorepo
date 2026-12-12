@@ -28,6 +28,7 @@ use fastenv::backend::{
     ReadinessProbe, RequestId, Scope, ServiceId, ServiceSpec as WireSpec, SessionId, VolumeMount,
     PROTOCOL_VERSION,
 };
+use melt_http::{OutsideEgress, OUTSIDE_EGRESS_VAR};
 use melt_runtime::fastenv_token::TokenSource;
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Forget, Options,
@@ -647,6 +648,22 @@ fn map_as(
     if w.native.profile.is_none() {
         let kind = if section == "jobs" { "job" } else { "service" };
         refuse("profile", &format!("a native {kind} names its profile"));
+    }
+    // The outside egress map the workload's melt-http clients read (deploy.md, "Egress to an outside host"). melt
+    // deploy does not know the operator's listen ports, so the spec carries them; every host:port it maps must be one
+    // of this workload's own outside egress entries, so the map can only route what the relay grants.
+    let egress_field = format!("env.{OUTSIDE_EGRESS_VAR}");
+    match OutsideEgress::from_lookup(|k| w.env.get(k).cloned()) {
+        Ok(None) => {}
+        Ok(Some(map)) => {
+            for (host, port, _) in map.entries() {
+                let key = format!("{host}:{port}");
+                if !w.native.egress.contains(&key) {
+                    refuse(&egress_field, &format!("{key} is not in egress"));
+                }
+            }
+        }
+        Err(e) => refuse(&egress_field, &e.to_string()),
     }
     // The lower-security opt-in (`EnvOptIn`): fastenv holds the job at its barrier until a CCSD receipt, which only
     // `ccsd-proxy` does, and `melt deploy` binds its session through the CCSD daemon the block names.
@@ -2762,6 +2779,17 @@ fn mapping_lines(spec: &Spec) -> Vec<String> {
                 ));
             }
         }
+        if let Ok(Some(map)) = OutsideEgress::from_lookup(|k| w.env.get(k).cloned()) {
+            let routes: Vec<String> = map
+                .entries()
+                .map(|(host, port, listen)| format!("{host}:{port} to 127.0.0.1:{listen}"))
+                .collect();
+            lines.push(format!(
+                "{}: {OUTSIDE_EGRESS_VAR} connects {}",
+                w.name,
+                routes.join(", ")
+            ));
+        }
         if let Some(l) = &w.native.lease_volume {
             lines.push(format!(
                 "{}: lease volume {} mounted read-only at {}, one socket for each replica",
@@ -3148,6 +3176,148 @@ mod tests {
             vec!["models.example.net:8443"]
         );
         assert!(d.services[0].spec.network.egress.is_empty());
+    }
+
+    /// A native workload's `MELT_OUTSIDE_EGRESS` maps only its own outside egress entries, and the plan names each route.
+    #[test]
+    fn melt_outside_egress_maps_only_the_workloads_own_outside_egress_entries() {
+        let svc = |egress: &str, map: &str| {
+            Spec::parse(&text(
+                NATIVE_TOP,
+                &format!(
+                    "    profile: native-service\n    egress: [{egress}]\n    env: {{MELT_OUTSIDE_EGRESS: '{map}'}}\n"
+                ),
+            ))
+            .unwrap()
+        };
+        // Every key is one of its outside entries, compared lowercased: it maps, and the variable reaches the job.
+        let ok = svc(
+            "queue-api, 'Graph.API.test:443', 'login.idp.test:443'",
+            "graph.api.test:443=18444,LOGIN.idp.test:443=18443",
+        );
+        let d = desired(&ok).unwrap();
+        assert_eq!(
+            d.services[0]
+                .spec
+                .env
+                .get("MELT_OUTSIDE_EGRESS")
+                .map(String::as_str),
+            Some("graph.api.test:443=18444,LOGIN.idp.test:443=18443")
+        );
+        let lines = mapping_lines(&ok);
+        let want = "web: MELT_OUTSIDE_EGRESS connects graph.api.test:443 to 127.0.0.1:18444, login.idp.test:443 to 127.0.0.1:18443";
+        assert!(lines.iter().any(|l| l == want), "{lines:?}");
+        // An outside entry with no mapping is not refused: the workload may reach it another way.
+        assert!(desired(&svc(
+            "'graph.api.test:443', 'files.share.test:443'",
+            "graph.api.test:443=1"
+        ))
+        .is_ok());
+
+        let refusals = |spec: &Spec| desired(spec).err().unwrap_or_default();
+        // A host, or a port, that is not in this workload's egress list.
+        for (egress, map, key) in [
+            (
+                "'graph.api.test:443'",
+                "graph.api.test:443=1,files.share.test:443=2",
+                "files.share.test:443",
+            ),
+            (
+                "'graph.api.test:443'",
+                "graph.api.test:8443=1",
+                "graph.api.test:8443",
+            ),
+            ("queue-api", "queue-api.test:443=1", "queue-api.test:443"),
+        ] {
+            let rs = refusals(&svc(egress, map));
+            let want = format!("services.web.env.MELT_OUTSIDE_EGRESS: {key} is not in egress");
+            assert!(rs.contains(&want), "{map}: {rs:?}");
+        }
+        // A variable that does not parse names the field and the entry.
+        for (map, entry) in [
+            ("graph.api.test:443=0", "graph.api.test:443=0"),
+            ("graph.api.test:443=1,*.api.test:443=2", "*.api.test:443=2"),
+            ("10.0.0.1:443=1", "10.0.0.1:443=1"),
+        ] {
+            let rs = refusals(&svc("'graph.api.test:443'", map));
+            assert!(
+                rs.iter()
+                    .any(|r| r.starts_with("services.web.env.MELT_OUTSIDE_EGRESS: ")
+                        && r.contains(&format!("{entry:?}"))),
+                "{map}: {rs:?}"
+            );
+        }
+        // A job is checked the same way, under its own section.
+        let job = Spec::parse(&format!(
+            "{}jobs:\n  - name: seed\n    image: registry.example/seed:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-worker\n    egress: ['models.example.net:8443']\n    env: {{MELT_OUTSIDE_EGRESS: 'models.example.net:443=9'}}\n{BOUNDS}",
+            text(NATIVE_TOP, "    profile: native-service\n")
+        ))
+        .unwrap();
+        assert!(
+            refusals(&job).contains(
+                &"jobs.seed.env.MELT_OUTSIDE_EGRESS: models.example.net:443 is not in egress"
+                    .to_string()
+            ),
+            "{:?}",
+            refusals(&job)
+        );
+    }
+
+    /// `melt deploy plan` and `melt deploy` refuse a map key outside the workload's egress list before any change.
+    #[test]
+    fn melt_outside_egress_outside_the_egress_list_is_refused_by_plan_and_deploy_before_any_change()
+    {
+        let s = Served::new("outside-egress");
+        s.provider.set_egress(&["graph.api.test:443"]);
+        let extra = |map: &str| {
+            format!(
+                "    egress: ['graph.api.test:443']\n    env: {{MELT_OUTSIDE_EGRESS: '{map}'}}\n"
+            )
+        };
+        let ok = plan(&s.spec(&extra("graph.api.test:443=18444")), Reach::ReadOnly).unwrap();
+        assert_eq!(ok.code, 0, "{:?}", ok.lines);
+        assert!(
+            ok.lines
+                .iter()
+                .any(|l| l
+                    == "api: MELT_OUTSIDE_EGRESS connects graph.api.test:443 to 127.0.0.1:18444"),
+            "{:?}",
+            ok.lines
+        );
+        for (map, says) in [
+            (
+                "graph.api.test:443=18444,files.share.test:443=18445",
+                "files.share.test:443 is not in egress",
+            ),
+            ("graph.api.test:443=18444,", "an entry is empty"),
+        ] {
+            let bad = s.spec(&extra(map));
+            let named = |lines: &[String]| {
+                lines.iter().any(|l| {
+                    l.starts_with("refused: ")
+                        && l.contains("services.api.env.MELT_OUTSIDE_EGRESS")
+                        && l.contains(says)
+                })
+            };
+            let r = plan(&bad, Reach::ReadOnly).unwrap();
+            assert_ne!(r.code, 0, "{:?}", r.lines);
+            assert!(named(&r.lines), "{map}: {:?}", r.lines);
+            assert_eq!(r.lines.last().unwrap(), "nothing was changed");
+            let before = tree_digest(&s.root());
+            let d = deploy(&bad).unwrap();
+            assert_ne!(d.code, 0, "{:?}", d.lines);
+            assert!(named(&d.lines), "{map}: {:?}", d.lines);
+            assert!(
+                s.provider.effects().is_empty(),
+                "the deploy mutated: {:?}",
+                s.provider.effects()
+            );
+            assert_eq!(
+                tree_digest(&s.root()),
+                before,
+                "the deploy wrote the runtime root"
+            );
+        }
     }
 
     #[test]
