@@ -21,6 +21,13 @@
 //! non-loopback network path unless `PLATFORM_HOST_TARGET_ADDR` is set to one, and a real inference provider (the
 //! Dave conversation uses the local fake provider, an optional adapter).
 //!
+//! Tier `local-acme-separate-host` (owner decision of 11 December 2026, feature
+//! `platform-real-host-evidence-at-app-superfield-co-optional`): `PLATFORM_HOST_TARGET_ACME_DIR` names a directory
+//! that an ACME client filled from a local Pebble authority (`cert.pem` the leaf and its chain, `key.pem`, `root.pem`
+//! Pebble's root, `directory-url` the ACME directory). The suite then mounts that certificate instead of running the
+//! `cert` commands, clients reach the edge by `PLATFORM_HOST_TARGET_NAME` through the host's DNS resolver, and every
+//! record names that tier. `platform/tests/real_host/run.sh` builds the separate hosts and runs it.
+//!
 //! The scenarios are the same functions the local tests call (`common/acceptance/`). The database checks read what
 //! the deployed Platform recorded in its own Postgres.
 //!
@@ -40,6 +47,9 @@
 mod common;
 #[path = "common/deployed.rs"]
 mod deployed;
+#[allow(dead_code)]
+#[path = "common/host_target.rs"]
+mod host_target;
 #[path = "../../melt/crates/melt-runtime/tests/support/mod.rs"]
 mod support;
 
@@ -77,8 +87,11 @@ fn cert_cli(args: &[&str]) -> String {
 /// The host target of a run: its address, and the authority its certificate came from.
 struct Hosted {
     addr: String,
+    /// The DNS name clients use, or the address when they use the address.
+    name: String,
     ca_bundle: PathBuf,
     authority: Authority,
+    tier: String,
 }
 
 /// A deploy host whose edge certificate is issued by the operator's `cert` commands for the host target address.
@@ -90,6 +103,19 @@ fn hosted() -> (Host, Hosted) {
         addr, "127.0.0.1",
         "the host target must not be the runner's default loopback address"
     );
+    if let Some((tls, directory)) = host_target::acme_from_env(&h.scratch) {
+        let name = std::env::var("PLATFORM_HOST_TARGET_NAME")
+            .expect("an ACME certificate names a DNS name: set PLATFORM_HOST_TARGET_NAME");
+        let hosted = Hosted {
+            addr,
+            name,
+            ca_bundle: tls.ca.clone(),
+            authority: Authority::Acme { directory },
+            tier: evidence::separate_host_tier(),
+        };
+        h.tls = Some(tls);
+        return (h, hosted);
+    }
     let dir = match std::env::var("PLATFORM_STAGE3_CA_DIR") {
         Ok(d) if !d.is_empty() => PathBuf::from(d),
         _ => {
@@ -120,6 +146,8 @@ fn hosted() -> (Host, Hosted) {
     let ca_bundle = tls.ca.clone();
     h.tls = Some(tls);
     let hosted = Hosted {
+        tier: evidence::tier_of(&addr),
+        name: addr.clone(),
         addr,
         ca_bundle,
         authority: Authority::OperatorCli {
@@ -131,7 +159,7 @@ fn hosted() -> (Host, Hosted) {
 
 impl Hosted {
     fn origin(&self, port: u16) -> String {
-        format!("https://{}:{port}", self.addr)
+        format!("https://{}:{port}", self.name)
     }
 
     /// One edge on the host target: it binds every address, and its public origin is the target's address.
@@ -169,15 +197,17 @@ impl Hosted {
     /// Read the chain the deployed edge serves on the target, record the run, and fail when it is not evidence.
     fn record(&self, h: &Host, scenario: &str, port: u16) {
         let (served_chain, verified) =
-            evidence::observe(&self.addr, port, &self.ca_bundle, &h.scratch).unwrap_or_else(|e| {
-                panic!("cannot read the chain served at {}:{port}: {e}", self.addr)
-            });
+            evidence::observe(&self.addr, &self.name, port, &self.ca_bundle, &h.scratch)
+                .unwrap_or_else(|e| {
+                    panic!("cannot read the chain served at {}:{port}: {e}", self.addr)
+                });
         let record = Record {
             scenario: scenario.to_string(),
             addr: self.addr.clone(),
             port,
+            name: self.name.clone(),
             origin: self.origin(port),
-            tier: evidence::tier_of(&self.addr),
+            tier: self.tier.clone(),
             authority: self.authority.clone(),
             served_chain,
             verified,
@@ -410,6 +440,7 @@ fn good_record() -> Record {
         scenario: "criterion_1_journey".into(),
         addr: "127.77.0.2".into(),
         port: 9443,
+        name: "127.77.0.2".into(),
         origin: "https://127.77.0.2:9443".into(),
         tier: evidence::tier_of("127.77.0.2"),
         authority: Authority::OperatorCli { dir: "/ca".into() },
@@ -498,6 +529,59 @@ fn defeat_a_loopback_edge_with_a_run_made_authority_is_refused_by_the_evidence_c
         let err = evidence::check(&r).expect_err(reason);
         assert!(err.contains(reason), "`{reason}` is missing from: {err}");
     }
+}
+
+/// A `local-acme-separate-host` record that counts: a separate host's address, its DNS name, and a chain issued by
+/// the local ACME authority through its intermediate.
+fn separate_host_record() -> Record {
+    use evidence::Cert;
+    let cert = |subject: &str, issuer: &str, sha: &str| Cert {
+        subject: subject.into(),
+        issuer: issuer.into(),
+        sha256: sha.into(),
+        serial: "02".into(),
+        not_after: "2027".into(),
+    };
+    Record {
+        addr: "10.231.0.10".into(),
+        name: "app.superfield.co".into(),
+        origin: "https://app.superfield.co:9443".into(),
+        tier: evidence::separate_host_tier(),
+        authority: Authority::Acme {
+            directory: "https://pebble:14000/dir".into(),
+        },
+        served_chain: vec![
+            cert("CN=app.superfield.co", "CN=Pebble Intermediate CA 1", "AA"),
+            cert("CN=Pebble Intermediate CA 1", "CN=Pebble Root CA 2", "CC"),
+        ],
+        ..good_record()
+    }
+}
+
+/// Defeat run of the `local-acme-separate-host` tier: the evidence check pointed at a loopback edge on the developer
+/// host is refused as separate-host evidence, whatever else the record says, and so is a certificate that did not
+/// come over ACME.
+#[test]
+fn defeat_a_loopback_edge_on_the_developer_host_is_refused_as_separate_host_evidence() {
+    evidence::check(&separate_host_record()).expect("a separate host with an ACME chain counts");
+    assert!(evidence::separate_host_tier().starts_with("local-acme-separate-host"));
+    for addr in ["127.0.0.1", "127.77.0.2", "::1", "localhost"] {
+        let r = Record {
+            addr: addr.into(),
+            ..separate_host_record()
+        };
+        let err = evidence::check(&r).expect_err(addr);
+        assert!(
+            err.contains("is not separate-host evidence") && err.contains(addr),
+            "{err}"
+        );
+    }
+    let r = Record {
+        authority: Authority::OperatorCli { dir: "/ca".into() },
+        ..separate_host_record()
+    };
+    let err = evidence::check(&r).expect_err("an operator certificate counted as ACME");
+    assert!(err.contains("not issued over ACME"), "{err}");
 }
 
 /// Defeat run, second half: remove the deployed test and criterion 1 has no evidence. With no record, or with only

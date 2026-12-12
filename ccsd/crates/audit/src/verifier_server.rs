@@ -31,6 +31,7 @@ fn now_secs() -> u64 {
 }
 
 /// Where the verifier learns the audit keys of core's stream epochs.
+#[derive(Clone)]
 pub enum KeySource {
     /// A file of 130 hex digits, read before every request, so an operator can
     /// pin the audit key of a restarted core. Kept for a verifier that has no
@@ -45,6 +46,7 @@ pub enum KeySource {
 pub struct VerifierServer {
     verifier: Mutex<Verifier>,
     keys: Option<KeySource>,
+    allowed_uids: Vec<u32>,
 }
 
 /// Asks core for its epochs over `socket`. Refuses unless the kernel says the
@@ -98,41 +100,59 @@ pub fn fetch_epochs(socket: &Path, core_uid: u32) -> Result<Vec<(StreamId, Epoch
     }
 }
 
+/// Gives `v` what `keys` names now: the key file's key, or core's epochs
+/// read over its checked socket. The receipt path and the alarm thread both
+/// call it, so a newer incarnation counts the same in each (review finding R1).
+pub fn load_keys(keys: &KeySource, v: &mut Verifier) -> Result<(), String> {
+    match keys {
+        KeySource::File(f) => {
+            let key = std::fs::read_to_string(f)
+                .ok()
+                .and_then(|t| unhex(t.trim()))
+                .and_then(|b| <[u8; 65]>::try_from(b).ok())
+                .ok_or("audit key file unreadable")?;
+            v.set_audit_key(key);
+            Ok(())
+        }
+        KeySource::Core { socket, core_uid } => v
+            .set_epochs(fetch_epochs(socket, *core_uid)?)
+            .map_err(|e| format!("{e:?}")),
+    }
+}
+
 impl VerifierServer {
     pub fn new(verifier: Verifier, keys: Option<KeySource>) -> Self {
         Self {
             verifier: Mutex::new(verifier),
             keys,
+            // SAFETY: geteuid has no preconditions.
+            allowed_uids: vec![unsafe { libc::geteuid() }],
         }
+    }
+
+    /// The UIDs whose requests are answered (the shipper's account). Every
+    /// other peer is refused before its request is handled. The default is this
+    /// process's own effective UID. With the socket open to a group
+    /// (`--socket-gid`), the group decides who may connect and this list
+    /// decides who is answered.
+    pub fn with_allowed_uids(mut self, uids: Vec<u32>) -> Self {
+        self.allowed_uids = uids;
+        self
     }
 
     fn handle(&self, c: &mut UnixStream) -> io::Result<()> {
         let mut req = [0u8; REQUEST_LEN];
-        c.read_exact(&mut req)?;
+        // One whole-request deadline, not one per read (finding R3).
+        let end = std::time::Instant::now() + crate::sink::REQUEST_DEADLINE;
+        crate::sink::read_by(c, &mut req, end)?;
         let stream = StreamId::from_wire(&req[..32]).ok_or(io::ErrorKind::InvalidData)?;
         let seq = u64::from_le_bytes(req[32..40].try_into().unwrap());
         let hash: [u8; 32] = req[40..].try_into().unwrap();
         let mut v = self.verifier.lock().unwrap_or_else(|p| p.into_inner());
-        match &self.keys {
-            Some(KeySource::File(f)) => {
-                let key = std::fs::read_to_string(f)
-                    .ok()
-                    .and_then(|t| unhex(t.trim()))
-                    .and_then(|b| <[u8; 65]>::try_from(b).ok());
-                match key {
-                    Some(k) => v.set_audit_key(k),
-                    None => return reply(c, 1, b"audit key file unreadable"),
-                }
+        if let Some(keys) = &self.keys {
+            if let Err(e) = load_keys(keys, &mut v) {
+                return reply(c, 1, e.as_bytes());
             }
-            Some(KeySource::Core { socket, core_uid }) => match fetch_epochs(socket, *core_uid) {
-                Ok(list) => {
-                    if let Err(e) = v.set_epochs(list) {
-                        return reply(c, 1, format!("{e:?}").as_bytes());
-                    }
-                }
-                Err(e) => return reply(c, 1, e.as_bytes()),
-            },
-            None => {}
         }
         match v.request_receipt(stream, seq, hash, now_secs()) {
             Ok(r) => {
@@ -144,15 +164,32 @@ impl VerifierServer {
         }
     }
 
-    /// Serves until the listener fails. The caller binds the socket 0600.
+    /// Serves until the listener fails. The caller binds the socket 0600, or
+    /// 0660 to a group. Only a peer whose kernel UID is allowed is answered.
     pub fn serve(&self, listener: &UnixListener) -> io::Result<()> {
         for conn in listener.incoming() {
             let mut c = conn?;
             let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-            let _ = self.handle(&mut c);
+            let _ = c.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            match ccsd_peercred::peer_credentials(&c) {
+                Ok(p) if self.allowed_uids.contains(&p.uid) => {
+                    let _ = self.handle(&mut c);
+                }
+                Ok(p) => refuse(&mut c, &format!("peer uid {} is not allowed", p.uid)),
+                Err(e) => refuse(&mut c, &format!("peer credentials: {e}")),
+            }
         }
         Ok(())
     }
+}
+
+/// Refuses a peer with no request handled. The reason is written first, then
+/// the request is drained (bounded), so closing with unread bytes does not
+/// reset the connection before the peer reads the reason.
+fn refuse(c: &mut UnixStream, why: &str) {
+    let _ = reply(c, 1, why.as_bytes());
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.read(&mut [0u8; REQUEST_LEN]);
 }
 
 fn reply(c: &mut UnixStream, status: u8, payload: &[u8]) -> io::Result<()> {

@@ -88,6 +88,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::time::{timeout_at, Instant};
 
+use crate::accept::AcceptRetry;
 use crate::runtime::{
     db_connect_hash, BrokerSecret, DbConnect, DbGrant, Liveness, ProxyAuthorization, Runtime,
 };
@@ -1203,7 +1204,12 @@ impl PgBroker {
         self.shared.cfg.socket_path()
     }
 
-    /// Serves connections until the task is dropped or the listener fails.
+    /// Serves connections until the task is dropped or a fatal accept error,
+    /// which it returns. A transient accept error (EMFILE, ENFILE, ENOBUFS,
+    /// ENOMEM, ECONNABORTED, ECONNRESET, EPROTO, EPERM or EINTR,
+    /// [`crate::accept::transient`]) does not end it: it logs at most one line
+    /// a second, waits 10 ms doubling to at most 1 s, and accepts again, while
+    /// accepted connections keep being served.
     pub async fn run(self) -> io::Result<()> {
         let PgBroker {
             listener,
@@ -1212,9 +1218,15 @@ impl PgBroker {
             _push,
         } = self;
         let shared = Arc::new(shared);
+        let mut retry = AcceptRetry::default();
         loop {
-            let (stream, _) = listener.accept().await?;
-            tokio::spawn(serve(stream, Arc::clone(&shared)));
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    retry.accepted();
+                    tokio::spawn(serve(stream, Arc::clone(&shared)));
+                }
+                Err(e) => retry.failed(e, &*shared.log).await?,
+            }
         }
     }
 }

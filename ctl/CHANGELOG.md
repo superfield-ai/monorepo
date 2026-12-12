@@ -19,3 +19,9 @@ release before any of them runs `adopt-merged` on a feature with open criteria.
   names the file.
 - A second build of `forge-oci` and `forge-rustc-cache` with no change no
   longer reruns their build scripts.
+- `build-output register --batch <name> --feature <id>... <dir>` owns a
+  batch's build dir for every member feature. The last member's
+  `adopt-merged` frees it. A ledger with one feature per record reads and
+  releases as before. forgectl 0.23.0 and older keep a batch dir forever, and
+  a release they run drops its members from the ledger. Register it again
+  after the upgrade.

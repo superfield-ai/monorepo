@@ -1,6 +1,8 @@
 //! Dave end to end (`platform/docs/onboarding.md` section 3, PRD P18): real Postgres, the real Platform
 //! binary, the real `git` client against throwaway repositories, and a fake OpenAI-compatible model provider
-//! served on loopback by melt-http. No test calls a real provider or needs a real key. Test prices only.
+//! served on loopback by melt-http. No test that CI runs calls a real provider or needs a real key. The one
+//! exception is the `#[ignore]`d hand run at the end, which starts real llama.cpp servers on loopback (feature
+//! platform-dave-real-provider-evidence-optional). Test prices only.
 //!
 //! The first test walks a new customer's agent onto the Superfield remote: claim, open a conversation, get
 //! a 402, pay through the billing page, let Dave create the repository, push, and read the ledger. The second
@@ -1858,6 +1860,19 @@ fn relaunch_routed(
         .iter()
         .map(|(name, f)| json!({ "provider": name, "base_url": f.base_url, "model": DAVE_MODEL }))
         .collect();
+    relaunch_listed(api, pg, db, list, hook, 1);
+}
+
+/// Relaunch Platform on the provider list `list`, written as `PLATFORM_DAVE_PROVIDERS_FILE`, with a model call
+/// limit of `timeout_secs`, optionally as the defeat build with `hook` armed.
+fn relaunch_listed(
+    api: &mut Api,
+    pg: &TestPg,
+    db: &str,
+    list: Vec<Value>,
+    hook: Option<&str>,
+    timeout_secs: u64,
+) {
     let file = api._dir.0.join("providers.json");
     std::fs::write(&file, json!({ "providers": list }).to_string()).unwrap();
     let _ = api.child.kill();
@@ -1877,7 +1892,7 @@ fn relaunch_routed(
         cmd.env_remove(n);
     }
     cmd.env("PLATFORM_DAVE_PROVIDERS_FILE", &file)
-        .env("PLATFORM_DAVE_TIMEOUT_SECS", "1");
+        .env("PLATFORM_DAVE_TIMEOUT_SECS", timeout_secs.to_string());
     if let Some(h) = hook {
         cmd.env(common::defeat::ENV, h);
     }
@@ -2061,4 +2076,353 @@ fn dave_refuses_to_start_on_a_bad_provider_list() {
         }
         assert!(common::try_spawn_ready(&mut cmd).is_err(), "{bad}");
     }
+}
+
+// ---- Real local open-weights providers (feature platform-dave-real-provider-evidence-optional) ----
+//
+// Owner decision 11 December 2026: the real providers are OpenAI-compatible inference servers this host runs,
+// llama.cpp's `llama-server` with small open-weights models, one server per model, each model pinned by the
+// sha256 digest of its file. The evidence tier is "local-open-model-providers" (platform/docs/prd.md, "Service
+// catalog"). The owner's rented providers stay optional. The test is `#[ignore]` and declared
+// in ci/not-run-in-ci.tsv, because the CI image carries neither the server nor a model. It fails, never skips,
+// when either is missing. A hand run:
+//
+//   PLATFORM_DAVE_LLAMA_SERVER=<path to llama-server> \
+//   PLATFORM_DAVE_LOCAL_MODELS=<first.gguf>:<second.gguf> \
+//   cargo test -p superfield-platform --test dave -- --ignored --nocapture --exact \
+//     dave_answers_through_each_local_open_weights_provider_and_an_outage_fails_over_with_one_bill
+
+/// The model files the local providers serve, pinned by the sha256 of the file, as platform/docs/prd.md "Service
+/// catalog" lists them. A model file with another digest is refused.
+const PINNED_MODELS: [(&str, &str); 2] = [
+    (
+        "qwen2.5-0.5b-instruct-q4_k_m",
+        "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+    ),
+    (
+        "smollm2-360m-instruct-q8_0",
+        "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201",
+    ),
+];
+
+/// The sha256 of the file at `path`, in hex.
+fn file_sha256(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    hex::encode(h.finalize())
+}
+
+/// The value of the hand run's setting `name`. Missing is a failure, never a skip.
+fn hand_run_setting(name: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            panic!("{name} is not set: this hand run needs it (see the comment above the test)")
+        })
+}
+
+/// One running `llama-server` on loopback, serving one pinned model under the ID `<pin name>@sha256:<digest>`, so
+/// the ledger row names the model and its digest, and requiring the key in `key_file` on every completion.
+struct LocalProvider {
+    name: String,
+    model: String,
+    base_url: String,
+    child: Option<Child>,
+}
+
+impl LocalProvider {
+    fn start(server: &Path, model: &Path, key_file: &Path, log_dir: &Path) -> LocalProvider {
+        let digest = file_sha256(model);
+        let Some((pin, _)) = PINNED_MODELS.iter().find(|(_, d)| *d == digest) else {
+            panic!(
+                "{} has sha256 {digest}, which no pin in PINNED_MODELS names",
+                model.display()
+            );
+        };
+        let name = format!("local-{pin}");
+        let id = format!("{pin}@sha256:{digest}");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let log = log_dir.join(format!("{name}.log"));
+        let child = Command::new(server)
+            .arg("--model")
+            .arg(model)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args([
+                "--alias",
+                &id,
+                "--jinja",
+                "--ctx-size",
+                "8192",
+                "--threads",
+                "4",
+            ])
+            .arg("--api-key-file")
+            .arg(key_file)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap_or_else(|e| panic!("start {}: {e}", server.display()));
+        let mut p = LocalProvider {
+            name,
+            model: id,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            child: Some(child),
+        };
+        // `/health` answers 200 once the model is loaded.
+        let health = format!("http://127.0.0.1:{port}/health");
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            if ureq::get(&health).call().is_ok() {
+                break;
+            }
+            if let Some(status) = p.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!(
+                    "llama-server for {} exited ({status}): {}",
+                    p.name,
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "llama-server for {} was not healthy in 180 s",
+                p.name
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        p
+    }
+
+    /// The provider list entry Dave routes to, with the key file outside the repository.
+    fn entry(&self, key_file: &Path) -> Value {
+        json!({
+            "provider": self.name,
+            "base_url": self.base_url,
+            "model": self.model,
+            "api_key_file": key_file,
+        })
+    }
+
+    /// The outage: the server process is killed, so its port refuses connections.
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for LocalProvider {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[test]
+#[ignore = "a hand run: needs llama-server and two open-weights model files (ci/not-run-in-ci.tsv)"]
+fn dave_answers_through_each_local_open_weights_provider_and_an_outage_fails_over_with_one_bill() {
+    let server = PathBuf::from(hand_run_setting("PLATFORM_DAVE_LLAMA_SERVER"));
+    let models: Vec<PathBuf> =
+        std::env::split_paths(&hand_run_setting("PLATFORM_DAVE_LOCAL_MODELS")).collect();
+    assert!(
+        models.len() >= 2,
+        "PLATFORM_DAVE_LOCAL_MODELS names at least two models, one per provider"
+    );
+    let db = "dave_local_providers";
+    let pg = melt_runtime::testpg::start();
+    // The test credential: a fresh key in a 0600 file in the test's own directory, outside the repository.
+    // Platform reads it from there, and every llama-server requires it.
+    let key = format!("local-provider-key-{}", uuid::Uuid::new_v4().simple());
+    let mut api = start_api_on(&pg, db, "http://127.0.0.1:9/v1", DAVE_MODEL, key.clone());
+    let key_file = api._dir.0.join("provider.key");
+    let log_dir = api._dir.0.clone();
+    let mut providers: Vec<LocalProvider> = models
+        .iter()
+        .map(|m| LocalProvider::start(&server, m, &key_file, &log_dir))
+        .collect();
+    let names: Vec<String> = providers.iter().map(|p| p.name.clone()).collect();
+    for p in &providers {
+        println!("provider {} serves {} at {}", p.name, p.model, p.base_url);
+        // The credential is enforced by the real server: a completion without it is refused.
+        let bare = ureq::post(&format!("{}/chat/completions", p.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({ "model": p.model, "messages": [] }).to_string());
+        assert!(
+            matches!(bare, Err(ureq::Error::Status(401, _))),
+            "{} answered a call without the key: {bare:?}",
+            p.name
+        );
+    }
+    // CPU inference: one model call may take tens of seconds, under the test client's 60 s.
+    let timeout = 50;
+    let listed = |order: &[usize], ps: &[LocalProvider]| -> Vec<Value> {
+        order.iter().map(|&i| ps[i].entry(&key_file)).collect()
+    };
+    let all: Vec<usize> = (0..providers.len()).collect();
+    relaunch_listed(&mut api, &pg, db, listed(&all, &providers), None, timeout);
+    let agent = claim(&api.origin);
+    let conv = open(&api, &agent, "onboarding");
+    assert_eq!(conv["provider"], names[0].as_str());
+    let id = conv["conversation_id"].as_str().unwrap().to_string();
+    let r = say(&api, &agent, &id, Some("pay"), "Hello Dave.");
+    assert_eq!(r.status, 402, "{}", r.body);
+    let billing_url = r.json()["billing_url"].as_str().unwrap().to_string();
+    pay(&billing_url, &agent, &api.origin, 10_000);
+
+    // Each provider in turn is listed first and answers a real reply, metered once under its own name.
+    for i in 0..providers.len() {
+        let mut order = all.clone();
+        order.rotate_left(i);
+        relaunch_listed(&mut api, &pg, db, listed(&order, &providers), None, timeout);
+        let id = open(&api, &agent, "onboarding")["conversation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let k = format!("each-{i}");
+        let r = say(
+            &api,
+            &agent,
+            &id,
+            Some(&k),
+            "Hello Dave. What do I do first?",
+        );
+        assert_eq!(r.status, 201, "{}", r.body);
+        let body = r.json();
+        let usage = &body["usage"];
+        assert_eq!(usage["provider"], names[i].as_str(), "{}", r.body);
+        assert_eq!(usage["model_id"], providers[i].model.as_str(), "{}", r.body);
+        let (input, output) = (
+            usage["input_tokens"].as_u64().unwrap(),
+            usage["output_tokens"].as_u64().unwrap(),
+        );
+        assert!(input > 0 && output > 0, "{}", r.body);
+        let rows = rows_for(&mut api, &agent.tenant, &k);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0][1].as_deref(), Some(names[i].as_str()));
+        assert_eq!(rows[0][2].as_deref(), Some(providers[i].model.as_str()));
+        assert_eq!(rows[0][3].as_deref(), Some(input.to_string().as_str()));
+        assert_eq!(rows[0][4].as_deref(), Some(output.to_string().as_str()));
+        println!(
+            "reply through {}: {input} in, {output} out, ledger row {:?}, text {:?}",
+            names[i], rows[0], body["reply"]
+        );
+        // A retried request replays the stored reply and meters nothing more.
+        let again = say(
+            &api,
+            &agent,
+            &id,
+            Some(&k),
+            "Hello Dave. What do I do first?",
+        );
+        assert_eq!(again.status, 200, "{}", again.body);
+        assert_eq!(rows_for(&mut api, &agent.tenant, &k).len(), 1);
+    }
+
+    // Defeat run: a wrong key for the first provider. The real server refuses it, and with no other provider
+    // listed Dave answers the named error and bills nothing.
+    let wrong_key_file = api._dir.0.join("wrong-provider.key");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&wrong_key_file, format!("wrong-{key}")).unwrap();
+        std::fs::set_permissions(&wrong_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    relaunch_listed(
+        &mut api,
+        &pg,
+        db,
+        vec![providers[0].entry(&wrong_key_file)],
+        None,
+        timeout,
+    );
+    let id = open(&api, &agent, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before = ledger(&mut api, &agent.tenant).len();
+    let r = say(&api, &agent, &id, Some("wrong-key"), "Hello Dave.");
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.json()["error"], "model_providers_exhausted");
+    assert_eq!(ledger(&mut api, &agent.tenant).len(), before);
+    println!(
+        "wrong key for {}: 502 model_providers_exhausted, ledger unchanged at {before} rows",
+        names[0]
+    );
+
+    // The outage: the first listed provider's server is stopped. The reply comes from the next, billed once.
+    relaunch_listed(&mut api, &pg, db, listed(&all, &providers), None, timeout);
+    providers[0].stop();
+    let id = open(&api, &agent, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = say(&api, &agent, &id, Some("outage"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.json()["usage"]["provider"],
+        names[1].as_str(),
+        "{}",
+        r.body
+    );
+    let rows = rows_for(&mut api, &agent.tenant, "outage");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][1].as_deref(), Some(names[1].as_str()));
+    println!(
+        "outage of {}: answered by {}, one ledger row {:?}",
+        names[0], names[1], rows[0]
+    );
+
+    // Every listed provider down: the named error, and nothing is billed.
+    for p in providers.iter_mut().skip(1) {
+        p.stop();
+    }
+    let before = ledger(&mut api, &agent.tenant).len();
+    let r = say(&api, &agent, &id, Some("all-down"), "Hello Dave.");
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.json()["error"], "model_providers_exhausted");
+    assert_eq!(ledger(&mut api, &agent.tenant).len(), before);
+    println!(
+        "every provider down: 502 model_providers_exhausted, ledger unchanged at {before} rows"
+    );
+
+    // Defeat run: the build that meters every provider asked. With the first provider still down, the same
+    // failover now bills twice, so the one-row assertions above would fail against it.
+    providers[1] = LocalProvider::start(&server, &models[1], &key_file, &log_dir);
+    relaunch_listed(
+        &mut api,
+        &pg,
+        db,
+        listed(&all, &providers),
+        Some("meter-every-attempt"),
+        timeout,
+    );
+    let id = open(&api, &agent, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = say(&api, &agent, &id, Some("defeat"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let rows = rows_for(&mut api, &agent.tenant, "defeat");
+    assert_eq!(
+        rows.len(),
+        2,
+        "with the defeat hook a failover meters twice, so the one-row assertions above fail: {rows:?}"
+    );
+    println!(
+        "defeat run (meter-every-attempt): the failover billed {} rows",
+        rows.len()
+    );
 }

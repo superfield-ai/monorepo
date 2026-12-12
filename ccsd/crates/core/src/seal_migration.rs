@@ -868,11 +868,12 @@ impl Inner {
         if live.opens_with(&old) {
             return Err(vf(VaultFault::Tampered));
         }
-        if operator {
-            SoftwareSeal::erase_current(&dir);
+        let erased = if operator {
+            SoftwareSeal::erase_current(&dir)
         } else {
-            SoftwareSeal::erase_retired(&dir);
-        }
+            SoftwareSeal::erase_retired(&dir)
+        };
+        erased.map_err(|_| vf(VaultFault::Io))?;
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta =
             Meta::new(uid, AuditAction::SealRetire, [0; 16], epoch, outcome).with_detail(hash);

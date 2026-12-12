@@ -99,16 +99,9 @@ impl Shipper {
                 incarnation: e.incarnation,
                 epoch: e.epoch,
             };
-            // The sink's retained head: the longest run from 1.
-            let have = self.sink.sequences(stream).map_err(ShipError::Sink)?;
-            let mut after = 0;
-            for s in have {
-                if s == after + 1 {
-                    after = s;
-                } else if s > after + 1 {
-                    break;
-                }
-            }
+            // The sink's retained head: the longest run from 1, in one
+            // bounded answer however long the stream is.
+            let mut after = self.sink.span(stream).map_err(ShipError::Sink)?.contiguous;
             while after < e.records {
                 let Message::AuditBatch { batch } = self.call(Message::AuditHistoryPull {
                     epoch: e.epoch,

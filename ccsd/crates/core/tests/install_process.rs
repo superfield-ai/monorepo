@@ -37,6 +37,31 @@ fn shipper_flags(t: &tempfile::TempDir) -> Vec<String> {
     .to_vec()
 }
 
+/// The operator seal service and hardened checkpoint flags a hardened start
+/// needs (feature `ccsd-review-hardened-start-requires-seal-and-checkpoint`),
+/// so the start reaches the install check. Neither service is started: the
+/// check aborts first, and the seed file is read only after it.
+fn custody_flags(t: &tempfile::TempDir) -> Vec<String> {
+    let seal = t.path().join("seal.sock");
+    let cp = t.path().join("checkpoint.sock");
+    let seed = t.path().join("publisher.seed");
+    [
+        "--seal-service",
+        seal.to_str().unwrap(),
+        "--seal-service-key",
+        &"33".repeat(32),
+        "--checkpoint-socket",
+        cp.to_str().unwrap(),
+        "--checkpoint-key",
+        &"44".repeat(32),
+        "--checkpoint-publisher-seed-file",
+        seed.to_str().unwrap(),
+        "--checkpoint-hardened",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 fn ccsd(
     t: &tempfile::TempDir,
     store: &str,
@@ -57,6 +82,7 @@ fn ccsd(
     .args(["--store", store, "--create-store", "--service-uid", "65534"])
     .args(extra)
     .args(shipper_flags(t))
+    .args(custody_flags(t))
     .envs(env.iter().copied());
     // SAFETY: setrlimit is async-signal-safe and runs in the forked child.
     unsafe {

@@ -32,6 +32,9 @@ mod live_traffic;
 mod moves;
 mod offhost_copy;
 mod pairing;
+// A vendor adapter behind `PaymentProvider`. Nothing selects it by configuration yet (`docs/billing.md`).
+#[cfg_attr(not(test), allow(dead_code))]
+mod payment_adapter_stripe;
 mod payment_http;
 mod payments;
 mod pki;

@@ -98,6 +98,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::accept::AcceptRetry;
 use crate::audit::Action as AuditAction;
 use crate::binding::{ActivationReceipt, BindFault, BindingIntent};
 use crate::keys::{KeyError, KeyStore};
@@ -194,8 +195,16 @@ pub struct Daemon {
 
 impl Daemon {
     /// Binds the listening socket. Must be called inside a Tokio runtime.
+    ///
+    /// The socket is bound with `ccsd_peercred::bind_private`: mode 0600 before
+    /// it reaches its path, whatever the process umask, and only a dead socket
+    /// already at the path is replaced (review of 11 December 2026, findings I5
+    /// and I7). An operator who opens it to another UID changes its mode after
+    /// the bind.
     pub fn bind(config: Config) -> io::Result<Self> {
-        let listener = UnixListener::bind(&config.socket_path)?;
+        let std_listener = ccsd_peercred::bind_private(&config.socket_path)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(std_listener)?;
         Ok(Self {
             listener,
             config: Arc::new(config),
@@ -262,11 +271,25 @@ impl Daemon {
         self
     }
 
-    /// Accepts connections until an accept error occurs. Each connection is
-    /// served on its own task.
+    /// Accepts connections until a fatal accept error, which it returns. Each
+    /// connection is served on its own task. A transient accept error (EMFILE,
+    /// ENFILE, ENOBUFS, ENOMEM, ECONNABORTED, ECONNRESET, EPROTO, EPERM or
+    /// EINTR, [`crate::accept::transient`]) does not end the loop: it logs at
+    /// most one line a second, waits 10 ms doubling to at most 1 s, and accepts
+    /// again, while accepted connections keep being served.
     pub async fn run(self) -> io::Result<()> {
+        let mut retry = AcceptRetry::default();
         loop {
-            let (stream, _) = self.listener.accept().await?;
+            let stream = match self.listener.accept().await {
+                Ok((stream, _)) => {
+                    retry.accepted();
+                    stream
+                }
+                Err(e) => {
+                    retry.failed(e, &*self.log).await?;
+                    continue;
+                }
+            };
             let config = Arc::clone(&self.config);
             let keys = Arc::clone(&self.keys);
             let runtime = self.runtime.clone();

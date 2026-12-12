@@ -1,4 +1,8 @@
-//! The GitHub App provider broker as a process body (ADR 0002, ADR 0008).
+//! The provider broker as a process body (ADR 0002, ADR 0008): the GitHub App
+//! adapter ([`run`]) and any other [`ProviderAdapter`] ([`run_adapter`]), such
+//! as the Forgejo adapter of `provider_forgejo.rs`, whose tokens never expire
+//! by themselves, so the broker revokes them at the expiry it reported
+//! ([`Expiry::Broker`]).
 //!
 //! `bin/ccsd-provider-broker.rs` reads its config and calls [`run`]. The body
 //! lives here so tests and the future real signer reach the same seam: the
@@ -11,8 +15,10 @@
 //! carries each out at the provider. Core's verdict is honored: a rejected
 //! report makes [`ProviderClient::issue`] revoke the token at the provider.
 //!
-//! Honest scope. Built and proven against the FIXTURE GitHub App server only
-//! (`tests/provider_broker_process.rs`). No real GitHub host, App, key or
+//! Honest scope. The GitHub path is built and proven against the FIXTURE
+//! GitHub App server only (`tests/provider_broker_process.rs`). The Forgejo
+//! path of [`run_adapter`] is proven against a real local Forgejo
+//! (`tests/forgejo_provider_process.rs`, tier local-forge-provider). No real GitHub host, App, key or
 //! installation was used. The App JWT is signed by core
 //! (`provider_client::CoreAppSigner`, `app_jwt.rs`) with a TEST RSA key in
 //! `tests/provider_broker_process.rs`. Without `--app-key-path` the default
@@ -31,7 +37,7 @@ use std::time::Duration;
 
 use zeroize::Zeroizing;
 
-use crate::provider::RevokeOutcome;
+use crate::provider::{ProviderAdapter, RevokeOutcome};
 use crate::provider_client::{ProviderClient, WireIssue, WireMint};
 use crate::provider_github::{AppJwtSigner, GithubApp, TlsTransport};
 use crate::rotation_client::RotationCarrier;
@@ -99,33 +105,65 @@ fn system_clock() -> crate::runtime::Clock {
     })
 }
 
-/// Mints once, then serves revocation orders until `stop` is set. `log` gets
-/// secret-free lines only.
+/// Who ends a credential at its provider expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    /// The provider expires the credential itself (a GitHub installation token).
+    Provider,
+    /// The provider never expires it (a Forgejo 11 access token), so the broker
+    /// revokes it at the provider by the expiry it reported to core.
+    Broker,
+}
+
+/// Seconds before the reported provider expiry at which a broker under
+/// [`Expiry::Broker`] revokes the credential, so it is gone by that expiry and
+/// core still accepts the revocation report (core orders no revocation after
+/// the provider expiry).
+pub const BROKER_EXPIRY_LEAD_SECS: u64 = 2;
+
+/// Mints once with the GitHub App adapter, then serves revocation orders until
+/// `stop` is set. `log` gets secret-free lines only.
 pub fn run<S: AppJwtSigner>(
     cfg: BrokerConfig,
     signer: S,
     log: &dyn Fn(&str),
     stop: &AtomicBool,
 ) -> Outcome {
-    let clock = system_clock();
-    let observed_at = clock();
     let gh = GithubApp {
         app_id: cfg.app_id,
         installation_id: cfg.installation_id,
         transport: TlsTransport {
             addr: cfg.api_addr,
             server_name: cfg.api_name.clone(),
-            roots: cfg.roots,
+            roots: cfg.roots.clone(),
         },
         signer,
-        clock,
-        scopes: cfg.allowed_scopes,
+        clock: system_clock(),
+        scopes: cfg.allowed_scopes.clone(),
     };
+    run_adapter(&cfg, &gh, Expiry::Provider, log, stop)
+}
+
+/// Mints once with `adapter`, then serves revocation orders until `stop` is
+/// set. Only the core, session and mint fields of `cfg` are read. Under
+/// [`Expiry::Broker`] the broker also revokes the credential at the provider
+/// [`BROKER_EXPIRY_LEAD_SECS`] before the expiry it reported: it asks core to
+/// order the revocation, carries it out and reports it, and when core cannot
+/// be reached it still revokes at the provider. `log` gets secret-free lines.
+pub fn run_adapter(
+    cfg: &BrokerConfig,
+    adapter: &dyn ProviderAdapter,
+    expiry: Expiry,
+    log: &dyn Fn(&str),
+    stop: &AtomicBool,
+) -> Outcome {
+    let clock = system_clock();
+    let observed_at = clock();
     let mut client = ProviderClient::new(&cfg.core_socket);
     client.timeout = cfg.core_timeout;
     let held: Mutex<HashMap<[u8; 16], Zeroizing<Vec<u8>>>> = Mutex::new(HashMap::new());
     let issued = client.issue(
-        &gh,
+        adapter,
         WireMint {
             session_id: cfg.session_id,
             path: &cfg.path,
@@ -153,15 +191,21 @@ pub fn run<S: AppJwtSigner>(
             // The token itself stays in `credential`, in memory, until exit.
             let _token = credential;
             let lookup = |op: &[u8; 16]| held.lock().unwrap().get(op).cloned();
+            let mut expired = expiry == Expiry::Provider;
             while !stop.load(Ordering::SeqCst) {
-                match client.carry_out_revocations(&gh, &lookup) {
+                if !expired
+                    && clock() >= provider_expires_at.saturating_sub(BROKER_EXPIRY_LEAD_SECS)
+                {
+                    expired = broker_expiry(&client, adapter, &operation_id, &lookup, log);
+                }
+                match client.carry_out_revocations(adapter, &lookup) {
                     Ok(0) => {}
                     Ok(n) => log(&format!("carried out {n} revocation order(s)")),
                     Err(e) => log(&format!("revocation poll failed: {e:?}")),
                 }
-                // The GitHub App adapter implements no rotation operation, so
-                // an order for it is reported `Unsupported` and the job fails.
-                match RotationCarrier::new(&client, &gh).carry_out() {
+                // An adapter that implements no rotation operation reports an
+                // order `Unsupported`, and the job fails.
+                match RotationCarrier::new(&client, adapter).carry_out() {
                     Ok(0) => {}
                     Ok(n) => log(&format!("carried out {n} rotation order(s)")),
                     Err(e) => log(&format!("rotation poll failed: {e:?}")),
@@ -217,6 +261,32 @@ pub fn run<S: AppJwtSigner>(
             Outcome::NotIssued
         }
     }
+}
+
+/// The broker's own revocation at the expiry it reported. True once the
+/// provider confirmed it, so it is not tried again.
+fn broker_expiry(
+    client: &ProviderClient,
+    adapter: &dyn ProviderAdapter,
+    op: &[u8; 16],
+    lookup: crate::provider_client::HandleLookup<'_>,
+    log: &dyn Fn(&str),
+) -> bool {
+    let Some(handle) = lookup(op) else {
+        return true;
+    };
+    // Core records the order first, so it accepts the report below. A core
+    // that cannot be reached does not stop the revocation at the provider.
+    let ordered = client.request_revoke(*op);
+    let outcome = adapter.revoke(&handle, op);
+    let reported = client.report_revoke(*op, outcome);
+    log(&format!(
+        "provider expiry reached, revoked by the broker op={} provider_revoke={outcome:?} core_order={} core_report={}",
+        hex(op),
+        if ordered.is_ok() { "ok" } else { "failed" },
+        if reported.is_ok() { "ok" } else { "failed" },
+    ));
+    outcome == RevokeOutcome::Confirmed
 }
 
 /// Serves the orders of `carrier` only, until `stop` is set. It mints

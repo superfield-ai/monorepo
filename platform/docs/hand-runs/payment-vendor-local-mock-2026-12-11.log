@@ -1,0 +1,53 @@
+# Hand run, 2026-12-11T18:02:00Z, host Linux 6.8.0-147-generic, uid 1003 (not root), commit 62f459676c17969da23a9b29aba33fcb1bb010ad
+# docker 29.1.3, image stripe/stripe-mock@sha256:aa542a16527a73c5f81a10d3654fa7a1dd5cb46b51606f8c0c05cf7e8b814484
+
+## 1. The journey and the settlement suite against stripe-mock (tier vendor-local-mock)
+running 1 test
+test payment_adapter_stripe::tests::checkout_against_stripe_mock_settles_once_and_refuses_bad_notices has been running for over 60 seconds
+stripe-mock stripe/stripe-mock@sha256:aa542a16527a73c5f81a10d3654fa7a1dd5cb46b51606f8c0c05cf7e8b814484 at http://127.0.0.1:32770
+session cs_test_Rr9RjIoo50Gdw0u pay_url https://checkout.stripe.com/pay/c/cs_test_a1YS1URlnyQCN5fUUduORoQ7Pw41PJqDWkIVQCpJPqkfIhd6tVY8XB1OLY amount 500 USD
+notice t=1797012357,v1=b2061501a26b9161130d3b2f4f9be09be45bb8e2cdc338c31aeced0edb8a2356
+{"data":{"object":{"amount_total":500,"currency":"usd","id":"cs_test_Rr9RjIoo50Gdw0u","mode":"payment","object":"checkout.session","payment_intent":"pi_cs_test_Rr9RjIoo50Gdw0u","payment_method_types":["card"],"payment_status":"paid"}},"id":"evt_cs_test_Rr9RjIoo50Gdw0u","object":"event","type":"checkout.session.completed"}
+settled Credit { credit_id: "debbdb44-a811-4f70-822d-01551aa522fe", tenant_id: "agent-a", payment_id: "aebe8e0e-7f08-4f22-b458-61684ef41bfb", amount_minor: 500, currency: "USD" }
+replayed: credits 1
+another secret: refused
+old timestamp: refused
+tampered body: refused
+ledger [[Some("stripe"), Some("cs_test_Rr9RjIoo50Gdw0u"), Some("500"), Some("500"), Some("pi_cs_test_Rr9RjIoo50Gdw0u")]]
+settlement suite: passed over the adapter
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; finished in 245.79s
+containers left running from the image: 0
+
+## 2. The scheme's checks, which also run in CI
+running 5 tests
+i....
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 317 filtered out; finished in 0.04s
+
+## 3. Defeat run: the signature check removed. The bad-signature notice is then accepted, and the tests fail.
+ platform/src/payment_adapter_stripe.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+thread 'payment_adapter_stripe::tests::a_signed_notice_verifies_and_bad_ones_are_refused' (2204168) panicked at platform/src/payment_adapter_stripe.rs:390:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 321 filtered out; finished in 0.00s
+test payment_adapter_stripe::tests::checkout_against_stripe_mock_settles_once_and_refuses_bad_notices has been running for over 60 seconds
+thread 'payment_adapter_stripe::tests::checkout_against_stripe_mock_settles_once_and_refuses_bad_notices' (2204492) panicked at platform/src/payment_adapter_stripe.rs:546:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 321 filtered out; finished in 127.47s
+
+## 4. Defeat run: the tolerance removed. An old timestamp is then accepted, and the tests fail.
+ platform/src/payment_adapter_stripe.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+thread 'payment_adapter_stripe::tests::a_signed_notice_verifies_and_bad_ones_are_refused' (2243842) panicked at platform/src/payment_adapter_stripe.rs:413:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 321 filtered out; finished in 0.00s
+thread 'payment_adapter_stripe::tests::checkout_against_stripe_mock_settles_once_and_refuses_bad_notices' (2244108) panicked at platform/src/payment_adapter_stripe.rs:552:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 321 filtered out; finished in 43.08s
+
+## 5. Defeat run: the vendor named in a file outside the adapter. The guard fails.
+ platform/src/payments.rs | 1 +
+ 1 file changed, 1 insertion(+)
+thread 'payments::tests::no_vendor_is_named_outside_an_adapter' (2271140) panicked at platform/src/payments.rs:2118:17:
+platform/src/payments.rs names stripe
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 321 filtered out; finished in 0.03s
+
+## 6. After the defeat runs, the tree is clean and the tests pass again
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; finished in 28.62s
+containers left running from the image: 0

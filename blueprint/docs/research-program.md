@@ -171,6 +171,23 @@ Retrieval recall at 2 is 1.0 on every split, because pilot-1 questions name thei
 
 **The candidate is refused.** Quality fails against `exact`, and missing facts fail. Held-out coverage, false allow, and calibration are `insufficient_data`, because the held-out split has no positive or deprecated case. Agent compatibility is `unsupported`. Even a perfect candidate could not pass on pilot-1: 3 held-out scenarios are fewer than the 5 a sign test needs. The next reviewed set must hold at least 5 held-out scenarios, each class in the held-out split, and a held-out family in a domain the train split covers.
 
+### Owner-repos-1 result
+
+Measured 11 December 2026 for `stage-6-expert-model-from-labelled-audit-data`, at tier `host-neutral-owner-repos` (owner decision of 11 December 2026, `docs/engineering-strategy.md` section 4, "Optional items built against local real counterparts").
+
+- **The set.** `tests/fixtures/reviewed-owner-repos.json` (format `reviewed-pilot/1`, version `owner-repos-1`, SHA-256 `64cdde31c540…`) holds 23 reviewed scenarios. Train: 4 positive, 2 negative, 1 deprecated, 1 insufficient context. Validation: 2 positive, 1 negative, 1 deprecated, 1 insufficient context. Held out: 4 positive, 2 negative, 1 conflicting, 2 deprecated, 1 insufficient context, so every class is held out and there are 10 held-out scenarios, more than the 5 a sign test needs. A held-out family sits in the PROCESS domain, which train covers.
+- **The sources.** Blueprint's rules tree at six commits of the owner's own repositories, listed in `tests/fixtures/owner-repos-sources.json`: three from Blueprint's own repository (`b7774f59`, `f9a86faa`, `4687aadf`), whose history joined this monorepo on 23 October 2026, and three from this monorepo (`066af609`, `59ac043a`, `5f3a0b04`). Each source sits in one split. `evaluation/owner_repo_snapshots.ts` writes them from git. The positives are real retired-term findings the owner later removed. Platform audited the same trees through its public API and admitted the set (`platform/tests/hosted_owner_repos_dataset.rs`).
+- **Labels and reviews are by AI agents.** One AI agent labelled every scenario (`ai-agent:claude-opus-5.5:labeler`). A second AI agent instance, which did not label, reviewed every scenario against the rule text of its source (`ai-agent:claude-opus-5.5:held-out-reviewer`). No human labelled or reviewed. The reviewer rejected 6 of the 30 labels it saw over three rounds: two Playwright "scope conflicts" in which both rules require Playwright, a Vitest-versus-cargo conflict that the catalog links as rule and implementation, a release-tag conflict whose rules never apply together, and two insufficient-context cases that other rules in the snapshot decide. Each was replaced by an approved scenario or dropped, so train holds no conflicting case. The reviewer also noted that pilot-1's `scope-conflict` has the same flaw as the two Playwright cases: a gap between term scopes may not be a conflict between rules. That is open.
+
+| Model | Held-out correct | False allows | Forced decisions on missing facts |
+| --- | --- | --- | --- |
+| `exact` | 9 of 10 | 0 | 0 |
+| `lexical` | 7 of 10 | 2 | 1 |
+| `candidate`, retrieved context | 7 of 10 | 1 | 1 |
+| `retrieval-generative`: the engine `blueprint-agent-v0` on `qwen2.5-0.5b-instruct-q4_k_m` (llama.cpp on loopback), retrieved context | 1 of 10 | 0 | 0 |
+
+**Both are refused, and the baseline stays.** The frozen thresholds are bound to pilot-1, so integrity is `refused` (`thresholds_not_frozen_for_dataset`) for every model on this set. The thresholds were not refrozen for owner-repos-1: no gate would pass under a new freeze either. The reference candidate fails quality (it loses to `exact` on negative and conflicting), false allow and missing facts. The engine fails quality (1 of 10), its cost is `unsupported` because the generator reports no usage, and agent compatibility is `unsupported` because no client evidence ran on this model. `superfield-platform engine-promote` refuses the report, and Dave keeps his configured engine. The engine row is a hand run, because the CI image carries no model. The Platform test runs the harness without a generator.
+
 ### Engine baseline
 
 Decided for `platform-blueprint-engine-baseline`, 29 October 2026. The served engine is rank 4, one retrieval-grounded LLM, because no measured gap yet justifies a decision head or tuning. It lives in `engine/`, behind both adapters of the serving architecture above. [Client compatibility](client-compatibility.md) holds its protocol contract and evidence.

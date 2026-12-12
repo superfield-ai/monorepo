@@ -1,0 +1,36 @@
+# ccsd-m5-two-host-evidence-optional PKCS#11 seal hand run, 2026-12-11T19:38:08Z, commit f5ad781054c2b2766cf5b9d00129ae13667c3b0e, tier pkcs11-software-token
+# SoftHSM2 2.7.0 built from source into $HOME/.local as the user, no root (the build of ccsd-m3-hardware-approver-ceremony-optional)
+$ CCSD_PKCS11_MODULE=$HOME/.local/lib/softhsm/libsofthsm2.so cargo test -p ccsd-core --test pkcs11_seal_qualification -- --ignored --nocapture
+
+running 1 test
+ccsd pkcs11 seal qualification run record
+test pkcs11_seal_qualifies_against_a_software_token_and_fails_closed_without_it ... tier pkcs11-software-token
+library_path $HOME/.local/lib/softhsm/libsofthsm2.so
+library SoftHSM / Implementation of PKCS11 version 2.7 (cryptoki 3.2)
+slot 1281396624 token "ccsd-seal-a" model "SoftHSM v2" serial 8ac7accb4c608f90
+slot 896139451 token "ccsd-seal-b" model "SoftHSM v2" serial 75f4b7acb56a00bb
+token ccsd-seal-a key kek-wrap-a: CKA_SENSITIVE true, CKA_EXTRACTABLE false, CKA_NEVER_EXTRACTABLE true, CKA_LOCAL true, CKA_VALUE unreadable
+token ccsd-seal-b key kek-wrap-b: CKA_SENSITIVE true, CKA_EXTRACTABLE false, CKA_NEVER_EXTRACTABLE true, CKA_LOCAL true, CKA_VALUE unreadable
+capabilities Capabilities { name: "pkcs11-token-wrapped-kek", profile: "pkcs11-software-token", key_bytes_return_to_process: true, resists_host_root: false, hardened: false }
+wrapped kek file 92 bytes
+qualification PASS health-and-capabilities: profile pkcs11-software-token name pkcs11-token-wrapped-kek key bytes return to process true resists host root false hardened false
+qualification PASS roundtrip: 105 byte blob
+qualification PASS binding: 5 of 5 binding fields changed, each refused
+qualification PASS tamper: 210 bit flips, 105 truncations and 1 extension refused
+qualification PASS nonce: 64 seals of one key under one binding, 64 distinct blobs
+qualification PASS seal-binding: other epoch, other configuration and oversize plaintext refused
+qualification PASS other-instance: neither instance opens the other's blob
+qualify: PASS, one blob sealed for the absent and back phases
+ok
+test pkcs11_seal_qualifies_against_a_software_token_and_fails_closed_without_it ... absent: open with the token removed refused Unavailable, no fallback, nothing unsealed
+ok
+test pkcs11_seal_qualifies_against_a_software_token_and_fails_closed_without_it ... live removal: unseal Err(Unavailable), seal Err(Unavailable), health Unavailable
+ok
+test pkcs11_seal_qualifies_against_a_software_token_and_fails_closed_without_it ... back: the token returned and the same blob opened under the same KEK
+ok
+not proven: a hardware token. SoftHSM2 keeps its keys in files of this UID, so the seal does not resist host root
+test pkcs11_seal_qualifies_against_a_software_token_and_fails_closed_without_it ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+
+exit 0

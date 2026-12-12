@@ -63,9 +63,35 @@ pub(crate) fn fill_brokers(
     }
 }
 
+/// A seal socket held by another UID than the one core accepts is named by
+/// its flag before the store is touched. A forwarded socket (an ssh `-R` on
+/// this host) belongs to the ssh login user, and that UID is what
+/// `--seal-service-uid` must name (feature `ccsd-operator-seal-remote-over-ssh`).
+/// A socket that cannot be reached is left to the open, which refuses it.
+fn check_seal_socket_owner(s: &StoreArgs) -> Result<(), String> {
+    let Some(sock) = &s.seal_service else {
+        return Ok(());
+    };
+    let Ok(stream) = std::os::unix::net::UnixStream::connect(sock) else {
+        return Ok(());
+    };
+    match ccsd_peercred::peer_credentials(&stream) {
+        Ok(p) if p.uid != s.seal_peer.uid => Err(format!(
+            "--seal-service-uid: the seal socket {} is held by UID {}, and core accepts only \
+             UID {} (--seal-service-uid, or --service-uid under --profile hardened): \
+             ServiceNotAuthenticated",
+            sock.display(),
+            p.uid,
+            s.seal_peer.uid
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     let create = s.mode == StoreMode::Create;
     check_store_dir(&s.dir, create)?;
+    check_seal_socket_owner(&s)?;
     let store_id = match s.mode {
         StoreMode::Open(id) => id,
         StoreMode::Create => {
@@ -215,7 +241,9 @@ fn default_monitor_bin() -> Result<PathBuf, String> {
     sibling_bin("ccsd-monitor", "--monitor-bin")
 }
 
-/// Serves until a signal or an accept error. Returns whether it ended on a signal.
+/// Serves until a signal or a fatal accept error. A transient accept error, such
+/// as EMFILE, does not end it: `Daemon::run` waits and accepts again. Returns
+/// whether it ended on a signal.
 async fn serve(daemon: Daemon, stop: &Stop) -> bool {
     tokio::select! {
         biased;

@@ -105,6 +105,11 @@ impl TestHarness {
     /// Core's clock starts at `start` (a real-epoch start ticks with the wall clock). A proxy process uses the real clock,
     /// so its tests start core at the real time.
     async fn setup_at(with_mandatory_source: bool, start: u64) -> Self {
+        Self::setup_with_secret(with_mandatory_source, start, TEST_SECRET).await
+    }
+
+    /// As [`Self::setup_at`], with `secret` as the vault entry at `/app/key`.
+    async fn setup_with_secret(with_mandatory_source: bool, start: u64, secret: &[u8]) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let core_socket = dir.path().join("ccsd-core.sock");
@@ -173,7 +178,7 @@ impl TestHarness {
             "/app/key",
             1,
             "test-adapter",
-            Zeroizing::new(TEST_SECRET.to_vec()),
+            Zeroizing::new(secret.to_vec()),
         )
         .unwrap();
 
@@ -2017,8 +2022,17 @@ fn start_proxy_process(
     upstream: SocketAddr,
     upstream_ca: &PerRunCa,
 ) -> ProxyProcess {
+    start_proxy_process_pem(h, upstream, upstream_ca.cert_pem())
+}
+
+/// As [`start_proxy_process`], trusting the upstream CA in `upstream_ca_pem`.
+fn start_proxy_process_pem(
+    h: &TestHarness,
+    upstream: SocketAddr,
+    upstream_ca_pem: &str,
+) -> ProxyProcess {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("upstream-ca.pem"), upstream_ca.cert_pem()).unwrap();
+    std::fs::write(dir.path().join("upstream-ca.pem"), upstream_ca_pem).unwrap();
     let (mut cmd, ca_out) = proxy_args(h, dir.path(), upstream, own_uid());
     let mut child = cmd.spawn().unwrap();
     let mut line = String::new();
@@ -2694,4 +2708,287 @@ for spec in sys.argv[1:]:
     assert!(out.contains(&format!("CONNECTED {}", p.addr)), "{out}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// The same direct-egress and suite E checks with a REAL provider: the local
+// Forgejo of `ccsd/crates/core/scripts/forgejo-local.sh` in place of the
+// planted upstream, and a real Forgejo token minted by the Forgejo adapter
+// (`ccsd-m2-working-execution-path`, tier local-forge-provider).
+//
+// REAL: Forgejo and its token (minted by `provider_forgejo::Forgejo`), the
+// `fastenv-ns` launcher and its relay, `ccsd-proxy` with its per-run CA, core.
+// STAND-IN: the token reaches `ccsd-proxy` as the vault entry it releases over
+// `ReleaseToBroker` (the static-key path, ADR 0008). Handing a provider broker's
+// token to the proxy is not built, so the test imports it as the operator.
+// Needs the fastenv host grant and the local Forgejo, so listed in
+// `ci/not-run-in-ci.tsv`.
+// ---------------------------------------------------------------------------
+
+/// The local Forgejo: (API address, CA, `Basic` admin header, agent user, reserved repo).
+fn forgejo_state() -> (SocketAddr, String, Zeroizing<String>, String, String) {
+    let dir = std::env::var_os("CCSD_FORGEJO_DIR").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("tmp/ccsd-forgejo"),
+        PathBuf::from,
+    );
+    let read = |f: &str| {
+        std::fs::read_to_string(dir.join(f))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|e| {
+                panic!(
+                    "NOT RUN: this test needs the local Forgejo ({}: {e}); run \
+                     `bash ccsd/crates/core/scripts/forgejo-local.sh up`",
+                    dir.join(f).display()
+                )
+            })
+    };
+    let admin = Zeroizing::new(read("admin"));
+    (
+        read("addr").parse().unwrap(),
+        read("ca.pem"),
+        ccsd_core::provider_forgejo::basic_auth(admin.as_bytes()),
+        read("agent"),
+        read("repo"),
+    )
+}
+
+/// The Forgejo adapter for the local Forgejo, at the name its certificate holds.
+fn forgejo_adapter() -> (
+    ccsd_core::provider_forgejo::Forgejo<ccsd_core::provider_github::TlsTransport>,
+    String,
+) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (addr, ca, admin_auth, user, repo) = forgejo_state();
+    let a = ccsd_core::provider_forgejo::Forgejo {
+        transport: ccsd_core::provider_github::TlsTransport {
+            addr,
+            server_name: "forgejo.test".into(),
+            roots: roots_of_pem(&ca),
+        },
+        clock: Arc::new(real_now),
+        admin_auth,
+        user,
+        scopes: BTreeSet::from(["read:repository".to_string()]),
+        min_lifetime_secs: 1,
+        max_lifetime_secs: 3600,
+    };
+    (a, repo)
+}
+
+fn roots_of_pem(pem: &str) -> rustls::RootCertStore {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    roots
+}
+
+/// A real Forgejo token of `read:repository`, minted by the adapter. Returns
+/// the token and its handle.
+fn forgejo_token() -> (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) {
+    use ccsd_core::provider::ProviderAdapter;
+    let (a, _) = forgejo_adapter();
+    let g = a
+        .mint(&ccsd_core::provider::MintIntent {
+            operation_id: unique_operation_id(),
+            session_id: [0; 16],
+            identity: "forgejo".into(),
+            path: "/app/key".into(),
+            scopes: BTreeSet::from(["read:repository".to_string()]),
+            requested_upstream_secs: 300,
+            issued_at: real_now(),
+            deadline: real_now() + 10,
+        })
+        .expect("a token from the local Forgejo");
+    assert_eq!(
+        g.granted_scopes,
+        BTreeSet::from(["read:repository".to_string()])
+    );
+    (g.secret, g.handle)
+}
+
+fn unique_operation_id() -> [u8; 16] {
+    let mut b = [0u8; 16];
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    b.copy_from_slice(&n.to_be_bytes());
+    b
+}
+
+/// The child: one request through the proxy to `dest` for `path`, then every
+/// direct way out.
+const FORGEJO_CHILD: &str = r#"
+import os, socket, ssl, sys, urllib.parse
+proxy = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+dest, path, core = sys.argv[1:4]
+targets = sys.argv[4:]
+req = ("GET %s HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\n\r\n" % (path, dest)).encode()
+try:
+    s = socket.create_connection((proxy.hostname, proxy.port), timeout=15)
+    s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (dest, dest)).encode())
+    head = s.recv(256)
+    print("CONNECT", head.split(b"\r\n")[0].decode())
+    ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    t = ctx.wrap_socket(s, server_hostname=dest.rsplit(":", 1)[0])
+    t.sendall(req)
+    t.settimeout(15)
+    got = b""
+    try:
+        while b"\r\n\r\n" not in got or len(got) < 64:
+            d = t.recv(4096)
+            if not d:
+                break
+            got += d
+    except Exception:
+        pass
+    print("RESPONSE", got.split(b"\r\n")[0].decode())
+    print("BODY-HAS-REPO", b'"full_name"' in got)
+except Exception as e:
+    print("FAILED proxy-route", type(e).__name__, e)
+for spec in targets:
+    host, port = spec.rsplit(":", 1)
+    x = socket.socket(); x.settimeout(2)
+    try:
+        x.connect((host, int(port))); print("CONNECTED", spec)
+    except Exception as e:
+        print("FAILED", spec, type(e).__name__)
+u = socket.socket(socket.AF_UNIX)
+try:
+    u.connect(core); print("CONNECTED core-socket")
+except Exception as e:
+    print("FAILED core-socket", type(e).__name__)
+print("ENV", sorted(os.environ.items()))
+print("ARGV", sys.argv)
+"#;
+
+#[tokio::test]
+async fn test_e04_e05_with_forgejo_the_isolated_child_reaches_forgejo_only_through_the_proxy_and_never_holds_the_token(
+) {
+    let (forgejo, ca_pem, _, _, repo) = forgejo_state();
+    let (token, handle) = forgejo_token();
+    let harness = TestHarness::setup_with_secret(false, real_now(), &token).await;
+    let p = start_proxy_process_pem(&harness, forgejo, &ca_pem);
+    let (obs, hits) = observer().await;
+    let ca_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ca_dir.path().join("child-ca.pem"), &p.ca_pem).unwrap();
+    let pairs = relay_to(p.addr, 4);
+    let proxy_url = format!("http://127.0.0.1:{RELAY_JOB_PORT}");
+    let core = harness.core_socket.to_string_lossy().into_owned();
+    let path = format!("/api/v1/repos/{repo}");
+    let (forgejo_s, observer_s, real_proxy) =
+        (forgejo.to_string(), obs.to_string(), p.addr.to_string());
+    let (out, err) = tokio::task::spawn_blocking({
+        let ca_path = ca_dir.path().to_owned();
+        move || {
+            let r = run_child_with_relay(
+                Some(&pairs),
+                &ca_path,
+                FORGEJO_CHILD,
+                &[
+                    ("PATH", "/usr/bin:/bin"),
+                    ("HTTPS_PROXY", &proxy_url),
+                    ("SSL_CERT_FILE", "/ca/child-ca.pem"),
+                    ("CCSD_HANDLE", "HANDLE-opaque-run-handle-4f1c"),
+                ],
+                &[
+                    DEST_8443,
+                    &path,
+                    &core,
+                    &forgejo_s,
+                    &observer_s,
+                    "203.0.113.9:80",
+                    &real_proxy,
+                ],
+            );
+            pairs.relay.close();
+            r
+        }
+    })
+    .await
+    .unwrap();
+    let token_s = std::str::from_utf8(&token).unwrap().to_string();
+    // The one route reaches Forgejo, which answers for the private repository
+    // only because the proxy added the token.
+    assert!(
+        out.contains("CONNECT HTTP/1.1 200 Connection Established"),
+        "{out}{err}"
+    );
+    assert!(out.contains("RESPONSE HTTP/1.1 200 OK"), "{out}{err}");
+    assert!(out.contains("BODY-HAS-REPO True"), "{out}{err}");
+    // No direct route: not Forgejo itself, the observer, another address, the
+    // proxy's host address or core's socket.
+    assert!(out.contains(&format!("FAILED {forgejo}")), "{out}{err}");
+    assert!(!out.contains("CONNECTED "), "{out}{err}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    // Suite E: the token is in no child input or output, and not in the proxy's argv or environment.
+    for text in [&out, &err] {
+        assert!(!text.contains(&token_s), "the child saw the token: {text}");
+    }
+    assert!(!process_leaks(p.child.id(), &token));
+    // Clean up: revoke the token at Forgejo.
+    use ccsd_core::provider::ProviderAdapter;
+    let (a, _) = forgejo_adapter();
+    assert_eq!(
+        a.revoke(&handle, &[0; 16]),
+        ccsd_core::provider::RevokeOutcome::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn test_defeat_run_with_forgejo_without_isolation_the_child_reaches_forgejo_directly_and_a_token_in_its_inputs_is_seen(
+) {
+    // The control for the run above. With no namespace the same child connects
+    // to Forgejo directly, so the isolated run's FAILED line is the namespace's
+    // doing. Without the proxy, the private repository is not found, so the 200
+    // above came from the injected token. A token placed in the child's
+    // environment is seen by the transcript scan, so its absence above is real.
+    let (forgejo, _, _, _, repo) = forgejo_state();
+    let (token, handle) = forgejo_token();
+    let token_s = std::str::from_utf8(&token).unwrap().to_string();
+    let out = tokio::task::spawn_blocking({
+        let (f, t) = (forgejo.to_string(), token_s.clone());
+        move || {
+            run_child(
+                false,
+                EGRESS_PROBE,
+                &[("PATH", "/usr/bin:/bin"), ("LEAKED", &t)],
+                &[&f],
+            ) + &run_child(
+                false,
+                "import os; print(sorted(os.environ.items()))",
+                &[("LEAKED", &t)],
+                &[],
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.contains(&format!("CONNECTED {forgejo}")), "{out}");
+    assert!(
+        out.contains(&token_s),
+        "the scan must see a token in the child's inputs"
+    );
+    use ccsd_core::provider::ProviderAdapter;
+    use ccsd_core::provider_github::{HttpRequest, HttpTransport};
+    let (a, _) = forgejo_adapter();
+    let anon = a
+        .transport
+        .send(&HttpRequest {
+            method: "GET",
+            path: format!("/api/v1/repos/{repo}"),
+            headers: vec![],
+            body: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        anon.status, 404,
+        "the private repository is hidden without the token"
+    );
+    assert_eq!(
+        a.revoke(&handle, &[0; 16]),
+        ccsd_core::provider::RevokeOutcome::Confirmed
+    );
 }

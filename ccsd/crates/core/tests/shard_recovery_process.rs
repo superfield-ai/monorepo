@@ -880,6 +880,7 @@ fn d05_a_replaced_host_activates_only_after_fencing_evidence() {
             uid: me(),
             evidence: FencingEvidence::TrustedInfrastructure,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },

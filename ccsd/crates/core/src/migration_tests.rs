@@ -532,6 +532,7 @@ fn a_backup_from_before_the_move_does_not_restore_over_the_moved_shard() {
         uid: ADMIN,
         evidence: FencingEvidence::DevelopmentUnfenced,
         freshness: Freshness::Checkpoint {
+            incarnation: info.incarnation,
             counter: report.vault_counter,
             manifest_hash: info.manifest_hash,
         },
