@@ -177,8 +177,10 @@ fn a_publish_that_moves_the_counter_or_incarnation_back_is_refused() {
     let mut later = body(3);
     later.incarnation = 2;
     assert!(svc.publish(&later).is_ok());
-    // The old incarnation may not publish a lower counter than the newest.
+    // The old incarnation may not publish once the later one has, whatever
+    // its counter (review of 11 December 2026, finding C2).
     assert_eq!(svc.publish(&body(2)), Err(CheckpointError::Stale));
+    assert_eq!(svc.publish(&body(9)), Err(CheckpointError::Stale));
     // The newest is what was last accepted, never the refused ones.
     let n = svc.newest(STORE).unwrap().unwrap().checkpoint().unwrap();
     assert_eq!((n.body.incarnation, n.body.vault_counter), (2, 3));

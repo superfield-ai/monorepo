@@ -60,3 +60,6 @@ This is the working plan for expanding Blueprint from a rule catalog into a sour
 ## Immediate next work
 
 The [source inventory](source-inventory.md), [draft task contracts](task-contracts.md), and [client compatibility contract](client-compatibility.md) define the initial corpus, labeling targets, and two target CLIs. Next, review source rights, label a representative pilot set, establish a callable LLM baseline, and run both CLIs against protocol adapters. Set numerical acceptance thresholds from that evidence. Model architecture and training infrastructure follow from those decisions.
+
+**Status, 11 December 2026.** Steps 2 and 3 have a first run over the owner's own repositories: the reviewed set `owner-repos-1`, admitted by Platform with its provenance, and its baselines ([Owner-repos-1 result](research-program.md#owner-repos-1-result)). No candidate passed the frozen gates, so nothing was promoted and no model was trained. The next set needs thresholds frozen for it, a pinned upstream model that beats `exact`, and agent-compatibility evidence on that model.
+

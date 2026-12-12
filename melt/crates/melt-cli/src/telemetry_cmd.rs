@@ -610,7 +610,7 @@ mod tests {
 
     const BROKER: [(&str, &str); 4] = [
         ("MELT_DB_HOST", "/srv/ccsd/app/pg"),
-        ("MELT_DB_PORT", "5432"),
+        ("MELT_DB_PORT", "6544"),
         ("MELT_DB_USER", "app_rw"),
         ("MELT_DB_NAME", "superfield_app"),
     ];

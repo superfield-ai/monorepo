@@ -19,6 +19,8 @@ pub enum Authority {
     OperatorCli { dir: String },
     /// Made by code inside the test process. It does not count.
     InProcess,
+    /// Issued over ACME by the authority at `directory` (the tier `local-acme-separate-host`: a local Pebble).
+    Acme { directory: String },
 }
 
 /// One certificate of the chain the edge served.
@@ -37,6 +39,8 @@ pub struct Record {
     pub scenario: String,
     pub addr: String,
     pub port: u16,
+    /// The DNS name clients reach the edge by, or the address when they use the address.
+    pub name: String,
     pub origin: String,
     pub tier: String,
     pub authority: Authority,
@@ -47,6 +51,28 @@ pub struct Record {
 }
 
 pub const TIER_NOTE: &str = "host-neutral target, not the real production host";
+
+/// The tier of a run on a separate host whose name a local DNS server resolves and whose certificate a local ACME
+/// authority issued (owner decision of 11 December 2026, `docs/engineering-strategy.md` section 4).
+pub const SEPARATE_HOST_TIER: &str = "local-acme-separate-host";
+
+/// The full tier text of a `local-acme-separate-host` run. It says what is not proven.
+pub fn separate_host_tier() -> String {
+    format!(
+        "{SEPARATE_HOST_TIER}: {TIER_NOTE} (a separate container host with its own network namespace and address, \
+         sharing the developer host's kernel; the name from a local CoreDNS; the certificate over ACME from a local \
+         Pebble authority; not public DNS, not a public certificate authority)"
+    )
+}
+
+/// True for an address on the developer host's own loopback.
+pub fn is_loopback(addr: &str) -> bool {
+    addr == "localhost"
+        || addr
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
 
 /// The tier's name for an address.
 pub fn tier_of(addr: &str) -> String {
@@ -67,11 +93,24 @@ pub fn refusals(r: &Record) -> Vec<String> {
             r.addr
         ));
     }
-    if !r.origin.starts_with(&format!("https://{}:", r.addr)) {
+    if !r.origin.starts_with(&format!("https://{}:", r.addr))
+        && !r.origin.starts_with(&format!("https://{}:", r.name))
+    {
         why.push(format!(
-            "the origin {} is not https on the named host target address {}",
-            r.origin, r.addr
+            "the origin {} is not https on the named host target address {} or its name {}",
+            r.origin, r.addr, r.name
         ));
+    }
+    if r.tier.starts_with(SEPARATE_HOST_TIER) {
+        if is_loopback(&r.addr) {
+            why.push(format!(
+                "a loopback edge on the developer host ({}) is not separate-host evidence",
+                r.addr
+            ));
+        }
+        if !matches!(r.authority, Authority::Acme { .. }) {
+            why.push("the certificate was not issued over ACME, so the run is not separate-host evidence".into());
+        }
     }
     if r.authority == Authority::InProcess {
         why.push(
@@ -150,14 +189,16 @@ pub fn line(r: &Record) -> String {
         })
         .collect();
     let authority = match &r.authority {
-        Authority::OperatorCli { .. } => "operator-cert-cli",
-        Authority::InProcess => "in-process",
+        Authority::OperatorCli { .. } => "operator-cert-cli".to_string(),
+        Authority::InProcess => "in-process".to_string(),
+        Authority::Acme { directory } => format!("acme({directory})"),
     };
     format!(
-        "scenario={} host-target={}:{} origin={} tier=\"{}\" authority={} verified={} chain={}",
+        "scenario={} host-target={}:{} name={} origin={} tier=\"{}\" authority={} verified={} chain={}",
         r.scenario,
         r.addr,
         r.port,
+        r.name,
         r.origin,
         r.tier,
         authority,
@@ -252,22 +293,22 @@ pub fn describe_pem(pem: &str) -> Result<Cert, String> {
 }
 
 /// Connect to `addr:port` the way an outside client does, take the chain the edge serves, and verify its leaf
-/// against the authority file `ca` for `addr`. Returns the chain (leaf first) and whether the leaf verified.
+/// against the authority file `ca` for `name` (an address or a DNS name). The certificates the edge served above
+/// the leaf are offered as untrusted intermediates, so a chain through an intermediate verifies only up to `ca`.
+/// Returns the chain (leaf first) and whether the leaf verified.
 pub fn observe(
     addr: &str,
+    name: &str,
     port: u16,
     ca: &Path,
     scratch: &Path,
 ) -> Result<(Vec<Cert>, bool), String> {
-    let shown = openssl(
-        &[
-            "s_client",
-            "-connect",
-            &format!("{addr}:{port}"),
-            "-showcerts",
-        ],
-        b"",
-    )?;
+    let connect = format!("{addr}:{port}");
+    let mut args = vec!["s_client", "-connect", &connect, "-showcerts"];
+    if name.parse::<std::net::IpAddr>().is_err() {
+        args.extend(["-servername", name]);
+    }
+    let shown = openssl(&args, b"")?;
     let blocks = pem_blocks(&shown);
     let chain = blocks
         .iter()
@@ -278,22 +319,22 @@ pub fn observe(
     };
     let leaf_file = scratch.join("served-leaf.pem");
     std::fs::write(&leaf_file, leaf).map_err(|e| e.to_string())?;
-    let is_ip = addr.parse::<std::net::IpAddr>().is_ok();
-    let verified = openssl(
-        &[
-            "verify",
-            "-CAfile",
-            ca.to_str().unwrap(),
-            if is_ip {
-                "-verify_ip"
-            } else {
-                "-verify_hostname"
-            },
-            addr,
-            leaf_file.to_str().unwrap(),
-        ],
-        b"",
-    )
-    .is_ok();
+    let above_file = scratch.join("served-above-leaf.pem");
+    std::fs::write(&above_file, blocks[1..].concat()).map_err(|e| e.to_string())?;
+    let is_ip = name.parse::<std::net::IpAddr>().is_ok();
+    let mut args = vec!["verify", "-CAfile", ca.to_str().unwrap()];
+    if blocks.len() > 1 {
+        args.extend(["-untrusted", above_file.to_str().unwrap()]);
+    }
+    args.extend([
+        if is_ip {
+            "-verify_ip"
+        } else {
+            "-verify_hostname"
+        },
+        name,
+        leaf_file.to_str().unwrap(),
+    ]);
+    let verified = openssl(&args, b"").is_ok();
     Ok((chain, verified))
 }

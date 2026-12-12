@@ -2,6 +2,47 @@
 // through the one content-addressed store in the user's XDG cache. The
 // logic lives in `forge_rustc_cache::host`; this is the surface.
 
+/// `forgectl cache`: route host cargo builds through forge-rustc-cache and
+/// report on the store in `$XDG_CACHE_HOME/forge-rustc-cache`.
+#[derive(Subcommand, Debug)]
+pub enum CacheCommands {
+    /// Write the managed `.cargo/config.toml` at each root, so every cargo
+    /// build below it compiles through the shared store.
+    Enable {
+        /// A worktree folder to cover (repeatable). Default: this repo's own
+        /// `$HOME/tmp/superfield-worktrees/<repo>`. A checkout is always
+        /// refused.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// The wrapper to name. Default: forge-rustc-cache next to forgectl.
+        #[arg(long)]
+        wrapper: Option<PathBuf>,
+        /// Write even in a worktree folder holding something other than this
+        /// repo's worktrees. Never overrides the checkout refusal.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the managed config at each root (a file forgectl did not write
+    /// is left alone).
+    Disable {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+    },
+    /// The store's size, budget, hits and misses, and the recent builds.
+    Status {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// How many recent builds to list.
+        #[arg(long, default_value_t = 10)]
+        builds: usize,
+    },
+    /// Set the store's size budget (`40G`, `512M`, bytes).
+    Budget { size: String },
+    /// Remove every entry with a writable output file, then evict least
+    /// recently used entries until the store fits its budget.
+    Evict,
+}
+
 fn cache_home() -> Result<std::path::PathBuf, String> {
     std::env::var_os("HOME")
         .map(std::path::PathBuf::from)

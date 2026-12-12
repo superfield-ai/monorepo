@@ -1,5 +1,7 @@
 //! The audit shipper process (ADR 0024), started and supervised by `ccsd`:
-//! `ccsd-audit-shipper --core-socket PATH --sink PATH [--verifier PATH] [--poll-ms N]`.
+//! `ccsd-audit-shipper --core-socket PATH --sink PATH [--sink-uid N] [--verifier PATH] [--poll-ms N]`.
+//! The process at the sink socket must run as `--sink-uid` (default: this
+//! process's own UID), checked by the kernel before a byte is sent.
 //! It holds no key. It talks to core and the sink and the verifier over their
 //! Unix sockets only, and keeps no state: a restart resumes from the sequence
 //! core has acknowledged.
@@ -24,7 +26,7 @@ fn main() {
     }
     let (Some(core), Some(sink)) = (m.get("--core-socket"), m.get("--sink")) else {
         eprintln!(
-            "usage: ccsd-audit-shipper --core-socket PATH --sink PATH [--verifier PATH] [--poll-ms N]"
+            "usage: ccsd-audit-shipper --core-socket PATH --sink PATH [--sink-uid N] [--verifier PATH] [--poll-ms N]"
         );
         std::process::exit(2);
     };
@@ -34,10 +36,18 @@ fn main() {
             .filter(|n| *n > 0)
             .unwrap_or(200),
     );
+    let mut remote = RemoteSink::new(&PathBuf::from(sink));
+    if let Some(uid) = m.get("--sink-uid") {
+        let Ok(uid) = uid.parse() else {
+            eprintln!("--sink-uid needs a UID");
+            std::process::exit(2);
+        };
+        remote = remote.with_sink_uid(uid);
+    }
     #[allow(unused_mut)]
     let mut shipper = Shipper::new(
         PathBuf::from(core),
-        Box::new(RemoteSink::new(&PathBuf::from(sink))),
+        Box::new(remote),
         m.get("--verifier")
             .map(|v| RemoteVerifier::new(&PathBuf::from(v))),
     );

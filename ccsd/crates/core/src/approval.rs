@@ -7,8 +7,11 @@
 //! * An approver signs the SHA-256 of [`DOMAIN`] followed by the request bytes,
 //!   hashed once, with ECDSA P-256 as a fixed 64-byte `r || s` in low-S form.
 //!   The [`Approver`] trait is the seam: [`SoftwareApprover`] holds its key in
-//!   a file under the caller's control. A hardware module is a later adapter
-//!   that implements the same trait and reports [`ApproverTier::Hardware`].
+//!   a file under the caller's control, and
+//!   [`crate::pkcs11_approver::Pkcs11Approver`] signs inside a PKCS#11 token.
+//!   Both report [`ApproverTier::Software`]. The PKCS#11 adapter's tier label
+//!   is `pkcs11-software-token`: it is proven against a software token only.
+//!   A qualified hardware module would report [`ApproverTier::Hardware`].
 //! * A [`Roster`] enrolls M-of-N approvers. Every entry is software today:
 //!   a roster that enrolls a hardware entry is refused
 //!   ([`ApprovalFault::HardwareUnsupported`]) because no hardware adapter or
@@ -20,7 +23,8 @@
 //!   request, and a payload that does not hash to the signed digest.
 //!
 //! Not proven here: any hardware module, a separate-device ceremony (the test
-//! keys are files read by one process on one host UID), and attestation.
+//! keys are files or software-token slots used by one process on one host
+//! UID), and attestation.
 
 use std::path::Path;
 
@@ -304,13 +308,23 @@ pub fn signing_digest(request_bytes: &[u8]) -> [u8; 32] {
     sha256(&[DOMAIN, request_bytes])
 }
 
-/// The approver interface. A hardware module is a later implementation.
+/// The approver interface. [`SoftwareApprover`] and the PKCS#11 adapter
+/// implement it. A qualified hardware module is a later implementation.
 pub trait Approver {
     /// The enrolled identity of this approver.
     fn approver_id(&self) -> &str;
     /// The SEC1 uncompressed public key.
     fn public_key(&self) -> [u8; 65];
     fn tier(&self) -> ApproverTier;
+    /// How the key is held, for a run record: `software` for a key in a file
+    /// or in memory, `pkcs11-software-token` for the PKCS#11 adapter. Never
+    /// `hardware` unless the tier is [`ApproverTier::Hardware`].
+    fn tier_label(&self) -> &'static str {
+        match self.tier() {
+            ApproverTier::Software => "software",
+            ApproverTier::Hardware => "hardware",
+        }
+    }
     /// Signs a prehashed 32-byte digest as a 64-byte `r || s`, low-S.
     fn sign_digest(&self, digest: &[u8; 32]) -> Result<[u8; 64], ApprovalFault>;
 

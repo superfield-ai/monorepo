@@ -10,7 +10,23 @@
 //!     --app-key-path VAULT_PATH
 //!     [--destination NAME] [--upstream-lifetime-secs N]
 //!     [--poll-ms MS] [--core-timeout-ms MS]
+//!
+//! ccsd-provider-broker --core-socket PATH --broker-uid UID
+//!     --session-id HEX32 --incarnation-id HEX32 --path VAULT_PATH
+//!     --forgejo-user NAME --forgejo-admin-file FILE
+//!     --api-addr IP:PORT --api-tls-ca PEM_FILE --api-tls-name NAME
+//!     --scope LEVEL:NAME ... --allowed-scope LEVEL:NAME ...
+//!     [--destination NAME] [--upstream-lifetime-secs N]
+//!     [--poll-ms MS] [--core-timeout-ms MS]
 //! ```
+//!
+//! The second form mints a Forgejo access token for the account
+//! `--forgejo-user` (`ccsd_core::provider_forgejo`, tier local-forge-provider).
+//! `--forgejo-admin-file` holds `USER:PASSWORD` of the Forgejo site
+//! administrator: the one secret this mode reads, from a file outside the
+//! repository that only this UID may read (no group or other permission bit).
+//! Forgejo tokens never expire by themselves, so the broker revokes the token
+//! at Forgejo by the expiry it reported to core.
 //!
 //! Run it as the broker UID core is configured with for this provider
 //! identity (`runtime::Config::brokers`). It refuses to start as root or as
@@ -21,8 +37,9 @@
 //! holds the App private key at `--app-key-path` and signs only a well-formed
 //! App JWT for this broker UID, so this process never holds the key.
 //!
-//! Honest scope. Built and proven against a fixture GitHub App server and a
-//! test RSA key only. Without `--app-key-path` the binary refuses to start.
+//! Honest scope. The GitHub mode is built and proven against a fixture GitHub
+//! App server and a test RSA key only. The Forgejo mode is proven against a
+//! real local Forgejo (tier local-forge-provider). Without `--app-key-path` the binary refuses to start.
 //! The feature `test-fixture-app-signer` (tests only) links a fixture signer
 //! that is used only when `--app-key-path` is absent.
 //!
@@ -44,7 +61,8 @@ const USAGE: &str = "usage: ccsd-provider-broker --core-socket PATH --broker-uid
 --session-id HEX32 --incarnation-id HEX32 --path VAULT_PATH --app-id N --installation-id N \
 --api-addr IP:PORT --api-tls-ca PEM_FILE --api-tls-name NAME \
 --scope PERMISSION:LEVEL ... --allowed-scope PERMISSION:LEVEL ... \
---app-key-path VAULT_PATH [--destination NAME] [--upstream-lifetime-secs N] [--poll-ms MS] [--core-timeout-ms MS]";
+--app-key-path VAULT_PATH [--destination NAME] [--upstream-lifetime-secs N] [--poll-ms MS] [--core-timeout-ms MS]
+   or: ccsd-provider-broker ... --forgejo-user NAME --forgejo-admin-file FILE (no --app-id, --installation-id, --app-key-path)";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -97,13 +115,20 @@ fn roots_from(path: &str) -> Result<rustls::RootCertStore, String> {
     Ok(roots)
 }
 
-fn parse_args(
-    mut args: impl Iterator<Item = String>,
-) -> Result<(u32, BrokerConfig, Option<String>), String> {
+/// The Forgejo mode's own flags.
+struct ForgejoArgs {
+    user: String,
+    admin_file: String,
+}
+
+type Parsed = (u32, BrokerConfig, Option<String>, Option<ForgejoArgs>);
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
     let (mut core_socket, mut broker_uid, mut session_id, mut incarnation_id) =
         (None, None, None, None);
     let (mut path, mut app_id, mut installation_id) = (None, None, None);
     let mut app_key_path = None;
+    let (mut forgejo_user, mut forgejo_admin_file) = (None, None);
     let (mut api_addr, mut tls_ca, mut tls_name, mut destination) = (None, None, None, None);
     let (mut scopes, mut allowed) = (BTreeSet::new(), BTreeSet::new());
     let mut lifetime = 3600;
@@ -121,6 +146,8 @@ fn parse_args(
             "--incarnation-id" => incarnation_id = Some(hex16("--incarnation-id", &value()?)?),
             "--path" => path = Some(value()?),
             "--app-key-path" => app_key_path = Some(value()?),
+            "--forgejo-user" => forgejo_user = Some(value()?),
+            "--forgejo-admin-file" => forgejo_admin_file = Some(value()?),
             "--app-id" => app_id = Some(number("--app-id", &value()?)?),
             "--installation-id" => installation_id = Some(number("--installation-id", &value()?)?),
             "--api-addr" => {
@@ -153,6 +180,24 @@ fn parse_args(
         return Err(need("--allowed-scope"));
     }
     let ca = tls_ca.ok_or_else(|| need("--api-tls-ca"))?;
+    let forgejo = match (forgejo_user, forgejo_admin_file) {
+        (None, None) => None,
+        (Some(user), Some(admin_file)) => {
+            if app_id.is_some() || installation_id.is_some() || app_key_path.is_some() {
+                return Err(
+                    "--forgejo-user takes no --app-id, --installation-id or --app-key-path".into(),
+                );
+            }
+            if !ccsd_core::provider_forgejo::valid_user(&user) {
+                return Err(format!("invalid --forgejo-user {user:?}"));
+            }
+            // The GitHub fields are not read in this mode.
+            app_id = Some(0);
+            installation_id = Some(0);
+            Some(ForgejoArgs { user, admin_file })
+        }
+        _ => return Err("--forgejo-user and --forgejo-admin-file go together".into()),
+    };
     Ok((
         broker_uid.ok_or_else(|| need("--broker-uid"))?,
         BrokerConfig {
@@ -173,7 +218,65 @@ fn parse_args(
             poll,
         },
         app_key_path,
+        forgejo,
     ))
+}
+
+/// Reads the Forgejo administrator's `USER:PASSWORD`. Refuses a file another
+/// UID owns or that a group or other may read.
+fn read_admin_file(path: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let bad = |e: &str| format!("--forgejo-admin-file {path:?}: {e}");
+    let meta = std::fs::metadata(path).map_err(|e| bad(&e.to_string()))?;
+    // SAFETY: getuid has no preconditions.
+    if meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+        return Err(bad(
+            "must be owned by this UID with no group or other permission",
+        ));
+    }
+    let mut text = zeroize::Zeroizing::new(std::fs::read(path).map_err(|e| bad(&e.to_string()))?);
+    while text.last().is_some_and(|b| b.is_ascii_whitespace()) {
+        text.pop();
+    }
+    if text.len() < 3 || !text.contains(&b':') || text.len() > 512 {
+        return Err(bad("must hold USER:PASSWORD"));
+    }
+    Ok(text)
+}
+
+/// The Forgejo mode: mints with `provider_forgejo::Forgejo` and revokes the
+/// token at Forgejo by the expiry it reported.
+fn run_forgejo(cfg: BrokerConfig, f: ForgejoArgs) -> ExitCode {
+    use ccsd_core::provider_broker::{run_adapter, Expiry};
+    use ccsd_core::provider_forgejo::{basic_auth, Forgejo};
+    use ccsd_core::provider_github::TlsTransport;
+    let log = |line: &str| eprintln!("ccsd-provider-broker: {line}");
+    let admin = match read_admin_file(&f.admin_file) {
+        Ok(a) => a,
+        Err(e) => {
+            log(&e);
+            return ExitCode::from(2);
+        }
+    };
+    let adapter = Forgejo {
+        transport: TlsTransport {
+            addr: cfg.api_addr,
+            server_name: cfg.api_name.clone(),
+            roots: cfg.roots.clone(),
+        },
+        clock: std::sync::Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        }),
+        admin_auth: basic_auth(&admin),
+        user: f.user,
+        scopes: cfg.allowed_scopes.clone(),
+        min_lifetime_secs: 1,
+        max_lifetime_secs: cfg.upstream_lifetime_secs,
+    };
+    drop(admin);
+    ExitCode::from(run_adapter(&cfg, &adapter, Expiry::Broker, &log, &STOP).code())
 }
 
 /// Refuses a process that is not exactly the configured broker UID.
@@ -313,7 +416,7 @@ fn main() -> ExitCode {
             return fixture_rotation_mode(&all);
         }
     }
-    let (broker_uid, cfg, app_key_path) = match parse_args(std::env::args().skip(1)) {
+    let (broker_uid, cfg, app_key_path, forgejo) = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("ccsd-provider-broker: {e}\n{USAGE}");
@@ -331,5 +434,8 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGTERM, handler);
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
+    if let Some(f) = forgejo {
+        return run_forgejo(cfg, f);
+    }
     run_with_signer(cfg, app_key_path)
 }

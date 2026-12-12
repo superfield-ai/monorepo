@@ -4,6 +4,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ci]
+# `tests/review_record.rs` runs the review record checker over the security
+# review records (feature ccsd-human-security-review-optional).
+scans = ["ccsd/docs/code-reviews"]
+
 [features]
 # Test-only. Adds `Verifier::sign_without_readback`, the defeat run of
 # `tests/verifier.rs`. No binary and no default build has it.
@@ -28,11 +33,26 @@ test-skip-scan = []
 # persisted frozen heights are emptied at start, the defeat run of
 # `tests/alarm_process.rs`. No default build has it.
 test-reset-heights = []
+# Test-only. Adds `Verifier::incarnation_by_name` and the
+# `ccsd-audit-verifier` flag `--test-incarnation-by-name`: any stream id the
+# sink holds proves a newer incarnation, the defeat run of
+# `tests/alarm_process.rs` (review finding R1). No default build has it.
+test-defeat-incarnation-by-name = []
+
+# Test-only. Adds `RemoteSink::skip_peer_check` and the `ccsd-audit-verifier`
+# flag `--test-skip-sink-peer-check`: the sink's peer UID is not compared, the
+# defeat run of `tests/sink_peer_auth_process.rs`. No default build has it.
+test-defeat-sink-peer-check = []
 
 # Test-only. Adds the `ccsd-audit-sink` flags `--test-stall-ms` (wait between
 # the write and the fsync) and `--test-ack-first` (answer before the batch is
 # durable, the defeat run of `tests/ship_process.rs`). No default build has it.
 test-sink-fsync-faults = []
+
+# Test-only. Adds `RemoteSink::whole_list` and the sink's whole-list op: a
+# stream's sequences come back in one reply, as before the review finding,
+# the defeat run of `tests/sink_paging.rs`. No default build has it.
+test-defeat-sink-whole-list = []
 
 [dependencies]
 # The audit record, the receipt and the receipt issuer are core's own types, so
@@ -46,7 +66,7 @@ sha2 = "0.11.0"
 libc = "0.2"
 
 [dev-dependencies]
-ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper", "test-defeat-checkpoint-head", "test-defeat-checkpoint-auth", "test-skip-scan", "test-reset-heights", "test-sink-fsync-faults"] }
+ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper", "test-defeat-checkpoint-head", "test-defeat-checkpoint-auth", "test-skip-scan", "test-reset-heights", "test-sink-fsync-faults", "test-defeat-sink-peer-check", "test-defeat-incarnation-by-name", "test-defeat-sink-whole-list"] }
 zeroize = "1.9.0"
 tempfile = { workspace = true }
 ccsd-core = { path = "../core", features = ["test-journal-bounds"] }

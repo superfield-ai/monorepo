@@ -241,12 +241,59 @@ pub(crate) fn hardened_install_check(args: &Args) -> Result<(), String> {
         store_dir: store.dir.clone(),
         socket: std::path::absolute(&args.daemon.socket_path)
             .unwrap_or_else(|_| args.daemon.socket_path.clone()),
+        programs: store.audit.program().into_iter().collect(),
     };
     ccsd_core::install::enforce(&spec, &facts)
 }
 
+/// The refusal of a hardened start with no operator seal service. The software
+/// KEK in a local directory is the development profile (ADR 0005, ADR 0022).
+pub(crate) const HARDENED_NEEDS_SEAL: &str = "hardened startup aborted: seal-service: \
+--profile hardened needs --seal-service SOCKET with --service-uid and --seal-service-key \
+(the software KEK is development only)";
+
+/// The refusal of a hardened start with no external checkpoint store, or one
+/// not in its hardened profile (ADR 0031, architecture.md "pinned checkpoints").
+pub(crate) const HARDENED_NEEDS_CHECKPOINT: &str = "hardened startup aborted: \
+checkpoint-store: --profile hardened needs --checkpoint-socket SOCKET with --checkpoint-key, \
+--checkpoint-publisher-seed-file and --checkpoint-hardened";
+
+/// The refusal of `--kek-dir` under hardened: the KEK lives in the seal
+/// service, so no software KEK directory is allowed.
+pub(crate) const HARDENED_REFUSES_KEK_DIR: &str = "hardened startup aborted: kek-dir: \
+--kek-dir is refused under --profile hardened (the KEK lives in --seal-service, never in a \
+local directory)";
+
+/// Test-only defeat switch: `CCSD_TEST_DEFEAT_HARDENED_CUSTODY` drops the
+/// hardened seal service and checkpoint requirements, for the defeat run of
+/// `tests/hardened_custody_process.rs`. Without the feature it is always false.
+pub(crate) fn defeat_hardened_custody() -> bool {
+    #[cfg(feature = "test-defeat-hardened-custody")]
+    if std::env::var_os("CCSD_TEST_DEFEAT_HARDENED_CUSTODY").is_some() {
+        return true;
+    }
+    false
+}
+
+/// The hardened checkpoint profile: an external checkpoint store, in its
+/// hardened mode, is required. `checkpoint` is the parsed `--checkpoint-*`
+/// flags, with whether `--checkpoint-hardened` was given.
+pub(crate) fn hardened_checkpoint_check(
+    profile: Profile,
+    checkpoint_hardened: Option<bool>,
+) -> Result<(), String> {
+    if profile != Profile::Hardened || defeat_hardened_custody() {
+        return Ok(());
+    }
+    match checkpoint_hardened {
+        Some(true) => Ok(()),
+        _ => Err(HARDENED_NEEDS_CHECKPOINT.into()),
+    }
+}
+
 /// Who core accepts behind `--seal-service` (ADR 0038). The hardened profile
-/// takes the UID from `--service-uid` and requires the pinned service key.
+/// requires the service, takes the UID from `--service-uid` and requires the
+/// pinned service key.
 /// Elsewhere the UID is `--seal-service-uid` or this process's own, and the
 /// key is optional.
 pub(crate) fn seal_peer_of(
@@ -257,6 +304,10 @@ pub(crate) fn seal_peer_of(
     key: Option<[u8; 32]>,
 ) -> Result<ccsd_core::operator_seal::SealPeer, String> {
     use ccsd_core::operator_seal::SealPeer;
+    if profile == Profile::Hardened && !has_service && !defeat_hardened_custody() {
+        service_uid.ok_or("hardened startup aborted: --profile hardened needs --service-uid")?;
+        return Err(HARDENED_NEEDS_SEAL.into());
+    }
     if !has_service {
         if uid.is_some() || key.is_some() {
             return Err("--seal-service-uid and --seal-service-key need --seal-service".into());
@@ -813,6 +864,9 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
             if monitors.is_empty() && monitor_bin.is_some() {
                 return Err("--monitor-bin needs a --monitor".into());
             }
+            if profile == Profile::Hardened && kek_dir.is_some() {
+                return Err(HARDENED_REFUSES_KEK_DIR.into());
+            }
             let seal_peer = seal_peer_of(
                 profile,
                 service_uid,
@@ -835,6 +889,22 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                     ));
                 }
             }
+            let checkpoint = match (checkpoint_socket, checkpoint_key) {
+                (Some(_), Some(_)) if checkpoint_hardened && checkpoint_publisher.is_none() => {
+                    return Err("--checkpoint-hardened needs \
+                         --checkpoint-publisher-seed-file: the service must authenticate \
+                         the publisher"
+                        .into())
+                }
+                (Some(s), Some(k)) => Some((s, k, checkpoint_hardened, checkpoint_publisher)),
+                (None, None) if !checkpoint_hardened && checkpoint_publisher.is_none() => None,
+                _ => {
+                    return Err("--checkpoint-socket and --checkpoint-key go together, and \
+                         --checkpoint-hardened needs both"
+                        .into())
+                }
+            };
+            hardened_checkpoint_check(profile, checkpoint.as_ref().map(|c| c.2))?;
             Some(StoreArgs {
                 dir,
                 mode,
@@ -862,21 +932,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                     Some(p) => Some(ccsd_core::fencing_config::load(p, profile)?),
                     None => None,
                 },
-                checkpoint: match (checkpoint_socket, checkpoint_key) {
-                    (Some(_), Some(_)) if checkpoint_hardened && checkpoint_publisher.is_none() => {
-                        return Err("--checkpoint-hardened needs \
-                             --checkpoint-publisher-seed-file: the service must authenticate \
-                             the publisher"
-                            .into())
-                    }
-                    (Some(s), Some(k)) => Some((s, k, checkpoint_hardened, checkpoint_publisher)),
-                    (None, None) if !checkpoint_hardened && checkpoint_publisher.is_none() => None,
-                    _ => {
-                        return Err("--checkpoint-socket and --checkpoint-key go together, and \
-                             --checkpoint-hardened needs both"
-                            .into())
-                    }
-                },
+                checkpoint,
                 #[cfg(feature = "test-defeat-fence-gate")]
                 defeat_fence_gate,
                 #[cfg(feature = "test-defeat-seal-erase-quorum")]

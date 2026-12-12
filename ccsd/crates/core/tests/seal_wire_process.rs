@@ -368,6 +368,7 @@ fn a_store_rotates_migrates_restarts_restores_from_backup_and_serves() {
         uid: me(),
         evidence: FencingEvidence::DevelopmentUnfenced,
         freshness: Freshness::Checkpoint {
+            incarnation: info.incarnation,
             counter: info.counter,
             manifest_hash: info.manifest_hash,
         },

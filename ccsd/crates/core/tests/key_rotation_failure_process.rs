@@ -1166,6 +1166,7 @@ fn host_identity_rotates_and_the_old_identity_is_refused() {
             uid: me(),
             evidence: FencingEvidence::DevelopmentUnfenced,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },

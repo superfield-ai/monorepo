@@ -419,6 +419,19 @@ impl AuditShipArgs {
         })
     }
 
+    /// The program the daemon will run as the shipper, when one is set: the
+    /// `--audit-shipper-bin` path, or `ccsd-audit-shipper` next to this
+    /// executable. The hardened install check requires it to belong to root
+    /// (review finding I2). It is not checked to exist here.
+    pub fn program(&self) -> Option<PathBuf> {
+        self.spec.as_ref()?;
+        self.bin.clone().or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|me| me.with_file_name("ccsd-audit-shipper"))
+        })
+    }
+
     /// The shipper to start and its program, checked startable under its UID
     /// before the store is touched.
     pub fn plan(&self) -> Result<Option<(ShipperSpec, PathBuf)>, String> {

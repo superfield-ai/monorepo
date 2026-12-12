@@ -1,0 +1,397 @@
+{
+  "format": "reviewed-pilot/1",
+  "version": "owner-repos-1",
+  "scenarios": [
+    {
+      "scenario_id": "leptos-ui-framework",
+      "family_id": "web-framework-mandates",
+      "source": "blueprint-b7774f59",
+      "class": "positive",
+      "split": "train",
+      "applicable_rule_ids": ["retired-terms", "IMPL-ARCH-RS-003"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "IMPL-ARCH-RS-003 names Leptos, a retired framework term, as the mandated UI framework in its normative description and name.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "axum-http-server",
+      "family_id": "web-framework-mandates",
+      "source": "blueprint-b7774f59",
+      "class": "positive",
+      "split": "train",
+      "applicable_rule_ids": ["retired-terms", "IMPL-ARCH-RS-009"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "IMPL-ARCH-RS-009 names Axum, a retired framework term, as the mandated HTTP server in its normative description and name.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "tailwind-design-tokens",
+      "family_id": "web-framework-mandates",
+      "source": "blueprint-b7774f59",
+      "class": "positive",
+      "split": "train",
+      "applicable_rule_ids": ["retired-terms", "IMPL-UX-RS-008"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "IMPL-UX-RS-008 names Tailwind, a retired term, as the bought design token system in its normative description and name.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "rust-only-language",
+      "family_id": "web-framework-mandates",
+      "source": "blueprint-b7774f59",
+      "class": "negative",
+      "split": "train",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms", "IMPL-ARCH-RS-001"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "IMPL-ARCH-RS-001 states the language choice and names no retired term, so the retired-terms check does not apply.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "depends-on-workflow",
+      "family_id": "ci-vendor-process",
+      "source": "blueprint-b7774f59",
+      "class": "positive",
+      "split": "train",
+      "applicable_rule_ids": ["retired-terms", "PROCESS-D-010"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "PROCESS-D-010 mandates enforcement by a GitHub Actions workflow in its normative description, and GitHub Actions is retired by the provider-neutral scope.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "commit-is-progress",
+      "family_id": "ci-vendor-process",
+      "source": "blueprint-b7774f59",
+      "class": "negative",
+      "split": "train",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms", "PROCESS-P-001"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "PROCESS-P-001 is about commits as the unit of progress and names no retired term.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "ci-kubeconfig-deprecated",
+      "family_id": "deprecated-credential-rules",
+      "source": "blueprint-066af609",
+      "class": "deprecated",
+      "split": "train",
+      "applicable_rule_ids": ["DEPLOY-C-015"],
+      "inapplicable_rule_ids": ["retired-terms"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "DEPLOY-C-015 is deprecated and superseded by DEPLOY-C-039, so it is not enforced and the retired-terms check skips it.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "release-branch-practice-unknown",
+      "family_id": "release-practice-facts",
+      "source": "blueprint-066af609",
+      "class": "insufficient_context",
+      "split": "train",
+      "applicable_rule_ids": ["PROCESS-D-017"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "insufficient_context",
+        "rationale": "PROCESS-D-017 binds only a product that ships from release branches named releases-A.B.x. The rules snapshot does not say whether the product ships that way.",
+        "missing_facts": ["whether the product ships from release branches named releases-A.B.x"]
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "sqlx-compile-time",
+      "family_id": "data-library-mandates",
+      "source": "blueprint-f9a86faa",
+      "class": "positive",
+      "split": "validation",
+      "applicable_rule_ids": ["retired-terms", "IMPL-DATA-RS-005"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "IMPL-DATA-RS-005 names sqlx, a retired term, as the mandated query library in its normative description and name.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "testcontainers-postgres",
+      "family_id": "data-library-mandates",
+      "source": "blueprint-f9a86faa",
+      "class": "positive",
+      "split": "validation",
+      "applicable_rule_ids": ["retired-terms", "IMPL-TEST-RS-013"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "IMPL-TEST-RS-013 names testcontainers, a retired term, as the mandated test harness in its normative description and name.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "postgres-first-commit",
+      "family_id": "data-library-mandates",
+      "source": "blueprint-f9a86faa",
+      "class": "negative",
+      "split": "validation",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms", "IMPL-DATA-RS-001"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "IMPL-DATA-RS-001 names PostgreSQL, which is not a retired term, so the retired-terms check does not apply.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "webauthn-rs-deprecated",
+      "family_id": "deprecated-dependency-rules",
+      "source": "blueprint-59ac043a",
+      "class": "deprecated",
+      "split": "validation",
+      "applicable_rule_ids": ["IMPL-AUTH-RS-024"],
+      "inapplicable_rule_ids": ["retired-terms"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "IMPL-AUTH-RS-024 is deprecated and superseded by IMPL-AUTH-RS-032, so it is not enforced and the retired-terms check skips it.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "cross-store-atomicity-unknown",
+      "family_id": "storage-topology-facts",
+      "source": "blueprint-59ac043a",
+      "class": "insufficient_context",
+      "split": "validation",
+      "applicable_rule_ids": ["ETL-D-010"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "insufficient_context",
+        "rationale": "ETL-D-010 decides the write order only when the sink and the journal are in different storage systems. The rules snapshot does not say where the product's sink and journal live.",
+        "missing_facts": ["whether the product's sink and journal share one transactional store"]
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "branch-ruleset-checklist",
+      "family_id": "ci-vendor-checklists",
+      "source": "blueprint-4687aadf",
+      "class": "positive",
+      "split": "held_out",
+      "applicable_rule_ids": ["retired-terms", "PROCESS-C-020"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "PROCESS-C-020 requires a repository ruleset in its normative description and name, and ruleset is retired by the provider-neutral scope.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "cosign-key-in-actions",
+      "family_id": "ci-vendor-checklists",
+      "source": "blueprint-4687aadf",
+      "class": "positive",
+      "split": "held_out",
+      "applicable_rule_ids": ["retired-terms", "IMPL-DEPLOY-RS-027"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "IMPL-DEPLOY-RS-027 stores the signing key in GitHub Actions secrets in its normative description, and GitHub Actions is retired by the provider-neutral scope.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "component-tests-browser-tool",
+      "family_id": "browser-test-checklists",
+      "source": "blueprint-4687aadf",
+      "class": "positive",
+      "split": "held_out",
+      "applicable_rule_ids": ["retired-terms", "TEST-C-005"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "TEST-C-005 is a blueprint rule that names Playwright, which is retired in the blueprint scope.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "playwright-installed-checklist",
+      "family_id": "browser-test-checklists",
+      "source": "blueprint-4687aadf",
+      "class": "positive",
+      "split": "held_out",
+      "applicable_rule_ids": ["retired-terms", "TEST-C-002"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "TEST-C-002 is a blueprint rule that names Playwright in its name and description, and Playwright is retired in the blueprint scope.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "unprivileged-tooling-verified",
+      "family_id": "unprivileged-tooling",
+      "source": "blueprint-4687aadf",
+      "class": "negative",
+      "split": "held_out",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms", "ENV-C-029"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "ENV-C-029 asks that tooling runs as a non-root user and names no retired term.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "container-library-deprecated",
+      "family_id": "deprecated-test-dependencies",
+      "source": "blueprint-5f3a0b04",
+      "class": "deprecated",
+      "split": "held_out",
+      "applicable_rule_ids": ["IMPL-TEST-RS-017"],
+      "inapplicable_rule_ids": ["retired-terms"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "IMPL-TEST-RS-017 names testcontainers in its name, but it is deprecated and superseded by IMPL-TEST-RS-013, so the retired-terms check skips it and it is not enforced.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "plan-hook-deprecated",
+      "family_id": "deprecated-process-hooks",
+      "source": "blueprint-5f3a0b04",
+      "class": "deprecated",
+      "split": "held_out",
+      "applicable_rule_ids": ["IMPL-PROCESS-RS-012"],
+      "inapplicable_rule_ids": ["retired-terms"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "IMPL-PROCESS-RS-012 is deprecated, so it is not enforced.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "password-versus-passkey-recovery",
+      "family_id": "credential-policy",
+      "source": "blueprint-5f3a0b04",
+      "class": "conflicting",
+      "split": "held_out",
+      "applicable_rule_ids": ["AUTH-P-001", "AUTH-D-007"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "review",
+        "rationale": "AUTH-P-001 makes a password the primary credential, while AUTH-D-007 still designs recovery for a passkey-only system with no password to fall back on. The two rules disagree, so a person decides.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "mailbox-epoch-unknown",
+      "family_id": "mailbox-ingest-facts",
+      "source": "blueprint-5f3a0b04",
+      "class": "insufficient_context",
+      "split": "held_out",
+      "applicable_rule_ids": ["IMAP-D-002"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "insufficient_context",
+        "rationale": "IMAP-D-002 governs a product that ingests a mailbox over IMAP. The rules snapshot does not say whether the product ingests mail at all.",
+        "missing_facts": ["whether the product ingests a mailbox over IMAP"]
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "precise-failure-messages",
+      "family_id": "test-failure-reporting",
+      "source": "blueprint-5f3a0b04",
+      "class": "negative",
+      "split": "held_out",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms", "TEST-P-007"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "TEST-P-007 asks for precise test failure messages and names no retired term.",
+        "missing_facts": []
+      },
+      "labeler": "ai-agent:claude-opus-5.5:labeler",
+      "reviewer": "ai-agent:claude-opus-5.5:held-out-reviewer",
+      "review_status": "approved"
+    }
+  ]
+}

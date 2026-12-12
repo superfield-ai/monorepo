@@ -938,6 +938,7 @@ fn a_backup_under_the_operator_seal_restores_onto_a_new_store_bound_to_a_service
         uid: ADMIN,
         evidence: FencingEvidence::DevelopmentUnfenced,
         freshness: Freshness::Checkpoint {
+            incarnation: info.incarnation,
             counter: info.counter,
             manifest_hash: info.manifest_hash,
         },

@@ -14,10 +14,22 @@ struct Fake {
     mounts: Vec<String>,
     users: Vec<u32>,
     launcher: bool,
+    /// Resolved paths, for a path reached through a symlink.
+    real: BTreeMap<PathBuf, PathBuf>,
 }
 
 const CORE: u32 = 990;
 const SVC: u32 = 991;
+
+const SHIPPER: &str = "/usr/libexec/ccsd/ccsd-audit-shipper";
+
+fn file(uid: u32, mode: u32) -> PathFacts {
+    PathFacts {
+        uid,
+        mode,
+        is_dir: false,
+    }
+}
 
 fn dir(uid: u32, mode: u32) -> PathFacts {
     PathFacts {
@@ -32,17 +44,14 @@ fn good() -> Fake {
     for p in ["/srv/ccsd/store", "/srv/ccsd/sock"] {
         paths.insert(PathBuf::from(p), dir(CORE, 0o700));
     }
+    paths.insert("/srv/ccsd".into(), dir(CORE, 0o755));
+    paths.insert("/srv".into(), dir(0, 0o755));
     for p in ["/", "/usr", "/usr/libexec", "/usr/libexec/ccsd"] {
         paths.insert(PathBuf::from(p), dir(0, 0o755));
     }
-    paths.insert(
-        "/usr/libexec/ccsd/ccsd".into(),
-        PathFacts {
-            uid: 0,
-            mode: 0o755,
-            is_dir: false,
-        },
-    );
+    for p in ["/usr/libexec/ccsd/ccsd", SHIPPER] {
+        paths.insert(p.into(), file(0, 0o755));
+    }
     paths.insert("/usr/local/libexec/fastenv".into(), dir(0, 0o755));
     paths.insert(
         "/usr/local/libexec/fastenv/fastenv-ns".into(),
@@ -65,6 +74,7 @@ fn good() -> Fake {
             .to_vec(),
         users: vec![CORE, SVC],
         launcher: true,
+        real: BTreeMap::new(),
     }
 }
 
@@ -103,6 +113,9 @@ impl HostFacts for Fake {
         self.launcher
             .then(|| "/usr/local/libexec/fastenv/fastenv-ns".into())
     }
+    fn real_path(&self, p: &Path) -> Option<PathBuf> {
+        self.real.get(p).cloned()
+    }
 }
 
 fn spec() -> Spec {
@@ -111,6 +124,7 @@ fn spec() -> Spec {
         service_uid: SVC,
         store_dir: "/srv/ccsd/store".into(),
         socket: "/srv/ccsd/sock/ccsd.sock".into(),
+        programs: vec![SHIPPER.into()],
     }
 }
 
@@ -299,4 +313,126 @@ fn an_egress_launcher_the_core_or_others_can_write_fails() {
         f.paths.insert(path.into(), facts);
         assert_eq!(failed(&f), vec!["egress-launcher"], "{path}");
     }
+}
+
+/// Review of 11 December 2026, finding I4: a permitted or ambient capability
+/// counts even when the effective set is empty.
+#[test]
+fn a_permitted_or_ambient_capability_counts_as_held() {
+    let clean = "Name:\tccsd\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n\
+                 CapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n";
+    assert_eq!(
+        status_caps(clean, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        Some(0)
+    );
+    let prm = clean.replace("CapPrm:\t0000000000000000", "CapPrm:\t000001ffffffffff");
+    assert_eq!(
+        status_caps(&prm, &["CapEff:"]),
+        Some(0),
+        "CapEff alone misses it"
+    );
+    assert_eq!(
+        status_caps(&prm, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        Some(0x1ff_ffff_ffff)
+    );
+    let amb = clean.replace("CapAmb:\t0000000000000000", "CapAmb:\t0000000000000400");
+    assert_eq!(
+        status_caps(&amb, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        Some(0x400)
+    );
+    let no_amb = clean.replace("CapAmb:\t0000000000000000\n", "");
+    assert_eq!(
+        status_caps(&no_amb, &["CapEff:", "CapPrm:", "CapAmb:"]),
+        None
+    );
+}
+
+/// The real host check: this test process holds no capability and no root id.
+#[test]
+fn this_unprivileged_test_process_passes_the_real_capability_check() {
+    let f = RealFacts;
+    assert!(!f.any_root_id(), "tests never run as root");
+    assert_eq!(f.caps_held(), Some(0));
+}
+
+/// Review of 11 December 2026, finding I2: a program the core uid owns fails
+/// even at mode 0555, since its owner can chmod it writable again. The audit
+/// shipper is checked like the daemon's own program.
+#[test]
+fn a_core_owned_program_of_mode_0555_fails_and_the_shipper_is_checked() {
+    for p in ["/usr/libexec/ccsd/ccsd", SHIPPER] {
+        let mut f = good();
+        f.paths.insert(p.into(), file(CORE, 0o100555));
+        assert_eq!(failed(&f), vec!["no-writable-executables"], "{p}");
+        let e = enforce(&spec(), &f).unwrap_err();
+        assert!(e.contains(p) && e.contains("must belong to root"), "{e}");
+    }
+    // A core-owned directory above the program fails the same way.
+    let mut f = good();
+    f.paths.insert("/usr/libexec/ccsd".into(), dir(CORE, 0o555));
+    assert_eq!(failed(&f), vec!["no-writable-executables"]);
+}
+
+/// Finding I2: a shipper the check cannot find or reads as other writable
+/// fails, and so does one reached through a symlink into a writable place.
+#[test]
+fn an_unchecked_or_writable_shipper_path_fails() {
+    let mut f = good();
+    f.paths.remove(Path::new(SHIPPER));
+    assert_eq!(failed(&f), vec!["no-writable-executables"]);
+    let mut f = good();
+    f.paths.insert(SHIPPER.into(), file(0, 0o100757));
+    assert_eq!(failed(&f), vec!["no-writable-executables"]);
+    let mut f = good();
+    f.real
+        .insert(SHIPPER.into(), "/home/dev/ccsd-audit-shipper".into());
+    f.paths
+        .insert("/home/dev/ccsd-audit-shipper".into(), file(0, 0o755));
+    f.paths.insert("/home/dev".into(), dir(SVC, 0o755));
+    f.paths.insert("/home".into(), dir(0, 0o755));
+    assert_eq!(failed(&f), vec!["no-writable-executables"]);
+}
+
+/// Finding I2: the sticky exemption is for directories. A sticky file that
+/// others can write fails. A sticky root directory above the program passes.
+#[test]
+fn a_sticky_writable_file_fails_but_a_sticky_root_directory_passes() {
+    let mut f = good();
+    f.paths
+        .insert("/usr/libexec/ccsd/ccsd".into(), file(0, 0o101777));
+    assert_eq!(failed(&f), vec!["no-writable-executables"]);
+    let mut f = good();
+    f.paths.insert("/usr/libexec".into(), dir(0, 0o41777));
+    assert!(failed(&f).is_empty(), "{:?}", failed(&f));
+}
+
+/// Finding I3: every directory above the store and socket directories belongs
+/// to root or core and is closed to group and other writes, unless sticky.
+#[test]
+fn a_writable_or_foreign_parent_of_the_store_or_socket_directory_fails() {
+    // /srv/ccsd holds both, so both controls fail.
+    let both = vec!["store-dir-owner-mode", "socket-dir-owner-mode"];
+    let mut f = good();
+    f.paths.insert("/srv/ccsd".into(), dir(CORE, 0o777));
+    assert_eq!(failed(&f), both);
+    let e = enforce(&spec(), &f).unwrap_err();
+    assert!(e.contains("/srv/ccsd above /srv/ccsd/store"), "{e}");
+    let mut f = good();
+    f.paths.insert("/srv".into(), dir(SVC, 0o755));
+    assert_eq!(failed(&f), both);
+    let mut f = good();
+    f.paths.remove(Path::new("/srv"));
+    assert_eq!(failed(&f), both);
+    // A sticky root directory above, such as /tmp, passes.
+    let mut f = good();
+    f.paths.insert("/srv".into(), dir(0, 0o41777));
+    assert!(failed(&f).is_empty(), "{:?}", failed(&f));
+    // A store reached through a symlink: the resolved parents count too.
+    let mut f = good();
+    f.real
+        .insert("/srv/ccsd/store".into(), "/data/open/store".into());
+    f.paths.insert("/data/open/store".into(), dir(CORE, 0o700));
+    f.paths.insert("/data/open".into(), dir(0, 0o777));
+    f.paths.insert("/data".into(), dir(0, 0o755));
+    assert_eq!(failed(&f), vec!["store-dir-owner-mode"]);
 }

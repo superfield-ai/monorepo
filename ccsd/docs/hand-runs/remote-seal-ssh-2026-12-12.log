@@ -1,0 +1,169 @@
+# remote seal over ssh hand run, 2026-12-12T05:16:19Z, commit 30598d288 plus the working tree
+# host: Linux 6.8.0-147-generic x86_64, docker 29.1.3, user uid 1003
+# tier two-container-local over ssh (real OpenSSH from the pinned image ccsd/crates/core/tests/fixtures/ssh-seal/Dockerfile, base debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab); each test prints both container identities, addresses and namespaces, and the measured bounds
+# command: cargo test -p ccsd-core --test remote_seal_ssh_process -- --ignored --nocapture --test-threads=1
+
+running 11 tests
+image ccsd-ssh-seal:1 id sha256:5df8caf07d6006980aa96ae08630469d7f1f7a5bf17e341d2d8e8a3e8dd0c85c (the recorded hand run used sha256:5df8caf07d6006980aa96ae08630469d7f1f7a5bf17e341d2d8e8a3e8dd0c85c, the same)
+host rss-cut-1151084-a hostname host-a address 10.231.104.10 identity a76edbca987030a6f5ef82b322267657 net net:[4026537965] mnt mnt:[4026537960] uts uts:[4026537961] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-cut-ZBgcqY/a
+host rss-cut-1151084-b hostname host-b address 10.231.104.20 identity 297d50142cb6eef4715199f60845882b net net:[4026538029] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-cut-ZBgcqY/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-cut-1151084-a (10.231.104.10), seal service in rss-cut-1151084-b (10.231.104.20)
+network cut (host B disconnected, ssh still running): release refused after 5.37448018s: Some(RuntimeRefused { code: 20, reason: "Vault(Seal(Unavailable))" })
+network cut: durable register (durable-pinned) refused after 5282 ms: Err(Unavailable)
+network cut: durable register (durable-bare) refused after 30370 ms: Err(Unavailable)
+repair after 30.694901752s: ssh client had exited (ServerAlive)
+repaired: the next release succeeds in the same ccsd process (pid 51)
+PASS a_cut_network_holds_the_5_and_30_second_bounds_over_ssh
+.host rss-drop-1151084-a hostname host-a address 10.231.111.10 identity 2058ca95c1ffde46dcdae0dd5e82b989 net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-drop-xBic0z/a
+host rss-drop-1151084-b hostname host-b address 10.231.111.20 identity b069ed9a16f5a031ec5cc261b18720e3 net net:[4026538086] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-drop-xBic0z/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-drop-1151084-a (10.231.111.10), seal service in rss-drop-1151084-b (10.231.111.20)
+ssh client on host B killed: release refused after 6.978842ms: Some(RuntimeRefused { code: 20, reason: "Vault(Seal(Unavailable))" })
+ssh reconnected: the next release succeeds in the same ccsd process (pid 51); no restart is needed
+PASS a_dropped_tunnel_is_unavailable_with_no_local_fallback_and_recovers_on_reconnect
+.host rss-plant-1151084-a hostname host-a address 10.231.118.10 identity 74498642d4a3588ddc49452e5ed73fc1 net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-plant-UzD3Lh/a
+host rss-plant-1151084-b hostname host-b address 10.231.118.20 identity 38e398940747b1cce5db43ba4d8bfd17 net net:[4026538086] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-plant-UzD3Lh/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-plant-1151084-a (10.231.118.10), seal service in rss-plant-1151084-b (10.231.118.20)
+tunnel down; the service's KEK planted at $HOME/tmp/rss-plant-UzD3Lh/a/store/kek/software.kek
+running ccsd, tunnel down, KEK planted: Some(RuntimeRefused { code: 20, reason: "Vault(Seal(Unavailable))" })
+restart with --seal-service, tunnel down, KEK planted: refused: ccsd: --store: cannot open $HOME/tmp/rss-plant-UzD3Lh/a/store: Vault(Seal(Unavailable))
+PASS a_planted_kek_on_a_is_never_used
+.host rss-imp-1151084-a hostname host-a address 10.231.125.10 identity 1f50b2493ab71becc8f62456964e6e27 net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-imp-iFvpiC/a
+host rss-imp-1151084-b hostname host-b address 10.231.125.20 identity 8268d0ff999e1dd2acb81d0a47009a48 net net:[4026538086] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-imp-iFvpiC/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-imp-1151084-a (10.231.125.10), seal service in rss-imp-1151084-b (10.231.125.20)
+impostor service on host A at $HOME/tmp/rss-imp-iFvpiC/a/seal.sock with its own key 0ac478238c8fc931e7dc7fbb235bb2788632b38efb07a58a6b673960743bbbac
+release under the impostor: Some(RuntimeRefused { code: 24, reason: "Vault(Seal(ServiceNotAuthenticated))" })
+core's seal client, checks on: impostor refused ServiceNotAuthenticated
+restart under the impostor refused: ccsd: --store: cannot open $HOME/tmp/rss-imp-iFvpiC/a/store: Vault(Seal(ServiceNotAuthenticated))
+PASS an_impostor_service_on_the_forwarded_path_is_refused
+.host rss-plantd-1151084-a hostname host-a address 10.231.132.10 identity 064a87e23a5d6112429768567fa75da5 net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-plantd-JymIqy/a
+host rss-plantd-1151084-b hostname host-b address 10.231.132.20 identity ebdce3d6c2150fb35a0d4b3e62bccaa1 net net:[4026538086] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-plantd-JymIqy/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-plantd-1151084-a (10.231.132.10), seal service in rss-plantd-1151084-b (10.231.132.20)
+tunnel down; the service's KEK planted at $HOME/tmp/rss-plantd-JymIqy/a/store/kek/software.kek
+defeat run: with the fallback switch ccsd started with the tunnel down and released the secret from the planted KEK
+PASS defeat_run_a_core_with_the_local_fallback_opens_the_vault_with_the_planted_kek
+.host rss-impd-1151084-a hostname host-a address 10.231.139.10 identity addc15ec25f65bf07233594bfdd63530 net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-impd-FN0t8v/a
+host rss-impd-1151084-b hostname host-b address 10.231.139.20 identity faa1e932195cdcc11061469d5fdb809d net net:[4026538086] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-impd-FN0t8v/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-impd-1151084-a (10.231.139.10), seal service in rss-impd-1151084-b (10.231.139.20)
+impostor service on host A at $HOME/tmp/rss-impd-FN0t8v/a/seal.sock with its own key f02108fe4256b22cd83ce13194f5b5dc2742ff30fc8f6147fef6dd4186c8b8be
+core's seal client, peer check skipped: impostor accepted: it sealed a data key
+PASS defeat_run_a_core_without_the_peer_check_accepts_the_impostor
+.host rss-onens-1151084-a hostname host-a address 10.231.146.10 identity 2d6f7a267dc27c8c4619a85bcfd5a9da net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-onens-qF2vYD/a
+host rss-onens-1151084-b hostname host-a address 10.231.146.10 identity 2d6f7a267dc27c8c4619a85bcfd5a9da net net:[4026537908] mnt mnt:[4026538024] uts uts:[4026538025] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-onens-qF2vYD/a
+two-host evidence check: REFUSED: one network namespace on both sides (net:[4026537908]); one network address on both sides (10.231.146.10); one hostname on both sides (host-a); one host identity on both sides (2d6f7a267dc27c8c4619a85bcfd5a9da); one disk on both sides ($HOME/tmp/rss-onens-qF2vYD/a)
+PASS defeat_run_one_network_namespace_is_refused_as_two_container_evidence
+.host rss-init-1151084-a hostname host-a address 10.231.153.10 identity 361461fdaad204d67674d97c44e06317 net net:[4026537908] mnt mnt:[4026537774] uts uts:[4026537904] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-init-tdJDdD/a
+host rss-init-1151084-b hostname host-b address 10.231.153.20 identity 39737dcb1269a4128c503144fb78e3c2 net net:[4026534180] mnt mnt:[4026534175] uts uts:[4026534176] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-init-tdJDdD/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-init-1151084-a (10.231.153.10), seal service in rss-init-1151084-b (10.231.153.20)
+forwarded socket $HOME/tmp/rss-init-tdJDdD/a/seal.sock on host A: mode 600, owner UID 1003
+store 2a6f67c92d48e6da2ee2fd578c2584e3 on host A: VaultInit, store and release through the ssh forward
+byte scan of host A (15 files): no copy of the service's KEK
+PASS remote_seal_over_ssh_inits_the_vault_and_releases_through_the_forward
+.host rss-migrate-1151084-a hostname host-a address 10.231.160.10 identity d4ebddf4f0a387201261f1db02eb0ee2 net net:[4026534181] mnt mnt:[4026534176] uts uts:[4026534177] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-migrate-Xkz73v/a
+host rss-migrate-1151084-b hostname host-b address 10.231.160.20 identity abecc30359f3385fc7da647d65da21ba net net:[4026537910] mnt mnt:[4026537905] uts uts:[4026537906] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-migrate-Xkz73v/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-migrate-1151084-a (10.231.160.10), seal service in rss-migrate-1151084-b (10.231.160.20)
+seal migrate $HOME/tmp/rss-migrate-Xkz73v/a/seal.sock: migrated entries 1
+from software-sealed-development epoch 1
+to operator-seal-local epoch 1
+vault_counter 2
+manifest_hash 6a594309c84391aa456b12feb316aa01aa3de1c13857e2719ba5823fb75e4884
+after the move: the same ccsd process (pid 51) serves; no restart was needed to serve
+restart with the old flags refused: ccsd: --store: cannot open $HOME/tmp/rss-migrate-Xkz73v/a/store: Vault(Tampered)
+restart with --seal-service over the forward: serves
+seal erase-retired: erased retired seal
+byte scan of host A (19 files): no copy of the old software KEK
+byte scan of host A (19 files): no copy of the service's KEK
+PASS remote_seal_over_ssh_migrates_a_software_sealed_store_and_erase_retired_leaves_no_kek_on_a
+..host rss-uid-1151084-a hostname host-a address 10.231.167.10 identity 669163fe7e751b82ffbd1e665742b954 net net:[4026534181] mnt mnt:[4026534176] uts uts:[4026534177] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-uid-HN3m1Z/a
+host rss-uid-1151084-b hostname host-b address 10.231.167.20 identity fcc42840f595c810266a3de2867bd7ba net net:[4026537910] mnt mnt:[4026537905] uts uts:[4026537906] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-uid-HN3m1Z/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-uid-1151084-a (10.231.167.10), seal service in rss-uid-1151084-b (10.231.167.20)
+forwarded socket owned by UID 1003 (the ssh login user), mode 0600
+ccsd with --seal-service-uid 1003 serves
+ccsd with --seal-service-uid 1004 refused to start: ccsd: --seal-service-uid: the seal socket $HOME/tmp/rss-uid-HN3m1Z/a/seal.sock is held by UID 1003, and core accepts only UID 1004 (--seal-service-uid, or --service-uid under --profile hardened): ServiceNotAuthenticated
+PASS the_uid_check_holds_for_a_forwarded_socket
+.
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 82.71s
+
+# exit 0
+
+# defeat runs with the switch removed (each must fail):
+# command: RSS_SWITCH_OFF=1 cargo test -p ccsd-core --test remote_seal_ssh_process -- --ignored --nocapture --test-threads=1 defeat_run_
+
+running 3 tests
+image ccsd-ssh-seal:1 id sha256:5df8caf07d6006980aa96ae08630469d7f1f7a5bf17e341d2d8e8a3e8dd0c85c (the recorded hand run used sha256:5df8caf07d6006980aa96ae08630469d7f1f7a5bf17e341d2d8e8a3e8dd0c85c, the same)
+host rss-plantd-1190859-a hostname host-a address 10.231.79.10 identity fc273a2385768a9ce49b4870845ebeaf net net:[4026534181] mnt mnt:[4026534176] uts uts:[4026534177] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-plantd-p8jGia/a
+host rss-plantd-1190859-b hostname host-b address 10.231.79.20 identity c9cd2614ade1e1300f1f78f8dc82343e net net:[4026537910] mnt mnt:[4026537905] uts uts:[4026537906] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-plantd-p8jGia/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-plantd-1190859-a (10.231.79.10), seal service in rss-plantd-1190859-b (10.231.79.20)
+tunnel down; the service's KEK planted at $HOME/tmp/rss-plantd-p8jGia/a/store/kek/software.kek
+RSS_SWITCH_OFF: the defeat switch is removed; this defeat run must fail
+
+thread 'defeat_run_a_core_with_the_local_fallback_opens_the_vault_with_the_planted_kek' (1190860) panicked at ccsd/crates/core/tests/remote_seal_ssh_process.rs:946:29:
+the defeat run did not start with the tunnel down: exited: ccsd: remote identity: disabled, no gateway and no trust policy configured
+ccsd: --store: cannot open $HOME/tmp/rss-plantd-p8jGia/a/store: Vault(Seal(Unavailable))
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+defeat_run_a_core_with_the_local_fallback_opens_the_vault_with_the_planted_kek --- FAILED
+host rss-impd-1190859-a hostname host-a address 10.231.86.10 identity 1f082fd882135163dd415ec9e6a1ca7c net net:[4026534181] mnt mnt:[4026534176] uts uts:[4026534177] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-impd-zNCBOw/a
+host rss-impd-1190859-b hostname host-b address 10.231.86.20 identity 41f6eb848c89c19175d2e9816e013a4f net net:[4026537910] mnt mnt:[4026537905] uts uts:[4026537906] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-impd-zNCBOw/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local over ssh: core in rss-impd-1190859-a (10.231.86.10), seal service in rss-impd-1190859-b (10.231.86.20)
+impostor service on host A at $HOME/tmp/rss-impd-zNCBOw/a/seal.sock with its own key 132f402307c5cff0b1dd2344c22a34c79f3c66ee50112242ee7eca4fec77f316
+RSS_SWITCH_OFF: the defeat switch is removed; this defeat run must fail
+core's seal client, peer check skipped: impostor refused ServiceNotAuthenticated
+
+thread 'defeat_run_a_core_without_the_peer_check_accepts_the_impostor' (1199134) panicked at ccsd/crates/core/tests/remote_seal_ssh_process.rs:899:5:
+impostor refused ServiceNotAuthenticated
+defeat_run_a_core_without_the_peer_check_accepts_the_impostor --- FAILED
+RSS_SWITCH_OFF: the defeat switch is removed; this defeat run must fail
+host rss-onens-1190859-a hostname host-a address 10.231.93.10 identity 54c9f9785381eedea1f2331353ac6ae5 net net:[4026534181] mnt mnt:[4026534176] uts uts:[4026534177] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-onens-U1C70h/a
+host rss-onens-1190859-b hostname host-b address 10.231.93.20 identity 3e2e2460a75e2e6e346941e8ef9915b1 net net:[4026537910] mnt mnt:[4026537905] uts uts:[4026537906] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/rss-onens-U1C70h/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+
+thread 'defeat_run_one_network_namespace_is_refused_as_two_container_evidence' (1201425) panicked at ccsd/crates/core/tests/remote_seal_ssh_process.rs:960:18:
+one namespace was accepted as two hosts at tier two-container-local
+defeat_run_one_network_namespace_is_refused_as_two_container_evidence --- FAILED
+
+failures:
+
+failures:
+    defeat_run_a_core_with_the_local_fallback_opens_the_vault_with_the_planted_kek
+    defeat_run_a_core_without_the_peer_check_accepts_the_impostor
+    defeat_run_one_network_namespace_is_refused_as_two_container_evidence
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 8 filtered out; finished in 20.40s
+
+error: test failed, to rerun pass `-p ccsd-core --test remote_seal_ssh_process`
+# exit 101 (non-zero expected: all three defeat runs fail with the switch removed)
+
+# two_host_process after its harness moved to tests/support/two_host.rs (same tree):
+# command: cargo test -p ccsd-core --test two_host_process -- --ignored --nocapture --test-threads=1
+PASS defeat_run_one_network_namespace_and_one_identity_is_refused_as_two_host_evidence
+PASS defeat_run_two_hosts_a_store_without_the_head_check_believes_the_stale_snapshot
+PASS two_hosts_a_partitioned_sink_denies_grants_after_the_deadline_and_a_receipt_lifts_it
+PASS two_hosts_a_replaced_host_takes_a_new_identity_and_the_old_one_is_refused
+PASS two_hosts_external_freshness_restore_refuses_a_stale_sink_snapshot
+PASS two_hosts_recovery_after_a_partition_and_a_lost_seal_service
+PASS two_hosts_shard_access_enrollment_and_containment
+PASS two_hosts_the_service_kek_rotation_waits_for_a_partitioned_shard
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 112.03s

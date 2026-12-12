@@ -30,6 +30,7 @@ bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 - Implement only what the acceptance criteria require. Write the tests the test plan names, including the defeat run.
 - Run `bash ci/select-packages.sh`, then run the selected packages' tests and the mode that fits the change (`ci`, `ctl`, `platform`, `blueprint`) in the CI image, as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
 - Run the selected packages' tests as one `cargo test` invocation, never one per package. Run one gate job per host at a time. Merge main into the branch right before it. See "Running gate jobs fast and right" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+- Run a gate job with `scripts/gate-packages.sh`, and batch several finished features with `scripts/integration-batch.sh`. See "Batch gate runs, recorded 12 December 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .

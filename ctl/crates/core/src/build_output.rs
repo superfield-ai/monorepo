@@ -6,7 +6,8 @@
 //! record per line: the feature id, the owner (a worktree path or a CI user),
 //! and the creation time. [`release`] frees a registered dir only when its
 //! feature is merged or abandoned (wontfix) in the plan and no process has a
-//! file open under it. A dir with no record is never touched: it is reported
+//! file open under it. A batch dir's record names every member feature, and
+//! the dir is freed only once every member is merged or abandoned. A dir with no record is never touched: it is reported
 //! as unowned. A feature missing from the plan is not "merged", so it is kept.
 //!
 //! `forgectl adopt-merged` passes [`release_keeping`] a keeper that moves the
@@ -33,12 +34,53 @@ pub const LEDGER_FILE: &str = "build-outputs.jsonl";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerRecord {
+    /// The feature the dir was built for. For a batch dir, the batch name:
+    /// no plan feature has it, so a forgectl that predates `members` judges
+    /// the record unknown and keeps the dir.
     pub feature: String,
+    /// The plan features of a batch dir (`forgectl-build-output-owns-batch-dirs`).
+    /// Empty for a one-feature record, whose one member is `feature`. A ledger
+    /// line without it reads as a one-feature record, and one is written
+    /// without it, so the old format reads and writes unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
     pub dir: PathBuf,
     /// A worktree path, or `ci-user:<name>`.
     pub owner: String,
     /// Seconds since the Unix epoch.
     pub created: u64,
+}
+
+impl OwnerRecord {
+    /// The plan features whose state decides this dir: `members` for a batch,
+    /// else `feature`.
+    pub fn member_ids(&self) -> Vec<&str> {
+        if self.members.is_empty() {
+            vec![self.feature.as_str()]
+        } else {
+            self.members.iter().map(String::as_str).collect()
+        }
+    }
+
+    /// Whether `id` names this record: its feature, its batch name, or a member.
+    pub fn names(&self, id: &str) -> bool {
+        self.feature == id || self.members.iter().any(|m| m == id)
+    }
+
+    /// The plan's answer for the whole record. Finished only when every
+    /// member is finished. Any active member keeps it active. Otherwise an
+    /// unknown member keeps it unknown.
+    pub fn state(&self, state: &dyn Fn(&str) -> FeatureState) -> FeatureState {
+        let mut out = FeatureState::Finished;
+        for id in self.member_ids() {
+            match state(id) {
+                FeatureState::Active => return FeatureState::Active,
+                FeatureState::Unknown => out = FeatureState::Unknown,
+                FeatureState::Finished => {}
+            }
+        }
+        out
+    }
 }
 
 /// The plan's answer for a feature id.
@@ -346,7 +388,7 @@ pub fn release_keeping(
     let mut known: BTreeSet<PathBuf> = BTreeSet::new();
     for r in records {
         known.insert(r.dir.clone());
-        if feature.is_some_and(|f| f != r.feature) {
+        if feature.is_some_and(|f| !r.names(f)) {
             keep.push(r);
             continue;
         }
@@ -366,7 +408,7 @@ pub fn release_keeping(
             keep.push(r.clone());
             continue;
         }
-        match state(&r.feature) {
+        match r.state(state) {
             FeatureState::Active => {
                 line(Outcome::KeptActive);
                 keep.push(r.clone());

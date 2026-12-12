@@ -114,6 +114,8 @@ Paths are in `ccsd/crates`. All tests named here passed on this host as UID 1003
 | Database broker's workload socket | `a_workload_process_queries_through_the_broker_and_never_holds_the_password`, `core/src/pg_broker_tests.rs` | `a_workload_of_another_uid_is_refused`, same file |
 | Monitor's proxy event socket | `a_proxy_that_dies_is_a_source_unavailable_and_one_that_ends_cleanly_is_not`, `core/tests/proxy_event_transport.rs` | `a_peer_with_another_uid_is_refused_and_a_foreign_file_at_the_path_is_not_removed`, same file |
 | fastenv socket: core checks who serves it | `a_complete_enrollment_pins_the_serving_uid_and_the_receipt_key`, `core/src/fastenv_watch_tests.rs` | `a_missing_or_foreign_socket_is_refused_by_name`, same file |
+| Audit sink client: the verifier checks who serves the sink, before a byte | `a_fake_sink_under_a_uid_that_is_not_the_sinks_is_refused`, `the_refusal_comes_before_a_byte_is_sent`, `audit/tests/sink_peer_auth_process.rs` | `defeat_without_the_peer_check_the_fake_sinks_record_is_receipted`, same file |
+| Audit verifier server's allowed UIDs, and sink and verifier 0660 group path (`--allow-uid`, `--socket-gid`) | `the_verifier_server_answers_only_allowed_uids`, `the_sink_and_verifier_bind_0660_to_the_socket_gid`, `audit/tests/sink_peer_auth_process.rs` | `a_socket_gid_they_cannot_set_leaves_no_socket`: exit status 2, the gid named, no file left |
 | Seal service 0660 group path (`--socket-gid`, mode and group, not a peer check) | `the_socket_gid_path_binds_0660_to_a_supplementary_group`, `core/tests/seal_service_socket_group_process.rs`; library call `the_socket_mode_is_0600_or_0660_for_a_named_group`, `core/src/operator_seal_peer_tests.rs` | `a_socket_gid_the_service_cannot_set_leaves_no_socket`: exit status 2, the gid named, no file left |
 
 The group test picks a supplementary group of the test process. An account with no other group, such as the CI image's user, uses its effective group, so there the mode is the only thing the chown run changes.
@@ -126,6 +128,7 @@ cargo test -p ccsd-core --lib operator_seal::peer_tests
 cargo test -p ccsd-audit --test checkpoint_auth
 cargo test -p ccsd-audit --test ship_process
 cargo test -p ccsd-core --test seal_service_socket_group_process
+cargo test -p ccsd-audit --test sink_peer_auth_process
 cargo test -p ccsd-core --test signing_key_process --test provider_broker_process --test pg_broker_process --test proxy_event_transport --test audit_shipper_process
 cargo test -p ccsd-core --lib -- runtime::tests runtime::receipt_ops_tests monitor_wire::tests mcp::tests fastenv_watch::fastenv_watch_tests pg_broker::pg_broker_tests
 ```
@@ -193,4 +196,62 @@ Not run: the cold-build cost (the build directory was warm, so 49 s is a lower b
 - The release evidence lane is opt-in and advisory. Nothing starts it on a schedule or on a merge, so a person must run it. Run in the CI image, it does not run the isolated-child cases.
 - Open limits in key rotation (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`).
 
-Real two-host, hardware and object-lock evidence is the optional follow-up `ccsd-m5-two-host-evidence-optional`. It never gates M5 (owner decision of 15 November 2026, `docs/engineering-strategy.md` section 4, "Optional external items").
+Two-host and PKCS#11 seal evidence at local tiers is in [Two hosts and a PKCS#11 seal](#two-hosts-and-a-pkcs11-seal-11-december-2026). Real separate machines, a hardware seal and an object-lock sink stay optional swaps. They never gate M5 (owner decision of 15 November 2026, `docs/engineering-strategy.md` section 4, "Optional external items").
+
+## Two hosts and a PKCS#11 seal, 11 December 2026
+
+Feature `ccsd-m5-two-host-evidence-optional`, owner decision of 11 December 2026 (`docs/engineering-strategy.md` section 4, "Optional items built against local real counterparts"). Advisory. Both runs are hand runs, declared in `ci/not-run-in-ci.tsv`.
+
+- **Host tier: `two-container-local`.** The tier `two-vm-local` did not run: fastenv microVMs need firecracker, which is not installed on this host.
+- **Seal tier: `pkcs11-software-token`.** SoftHSM2 2.7.0, built user-local.
+- **Commit:** `f5ad781054c2b2766cf5b9d00129ae13667c3b0e`, run on 11 December 2026 as UID 1003, Docker 29.1.3, image `debian:stable-slim`, kernel 6.8.0-147-generic.
+- **Logs:** [two-host-2026-12-11.log](hand-runs/two-host-2026-12-11.log) and [pkcs11-seal-2026-12-11.log](hand-runs/pkcs11-seal-2026-12-11.log).
+
+### The two hosts
+
+Each test makes its own pair of containers on its own private Docker bridge network with no egress (`docker network create --internal`). Each host has its own network namespace, address, mount namespace, writable layer, bind-mounted 0700 directory (its disk), hostname and random host identity. The evidence check `two_host_evidence` refuses a pair that shares any of these, or where one host can see the other's disk. It names the tier from the hosts' `boot_id`. The pair of the shard access test, for example:
+
+| Host | Container | Address | Host identity | Network namespace |
+|---|---|---|---|---|
+| A (shard A) | `c2h-access-4072760-a` | 10.231.22.10 | `b444d77bb0c795db5996c27e9d4bf765` | `net:[4026533746]` |
+| B (operator host and shard B) | `c2h-access-4072760-b` | 10.231.22.20 | `a3255b8482d7788ed094bbcf9f378236` | `net:[4026533872]` |
+
+The log lists every pair. **One kernel is shared**: both hosts report `boot_id` `0ccf7c42-5aaa-416b-9102-157484f2e9c9`. A kernel or host root compromise reaches both hosts, so this is not L2 ([testing-design.md](testing-design.md)).
+
+Host B runs the seal service, the audit sink, the verifier and the checkpoint store. Host A runs shard A. ccsd's wires are Unix sockets, so a relay on each host carries them over TCP across the bridge. The relay has no TLS and no authentication. The kernel peer UID checks on the far side see the relay's UID, the same single UID. The pinned keys authenticate across the hosts: the seal service key, the checkpoint keys and the receipt issuer key. A partition is `docker network disconnect` of host A. The repair reconnects host A with its own address.
+
+### Results
+
+**RESULT: PASS, 9 of 9 tests, 375 s** (`two_host_process.rs`, one of them the relay entry).
+
+| Test | What it proves across the two hosts |
+|---|---|
+| `two_hosts_shard_access_enrollment_and_containment` | D-01, D-02, D-04 and enrollment. Each shard serves its own value, and shard A reaches its seal over the network. Two instance identities are enrolled at one service. A's path and A's policy are refused on B. No KEK and no plaintext are in host A's view, and neither host sees the other's disk. A positive control proves the scan finds a planted marker. A's volume cloned onto host B under a new identity is refused. |
+| `two_hosts_recovery_after_a_partition_and_a_lost_seal_service` | D-05 and D-09. A partitioned shard A does not start (`ServiceNotAuthenticated`), while B serves. It starts after the repair. With the seal service down on host B, shard A does not start. It returns with the same key and the same enrollment. |
+| `two_hosts_a_partitioned_sink_denies_grants_after_the_deadline_and_a_receipt_lifts_it` | Sink failure. Receipts reach host A from the verifier on host B. A partitioned host A denies grants with code 22 after 59.998 s. After the repair, the backlog ships to host B and a receipt lifts the denial. |
+| `two_hosts_the_service_kek_rotation_waits_for_a_partitioned_shard` | Key rotation failure. A partitioned shard A cannot rewrap. The promote is refused `RotationIncomplete`, and the KEK does not move. After the repair, A rewraps over the network, the promote and erase proceed, and both shards reopen. |
+| `two_hosts_a_replaced_host_takes_a_new_identity_and_the_old_one_is_refused` | Identity failure. Host A's backup is restored on host B into incarnation 2 under a new identity. The old identity is revoked and cannot enroll again. The returned host A does not start. The new identity serves, and shard B and the service KEK are unchanged. |
+| `two_hosts_external_freshness_restore_refuses_a_stale_sink_snapshot` | External freshness restore. Shard A publishes checkpoints to host B. On host B the old backup is refused `StaleBackup`, and the newest restores with freshness proven. A stale sink snapshot put back on host B is refused `CheckpointUnavailable`. |
+| `defeat_run_two_hosts_a_store_without_the_head_check_believes_the_stale_snapshot` | DEFEAT. With the store's head check off, the same stale snapshot passes, so the test above would fail. |
+| `defeat_run_one_network_namespace_and_one_identity_is_refused_as_two_host_evidence` | DEFEAT. Host B in host A's network namespace, with host A's disk and identity, is refused for five reasons: namespace, address, hostname, identity and disk. |
+
+### PKCS#11 seal
+
+`Pkcs11Seal` (`crates/core/src/pkcs11_seal.rs`) implements `SealBackend`. Its AES-256 wrapping key is generated in the token and is sensitive and never extractable. It wraps the KEK, and every call asks the token to unwrap it. The run (`tests/pkcs11_seal_qualification.rs`) records the following:
+
+- **Module:** `$HOME/.local/lib/softhsm/libsofthsm2.so`, "SoftHSM / Implementation of PKCS11" version 2.7, cryptoki 3.2.
+- **Tokens:** two SoftHSM v2 tokens. Each wrapping key reads `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false, `CKA_NEVER_EXTRACTABLE` true and `CKA_LOCAL` true. `CKA_VALUE` is unreadable.
+- **Qualification:** all 7 checks of `seal_qualification::qualify` pass: capabilities, round trip, 5 of 5 binding fields, 210 bit flips with 105 truncations and 1 extension, 64 distinct nonces, seals outside the binding, and the other instance. The software seal passes the same suite in every `cargo test`. Its defeat, with the binding check off, fails it.
+- **DEFEAT, token removed:** a new open is refused `Unavailable`. A seal opened before the removal fails its next unseal, seal and health check. When the token returns, the same blob opens.
+
+### Not proven
+
+- Separate machines or kernels. One kernel is shared, so host root is not contained.
+- The tier `two-vm-local`.
+- A cut between real switches.
+- TLS or mutual authentication on the network path. ccsd's wires have none, and the relay is a test transport.
+- A second UID.
+- A hardware seal. SoftHSM2 keeps its keys in files of this UID.
+- The PKCS#11 seal inside the running daemon.
+- A real object-lock sink.
+

@@ -10,7 +10,9 @@
 //! * A vault file that is older than the journal, differs from the journal's
 //!   hash, belongs to another store or incarnation, or fails authentication
 //!   stops the store from starting. At runtime any authentication failure
-//!   poisons the vault until a restart verifies it again.
+//!   poisons the vault until a restart verifies it again. A seal service that
+//!   cannot be reached (`SealError::Unavailable`) is refused and does not
+//!   poison: the next call tries the service again.
 //! * A secret reaches only a broker UID configured for the secret's provider,
 //!   inside a bound, live, undenied session whose principal owns the secret,
 //!   after typed policy allows `ccsd-proxy` delivery. The use-intent is
@@ -108,6 +110,8 @@ impl std::fmt::Debug for BrokerSecret {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupInfo {
+    /// The incarnation that wrote the backed-up vault.
+    pub incarnation: u64,
     pub counter: u64,
     pub manifest_hash: [u8; 32],
 }
@@ -132,9 +136,14 @@ pub enum FencingEvidence {
 /// Proof that the backup is not older than what the operator last saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
-    /// A checkpoint retained outside the store: the lowest acceptable vault
-    /// counter and, if the backup's counter equals it, that counter's hash.
+    /// A checkpoint retained outside the store: the lowest acceptable
+    /// incarnation, the lowest acceptable vault counter and, if the backup's
+    /// counter equals it, that counter's hash. A backup of an older incarnation
+    /// is stale whatever its counter: once a newer incarnation exists, the old
+    /// writer's lineage is superseded (ADR 0031, review of 11 December 2026,
+    /// finding C2).
     Checkpoint {
+        incarnation: u64,
         counter: u64,
         manifest_hash: [u8; 32],
     },
@@ -854,6 +863,7 @@ impl Runtime {
             Some(meta),
         )?;
         Ok(BackupInfo {
+            incarnation: v.incarnation,
             counter: v.counter,
             manifest_hash: hash,
         })
@@ -947,6 +957,7 @@ impl Runtime {
                     .map_err(|_| vf(VaultFault::CheckpointUnavailable))?
                     .ok_or(vf(VaultFault::CheckpointUnavailable))?;
                 Freshness::Checkpoint {
+                    incarnation: newest.body.incarnation,
                     counter: newest.body.vault_counter,
                     manifest_hash: newest.body.manifest_hash,
                 }
@@ -962,9 +973,21 @@ impl Runtime {
         let proven = match freshness {
             Freshness::External => unreachable!("replaced above"),
             Freshness::Checkpoint {
+                incarnation,
                 counter,
                 manifest_hash,
             } => {
+                // A fenced-out writer's lineage is superseded by the newer
+                // incarnation, whatever counter it reached (finding C2).
+                #[cfg(any(test, feature = "test-defeat-restore-incarnation"))]
+                let incarnation = if cfg.defeat_restore_incarnation {
+                    0
+                } else {
+                    incarnation
+                };
+                if old.incarnation < incarnation {
+                    return Err(vf(VaultFault::StaleBackup));
+                }
                 if old.counter < counter {
                     return Err(vf(VaultFault::StaleBackup));
                 }

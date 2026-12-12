@@ -21,6 +21,7 @@ fn make_dir(root: &Path, name: &str) -> PathBuf {
 fn rec(feature: &str, dir: &Path) -> OwnerRecord {
     OwnerRecord {
         feature: feature.into(),
+        members: Vec::new(),
         dir: dir.to_path_buf(),
         owner: "ci-user:test".into(),
         created: 1,
@@ -116,6 +117,88 @@ fn age_never_frees() {
     register(&ledger, &root, r).unwrap();
     release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
     assert!(d.exists());
+}
+
+/// A batch dir's record: the batch name, then its members.
+fn batch_rec(name: &str, members: &[&str], dir: &Path) -> OwnerRecord {
+    OwnerRecord {
+        members: members.iter().map(|m| m.to_string()).collect(),
+        ..rec(name, dir)
+    }
+}
+
+/// `forgectl-build-output-owns-batch-dirs`: a batch dir stays while any member
+/// is active and is freed once every member is merged or abandoned.
+/// Defeat run: judge only the first member in `OwnerRecord::state`, and the
+/// first release frees the dir while `second` is still active.
+#[test]
+fn a_batch_dir_is_kept_while_one_member_is_active_and_freed_when_all_are_finished() {
+    use std::cell::RefCell;
+    let root = scratch("batch");
+    let ledger = root.join(LEDGER_FILE);
+    let d = make_dir(&root, "integration-b1");
+    register(&ledger, &root, batch_rec("integration-b1", &["first", "second"], &d)).unwrap();
+    let merged: RefCell<Vec<&str>> = RefCell::new(vec!["first"]);
+    let plan = |id: &str| match id {
+        "first" | "second" if merged.borrow().contains(&id) => FeatureState::Finished,
+        "first" | "second" => FeatureState::Active,
+        _ => FeatureState::Unknown,
+    };
+    // adopt-merged of the first member: the second is still active.
+    let lines = release(&ledger, &root, Some("first"), &[], &plan, &|_| false, false).unwrap();
+    assert!(d.exists(), "a batch dir must stay while a member is active");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].outcome, Outcome::KeptActive);
+    assert_eq!(read_ledger(&ledger).unwrap().len(), 1, "the record stays");
+    // A dir in use is kept as for a one-feature record.
+    merged.borrow_mut().push("second");
+    let lines = release(&ledger, &root, Some("second"), &[], &plan, &|_| true, false).unwrap();
+    assert_eq!(lines[0].outcome, Outcome::KeptInUse);
+    assert!(d.exists());
+    // adopt-merged of the last member frees it.
+    let lines = release(&ledger, &root, Some("second"), &[], &plan, &|_| false, false).unwrap();
+    assert_eq!(lines[0].outcome, Outcome::Freed);
+    assert!(!d.exists(), "every member is merged, so the dir is freed");
+    assert!(read_ledger(&ledger).unwrap().is_empty());
+}
+
+/// A batch member that left the plan keeps the dir, as an unknown feature does.
+#[test]
+fn a_batch_with_a_member_not_in_the_plan_is_kept() {
+    let root = scratch("batch-unknown");
+    let ledger = root.join(LEDGER_FILE);
+    let d = make_dir(&root, "integration-b2");
+    register(&ledger, &root, batch_rec("integration-b2", &["merged-f", "gone"], &d)).unwrap();
+    let lines = release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
+    assert_eq!(lines[0].outcome, Outcome::KeptUnknownFeature);
+    assert!(d.exists());
+}
+
+/// A ledger line written by the forgectl before batches (no `members`) reads
+/// as a one-feature record, is rewritten byte for byte, and releases as before.
+#[test]
+fn a_one_feature_ledger_of_the_old_format_reads_and_releases_unchanged() {
+    let root = scratch("old-format");
+    let ledger = root.join(LEDGER_FILE);
+    let merged = make_dir(&root, "merged");
+    let active = make_dir(&root, "active");
+    let old_line = |f: &str, d: &Path| {
+        format!(
+            "{{\"feature\":\"{f}\",\"dir\":\"{}\",\"owner\":\"ci-user:test\",\"created\":1}}\n",
+            d.display()
+        )
+    };
+    let active_line = old_line("active-f", &active);
+    std::fs::write(&ledger, format!("{}{active_line}", old_line("merged-f", &merged))).unwrap();
+    let read = read_ledger(&ledger).unwrap();
+    assert_eq!(read[0], rec("merged-f", &merged));
+    assert_eq!(read[0].member_ids(), vec!["merged-f"]);
+    let lines = release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
+    assert!(lines.iter().any(|l| l.dir == merged && l.outcome == Outcome::Freed));
+    assert!(lines.iter().any(|l| l.dir == active && l.outcome == Outcome::KeptActive));
+    assert!(!merged.exists());
+    assert!(active.exists());
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), active_line);
 }
 
 #[test]

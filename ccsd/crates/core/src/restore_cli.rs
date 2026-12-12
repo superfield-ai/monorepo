@@ -11,7 +11,7 @@
 //! ```text
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32
 //!     [--kek-dir DIR] [--prior-latch FILE]
-//!     --checkpoint-socket SOCKET --checkpoint-key HEX64
+//!     [--checkpoint-socket SOCKET --checkpoint-key HEX64]
 //!     [--checkpoint-publisher-seed-file FILE]
 //!     [--checkpoint-hardened] [--development-reset]
 //!     [--profile development|hardened] [--fencing-config FILE]
@@ -31,6 +31,15 @@
 //! `--profile hardened` forces the hardened checkpoint profile (no opt-out),
 //! needs the publisher seed and a fencing config, and refuses
 //! `--development-reset` and `--development-unfenced`.
+//!
+//! Pinned checkpoint store (review of 11 December 2026, finding C3): under
+//! `--profile hardened` the checkpoint socket, the UID that must hold it and the
+//! verifier key come from the fencing config, the install config, which must
+//! belong to root and be writable by no group or other. `--checkpoint-socket`
+//! and `--checkpoint-key` may be left out. Given, they must equal the config's,
+//! or the restore is refused. The client sends nothing to a socket another UID
+//! holds. Outside hardened the argv values work as before, and the config's
+//! pin is used when they are left out.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -39,11 +48,12 @@ use std::sync::Arc;
 
 use crate::checkpoint::{CheckpointSetup, RemoteCheckpointStore};
 use crate::fencing::FencingMode;
+use crate::fencing_config::CheckpointPin;
 use crate::platform::Profile;
 use crate::runtime::{Config, FencingEvidence, Freshness, PriorLatch, RestoreRequest, Runtime};
 
 pub const USAGE: &str = "restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] \
-[--prior-latch FILE] --checkpoint-socket SOCKET --checkpoint-key HEX64 \
+[--prior-latch FILE] [--checkpoint-socket SOCKET --checkpoint-key HEX64] \
 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] \
 [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] \
 [--prior-seal-instance HEX32] [--development-unfenced]";
@@ -94,10 +104,85 @@ fn parse(args: &[String]) -> Result<(BTreeMap<String, String>, BTreeSet<String>)
                     return Err(Failure::Usage(format!("{k} is given twice")));
                 }
             }
+            #[cfg(feature = "test-defeat-restore-incarnation")]
+            "--test-defeat-restore-incarnation" => {
+                bools.insert(k.clone());
+            }
+            #[cfg(feature = "test-install-config-owner")]
+            "--test-install-config-owner" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| Failure::Usage(format!("{k} needs a value")))?;
+                vals.insert(k.clone(), v.clone());
+            }
             other => return Err(Failure::Usage(format!("unexpected argument {other:?}"))),
         }
     }
     Ok((vals, bools))
+}
+
+/// The UID the install config must belong to: root. A test build with feature
+/// `test-install-config-owner` may name its own UID, since a test cannot make
+/// a root-owned file.
+fn install_owner(v: &BTreeMap<String, String>) -> Result<u32, Failure> {
+    #[cfg(feature = "test-install-config-owner")]
+    if let Some(u) = v.get("--test-install-config-owner") {
+        return u
+            .parse()
+            .map_err(|_| Failure::Usage("--test-install-config-owner needs a UID".into()));
+    }
+    let _ = v;
+    Ok(0)
+}
+
+/// The checkpoint store the restore trusts: its socket, its verifier key and
+/// the UID that must hold the socket. Under hardened it is the install
+/// config's pin, and an argv value that differs is refused (finding C3).
+fn checkpoint_target(
+    strict: bool,
+    pin: Option<&CheckpointPin>,
+    socket: Option<&String>,
+    key: Option<&String>,
+) -> Result<(PathBuf, [u8; 32], Option<u32>), Failure> {
+    let key = match key {
+        Some(k) => Some(unhex::<32>("--checkpoint-key", k)?),
+        None => None,
+    };
+    let socket = socket.map(PathBuf::from);
+    if strict {
+        let p = pin.ok_or_else(|| {
+            Failure::Refused(
+                "restore refused: --profile hardened takes the checkpoint store from the \
+                 install config: the --fencing-config needs checkpoint_socket, \
+                 checkpoint_service_uid and checkpoint_key"
+                    .into(),
+            )
+        })?;
+        if key.is_some_and(|k| k != p.verifier_key) {
+            return Err(Failure::Refused(
+                "restore refused: --checkpoint-key differs from the install config's \
+                 checkpoint_key"
+                    .into(),
+            ));
+        }
+        if socket.as_ref().is_some_and(|s| *s != p.socket) {
+            return Err(Failure::Refused(
+                "restore refused: --checkpoint-socket differs from the install config's \
+                 checkpoint_socket"
+                    .into(),
+            ));
+        }
+        return Ok((p.socket.clone(), p.verifier_key, Some(p.service_uid)));
+    }
+    match (socket, key, pin) {
+        (Some(s), Some(k), pin) => {
+            let uid = pin.filter(|p| p.socket == s).map(|p| p.service_uid);
+            Ok((s, k, uid))
+        }
+        (None, None, Some(p)) => Ok((p.socket.clone(), p.verifier_key, Some(p.service_uid))),
+        (None, _, _) => Err(Failure::Usage("--checkpoint-socket is required".into())),
+        (_, None, _) => Err(Failure::Usage("--checkpoint-key is required".into())),
+    }
 }
 
 /// Runs `restore`. `args` follow the word `restore`. Returns the report text.
@@ -111,8 +196,6 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
     let backup = PathBuf::from(need("--backup")?);
     let store = PathBuf::from(need("--store")?);
     let store_id: [u8; 16] = unhex("--store-id", &need("--store-id")?)?;
-    let key: [u8; 32] = unhex("--checkpoint-key", &need("--checkpoint-key")?)?;
-    let socket = PathBuf::from(need("--checkpoint-socket")?);
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     if !store.exists() {
@@ -138,12 +221,26 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
             }
         )));
     }
-    let fencing = match v.get("--fencing-config") {
-        Some(f) => Some(
-            crate::fencing_config::load(std::path::Path::new(f), profile)
-                .map_err(Failure::Usage)?,
-        ),
-        None => None,
+    let (fencing, pin) = match v.get("--fencing-config") {
+        Some(f) => {
+            // Under hardened the file is the install config: root's.
+            let owner = if strict {
+                Some(install_owner(&v)?)
+            } else {
+                None
+            };
+            let (s, p) =
+                crate::fencing_config::load_install(std::path::Path::new(f), profile, owner)
+                    .map_err(|e| {
+                        if strict {
+                            Failure::Refused(format!("restore refused: {e}"))
+                        } else {
+                            Failure::Usage(e)
+                        }
+                    })?;
+            (Some(s), p)
+        }
+        None => (None, None),
     };
     if fencing.is_some() && unfenced {
         return Err(Failure::Usage(
@@ -157,6 +254,12 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
                 .into(),
         ));
     }
+    let (socket, key, peer_uid) = checkpoint_target(
+        strict,
+        pin.as_ref(),
+        v.get("--checkpoint-socket"),
+        v.get("--checkpoint-key"),
+    )?;
     let evidence = match &fencing {
         None => FencingEvidence::DevelopmentUnfenced,
         Some(f) if f.config.mode == FencingMode::Manual => FencingEvidence::ManualAttestation,
@@ -164,9 +267,7 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
     };
     let mut cfg = Config::new(&store, store_id);
     cfg.fencing = fencing;
-    if let Some(sock) = v.get("--seal-socket") {
-        cfg.seal_service = Some(PathBuf::from(sock));
-    }
+    seal_setup(&mut cfg, v.get("--seal-socket").map(String::as_str))?;
     let prior_seal_instance = match v.get("--prior-seal-instance") {
         Some(h) => Some(unhex::<16>("--prior-seal-instance", h)?),
         None => None,
@@ -177,6 +278,13 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
         cfg.kek_dir = PathBuf::from(k);
     }
     let mut remote = RemoteCheckpointStore::new(&socket);
+    if let Some(uid) = peer_uid {
+        remote = remote.with_peer_uid(uid);
+    }
+    #[cfg(feature = "test-defeat-restore-incarnation")]
+    if b.contains("--test-defeat-restore-incarnation") {
+        cfg.defeat_restore_incarnation = true;
+    }
     // The hardened profile makes the hardened checkpoint profile the only one.
     let hardened = strict || b.contains("--checkpoint-hardened");
     match v.get("--checkpoint-publisher-seed-file") {
@@ -231,6 +339,30 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
     ) + &fence_report)
 }
 
+/// Points the restore at the seal service. With a fencing config the custody
+/// calls use the config's authenticated peer (service UID and pinned key, ADR
+/// 0038), the same one the fence probes use, and `--seal-socket` must name the
+/// config's `seal_socket`: a restore sends plaintext data keys to this socket,
+/// so it never talks to an unauthenticated or a second service.
+fn seal_setup(cfg: &mut Config, seal_socket: Option<&str>) -> Result<(), Failure> {
+    let Some(sock) = seal_socket else {
+        return Ok(());
+    };
+    let sock = PathBuf::from(sock);
+    if let Some(f) = &cfg.fencing {
+        if f.item1.seal_socket != sock {
+            return Err(Failure::Usage(format!(
+                "--seal-socket {} differs from the fencing config's seal_socket {}",
+                sock.display(),
+                f.item1.seal_socket.display()
+            )));
+        }
+        cfg.seal_peer = f.item1.seal_peer.clone();
+    }
+    cfg.seal_service = Some(sock);
+    Ok(())
+}
+
 /// The fence state and the evidence still owed, or the plain statement that
 /// the old writer is not fenced.
 fn fence_lines(rt: &Runtime, uid: u32, unfenced: bool) -> String {
@@ -265,3 +397,57 @@ fn fence_lines(rt: &Runtime, uid: u32, unfenced: bool) -> String {
         Err(e) => format!("writer_fence unreadable: {e:?}\n"),
     }
 }
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    fn fencing(dir: &std::path::Path) -> crate::runtime::FencingSetup {
+        let k = format!(
+            r#"{{"key_id":"{}","public_key":"{}"}}"#,
+            "01".repeat(16),
+            "02".repeat(32)
+        );
+        let body = format!(
+            r#"{{"mode":"manual","infrastructure_keys":[{k}],"quorum":{{"threshold":1,"keys":[{k}]}},
+            "max_credential_lifetime_secs":900,"seal_socket":"/s","seal_service_uid":990,"seal_service_key":"{}","provider_dir":"/p","gateway_dir":"/g",
+            "old_instance":"{}","new_instance":"{}"}}"#,
+            "03".repeat(32),
+            "aa".repeat(16),
+            "bb".repeat(16)
+        );
+        let p = dir.join("f.json");
+        std::fs::write(&p, body).unwrap();
+        crate::fencing_config::load(&p, Profile::Hardened).unwrap()
+    }
+
+    /// The restore's custody calls carry plaintext data keys to the seal
+    /// service, so they must use the fencing config's authenticated peer.
+    #[test]
+    fn a_fenced_restore_talks_to_the_seal_service_as_the_pinned_peer() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(d.path(), [7; 16]);
+        cfg.fencing = Some(fencing(d.path()));
+        assert!(seal_setup(&mut cfg, Some("/s")).is_ok());
+        assert_eq!(cfg.seal_service, Some(PathBuf::from("/s")));
+        assert_eq!(cfg.seal_peer.uid, 990);
+        assert_eq!(cfg.seal_peer.key, Some([3; 32]));
+    }
+
+    #[test]
+    fn a_seal_socket_other_than_the_fencing_configs_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(d.path(), [7; 16]);
+        cfg.fencing = Some(fencing(d.path()));
+        let refused = matches!(
+            seal_setup(&mut cfg, Some("/other")),
+            Err(Failure::Usage(m)) if m.contains("differs")
+        );
+        assert!(refused, "a second seal socket must be refused");
+        assert_eq!(cfg.seal_service, None);
+    }
+}
+
+#[cfg(test)]
+#[path = "restore_cli_pin_tests.rs"]
+mod pin_tests;
