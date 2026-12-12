@@ -67,6 +67,7 @@ impl Daemon {
             .arg("--store")
             .arg(&store)
             .arg("--create-store")
+            .arg("--dev-software-seal")
             .env_clear()
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
