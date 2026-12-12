@@ -2629,6 +2629,8 @@ fn keep_upstream_names(spec: &Spec, want: &mut Desired) {
 }
 
 #[doc(hidden)]
+// The binary deploys through `deploy_one`. The defeat runs call this.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> {
     deploy_jobs(spec, defeat, None)
 }
