@@ -57,11 +57,11 @@ You run every command as yourself, an ordinary user and not root, CCSD's adminis
 
 These hand steps are for a development or staging host that serves the release. A dev run of a `provider: fastenv` spec needs none of steps 1 to 4: `melt dev up <spec> --root <dir> --relay <file>` starts a CCSD of its own on a new store under `<dir>/ccsd`, applies a development policy, imports a generated admin password that no file, argument or environment variable ever holds, and starts the admin role's brokers. `melt dev stop <dir>` removes all of it. `melt dev run` and `melt dev hold` do the same. The spec's `root` and CCSD socket are then under `<dir>`, written as `@ROOT@/...`.
 
-1. Start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Keep it running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`.
+1. Start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Keep it running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`. `--dev-software-seal` keeps the store's key beside the store, for a development host only: CCSD refuses a store start that names no seal, and prints `seal: software-sealed-development (--dev-software-seal)`. A host that is not for development runs CCSD with `--seal-service SOCKET` in its place (ccsd ADR 0022).
 
    ```sh
    ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" \
-     --store /var/lib/ccsd/__NAME__/store --create-store --admin "$(id -u)" \
+     --store /var/lib/ccsd/__NAME__/store --create-store --dev-software-seal --admin "$(id -u)" \
      --pg-broker "$(id -u)=melt-pg"
    ```
 
