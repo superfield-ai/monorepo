@@ -470,9 +470,12 @@ fn scenario(defeat: bool) -> Outcome {
     // Criterion 2: the sink is put back to the snapshot taken after the first
     // commit. The old backup equals the newest checkpoint the sink now shows.
     if defeat {
+        // The old store must be gone first: bind refuses a socket path that
+        // a live process still answers on. Its dead socket is then replaced.
+        w.ckpt.0.kill().unwrap();
+        w.ckpt.0.wait().unwrap();
         let (ckpt, _) = w.start_ckpt(true);
-        // The new process takes the socket path over from the old one.
-        drop(std::mem::replace(&mut w.ckpt, ckpt));
+        w.ckpt = ckpt;
     }
     put_back_sink(&w, &snapshot);
     assert_eq!(checkpoint_count(&w), 1);
