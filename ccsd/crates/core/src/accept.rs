@@ -61,7 +61,7 @@ impl Default for Backoff {
 
 impl Backoff {
     /// The wait to use now. Doubles the one after it, up to [`MAX_WAIT`].
-    pub fn next(&mut self) -> Duration {
+    pub fn next_wait(&mut self) -> Duration {
         let wait = self.next;
         self.next = (self.next * 2).min(MAX_WAIT);
         wait
@@ -99,7 +99,7 @@ impl AcceptRetry {
         let Some(errno) = name(&e) else {
             return Err(e);
         };
-        let wait = self.backoff.next();
+        let wait = self.backoff.next_wait();
         let now = Instant::now();
         if self
             .last_log
@@ -152,11 +152,11 @@ mod tests {
     #[test]
     fn accept_backoff_doubles_from_10_ms_caps_at_1_s_and_resets() {
         let mut b = Backoff::default();
-        let waits: Vec<u128> = (0..9).map(|_| b.next().as_millis()).collect();
+        let waits: Vec<u128> = (0..9).map(|_| b.next_wait().as_millis()).collect();
         assert_eq!(waits, [10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
         b.reset();
-        assert_eq!(b.next(), Duration::from_millis(10));
-        assert_eq!(b.next(), Duration::from_millis(20));
+        assert_eq!(b.next_wait(), Duration::from_millis(10));
+        assert_eq!(b.next_wait(), Duration::from_millis(20));
     }
 
     #[tokio::test]
