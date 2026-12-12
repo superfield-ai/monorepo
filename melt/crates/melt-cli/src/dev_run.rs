@@ -1781,7 +1781,9 @@ fn watch_for(
             let mut line = Vec::new();
             while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                 let _ = log.write_all(&line);
-                if line.strip_suffix(b"\n") == Some(wanted.as_bytes()) {
+                // The scheduler stamps each line with the time ([`crate::scheduler_wiring::stamped`]).
+                let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
+                if crate::scheduler_wiring::unstamped(&text) == wanted {
                     let _ = tx.send(());
                 }
                 line.clear();
