@@ -797,3 +797,11 @@ entries:
     - DEPLOY-P-005
     - ENV-D-001
     - ENV-P-003
+- version: 37
+  date: '2026-12-11'
+  changes:
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - TEST-C-008
+    - TEST-T-006

@@ -693,7 +693,7 @@ nodes:
   58672304c9d2: [TEST-C-005, component-tests-in-browser, checklist, TEST, blueprints/test]
   0dcc3d6b670e: [TEST-C-006, e2e-test-passing, checklist, TEST, blueprints/test]
   fb899ca2312e: [TEST-C-007, four-ci-checks, checklist, TEST, blueprints/test]
-  7a6de39eeb2e: [TEST-C-008, ci-runs-all-suites, checklist, TEST, blueprints/test]
+  7a6de39eeb2e: [TEST-C-008, ci-runs-affected-suites, checklist, TEST, blueprints/test]
   6d71b8f70b27: [TEST-C-009, canonical-commands-documented, checklist, TEST, blueprints/test]
   34c0790ac993: [TEST-C-010, quality-gate-check, checklist, TEST, blueprints/test]
   9673d6a79b8a: [TEST-C-011, suite-checks-tests-only, checklist, TEST, blueprints/test]
