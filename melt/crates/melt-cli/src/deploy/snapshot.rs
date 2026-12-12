@@ -11,6 +11,11 @@
 //! one transaction does it swap the new database in for the old one. A restore that fails part way leaves the
 //! database as it was.
 //!
+//! `snapshot: databases:` names the other databases of the same server a snapshot covers, each with the admin role's
+//! broker on it (feature `melt-snapshot-covers-several-databases`). One label holds every dump: the snapshot's own at
+//! `<label>/dump`, each other at `<label>/databases/<name>/dump`, and the record lists them all. A restore builds every
+//! database before it swaps any in, so a failed build of any leaves all as they were.
+//!
 //! The dump and restore connect with the role the database service's `pg` health check names, and that check
 //! must name `broker`: every tool reaches Postgres through the admin role's CCSD Postgres brokers, with no password
 //! (feature `melt-snapshot-through-ccsd-broker`, ccsd ADR 0013). A broker serves one role on one database, so the
@@ -38,8 +43,8 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    hex, numeric_user, observe, open_runtime, run_to_end, BrokerEndpoint, Report, SnapshotSpec,
-    Spec, Workload,
+    hex, numeric_user, observe, open_runtime, run_to_end, BrokerEndpoint, Report,
+    SnapshotDatabaseBroker, SnapshotSpec, Spec, Workload,
 };
 
 /// Where a tool container sees the snapshot's directory. On the native provider the snapshot volume is mounted
@@ -53,11 +58,10 @@ pub(crate) const BROKERS_TARGET: &str = "/run/pg-brokers";
 /// sockets (a broker volume holds nothing else), and a broker must listen on each socket the snapshot names. Empty
 /// for a spec with no native snapshot.
 pub(crate) fn native_broker_refusals(spec: &Spec) -> Vec<String> {
-    let Some(b) = spec
+    let Some((snap, b)) = spec
         .snapshot
         .as_ref()
-        .and_then(|s| s.native.as_ref())
-        .map(|n| &n.brokers)
+        .and_then(|s| s.native.as_ref().map(|n| (s, &n.brokers)))
     else {
         return Vec::new();
     };
@@ -82,7 +86,16 @@ pub(crate) fn native_broker_refusals(spec: &Spec) -> Vec<String> {
             }
         }
     }
-    for (k, s) in b.sockets() {
+    let listed = snap.databases.iter().filter_map(|d| match d.broker {
+        SnapshotDatabaseBroker::Socket(s) => Some((format!("of databases {}", d.name), s)),
+        SnapshotDatabaseBroker::Endpoint(_) => None,
+    });
+    for (k, s) in b
+        .sockets()
+        .into_iter()
+        .map(|(k, s)| (k.to_string(), s))
+        .chain(listed)
+    {
         let path = b.volume_dir.join(format!(".s.PGSQL.{s}"));
         let listening = fs::symlink_metadata(&path)
             .map(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()))
@@ -126,6 +139,13 @@ pub(crate) const BROKER_SCRATCH: &str = "melt_verify";
 /// A custom-format `pg_dump` archive starts with these bytes.
 const DUMP_MAGIC: &[u8] = b"PGDMP";
 
+#[cfg(test)]
+thread_local! {
+    /// DEFEAT HOOK (test build only): cover only the snapshot's own database, as before `snapshot: databases:`, so
+    /// the several-database test must fail on the database left out.
+    pub(crate) static DUMP_ONLY_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// How a tool reaches Postgres: through the admin role's CCSD brokers, one per database, with no password. There
 /// is no other way: a snapshot never reads a password.
 struct Access {
@@ -137,6 +157,8 @@ struct Access {
     staging: BrokerEndpoint,
     /// On `melt_verify`, when the spec names one.
     scratch: Option<BrokerEndpoint>,
+    /// On each other database the snapshot covers (`snapshot: databases:`), in spec order.
+    others: Vec<(String, BrokerEndpoint)>,
 }
 
 /// The database service and what its `pg` health check says about how to reach it.
@@ -164,6 +186,17 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
             endpoint: PathBuf::from(BROKERS_TARGET),
             socket,
         };
+        let others = snap
+            .databases
+            .iter()
+            .map(|d| match d.broker {
+                SnapshotDatabaseBroker::Socket(s) => Ok((d.name.clone(), at(s))),
+                SnapshotDatabaseBroker::Endpoint(_) => Err(format!(
+                    "snapshot: databases {} names broker, and the native provider takes socket",
+                    d.name
+                )),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         return Ok(Db {
             snap,
             w,
@@ -174,10 +207,22 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
                 maintenance: at(n.brokers.maintenance),
                 staging: at(n.brokers.staging),
                 scratch: n.brokers.scratch.map(at),
+                others,
             },
             native: true,
         });
     }
+    let others = snap
+        .databases
+        .iter()
+        .map(|d| match &d.broker {
+            SnapshotDatabaseBroker::Endpoint(e) => Ok((d.name.clone(), e.clone())),
+            SnapshotDatabaseBroker::Socket(_) => Err(format!(
+                "snapshot: databases {} names socket, and the legacy launcher takes broker {{endpoint, socket}}",
+                d.name
+            )),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     match (w.health.as_ref().map(|h| &h.probe), &snap.brokers) {
         (
             Some(Probe::PostgresBroker {
@@ -202,6 +247,7 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
                 maintenance: b.maintenance.clone(),
                 staging: b.staging.clone(),
                 scratch: b.scratch.clone(),
+                others,
             },
             native: false,
         }),
@@ -219,6 +265,30 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
 }
 
 impl Db<'_> {
+    /// Every database the snapshot covers, the snapshot's own first, each with the directory of its dump in the
+    /// label: `""` for the snapshot's own (so a label taken before several databases restores as it did), and
+    /// `databases/<name>/` for each other.
+    fn covered(&self) -> Vec<(String, String)> {
+        #[cfg(test)]
+        if DUMP_ONLY_OWN.with(|d| d.get()) {
+            return vec![(self.database.clone(), String::new())];
+        }
+        std::iter::once((self.database.clone(), String::new()))
+            .chain(
+                self.access
+                    .others
+                    .iter()
+                    .map(|(n, _)| (n.clone(), format!("databases/{n}/"))),
+            )
+            .collect()
+    }
+
+    /// Whether the spec names several databases (`snapshot: databases:`). A spec that names none keeps every step,
+    /// record field and line it had before.
+    fn several(&self) -> bool {
+        !self.access.others.is_empty()
+    }
+
     fn owner(&self) -> Option<(u32, u32)> {
         self.w.user.as_deref().and_then(numeric_user)
     }
@@ -229,6 +299,8 @@ impl Db<'_> {
         let a = &self.access;
         let b = if database == self.database {
             Some(&a.main)
+        } else if let Some((_, b)) = a.others.iter().find(|(n, _)| n == database) {
+            Some(b)
         } else if database == MAINTENANCE {
             Some(&a.maintenance)
         } else if database == STAGING {
@@ -281,6 +353,7 @@ impl Db<'_> {
         ]
         .into_iter()
         .flatten()
+        .chain(a.others.iter().map(|(_, b)| b))
         .map(|b| b.endpoint.clone())
         .collect();
         dirs.sort();
@@ -388,6 +461,7 @@ impl Db<'_> {
         dir: &Path,
         target: &str,
         scratch: &str,
+        dump: &str,
     ) -> Result<(), String> {
         let drop = format!("drop database if exists {} with (force);\n", ident(scratch));
         let create = format!(
@@ -416,7 +490,7 @@ impl Db<'_> {
                 args.extend([
                     "--exit-on-error".into(),
                     "--single-transaction".into(),
-                    format!("{target}/dump"),
+                    format!("{target}/{dump}"),
                 ]);
                 self.run(tools, dir, "pg_restore", args, "verify: pg_restore")
             });
@@ -522,35 +596,67 @@ pub(crate) fn take_kind(tools: &Tools, spec: &Spec, kind: Kind) -> Result<String
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         db.give(&dir)?;
         let target = db.target(&label);
-        let mut args = db.conn(&db.database)?;
-        args.extend(["-Fc".into(), "-f".into(), format!("{target}/dump")]);
-        db.run(tools, &dir, "pg_dump", args, "pg_dump")?;
-        let toc = vec![
-            "--list".into(),
-            "-f".into(),
-            format!("{target}/toc.txt"),
-            format!("{target}/dump"),
-        ];
-        db.run(tools, &dir, "pg_restore", toc, "pg_restore --list")?;
-        let dump = dir.join("dump");
-        let head = fs::read(&dump).map_err(|e| format!("the dump is not readable: {e}"))?;
-        if !head.starts_with(DUMP_MAGIC) {
-            return Err("the dump is not a pg_dump custom archive".to_string());
+        let several = db.several();
+        let mut entries: Vec<Value> = Vec::new();
+        let mut restored_into = None;
+        for (name, rel) in db.covered() {
+            // With several databases each error names its database, so a failed second dump says which one.
+            let named = |e: String| {
+                if several {
+                    format!("database {name}: {e}")
+                } else {
+                    e
+                }
+            };
+            let entry = (|| {
+                if !rel.is_empty() {
+                    for d in [dir.join("databases"), dir.join(&rel)] {
+                        if !d.exists() {
+                            fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+                        }
+                        fs::set_permissions(&d, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| format!("{}: {e}", d.display()))?;
+                        db.give(&d)?;
+                    }
+                }
+                let mut args = db.conn(&name)?;
+                args.extend(["-Fc".into(), "-f".into(), format!("{target}/{rel}dump")]);
+                db.run(tools, &dir, "pg_dump", args, "pg_dump")?;
+                let toc = vec![
+                    "--list".into(),
+                    "-f".into(),
+                    format!("{target}/{rel}toc.txt"),
+                    format!("{target}/{rel}dump"),
+                ];
+                db.run(tools, &dir, "pg_restore", toc, "pg_restore --list")?;
+                let dump = dir.join(format!("{rel}dump"));
+                let head = fs::read(&dump).map_err(|e| format!("the dump is not readable: {e}"))?;
+                if !head.starts_with(DUMP_MAGIC) {
+                    return Err("the dump is not a pg_dump custom archive".to_string());
+                }
+                let toc = fs::read_to_string(dir.join(format!("{rel}toc.txt")))
+                    .map_err(|e| format!("the dump's table of contents is not readable: {e}"))?;
+                if toc.trim().is_empty() {
+                    return Err("the dump's table of contents is empty".to_string());
+                }
+                if let Kind::Backup { verify: true } = kind {
+                    let scratch = db.scratch(&label);
+                    db.verify_restore(tools, &dir, &target, &scratch, &format!("{rel}dump"))?;
+                    restored_into = Some(scratch);
+                }
+                let (bytes, sha) = sha256_file(&dump)?;
+                Ok(json!({
+                    "database": name,
+                    "dump": format!("{rel}dump"),
+                    "dump_bytes": bytes,
+                    "dump_sha256": sha,
+                }))
+            })()
+            .map_err(named)?;
+            entries.push(entry);
         }
-        let toc = fs::read_to_string(dir.join("toc.txt"))
-            .map_err(|e| format!("the dump's table of contents is not readable: {e}"))?;
-        if toc.trim().is_empty() {
-            return Err("the dump's table of contents is empty".to_string());
-        }
-        let restored_into = match kind {
-            Kind::Backup { verify: true } => {
-                let scratch = db.scratch(&label);
-                db.verify_restore(tools, &dir, &target, &scratch)?;
-                Some(scratch)
-            }
-            _ => None,
-        };
-        let (bytes, sha) = sha256_file(&dump)?;
+        // The record is written only once every database is dumped and checked. Its top-level fields are the
+        // snapshot's own database, as before, so no reader of a one-database record breaks.
         let mut record = json!({
             "label": label,
             "kind": match kind {
@@ -563,12 +669,15 @@ pub(crate) fn take_kind(tools: &Tools, spec: &Spec, kind: Kind) -> Result<String
             "image": db.w.digest().to_string(),
             "started_ms": started_ms as u64,
             "verified_ms": now_ms() as u64,
-            "dump_bytes": bytes,
-            "dump_sha256": sha,
+            "dump_bytes": entries[0]["dump_bytes"],
+            "dump_sha256": entries[0]["dump_sha256"],
         });
         match kind {
             Kind::BeforeJob(job) => record["before_job"] = json!(job),
             Kind::Backup { .. } => record["restored_into"] = json!(restored_into),
+        }
+        if several {
+            record["databases"] = Value::Array(entries);
         }
         let tmp = dir.join("snapshot.json.new");
         let mut f = fs::OpenOptions::new()
@@ -663,11 +772,23 @@ pub(crate) fn restore_native(
     ))
 }
 
-/// The snapshot's database service and the database a restore replaces, for the restart that follows a restore
-/// on the native provider.
-pub(crate) fn database_of(spec: &Spec) -> Result<(String, String), String> {
+/// The snapshot's database service and every database a restore replaces, the snapshot's own first, for the
+/// restart that follows a restore on the native provider.
+pub(crate) fn database_of(spec: &Spec) -> Result<(String, Vec<String>), String> {
     let db = database(spec)?;
-    Ok((db.w.name.clone(), db.database.clone()))
+    Ok((
+        db.w.name.clone(),
+        db.covered().into_iter().map(|(n, _)| n).collect(),
+    ))
+}
+
+/// The databases a backup of `spec` covers when the spec names several (`snapshot: databases:`), the snapshot's
+/// own first. Empty when it names none, so the backup's report keeps its one line.
+pub(crate) fn listed_databases(spec: &Spec) -> Vec<String> {
+    match database(spec) {
+        Ok(db) if db.several() => db.covered().into_iter().map(|(n, _)| n).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The restore's checks of a label, for a test that shows a snapshot is restorable as any other.
@@ -709,18 +830,69 @@ fn checked<'a>(spec: &'a Spec, label: &str) -> Result<(Db<'a>, PathBuf), String>
             record["service"], record["database"], db.w.name, db.database
         ));
     }
-    if [MAINTENANCE, "template0", STAGING, BROKER_SCRATCH].contains(&db.database.as_str()) {
+    let covered = db.covered();
+    for (name, _) in &covered {
+        if super::snapshot_reserved_database(name) {
+            return Err(format!(
+                "snapshot: restore cannot replace the database {name}"
+            ));
+        }
+    }
+    // The record lists every database the label covers. One written before several databases lists none: it
+    // covers the snapshot's own alone. A label that does not cover exactly the spec's databases is refused by name.
+    let listed: Vec<Value> = match record.get("databases") {
+        None => vec![json!({
+            "database": db.database,
+            "dump": "dump",
+            "dump_bytes": record["dump_bytes"],
+            "dump_sha256": record["dump_sha256"],
+        })],
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => {
+            return Err(format!(
+                "snapshot {label}: {} is not valid: databases is not a list",
+                record_path.display()
+            ))
+        }
+    };
+    let entry = |name: &str| listed.iter().find(|e| e["database"] == json!(name));
+    if let Some((name, _)) = covered.iter().find(|(n, _)| entry(n).is_none()) {
         return Err(format!(
-            "snapshot: restore cannot replace the database {}",
-            db.database
+            "snapshot {label} does not cover database {name}, which this spec names. A restore replaces every database of the spec, so restore an older label with the spec it was taken with"
         ));
     }
-    let dump = dir.join("dump");
-    let (bytes, sha) = sha256_file(&dump).map_err(|e| format!("snapshot {label}: {e}"))?;
-    if json!(bytes) != record["dump_bytes"] || json!(sha) != record["dump_sha256"] {
+    if let Some(extra) = listed
+        .iter()
+        .map(|e| e["database"].as_str().unwrap_or_default().to_string())
+        .find(|n| !covered.iter().any(|(c, _)| c == n))
+    {
         return Err(format!(
-            "snapshot {label} is damaged: its dump does not match the sha256 recorded when it was taken"
+            "snapshot {label} also covers database {extra}, which this spec does not name. A restore replaces every database of the label, so restore it with the spec it was taken with"
         ));
+    }
+    // Every dump is checked against its record before any database is touched.
+    for (name, rel) in &covered {
+        let e = entry(name).expect("checked above");
+        let path = format!("{rel}dump");
+        if e["dump"] != json!(path) {
+            return Err(format!(
+                "snapshot {label}: the record puts the dump of database {name} at {}, and it is at {path}",
+                e["dump"]
+            ));
+        }
+        let (bytes, sha) =
+            sha256_file(&dir.join(&path)).map_err(|e| format!("snapshot {label}: {e}"))?;
+        if json!(bytes) != e["dump_bytes"] || json!(sha) != e["dump_sha256"] {
+            return Err(if db.several() {
+                format!(
+                    "snapshot {label} is damaged: the dump of database {name} ({path}) does not match the sha256 recorded when it was taken"
+                )
+            } else {
+                format!(
+                    "snapshot {label} is damaged: its dump does not match the sha256 recorded when it was taken"
+                )
+            });
+        }
     }
     Ok((db, dir))
 }
@@ -736,23 +908,68 @@ fn run_restore(
     tier: Option<&str>,
 ) -> Report {
     let target = db.target(label);
-
-    let mut lines = vec![format!(
-        "snapshot {label}: restoring database {} of {}",
-        db.database, db.w.name
-    )];
-    let prepare = format!(
-        "drop database if exists {staging} with (force);\n\
-         select format('create database %I template template0 owner %I encoding %L lc_collate %L lc_ctype %L', {staging_lit}, pg_get_userbyid(datdba), pg_encoding_to_char(encoding), datcollate, datctype) from pg_database where datname = {db_lit} \\gexec\n",
-        staging = ident(STAGING),
-        staging_lit = literal(STAGING),
-        db_lit = literal(&db.database),
-    );
-    let swap = format!(
-        "drop database {db} with (force);\nalter database {staging} rename to {db};\n",
-        db = ident(&db.database),
-        staging = ident(STAGING),
-    );
+    let covered = db.covered();
+    let several = db.several();
+    let names = covered
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut lines = vec![if several {
+        format!(
+            "snapshot {label}: restoring databases {names} of {}",
+            db.w.name
+        )
+    } else {
+        format!(
+            "snapshot {label}: restoring database {} of {}",
+            db.database, db.w.name
+        )
+    }];
+    // Each database is built in `melt_restore`, created from template0 with the owner, encoding and locale of the
+    // current one (or the server's defaults when it no longer exists), then moved aside to `melt_restore_<n>` while
+    // the next is built. The last one built stays in `melt_restore`. Only when every one is built are they swapped
+    // in, so a pg_restore that fails for any database leaves every database as it was. One database is built and
+    // swapped exactly as before several databases.
+    let prepare = |name: &str| {
+        format!(
+            "drop database if exists {staging} with (force);\n\
+             select format('create database %I template template0 owner %I encoding %L lc_collate %L lc_ctype %L', {staging_lit}, pg_get_userbyid(datdba), pg_encoding_to_char(encoding), datcollate, datctype) from pg_database where datname = {db_lit} \
+             union all select format('create database %I template template0', {staging_lit}) where not exists (select 1 from pg_database where datname = {db_lit}) \\gexec\n",
+            staging = ident(STAGING),
+            staging_lit = literal(STAGING),
+            db_lit = literal(name),
+        )
+    };
+    let staged = |n: usize| format!("{STAGING}_{n}");
+    let stage = |n: usize| {
+        format!(
+            "drop database if exists {aside} with (force);\nalter database {staging} rename to {aside};\n",
+            aside = ident(&staged(n)),
+            staging = ident(STAGING),
+        )
+    };
+    let last = covered.len() - 1;
+    let swap: String = covered
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let from = if i == last {
+                STAGING.to_string()
+            } else {
+                staged(i + 1)
+            };
+            format!(
+                "drop database if exists {db} with (force);\nalter database {from} rename to {db};\n",
+                db = ident(name),
+                from = ident(&from),
+            )
+        })
+        .collect();
+    let cleanup: String = std::iter::once(STAGING.to_string())
+        .chain((1..=last).map(staged))
+        .map(|d| format!("drop database if exists {} with (force);\n", ident(&d)))
+        .collect();
     let psql = |file: &str| -> Result<Vec<String>, String> {
         let mut a = db.conn(MAINTENANCE)?;
         a.extend([
@@ -764,20 +981,49 @@ fn run_restore(
         ]);
         Ok(a)
     };
+    let mut swapping = false;
     let result = (|| {
-        db.write_private(&dir.join("prepare.sql"), &prepare)?;
+        for (i, (name, rel)) in covered.iter().enumerate() {
+            let named = |e: String| {
+                if several {
+                    format!("database {name}: {e}")
+                } else {
+                    e
+                }
+            };
+            (|| {
+                db.write_private(&dir.join("prepare.sql"), &prepare(name))?;
+                db.run(tools, dir, "psql", psql("prepare.sql")?, "restore: prepare")?;
+                let mut args = db.conn(STAGING)?;
+                args.extend([
+                    "--exit-on-error".into(),
+                    "--single-transaction".into(),
+                    format!("{target}/{rel}dump"),
+                ]);
+                db.run(tools, dir, "pg_restore", args, "restore: pg_restore")?;
+                if i < last {
+                    db.write_private(&dir.join("stage.sql"), &stage(i + 1))?;
+                    db.run(tools, dir, "psql", psql("stage.sql")?, "restore: stage")?;
+                }
+                Ok(())
+            })()
+            .map_err(named)?;
+        }
         db.write_private(&dir.join("swap.sql"), &swap)?;
-        db.run(tools, dir, "psql", psql("prepare.sql")?, "restore: prepare")?;
-        let mut args = db.conn(STAGING)?;
-        args.extend([
-            "--exit-on-error".into(),
-            "--single-transaction".into(),
-            format!("{target}/dump"),
-        ]);
-        db.run(tools, dir, "pg_restore", args, "restore: pg_restore")?;
+        swapping = true;
         db.run(tools, dir, "psql", psql("swap.sql")?, "restore: swap")
     })();
-    for f in ["prepare.sql", "swap.sql"] {
+    // A restore of several databases that failed before the swap drops every database it built. One that failed
+    // in the swap leaves them, because a staged database may be the only copy of one already dropped.
+    let mut cleaned = None;
+    if result.is_err() && several && !swapping {
+        cleaned = Some(
+            db.write_private(&dir.join("cleanup.sql"), &cleanup)
+                .and_then(|()| psql("cleanup.sql"))
+                .and_then(|a| db.run(tools, dir, "psql", a, "restore: clean up")),
+        );
+    }
+    for f in ["prepare.sql", "stage.sql", "swap.sql", "cleanup.sql"] {
         let _ = fs::remove_file(dir.join(f));
     }
     let services = [db.w.name.clone()];
@@ -786,10 +1032,15 @@ fn run_restore(
             if let Some(tier) = tier {
                 crate::deploy::log_line(spec, tier, "restored", &services, None, Some(label));
             }
-            lines.push(format!(
-                "database {} is back at snapshot {label}. A rollback of images and configuration is separate: run melt deploy with the release that matches it",
-                db.database
-            ));
+            for (i, (name, _)) in covered.iter().enumerate() {
+                lines.push(if i == last {
+                    format!(
+                        "database {name} is back at snapshot {label}. A rollback of images and configuration is separate: run melt deploy with the release that matches it"
+                    )
+                } else {
+                    format!("database {name} is back at snapshot {label}")
+                });
+            }
             Report { code: 0, lines }
         }
         Err(e) => {
@@ -804,10 +1055,25 @@ fn run_restore(
                 );
             }
             lines.push(format!("error: {e}"));
-            lines.push(format!(
-                "database {} was not replaced: the restore builds a new database and swaps it in only at the end",
-                db.database
-            ));
+            if let Some(Err(c)) = cleaned {
+                lines.push(format!(
+                    "error: the databases the restore built were not all dropped: {c}. Drop {STAGING} and {STAGING}_<n> through the admin role's broker on template1"
+                ));
+            }
+            lines.push(if !several {
+                format!(
+                    "database {} was not replaced: the restore builds a new database and swaps it in only at the end",
+                    db.database
+                )
+            } else if swapping {
+                format!(
+                    "the swap of databases {names} failed part way, and the databases it built were kept: a database that was dropped is in {STAGING} or {STAGING}_<n>"
+                )
+            } else {
+                format!(
+                    "databases {names} were not replaced: the restore builds every database first and swaps them in only at the end"
+                )
+            });
             Report { code: 1, lines }
         }
     }

@@ -702,6 +702,26 @@ pub struct SnapshotSpec {
     /// How many scheduled backups the retention keeps, the newest first ("Scheduled backup" in deploy.md). A
     /// snapshot before a migration is never counted or removed.
     pub keep_backups: u64,
+    /// `snapshot: databases:`, the other databases of the same Postgres service that every snapshot, backup and
+    /// restore covers, in spec order, after the snapshot's own (feature `melt-snapshot-covers-several-databases`).
+    /// Each names the admin role's CCSD broker on it. Empty for a spec that names none, which behaves as before.
+    pub databases: Vec<SnapshotDatabase>,
+}
+
+/// One entry of `snapshot: databases:`: another database of the snapshot's Postgres service, and the admin role's
+/// CCSD broker on it. A broker serves one role on one database (ccsd ADR 0013, step 11), so each has its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDatabase {
+    pub name: String,
+    pub broker: SnapshotDatabaseBroker,
+}
+
+/// How a `snapshot: databases:` entry names its broker: `broker: {endpoint, socket}` on the legacy launcher, or
+/// `socket`, a socket in the snapshot's `broker_volume`, on the native provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotDatabaseBroker {
+    Endpoint(BrokerEndpoint),
+    Socket(u16),
 }
 
 /// The backups the retention keeps when `snapshot:` names no `keep_backups`.
@@ -1599,6 +1619,11 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         ));
     }
     let keep_backups = sf.number("keep_backups")?.unwrap_or(DEFAULT_KEEP_BACKUPS);
+    let databases = sf
+        .get("databases")
+        .map(parse_snapshot_databases)
+        .transpose()?
+        .unwrap_or_default();
     let brokers = sf.get("brokers").map(parse_snapshot_brokers).transpose()?;
     let broker_volume = sf
         .get("broker_volume")
@@ -1677,7 +1702,75 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         native,
         brokers,
         keep_backups,
+        databases,
     })
+}
+
+/// The names a `snapshot: databases:` entry may not take: the databases the snapshot's own tools create, drop and
+/// rename (`template1`, `melt_restore`, `melt_restore_<n>`, `melt_verify`), and `template0`.
+pub(crate) fn snapshot_reserved_database(name: &str) -> bool {
+    ["template0", "template1", "melt_restore", "melt_verify"].contains(&name)
+        || name
+            .strip_prefix("melt_restore_")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `snapshot: databases: [{name, broker: {endpoint, socket}} | {name, socket}, ..]`. A name is also a directory of
+/// the label (`<label>/databases/<name>/`), so it is 1 to 63 of letters, digits, `_` and `-`. The rules that need
+/// the provider or the other brokers are in `check_snapshot`.
+fn parse_snapshot_databases(v: &Value) -> Result<Vec<SnapshotDatabase>, String> {
+    let list = v
+        .as_array()
+        .ok_or("snapshot: databases must be a list of {name, broker} or {name, socket}")?;
+    let mut out: Vec<SnapshotDatabase> = Vec::new();
+    for (i, e) in list.iter().enumerate() {
+        let mut f = Fields::new(&format!("snapshot databases {i}"), e)?;
+        let name = f.required("name")?;
+        let what = format!("snapshot: databases {name}");
+        let broker = f
+            .get("broker")
+            .map(|b| parse_broker_endpoint(&format!("{what}: broker"), b))
+            .transpose()?;
+        let socket = f
+            .number("socket")?
+            .map(|n| {
+                u16::try_from(n)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("{what}: socket needs a number from 1 to 65535"))
+            })
+            .transpose()?;
+        f.done()?;
+        if name.is_empty()
+            || name.len() > 63
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "{what}: a listed database name is 1 to 63 of letters, digits, '_' and '-', because it also names the label's directory databases/<name>"
+            ));
+        }
+        if snapshot_reserved_database(&name) {
+            return Err(format!(
+                "{what}: {name} is a database the snapshot's own tools create, drop or rename (template0, template1, melt_restore, melt_restore_<n>, melt_verify), so it cannot be covered"
+            ));
+        }
+        if out.iter().any(|d| d.name == name) {
+            return Err(format!("snapshot: databases names {name} twice"));
+        }
+        let broker = match (broker, socket) {
+            (Some(b), None) => SnapshotDatabaseBroker::Endpoint(b),
+            (None, Some(s)) => SnapshotDatabaseBroker::Socket(s),
+            _ => {
+                return Err(format!(
+                    "{what} needs one of broker {{endpoint, socket}} (the legacy launcher) or socket (in the native broker_volume), the admin role's CCSD broker on it"
+                ))
+            }
+        };
+        out.push(SnapshotDatabase { name, broker });
+    }
+    Ok(out)
 }
 
 /// The refusal of a legacy snapshot whose database's `pg` health check names `password_secret`: the snapshot would
@@ -2443,13 +2536,61 @@ impl Spec {
             }
             (None, false) => {}
         }
+        // A listed database on the legacy launcher names its broker's endpoint directory, as every legacy broker does.
+        for d in &s.databases {
+            if let SnapshotDatabaseBroker::Socket(_) = d.broker {
+                return Err(format!(
+                    "snapshot: databases {} names socket, a socket in the native broker_volume. The legacy launcher has no broker volume: name broker {{endpoint, socket}}, the admin role's CCSD broker on {}",
+                    d.name, d.name
+                ));
+            }
+        }
         match (db.health.as_ref().map(|h| &h.probe), &s.brokers) {
-            (Some(Probe::PostgresBroker { endpoint, socket, .. }), Some(b)) => {
+            (
+                Some(Probe::PostgresBroker {
+                    endpoint,
+                    socket,
+                    database: own,
+                    ..
+                }),
+                Some(b),
+            ) => {
                 // The health check's broker serves the snapshot's own database, so no other may share its socket.
                 let main = BrokerEndpoint {
                     endpoint: endpoint.clone(),
                     socket: *socket,
                 };
+                // Each listed database is another database, with a broker no other broker shares.
+                let mut taken: Vec<(String, PathBuf)> = vec![("the pg health check's broker".into(), main.path())];
+                for (k, e) in [
+                    ("dump", b.dump.as_ref()),
+                    ("maintenance", Some(&b.maintenance)),
+                    ("staging", Some(&b.staging)),
+                    ("scratch", b.scratch.as_ref()),
+                ] {
+                    if let Some(e) = e {
+                        taken.push((format!("brokers {k}"), e.path()));
+                    }
+                }
+                for d in &s.databases {
+                    if &d.name == own {
+                        return Err(format!(
+                            "snapshot: databases names {}, the snapshot's own database, which every snapshot covers first",
+                            d.name
+                        ));
+                    }
+                    let SnapshotDatabaseBroker::Endpoint(e) = &d.broker else {
+                        unreachable!("refused above");
+                    };
+                    if let Some((k, _)) = taken.iter().find(|(_, p)| *p == e.path()) {
+                        return Err(format!(
+                            "snapshot: databases {} broker {} is also {k}. A broker serves one database, so each needs its own",
+                            d.name,
+                            e.path().display()
+                        ));
+                    }
+                    taken.push((format!("the broker of databases {}", d.name), e.path()));
+                }
                 if b.dump.as_ref().is_some_and(|d| d.path() == main.path()) {
                     return Err(format!(
                         "snapshot: brokers dump is {}, the pg health check's broker. A broker admits only its session's principal UID, so the tools' dump broker is never the health check's",
@@ -2553,6 +2694,45 @@ impl Spec {
                 "snapshot: service {} is scaled, and a snapshot needs one database",
                 s.service
             ));
+        }
+        // A listed database on the native provider names a socket in the broker volume, as every native broker is.
+        let mut taken: Vec<(String, u16)> = n
+            .brokers
+            .sockets()
+            .into_iter()
+            .map(|(k, s)| (format!("broker_volume {k}"), s))
+            .collect();
+        for d in &s.databases {
+            let socket = match d.broker {
+                SnapshotDatabaseBroker::Socket(socket) => socket,
+                SnapshotDatabaseBroker::Endpoint(_) => {
+                    return Err(format!(
+                        "snapshot: databases {} names broker, a host endpoint directory, which the native provider does not mount. On provider: fastenv name socket, the socket of the admin role's CCSD broker on {} in broker_volume",
+                        d.name, d.name
+                    ))
+                }
+            };
+            if d.name == n.database {
+                return Err(format!(
+                    "snapshot: databases names {}, the snapshot's own database, which every snapshot covers first",
+                    d.name
+                ));
+            }
+            if let Some((k, _)) = taken.iter().find(|(_, t)| *t == socket) {
+                return Err(format!(
+                    "snapshot: databases {} socket {socket} is also {k}. A broker serves one database, so each needs its own",
+                    d.name
+                ));
+            }
+            let path = n.brokers.volume_dir.join(format!(".s.PGSQL.{socket}"));
+            if path.as_os_str().len() > MAX_SOCKET_PATH {
+                return Err(format!(
+                    "snapshot: databases {} socket {} is longer than {MAX_SOCKET_PATH} bytes, the limit of a Unix socket path",
+                    d.name,
+                    path.display()
+                ));
+            }
+            taken.push((format!("the broker of databases {}", d.name), socket));
         }
         let bv = &n.brokers.volume;
         if self
@@ -3395,6 +3575,22 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
                     out.push(format!(
                         "snapshot: brokers {k}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the admin role on that endpoint first",
                         e.path().display()
+                    ));
+                }
+            }
+            for d in &spec.snapshot.as_ref().expect("matched above").databases {
+                let SnapshotDatabaseBroker::Endpoint(e) = &d.broker else {
+                    continue;
+                };
+                let listening = fs::symlink_metadata(e.path())
+                    .map(|m| m.file_type().is_socket())
+                    .unwrap_or(false);
+                if !listening {
+                    out.push(format!(
+                        "snapshot: databases {}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the admin role on database {} on that endpoint first",
+                        d.name,
+                        e.path().display(),
+                        d.name
                     ));
                 }
             }
@@ -5268,6 +5464,152 @@ mod tests {
             assert!(e.contains("snapshot: password_secret is refused"), "{e}");
             assert!(Spec::parse(&snap_text_pw(net, "")).is_ok(), "{net:?}");
         }
+    }
+
+    /// Feature `melt-snapshot-covers-several-databases`, criterion 6: `snapshot: databases:` names the other
+    /// databases a snapshot covers, each with the admin role's broker on it. Every shape that would cover a database
+    /// twice, cover one the tools create or rename, share a broker, or name the other provider's broker is refused by
+    /// name when the spec loads, before the host is touched.
+    #[test]
+    fn a_snapshot_of_several_databases_is_refused_by_name_for_every_bad_list() {
+        let host = "    network: host\n";
+        let legacy = |list: &str| {
+            snap_text(
+                host,
+                &SNAP.replacen("}}}\n", &format!("}}}}, databases: [{list}]}}\n"), 1),
+            )
+        };
+        let s = Spec::parse(&legacy(
+            "{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}",
+        ))
+        .unwrap();
+        let d = &s.snapshot.as_ref().unwrap().databases;
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "audit");
+        assert_eq!(
+            d[0].broker,
+            SnapshotDatabaseBroker::Endpoint(BrokerEndpoint {
+                endpoint: PathBuf::from("/run/ccsd/a"),
+                socket: 20
+            })
+        );
+        // A spec with no list covers the snapshot's own database alone, as before.
+        assert!(Spec::parse(&snap_text(host, SNAP))
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .databases
+            .is_empty());
+        let refused = |text: String, want: &str| {
+            let e = Spec::parse(&text).unwrap_err();
+            assert!(e.contains(want), "{want:?} not in: {e}");
+        };
+        refused(
+            legacy("{name: app, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "snapshot: databases names app, the snapshot's own database",
+        );
+        refused(
+            legacy("{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}, {name: audit, broker: {endpoint: /run/ccsd/b, socket: 21}}"),
+            "snapshot: databases names audit twice",
+        );
+        for reserved in [
+            "template0",
+            "template1",
+            "melt_restore",
+            "melt_restore_2",
+            "melt_verify",
+        ] {
+            refused(
+                legacy(&format!("{{name: {reserved}, broker: {{endpoint: /run/ccsd/a, socket: 20}}}}")),
+                &format!("snapshot: databases {reserved}: {reserved} is a database the snapshot's own tools create, drop or rename"),
+            );
+        }
+        // Not reserved: a name that only starts like one.
+        assert!(Spec::parse(&legacy(
+            "{name: melt_restore_x, broker: {endpoint: /run/ccsd/a, socket: 20}}"
+        ))
+        .is_ok());
+        for (shared, other) in [
+            ("{endpoint: /run/ccsd/m, socket: 11}", "brokers maintenance"),
+            ("{endpoint: /run/ccsd/s, socket: 12}", "brokers staging"),
+            ("{endpoint: /run/ccsd/d, socket: 9}", "brokers dump"),
+            (
+                "{endpoint: /run/ccsd/h, socket: 10}",
+                "the pg health check's broker",
+            ),
+        ] {
+            refused(
+                legacy(&format!("{{name: audit, broker: {shared}}}")),
+                &format!("is also {other}. A broker serves one database"),
+            );
+        }
+        refused(
+            legacy("{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}, {name: ledger, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "snapshot: databases ledger broker /run/ccsd/a/.s.PGSQL.20 is also the broker of databases audit",
+        );
+        refused(
+            legacy("{name: audit, socket: 20}"),
+            "snapshot: databases audit names socket, a socket in the native broker_volume",
+        );
+        refused(
+            legacy("{name: audit}"),
+            "snapshot: databases audit needs one of broker",
+        );
+        refused(
+            legacy("{name: a/b, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "1 to 63 of letters",
+        );
+
+        // The native provider: each listed database names a socket in the broker volume.
+        let native = |list: &str| {
+            format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/f.sock, token_file: /srv/f.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: /pg/bin, volume: snaps, volume_dir: /srv/snaps, user: postgres, database: app, broker_volume: {{volume: pgb, volume_dir: /srv/pgb, main: 1, maintenance: 2, staging: 3, scratch: 4}}, databases: [{list}]}}\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
+            )
+        };
+        let s = Spec::parse(&native("{name: audit, socket: 5}")).unwrap();
+        assert_eq!(
+            s.snapshot.unwrap().databases[0].broker,
+            SnapshotDatabaseBroker::Socket(5)
+        );
+        refused(
+            native("{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "snapshot: databases audit names broker, a host endpoint directory",
+        );
+        refused(
+            native("{name: app, socket: 5}"),
+            "snapshot: databases names app, the snapshot's own database",
+        );
+        refused(
+            native("{name: audit, socket: 5}, {name: audit, socket: 6}"),
+            "snapshot: databases names audit twice",
+        );
+        for reserved in [
+            "template0",
+            "template1",
+            "melt_restore",
+            "melt_restore_1",
+            "melt_verify",
+        ] {
+            refused(
+                native(&format!("{{name: {reserved}, socket: 5}}")),
+                "is a database the snapshot's own tools create, drop or rename",
+            );
+        }
+        for (socket, other) in [
+            (1, "main"),
+            (2, "maintenance"),
+            (3, "staging"),
+            (4, "scratch"),
+        ] {
+            refused(
+                native(&format!("{{name: audit, socket: {socket}}}")),
+                &format!("snapshot: databases audit socket {socket} is also broker_volume {other}"),
+            );
+        }
+        refused(
+            native("{name: audit, socket: 5}, {name: ledger, socket: 5}"),
+            "snapshot: databases ledger socket 5 is also the broker of databases audit",
+        );
     }
 
     /// ccsd ADR 0013, step 13: a broker admits only its session's principal UID. A database service that names a
