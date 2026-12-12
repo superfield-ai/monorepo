@@ -1695,6 +1695,105 @@ mod tests {
         assert!(guide.contains("pg_rotation"), "{guide}");
     }
 
+    /// Every command line of every `sh` block of `guide`, with its `\` continuations joined, as words.
+    fn guide_commands(guide: &str) -> Vec<Vec<String>> {
+        let (mut out, mut inside, mut joined) = (Vec::new(), false, String::new());
+        for line in guide.lines() {
+            let t = line.trim();
+            if t.starts_with("```") {
+                inside = t == "```sh";
+                continue;
+            }
+            if !inside || t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if let Some(head) = t.strip_suffix('\\') {
+                joined.push_str(head);
+                joined.push(' ');
+                continue;
+            }
+            joined.push_str(t);
+            out.push(joined.split_whitespace().map(String::from).collect());
+            joined.clear();
+        }
+        out
+    }
+
+    /// Why `guide` does not start CCSD on the remote operator seal (feature
+    /// `melt-host-guide-uses-remote-operator-seal`, ccsd ADR 0022 profile `operator-seal-remote-ssh`), or nothing:
+    /// every `ccsd` command names `--seal-service`, `--seal-service-uid` and `--seal-service-key`, and the guide
+    /// starts `ccsd-seal-service` and an `ssh -N -R` with `ExitOnForwardFailure=yes`.
+    fn remote_seal_problems(guide: &str) -> Vec<String> {
+        let commands = guide_commands(guide);
+        let mut problems = Vec::new();
+        let ccsd: Vec<&Vec<String>> = commands.iter().filter(|c| c[0] == "ccsd").collect();
+        if ccsd.is_empty() {
+            problems.push("no ccsd command".to_string());
+        }
+        for c in ccsd {
+            for flag in ["--seal-service", "--seal-service-uid", "--seal-service-key"] {
+                if !c.iter().any(|w| w == flag) {
+                    problems.push(format!("a ccsd command lacks {flag}: {}", c.join(" ")));
+                }
+            }
+            if c.iter().any(|w| w == "--kek-dir") {
+                problems.push(format!("a ccsd command names --kek-dir: {}", c.join(" ")));
+            }
+        }
+        if !commands.iter().any(|c| c[0] == "ccsd-seal-service") {
+            problems.push("no ccsd-seal-service command".to_string());
+        }
+        let forward = commands.iter().any(|c| {
+            c[0] == "ssh"
+                && ["-N", "-R", "ExitOnForwardFailure=yes"]
+                    .iter()
+                    .all(|w| c.iter().any(|x| x == w))
+        });
+        if !forward {
+            problems.push("no ssh -N -R with ExitOnForwardFailure=yes".to_string());
+        }
+        problems
+    }
+
+    /// The guide `melt new` writes starts CCSD only on the remote operator seal: never with the software key beside
+    /// the vault on the serving host.
+    #[test]
+    fn the_deploy_guide_starts_ccsd_only_on_the_remote_operator_seal() {
+        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == "docs/deploy.md")
+            .map(|(_, text)| text)
+            .expect("docs/deploy.md is written");
+        assert_eq!(remote_seal_problems(&guide), Vec::<String>::new());
+        // The first start and the restart of the move both count.
+        let starts = guide_commands(&guide)
+            .into_iter()
+            .filter(|c| c[0] == "ccsd")
+            .count();
+        assert_eq!(starts, 2, "{guide}");
+        for step in [
+            "seal migrate",
+            "seal erase-retired",
+            "StreamLocalBindUnlink yes",
+        ] {
+            assert!(guide.contains(step), "{step}: {guide}");
+        }
+    }
+
+    /// Defeat run: the guide with `--seal-service SOCKET` taken out of its ccsd command fails the check above.
+    #[test]
+    fn defeat_run_a_guide_ccsd_without_seal_service_fails_the_remote_seal_check() {
+        let guide = DEPLOY_GUIDE.replace("__NAME__", "demo");
+        let cut = guide.replacen(" --seal-service /var/lib/ccsd/demo/seal.sock", "", 1);
+        assert_ne!(cut, guide, "the guide names --seal-service");
+        let problems = remote_seal_problems(&cut);
+        assert!(
+            problems.iter().any(|p| p.contains("lacks --seal-service:")),
+            "{problems:?}"
+        );
+    }
+
     /// `melt/docs/design/deploy.md`'s by-hand paragraph names the daemon's broker supervisor (ccsd ADR 0013).
     #[test]
     fn the_deploy_design_doc_names_the_daemon_broker_supervisor() {

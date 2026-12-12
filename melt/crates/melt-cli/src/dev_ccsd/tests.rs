@@ -973,11 +973,41 @@ fn init_brokers_start_for_each_database_init_host_touches_and_stop() {
 
 // ---- teardown ------------------------------------------------------------------------------------
 
+/// Every path under `root` that is a store's KEK directory, a KEK file or a store's vault: a `kek` directory, a file
+/// whose name starts with `software.kek`, or a `vault.db`.
+fn kek_and_store_paths(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if (is_dir && name == "kek") || name.starts_with("software.kek") || name == "vault.db" {
+                found.push(entry.path());
+            }
+            if is_dir {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn teardown_removes_everything() {
     let root = Root::new();
     let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
     let guard = stand(&spec, &root.0);
+    // The development-only exception (melt `docs/design/deploy.md`, "The CCSD stage of a dev run"): the run's CCSD
+    // keeps the software key beside its throwaway store, under the run root, and the teardown removes both.
+    assert!(
+        root.0.join("ccsd/store/kek/software.kek").is_file(),
+        "{:?}",
+        kek_and_store_paths(&root.0)
+    );
     let running = ccsd_processes(&root.0);
     assert_eq!(running.len(), 4, "ccsd and three brokers: {running:?}");
     let sockets: Vec<PathBuf> = guard.brokers.iter().map(|b| b.socket.clone()).collect();
@@ -999,6 +1029,7 @@ fn teardown_removes_everything() {
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "{line}");
     }
     assert!(!root.0.join("ccsd").exists(), "<root>/ccsd remains");
+    assert_eq!(kek_and_store_paths(&root.0), Vec::<PathBuf>::new());
     for socket in sockets.iter().chain([&root.0.join("ccsd.sock")]) {
         assert!(!socket.exists(), "{} remains", socket.display());
     }

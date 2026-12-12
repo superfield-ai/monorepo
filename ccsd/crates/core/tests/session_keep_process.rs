@@ -7,8 +7,13 @@
 //! login through the broker's socket, and the audit is read from core's signed journal. The waits are real: a
 //! session lasts 60 seconds.
 //!
+//! The scaffold guide's step 1 starts `ccsd-seal-service` and `ccsd` on it with `--seal-service` (feature
+//! `melt-host-guide-uses-remote-operator-seal`), and its "Moving a host to the remote seal" moves a software-sealed
+//! store. Both run here as written, with the real service and a stand-in for `ssh` that links the forwarded socket path
+//! to the service's socket on the same host.
+//!
 //! NOT PROVEN (evidence tier: advisory, local): one UID is administrator, session owner, broker, workload and
-//! responder. A crash of core is simulated with SIGKILL. No host is rebooted.
+//! responder. A crash of core is simulated with SIGKILL. No host is rebooted. No real ssh forward.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -1190,31 +1195,102 @@ fn app_databases() -> &'static str {
     })
 }
 
-/// The `sh` blocks of step `n` under "The first deploy", as written, without the list item's indent.
-fn guide_step(n: u32) -> String {
+/// The `sh` blocks of step `n` of the guide's section `section`, as written, without the list item's indent, one
+/// string for each block.
+fn guide_section_step_blocks(section: &str, n: u32) -> Vec<String> {
     let (_, first) = GUIDE
-        .split_once("\n## The first deploy\n")
-        .expect("the section");
+        .split_once(&format!("\n## {section}\n"))
+        .unwrap_or_else(|| panic!("no section {section:?}"));
     let first = first.split("\n## ").next().unwrap();
     let (_, from) = first
         .split_once(&format!("\n{n}. "))
-        .unwrap_or_else(|| panic!("no step {n}"));
+        .unwrap_or_else(|| panic!("no step {n} in {section:?}"));
     let step = from.split(&format!("\n{}. ", n + 1)).next().unwrap();
     let mut inside = false;
-    let mut script = String::new();
+    let mut blocks = Vec::new();
     for line in step.lines() {
         match line.trim() {
-            "```sh" => inside = true,
+            "```sh" => {
+                inside = true;
+                blocks.push(String::new());
+            }
             "```" => inside = false,
             _ if inside => {
+                let script = blocks.last_mut().unwrap();
                 script.push_str(line.strip_prefix("   ").unwrap_or(line));
                 script.push('\n');
             }
             _ => {}
         }
     }
+    blocks
+}
+
+/// The `sh` blocks of step `n` under "The first deploy", as written, without the list item's indent.
+fn guide_step(n: u32) -> String {
+    let script = guide_section_step_blocks("The first deploy", n).concat();
     assert!(!script.is_empty(), "step {n} has no command");
     script
+}
+
+/// The one `sh` block of step `n` of "Moving a host to the remote seal".
+fn guide_move_step(n: u32) -> String {
+    let blocks = guide_section_step_blocks("Moving a host to the remote seal", n);
+    assert_eq!(blocks.len(), 1, "move step {n}: {blocks:?}");
+    blocks.into_iter().next().unwrap()
+}
+
+/// A stand-in `ssh` for one host: it puts the forward's remote socket path at the local service socket, as a
+/// symlink, and stays up as a live forward does. Core still checks the service's kernel UID and its pinned key
+/// through the link. NOT real OpenSSH: that is ccsd's hand run `remote_seal_ssh_process.rs`.
+const SSH_STAND_IN: &str = r#"#!/bin/bash
+set -e
+forward=
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-R" ]]; then forward=$2; shift; fi
+  shift
+done
+[[ -n "$forward" ]] || { echo "ssh stand-in: no -R" >&2; exit 2; }
+ln -sfn "${forward#*:}" "${forward%%:*}"
+exec sleep 100000
+"#;
+
+/// The control host of step 1 of "The first deploy", run as written in `dir/control`: the seal service and the
+/// forward loop with [`SSH_STAND_IN`] for `ssh`. `fill` maps the guide's paths. The shell, and the service's public
+/// key it printed, once the forwarded socket answers.
+fn guide_control_host(
+    dir: &Path,
+    bin: &Path,
+    path: &str,
+    fill: &dyn Fn(String) -> String,
+) -> (Shell, String) {
+    program(&bin.join("ssh"), SSH_STAND_IN);
+    let blocks = guide_section_step_blocks("The first deploy", 1);
+    assert_eq!(
+        blocks.len(),
+        2,
+        "step 1: the control host, then ccsd: {blocks:?}"
+    );
+    assert!(blocks[0].contains("ccsd-seal-service") && blocks[0].contains("ssh -N"));
+    let control = fill(blocks[0].clone()).replace("SERVING_HOST", "serving-host");
+    assert!(!control.contains("$HOME"), "{control}");
+    let shell = Shell::start(&control, path, dir.join("control.log"));
+    let forwarded = dir.join("seal.sock");
+    wait_for(
+        "ran the guide's seal service and forward",
+        60,
+        || shell.log(),
+        || shell.log().contains("listening on") && UnixStream::connect(&forwarded).is_ok(),
+    );
+    let log = shell.log();
+    let key = log
+        .lines()
+        .find_map(|l| l.strip_prefix("ccsd-seal-service: public key "))
+        .unwrap_or_else(|| panic!("no public key line: {log}"))
+        .trim()
+        .to_string();
+    assert_eq!(key.len(), 64, "{key}");
+    (shell, key)
 }
 
 /// A shell script in a process group of its own, its output in one file. Everything it started ends on drop.
@@ -1290,6 +1366,8 @@ struct GuideHost {
     dir: tempfile::TempDir,
     _ccsd: Shell,
     steps: Shell,
+    /// Dropped last: the seal service outlives the ccsd that asks it.
+    _control: Shell,
 }
 
 impl GuideHost {
@@ -1312,6 +1390,7 @@ impl GuideHost {
         let digest = format!("sha256:{}", hex(&DIGEST));
         let fill = |text: String| {
             text.replace("/var/lib/ccsd/__NAME__", &root)
+                .replace("$HOME", &format!("{root}/control"))
                 .replace("__NAME__", "guide")
                 .replace("127.0.0.1:5432", &upstream())
                 .replace("OPERATOR_UID", &uid)
@@ -1319,7 +1398,11 @@ impl GuideHost {
                 .replace("sha256:SERVER_DIGEST", &digest)
         };
 
-        let ccsd = Shell::start(&fill(guide_step(1)), &path, dir.path().join("ccsd.log"));
+        // Step 1 as written: the control host's seal service and forward, then ccsd pinned to the service's key.
+        let (control, key) = guide_control_host(dir.path(), &bin, &path, &fill);
+        let serving = guide_section_step_blocks("The first deploy", 1)[1].clone();
+        let serving = fill(serving).replace("SERVICE_KEY", &key);
+        let ccsd = Shell::start(&serving, &path, dir.path().join("ccsd.log"));
         wait_for(
             "ran the guide's ccsd",
             60,
@@ -1357,10 +1440,16 @@ impl GuideHost {
             assert!(!script.contains(placeholder), "{placeholder}: {script}");
         }
         let steps = Shell::start(&script, &path, dir.path().join("steps.log"));
+        // The vault step 2 made is sealed by the service: no key is in the store.
+        assert!(
+            !dir.path().join("store/kek").exists(),
+            "a software KEK dir in the store"
+        );
         GuideHost {
             dir,
             _ccsd: ccsd,
             steps,
+            _control: control,
         }
     }
 
@@ -1464,4 +1553,121 @@ fn defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refus
         assert!(refused.contains("(refusal 14)"), "{broker}: {refused}");
     }
     assert!(host.renewed().is_empty(), "{:?}", host.renewed());
+}
+
+// ---- the guide's move of a software-sealed host to the remote seal ------------
+
+/// A script run to its end with `bash`, with only `path` in its environment: whether it exited 0, and its output.
+fn sh(script: &str, path: &str) -> (bool, String) {
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(format!("set -e\n{script}"))
+        .env_clear()
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run bash");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// The key bytes of a `software.kek` file: what follows its 16-byte header.
+fn kek_bytes(file: &Path) -> Vec<u8> {
+    let k = std::fs::read(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    assert_eq!(k.len(), 48, "{}", file.display());
+    k[16..].to_vec()
+}
+
+/// Every file under `dir` whose bytes hold one of `keys`, or whose name starts with `software.kek`.
+fn key_material_under(dir: &Path, keys: &[&[u8]]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let kind = e.file_type().unwrap();
+            if kind.is_dir() {
+                dirs.push(e.path());
+            } else if kind.is_file() {
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                let named = e.file_name().to_string_lossy().starts_with("software.kek");
+                if named || keys.iter().any(|k| bytes.windows(k.len()).any(|w| w == *k)) {
+                    found.push(e.path());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The commands of "Moving a host to the remote seal", read from the guide `melt new` writes and run as written,
+/// against a real `ccsd` on a software-sealed store and a real `ccsd-seal-service` started by step 1 of "The first
+/// deploy" (the forward is [`SSH_STAND_IN`]). Afterwards the Postgres administrator's password, stored before the
+/// move, still logs in through a broker, and no file in the store holds key material.
+#[test]
+fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_no_key_in_it() {
+    let mut host = Host::new();
+    let store = host.store.path().join("s");
+    let old_kek = kek_bytes(&store.join("kek/software.kek"));
+
+    let control_dir = private_dir();
+    let cd = control_dir.path();
+    let bin = cd.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let shipped = Path::new(env!("CARGO_BIN_EXE_ccsd")).parent().unwrap();
+    let path = format!("{}:{}:/usr/bin:/bin", bin.display(), shipped.display());
+    let (socket, store_s, root) = (
+        host.socket().display().to_string(),
+        store.display().to_string(),
+        cd.display().to_string(),
+    );
+    let fill = |text: String| {
+        text.replace("/var/lib/ccsd/__NAME__/core.sock", &socket)
+            .replace("/var/lib/ccsd/__NAME__/store", &store_s)
+            .replace("/var/lib/ccsd/__NAME__", &root)
+            .replace("$HOME", &format!("{root}/control"))
+            .replace("__NAME__", "guide")
+    };
+    let (control, key) = guide_control_host(cd, &bin, &path, &fill);
+    let service_kek = kek_bytes(&cd.join("control/ccsd-seal/guide/key/software.kek"));
+
+    // Step 2, with the old ccsd running.
+    let (migrated, text) = sh(&fill(guide_move_step(2)), &path);
+    assert!(migrated, "seal migrate: {text}");
+    assert!(text.contains("migrated entries"), "{text}");
+
+    // Step 3: stop the old ccsd and start it as the guide writes.
+    host.stop_ccsd();
+    let _ = std::fs::remove_file(host.socket());
+    let restart = fill(guide_move_step(3))
+        .replace("STORE_ID", &hex(&host.store_id))
+        .replace("SERVICE_KEY", &key);
+    for placeholder in ["__", "STORE_ID", "SERVICE_KEY", "/var/lib/ccsd"] {
+        assert!(!restart.contains(placeholder), "{placeholder}: {restart}");
+    }
+    let ccsd = Shell::start(&restart, &path, cd.join("ccsd.log"));
+    wait_for(
+        "restarted ccsd on the seal service",
+        60,
+        || ccsd.log(),
+        || ccsd.log().contains("listening on"),
+    );
+
+    // Step 4.
+    let (erased, text) = sh(&fill(guide_move_step(4)), &path);
+    assert!(erased, "seal erase-retired: {text}");
+
+    // The secret stored before the move releases: the administrator's broker logs in with it.
+    let keep = host.keep();
+    let held = key_material_under(&store, &[&old_kek, &service_kek]);
+    assert_eq!(held, Vec::<PathBuf>::new(), "key material in the store");
+    drop(keep);
+    drop(ccsd);
+    drop(control);
 }
