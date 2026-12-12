@@ -77,7 +77,7 @@ impl OutsideEgress {
             };
             let listen =
                 port(listen).ok_or_else(|| bad("the listen port is a number from 1 to 65535"))?;
-            let (host, port) = outside_host(key).map_err(|why| bad(why))?;
+            let (host, port) = outside_host(key).map_err(&bad)?;
             if map.insert((host, port), listen).is_some() {
                 return Err(bad("this host:port is declared twice"));
             }
