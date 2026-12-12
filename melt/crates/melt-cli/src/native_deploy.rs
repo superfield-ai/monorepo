@@ -30,8 +30,8 @@ use fastenv::backend::{
 };
 use melt_runtime::fastenv_token::TokenSource;
 use melt_runtime::native::{
-    Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
-    RollbackClaim, RunStep, Selection, State,
+    Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Forget, Options,
+    ProviderKind, RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::native_job::{
     JobError, JobExit, JobHost, JobPhase, JobSpec, NativeJobs, RereadBackend, SourceMount,
@@ -1707,6 +1707,8 @@ pub enum NativeDefeat {
     SkipUpstreamImport,
     /// Send a setup job's mounts with no hand-over, as a deploy once did.
     NoVolumeHandOver,
+    /// `melt deploy forget-job` prints its line but saves nothing.
+    ForgetSavesNothing,
 }
 
 /// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
@@ -1807,6 +1809,78 @@ fn skip_run_once(spec: &Spec, want: &mut Desired, state: Option<&State>) -> Vec<
     want.order
         .retain(|s| !matches!(s, RunStep::Job(n) if done.contains(n)));
     done
+}
+
+/// `melt deploy forget-job <spec.yaml> <job>`: clear the native deployment record's mark that one `run_once` job
+/// ran to exit 0, so the next deploy runs it again. The job's record stays: the provider still knows the job. The operator runs it after emptying a volume the job writes
+/// (`docs/design/deploy.md` "Native replacements"). It holds the runtime root's deploy lock exclusive while it
+/// loads, edits and saves the record. Every refusal names its reason and leaves the record as it was.
+pub fn forget_job(spec: &Spec, job: &str) -> Result<Report, String> {
+    forget_job_with(spec, job, NativeDefeat::None)
+}
+
+#[doc(hidden)]
+pub fn forget_job_with(spec: &Spec, job: &str, defeat: NativeDefeat) -> Result<Report, String> {
+    if spec.provider.is_none() {
+        return Ok(refused(vec![format!(
+            "job {job}: forget-job needs provider: fastenv. The legacy launcher keeps no deployment record; its skip_if_exists reads the path"
+        )]));
+    }
+    if spec.services.iter().any(|w| w.name == job) {
+        return Ok(refused(vec![format!(
+            "{job} is a service, not a job. forget-job removes only a run_once job's record"
+        )]));
+    }
+    let Some(w) = spec.jobs.iter().find(|w| w.name == job) else {
+        return Ok(refused(vec![format!(
+            "job {job}: the spec has no such job"
+        )]));
+    };
+    if !w.native.run_once {
+        return Ok(refused(vec![format!(
+            "job {job}: not run_once, so every deploy that changes a service runs it already"
+        )]));
+    }
+    let conn = spec
+        .fastenv
+        .as_ref()
+        .ok_or("the native spec has no fastenv section")?;
+    let deployment =
+        DeploymentId::parse(&conn.deployment).map_err(|e| format!("fastenv.deployment: {e}"))?;
+    let path = State::path_for(&spec.root, &deployment);
+    let not_in = Report {
+        code: 0,
+        lines: vec![format!(
+            "job {job}: not in the deployment record, the next deploy runs it"
+        )],
+    };
+    // A missing record needs no lock: nothing is written, so no lock file is left either.
+    if !path.exists() {
+        return Ok(not_in);
+    }
+    let _held = crate::deploy::hold_exclusive(spec)?;
+    let Some(mut state) = State::load(&path)? else {
+        return Ok(not_in);
+    };
+    match state.forget_job(job) {
+        Ok(Forget::NoRecord) => Ok(not_in),
+        Ok(Forget::NotDone) => Ok(Report {
+            code: 0,
+            lines: vec![format!(
+                "job {job}: the deployment record does not show it ran to exit 0, the next deploy runs it"
+            )],
+        }),
+        Ok(Forget::Cleared) => {
+            if defeat != NativeDefeat::ForgetSavesNothing {
+                state.save()?;
+            }
+            Ok(Report {
+                code: 0,
+                lines: vec![format!("job {job}: forgotten, the next deploy runs it")],
+            })
+        }
+        Err(e) => Ok(refused(vec![e])),
+    }
 }
 
 /// Import every image of the spec that does not already name the node registry into it, so the provider pulls
@@ -5592,6 +5666,159 @@ mod tests {
             runs, 2,
             "the guard test would still pass with the guard ignored"
         );
+    }
+
+    // forget-job: the operator's reset of one run_once job (feature melt-deploy-forget-job-reruns-run-once-setup)
+
+    fn record_path(spec: &Spec) -> PathBuf {
+        State::path_for(&spec.root, &DeploymentId::parse("nr").unwrap())
+    }
+
+    /// Deploy, forget the run-once job with `defeat`, make the api unhealthy, plan, and deploy again. Returns how
+    /// many times the job was activated, the plan and the second deploy.
+    fn deploy_forget_deploy(n: &Native, defeat: NativeDefeat) -> (usize, Report, Report) {
+        let spec = run_once_spec(n);
+        let first = deploy(&spec).unwrap();
+        assert_eq!(first.code, 0, "{:?}", first.lines);
+        let f = forget_job_with(&spec, "migrate", defeat).unwrap();
+        assert_eq!(
+            (f.code, f.lines.clone()),
+            (
+                0,
+                vec!["job migrate: forgotten, the next deploy runs it".to_string()]
+            )
+        );
+        n.provider.set_health("api", AppHealth::Unhealthy);
+        let p = plan(&spec, Reach::ReadOnly).unwrap();
+        let second = deploy(&spec).unwrap();
+        assert_eq!(second.code, 0, "{:?}", second.lines);
+        (n.count("activate:migrate"), p, second)
+    }
+
+    /// After forget-job, the next deploy runs the run-once job again, and the record shows it ran to exit 0 again.
+    #[test]
+    fn forget_job_makes_the_next_deploy_run_a_run_once_job_again() {
+        let n = Native::new("forget");
+        let (runs, p, second) = deploy_forget_deploy(&n, NativeDefeat::None);
+        assert_eq!(
+            runs, 2,
+            "the forgotten job did not run again: {:?}",
+            second.lines
+        );
+        assert!(
+            !second
+                .lines
+                .iter()
+                .any(|l| l.starts_with("job migrate: skipped")),
+            "{:?}",
+            second.lines
+        );
+        assert!(
+            !p.lines.iter().any(|l| l.starts_with("job migrate: keep")),
+            "the plan still keeps the forgotten job: {:?}",
+            p.lines
+        );
+        let state = State::load(&record_path(&run_once_spec(&n)))
+            .unwrap()
+            .unwrap();
+        assert!(state.job_ran_to_exit_0("migrate"));
+        // A third deploy skips it again: forgetting is once, not a switch.
+        n.provider.set_health("api", AppHealth::Unhealthy);
+        let third = deploy(&run_once_spec(&n)).unwrap();
+        assert_eq!(third.code, 0, "{:?}", third.lines);
+        assert_eq!(n.count("activate:migrate"), 2, "{:?}", third.lines);
+    }
+
+    /// The defeat run: a forget-job that saves nothing leaves the job skipped, so the test above would fail.
+    #[test]
+    fn defeat_a_forget_job_that_saves_nothing_leaves_the_job_skipped() {
+        let n = Native::new("forgetdefeat");
+        let (runs, p, second) = deploy_forget_deploy(&n, NativeDefeat::ForgetSavesNothing);
+        assert_eq!(
+            runs, 1,
+            "the forget test would still pass with nothing saved"
+        );
+        assert!(
+            second.lines.iter().any(|l| {
+                l
+                == "job migrate: skipped, run_once and the deployment record shows it ran to exit 0"
+            }),
+            "{:?}",
+            second.lines
+        );
+        assert!(
+            p.lines.iter().any(|l| l.starts_with("job migrate: keep")),
+            "{:?}",
+            p.lines
+        );
+    }
+
+    /// Each refusal names its reason, exits 2 and leaves the record byte-identical. A job the record does not hold,
+    /// or a deployment with no record, is not refused, and no record is made.
+    #[test]
+    fn forget_job_refuses_by_name_and_leaves_the_record_unchanged() {
+        let n = Native::new("forgetno");
+        let not_in = "job migrate: not in the deployment record, the next deploy runs it";
+        // No record file yet: exit 0, and still no record.
+        let spec = run_once_spec(&n);
+        let path = record_path(&spec);
+        let r = forget_job(&spec, "migrate").unwrap();
+        assert_eq!((r.code, r.lines), (0, vec![not_in.to_string()]));
+        assert!(!path.exists(), "forget-job made a record");
+        assert!(!spec.root.join("deploy.lock").exists());
+
+        assert_eq!(deploy(&spec).unwrap().code, 0);
+        let refuse = |spec: &Spec, job: &str, want: &str| {
+            let before = fs::read(&path).unwrap();
+            let r = forget_job(spec, job).unwrap();
+            assert_eq!(r.code, 2, "{job}: {:?}", r.lines);
+            assert!(
+                r.lines[0].starts_with("refused: ") && r.lines[0].contains(want),
+                "{job}: {:?}",
+                r.lines
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                before,
+                "{job}: the record changed"
+            );
+        };
+        // A legacy spec over the same runtime root.
+        let d = n.dir.display();
+        let legacy = Spec::parse(&format!(
+            "release: r1\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task]\nservices:\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
+        ))
+        .unwrap();
+        refuse(&legacy, "migrate", "needs provider: fastenv");
+        refuse(&spec, "seed", "job seed: the spec has no such job");
+        refuse(&spec, "api", "api is a service, not a job");
+        let plain = n.spec("", "", "    entrypoint: [/task, exit, '0']\n", "");
+        refuse(&plain, "migrate", "job migrate: not run_once");
+        // A record that may still run.
+        let mut st = State::load(&path).unwrap().unwrap();
+        st.services.get_mut("migrate").unwrap().phase = melt_runtime::native::Phase::Running;
+        st.save().unwrap();
+        refuse(&spec, "migrate", "phase Running");
+        // A job the record does not show ran to exit 0, or does not hold: exit 0, and the record is unchanged.
+        let mut st = State::load(&path).unwrap().unwrap();
+        st.services.get_mut("migrate").unwrap().phase = melt_runtime::native::Phase::Failed;
+        st.services.get_mut("migrate").unwrap().note = Some("exited 3".into());
+        st.save().unwrap();
+        let before = fs::read(&path).unwrap();
+        let r = forget_job(&spec, "migrate").unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert_eq!(
+            r.lines,
+            vec!["job migrate: the deployment record does not show it ran to exit 0, the next deploy runs it"]
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let mut st = State::load(&path).unwrap().unwrap();
+        st.services.remove("migrate");
+        st.save().unwrap();
+        let before = fs::read(&path).unwrap();
+        let r = forget_job(&spec, "migrate").unwrap();
+        assert_eq!((r.code, r.lines), (0, vec![not_in.to_string()]));
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     // layout: imported into the node registry, run by digest -------------------------------------------------
