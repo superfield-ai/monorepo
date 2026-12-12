@@ -1006,6 +1006,15 @@ impl Declarations {
         self.all().map(JobEndpoint::of).collect()
     }
 
+    /// How many setup-time pairs one incarnation granted `granted` and the health endpoint on
+    /// `health` would take, for the server's descriptor headroom check
+    /// (`crate::fd_headroom`). A grant the table refuses takes none: setup refuses it by name.
+    pub fn slots_for(&self, granted: &[String], health: Option<u16>) -> u64 {
+        self.select(granted, health)
+            .map(|w| w.iter().map(|d| u64::from(d.slots)).sum())
+            .unwrap_or(0)
+    }
+
     /// The declarations one incarnation holds: each name in `granted` once, and
     /// the health endpoint declared on the job port `health`.
     fn select(&self, granted: &[String], health: Option<u16>) -> Result<Vec<Declared>, Refusal> {

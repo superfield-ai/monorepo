@@ -245,6 +245,31 @@ not in the shipped binary yet ([architecture.md](architecture.md) section 9),
 prints the same lines. On this host the probe refuses at the lookup (verified:
 tests/probe_refusal.rs, defeat run 1).
 
+### The open-file limit of fastenv serve
+
+A user service manager starts `fastenv serve` with a soft `RLIMIT_NOFILE` of
+1024 and a hard limit far above it. At start-up `fastenv serve` raises its soft
+limit to its hard limit and logs both values once on stderr
+(`fd_headroom::raise_open_file_limit`). It never raises the hard limit, so no
+privilege is needed. A hard limit of infinity is read as `fs.nr_open`.
+
+Each job needs descriptors in the server. The need per job is
+`FD_NEED_PER_JOB` (16): the barrier pipe, the launcher's status and capture
+pipes, the job's and the relay agent's pidfds, and the cgroup and journal files
+opened while the job is placed. Each relay slot adds `FD_NEED_PER_RELAY_SLOT`
+(3): both ends of its setup-time socketpair until the launcher holds the job's
+end, and room for an ingress listener and its clone. Before `prepare` makes a
+pipe, a socketpair or a launcher call, it adds the job's need to the server's
+open count. Past the soft limit it refuses with the reason `fd-headroom`, which
+names the open count, the limit and the need. The snapshot reply carries an
+optional `fd` field with `soft_limit`, `open` and `headroom`, so an operator
+sees the limit before jobs fail. verified at fixture tier:
+`cargo test -p fastenv --test serve_file_limit` (the raise under a lowered soft
+limit, the refusal near the limit, the measured gain of one job against the
+constants, and the snapshot field), and `cargo test -p fastenv --lib fd_headroom`
+(the boundary of the check). Its defeat run turns off the raise and the check,
+and a `prepare` near the limit then fails with "Too many open files".
+
 ### Hosts out of scope
 
 A host where the operator will not give the grant, or where user namespaces
