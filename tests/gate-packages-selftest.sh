@@ -12,8 +12,13 @@
 #   dirty    — a tree with uncommitted or untracked files is refused before anything runs;
 #   moved    — a HEAD that moves during the job makes it void, and no pass line is written;
 #   defeat   — a copy of the script without the end-of-job HEAD check writes pass for the moved case, and the moved
-#              case then fails.
-# Wired into scripts/ci-gates.sh fast. Needs git and jq; no network, no Docker.
+#              case then fails;
+#   no jq    — every case runs with a `jq` that is not found, as in the CI image, which has no jq;
+#   tool     — a python3 that is not found, or a failed `cargo metadata`, refuses the job (exit 2) before anything
+#              runs and writes no evidence;
+#   tool defeat — a copy without the parse and empty-name checks runs the fast gate in the tool case, and the case
+#              then fails.
+# Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$HOME/tmp"
@@ -49,7 +54,11 @@ cat >"$T/bin/cargo" <<'CARGO'
 [ "$1" = metadata ] || exit 2
 echo '{"packages":[{"name":"alpha","manifest_path":"/r/alpha/Cargo.toml"},{"name":"beta","manifest_path":"/r/melt/beta/Cargo.toml"},{"name":"forgectl","manifest_path":"/r/ctl/Cargo.toml"}]}'
 CARGO
-chmod +x "$T/bin/cargo"
+# The CI image has no jq: a jq on this PATH answers "not found", so any use of it fails every case.
+printf '#!/bin/sh\necho "jq: command not found" >&2\nexit 127\n' >"$T/bin/jq"
+mkdir -p "$T/nopy"
+printf '#!/bin/sh\necho "python3: command not found" >&2\nexit 127\n' >"$T/nopy/python3"
+chmod +x "$T/bin/cargo" "$T/bin/jq" "$T/nopy/python3"
 printf 'scripts/gate-packages.sh\n' >"$W/.gitignore"
 git -C "$W" add -A
 git -C "$W" commit -q -m base
@@ -65,7 +74,7 @@ gp() {
   : >"$T/log"
   cp "$script" "$W/scripts/gate-packages.sh"
   rc=0
-  (cd "$W" && env PATH="$T/bin:$PATH" FAKE_LOG="$T/log" "${envs[@]}" bash scripts/gate-packages.sh "$@" >"$T/out" 2>&1) || rc=$?
+  (cd "$W" && env PATH="${PREPATH:-}$T/bin:$PATH" FAKE_LOG="$T/log" "${envs[@]}" bash scripts/gate-packages.sh "$@" >"$T/out" 2>&1) || rc=$?
 }
 GP="$ROOT/scripts/gate-packages.sh"
 
@@ -118,4 +127,24 @@ moved "$GP" || fail "moved: exit $rc, evidence: $(cat "$T/ev/moved.txt" 2>/dev/n
 sed 's/if \[ "$(git rev-parse HEAD)" != "$sha" \] || /if /' "$GP" >"$T/defeat.sh"
 cmp -s "$GP" "$T/defeat.sh" && fail "defeat: the sed changed nothing, so the defeat run proves nothing"
 if moved "$T/defeat.sh"; then fail "defeat: the moved case passed without the HEAD check"; fi
-echo "gate-packages-selftest: ok (order, pass, fast, failure, dirty, moved, defeat)"
+# tool: a missing python3 or a failed cargo metadata stops the job before the fast gate and writes no evidence.
+tool() {
+  rm -f "$T/ev/tool.txt"
+  PREPATH="$T/nopy:" gp "$1" -- --evidence "$T/ev/tool.txt" alpha forgectl
+  [ "$rc" = 2 ] && [ ! -s "$T/log" ] && [ ! -e "$T/ev/tool.txt" ]
+}
+tool "$GP" || fail "tool: no python3 gave exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out")"
+mv "$T/bin/cargo" "$T/cargo.real"
+printf '#!/bin/sh\nexit 101\n' >"$T/bin/cargo"
+chmod +x "$T/bin/cargo"
+gp "$GP" -- --evidence "$T/ev/meta.txt" alpha
+mv "$T/cargo.real" "$T/bin/cargo"
+[ "$rc" = 2 ] && [ ! -s "$T/log" ] && [ ! -e "$T/ev/meta.txt" ] ||
+  fail "tool: a failed cargo metadata gave exit $rc, ran: $(cat "$T/log")"
+
+# tool defeat: without the parse and empty-name checks a missing python3 lets the fast gate run.
+sed -e 's/) || die "python3 could not parse the cargo metadata output"/)/' \
+  -e '/^command -v python3/d' -e '/die "cargo metadata named no ctl package"/d' "$GP" >"$T/defeat-tool.sh"
+cmp -s "$GP" "$T/defeat-tool.sh" && fail "tool defeat: the sed changed nothing"
+if tool "$T/defeat-tool.sh"; then fail "tool defeat: the tool case passed without the checks"; fi
+echo "gate-packages-selftest: ok (order, pass, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat)"
