@@ -6,6 +6,12 @@ on:
   pull_request:
   merge_group:
 
+concurrency:
+  # A newer push to a pull request cancels its older run. Trunk pushes, merge groups and dispatches key on the run id,
+  # so they never cancel each other.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   integration:
     name: integration
@@ -15,5 +21,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the pinned toolchain
         run: rustup show
+      # Only the integration test targets: rust-unit runs the lib and bin unit tests, so each test runs once.
+      # `cargo test --test '*'` exits 101 when no target matches, so an app with no integration test target skips it.
       - name: Rust integration tests
-        run: cargo test --workspace --tests --locked
+        run: |
+          metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+          if grep -q '"kind":\["test"\]' <<<"$metadata"; then
+            cargo test --workspace --test '*' --locked
+          else
+            echo "no integration test target, nothing to run"
+          fi

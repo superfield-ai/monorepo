@@ -24,15 +24,15 @@ fn result_line(passed: u32, ignored: u32) -> String {
 }
 
 /// A bin directory of stubs. `cargo` appends its arguments to `$STUB_LOG` and exits 1 when they contain `$STUB_FAIL`.
-/// `cargo test --lib` prints `$STUB_LIB` and `cargo test --tests` prints `$STUB_INT`; unset, each prints one passing
-/// libtest line.
+/// `cargo test --lib` prints `$STUB_LIB` and `cargo test --test '*'` prints `$STUB_INT`; unset, each prints one passing
+/// libtest line. `cargo metadata` names one integration test target, or none when `$STUB_NO_INT` is set.
 fn stubs(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let pass = result_line(1, 0);
     let pass = pass.trim_end();
     let cargo = format!(
-        "#!/bin/sh\n[ -n \"$STUB_LOG\" ] && echo \"$*\" >> \"$STUB_LOG\"\ncase \"$*\" in *\"${{STUB_FAIL:-<none>}}\"*) exit 1;; esac\ncase \"$*\" in\n  test*--lib*) printf '%s' \"${{STUB_LIB-{pass}\n}}\";;\n  test*--tests*) printf '%s' \"${{STUB_INT-{pass}\n}}\";;\nesac\nexit 0\n"
+        "#!/bin/sh\n[ -n \"$STUB_LOG\" ] && echo \"$*\" >> \"$STUB_LOG\"\ncase \"$*\" in *\"${{STUB_FAIL:-<none>}}\"*) exit 1;; esac\ncase \"$*\" in\n  metadata*) [ -z \"$STUB_NO_INT\" ] && printf '%s' '{{\"packages\":[{{\"targets\":[{{\"kind\":[\"test\"]}}]}}]}}' || printf '%s' '{{\"packages\":[]}}';;\n  test*--lib*) printf '%s' \"${{STUB_LIB-{pass}\n}}\";;\n  test*\"--test \"*) printf '%s' \"${{STUB_INT-{pass}\n}}\";;\nesac\nexit 0\n"
     );
     let cargo = cargo.as_str();
     for (tool, body) in [
@@ -116,6 +116,7 @@ fn run_gate(app: &Path, bin: &Path, log: &Path, fail: Option<&str>) -> Output {
         .env("STUB_LOG", log)
         .env_remove("STUB_LIB")
         .env_remove("STUB_INT")
+        .env_remove("STUB_NO_INT")
         .env_remove("FORGECTL_CI_REPORT")
         .arg("scripts/ci-gates.sh");
     match fail {
@@ -152,8 +153,8 @@ fn the_generated_gate_script_runs_every_check_and_fails_on_a_failure() {
         "build --workspace --locked",
         "clippy --workspace --all-targets --locked",
         "fmt --all -- --check",
-        "test --workspace --lib --locked",
-        "test --workspace --tests --locked",
+        "test --workspace --lib --bins --locked",
+        "test --workspace --test * --locked",
     ] {
         assert!(
             calls.lines().any(|l| l.starts_with(want)),
@@ -161,7 +162,12 @@ fn the_generated_gate_script_runs_every_check_and_fails_on_a_failure() {
         );
     }
 
-    for fail in ["build", "clippy", "fmt", "--lib", "--tests"] {
+    assert!(
+        !calls.contains("--tests"),
+        "the gate runs --tests, which reruns every unit test: {calls}"
+    );
+
+    for fail in ["build", "clippy", "fmt", "metadata", "--lib", "--test *"] {
         let _ = fs::remove_file(&log);
         let bad = run_gate(&app, &bin, &log, Some(fail));
         assert!(
@@ -180,6 +186,7 @@ fn run_gate_reporting(app: &Path, bin: &Path, report: &Path, lib: &str, int: &st
         .env("PATH", path_with(bin))
         .env_remove("STUB_LOG")
         .env_remove("STUB_FAIL")
+        .env_remove("STUB_NO_INT")
         .env("STUB_LIB", lib)
         .env("STUB_INT", int)
         .env("FORGECTL_CI_REPORT", report)

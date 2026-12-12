@@ -590,6 +590,33 @@ mod tests {
         d
     }
 
+    /// Every rust workflow cancels a superseded pull request run, and only that: a trunk push, a merge group or a
+    /// dispatch keys on its own run id. Defeat run: drop the block from one template and this fails naming it.
+    #[test]
+    fn every_rust_workflow_cancels_only_a_superseded_pull_request_run() {
+        let rust: Vec<_> = WORKFLOWS
+            .iter()
+            .filter(|(f, _)| f.starts_with("rust-"))
+            .collect();
+        assert_eq!(rust.len(), 7, "the seven rust check workflows");
+        for (file, text) in rust {
+            assert!(
+                text.contains("\nconcurrency:\n"),
+                "{file} has no concurrency block"
+            );
+            assert!(
+                text.contains(
+                    "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}\n"
+                ),
+                "{file} does not key its group by pull request number, else run id"
+            );
+            assert!(
+                text.contains("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"),
+                "{file} cancels outside pull_request"
+            );
+        }
+    }
+
     #[test]
     fn names_are_checked() {
         assert!(valid_name("acme-billing"));

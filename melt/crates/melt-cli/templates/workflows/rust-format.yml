@@ -6,6 +6,12 @@ on:
   pull_request:
   merge_group:
 
+concurrency:
+  # A newer push to a pull request cancels its older run. Trunk pushes, merge groups and dispatches key on the run id,
+  # so they never cancel each other.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   format:
     name: format
