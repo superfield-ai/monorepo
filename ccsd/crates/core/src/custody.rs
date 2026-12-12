@@ -10,7 +10,9 @@
 //! * A vault file that is older than the journal, differs from the journal's
 //!   hash, belongs to another store or incarnation, or fails authentication
 //!   stops the store from starting. At runtime any authentication failure
-//!   poisons the vault until a restart verifies it again.
+//!   poisons the vault until a restart verifies it again. A seal service that
+//!   cannot be reached (`SealError::Unavailable`) is refused and does not
+//!   poison: the next call tries the service again.
 //! * A secret reaches only a broker UID configured for the secret's provider,
 //!   inside a bound, live, undenied session whose principal owns the secret,
 //!   after typed policy allows `ccsd-proxy` delivery. The use-intent is

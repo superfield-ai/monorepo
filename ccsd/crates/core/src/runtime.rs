@@ -2999,7 +2999,14 @@ impl Inner {
     /// service that did not authenticate is audited by name (ADR 0038). Returns
     /// the refusal to answer.
     pub(crate) fn poison_vault(&mut self, uid: u32, f: &VaultFault) -> Refusal {
-        if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
+        // A seal that cannot be reached proved nothing wrong with the vault or
+        // the service: the next call tries again, so a seal service behind a
+        // forward that drops and reconnects serves the same process again
+        // (feature `ccsd-operator-seal-remote-over-ssh`). Every other seal
+        // failure, ServiceNotAuthenticated included, poisons until a restart.
+        if matches!(f, VaultFault::Tampered)
+            || matches!(f, VaultFault::Seal(e) if *e != crate::seal::SealError::Unavailable)
+        {
             self.vault_poisoned = true;
         }
         let why = Refusal::Vault(*f);
