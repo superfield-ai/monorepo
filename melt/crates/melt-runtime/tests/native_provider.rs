@@ -23,8 +23,8 @@ use fastenv::backend::*;
 use fastenv::journal::{Clock, SystemClock};
 use fastenv::relay::{self, Class, Declarations, Declared, Setup, SystemResolver, Target};
 use melt_runtime::native::{
-    select, Action, Defeat, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options,
-    Phase, ProviderKind, RollbackClaim, RunStep, Selection, State,
+    select, Action, Defeat, DeployError, Deployer, Desired, DesiredJob, DesiredService, Intent,
+    Options, Phase, ProviderKind, RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::{LocalProvider, Runtime, RuntimeConfig};
 use serde_json::{json, Value};
@@ -61,7 +61,17 @@ struct Inner {
     unknown_on: Option<&'static str>,
     /// Operations the double refuses by name before any effect, until cleared.
     refuse_ops: Vec<&'static str>,
+    /// The double's clock, in milliseconds since the Unix epoch. It moves only when a test moves it.
+    now_ms: u64,
+    /// When each session sent its first request, as fastenv's journal records `SessionOpen`.
+    opened: HashMap<String, u64>,
+    /// Every submit and operation query in order: `submit <session> <op>:<service> <request>`,
+    /// `query <session> <request>`, and `refused-expired <session> <op>:<service> <request>`.
+    calls: Vec<String>,
 }
+
+/// Where the double's clock starts: a fixed time, so a test moves it by an exact amount.
+const T0_MS: u64 = 1_765_000_000_000;
 
 struct Fake {
     inner: Mutex<Inner>,
@@ -87,7 +97,10 @@ impl Fake {
             ops.push("replace".into());
         }
         Fake {
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                now_ms: T0_MS,
+                ..Inner::default()
+            }),
             ops,
             typical: false,
             relay: None,
@@ -217,6 +230,31 @@ impl Fake {
     fn fail_next(&self, op: &'static str) {
         self.inner.lock().unwrap().unknown_on = Some(op);
     }
+
+    fn now(&self) -> u64 {
+        self.inner.lock().unwrap().now_ms
+    }
+
+    fn advance(&self, by: Duration) {
+        self.inner.lock().unwrap().now_ms += by.as_millis() as u64;
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.inner.lock().unwrap().calls.clone()
+    }
+}
+
+impl Inner {
+    /// fastenv's rule (`Journal::expired`): a session older than its retry window is refused.
+    fn expired(&self, session: &str) -> bool {
+        self.opened.get(session).is_some_and(|o| {
+            self.now_ms.saturating_sub(*o) > SESSION_RETRY_WINDOW.as_millis() as u64
+        })
+    }
+}
+
+fn session_expired_refusal() -> BackendError {
+    BackendError::Refused(Refusal::new("session", "session-expired", None))
 }
 
 fn failed(req: &Envelope, why: &str) -> Operation {
@@ -254,7 +292,21 @@ impl Backend for Fake {
                 Some(env.body.op()),
             )));
         }
-        let key = (env.session.to_string(), env.request.to_string());
+        let session = env.session.to_string();
+        let call = format!(
+            "{session} {}:{} {}",
+            env.body.op(),
+            env.scope.service_id,
+            env.request
+        );
+        if g.expired(&session) {
+            g.calls.push(format!("refused-expired {call}"));
+            return Err(session_expired_refusal());
+        }
+        let now = g.now_ms;
+        g.opened.entry(session.clone()).or_insert(now);
+        g.calls.push(format!("submit {call}"));
+        let key = (session, env.request.to_string());
         let digest = env.body_digest();
         if let Some((d, op)) = g.ops.get(&key) {
             if *d != digest {
@@ -425,10 +477,16 @@ impl Backend for Fake {
         session: &SessionId,
         request: &RequestId,
     ) -> Result<Operation, BackendError> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!("query {session} {request}"));
+        if g.expired(session.as_str()) {
+            return Err(session_expired_refusal());
+        }
+        // fastenv answers a request id for any session of the same principal (`Journal::operation`).
         g.ops
-            .get(&(session.to_string(), request.to_string()))
-            .map(|(_, op)| op.clone())
+            .iter()
+            .find(|((_, r), _)| r == request.as_str())
+            .map(|(_, (_, op))| op.clone())
             .ok_or_else(|| BackendError::Refused(Refusal::new("request", "no record", None)))
     }
 
@@ -1142,6 +1200,237 @@ fn an_unknown_outcome_is_never_retried_and_blocks_the_next_run() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The record's fastenv session (feature melt-native-deploy-renews-its-fastenv-session)
+// ---------------------------------------------------------------------------------------------------------------
+//
+// fastenv refuses a session `SESSION_RETRY_WINDOW` (24 hours) after it opened. The double keeps that rule on its own
+// clock, and each deployer here reads the same clock, so a test moves time for both at once.
+
+/// Just past fastenv's retry window.
+fn past_the_window() -> Duration {
+    SESSION_RETRY_WINDOW + Duration::from_secs(1)
+}
+
+/// The calls after `mark` that carry a session: submits, queries and expired refusals.
+fn session_calls(f: &Fake, mark: usize) -> Vec<String> {
+    f.calls()[mark..].to_vec()
+}
+
+fn renewal_lines(lines: &[String]) -> Vec<&String> {
+    lines
+        .iter()
+        .filter(|l| l.starts_with("fastenv session "))
+        .collect()
+}
+
+/// The request id of the last submit of `op_service` (such as `activate:web`).
+fn last_request(f: &Fake, op_service: &str) -> String {
+    f.calls()
+        .iter()
+        .rev()
+        .filter(|c| c.starts_with("submit "))
+        .find_map(|c| {
+            let parts: Vec<&str> = c.split(' ').collect();
+            (parts[2] == op_service).then(|| parts[3].to_owned())
+        })
+        .unwrap_or_else(|| panic!("no submit of {op_service} in {:?}", f.calls()))
+}
+
+#[test]
+fn a_deploy_past_the_retry_window_opens_a_new_session() {
+    let dir = TempDir::new("native-session-renew");
+    let f = Fake::new(true);
+    let clock = || f.now();
+    deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    let first = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(
+        first.session_opened_ms,
+        Some(T0_MS),
+        "a new record saves when its session opened"
+    );
+
+    f.advance(past_the_window());
+    let mark = f.calls().len();
+    let r = deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('d', false))]))
+        .unwrap();
+    let second = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_ne!(
+        second.session, first.session,
+        "the record holds a new session"
+    );
+    assert_eq!(second.session_opened_ms, Some(f.now()));
+    let after = session_calls(&f, mark);
+    assert!(!after.is_empty());
+    for c in &after {
+        let session = c.split(' ').nth(1).unwrap();
+        assert!(
+            c.starts_with("submit ") || c.starts_with("query "),
+            "nothing was refused: {after:?}"
+        );
+        assert_eq!(
+            session, second.session,
+            "every envelope after the move carries the new session: {after:?}"
+        );
+    }
+    let renewed = renewal_lines(&r.lines);
+    assert_eq!(
+        renewed.len(),
+        1,
+        "the report names the renewal in one line: {:?}",
+        r.lines
+    );
+    assert!(renewed[0].contains(&first.session) && renewed[0].contains(&second.session));
+    assert_eq!(f.running("web").len(), 1);
+}
+
+#[test]
+fn an_intent_left_under_an_expired_session_is_resolved_before_the_new_session_is_used() {
+    let dir = TempDir::new("native-session-intent");
+    let f = Fake::new(true);
+    let clock = || f.now();
+    deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    // A run that crashed after its activate reached the provider leaves the intent on disk.
+    let request = last_request(&f, "activate:web");
+    let mut st = State::load(&state_path(&dir)).unwrap().unwrap();
+    let old = st.session.clone();
+    st.services.get_mut("web").unwrap().intent = Some(Intent {
+        step: "activate".into(),
+        request: request.clone(),
+    });
+    st.save().unwrap();
+
+    f.advance(past_the_window());
+    let mark = f.calls().len();
+    let r = deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('d', false))]))
+        .unwrap();
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_ne!(st.session, old);
+    assert!(st.services["web"].intent.is_none(), "the intent is cleared");
+    let after = session_calls(&f, mark);
+    let looked_up = after
+        .iter()
+        .position(|c| c.starts_with("query ") && c.ends_with(&format!(" {request}")))
+        .unwrap_or_else(|| panic!("the intent was not looked up by its request id: {after:?}"));
+    let first_new = after
+        .iter()
+        .position(|c| c.starts_with(&format!("submit {} ", st.session)))
+        .unwrap_or_else(|| panic!("nothing was sent under the new session: {after:?}"));
+    assert!(
+        looked_up < first_new,
+        "the intent is resolved before the new session is used: {after:?}"
+    );
+    assert!(
+        r.lines
+            .contains(&"web: settled the earlier activate step".to_string()),
+        "{:?}",
+        r.lines
+    );
+}
+
+#[test]
+fn a_stop_past_the_retry_window_opens_a_new_session() {
+    let dir = TempDir::new("native-session-stop");
+    let f = Fake::new(true);
+    let clock = || f.now();
+    deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    let old = State::load(&state_path(&dir)).unwrap().unwrap().session;
+
+    f.advance(past_the_window());
+    let mark = f.calls().len();
+    let stopped = deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .stop_service(&DeploymentId::parse(DEPLOYMENT).unwrap(), "grant", "web")
+        .unwrap();
+    assert_eq!(stopped.len(), 1);
+    assert!(f.running("web").is_empty(), "the service is stopped");
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_ne!(st.session, old, "the record holds a new session");
+    assert_eq!(st.session_opened_ms, Some(f.now()));
+    assert_eq!(st.services["web"].phase, Phase::Stopped);
+    let after = session_calls(&f, mark);
+    assert!(
+        after
+            .iter()
+            .all(|c| c.starts_with(&format!("submit {} ", st.session))
+                || c.starts_with(&format!("query {} ", st.session))),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn a_record_without_an_opened_time_loads_and_renews_on_session_expired() {
+    let dir = TempDir::new("native-session-old-record");
+    let f = Fake::new(true);
+    let clock = || f.now();
+    deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    // The record as melt wrote it before the field: no opened time at all.
+    let path = state_path(&dir);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(v
+        .as_object_mut()
+        .unwrap()
+        .remove("session_opened_ms")
+        .is_some());
+    std::fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let st = State::load(&path).unwrap().unwrap();
+    assert_eq!(
+        st.session_opened_ms, None,
+        "a record without the field loads"
+    );
+    let old = st.session.clone();
+
+    f.advance(past_the_window());
+    let mark = f.calls().len();
+    let r = deployer(&f, &dir, opts())
+        .with_clock(&clock)
+        .reconcile(&desired(vec![svc("web", wire_spec('d', false))]))
+        .unwrap();
+    let st = State::load(&path).unwrap().unwrap();
+    assert_ne!(st.session, old);
+    assert_eq!(st.session_opened_ms, Some(f.now()));
+    let after = session_calls(&f, mark);
+    let refused: Vec<usize> = after
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with("refused-expired "))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(refused.len(), 1, "one refusal, one renewal: {after:?}");
+    let parts: Vec<&str> = after[refused[0]].split(' ').collect();
+    assert_eq!(parts[1], old);
+    let resent: Vec<&str> = after[refused[0] + 1].split(' ').collect();
+    assert_eq!(resent[0], "submit", "{after:?}");
+    assert_eq!(resent[1], st.session, "the resend carries the new session");
+    assert_eq!(resent[2], parts[2], "the same step is sent once more");
+    assert_ne!(resent[3], parts[3], "under a new request id");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|c| c.ends_with(&format!(" {}", parts[3])))
+            .count(),
+        1,
+        "the refused request id is never sent again: {after:?}"
+    );
+    assert_eq!(renewal_lines(&r.lines).len(), 1, "{:?}", r.lines);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Defeat runs
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -1204,6 +1493,33 @@ fn defeat_run_stale_stop_target_is_detected_as_a_wrong_incarnation_stop() {
         running, 1,
         "and the unhealthy original was not the one reported stopped"
     );
+}
+
+#[test]
+fn defeat_run_without_renewal_the_second_deploy_fails_session_expired() {
+    let run = |defeat: Defeat| {
+        let dir = TempDir::new("native-defeat-session");
+        let f = Fake::new(true);
+        let clock = || f.now();
+        let o = Options { defeat, ..opts() };
+        deployer(&f, &dir, o.clone())
+            .with_clock(&clock)
+            .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+            .unwrap();
+        f.advance(past_the_window());
+        deployer(&f, &dir, o)
+            .with_clock(&clock)
+            .reconcile(&desired(vec![svc("web", wire_spec('d', false))]))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(
+        run(Defeat::None),
+        Ok(()),
+        "the real client renews the session"
+    );
+    let e = run(Defeat::KeepExpiredSession).unwrap_err();
+    assert!(e.contains("session-expired"), "{e}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
