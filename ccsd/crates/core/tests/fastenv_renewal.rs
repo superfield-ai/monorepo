@@ -963,6 +963,7 @@ fn the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one
                 d.path().join(format!("{tag}.sock")).display().to_string(),
                 "--allow-uid".into(),
                 me().to_string(),
+                "--dev-software-seal".into(),
                 "--store".into(),
                 store.display().to_string(),
                 "--create-store".into(),

@@ -88,6 +88,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
         sock.display().to_string(),
         "--allow-uid".into(),
         uid.clone(),
+        "--dev-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -349,7 +350,12 @@ fn only_the_shipper_uid_may_use_the_audit_messages() {
     let uid = me().to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .args(["--socket", sock.to_str().unwrap(), "--allow-uid", &uid])
-        .args(["--store", store.path().to_str().unwrap(), "--create-store"])
+        .args([
+            "--dev-software-seal",
+            "--store",
+            store.path().to_str().unwrap(),
+            "--create-store",
+        ])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())

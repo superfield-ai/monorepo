@@ -260,6 +260,7 @@ impl Host {
         let sock = sock_dir.join("core.sock");
         let s = |x: &Path| x.display().to_string();
         let common = vec![
+            "--dev-software-seal".to_string(),
             "--store".to_string(),
             s(&store.join("s")),
             "--allow-uid".into(),

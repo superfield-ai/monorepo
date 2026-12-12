@@ -682,7 +682,7 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .arg("--socket")
         .arg(&socket)
-        .args(["--allow-uid", &uid, "--store"])
+        .args(["--allow-uid", &uid, "--dev-software-seal", "--store"])
         .arg(d.path().join("store"))
         .args(["--create-store", "--admin", &uid, "--responder", &uid])
         .args(["--pg-broker", &format!("{uid}={PROVIDER}")])

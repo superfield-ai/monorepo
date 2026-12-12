@@ -295,6 +295,7 @@ impl World {
             let mut a = vec![
                 "--allow-uid".to_string(),
                 me().to_string(),
+                "--dev-software-seal".to_string(),
                 "--store".to_string(),
                 store.path().join("s").display().to_string(),
             ];
@@ -559,7 +560,7 @@ fn the_daemon_refuses_a_bad_schedule_flag_at_start_naming_it() {
         cmd.arg("--socket")
             .arg(dir.path().join("x.sock"))
             .args(["--allow-uid", &me().to_string()])
-            .args(["--store"])
+            .args(["--dev-software-seal", "--store"])
             .arg(dir.path().join("st"))
             .arg("--create-store")
             .args(["--admin", &me().to_string()])

@@ -274,6 +274,7 @@ fn deploy(extra: &[String], monitor_bin: Option<&Path>) -> Deploy {
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
+        "--dev-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -657,6 +658,7 @@ fn without_a_monitor_flag_no_source_is_registered_and_no_monitor_runs() {
         &[
             "--allow-uid".into(),
             uid.clone(),
+            "--dev-software-seal".into(),
             "--store".into(),
             store.path().display().to_string(),
             "--create-store".into(),

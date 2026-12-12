@@ -180,7 +180,7 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(store)
             .arg("--store-id")
             .arg(hex(&id))
@@ -687,7 +687,7 @@ fn infrastructure_evidence_activates_a_restored_store() {
             "--responder",
             &me().to_string(),
         ])
-        .arg("--store")
+        .args(["--dev-software-seal", "--store"])
         .arg(&b_dir)
         .arg("--store-id")
         .arg(hex(&store))

@@ -157,6 +157,10 @@ pub mod runtime_telemetry;
 pub mod watchdog;
 // watcher_token — the operator issues CCSD's lifecycle watcher its socket grant token.
 pub mod watcher_token;
+// fd_headroom — the open-file limit of `fastenv serve`: the start-up raise of the soft limit to the
+// hard limit, and the headroom check `prepare` makes before it creates a job's descriptors
+// (redesign-architecture.md, "The open-file limit of fastenv serve").
+pub mod fd_headroom;
 // wire_server — the version 1 lifecycle server: capabilities, create, prepare,
 // activate, status, operation, stop and remove over the real unix socket, behind
 // the socket grant, on the journal, the admission ledger and the launcher

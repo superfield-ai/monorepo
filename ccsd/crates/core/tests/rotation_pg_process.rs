@@ -586,6 +586,7 @@ fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
     let mut a = vec![
         "--allow-uid".to_string(),
         me().to_string(),
+        "--dev-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];

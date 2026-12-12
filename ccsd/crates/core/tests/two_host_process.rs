@@ -493,6 +493,10 @@ fn daemon_argv(sock: &Path, store: &Path, extra: &[String]) -> Vec<String> {
         "--store".into(),
         store.display().to_string(),
     ];
+    // A daemon with no seal service is the software-sealed development host.
+    if !extra.iter().any(|a| a == "--seal-service") {
+        v.push("--dev-software-seal".into());
+    }
     v.extend(extra.iter().cloned());
     v
 }

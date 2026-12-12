@@ -858,6 +858,39 @@ fn scanned(leak: bool) -> Found {
     found
 }
 
+/// `melt dev`'s store is thrown away at teardown, so its `ccsd` start names the software seal of a development host
+/// (`--dev-software-seal`, feature `ccsd-software-seal-refuses-non-dev-host`), and `ccsd` says so. No broker needs
+/// the database server to run.
+#[test]
+fn ccsd_argv_carries_the_dev_software_seal() {
+    let root = Root::new();
+    let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
+    SPAWNED.with(|s| s.borrow_mut().clear());
+    let guard = stand(&spec, &root.0);
+    let ccsd: Vec<Spawned> = SPAWNED.with(|s| {
+        s.borrow()
+            .iter()
+            .filter(|s| s.program == "ccsd")
+            .cloned()
+            .collect()
+    });
+    assert_eq!(ccsd.len(), 1, "one ccsd start");
+    let words: Vec<&[u8]> = ccsd[0].given.split(|b| *b == 0).collect();
+    assert!(
+        words.contains(&&b"--dev-software-seal"[..]),
+        "{}",
+        String::from_utf8_lossy(&ccsd[0].given)
+    );
+    assert!(!words.contains(&&b"--seal-service"[..]));
+    let log = read(&guard.log);
+    assert!(
+        log.lines()
+            .any(|l| l == "ccsd: seal: software-sealed-development (--dev-software-seal)"),
+        "{log}"
+    );
+    assert!(guard.teardown().is_empty());
+}
+
 #[test]
 fn no_password_leaks() {
     let none = Found {

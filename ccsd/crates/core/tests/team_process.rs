@@ -117,7 +117,11 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &me().to_string()])
-            .args(["--store", &store.join("s").display().to_string()])
+            .args([
+                "--dev-software-seal",
+                "--store",
+                &store.join("s").display().to_string(),
+            ])
             .arg("--create-store");
         if admin {
             cmd.args(["--admin", &me().to_string()]);

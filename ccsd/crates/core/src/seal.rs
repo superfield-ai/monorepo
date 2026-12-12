@@ -114,6 +114,10 @@ pub enum SealError {
     RotationState,
 }
 
+/// The profile label of the software KEK backend (`SoftwareSeal`). `ccsd`
+/// names it on a `--dev-software-seal` start.
+pub const SOFTWARE_PROFILE: &str = "software-sealed-development";
+
 /// What a backend is and does not do (ADR 0005: "state whether key bytes
 /// return to process memory").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,7 +430,7 @@ impl SealBackend for SoftwareSeal {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             name: "software-kek-file",
-            profile: "software-sealed-development",
+            profile: SOFTWARE_PROFILE,
             key_bytes_return_to_process: true,
             resists_host_root: false,
             hardened: false,

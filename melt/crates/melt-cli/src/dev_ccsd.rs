@@ -811,6 +811,9 @@ impl CcsdGuard {
             "--store".as_ref(),
             store.as_os_str(),
             "--create-store".as_ref(),
+            // The store is thrown away at teardown: the development host's software seal, the interim exception
+            // that `ccsd-software-seal-retired` removes (ccsd ADR 0005).
+            "--dev-software-seal".as_ref(),
             "--admin".as_ref(),
             uid_text.as_ref(),
             "--pg-broker".as_ref(),

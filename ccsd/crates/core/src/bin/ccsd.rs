@@ -3,7 +3,8 @@
 //! ```text
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--profile development|hardened] [--service-uid UID]
-//!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
+//!      [--store DIR (--store-id HEX32 | --create-store)
+//!       (--seal-service SOCKET ... | --dev-software-seal [--kek-dir DIR])
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
 //!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
 //!       [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...]
@@ -56,8 +57,18 @@
 //!   process (ADR 0022, profile `operator-seal-local`, not hardened). Core then
 //!   holds no KEK and never falls back to a local key. Restore and migration
 //!   import are refused under it.
-//! * `--kek-dir DIR` holds the software-sealed development KEK (ADR 0005).
-//!   The default is `DIR/kek`. `VaultInit` creates the KEK there.
+//! * `--dev-software-seal` keeps the software-sealed development KEK beside
+//!   the store (ADR 0005), for a development host whose store is thrown away,
+//!   such as `melt dev`. A start with `--store` names `--seal-service` or this
+//!   flag, never neither: there is no implicit seal, and the refusal writes
+//!   nothing. It is refused with `--seal-service` and under
+//!   `--profile hardened`. It is the interim exception that
+//!   `ccsd-software-seal-retired` removes. Every store start prints one line
+//!   naming the seal in use: `seal: software-sealed-development
+//!   (--dev-software-seal)` or `seal: operator-seal-local`.
+//! * `--kek-dir DIR` holds the software-sealed development KEK (ADR 0005), and
+//!   needs `--dev-software-seal`. The default is `DIR/kek`. `VaultInit`
+//!   creates the KEK there.
 //! * `--admin UID` may apply policy, initialize the vault and store secrets.
 //! * `--responder UID` may deny and confirm reconciliation (ADR 0010).
 //! * `--mcp-peer UID` is the UID of the optional MCP interface process

@@ -81,7 +81,7 @@ impl Site {
         c.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(self.path("store"))
             .arg("--typed-sign")
             .arg(self.path("policy.json"));

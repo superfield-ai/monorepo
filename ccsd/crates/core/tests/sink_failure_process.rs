@@ -102,6 +102,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
         sock.display().to_string(),
         "--allow-uid".into(),
         uid.clone(),
+        "--dev-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),

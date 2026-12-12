@@ -29,7 +29,7 @@ use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::USER;
 use support_ccsd::{me, Dir};
 use support_ccsd_proc::{
-    ccsd_args, ccsd_bin, ctl_cmd, hex, kek_paths_under, start_ccsd_sealed, text, unhex16, Proc,
+    ccsd_bin, ctl_cmd, hex, kek_paths_under, start_ccsd_sealed, text, unhex16, Proc,
 };
 
 const ADMIN_PATH: &str = "/melt/db/postgres";
@@ -134,7 +134,7 @@ fn init_host_stores_every_role_password_on_a_ccsd_with_the_seal_service_and_no_k
         "--pg-broker".to_string(),
         format!("{}={PROVIDER}", me()),
     ];
-    let (ccsd, seal) = start_ccsd_sealed(&sock, &ccsd_args(&store.0, &extra), &seal_dir.0);
+    let (ccsd, seal) = start_ccsd_sealed(&sock, &store.0, &extra, &seal_dir.0);
     let log = ccsd.log();
     let created = log
         .lines()

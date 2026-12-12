@@ -310,6 +310,7 @@ fn started(sock_dir: &Path, store: &Path, admin: bool) -> Ccsd {
     let mut args = vec![
         "--allow-uid".to_string(),
         me().to_string(),
+        "--dev-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
         "--create-store".to_string(),
@@ -840,6 +841,7 @@ fn started_pg(sock_dir: &Path, store: &Path) -> Ccsd {
     let args = vec![
         "--allow-uid".to_string(),
         me.clone(),
+        "--dev-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
         "--create-store".to_string(),
