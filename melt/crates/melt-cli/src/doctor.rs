@@ -38,9 +38,13 @@ pub const GATE_CHECKS: &[(&str, &str)] = &[
     ("build", "cargo build --workspace"),
     ("lint", "cargo clippy --workspace --all-targets"),
     ("format", "cargo fmt --all -- --check"),
-    ("unit", "cargo test --workspace --lib"),
-    ("integration", "cargo test --workspace --tests"),
+    ("unit", "cargo test --workspace --lib --bins"),
+    ("integration", "cargo test --workspace --test '*'"),
 ];
+
+/// The integration command the gate ran before `melt-scaffold-runs-each-test-once`. `--tests` also runs every lib and
+/// bin unit test, so each unit test ran twice. An adopted gate that still runs it is warned, not refused.
+pub const RERUN_INTEGRATION: &str = "cargo test --workspace --tests";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -291,8 +295,20 @@ fn check_forgectl(root: &Path, out: &mut Out) {
             if !is_executable(&gate) {
                 out.error(format!("{GATE_SCRIPT} is not executable"));
             }
+            let reruns = text.contains(RERUN_INTEGRATION);
+            if reruns {
+                out.warn(format!(
+                    "{GATE_SCRIPT} runs `{RERUN_INTEGRATION}`, which runs every unit test a second time; run \
+                     `cargo test --workspace --test '*'` for the integration check and `--lib --bins` for the unit check"
+                ));
+            }
             for (check, command) in GATE_CHECKS {
-                if !text.contains(command) {
+                let legacy = match *check {
+                    "unit" => reruns && text.contains("cargo test --workspace --lib"),
+                    "integration" => reruns,
+                    _ => false,
+                };
+                if !legacy && !text.contains(command) {
                     out.error(format!(
                         "{GATE_SCRIPT} does not run `{command}`, so the {check} check is missing"
                     ));
@@ -861,6 +877,19 @@ mod tests {
             "scripts/ci-gates.sh never writes FORGECTL_CI_REPORT",
         );
         forgectl_breaks(
+            "fg-nointegration",
+            GATE_SCRIPT,
+            |r| {
+                rewrite(
+                    r,
+                    GATE_SCRIPT,
+                    "cargo test --workspace --test '*'",
+                    "true test --workspace --test '*'",
+                )
+            },
+            "the integration check is missing",
+        );
+        forgectl_breaks(
             "fg-nolint",
             GATE_SCRIPT,
             |r| rewrite(r, GATE_SCRIPT, "cargo clippy", "true clippy"),
@@ -876,6 +905,39 @@ mod tests {
             },
             "is not executable",
         );
+    }
+
+    /// An adopted gate that still runs the old `--lib` then `--tests` pair is warned that it reruns every unit test,
+    /// and is not refused. Defeat run: the scaffolded gate gives no such warning.
+    #[test]
+    fn an_old_gate_that_reruns_unit_tests_is_warned_not_refused() {
+        let (root, bin) = forgectl_app("fg-rerun");
+        let fresh = check(&root, &bin);
+        assert!(
+            !fresh.iter().any(|f| f.message.contains(RERUN_INTEGRATION)),
+            "the scaffolded gate reruns unit tests: {fresh:?}"
+        );
+        rewrite(
+            &root,
+            GATE_SCRIPT,
+            "cargo test --workspace --lib --bins",
+            "cargo test --workspace --lib",
+        );
+        rewrite(
+            &root,
+            GATE_SCRIPT,
+            "cargo test --workspace --test '*'",
+            RERUN_INTEGRATION,
+        );
+        let old = check(&root, &bin);
+        assert_eq!(errors(&old), Vec::<String>::new(), "{old:?}");
+        let warned: Vec<_> = old
+            .iter()
+            .filter(|f| f.level == Level::Warn && f.message.contains(RERUN_INTEGRATION))
+            .collect();
+        assert_eq!(warned.len(), 1, "{old:?}");
+        assert!(warned[0].message.contains("a second time"), "{warned:?}");
+        cleanup(&root);
     }
 
     #[test]

@@ -6,6 +6,12 @@ on:
   pull_request:
   merge_group:
 
+concurrency:
+  # A newer push to a pull request cancels its older run. Trunk pushes, merge groups and dispatches key on the run id,
+  # so they never cancel each other.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unit:
     name: unit
@@ -16,4 +22,4 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show
       - name: Rust unit tests
-        run: cargo test --workspace --lib --locked
+        run: cargo test --workspace --lib --bins --locked

@@ -29,6 +29,24 @@ Every `melt/v*` tag has a section in `melt/CHANGELOG.md` that names its commit, 
 
 `--ci forgectl` writes `ci.image` into `.forgectl.yaml`: the Melt consumer CI image recorded for the pinned tag in `consumer-ci.md`. A rev pin, or a tag with no recorded image, gets no `ci.image`, a comment naming `consumer-ci.md`, and a warning from `melt new`. The image holds the toolchain, yq, cargo-deny, the melt CLI at the tag and a cargo cache of the tag's melt sources, so the app's gate runs with no network. It also writes `ci.capabilities: ['docker_api']` and `ci.oci_registry.images` for the images testpg and testmail pin, read from their constants (`consumer-ci.md`, "Database and mail tests").
 
+## The CI gate
+
+Feature `melt-scaffold-runs-each-test-once`. A forgectl-mode app's `scripts/ci-gates.sh` and a GitHub-mode app's `rust-*.yml` workflows run the same cargo commands. Each test runs once.
+
+- The unit check runs `cargo test --workspace --lib --bins`: every lib and bin unit test.
+- The integration check runs `cargo test --workspace --test '*'`: only the integration test targets. It never runs `--tests`, because `--tests` also runs every lib and bin unit test, so each unit test ran twice in every app before this feature.
+- `cargo test --test '*'` exits 101 when no target matches, and a new app has no integration test target. So the integration step first reads `cargo metadata --no-deps`. With no target of kind `test` it prints that it has nothing to run and passes. In forgectl mode the gate still fails when the unit and integration steps executed no test at all.
+- Doc tests run in neither step, as before.
+- Every `rust-*.yml` has a `concurrency` block. A newer push to a pull request cancels the older run of that workflow. A push to the trunk, a merge group and a dispatch key on their own run id, so they never cancel each other.
+- `melt doctor` checks the two new commands in a forgectl-mode gate. An adopted gate that still runs `cargo test --workspace --tests` gets a warning that it reruns every unit test, not an error.
+
+What stays, and why:
+
+- The gate's `cargo build` step and `rust-build.yml` stay. The `build` check is one of the nine required checks the Blueprint process rules name, so dropping it is a Blueprint change. In the forgectl gate the steps run in one target directory, so `cargo test` reuses what `cargo build` compiled, and the step costs little. In GitHub mode each workflow compiles cold, and that cost stays until an app has a shared compile store.
+- A trunk push still reruns the checks the merge group ran on the same tree. The owner turned on result reuse on an identical tree for the monorepo's own gate on 11 December 2026 (`docs/engineering-strategy.md`, "Result reuse on an identical tree is on"). A scaffolded app's workflows have no proof store yet, so that reuse is a later feature.
+
+Evidence: `melt-cli/tests/scaffold_tests_run_once.rs` reads the unit and integration steps from the templates, runs them with real cargo on a fixture with a lib, a bin and an integration test, and checks that each test runs once and in its own step. It runs the old `--lib` then `--tests` pair as its defeat run. A second fixture has no integration target and passes the integration step. `new::tests::every_rust_workflow_cancels_only_a_superseded_pull_request_run` pins the concurrency block.
+
 ## The deploy spec
 
 Feature `melt-new-deploy-spec-scaffold`. Every app gets two deploy specs and a guide. Templates: `melt-cli/templates/deploy.yaml`, `deploy-database.yaml` and `deploy-guide.md`.
