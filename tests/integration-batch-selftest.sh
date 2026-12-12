@@ -12,6 +12,9 @@
 #              main does not move;
 #   land     — a pass for HEAD fast-forwards main to the batch head and prints one adopt-merged line per feature
 #              at its own merge sha; it runs no adopt;
+#   register — create registers the batch build dir for every mapped feature with a fake forgectl that knows
+#              --batch, and land then prints no rm of it; a forgectl without --batch registers nothing and create
+#              says to remove the dir by hand (forgectl-build-output-owns-batch-dirs);
 #   defeat   — a copy of the script without the evidence sha check lands the stale evidence, and the refuse case
 #              then fails.
 # Wired into scripts/ci-gates.sh fast. Needs git and flock; no network, no Docker.
@@ -58,9 +61,23 @@ ib() {
   shift 2
   rc=0
   (cd "$dir" && env INTEGRATION_WORKTREE_ROOT="$T/wts" INTEGRATION_MERGE_LOCK="$T/merge.lock" \
+    INTEGRATION_BUILD_ROOT="$T/build" INTEGRATION_FORGECTL="$FCTL" \
     bash "$script" "$@" >"$T/out" 2>&1) || rc=$?
 }
 IB="$ROOT/scripts/integration-batch.sh"
+
+# A fake forgectl that knows `register --batch`: it logs each register to $T/fctl.log and lists what it logged.
+FCTL="$T/fake-forgectl"
+cat >"$FCTL" <<FAKE
+#!/usr/bin/env bash
+case "\$*" in
+  "build-output register --help") echo "      --batch <BATCH>" ;;
+  "build-output register "*) echo "\$*" >>"$T/fctl.log"; echo "Registered" ;;
+  "build-output list") [ -s "$T/fctl.log" ] && awk '{print \$4 "\t" \$(NF-2) "\tci-user:t\t1"}' "$T/fctl.log" ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$FCTL"
 
 # A batch of a, b and the conflicting c. Sets B (worktree), MAP, HEAD_SHA, MAIN0.
 batch() {
@@ -86,6 +103,16 @@ done
 [ -z "$(git -C "$B" status --porcelain)" ] || fail "create: the aborted merge of c left the worktree dirty"
 ib "$IB" "$P" create t1 a
 grep -q "already in the batch: a" "$T/out" || fail "create: a second create merged a again: $(cat "$T/out")"
+
+# register: the batch dir is owned by both mapped features.
+want="build-output register --batch integration-t1 --feature a --feature b $T/build/integration-t1 --owner ci-user:"
+[ "$(grep -c . "$T/fctl.log")" = 1 ] && grep -qF "$want" "$T/fctl.log" ||
+  fail "register: wanted one '$want', got: $(cat "$T/fctl.log" 2>/dev/null)"
+[ -d "$T/build/integration-t1" ] || fail "register: create did not make the batch build dir"
+grep -q "registered $T/build/integration-t1 for batch integration-t1" "$T/out" || fail "register: no report: $(cat "$T/out")"
+FCTL=false ib "$IB" "$P" create t1 a
+grep -q "cannot register a batch, so remove $T/build/integration-t1 by hand" "$T/out" ||
+  fail "register: a forgectl without --batch did not fall back to removal by hand: $(cat "$T/out")"
 
 # packages
 ib "$IB" "$B" packages
@@ -117,6 +144,8 @@ ib "$IB" "$B" land --evidence "$T/pass.txt"
 [ "$(git -C "$P" rev-parse main)" = "$HEAD_SHA" ] || fail "land: main is not at the batch head"
 grep -qx "  forgectl adopt-merged a --commit $sha_a" "$T/out" || fail "land: no adopt line for a at $sha_a: $(cat "$T/out")"
 grep -qx "  forgectl adopt-merged b --commit $sha_b" "$T/out" || fail "land: no adopt line for b at $sha_b: $(cat "$T/out")"
+grep -q "rm -rf" "$T/out" && fail "land: printed an rm of a registered batch dir: $(cat "$T/out")"
+grep -q "the last adopt-merged frees $T/build/integration-t1" "$T/out" || fail "land: no note of the registered dir: $(cat "$T/out")"
 
 # defeat: without the sha check, stale evidence lands.
 sed 's/\[ "$ev_sha" = "$head" \] || die/true || die/' "$IB" >"$T/defeat.sh"
@@ -124,4 +153,4 @@ cmp -s "$IB" "$T/defeat.sh" && fail "defeat: the sed changed nothing, so the def
 git -C "$P" worktree remove --force "$B"
 batch "$T/defeat.sh"
 if refuse "$T/defeat.sh"; then fail "defeat: stale evidence was refused without the sha check"; fi
-echo "integration-batch-selftest: ok (create, packages, refuse, land, defeat)"
+echo "integration-batch-selftest: ok (create, register, packages, refuse, land, defeat)"
