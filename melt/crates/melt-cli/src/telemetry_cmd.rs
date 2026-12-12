@@ -2,7 +2,9 @@
 //! store. The queries live in `anomaly::agent`; this command only parses flags, reads the settings, builds the
 //! caller, calls it, and prints. `docs/debugging.md` is the recipe.
 //!
-//! The database comes from `MELT_DB_*`, the same keys `melt migrate` reads. The caller's roles come from
+//! The database comes from melt-pg's `CONFIG_KEYS` (`MELT_DB_CREDENTIALS` and `MELT_DB_*`), read by
+//! `ConnectOptions::from_config` as every command that opens the database reads them (`docs/design/pg.md`). By default
+//! that is the CCSD Postgres broker's socket and no password. The caller's roles come from
 //! `MELT_OPERATOR_SCOPES`, the same list the runbook commands read, and the caller must hold `telemetry.read`.
 //! `--tenant` binds the caller to one tenant's rows. Every command prints one JSON object (see the `anomaly::agent`
 //! module for its fields) and stays inside `--budget-bytes` (default 8192).
@@ -15,10 +17,12 @@ use melt_core::Config;
 use melt_telemetry::agent::{
     parse_duration, Reply, SearchArgs, TopArgs, TraceView, DEFAULT_BUDGET,
 };
-use melt_telemetry::collector::db_options;
 use melt_telemetry::query::{Caller, QueryError, RankBy, DEFAULT_MAX_ROWS};
 use melt_telemetry::rollup::DIMS;
 use melt_telemetry::store::agent;
+
+/// How long a connect may take, as `melt_telemetry::collector::db_options` sets it.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const NOT_FOUND: u8 = 1;
 pub const ERROR: u8 = 2;
@@ -301,6 +305,14 @@ fn finish(raw: bool, id: &str, r: Result<Reply, QueryError>) -> Result<(u8, Stri
     }
 }
 
+/// The database options from melt-pg's keys, with the connect timeout. In the default `ccsd-broker` mode they hold no
+/// password, and a set `MELT_DB_PASSWORD` is refused by name before any connection.
+fn connect_options(config: &Config) -> Result<melt_pg::ConnectOptions, String> {
+    let mut db = melt_pg::ConnectOptions::from_config(config)?;
+    db.timeout = Some(CONNECT_TIMEOUT);
+    Ok(db)
+}
+
 /// Run the command. `scopes` are the caller's roles. On success the exit code and the JSON, with a trailing
 /// newline.
 pub fn cli(
@@ -309,7 +321,7 @@ pub fn cli(
     scopes: &[String],
 ) -> Result<(u8, String), (u8, String)> {
     let settings = parse(args).map_err(|e| (ERROR, e))?;
-    let db = db_options(config).map_err(|e| (ERROR, e))?;
+    let db = connect_options(config).map_err(|e| (ERROR, e))?;
     let caller = Caller {
         tenant: settings.tenant,
         roles: scopes.to_vec(),
@@ -590,5 +602,67 @@ mod tests {
             assert_eq!(code, ERROR, "{cmd}");
             assert!(msg.contains("MELT_DB_HOST"), "{msg}");
         }
+    }
+
+    fn db_config(pairs: &[(&str, &str)]) -> Config {
+        Config::from_pairs(pairs.iter().map(|(k, v)| (*k, v.to_string())))
+    }
+
+    const BROKER: [(&str, &str); 4] = [
+        ("MELT_DB_HOST", "/srv/ccsd/app/pg"),
+        ("MELT_DB_PORT", "5432"),
+        ("MELT_DB_USER", "app_rw"),
+        ("MELT_DB_NAME", "superfield_app"),
+    ];
+
+    /// The default mode, unset or named: the broker's socket, no password, and the 30 second connect timeout.
+    #[test]
+    fn the_broker_mode_needs_no_password() {
+        for mode in [None, Some("ccsd-broker")] {
+            let mut pairs = BROKER.to_vec();
+            pairs.extend(mode.map(|m| ("MELT_DB_CREDENTIALS", m)));
+            let db = connect_options(&db_config(&pairs)).unwrap();
+            assert_eq!(db.host, "/srv/ccsd/app/pg", "{mode:?}");
+            assert_eq!(db.password.expose(), "", "{mode:?}");
+            assert_eq!(db.timeout, Some(CONNECT_TIMEOUT), "{mode:?}");
+        }
+    }
+
+    /// A password in broker mode is refused by name before any connection, with melt-pg's message.
+    #[test]
+    fn the_broker_mode_refuses_a_password() {
+        let mut pairs = BROKER.to_vec();
+        pairs.push(("MELT_DB_PASSWORD", "pw"));
+        let (code, msg) =
+            cli(&args("top"), &db_config(&pairs), &["telemetry.read".into()]).unwrap_err();
+        assert_eq!(code, ERROR);
+        assert!(
+            msg.starts_with(
+                "MELT_DB_PASSWORD is refused unless MELT_DB_CREDENTIALS=ccsd-env-lower-security"
+            ),
+            "{msg}"
+        );
+    }
+
+    /// The lower-security opt-in needs the password, and the broker mode needs an absolute socket directory.
+    #[test]
+    fn the_opt_in_needs_a_password_and_the_broker_an_absolute_host() {
+        let scopes = ["telemetry.read".to_string()];
+        let mut pairs = BROKER.to_vec();
+        pairs.push(("MELT_DB_CREDENTIALS", "ccsd-env-lower-security"));
+        let (code, msg) = cli(&args("top"), &db_config(&pairs), &scopes).unwrap_err();
+        assert_eq!(code, ERROR);
+        assert!(msg.contains("MELT_DB_PASSWORD"), "{msg}");
+
+        pairs.push(("MELT_DB_PASSWORD", "pw"));
+        let db = connect_options(&db_config(&pairs)).unwrap();
+        assert_eq!(db.password.expose(), "pw");
+        assert_eq!(db.timeout, Some(CONNECT_TIMEOUT));
+
+        let mut relative = BROKER.to_vec();
+        relative[0] = ("MELT_DB_HOST", "srv/ccsd/app/pg");
+        let (code, msg) = cli(&args("top"), &db_config(&relative), &scopes).unwrap_err();
+        assert_eq!(code, ERROR);
+        assert!(msg.starts_with("MELT_DB_HOST"), "{msg}");
     }
 }

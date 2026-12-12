@@ -9,7 +9,7 @@
 - Inside `--budget-bytes` (default 8192, least 1024). Rows that did not fit are counted in `omitted`. `next_cursor` and `next_command` continue the list: run `next_command`, or pass `--cursor` back. A cursor is an offset into a fixed order (severity, then time, then id).
 - Every item has `next`: the exact command to run for more detail. Durations are in `*_ms`. Times are UTC ISO 8601.
 - Exit codes: 0 results, 3 none, 2 a bad request, a refusal, or a database failure. `trace <id> --raw` keeps its old codes (1 not found, 3 refused).
-- The database comes from `MELT_DB_*`. The roles come from `MELT_OPERATOR_SCOPES` and must include `telemetry.read`.
+- The database comes from melt-pg's keys, `MELT_DB_CREDENTIALS` and `MELT_DB_*` ([design/pg.md](design/pg.md), "Connection settings"). By default (`MELT_DB_CREDENTIALS` unset or `ccsd-broker`) `MELT_DB_HOST` is the CCSD Postgres broker's socket directory and `MELT_DB_PORT` the number in its socket name. A broker-only host needs no password, and a set `MELT_DB_PASSWORD` is refused. Only the lower-security opt-in `MELT_DB_CREDENTIALS=ccsd-env-lower-security` takes `MELT_DB_PASSWORD` and connects to Postgres over TCP. The roles come from `MELT_OPERATOR_SCOPES` and must include `telemetry.read`.
 
 ## The recipe
 
