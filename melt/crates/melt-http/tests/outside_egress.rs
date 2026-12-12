@@ -8,8 +8,9 @@
 //! relay's fixture resolver routes each name to its server's loopback address. `.test` never resolves, so a request
 //! that is not routed through a listen port reaches no server.
 //!
-//! The environment cases re-run this test binary with `MELT_OUTSIDE_EGRESS` set (`relay_support::run_child`), so the
-//! client that `oauth::ClientCredentials` builds inside itself, with no config change, is the one under test.
+//! The environment cases re-run this test binary with `MELT_OUTSIDE_EGRESS` set (`relay_support::run_child`), so a
+//! client built with no egress setting is the one under test. The `oauth::ClientCredentials` case, whose client is
+//! built inside the provider, is `tests/outside_egress_oauth.rs`, behind the `oauth` feature.
 //!
 //! Defeat runs: `defeat_run_without_the_map_no_request_reaches_any_server` is the four-host case with no map. By hand
 //! (the feature's handoff records each): the connector passing an unmapped host to the inner `HttpConnector` fails
@@ -18,16 +19,10 @@
 #[path = "relay_support/mod.rs"]
 mod relay_support;
 
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use melt_cred::kms::{Kms, KEY_LEN};
-use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
-use melt_cred::socket::{LeaseServer, ServerOptions};
-use melt_http::oauth::{ClientCredentials, ClientCredentialsConfig, CredentialKind, LeaseScope};
-use melt_http::{Client, ClientError, OutsideEgress, TokenProvider, OUTSIDE_EGRESS_VAR};
+use melt_http::{Client, ClientError, OutsideEgress, OUTSIDE_EGRESS_VAR};
 use relay_support::{
     child_var, is_child, run_child, Pki, Relay, Reply, Seen, Server, CHILD_PASSED,
 };
@@ -268,125 +263,39 @@ fn an_undeclared_host_is_refused_by_name_before_any_lookup_or_connect_and_loopba
 
 // ---- the environment ---------------------------------------------------------------
 
-const CLIENT_ID: &str = "00000000-1111-2222-3333-444444444444";
-const LEASE_SCOPE: &str = "idp-client-secret";
-const SECRET: &str = "sec-OUTSIDE-EGRESS-91d";
-const TOKEN: &str = "tok-OUTSIDE-EGRESS-4ae";
+const ENV_CHILD: &str = "the_environment_map_reaches_a_plain_client_with_no_config_change";
 
-/// A directory under `$XDG_RUNTIME_DIR` or `$HOME/tmp` for the lease socket, removed when dropped.
-struct SockDir(PathBuf);
-
-impl SockDir {
-    fn new() -> SockDir {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|d| d.is_dir())
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp"));
-        let p = base.join(format!(
-            "moe{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        SockDir(p)
-    }
-}
-
-impl Drop for SockDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-const ENV_CHILD: &str =
-    "the_environment_map_reaches_oauth_and_a_plain_client_with_no_config_change";
-
-/// `ClientBuilder::build` with no `outside_egress` call takes `MELT_OUTSIDE_EGRESS` from the environment, so
-/// `oauth::ClientCredentials`, which builds its client inside itself, fetches a token from a TLS token endpoint at
-/// an outside `.test` host through the relay with no config change, and so does a plain client.
+/// `ClientBuilder::build` with no `outside_egress` call takes `MELT_OUTSIDE_EGRESS` from the environment, so a client
+/// built with no egress setting reaches an outside `.test` host through the relay. `oauth::ClientCredentials`, which
+/// builds its client inside itself, is the same case in `tests/outside_egress_oauth.rs`.
 #[test]
-fn the_environment_map_reaches_oauth_and_a_plain_client_with_no_config_change() {
+fn the_environment_map_reaches_a_plain_client_with_no_config_change() {
     if is_child(ENV_CHILD) {
         return env_child();
     }
     no_env_map();
     let pki = Pki::new("outside-egress-test-ca");
-    let token = Server::tls(
-        &pki.leaf("login.idp.test"),
-        Arc::new(|_: &Seen| {
-            Reply::json(&format!(
-                r#"{{"token_type":"Bearer","expires_in":3600,"access_token":"{TOKEN}"}}"#
-            ))
-        }),
-    );
     let graph = server(&pki, "graph.api.test", "graph.api.test");
-    let relay = Relay::start(
-        "env",
-        &[
-            ("login.idp.test", token.addr),
-            ("graph.api.test", graph.addr),
-        ],
-        &[],
-    );
-
-    let dir = SockDir::new();
-    let me = std::fs::metadata(&dir.0).unwrap().uid();
-    let store = Arc::new(LeaseStore::new(
-        Kms::new(vec![(1, [7u8; KEY_LEN])]).unwrap(),
-        LeasePolicy::new().allow(me, LEASE_SCOPE, Duration::from_secs(60)),
-        Arc::new(SystemClock),
-    ));
-    store.put(LEASE_SCOPE, SECRET.as_bytes()).unwrap();
-    let lease = LeaseServer::bind(&dir.0.join("cred.sock"), store, ServerOptions::default())
-        .unwrap()
-        .spawn()
-        .unwrap();
-
+    let relay = Relay::start("env", &[("graph.api.test", graph.addr)], &[]);
     run_child(
         ENV_CHILD,
         &[
             (OUTSIDE_EGRESS_VAR, relay.map_text()),
             ("OE_CA", pki.ca_pem.clone()),
-            (
-                "OE_TOKEN_URL",
-                url("login.idp.test", &token, "/tenant/oauth2/v2.0/token"),
-            ),
             ("OE_GRAPH_URL", url("graph.api.test", &graph, "/v1.0/me")),
-            ("OE_LEASE", lease.path().display().to_string()),
         ],
     );
-    assert_saw_own_host("login.idp.test", &token, "/tenant/oauth2/v2.0/token");
-    let body = String::from_utf8_lossy(&token.seen()[0].body).into_owned();
-    assert!(body.contains("grant_type=client_credentials"), "{body}");
     assert_saw_own_host("graph.api.test", &graph, "/v1.0/me");
 }
 
 fn env_child() {
     let ca = child_var("OE_CA");
-    let cfg = ClientCredentialsConfig {
-        trust_pem: Some(ca.clone().into_bytes()),
-        timeout: Duration::from_secs(10),
-        max_attempts: 1,
-        ..ClientCredentialsConfig::new(
-            &child_var("OE_TOKEN_URL"),
-            CLIENT_ID,
-            "https://graph.api.test/.default",
-            CredentialKind::Secret,
-            LeaseScope {
-                socket: PathBuf::from(child_var("OE_LEASE")),
-                scope: LEASE_SCOPE.into(),
-            },
-        )
-    };
     rt().block_on(async {
-        let provider = ClientCredentials::new(cfg).expect("the provider");
-        let token = provider.token().await.expect("a token through the relay");
-        assert_eq!(token.expose(), TOKEN);
         let client = Client::builder().trust_pem(ca.as_bytes()).unwrap().build();
         let resp = client
             .get(&child_var("OE_GRAPH_URL"), None)
             .await
-            .expect("graph");
+            .expect("graph through the relay");
         assert_eq!(resp.status(), 200);
         assert_eq!(&resp.bytes(64).await.unwrap()[..], b"graph.api.test");
     });

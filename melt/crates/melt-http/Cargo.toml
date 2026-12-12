@@ -106,7 +106,7 @@ required-features = ["auth"]
 name = "oauth"
 required-features = ["oauth"]
 
-# The outside egress map through the relay; its token endpoint case drives `oauth::ClientCredentials`.
+# The outside egress map's `oauth::ClientCredentials` case through the relay; every other case is tests/outside_egress.rs.
 [[test]]
-name = "outside_egress"
+name = "outside_egress_oauth"
 required-features = ["oauth"]
