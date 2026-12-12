@@ -818,6 +818,97 @@ fn a_linked_artifact_cannot_be_overwritten_and_a_tampered_entry_is_rejected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `rustc-cache-writable-store-files-never-heal`: a chmod in a target dir
+/// reaches a store file through a hardlink. A reader of that store through
+/// `FORGE_RUSTC_CACHE_READ_ONLY_DIR` records `restore-failed` with the
+/// `writable` kind and leaves the entry alone; the host's eviction pass
+/// removes it, and the next host build stores it read-only again, so the
+/// reader hits. Defeat run: without the writable sweep in `evict` the entry
+/// stays and the last read-only build still fails its restore.
+#[test]
+fn a_writable_entry_fails_a_read_only_restore_by_kind_and_the_host_pass_heals_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("writable-ro");
+    let (ws, host) = (dir.join("ws"), dir.join("host"));
+    workspace(&ws);
+    let raw = [("FORGE_RUSTC_CACHE_COMPRESS", "0")];
+    build(&ws, &dir.join("t1"), Some(&host), &raw);
+    let stored = || -> Option<PathBuf> {
+        std::fs::read_dir(host.join("entries"))
+            .unwrap()
+            .flatten()
+            .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+            .flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
+            .map(|f| f.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libfcore-") && n.ends_with(".rlib"))
+            })
+    };
+    let file = stored().expect("stored fcore rlib");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let host_str = host.to_str().unwrap();
+    let ro = [
+        ("FORGE_RUSTC_CACHE_COMPRESS", "0"),
+        ("FORGE_RUSTC_CACHE_READ_ONLY_DIR", host_str),
+    ];
+    let own = dir.join("own1");
+    let r = build(&ws, &dir.join("t2"), Some(&own), &ro);
+    assert!(r.misses.contains(&"fcore".to_string()), "{:?}", r.hits);
+    let log = std::fs::read_to_string(own.join("events.log")).unwrap();
+    let failed: Vec<Vec<&str>> = log
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|f| f[0] == "pass" && f[1] == "restore-failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{log}");
+    assert_eq!(failed[0][2], "fcore");
+    assert_eq!(failed[0].get(4).copied(), Some("read-only"), "{log}");
+    assert_eq!(failed[0].get(5).copied(), Some("writable"), "{log}");
+    let counts = forge_rustc_cache::stats::counts(&log);
+    assert_eq!(counts.restore_failed["writable"], 1);
+    assert!(
+        stored().is_some(),
+        "a reader of a read-only store removed its entry"
+    );
+
+    let pass = forge_rustc_cache::evict::evict(&host, u64::MAX);
+    // After the host pass a read-only reader no longer meets the entry.
+    let r = build(&ws, &dir.join("t2b"), Some(&dir.join("own1b")), &ro);
+    assert!(
+        !r.passes.contains(&"restore-failed".to_string()),
+        "a read-only restore still fails after the host pass: {pass:?}"
+    );
+    assert_eq!(pass.removed_writable, 1, "{pass:?}");
+    assert!(stored().is_none(), "the host pass kept the writable entry");
+
+    let again = build(&ws, &dir.join("t3"), Some(&host), &raw);
+    assert!(
+        again.misses.contains(&"fcore".to_string()),
+        "hits {:?}",
+        again.hits
+    );
+    let mode = std::fs::metadata(stored().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o444, "stored again as {mode:o}");
+
+    let own = dir.join("own2");
+    let r = build(&ws, &dir.join("t4"), Some(&own), &ro);
+    assert!(
+        r.hits.contains(&"fcore".to_string()),
+        "misses {:?}",
+        r.misses
+    );
+    assert!(!r.passes.contains(&"restore-failed".to_string()));
+    assert_eq!(run_app(&dir.join("t4")), "49");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `loop-compile-store-read-only-for-hand-runs`: whoever can write the store
 /// chooses an entry's output names. An entry naming `../x` or an absolute
 /// path is refused, so nothing outside the out-dir is written or deleted,

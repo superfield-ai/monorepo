@@ -146,8 +146,8 @@ fn run_cache_command(command: CacheCommands) -> CommandOutcome {
             let budget = forge_rustc_cache::evict::budget(&store);
             let r = forge_rustc_cache::evict::evict(&store, budget);
             println!(
-                "evicted {} entries, freed {} bytes; kept {} bytes (budget {budget})",
-                r.removed, r.freed_bytes, r.kept_bytes
+                "evicted {} entries ({} with a writable output), freed {} bytes; kept {} bytes (budget {budget})",
+                r.removed, r.removed_writable, r.freed_bytes, r.kept_bytes
             );
             CommandOutcome::ok()
         }

@@ -336,10 +336,14 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
             how.add(r);
             Ok::<(), std::io::Error>(())
         });
+        let mut failure = "io";
         if let Err(e) = &restored {
+            failure = store::failure_kind(e);
             if !from_read_only && e.kind() == std::io::ErrorKind::InvalidData {
                 // A writable store file may have been changed through a link:
-                // the entry cannot be trusted, so drop it and recompile.
+                // the entry cannot be trusted, so drop it and recompile. A
+                // read-only store's entry is left for its host's eviction
+                // pass, which removes every entry with a writable output.
                 store.invalidate(&key);
             }
         }
@@ -381,9 +385,17 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
             let _ = std::io::stdout().write_all(say(&meta.stdout).as_bytes());
             return 0;
         }
-        event(
+        // `rustc-cache-writable-store-files-never-heal`: the fifth field is
+        // the source, the sixth the failure kind, so `stats` can say why.
+        let source = if from_read_only {
+            READ_ONLY_SOURCE
+        } else {
+            "-"
+        };
+        event_tail(
             &store_dir,
             &format!("pass\trestore-failed\t{}", parsed.crate_name),
+            &format!("{source}\t{failure}"),
         );
     }
 
