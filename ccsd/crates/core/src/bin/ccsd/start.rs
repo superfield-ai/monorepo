@@ -215,7 +215,9 @@ fn default_monitor_bin() -> Result<PathBuf, String> {
     sibling_bin("ccsd-monitor", "--monitor-bin")
 }
 
-/// Serves until a signal or an accept error. Returns whether it ended on a signal.
+/// Serves until a signal or a fatal accept error. A transient accept error, such
+/// as EMFILE, does not end it: `Daemon::run` waits and accepts again. Returns
+/// whether it ended on a signal.
 async fn serve(daemon: Daemon, stop: &Stop) -> bool {
     tokio::select! {
         biased;
