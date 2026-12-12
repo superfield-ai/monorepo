@@ -34,6 +34,7 @@
 //! receipt and the liveness reconciliation (`ccsd-bind-session-to-container`),
 //! against a source trait only: no fastenv wire client exists. The execution-proxy event source of ADR 0006 is in [`proxy_source`], against an in-test writer only: the real proxy emits no events yet.
 
+pub mod accept;
 pub mod approval;
 pub mod artifacts;
 pub mod audit;

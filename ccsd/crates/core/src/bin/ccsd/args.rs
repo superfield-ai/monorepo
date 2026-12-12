@@ -241,6 +241,7 @@ pub(crate) fn hardened_install_check(args: &Args) -> Result<(), String> {
         store_dir: store.dir.clone(),
         socket: std::path::absolute(&args.daemon.socket_path)
             .unwrap_or_else(|_| args.daemon.socket_path.clone()),
+        programs: store.audit.program().into_iter().collect(),
     };
     ccsd_core::install::enforce(&spec, &facts)
 }

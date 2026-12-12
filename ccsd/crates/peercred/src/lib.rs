@@ -195,11 +195,44 @@ pub fn peer_credentials<Fd: AsFd>(_socket: Fd) -> io::Result<PeerCredentials> {
 
 /// Binds a Unix listener at `path` with no window in which the socket is
 /// reachable by another account. The socket is bound inside a fresh 0700
-/// directory next to `path`, set 0600, then renamed to `path`. A stale file at
-/// `path` is removed first. No process-wide umask is touched, so it is safe
-/// beside other threads.
+/// directory next to `path`, set 0600, then renamed to `path`. No process-wide
+/// umask is touched, so it is safe beside other threads.
+///
+/// Only a dead socket at `path` is replaced: one whose connect is refused. A
+/// live listener, a symlink, a regular file or anything else is an error, and
+/// nothing is removed (review of 11 December 2026, finding I5).
 pub fn bind_private(path: &std::path::Path) -> io::Result<std::os::unix::net::UnixListener> {
     bind_private_group(path, None)
+}
+
+/// Whether `path` is free to bind over: absent, or a socket nobody listens on.
+fn replaceable(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !m.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a socket", path.display()),
+        ));
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("{} is a live socket", path.display()),
+        )),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "{} is a socket this process cannot probe: {e}",
+                path.display()
+            ),
+        )),
+    }
 }
 
 /// [`bind_private`] that may open the socket to one group (ADR 0038): with
@@ -212,11 +245,16 @@ pub fn bind_private_group(
     gid: Option<u32>,
 ) -> io::Result<std::os::unix::net::UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // One private directory per call, so two binds in one process never meet.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let dir = parent.join(format!(".b{}", std::process::id()));
+    replaceable(path)?;
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = parent.join(format!(".b{}.{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let inner = dir.join("s");
@@ -230,7 +268,9 @@ pub fn bind_private_group(
             None => 0o600,
         };
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode))?;
-        let _ = std::fs::remove_file(path);
+        // Checked again right before the rename, which replaces a dead socket
+        // in one step and never removes anything first.
+        replaceable(path)?;
         std::fs::rename(&inner, path)?;
         Ok(listener)
     })();
@@ -273,6 +313,36 @@ mod bind_tests {
         let meta = std::fs::metadata(&sock).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o660);
         assert_eq!(meta.gid(), gid);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Finding I5: a dead socket is replaced, a live one, a regular file and a
+    /// symlink are refused and left as they were.
+    #[test]
+    fn only_a_dead_socket_at_the_target_is_replaced() {
+        let d = std::env::temp_dir().join(format!("pc-bind-r-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("x.sock");
+        let live = bind_private(&sock).unwrap();
+        let e = bind_private(&sock).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        let _c = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        drop(live);
+        // The listener is closed and its file stays: a dead socket.
+        let _again = bind_private(&sock).unwrap();
+        let file = d.join("f");
+        std::fs::write(&file, b"keep").unwrap();
+        let e = bind_private(&file).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        let link = d.join("l");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(bind_private(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

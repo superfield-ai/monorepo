@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "install plan --core-user NAME --service-user NAME --store-dir DIR \
---socket PATH [--ccsd PATH] | install check --service-uid UID --store-dir DIR --socket PATH";
+--socket PATH [--ccsd PATH] | install check --service-uid UID --store-dir DIR --socket PATH \
+[--audit-shipper-bin PATH]";
 
 /// Why a command failed: a usage error (exit 2) or a failed control (exit 1).
 pub enum Failure {
@@ -68,6 +69,17 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
                 store_dir: PathBuf::from(need("--store-dir")?),
                 socket: std::path::absolute(need("--socket")?)
                     .map_err(|e| Failure::Usage(e.to_string()))?,
+                // The audit shipper ccsd runs: named, or next to this program.
+                programs: f
+                    .get("--audit-shipper-bin")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .map(|me| me.with_file_name("ccsd-audit-shipper"))
+                    })
+                    .into_iter()
+                    .collect(),
             };
             // ccsd makes itself non-dumpable at hardened start, so check that state.
             install::make_non_dumpable();

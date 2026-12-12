@@ -1385,6 +1385,151 @@ fn a_symlink_in_the_log_directory_is_refused_by_name_on_both_release_paths() {
     }
 }
 
+/// A batch build folder under the private home of `root`, not yet registered.
+fn batch_build_dir(root: &Path, name: &str) -> PathBuf {
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(
+        root.join("home/.gitconfig"),
+        "[user]\n\tname = t\n\temail = t@t\n",
+    )
+    .unwrap();
+    let build = root.join("home/tmp/monorepo-ci-user").join(name);
+    std::fs::create_dir_all(build.join("target/debug")).unwrap();
+    std::fs::write(build.join("target/debug/artifact"), "x").unwrap();
+    build
+}
+
+fn register_batch(
+    root: &Path,
+    repo: &Path,
+    store: &Path,
+    build: &Path,
+    members: &[&str],
+) -> Output {
+    let mut args = vec!["build-output", "register", "--batch", "integration-b1"];
+    for m in members {
+        args.extend(["--feature", m]);
+    }
+    args.extend([build.to_str().unwrap(), "--owner", "ci-user:test"]);
+    forgectl_at_home(root, repo, store, &args)
+}
+
+/// `forgectl-build-output-owns-batch-dirs`: `register --batch` with two plan
+/// features owns the dir and names both. A batch with an unknown member, with
+/// no member, or named like a plan feature is refused and writes nothing.
+#[test]
+fn register_batch_owns_a_dir_for_two_plan_features_and_refuses_an_unknown_one() {
+    let (root, repo, store, _, _) = setup("batch-register");
+    let build = batch_build_dir(&root, "integration-b1");
+
+    for (members, why) in [
+        (
+            vec!["ext", "not-in-plan"],
+            "feature not-in-plan is not in the plan",
+        ),
+        (vec![], "names no member feature"),
+    ] {
+        let o = register_batch(&root, &repo, &store, &build, &members);
+        assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+        assert!(out(&o).contains(why), "{}", out(&o));
+    }
+    let o = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &[
+            "build-output",
+            "register",
+            "--batch",
+            "ext",
+            "--feature",
+            "dependent",
+            build.to_str().unwrap(),
+            "--owner",
+            "ci-user:test",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+    assert!(out(&o).contains("is a plan feature id"), "{}", out(&o));
+    let listed = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["build-output", "list"],
+    ));
+    assert!(
+        !listed.contains("integration-b1"),
+        "a refused register writes nothing: {listed}"
+    );
+
+    let o = register_batch(&root, &repo, &store, &build, &["ext", "dependent"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let listed = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["build-output", "list"],
+    ));
+    assert!(
+        listed.contains("integration-b1\t") && listed.contains("batch of ext,dependent"),
+        "the record names the batch and both members: {listed}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `adopt-merged` of the first member keeps the batch dir. `adopt-merged` of
+/// the last member frees it.
+#[test]
+fn adopt_merged_frees_a_batch_dir_only_after_its_last_member() {
+    let (root, repo, store, on_trunk, _) = setup("batch-adopt");
+    let build = batch_build_dir(&root, "integration-b1");
+    let o = register_batch(&root, &repo, &store, &build, &["ext", "dependent"]);
+    assert!(o.status.success(), "{}", out(&o));
+
+    let first = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    );
+    let said = out(&first);
+    assert!(first.status.success(), "{said}");
+    assert!(
+        build.exists(),
+        "a member is still active, so the dir stays: {said}"
+    );
+    assert!(
+        said.contains("kept: feature is not merged or abandoned"),
+        "{said}"
+    );
+
+    let last = forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["adopt-merged", "dependent", "--commit", &on_trunk],
+    );
+    let said = out(&last);
+    assert!(last.status.success(), "{said}");
+    assert!(
+        !build.exists(),
+        "every member is merged, so the dir is freed: {said}"
+    );
+    let listed = out(&forgectl_at_home(
+        &root,
+        &repo,
+        &store,
+        &["build-output", "list"],
+    ));
+    assert!(
+        !listed.contains("integration-b1"),
+        "the record is dropped: {listed}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `setup`, with two acceptance criteria on `ext` and its branch merged into
 /// `main`. Returns the merge commit.
 fn setup_with_criteria(name: &str) -> (PathBuf, PathBuf, PathBuf, String) {

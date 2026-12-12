@@ -159,10 +159,9 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
             }
         }
     }
-    let _ = std::fs::remove_file(socket);
     // 0600 by default. With --socket-gid the group may connect (mode 0660),
     // set before the socket reaches its path. The UID list decides who is
-    // answered.
+    // answered. Only a dead socket at the path is replaced (finding I5).
     let listener = ccsd_peercred::bind_private_group(std::path::Path::new(socket), gid)
         .unwrap_or_else(|e| {
             let group = gid.map_or_else(String::new, |g| format!(" for --socket-gid {g}"));

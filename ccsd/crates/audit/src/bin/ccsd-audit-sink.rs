@@ -43,9 +43,9 @@ fn main() {
     {
         sink.stall_before_durable_ms = stall_ms;
     }
-    let _ = std::fs::remove_file(&socket);
     // 0600 by default. With --socket-gid the group may connect (mode 0660),
-    // set before the socket reaches its path.
+    // set before the socket reaches its path. Only a dead socket at the path
+    // is replaced, never a live one or another file (finding I5).
     let listener = ccsd_peercred::bind_private_group(&socket, gid).unwrap_or_else(|e| {
         let group = gid.map_or_else(String::new, |g| format!(" for --socket-gid {g}"));
         eprintln!("bind {}{group}: {e}", socket.display());
