@@ -239,6 +239,13 @@ pub struct ServiceRecord {
     /// fails, this is the process the rollback keeps. Cleared once the old one is stopped.
     #[serde(default)]
     pub rollback_incarnation: Option<String>,
+    /// The label of the database snapshot a restore put in place under this service's running incarnation, when
+    /// the restart after that restore was refused or failed. The process may hold state of the database it
+    /// replaced, so the next deploy starts a new incarnation instead of adopting it, and clears the mark once that
+    /// incarnation passes its gate (`docs/design/deploy.md`, "Restore"). A record written before the field loads
+    /// with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -724,6 +731,12 @@ impl<'a> Deployer<'a> {
                     }
                 }
             };
+            // A process that ran while a restore replaced its database may hold state of the database it
+            // replaced: it is started again, never adopted.
+            let action = match action {
+                Action::Adopt if rec.is_some_and(|r| r.stale.is_some()) => Action::NewIncarnation,
+                other => other,
+            };
             out.push(Planned {
                 name: s.name.clone(),
                 action,
@@ -813,6 +826,7 @@ impl<'a> Deployer<'a> {
                         previous: None,
                         intent: None,
                         rollback_incarnation: None,
+                        stale: None,
                     },
                 );
                 let r = self.send(
@@ -1408,6 +1422,10 @@ impl<'a> Deployer<'a> {
             .map_err(|r| DeployError::Refused(vec![r]))?;
         match self.gate(&scope, inc, svc.spec.readiness.is_some(), lines) {
             Ok(()) => {
+                // An incarnation that started after a restore runs against the restored database.
+                if let Some(rec) = st.services.get_mut(&svc.name) {
+                    rec.stale = None;
+                }
                 self.record_incarnation(st, &svc.name, inc, Phase::Running)?;
                 Ok(())
             }
@@ -1562,6 +1580,73 @@ impl<'a> Deployer<'a> {
         }
     }
 
+    // -- restart after a restore -------------------------------------------------------------------------------
+
+    /// Restart every service of `desired` that runs now, other than those named in `except`, after a restore
+    /// replaced the database under it (`docs/design/deploy.md`, "Restore"). A restart stops the exact running
+    /// incarnation, then starts a new incarnation of the service's recorded spec behind its health gate: the
+    /// provider prepares no second incarnation of a generation while one is live. Each service gets one line,
+    /// `<name>: restarted, <cause>`. A restart that is refused or fails marks the record stale with `label`, so the
+    /// next deploy starts a new incarnation instead of adopting it, and its line says so. A service the record does
+    /// not hold, or that does not run, is left as it is: the next deploy starts it.
+    pub fn restart_running(
+        &self,
+        desired: &Desired,
+        except: &[&str],
+        label: &str,
+        cause: &str,
+    ) -> Result<Vec<String>, DeployError> {
+        let mut lines = Vec::new();
+        let Some(mut st) = State::load(&self.state_path).map_err(DeployError::Io)? else {
+            return Ok(lines);
+        };
+        for s in &desired.services {
+            if except.contains(&s.name.as_str()) {
+                continue;
+            }
+            let Some(rec) = st.services.get(&s.name).cloned() else {
+                continue;
+            };
+            let scope = Self::scope(&desired.deployment, &s.name)
+                .map_err(|r| DeployError::Refused(vec![r]))?;
+            let Some(old) = self
+                .observe(&scope)?
+                .filter(|v| v.lifecycle == Lifecycle::Running)
+                .and_then(|v| v.incarnation)
+            else {
+                continue;
+            };
+            let svc = DesiredService {
+                name: s.name.clone(),
+                spec: rec.desired.spec.clone(),
+                rollback: s.rollback,
+            };
+            let restarted = (|| -> Result<(), DeployError> {
+                let g = Generation::new(rec.desired.generation).ok_or_else(|| {
+                    DeployError::Drift(format!("{}: no recorded generation", s.name))
+                })?;
+                self.stop_exact(&mut st, desired, &s.name, &old)?;
+                let mut gate_lines = Vec::new();
+                self.start_incarnation(&mut st, desired, &svc, g, &mut gate_lines)?;
+                Ok(())
+            })();
+            match restarted {
+                Ok(()) => lines.push(format!("{}: restarted, {cause}", s.name)),
+                Err(e) => {
+                    if let Some(r) = st.services.get_mut(&s.name) {
+                        r.stale = Some(label.to_owned());
+                    }
+                    st.save().map_err(DeployError::Io)?;
+                    lines.push(format!(
+                        "{}: stale, {cause} and its restart failed: {e}. The next deploy starts a new incarnation of it",
+                        s.name
+                    ));
+                }
+            }
+        }
+        Ok(lines)
+    }
+
     // -- reconcile --------------------------------------------------------------------------------------------
 
     /// Bring the provider to the desired state. Preflight runs first and a refusal changes nothing.
@@ -1651,6 +1736,12 @@ impl<'a> Deployer<'a> {
                     .push(format!("{}: adopted, nothing to change", p.name));
                 continue;
             }
+            if let Some(label) = st.services.get(&p.name).and_then(|r| r.stale.clone()) {
+                report.lines.push(format!(
+                    "{}: stale, its database was restored to snapshot {label} under it, so a new incarnation starts",
+                    p.name
+                ));
+            }
             let prev = st.services.get(&p.name).map(|r| r.desired.clone());
             let was_new = prev.is_none();
             match self.apply(&mut st, desired, svc, p, &mut report.lines) {
@@ -1698,6 +1789,7 @@ impl<'a> Deployer<'a> {
                         previous: None,
                         intent: None,
                         rollback_incarnation: None,
+                        stale: None,
                     },
                 );
                 let r = self.send(
@@ -2054,7 +2146,43 @@ mod tests {
             previous: None,
             intent: None,
             rollback_incarnation: None,
+            stale: None,
         }
+    }
+
+    /// A record written before the `stale` field loads with no mark, and a record without the mark is written
+    /// without the field, so an older melt reads it too. A mark that is set survives a save and a load.
+    #[test]
+    fn a_record_written_without_the_stale_field_loads() {
+        let dir = std::env::temp_dir().join(format!("mrt-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = State::path_for(&dir, &DeploymentId::parse("nr").unwrap());
+        let mut st = State {
+            provider: ProviderKind::Fastenv,
+            tier: NATIVE_TIER.into(),
+            deployment: "nr".into(),
+            release: "r1".into(),
+            session: "5b2f4c1e-0000-4000-8000-000000000001".into(),
+            seq: 4,
+            services: BTreeMap::new(),
+            path: path.clone(),
+        };
+        st.services
+            .insert("api".into(), record(spec(&[]), Phase::Running, None));
+        st.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"stale\""), "{text}");
+        // The record as an older melt wrote it: no `stale` key at all.
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v["services"]["api"].get("stale").is_none());
+        let back = State::load(&path).unwrap().unwrap();
+        assert_eq!(back.services["api"].stale, None);
+        assert_eq!(back, st);
+        st.services.get_mut("api").unwrap().stale = Some("app-1".into());
+        st.save().unwrap();
+        let back = State::load(&path).unwrap().unwrap();
+        assert_eq!(back.services["api"].stale.as_deref(), Some("app-1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `melt deploy forget-job` clears the one named job's exit-0 mark and nothing else. The session, the sequence,

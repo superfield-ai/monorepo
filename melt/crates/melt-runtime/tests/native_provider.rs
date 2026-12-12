@@ -23,8 +23,8 @@ use fastenv::backend::*;
 use fastenv::journal::{Clock, SystemClock};
 use fastenv::relay::{self, Class, Declarations, Declared, Setup, SystemResolver, Target};
 use melt_runtime::native::{
-    select, Defeat, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, Phase,
-    ProviderKind, RollbackClaim, RunStep, Selection, State,
+    select, Action, Defeat, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options,
+    Phase, ProviderKind, RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::{LocalProvider, Runtime, RuntimeConfig};
 use serde_json::{json, Value};
@@ -621,6 +621,46 @@ fn a_new_deploy_runs_records_desired_and_observed_and_a_second_run_adopts() {
     let r2 = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
     assert_eq!(r2.adopted, vec!["web"]);
     assert_eq!(f.mutations(), before, "adopting sends no mutation");
+}
+
+/// A record marked stale by a restart refused after a restore plans a new incarnation of a service that runs
+/// healthy with an unchanged digest. The same record without the mark still plans an adopt. The new incarnation
+/// clears the mark once it passes its gate (feature `melt-deploy-restarts-services-after-database-restore`).
+#[test]
+fn a_stale_record_plans_a_new_incarnation_and_a_record_without_it_adopts() {
+    let dir = TempDir::new("native-stale");
+    let f = Fake::new(true);
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    let plan = deployer(&f, &dir, opts()).plan(&want, Some(&st)).unwrap();
+    assert_eq!(plan[0].action, Action::Adopt, "without the mark");
+
+    let mut stale = st.clone();
+    stale.services.get_mut("web").unwrap().stale = Some("app-20261210T181010Z".into());
+    stale.save().unwrap();
+    let plan = deployer(&f, &dir, opts())
+        .plan(&want, Some(&stale))
+        .unwrap();
+    assert_eq!(plan[0].action, Action::NewIncarnation, "with the mark");
+
+    let old = f.running("web");
+    let r = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    assert!(r.adopted.is_empty(), "{:?}", r.lines);
+    assert!(
+        r.lines
+            .iter()
+            .any(|l| l.contains("stale") && l.contains("app-20261210T181010Z")),
+        "{:?}",
+        r.lines
+    );
+    let now = f.running("web");
+    assert_eq!(now.len(), 1);
+    assert_ne!(now, old, "a new incarnation runs");
+    let back = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(back.services["web"].stale, None, "the mark is cleared");
+    let plan = deployer(&f, &dir, opts()).plan(&want, Some(&back)).unwrap();
+    assert_eq!(plan[0].action, Action::Adopt);
 }
 
 #[test]

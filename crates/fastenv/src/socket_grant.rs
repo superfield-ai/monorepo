@@ -2147,8 +2147,12 @@ impl Drop for Conn {
     }
 }
 
-fn refusal_reply(r: &Refusal) -> Value {
-    json!({ "ok": false, "error": { "kind": "refused", "message": r.reason } })
+/// The reply line the gate answers a refused request with. `message` is the reason alone, and `refusal` is the
+/// whole refusal object, so a client names the field that was refused, such as `image` or `network.egress`,
+/// and not only `not-granted`. The refusal is built from the grant's own names and constants: no part of the
+/// request line is echoed into it.
+pub fn refusal_reply(r: &Refusal) -> Value {
+    json!({ "ok": false, "error": { "kind": "refused", "message": r.reason, "refusal": r } })
 }
 
 impl Conn {
@@ -2821,6 +2825,47 @@ mod tests {
                 .as_deref()
                 .is_some_and(|d| d.starts_with(&format!("token would be {grown} bytes"))),
             "{r}"
+        );
+    }
+
+    /// A create whose image the grant does not hold is refused with the refusal object, so the client names the
+    /// field: `image`, reason `not-granted`. The message stays the reason alone.
+    #[test]
+    fn an_image_outside_the_grant_is_refused_with_a_refusal_object_naming_the_image_field() {
+        let w = world();
+        let held = format!("sha256:{}", "a".repeat(64));
+        let mut g = grant(&["api"], &[]);
+        g.images = set(&[held.as_str()]);
+        let t = w.a.issue_root(P, "job", g, None, None).unwrap().token;
+        let create = |digest: &str| {
+            json!({
+                "token": t.expose(),
+                "scope": {"deployment_id": "d", "service_id": "api"},
+                "body": {"op": "create", "spec": {"image": {"repository": "acme/api", "digest": digest}}},
+            })
+        };
+        let mut conn = w.a.connect(Box::new(Fake(peer(P))), None);
+        let other = format!("sha256:{}", "b".repeat(64));
+        let reply = match conn.admit(&create(&other).to_string()) {
+            Admit::Reply(v) => v,
+            Admit::Admitted(_) => panic!("an image outside the grant was admitted"),
+        };
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+        assert_eq!(reply["error"]["message"], json!(NOT_GRANTED), "{reply}");
+        let r: Refusal = serde_json::from_value(reply["error"]["refusal"].clone())
+            .unwrap_or_else(|e| panic!("no refusal object in {reply}: {e}"));
+        assert_eq!(
+            (r.field.as_str(), r.reason.as_str()),
+            ("image", NOT_GRANTED)
+        );
+        assert!(
+            !reply.to_string().contains(&other),
+            "the refused digest was echoed: {reply}"
+        );
+        // The control: the image the grant holds is admitted.
+        assert!(
+            matches!(conn.admit(&create(&held).to_string()), Admit::Admitted(_)),
+            "the granted image was refused"
         );
     }
 

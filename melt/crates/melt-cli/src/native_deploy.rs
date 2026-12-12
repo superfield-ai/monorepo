@@ -1709,6 +1709,8 @@ pub enum NativeDefeat {
     NoVolumeHandOver,
     /// `melt deploy forget-job` prints its line but saves nothing.
     ForgetSavesNothing,
+    /// Restore a database and leave every service that ran against the one it replaced as it is.
+    SkipRestartAfterRestore,
 }
 
 /// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
@@ -2162,10 +2164,61 @@ impl NativeTools for ProviderTools<'_> {
     }
 }
 
-/// `melt deploy restore <spec> <label>` on a native spec: the legacy restore, with provider jobs as its tools.
+/// `melt deploy restore <spec> <label>` on a native spec: the legacy restore, with provider jobs as its tools. Once
+/// the database is back at the snapshot, every other service that runs is restarted, or marked stale when its
+/// restart is refused (`docs/design/deploy.md`, "Restore").
 pub fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
+    restore_with(spec, label, NativeDefeat::None)
+}
+
+#[doc(hidden)]
+pub fn restore_with(spec: &Spec, label: &str, defeat: NativeDefeat) -> Result<Report, String> {
     let tools = ProviderTools::new(spec)?;
-    snapshot::restore_native(spec, label, &tools)
+    let mut report = snapshot::restore_native(spec, label, &tools)?;
+    if report.code != 0 {
+        return Ok(report);
+    }
+    let want = desired(spec).map_err(|rs| rs.join("; "))?;
+    let backend = connect(spec)?;
+    let path = State::path_for(&spec.root, &want.deployment);
+    let binds = ActivationBinds::of(spec);
+    let step = |name: &str, inc: &IncarnationId| before_activate(&backend, &binds, name, inc);
+    let d = Deployer::new(&backend, path, options(spec)).with_before_activate(&step);
+    report
+        .lines
+        .extend(restart_after_restore(spec, &d, &want, label, defeat));
+    Ok(report)
+}
+
+/// After a restore on the native provider: restart every service of `want` that runs, other than the database
+/// service, or mark it stale when its restart is refused. Its lines go in the report. A process that ran while
+/// its database was dropped and renamed in place may hold state of the database it replaced, such as types it
+/// registered only at start, and the next deploy would otherwise adopt it as it is.
+fn restart_after_restore(
+    spec: &Spec,
+    d: &Deployer<'_>,
+    want: &Desired,
+    label: &str,
+    defeat: NativeDefeat,
+) -> Vec<String> {
+    if defeat == NativeDefeat::SkipRestartAfterRestore {
+        return Vec::new();
+    }
+    let (service, database) = match snapshot::database_of(spec) {
+        Ok(v) => v,
+        Err(e) => {
+            return vec![format!(
+                "error: no service was restarted after the restore: {e}"
+            )]
+        }
+    };
+    let cause = format!("database {database} was restored to snapshot {label}");
+    match d.restart_running(want, &[service.as_str()], label, &cause) {
+        Ok(lines) => lines,
+        Err(e) => vec![format!(
+            "error: the services were not all restarted after the restore: {e}. Run melt deploy <spec.yaml> again"
+        )],
+    }
 }
 
 /// `melt deploy backup <spec>` on a native spec: one scheduled-backup run now, the code the backup task runs, with
@@ -2922,7 +2975,15 @@ fn reconcile_guarded(
     if let (true, Some(label)) = (failed, &taken) {
         // The run is unwound. The database comes back to the snapshot taken before the guarded job.
         match snapshot::restore_native(spec, label, &tools) {
-            Ok(r) => report.lines.extend(r.lines),
+            Ok(r) => {
+                let restored = r.code == 0;
+                report.lines.extend(r.lines);
+                if restored {
+                    report
+                        .lines
+                        .extend(restart_after_restore(spec, &d, want, label, defeat));
+                }
+            }
             Err(e) => report.lines.push(format!(
                 "error: snapshot {label} was not restored: {e}. Restore it with: melt deploy restore <spec.yaml> {label}"
             )),
@@ -5035,6 +5096,42 @@ mod tests {
         tool_specs: Arc<Mutex<Vec<serde_json::Value>>>,
         /// The brokers' listening sockets, held for the test's life.
         _brokers: Vec<std::os::unix::net::UnixListener>,
+        /// What the grant gate in front of the provider refuses. It admits everything until a test narrows it.
+        gate: Arc<Mutex<Gate>>,
+        /// The api's incarnation when the restore swapped the database in, recorded by the operator thread.
+        api_at_swap: Arc<Mutex<Option<String>>>,
+    }
+
+    /// A grant gate in front of the fixture provider. Its refusals are the reply lines fastenv's socket grant gate
+    /// sends (`fastenv::socket_grant::refusal_reply`), so the client reads them as it reads the real gate's.
+    #[derive(Default)]
+    struct Gate {
+        /// The image digests the grant holds. `None` holds every image.
+        images: Option<Vec<String>>,
+        /// `(op, service)` pairs the gate refuses, as a grant without that service or operation does.
+        refuse: Vec<(String, String)>,
+    }
+
+    impl Gate {
+        /// The reply line the gate answers `line` with, or `None` to let the provider answer it.
+        fn check(&self, line: &str) -> Option<String> {
+            use fastenv::socket_grant::{refusal_reply, NOT_GRANTED, OPERATION_NOT_GRANTED};
+            let v: serde_json::Value = serde_json::from_str(line).ok()?;
+            let op = v["body"]["op"].as_str()?;
+            let service = v["scope"]["service_id"].as_str().unwrap_or_default();
+            if self.refuse.iter().any(|(o, s)| o == op && s == service) {
+                let r = fastenv::backend::Refusal::new("op", OPERATION_NOT_GRANTED, None);
+                return Some(refusal_reply(&r).to_string());
+            }
+            let digest = v["body"]["spec"]["image"]["digest"].as_str();
+            match (&self.images, digest) {
+                (Some(held), Some(d)) if !held.iter().any(|h| h == d) => {
+                    let r = fastenv::backend::Refusal::new("image", NOT_GRANTED, None);
+                    Some(refusal_reply(&r).to_string())
+                }
+                _ => None,
+            }
+        }
     }
 
     impl Native {
@@ -5061,13 +5158,25 @@ mod tests {
             // a replace of the one before (feature melt-native-snapshot-grant-tier-run).
             provider.offer_replace(true);
             provider.set_volume_root(&dir.join("vols"));
-            serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
+            let gate: Arc<Mutex<Gate>> = Arc::default();
+            let checks = gate.clone();
+            melt_runtime::native_job_fixture::serve_checked(
+                &dir.join("fastenv.sock"),
+                Arc::new(provider.clone()),
+                move |_| {
+                    let gate = checks.clone();
+                    Box::new(move |line| gate.lock().unwrap().check(line))
+                },
+            )
+            .unwrap();
             Native {
                 dir,
                 provider,
                 tool_limits: Arc::default(),
                 tool_specs: Arc::default(),
                 _brokers: brokers,
+                gate,
+                api_at_swap: Arc::default(),
             }
         }
 
@@ -5140,6 +5249,7 @@ mod tests {
         let (provider, snaps, log) = (n.provider.clone(), n.snaps(), seen.clone());
         let tool_limits = n.tool_limits.clone();
         let tool_specs = n.tool_specs.clone();
+        let api_at_swap = n.api_at_swap.clone();
         std::thread::spawn(move || {
             // A job is ended only once it is activated: a prepared job that ended could not be activated.
             let mut ended: HashMap<String, usize> = HashMap::new();
@@ -5218,6 +5328,9 @@ mod tests {
                         !env.keys().any(|k| k.starts_with("PGPASS")),
                         "a tool holds no password: {env:?}"
                     );
+                    if what == "psql swap.sql" {
+                        *api_at_swap.lock().unwrap() = api_incarnation(&provider);
+                    }
                     log.lock().unwrap().push(what);
                     provider.finish("db-snapshot", 0);
                 }
@@ -5225,6 +5338,22 @@ mod tests {
             }
         });
         seen
+    }
+
+    /// The api's latest incarnation at the provider, if it runs.
+    fn api_incarnation(provider: &FixtureProvider) -> Option<String> {
+        let scope = Scope {
+            deployment_id: DeploymentId::parse("nr").unwrap(),
+            service_id: ServiceId::parse("api").unwrap(),
+        };
+        provider
+            .snapshot(&scope)
+            .unwrap()
+            .services
+            .into_iter()
+            .find(|v| v.lifecycle == Lifecycle::Running)
+            .and_then(|v| v.incarnation)
+            .map(|i| i.to_string())
     }
 
     /// Deploy, then deploy again with the api unhealthy so the job runs once more, with the migration ending
@@ -5321,6 +5450,238 @@ mod tests {
             "the restore test would still pass without the snapshot call: {:?}",
             r.lines
         );
+    }
+
+    /// The snapshot spec with the api's image at `api_digest`, and with a web service after the api when `web`.
+    fn restore_spec(n: &Native, api_digest: &str, web: bool) -> Spec {
+        let mut text = n.snapshot_text().replace(
+            &format!("image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]"),
+            &format!("image: registry.example/app:1@{api_digest}\n    entrypoint: [/app, serve]"),
+        );
+        if web {
+            text.push_str(&format!(
+                "  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [api]\n"
+            ));
+        }
+        Spec::parse(&text).unwrap()
+    }
+
+    /// The label of the snapshot a report says it took.
+    fn taken_label(r: &Report) -> String {
+        let taken = r
+            .lines
+            .iter()
+            .find(|l| l.starts_with("snapshot ") && l.contains("taken before job"))
+            .unwrap_or_else(|| panic!("no snapshot line: {:?}", r.lines));
+        taken["snapshot ".len()..]
+            .split(':')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Deploy the database, the job and the api. Then deploy again with the api unhealthy, so the guarded job runs
+    /// and the api starts a new incarnation, and with a new web service that the grant gate refuses. Returns the
+    /// second report and the api's incarnation when the restore swapped the database in.
+    fn restore_after_refused_web(n: &Native, defeat: NativeDefeat) -> (Report, String) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let _seen = operator(n, Arc::new(AtomicI32::new(0)), stop.clone());
+        let first = deploy(&restore_spec(n, DIGEST, false)).unwrap();
+        assert_eq!(first.code, 0, "{:?}", first.lines);
+        n.provider.set_health("api", AppHealth::Unhealthy);
+        n.gate.lock().unwrap().refuse = vec![("create".into(), "web".into())];
+        let second = deploy_with(&restore_spec(n, DIGEST, true), defeat).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let at_swap = n
+            .api_at_swap
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| panic!("no api ran at the swap: {:?}", second.lines));
+        (second, at_swap)
+    }
+
+    /// A failed guarded run restores its snapshot and restarts the api that ran against the database the restore
+    /// replaced: the api ends on an incarnation other than the one that ran at the swap, and the report says why.
+    #[test]
+    fn a_failed_guarded_run_restores_its_snapshot_and_restarts_the_api() {
+        let n = Native::new("restart");
+        let (r, at_swap) = restore_after_refused_web(&n, NativeDefeat::None);
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        let label = taken_label(&r);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.starts_with(&format!("database app is back at snapshot {label}"))),
+            "{:?}",
+            r.lines
+        );
+        let now = api_incarnation(&n.provider).expect("the api runs");
+        assert_ne!(
+            now, at_swap,
+            "the api that ran at the swap still runs: {:?}",
+            r.lines
+        );
+        let line = format!("api: restarted, database app was restored to snapshot {label}");
+        assert!(r.lines.contains(&line), "{:?}", r.lines);
+        // The database service is the one restored, never restarted.
+        assert!(
+            !r.lines.iter().any(|l| l.starts_with("db: restarted")),
+            "{:?}",
+            r.lines
+        );
+        let st = State::load(&record_path(&restore_spec(&n, DIGEST, true)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.services["api"].stale, None);
+        assert_eq!(
+            st.services["api"].incarnation.as_deref(),
+            Some(now.as_str())
+        );
+    }
+
+    /// The defeat run: a deploy that drops the restart after the restore leaves the api that ran at the swap
+    /// running, so the restart test's assertion fails.
+    #[test]
+    fn defeat_a_restore_without_the_restart_leaves_the_api_that_ran_at_the_swap() {
+        let n = Native::new("restartdefeat");
+        let (r, at_swap) = restore_after_refused_web(&n, NativeDefeat::SkipRestartAfterRestore);
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.starts_with("database app is back at snapshot")),
+            "{:?}",
+            r.lines
+        );
+        assert_eq!(
+            api_incarnation(&n.provider).as_deref(),
+            Some(at_swap.as_str()),
+            "the restart test would still pass without the restart: {:?}",
+            r.lines
+        );
+        assert!(
+            !r.lines.iter().any(|l| l.starts_with("api: restarted")),
+            "{:?}",
+            r.lines
+        );
+    }
+
+    /// The api's rollback is refused by the grant gate, which holds only the new image, and its restart after the
+    /// restore is refused too. The report names the refused field, the record marks the api stale with the label,
+    /// and the next deploy of the same spec starts a new api incarnation instead of adopting it, and clears the mark.
+    #[test]
+    fn a_refused_restart_marks_the_api_stale_and_the_next_deploy_replaces_it() {
+        let n = Native::new("stale");
+        let old = format!("sha256:{}", "c".repeat(64));
+        let new = format!("sha256:{}", "b".repeat(64));
+        let stop = Arc::new(AtomicBool::new(false));
+        let _seen = operator(&n, Arc::new(AtomicI32::new(0)), stop.clone());
+        let first = deploy(&restore_spec(&n, &old, false)).unwrap();
+        assert_eq!(first.code, 0, "{:?}", first.lines);
+        // The fixture refuses a replace while an incarnation of the scope is live, so the old api has ended.
+        n.provider.finish("api", 1);
+        *n.gate.lock().unwrap() = Gate {
+            images: Some(vec![DIGEST.into(), new.clone()]),
+            refuse: vec![
+                ("create".into(), "web".into()),
+                ("stop".into(), "api".into()),
+            ],
+        };
+        let spec = restore_spec(&n, &new, true);
+        let second = deploy(&spec).unwrap();
+        assert_eq!(second.code, 1, "{:?}", second.lines);
+        let label = taken_label(&second);
+        let rollback = second
+            .lines
+            .iter()
+            .find(|l| l.starts_with("error: api: rollback failed"))
+            .unwrap_or_else(|| panic!("no rollback line: {:?}", second.lines));
+        assert!(
+            rollback.contains("refused image: not-granted"),
+            "{rollback}"
+        );
+        assert!(
+            second
+                .lines
+                .iter()
+                .any(|l| l.starts_with(&format!("database app is back at snapshot {label}"))),
+            "{:?}",
+            second.lines
+        );
+        assert!(
+            second.lines.iter().any(|l| l.starts_with(&format!(
+                "api: stale, database app was restored to snapshot {label} and its restart failed"
+            ))),
+            "{:?}",
+            second.lines
+        );
+        let at_swap = n
+            .api_at_swap
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("an api ran at the swap");
+        assert_eq!(
+            api_incarnation(&n.provider).as_deref(),
+            Some(at_swap.as_str())
+        );
+        let st = State::load(&record_path(&spec)).unwrap().unwrap();
+        assert_eq!(st.services["api"].stale.as_deref(), Some(label.as_str()));
+
+        *n.gate.lock().unwrap() = Gate::default();
+        let third = deploy(&spec).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(third.code, 0, "{:?}", third.lines);
+        assert!(
+            !third
+                .lines
+                .iter()
+                .any(|l| l == "api: adopted, nothing to change"),
+            "{:?}",
+            third.lines
+        );
+        let now = api_incarnation(&n.provider).expect("the api runs");
+        assert_ne!(now, at_swap, "{:?}", third.lines);
+        let st = State::load(&record_path(&spec)).unwrap().unwrap();
+        assert_eq!(st.services["api"].stale, None, "{:?}", third.lines);
+    }
+
+    /// `melt deploy restore <spec> <label>` on a native spec restarts the running api once the database is back,
+    /// and marks it stale when its restart is refused.
+    #[test]
+    fn melt_deploy_restore_restarts_the_api_or_marks_it_stale() {
+        let n = Native::new("manualrestore");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _seen = operator(&n, Arc::new(AtomicI32::new(0)), stop.clone());
+        let spec = restore_spec(&n, DIGEST, false);
+        let first = deploy(&spec).unwrap();
+        assert_eq!(first.code, 0, "{:?}", first.lines);
+        let label = taken_label(&first);
+        let before = api_incarnation(&n.provider).expect("the api runs");
+        let r = restore(&spec, &label).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        let line = format!("api: restarted, database app was restored to snapshot {label}");
+        assert!(r.lines.contains(&line), "{:?}", r.lines);
+        let restarted = api_incarnation(&n.provider).expect("the api runs");
+        assert_ne!(restarted, before, "{:?}", r.lines);
+
+        n.gate.lock().unwrap().refuse = vec![("stop".into(), "api".into())];
+        let r = restore(&spec, &label).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            r.lines.iter().any(|l| l.starts_with(&format!(
+                "api: stale, database app was restored to snapshot {label} and its restart failed"
+            ))),
+            "{:?}",
+            r.lines
+        );
+        assert_eq!(
+            api_incarnation(&n.provider).as_deref(),
+            Some(restarted.as_str())
+        );
+        let st = State::load(&record_path(&spec)).unwrap().unwrap();
+        assert_eq!(st.services["api"].stale.as_deref(), Some(label.as_str()));
     }
 
     /// Whether the provider received the declared disk and cpu bounds (`BOUNDS`) for the database, the job, the
