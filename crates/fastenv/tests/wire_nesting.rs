@@ -1196,14 +1196,15 @@ fn a_narrowing_that_is_not_strictly_narrower_changes_nothing() {
 fn a_host_path_word_is_refused_everywhere_except_a_binds_source_in_nest_prepare() {
     let rig = rig(Opts::normal(), &["c1"]);
     let mut c = rig.client();
-    // `source` outside `approval.request.binds` on a nesting frame is refused by the gate.
+    // `source` outside `approval.request.binds` on a nesting frame is refused by the gate. The gate
+    // replies with the whole refusal object, so the outcome names the refused field (melt deploy.md).
     let r = c.mutation(
         "c1",
         json!({"op": "nest_stop", "scope": "c1", "source": "/etc"}),
     );
     assert_eq!(
         r,
-        Err(("refused".to_owned(), "host-path-refused".to_owned()))
+        Err(("source".to_owned(), "host-path-refused".to_owned()))
     );
     // So is a smuggled one in the same frame as a good prepare.
     let mut a = rig.approval(&rig.d.work, "c1", 2, 0);
@@ -1211,7 +1212,7 @@ fn a_host_path_word_is_refused_everywhere_except_a_binds_source_in_nest_prepare(
     let r = c.prepare("c1", "root", a);
     assert_eq!(
         r,
-        Err(("refused".to_owned(), "host-path-refused".to_owned()))
+        Err(("source".to_owned(), "host-path-refused".to_owned()))
     );
     // And a host hook key.
     let r = c.mutation(
@@ -1220,7 +1221,7 @@ fn a_host_path_word_is_refused_everywhere_except_a_binds_source_in_nest_prepare(
     );
     assert_eq!(
         r,
-        Err(("refused".to_owned(), "host-hook-refused".to_owned()))
+        Err(("pre_start".to_owned(), "host-hook-refused".to_owned()))
     );
     assert_eq!(rig.state(&label("c1")), None);
 }
@@ -1232,7 +1233,7 @@ fn a_scope_the_grant_does_not_name_is_refused_by_the_gate() {
     let a = rig.approval(&rig.d.work, "c1", 2, 0);
     // `c1` is not among the grant's service ids.
     let r = c.prepare("c1", "root", a);
-    assert_eq!(r, Err(("refused".to_owned(), "scope-denied".to_owned())));
+    assert_eq!(r, Err(("scope".to_owned(), "scope-denied".to_owned())));
     assert_eq!(rig.state(&label("c1")), None);
 }
 
