@@ -277,7 +277,7 @@ A host set up before this guide used the remote seal started `ccsd` with no `--s
      --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY
    ```
 
-4. Erase the old key. `seal erase-retired` removes the retired key file from the store's `kek/`. Every secret stored before the move still releases through the service.
+4. Erase the old key. `seal erase-retired` removes the retired key file from the store's `kek/`. Each secret you stored before the move still releases through the service.
 
    ```sh
    sock=/var/lib/ccsd/__NAME__/core.sock
