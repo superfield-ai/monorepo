@@ -30,8 +30,8 @@ use ccsd_audit::shipper::{ShipError, Shipper};
 use ccsd_audit::sink::{
     hex, AuditSink, LocalSink, RemoteSink, SinkError, SinkServer, Span, StreamId,
 };
-use ccsd_audit::verifier::{Refusal, Verifier};
-use ccsd_core::audit::AuditSigner;
+use ccsd_audit::verifier::{object_bytes, Refusal, Verifier};
+use ccsd_core::audit::{genesis_hash, AuditSigner};
 use ccsd_core::checkpoint::{Checkpoint, CheckpointBody, CheckpointSigner, CheckpointStore};
 use ccsd_core::receipt::ReceiptIssuer;
 use ccsd_protocol::audit_wire::{AuditBatchWire, AuditEpochWire, AuditRecordWire};
@@ -82,6 +82,8 @@ fn ckpt_body(counter: u64) -> CheckpointBody {
 /// A served sink holding:
 /// - incarnation 1, epoch 1: objects 1 to N (an old stream; history to ship),
 /// - incarnation 2, epoch 1: objects 2 to N + 1 (a gap at 1),
+/// - incarnation 2, epoch 2: one record signed under `audit_key`, so the
+///   verifier counts incarnation 2 as authentic and incarnation 1 as old,
 /// - the checkpoint stream: a signed chain of N checkpoints, and its head.
 struct Fixture {
     root: PathBuf,
@@ -89,6 +91,8 @@ struct Fixture {
     core_sock: PathBuf,
     /// The `after` of each history pull the fake core was asked for.
     pulls: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// The key the incarnation 2, epoch 2 record is signed under.
+    audit_key: [u8; 65],
 }
 
 /// The streams hold 1.6 GB of small files. A stream directory is 0500 after
@@ -112,6 +116,14 @@ fn fixture() -> Fixture {
     let small = |seq: u64| seq.to_le_bytes().to_vec();
     write_objects(&sink_root, sid(1, 1), (1..=N).map(|n| (n, small(n))));
     write_objects(&sink_root, sid(2, 1), (2..=N + 1).map(|n| (n, small(n))));
+    // The verifier counts a newer incarnation only from an authentic record 1
+    // (ccsd-review-verifier-newer-incarnation-from-authenticated-source).
+    // Without one, incarnation 1 is not old and its span is never read.
+    let audit = AuditSigner::generate().unwrap();
+    let newer = sid(2, 2);
+    let genesis = genesis_hash(&STORE, newer.incarnation, newer.epoch, &[0; 32]);
+    let signed = audit.sign(&record(newer, 1, genesis));
+    write_objects(&sink_root, newer, std::iter::once((1, object_bytes(&signed))));
 
     let signer = CheckpointSigner::from_seed(&CKPT_SEED).unwrap();
     let mut prev = [0u8; 32];
@@ -150,6 +162,7 @@ fn fixture() -> Fixture {
         sink_sock,
         core_sock,
         pulls,
+        audit_key: audit.public_key(),
     }
 }
 
@@ -264,7 +277,7 @@ fn remote(f: &Fixture, whole_list: bool) -> RemoteSink {
 fn verifier(f: &Fixture, whole_list: bool) -> Verifier {
     Verifier::new(
         Box::new(remote(f, whole_list)),
-        [4; 65],
+        f.audit_key,
         [0; 32],
         ReceiptIssuer::from_seed(&SEED, [9; 16]).unwrap(),
     )
