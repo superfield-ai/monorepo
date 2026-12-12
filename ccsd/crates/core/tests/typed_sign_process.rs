@@ -3,6 +3,11 @@
 //! verifies the signature with the public key and its own transaction bytes.
 //! Format 2 is checked the same way against a durable code-signing key.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -268,7 +273,7 @@ fn a_release_manifest_signs_over_the_socket_and_format_1_is_unchanged_beside_it(
         uid,
         &policy,
         &[
-            "--dev-software-seal".as_ref(),
+            "--test-software-seal".as_ref(),
             "--store".as_ref(),
             store.as_os_str(),
             "--create-store".as_ref(),

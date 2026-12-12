@@ -34,6 +34,11 @@
 //! NOT PROVEN: separate machines or kernels, a second UID, a real switch, a
 //! hardware seal, resistance to root on host A (none is claimed).
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 #[path = "support/two_host.rs"]
 mod two_host;
@@ -464,7 +469,7 @@ impl World {
             self.store().display().to_string(),
         ];
         if !extra.iter().any(|a| a == "--seal-service") {
-            argv.push("--dev-software-seal".into());
+            argv.push("--test-software-seal".into());
         }
         argv.extend(extra.iter().cloned());
         let proc = self.p.a.spawn(name, &argv, &[]);
@@ -935,7 +940,7 @@ fn defeat_run_a_core_without_the_peer_check_accepts_the_impostor() {
 }
 
 /// A running core whose tunnel is down, with a copy of the service's KEK
-/// planted in its store's kek directory (the default `--kek-dir`), where a
+/// planted in its store's kek directory (`DIR/kek`), where a
 /// careless move might leave one. Returns the world, core and store ID.
 fn planted(tag: &str) -> (World, Proc, [u8; 16]) {
     let mut w = World::new(tag);

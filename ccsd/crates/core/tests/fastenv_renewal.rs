@@ -26,6 +26,11 @@
 //! - `without_an_enrolled_fastenv_the_daemon_answers_the_watcher_bind_unavailable`
 //! - `the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one_by_name`
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -963,7 +968,7 @@ fn the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one
                 d.path().join(format!("{tag}.sock")).display().to_string(),
                 "--allow-uid".into(),
                 me().to_string(),
-                "--dev-software-seal".into(),
+                "--test-software-seal".into(),
                 "--store".into(),
                 store.display().to_string(),
                 "--create-store".into(),

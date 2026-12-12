@@ -1,13 +1,16 @@
 use super::*;
 
 pub(crate) const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
-[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) (--seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64] | --dev-software-seal [--kek-dir DIR]) \
+[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) \
+--seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
 [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] \
 [--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file F] [--checkpoint-hardened]] \
-[--mcp-peer UID ...]] [--typed-sign FILE] [--remote-identity FILE]";
+[--mcp-peer UID ...]] [--typed-sign FILE] [--remote-identity FILE]
+   or: ccsd --socket PATH --allow-uid UID ... --store DIR --store-id HEX32 --migrate-from-software-kek KEKDIR \
+[--seal-service-uid UID] [--seal-service-key HEX64] [--admin UID ...] [--responder UID ...]";
 
 /// Longest provider identity accepted on the command line.
 pub(crate) const MAX_PROVIDER_LEN: usize = 128;
@@ -24,8 +27,12 @@ pub(crate) enum StoreMode {
 pub(crate) struct StoreArgs {
     pub(crate) dir: PathBuf,
     pub(crate) mode: StoreMode,
+    /// The software KEK directory: `KEKDIR` of `--migrate-from-software-kek`,
+    /// the one way out of a software-sealed store. `None` means the default
+    /// `DIR/kek`, which only a `test-software-seal` build opens.
     pub(crate) kek_dir: Option<PathBuf>,
-    /// The seal the start named: `--seal-service` or `--dev-software-seal`.
+    /// The seal the start named: `--seal-service`, or
+    /// `--migrate-from-software-kek` (ADR 0005, ADR 0022).
     pub(crate) seal: SealChoice,
     /// The operator seal service's socket (ADR 0022).
     pub(crate) seal_service: Option<PathBuf>,
@@ -249,22 +256,16 @@ pub(crate) fn hardened_install_check(args: &Args) -> Result<(), String> {
 }
 
 /// The refusal of a hardened start with no operator seal service. The software
-/// KEK in a local directory is the development profile (ADR 0005, ADR 0022).
+/// KEK is retired (ADR 0005, ADR 0022).
 pub(crate) const HARDENED_NEEDS_SEAL: &str = "hardened startup aborted: seal-service: \
 --profile hardened needs --seal-service SOCKET with --service-uid and --seal-service-key \
-(the software KEK is development only)";
+(the software KEK is retired)";
 
 /// The refusal of a hardened start with no external checkpoint store, or one
 /// not in its hardened profile (ADR 0031, architecture.md "pinned checkpoints").
 pub(crate) const HARDENED_NEEDS_CHECKPOINT: &str = "hardened startup aborted: \
 checkpoint-store: --profile hardened needs --checkpoint-socket SOCKET with --checkpoint-key, \
 --checkpoint-publisher-seed-file and --checkpoint-hardened";
-
-/// The refusal of `--kek-dir` under hardened: the KEK lives in the seal
-/// service, so no software KEK directory is allowed.
-pub(crate) const HARDENED_REFUSES_KEK_DIR: &str = "hardened startup aborted: kek-dir: \
---kek-dir is refused under --profile hardened (the KEK lives in --seal-service, never in a \
-local directory)";
 
 /// Test-only defeat switch: `CCSD_TEST_DEFEAT_HARDENED_CUSTODY` drops the
 /// hardened seal service and checkpoint requirements, for the defeat run of
@@ -337,17 +338,23 @@ pub(crate) fn seal_peer_of(
     })
 }
 
-/// The seal a start with `--store` uses. There is no implicit default: the
-/// start names the operator seal service (ADR 0022) or the software KEK of a
-/// development host whose store is thrown away (ADR 0005). Feature
-/// `ccsd-software-seal-refuses-non-dev-host`, the interim step that
-/// `ccsd-software-seal-retired` ends by removing the software seal.
+/// The seal a start with `--store` uses. There is no implicit default and no
+/// software seal on a supported path: the start names the operator seal
+/// service (ADR 0022). A store still sealed by a software KEK has one way out,
+/// `--migrate-from-software-kek`, which serves only `seal migrate` and
+/// `seal erase-retired` (feature `ccsd-software-seal-retired`, ADR 0005).
+/// `--test-software-seal` exists only in a `test-software-seal` build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SealChoice {
-    /// `--dev-software-seal`: the software KEK in `--kek-dir`, default `DIR/kek`.
-    DevSoftware,
     /// `--seal-service SOCKET`: the KEK lives in `ccsd-seal-service`.
     Service,
+    /// `--migrate-from-software-kek KEKDIR`: the software KEK in KEKDIR opens
+    /// the store for its move to a seal service and the KEK's erase, and
+    /// nothing else.
+    MigrateFromSoftwareKek,
+    /// `--test-software-seal`: the software KEK in `DIR/kek`. Test builds only.
+    #[cfg(feature = "test-software-seal")]
+    TestSoftware,
 }
 
 impl SealChoice {
@@ -355,23 +362,30 @@ impl SealChoice {
     /// capability profile label.
     pub(crate) fn start_line(self) -> String {
         match self {
-            SealChoice::DevSoftware => format!(
-                "seal: {} (--dev-software-seal)",
+            SealChoice::Service => format!("seal: {}", ccsd_core::operator_seal::PROFILE),
+            SealChoice::MigrateFromSoftwareKek => format!(
+                "seal: {} (--migrate-from-software-kek: serves only seal migrate and \
+                 seal erase-retired)",
                 ccsd_core::seal::SOFTWARE_PROFILE
             ),
-            SealChoice::Service => format!("seal: {}", ccsd_core::operator_seal::PROFILE),
+            #[cfg(feature = "test-software-seal")]
+            SealChoice::TestSoftware => format!(
+                "seal: {} (--test-software-seal)",
+                ccsd_core::seal::SOFTWARE_PROFILE
+            ),
         }
     }
 }
 
-/// The refusal of a store start that names no seal.
-pub(crate) const NO_SEAL_CHOICE: &str = "seal: a start with --store must name its seal: \
-pass --seal-service SOCKET (the operator seal service, ADR 0022), or --dev-software-seal for a \
-development host whose store is thrown away (the software KEK beside the store, ADR 0005)";
+/// The refusal of a store start that names no seal service.
+pub(crate) const NO_SEAL_CHOICE: &str = "seal: a start with --store needs --seal-service SOCKET \
+(the operator seal service, ADR 0022): the software seal is retired (ADR 0005). A store still \
+sealed by a software KEK moves with --migrate-from-software-kek KEKDIR";
 
 /// Test-only defeat switch: `CCSD_TEST_DEFEAT_SEAL_CHOICE` restores the old
 /// implicit software default, for the defeat run of
-/// `tests/seal_choice_process.rs`. Without the feature it is always false.
+/// `tests/software_seal_retired_process.rs`. Without the feature it is always
+/// false.
 pub(crate) fn defeat_seal_choice() -> bool {
     #[cfg(feature = "test-defeat-seal-choice")]
     if std::env::var_os("CCSD_TEST_DEFEAT_SEAL_CHOICE").is_some() {
@@ -381,46 +395,65 @@ pub(crate) fn defeat_seal_choice() -> bool {
 }
 
 /// Chooses the seal of a store start from its flags, or names the refusal.
-/// `--dev-software-seal` goes with neither `--seal-service` nor
-/// `--profile hardened`, and `--kek-dir` needs it. A hardened start with no
-/// service is left to `seal_peer_of`, which names `--seal-service`.
+/// The three seal flags are exclusive. `--migrate-from-software-kek` opens an
+/// existing store only, never under `--profile hardened`. A hardened start
+/// with no service is left to `seal_peer_of`, which names `--seal-service`.
 pub(crate) fn seal_choice(
     profile: Profile,
-    dev_software_seal: bool,
+    test_software_seal: bool,
     has_service: bool,
-    has_kek_dir: bool,
+    migrate: bool,
+    create: bool,
 ) -> Result<SealChoice, String> {
-    if dev_software_seal && has_service {
+    if usize::from(test_software_seal) + usize::from(has_service) + usize::from(migrate) > 1 {
         return Err(
-            "--dev-software-seal and --seal-service are exclusive: a store has one \
-                    seal"
+            "--seal-service, --migrate-from-software-kek and --test-software-seal are \
+                    exclusive: a store has one seal"
                 .into(),
         );
     }
-    if dev_software_seal && profile == Profile::Hardened {
-        return Err(
-            "hardened startup aborted: dev-software-seal: --dev-software-seal is \
-                    refused under --profile hardened (the KEK lives in --seal-service)"
-                .into(),
-        );
-    }
-    if has_kek_dir && !dev_software_seal {
-        return Err(
-            "--kek-dir needs --dev-software-seal: a software KEK directory is the \
-                    development seal only (ADR 0005)"
-                .into(),
-        );
+    if migrate {
+        if profile == Profile::Hardened {
+            return Err(
+                "hardened startup aborted: migrate-from-software-kek: a hardened \
+                        store was never software-sealed (the KEK lives in --seal-service)"
+                    .into(),
+            );
+        }
+        if create {
+            return Err(
+                "--migrate-from-software-kek opens an existing store: it needs \
+                        --store-id, never --create-store"
+                    .into(),
+            );
+        }
+        return Ok(SealChoice::MigrateFromSoftwareKek);
     }
     if has_service {
         return Ok(SealChoice::Service);
     }
-    if dev_software_seal
+    #[cfg(feature = "test-software-seal")]
+    if test_software_seal
         || defeat_seal_choice()
         || (profile == Profile::Hardened && defeat_hardened_custody())
     {
-        return Ok(SealChoice::DevSoftware);
+        return Ok(SealChoice::TestSoftware);
     }
+    let _ = (test_software_seal, defeat_seal_choice());
     Err(NO_SEAL_CHOICE.into())
+}
+
+/// The flags `--migrate-from-software-kek` refuses: it starts no broker,
+/// proxy, monitor, shipper, watcher or schedule, because the store serves
+/// nothing but its move.
+pub(crate) fn migrate_only_flags(present: &[(&'static str, bool)]) -> Result<(), String> {
+    match present.iter().find(|(_, on)| *on) {
+        Some((flag, _)) => Err(format!(
+            "--migrate-from-software-kek serves only seal migrate and seal erase-retired: \
+             {flag} is refused with it"
+        )),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn uid(flag: &str, v: &str) -> Result<u32, String> {
@@ -469,8 +502,11 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
     let mut store_dir: Option<PathBuf> = None;
     let mut store_id = None;
     let mut create_store = false;
-    let mut kek_dir = None;
-    let mut dev_software_seal = false;
+    let mut kek_dir: Option<PathBuf> = None;
+    #[cfg(feature = "test-software-seal")]
+    let mut test_software_seal = false;
+    #[cfg(not(feature = "test-software-seal"))]
+    let test_software_seal = false;
     let mut seal_service = None;
     let mut seal_service_uid: Option<u32> = None;
     let mut seal_service_key: Option<[u8; 32]> = None;
@@ -555,20 +591,21 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 create_store = true;
                 store_flags.push("--create-store");
             }
-            "--kek-dir" => {
+            "--migrate-from-software-kek" => {
                 if kek_dir.is_some() {
-                    return Err("--kek-dir is given twice".into());
+                    return Err("--migrate-from-software-kek is given twice".into());
                 }
                 let v = value()?;
                 if v.is_empty() {
-                    return Err("--kek-dir needs a directory".into());
+                    return Err("--migrate-from-software-kek needs a directory".into());
                 }
                 kek_dir = Some(PathBuf::from(v));
-                store_flags.push("--kek-dir");
+                store_flags.push("--migrate-from-software-kek");
             }
-            "--dev-software-seal" => {
-                dev_software_seal = true;
-                store_flags.push("--dev-software-seal");
+            #[cfg(feature = "test-software-seal")]
+            "--test-software-seal" => {
+                test_software_seal = true;
+                store_flags.push("--test-software-seal");
             }
             "--seal-service" => {
                 if seal_service.is_some() {
@@ -957,10 +994,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
             if monitors.is_empty() && monitor_bin.is_some() {
                 return Err("--monitor-bin needs a --monitor".into());
             }
-            if profile == Profile::Hardened && kek_dir.is_some() {
-                return Err(HARDENED_REFUSES_KEK_DIR.into());
-            }
-            if profile == Profile::Hardened && !dev_software_seal && seal_service.is_none() {
+            if profile == Profile::Hardened && !test_software_seal && seal_service.is_none() {
                 // A hardened start with no seal is named by seal_peer_of.
                 seal_peer_of(
                     profile,
@@ -972,14 +1006,29 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
             }
             let seal = seal_choice(
                 profile,
-                dev_software_seal,
+                test_software_seal,
                 seal_service.is_some(),
                 kek_dir.is_some(),
+                mode == StoreMode::Create,
             )?;
+            if seal == SealChoice::MigrateFromSoftwareKek {
+                migrate_only_flags(&[
+                    ("--pg-workload", !workloads.is_empty()),
+                    ("--proxy-workload", !proxy_workloads.is_empty()),
+                    ("--monitor", !monitors.is_empty()),
+                    ("--fastenv", fastenv.is_some()),
+                    ("--rotation-schedule", !schedule_files.is_empty()),
+                    ("--audit-shipper", audit.program().is_some()),
+                    ("--checkpoint-socket", checkpoint_socket.is_some()),
+                    ("--fencing-config", fencing_file.is_some()),
+                ])?;
+            }
+            // The migration's target service is named by `seal migrate`, and
+            // these flags pin who core accepts behind it (ADR 0038).
             let seal_peer = seal_peer_of(
                 profile,
                 service_uid,
-                seal_service.is_some(),
+                seal_service.is_some() || seal == SealChoice::MigrateFromSoftwareKek,
                 seal_service_uid,
                 seal_service_key,
             )?;

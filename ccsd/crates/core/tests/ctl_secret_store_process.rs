@@ -55,6 +55,11 @@
 //!   30 seconds, a case that was too slow in all 50 attempts, or the 10
 //!   seconds that `ccsd-ctl`, and a test, wait for a reply from core.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -131,7 +136,7 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &me().to_string()])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(dir.join("s"));
         match store_id {
             Some(id) => cmd.args(["--store-id", id]),

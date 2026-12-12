@@ -45,6 +45,11 @@
 //! operator seal or with writer fencing from ctl, a daemon serving the restored
 //! store, a vault backup by wire message (there is none: the file is copied).
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -283,7 +288,7 @@ impl Ccsd {
             .arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(store)
             .arg("--store-id")
             .arg(hex(&STORE))

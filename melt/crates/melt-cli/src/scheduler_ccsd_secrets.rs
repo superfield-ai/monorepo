@@ -40,6 +40,8 @@ pub(super) struct Ccsd {
     pub(super) uid: u32,
     /// The store, the policy and the daemon's log.
     pub(super) dir: Dir,
+    /// The seal service that holds the store's KEK (feature `ccsd-software-seal-retired`).
+    _seal: crate::dev_ccsd::tests::TestSeal,
 }
 
 impl Ccsd {
@@ -57,13 +59,15 @@ impl Ccsd {
         let uid = std::fs::metadata("/proc/self").unwrap().uid();
         let log = dir.0.join("ccsd.log");
         let out = std::fs::File::create(&log).unwrap();
+        let seal = crate::dev_ccsd::tests::TestSeal::start(&dir.0);
         let child = Command::new(bins.join("ccsd"))
             .arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid.to_string(), "--admin", &uid.to_string()])
             .arg("--create-store")
-            .args(["--dev-software-seal", "--store"])
+            .arg("--store")
             .arg(dir.0.join("store"))
+            .args(&seal.flags)
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
             .stderr(out)
@@ -74,6 +78,7 @@ impl Ccsd {
             socket,
             uid,
             dir,
+            _seal: seal,
         };
         let started = std::time::Instant::now();
         let text = loop {

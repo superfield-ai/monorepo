@@ -8,17 +8,22 @@ fn parse(a: &[&str]) -> Result<Args, String> {
 const BASE: [&str; 4] = ["--socket", "s", "--allow-uid", "1000"];
 const ID: &str = "000102030405060708090a0b0c0d0e0f";
 
-/// The flags of a store start, with `--dev-software-seal` added when the
+/// The flags of a store start, with `--seal-service seal.sock` added when the
 /// test names no seal and no hardened profile: the one helper the parse tests
-/// share (feature `ccsd-software-seal-refuses-non-dev-host`).
+/// share. Parsing connects to nothing (feature `ccsd-software-seal-retired`).
 fn with(extra: &[&str]) -> Result<Args, String> {
     let mut v: Vec<&str> = BASE.to_vec();
     v.extend_from_slice(extra);
-    let names_seal = ["--seal-service", "--dev-software-seal", "hardened"]
-        .iter()
-        .any(|f| extra.contains(f));
+    let names_seal = [
+        "--seal-service",
+        "--migrate-from-software-kek",
+        "--test-software-seal",
+        "hardened",
+    ]
+    .iter()
+    .any(|f| extra.contains(f));
     if extra.contains(&"--store") && !names_seal {
-        v.push("--dev-software-seal");
+        v.extend(["--seal-service", "seal.sock"]);
     }
     parse(&v)
 }
@@ -634,7 +639,7 @@ fn hardened_parse_refuses_a_kek_dir_and_a_missing_custody_flag() {
     let mut b = a.clone();
     b.extend(["--kek-dir", "k"]);
     assert!(
-        err(&b).contains("--kek-dir is refused under --profile hardened"),
+        err(&b).contains("unknown argument \"--kek-dir\""),
         "{}",
         err(&b)
     );
@@ -643,12 +648,14 @@ fn hardened_parse_refuses_a_kek_dir_and_a_missing_custody_flag() {
     // The seal service passes. Then the audit shipper check (ADR 0011) runs
     // before the checkpoint one, so give no shipper and see that refusal.
     assert!(err(&c).contains("--audit-shipper"), "{}", err(&c));
-    // Development still takes a software KEK directory.
-    assert!(with(&["--store", "d", "--create-store", "--kek-dir", "k"]).is_ok());
+    // No profile takes a software KEK directory: the flag is retired.
+    let e = err(&["--store", "d", "--create-store", "--kek-dir", "k"]);
+    assert!(e.contains("unknown argument \"--kek-dir\""), "{e}");
 }
 
-/// The seal choice (feature `ccsd-software-seal-refuses-non-dev-host`): a
-/// store start names `--seal-service` or `--dev-software-seal`, and each
+/// The seal choice (feature `ccsd-software-seal-retired`): a store start
+/// names `--seal-service`, or a software-sealed store leaves with
+/// `--migrate-from-software-kek`. The retired flags are unknown, and each
 /// mixed or partial choice is refused by name. `main` exits 2 on every parse
 /// refusal.
 #[test]
@@ -656,56 +663,70 @@ fn seal_choice_refuses_a_missing_or_mixed_seal_by_name() {
     let store = ["--store", "d", "--create-store"];
     let e = bare_err(&store);
     assert!(
-        e.contains("--seal-service") && e.contains("--dev-software-seal"),
+        e.contains("needs --seal-service") && e.contains("ADR 0022"),
         "{e}"
     );
-    let mut a = store.to_vec();
-    a.extend(["--dev-software-seal", "--seal-service", "seal.sock"]);
-    let e = bare_err(&a);
-    assert!(
-        e.contains("--dev-software-seal and --seal-service are exclusive"),
-        "{e}"
-    );
-    let mut a = store.to_vec();
+    for retired in [&["--dev-software-seal"][..], &["--kek-dir", "k"][..]] {
+        let mut a = store.to_vec();
+        a.extend(retired);
+        let e = bare_err(&a);
+        assert!(e.contains("unknown argument"), "{retired:?}: {e}");
+    }
+    let open = ["--store", "d", "--store-id", ID];
+    let mut a = open.to_vec();
     a.extend([
-        "--dev-software-seal",
-        "--profile",
-        "hardened",
-        "--service-uid",
-        "65534",
+        "--migrate-from-software-kek",
+        "k",
+        "--seal-service",
+        "seal.sock",
     ]);
-    let e = bare_err(&a);
+    assert!(bare_err(&a).contains("exclusive"), "{}", bare_err(&a));
+    let mut a = store.to_vec();
+    a.extend(["--migrate-from-software-kek", "k"]);
     assert!(
-        e.contains("--dev-software-seal is refused under --profile hardened"),
-        "{e}"
+        bare_err(&a).contains("never --create-store"),
+        "{}",
+        bare_err(&a)
     );
-    let mut a = store.to_vec();
-    a.extend(["--kek-dir", "k"]);
-    let e = bare_err(&a);
-    assert!(e.contains("--kek-dir needs --dev-software-seal"), "{e}");
-    // A start without --store is unchanged, and --dev-software-seal needs one.
+    let mut a = open.to_vec();
+    a.extend(["--migrate-from-software-kek", "k", "--pg-broker", "1000=pg"]);
+    assert!(
+        bare(&a).is_ok(),
+        "a broker UID is only a role: {:?}",
+        bare(&a).err()
+    );
+    // A start without --store is unchanged, and the way out needs one.
     assert!(bare(&[]).unwrap().store.is_none());
-    assert!(bare_err(&["--dev-software-seal"]).contains("needs --store"));
+    assert!(bare_err(&["--migrate-from-software-kek", "k"]).contains("needs --store"));
     // Each named choice is taken.
-    let mut a = store.to_vec();
-    a.extend(["--dev-software-seal", "--kek-dir", "k"]);
-    assert_eq!(
-        bare(&a).unwrap().store.unwrap().seal,
-        SealChoice::DevSoftware
-    );
+    let mut a = open.to_vec();
+    a.extend(["--migrate-from-software-kek", "k"]);
+    let s = bare(&a).unwrap().store.unwrap();
+    assert_eq!(s.seal, SealChoice::MigrateFromSoftwareKek);
+    assert_eq!(s.kek_dir, Some(std::path::PathBuf::from("k")));
     let mut a = store.to_vec();
     a.extend(["--seal-service", "seal.sock"]);
     assert_eq!(bare(&a).unwrap().store.unwrap().seal, SealChoice::Service);
+    #[cfg(feature = "test-software-seal")]
+    {
+        let mut a = store.to_vec();
+        a.extend(["--test-software-seal"]);
+        assert_eq!(
+            bare(&a).unwrap().store.unwrap().seal,
+            SealChoice::TestSoftware
+        );
+    }
 }
 
 #[test]
 fn seal_choice_start_line_names_the_backend_profile() {
     assert_eq!(
-        SealChoice::DevSoftware.start_line(),
-        "seal: software-sealed-development (--dev-software-seal)"
-    );
-    assert_eq!(
         SealChoice::Service.start_line(),
         "seal: operator-seal-local"
+    );
+    let line = SealChoice::MigrateFromSoftwareKek.start_line();
+    assert!(
+        line.starts_with("seal: software-sealed-development (--migrate-from-software-kek"),
+        "{line}"
     );
 }

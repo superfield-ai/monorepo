@@ -301,6 +301,12 @@ impl Inner {
                 SealTarget::Operator { .. } => Err(vf(VaultFault::OperatorSealMigration)),
             };
         }
+        // The software seal is retired (feature `ccsd-software-seal-retired`):
+        // a software-sealed store moves to the service, and its KEK is never
+        // rotated outside a `test-software-seal` build.
+        if *target == SealTarget::RotateKek && !cfg!(any(test, feature = "test-software-seal")) {
+            return Err(vf(VaultFault::Unsupported));
+        }
         // Only one retained old key at a time: erase the last one first.
         if SoftwareSeal::has_retired(&self.cfg.kek_dir) {
             return Err(vf(VaultFault::SealRetirePending));

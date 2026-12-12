@@ -47,6 +47,11 @@
 //!   above use finds the value when it is planted in a store file and in a
 //!   log line, so it is not blind.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -310,7 +315,7 @@ fn started(sock_dir: &Path, store: &Path, admin: bool) -> Ccsd {
     let mut args = vec![
         "--allow-uid".to_string(),
         me().to_string(),
-        "--dev-software-seal".to_string(),
+        "--test-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
         "--create-store".to_string(),
@@ -841,7 +846,7 @@ fn started_pg(sock_dir: &Path, store: &Path) -> Ccsd {
     let args = vec![
         "--allow-uid".to_string(),
         me.clone(),
-        "--dev-software-seal".to_string(),
+        "--test-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
         "--create-store".to_string(),

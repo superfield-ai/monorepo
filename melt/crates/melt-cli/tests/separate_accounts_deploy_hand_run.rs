@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use melt_runtime::testpg::{TestPg, USER};
 use melt_runtime::TIER_CAP;
 use support::*;
-use support_ccsd_proc::{hex, text, unhex16, Proc};
+use support_ccsd_proc::{hex, text, unhex16, Proc, SealService};
 
 const PATH: &str = "/melt/db/app_rw";
 const ADMIN_PATH: &str = "/melt/db/postgres";
@@ -238,6 +238,7 @@ struct Host {
     app_ep: PathBuf,
     adm_ep: PathBuf,
     _ccsd: Proc,
+    _seal: SealService,
     _adm_broker: Proc,
 }
 
@@ -259,8 +260,10 @@ impl Host {
         let upstream = format!("{}:{}", pg().host, pg().port);
         let sock = sock_dir.join("core.sock");
         let s = |x: &Path| x.display().to_string();
-        let common = vec![
-            "--dev-software-seal".to_string(),
+        // No software seal is left: the store's KEK lives in a seal service run as the administrator (feature
+        // `ccsd-software-seal-retired`, ccsd ADR 0022).
+        let seal = SealService::start(&mkdir(&dir.join("seal"), 0o700, a.admin));
+        let mut common = vec![
             "--store".to_string(),
             s(&store.join("s")),
             "--allow-uid".into(),
@@ -272,6 +275,7 @@ impl Host {
             "--allow-uid".into(),
             a.work_b.to_string(),
         ];
+        common.extend(seal.ccsd_flags());
         let spawn = |extra: &[String]| {
             let mut cmd = Command::new(bin("ccsd"));
             cmd.arg("--socket").arg(&sock).args(&common).args(extra);
@@ -363,6 +367,7 @@ impl Host {
             app_ep,
             adm_ep,
             _ccsd: ccsd,
+            _seal: seal,
             _adm_broker: adm_broker,
         }
     }

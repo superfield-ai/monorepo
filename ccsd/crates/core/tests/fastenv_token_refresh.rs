@@ -32,6 +32,11 @@
 //! connections to its version 1 socket and answer none ([`Fastenv::stall`]),
 //! as a host too busy to reply within ccsd's call timeout does.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -682,7 +687,7 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .arg("--socket")
         .arg(&socket)
-        .args(["--allow-uid", &uid, "--dev-software-seal", "--store"])
+        .args(["--allow-uid", &uid, "--test-software-seal", "--store"])
         .arg(d.path().join("store"))
         .args(["--create-store", "--admin", &uid, "--responder", &uid])
         .args(["--pg-broker", &format!("{uid}={PROVIDER}")])

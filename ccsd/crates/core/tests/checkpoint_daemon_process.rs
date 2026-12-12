@@ -7,6 +7,11 @@
 //! restore against them, are in `crates/audit/tests/checkpoint_process.rs`.
 //! One UID runs everything here. Local, advisory.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -112,7 +117,7 @@ impl Ccsd {
             .arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .args(["--dev-software-seal", "--store"])
+            .args(["--test-software-seal", "--store"])
             .arg(store)
             .arg("--store-id")
             .arg(hex(&STORE))
@@ -237,7 +242,7 @@ fn the_checkpoint_flags_go_together() {
         .arg("--socket")
         .arg(r.path().join("c.sock"))
         .args(["--allow-uid", &me().to_string()])
-        .args(["--dev-software-seal", "--store"])
+        .args(["--test-software-seal", "--store"])
         .arg(&store)
         .arg("--store-id")
         .arg(hex(&STORE))
@@ -259,7 +264,7 @@ fn a_hardened_checkpoint_config_needs_the_publisher_seed() {
         .arg("--socket")
         .arg(r.path().join("c.sock"))
         .args(["--allow-uid", &me().to_string()])
-        .args(["--dev-software-seal", "--store"])
+        .args(["--test-software-seal", "--store"])
         .arg(&store)
         .arg("--store-id")
         .arg(hex(&STORE))

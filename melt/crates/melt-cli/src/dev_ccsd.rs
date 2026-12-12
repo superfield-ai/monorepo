@@ -5,11 +5,12 @@
 //! development policy) and ADR 0013 (the Postgres broker).
 //!
 //! A spec that names no CCSD socket gets nothing. Otherwise [`check`] makes every refusal before anything exists, and
-//! [`setup`] starts `ccsd` on a new store under `<root>/ccsd`, applies the policy [`policy_for`] derives from the
+//! [`setup`] starts `ccsd-seal-service` under `<root>/ccsd/seal` and `ccsd` on a new store under `<root>/ccsd`, sealed
+//! by that service (ccsd ADR 0022: no software seal is left, feature `ccsd-software-seal-retired`), applies the policy [`policy_for`] derives from the
 //! spec, imports a generated admin password over the daemon's socket, starts one admin broker per admin endpoint,
 //! each with its session renewed, and hands `ccsd` its fastenv watcher token. The admin password is in no file,
 //! argument or environment variable: it is made in memory, sent over the socket and zeroized. The melt binary links no
-//! ccsd crate, so `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` are programs on `PATH`, and the policy's canonical encoding
+//! ccsd crate, so `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service` are programs on `PATH`, and the policy's canonical encoding
 //! stays in `ccsd-ctl`. [`CcsdGuard`] ends every process and removes `<root>/ccsd`, on drop too.
 //!
 //! With `--first-admin` the stage also imports the first administrator's password ([`FirstAdmin`]), which only the
@@ -63,7 +64,9 @@ const ADMIN_DATABASE: &str = "postgres";
 /// the most room in a unix address.
 const INIT_BROKER_SOCKET: u16 = 1;
 /// The programs the stage runs, each found on `PATH`.
-const PROGRAMS: [&str; 3] = ["ccsd", "ccsd-ctl", "ccsd-pg-broker"];
+const PROGRAMS: [&str; 4] = ["ccsd", "ccsd-ctl", "ccsd-pg-broker", "ccsd-seal-service"];
+/// The line `ccsd-seal-service` prints with its public key, which core pins as `--seal-service-key`.
+const SEAL_KEY_LINE: &str = "ccsd-seal-service: public key ";
 /// The scope of every session and rule of the admin role.
 const SCOPE: &str = "connect";
 /// A database password is a Tier 1 vault entry (ccsd ADR 0008).
@@ -403,6 +406,7 @@ struct Programs {
     ccsd: PathBuf,
     ctl: PathBuf,
     broker: PathBuf,
+    seal: PathBuf,
 }
 
 fn programs(search: &OsStr) -> Result<Programs, DevCcsdError> {
@@ -415,11 +419,12 @@ fn programs(search: &OsStr) -> Result<Programs, DevCcsdError> {
             })
             .ok_or_else(|| refused(format!("ccsd: {name} is not on PATH")))
     };
-    let [ccsd, ctl, broker] = PROGRAMS;
+    let [ccsd, ctl, broker, seal] = PROGRAMS;
     Ok(Programs {
         ccsd: find(ccsd)?,
         ctl: find(ctl)?,
         broker: find(broker)?,
+        seal: find(seal)?,
     })
 }
 
@@ -736,6 +741,7 @@ pub fn setup_with(
         socket: checked.socket.clone(),
         dir,
         ccsd: None,
+        seal: None,
         brokers: Vec::new(),
         down: false,
         checked: Arc::clone(&checked),
@@ -779,6 +785,8 @@ pub struct CcsdGuard {
     socket: PathBuf,
     log: PathBuf,
     ccsd: Option<Child>,
+    /// The run's `ccsd-seal-service`, which holds the store's KEK under `<root>/ccsd/seal`.
+    seal: Option<Child>,
     /// In the order they started.
     brokers: Vec<Broker>,
     down: bool,
@@ -788,7 +796,46 @@ pub struct CcsdGuard {
 }
 
 impl CcsdGuard {
-    /// Start `ccsd` on a new store and return the store's id.
+    /// Start `ccsd-seal-service` under `<root>/ccsd/seal`, with its socket at `<root>/ccsd/seal.sock`, and return the
+    /// flags that make `ccsd` keep no KEK and ask it, pinned to `uid` and the service's public key.
+    fn start_seal(&mut self, c: &Checked, uid: u32) -> Result<Vec<OsString>, DevCcsdError> {
+        let part = |why: String| failed("ccsd-seal-service start", why);
+        let (dir, socket, log) = (
+            self.dir.join("seal"),
+            self.dir.join("seal.sock"),
+            self.dir.join("seal.log"),
+        );
+        let args = [
+            OsStr::new("--dir"),
+            dir.as_os_str(),
+            OsStr::new("--socket"),
+            socket.as_os_str(),
+        ];
+        let child = daemon(&c.programs.seal, &args, &log, libc::SIGTERM).map_err(part)?;
+        say(format_args!(
+            "started ccsd-seal-service (pid {})",
+            child.id()
+        ));
+        let child = self.seal.insert(child);
+        let text =
+            wait_line(child, &log, "ccsd-seal-service: listening on ", START_WAIT).map_err(part)?;
+        let key = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SEAL_KEY_LINE))
+            .map(str::trim)
+            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| part(format!("it printed no public key: {}", tail(&log))))?;
+        Ok(vec![
+            "--seal-service".into(),
+            socket.into(),
+            "--seal-service-uid".into(),
+            uid.to_string().into(),
+            "--seal-service-key".into(),
+            key.into(),
+        ])
+    }
+
+    /// Start `ccsd` on a new store, sealed by the run's `ccsd-seal-service`, and return the store's id.
     fn start_ccsd(
         &mut self,
         c: &Checked,
@@ -800,6 +847,9 @@ impl CcsdGuard {
         if let Some(parent) = self.socket.parent() {
             make_dir(parent).map_err(part)?;
         }
+        // No software seal is left (ccsd ADR 0022, feature `ccsd-software-seal-retired`): the store is thrown away at
+        // teardown, and its KEK lives in the run's own seal service.
+        let seal = self.start_seal(c, uid)?;
         let uid_text = uid.to_string();
         let broker = format!("{uid}={PROVIDER}");
         let store = self.dir.join("store");
@@ -811,14 +861,12 @@ impl CcsdGuard {
             "--store".as_ref(),
             store.as_os_str(),
             "--create-store".as_ref(),
-            // The store is thrown away at teardown: the development host's software seal, the interim exception
-            // that `ccsd-software-seal-retired` removes (ccsd ADR 0005).
-            "--dev-software-seal".as_ref(),
             "--admin".as_ref(),
             uid_text.as_ref(),
             "--pg-broker".as_ref(),
             broker.as_ref(),
         ];
+        args.extend(seal.iter().map(OsString::as_os_str));
         if c.rotation {
             args.extend(["--rotation-provider", PROVIDER].map(OsStr::new));
         }
@@ -1088,7 +1136,7 @@ impl CcsdGuard {
         Ok(())
     }
 
-    /// Stop the renewals and the brokers, newest first, then `ccsd`, and remove `<root>/ccsd`. Returns the names of
+    /// Stop the renewals and the brokers, newest first, then `ccsd`, then `ccsd-seal-service`, and remove `<root>/ccsd`. Returns the names of
     /// the processes still alive after it.
     pub fn teardown(mut self) -> Vec<String> {
         self.stop()
@@ -1149,6 +1197,18 @@ impl CcsdGuard {
                 ));
             } else {
                 left.push(format!("ccsd (pid {pid})"));
+            }
+        }
+        // The seal service ends after `ccsd`, which needed it to close its store.
+        if let Some(mut seal) = self.seal.take() {
+            let pid = seal.id();
+            if ended(&mut seal).is_none() {
+                signal(&seal, libc::SIGTERM);
+            }
+            if end(&mut seal, Instant::now() + BROKER_GRACE) {
+                say(format_args!("stopped ccsd-seal-service (pid {pid})"));
+            } else {
+                left.push(format!("ccsd-seal-service (pid {pid})"));
             }
         }
         // A process that was killed leaves its socket file.

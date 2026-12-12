@@ -23,6 +23,11 @@
 //! still refused on Linux (no operator seal backend), so "hardened" here means
 //! receipts-only trust, which is what the hardened profile requires.
 
+// The software seal is retired from every supported path (feature
+// `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
+// with `--test-software-seal`, which only a `test-software-seal` build has.
+#![cfg(feature = "test-software-seal")]
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -88,7 +93,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
         sock.display().to_string(),
         "--allow-uid".into(),
         uid.clone(),
-        "--dev-software-seal".into(),
+        "--test-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -351,7 +356,7 @@ fn only_the_shipper_uid_may_use_the_audit_messages() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .args(["--socket", sock.to_str().unwrap(), "--allow-uid", &uid])
         .args([
-            "--dev-software-seal",
+            "--test-software-seal",
             "--store",
             store.path().to_str().unwrap(),
             "--create-store",

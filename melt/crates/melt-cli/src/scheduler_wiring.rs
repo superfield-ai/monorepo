@@ -7677,6 +7677,8 @@ pub(crate) mod tests {
     struct CcsdKeys {
         dir: Dir,
         ccsd: std::process::Child,
+        /// The seal service that holds the store's KEK (feature `ccsd-software-seal-retired`).
+        _seal: crate::dev_ccsd::tests::TestSeal,
         stb: Stub,
         dbl: Dbl,
         controller_key: Zeroizing<String>,
@@ -7728,12 +7730,14 @@ pub(crate) mod tests {
             let programs = crate::dev_ccsd::tests::ccsd_bins();
             let socket = d.join("ccsd.sock");
             let log = std::fs::File::create(d.join("ccsd.log")).unwrap();
+            let seal = crate::dev_ccsd::tests::TestSeal::start(&d);
             let ccsd = Command::new(programs.join("ccsd"))
                 .arg("--socket")
                 .arg(&socket)
                 .args(["--allow-uid", &me.to_string(), "--admin", &me.to_string()])
-                .args(["--dev-software-seal", "--store"])
+                .arg("--store")
                 .arg(d.join("ccsd-store"))
+                .args(&seal.flags)
                 .arg("--create-store")
                 .stdin(std::process::Stdio::null())
                 .stdout(log.try_clone().unwrap())
@@ -7743,6 +7747,7 @@ pub(crate) mod tests {
             let fx = CcsdKeys {
                 dir,
                 ccsd,
+                _seal: seal,
                 stb,
                 dbl,
                 controller_key,

@@ -29,7 +29,9 @@ use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::{testreap, Digest, TIER_CAP};
 use support::*;
 use support_ccsd::{me, Dir};
-use support_ccsd_proc::{ccsd_args, ccsd_bin, ctl_cmd, hex, start_ccsd, text, unhex16, Proc};
+use support_ccsd_proc::{
+    ccsd_args, ccsd_bin, ctl_cmd, hex, start_ccsd, text, unhex16, Proc, SealService,
+};
 
 const ADMIN_PATH: &str = "/melt/db/postgres";
 const PASSWORD: &str = "redeploy-test-password";
@@ -80,6 +82,8 @@ struct Host {
     app_ep: Dir,
     adm_ep: Dir,
     _ccsd: Proc,
+    /// The seal service that holds the store's KEK.
+    _seal: SealService,
     adm_broker: Option<Proc>,
 }
 
@@ -109,10 +113,13 @@ impl Host {
         );
         let sock = sock_dir.0.join("core.sock");
         let s = sock.to_str().unwrap();
+        // No software seal is left: the store's KEK lives in a seal service (feature `ccsd-software-seal-retired`).
+        let seal = SealService::start(&store.0);
         let mut first = start_ccsd(
             &sock,
             &ccsd_args(
                 &store.0,
+                &seal,
                 &["--create-store".into(), "--admin".into(), me().to_string()],
             ),
         );
@@ -163,7 +170,7 @@ impl Host {
             "--rotation-provider".to_string(),
             PROV.to_string(),
         ];
-        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
+        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &seal, &extra));
         Host {
             dir,
             port,
@@ -172,6 +179,7 @@ impl Host {
             app_ep,
             adm_ep,
             _ccsd: ccsd,
+            _seal: seal,
             adm_broker: None,
         }
     }

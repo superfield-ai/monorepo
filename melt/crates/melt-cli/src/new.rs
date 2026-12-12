@@ -1736,8 +1736,11 @@ mod tests {
                     problems.push(format!("a ccsd command lacks {flag}: {}", c.join(" ")));
                 }
             }
-            if c.iter().any(|w| w == "--kek-dir") {
-                problems.push(format!("a ccsd command names --kek-dir: {}", c.join(" ")));
+            // The retired software seal's flags (feature `ccsd-software-seal-retired`).
+            for flag in ["--kek-dir", "--dev-software-seal", "--test-software-seal"] {
+                if c.iter().any(|w| w == flag) {
+                    problems.push(format!("a ccsd command names {flag}: {}", c.join(" ")));
+                }
             }
         }
         if !commands.iter().any(|c| c[0] == "ccsd-seal-service") {

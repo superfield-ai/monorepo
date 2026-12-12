@@ -223,10 +223,16 @@ pub struct Config {
     /// Broker UIDs and the one provider identity each may receive secrets of
     /// (ADR 0008: one broker instance per provider identity and UID).
     pub brokers: BTreeMap<u32, String>,
-    /// Core-owned directory (mode 0700) holding the software KEK of the
-    /// development seal. Defaults to `dir/kek`. Keep it out of backups of the
-    /// vault.
+    /// Core-owned directory (mode 0700) holding the software KEK (ADR 0005).
+    /// Defaults to `dir/kek`. Keep it out of backups of the vault. The
+    /// software seal is retired: the `ccsd` binary opens it only under
+    /// [`Config::migrate_only`] or in a `test-software-seal` build.
     pub kek_dir: PathBuf,
+    /// The store was opened by `ccsd --migrate-from-software-kek` (feature
+    /// `ccsd-software-seal-retired`): it serves only the seal migration to a
+    /// seal service and the erase of the retired software KEK, and refuses
+    /// every other message by name ([`VaultFault::MigrateOnly`]).
+    pub migrate_only: bool,
     /// Socket of the operator seal service (ADR 0022). When set, core keeps no
     /// KEK: it wraps and unwraps through the service and never falls back to a
     /// local key.
@@ -548,6 +554,7 @@ impl Config {
             admins: BTreeSet::new(),
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
+            migrate_only: false,
             seal_service: None,
             seal_peer: crate::operator_seal::SealPeer::own(),
             fencing: None,
@@ -1172,6 +1179,8 @@ pub struct Runtime {
     durable: Arc<Durability>,
     /// The MCP interface UIDs (ADR 0016), read without the state lock.
     mcp_peers: BTreeSet<u32>,
+    /// [`Config::migrate_only`], read without the state lock.
+    migrate_only: bool,
     /// The records of the one earlier epoch the shipper is pulling, read from
     /// the journal once. An earlier epoch never changes, so this saves a replay
     /// of the whole journal for every pull of 256 records.
@@ -1700,6 +1709,7 @@ impl Runtime {
             seal_steps: Mutex::new(()),
             db_push_channels: Mutex::new(HashMap::new()),
             mcp_peers: inner.cfg.mcp_peers.clone(),
+            migrate_only: inner.cfg.migrate_only,
             keep_alive: KeepAliveGate::new(&inner.cfg),
             durable: inner.journal.durability(),
             inner: Mutex::new(inner),
@@ -1917,6 +1927,7 @@ impl Runtime {
                 seal_steps: Mutex::new(()),
                 db_push_channels: Mutex::new(HashMap::new()),
                 mcp_peers: inner.cfg.mcp_peers.clone(),
+                migrate_only: inner.cfg.migrate_only,
                 keep_alive: KeepAliveGate::new(&inner.cfg),
                 durable: inner.journal.durability(),
                 inner: Mutex::new(inner),
