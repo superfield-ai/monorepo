@@ -9,6 +9,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# rcgen and libc are named only in melt-http's tests/relay_support, which tests/fetch_redirect.rs includes by `#[path]`,
+# so melt check's scan of this crate's own files does not see them.
+[package.metadata.melt]
+unused-ok = ["libc", "rcgen"]
+
 # `store` is the runner, the raw sink, and reconciliation: everything that needs Postgres and the KMS. A
 # database-free worker turns it off (`default-features = false`) and keeps the sources, the source contract, and
 # the runner `Config` (melt/docs/design/etl.md). The probe crate no-store-probe proves the split.
