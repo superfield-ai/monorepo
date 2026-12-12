@@ -472,6 +472,7 @@ fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
         me().to_string(),
         "--allow-uid".to_string(),
         OTHER.to_string(),
+        "--dev-software-seal".to_string(),
         "--store".to_string(),
         store.join("s").display().to_string(),
     ];
@@ -1167,6 +1168,7 @@ fn the_daemon_refuses_an_unknown_rotation_provider_at_start() {
             sock_dir.path().join("core.sock").display().to_string(),
             "--allow-uid".to_string(),
             me().to_string(),
+            "--dev-software-seal".to_string(),
             "--store".to_string(),
             store.path().join("s").display().to_string(),
             "--create-store".to_string(),

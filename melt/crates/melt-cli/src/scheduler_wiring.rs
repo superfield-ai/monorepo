@@ -7732,7 +7732,7 @@ pub(crate) mod tests {
                 .arg("--socket")
                 .arg(&socket)
                 .args(["--allow-uid", &me.to_string(), "--admin", &me.to_string()])
-                .arg("--store")
+                .args(["--dev-software-seal", "--store"])
                 .arg(d.join("ccsd-store"))
                 .arg("--create-store")
                 .stdin(std::process::Stdio::null())

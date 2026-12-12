@@ -130,9 +130,10 @@ impl Ccsd {
             .arg(store)
             .arg("--store-id")
             .arg(hex(&STORE));
-        if let Some(s) = seal {
-            cmd.arg("--seal-service").arg(s);
-        }
+        match seal {
+            Some(s) => cmd.arg("--seal-service").arg(s),
+            None => cmd.arg("--dev-software-seal"),
+        };
         if defeat {
             cmd.arg("--test-defeat-seal-erase-quorum");
         }
@@ -326,7 +327,7 @@ fn a_store_rotates_migrates_restarts_restores_from_backup_and_serves() {
             "--allow-uid",
             &me().to_string(),
         ])
-        .arg("--store")
+        .args(["--dev-software-seal", "--store"])
         .arg(&store)
         .arg("--store-id")
         .arg(hex(&STORE))

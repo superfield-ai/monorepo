@@ -265,6 +265,7 @@ fn deploy(
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
+        "--dev-software-seal".into(),
         "--store".into(),
         store.path().display().to_string(),
         "--create-store".into(),
@@ -694,6 +695,7 @@ fn a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name()
             .args(["--socket", &socket.display().to_string()])
             .args(["--allow-uid", &uid, "--allow-uid", &other.to_string()])
             .args([
+                "--dev-software-seal",
                 "--store",
                 &store.path().display().to_string(),
                 "--create-store",

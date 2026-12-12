@@ -121,7 +121,7 @@ impl Site {
                 "--admin",
                 &admin,
             ])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(at("ccsd/store"))
             .arg("--create-store")
             .arg("--typed-sign")

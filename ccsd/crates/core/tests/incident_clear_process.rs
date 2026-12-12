@@ -125,7 +125,7 @@ impl Ccsd {
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--responder", &uid])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(store)
             .arg("--store-id")
             .arg(hex(&STORE));

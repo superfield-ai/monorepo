@@ -268,6 +268,7 @@ fn a_release_manifest_signs_over_the_socket_and_format_1_is_unchanged_beside_it(
         uid,
         &policy,
         &[
+            "--dev-software-seal".as_ref(),
             "--store".as_ref(),
             store.as_os_str(),
             "--create-store".as_ref(),

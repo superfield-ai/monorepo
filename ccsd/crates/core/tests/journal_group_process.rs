@@ -90,7 +90,7 @@ impl Ccsd {
             .arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(store)
             .args(how)
             .env_clear()

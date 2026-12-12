@@ -463,6 +463,9 @@ impl World {
             "--store".into(),
             self.store().display().to_string(),
         ];
+        if !extra.iter().any(|a| a == "--seal-service") {
+            argv.push("--dev-software-seal".into());
+        }
         argv.extend(extra.iter().cloned());
         let proc = self.p.a.spawn(name, &argv, &[]);
         proc.wait_line("listening on")?;

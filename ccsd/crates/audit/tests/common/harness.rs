@@ -183,6 +183,7 @@ pub fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         sock.display().to_string(),
         "--allow-uid".into(),
         uid.clone(),
+        "--dev-software-seal".into(),
         "--store".into(),
         store.display().to_string(),
         "--admin".into(),

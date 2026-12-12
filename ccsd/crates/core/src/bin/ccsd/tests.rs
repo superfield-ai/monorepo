@@ -8,10 +8,33 @@ fn parse(a: &[&str]) -> Result<Args, String> {
 const BASE: [&str; 4] = ["--socket", "s", "--allow-uid", "1000"];
 const ID: &str = "000102030405060708090a0b0c0d0e0f";
 
+/// The flags of a store start, with `--dev-software-seal` added when the
+/// test names no seal and no hardened profile: the one helper the parse tests
+/// share (feature `ccsd-software-seal-refuses-non-dev-host`).
 fn with(extra: &[&str]) -> Result<Args, String> {
     let mut v: Vec<&str> = BASE.to_vec();
     v.extend_from_slice(extra);
+    let names_seal = ["--seal-service", "--dev-software-seal", "hardened"]
+        .iter()
+        .any(|f| extra.contains(f));
+    if extra.contains(&"--store") && !names_seal {
+        v.push("--dev-software-seal");
+    }
     parse(&v)
+}
+
+/// The flags exactly as given, with no seal added.
+fn bare(extra: &[&str]) -> Result<Args, String> {
+    let mut v: Vec<&str> = BASE.to_vec();
+    v.extend_from_slice(extra);
+    parse(&v)
+}
+
+fn bare_err(extra: &[&str]) -> String {
+    match bare(extra) {
+        Err(e) => e,
+        Ok(_) => panic!("{extra:?} was accepted"),
+    }
 }
 
 fn err(extra: &[&str]) -> String {
@@ -622,4 +645,67 @@ fn hardened_parse_refuses_a_kek_dir_and_a_missing_custody_flag() {
     assert!(err(&c).contains("--audit-shipper"), "{}", err(&c));
     // Development still takes a software KEK directory.
     assert!(with(&["--store", "d", "--create-store", "--kek-dir", "k"]).is_ok());
+}
+
+/// The seal choice (feature `ccsd-software-seal-refuses-non-dev-host`): a
+/// store start names `--seal-service` or `--dev-software-seal`, and each
+/// mixed or partial choice is refused by name. `main` exits 2 on every parse
+/// refusal.
+#[test]
+fn seal_choice_refuses_a_missing_or_mixed_seal_by_name() {
+    let store = ["--store", "d", "--create-store"];
+    let e = bare_err(&store);
+    assert!(
+        e.contains("--seal-service") && e.contains("--dev-software-seal"),
+        "{e}"
+    );
+    let mut a = store.to_vec();
+    a.extend(["--dev-software-seal", "--seal-service", "seal.sock"]);
+    let e = bare_err(&a);
+    assert!(
+        e.contains("--dev-software-seal and --seal-service are exclusive"),
+        "{e}"
+    );
+    let mut a = store.to_vec();
+    a.extend([
+        "--dev-software-seal",
+        "--profile",
+        "hardened",
+        "--service-uid",
+        "65534",
+    ]);
+    let e = bare_err(&a);
+    assert!(
+        e.contains("--dev-software-seal is refused under --profile hardened"),
+        "{e}"
+    );
+    let mut a = store.to_vec();
+    a.extend(["--kek-dir", "k"]);
+    let e = bare_err(&a);
+    assert!(e.contains("--kek-dir needs --dev-software-seal"), "{e}");
+    // A start without --store is unchanged, and --dev-software-seal needs one.
+    assert!(bare(&[]).unwrap().store.is_none());
+    assert!(bare_err(&["--dev-software-seal"]).contains("needs --store"));
+    // Each named choice is taken.
+    let mut a = store.to_vec();
+    a.extend(["--dev-software-seal", "--kek-dir", "k"]);
+    assert_eq!(
+        bare(&a).unwrap().store.unwrap().seal,
+        SealChoice::DevSoftware
+    );
+    let mut a = store.to_vec();
+    a.extend(["--seal-service", "seal.sock"]);
+    assert_eq!(bare(&a).unwrap().store.unwrap().seal, SealChoice::Service);
+}
+
+#[test]
+fn seal_choice_start_line_names_the_backend_profile() {
+    assert_eq!(
+        SealChoice::DevSoftware.start_line(),
+        "seal: software-sealed-development (--dev-software-seal)"
+    );
+    assert_eq!(
+        SealChoice::Service.start_line(),
+        "seal: operator-seal-local"
+    );
 }

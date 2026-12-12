@@ -108,7 +108,7 @@ impl Site {
             .args(["--admin", &self.admin.to_string()])
             .args(["--allow-uid", &self.admin.to_string()])
             .args(["--responder", &me().to_string()])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(self.store())
             .arg("--typed-sign")
             .arg(self.path("policy.json"));

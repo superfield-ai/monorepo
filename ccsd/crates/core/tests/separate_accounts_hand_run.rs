@@ -201,7 +201,7 @@ impl Host {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket")
             .arg(&socket)
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(store.join("s"))
             .arg("--create-store")
             .args(["--admin", &admin_uid.to_string()])

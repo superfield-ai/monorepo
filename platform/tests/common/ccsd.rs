@@ -110,7 +110,7 @@ impl Ccsd {
         if store {
             let dir = socket.parent().unwrap().join("store");
             command
-                .arg("--store")
+                .args(["--dev-software-seal", "--store"])
                 .arg(&dir)
                 .arg("--create-store")
                 .arg("--admin")

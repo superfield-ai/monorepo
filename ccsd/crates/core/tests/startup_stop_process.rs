@@ -63,7 +63,7 @@ impl Site {
         c.arg("--socket")
             .arg(self.path("s"))
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
-            .arg("--store")
+            .args(["--dev-software-seal", "--store"])
             .arg(self.path("store"));
         match store_id {
             Some(id) => c.args(["--store-id", id]),

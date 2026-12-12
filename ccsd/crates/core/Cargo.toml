@@ -305,6 +305,11 @@ test-defeat-seal-erase-quorum = []
 # refusing, for the defeat run of `tests/shard_recovery_process.rs`. No
 # default build has it.
 test-defeat-seal-fallback = []
+# Test-only. `CCSD_TEST_DEFEAT_SEAL_CHOICE` restores the implicit software
+# seal of a `ccsd` start that names neither `--seal-service` nor
+# `--dev-software-seal`, for the defeat run of `tests/seal_choice_process.rs`
+# (feature `ccsd-software-seal-refuses-non-dev-host`). No default build has it.
+test-defeat-seal-choice = []
 # Test-only. Builds the `ccsd-idgw-fixture` binary, the fixture admission server
 # for `tests/identity_gateway_process.rs`. No default build has it.
 test-fixture-identity-gateway = []
@@ -342,7 +347,7 @@ test-journal-group-hooks = []
 test-startup-pause = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-restore-incarnation", "test-install-config-owner", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-defeat-hardened-custody", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
+ccsd-core = { path = ".", features = ["test-journal-group-hooks", "test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-restore-incarnation", "test-install-config-owner", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-seal-choice", "test-defeat-skip-install-check", "test-defeat-hardened-custody", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key", "test-unopenable-signing-key", "test-fail-random", "test-hold-state-lock", "test-defeat-connect-retry", "test-bound-timing", "test-startup-pause"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency
