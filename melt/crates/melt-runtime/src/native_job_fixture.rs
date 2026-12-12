@@ -822,16 +822,55 @@ fn serve_connection(b: Arc<dyn Backend>, mut check: LineCheck, stream: UnixStrea
 }
 
 /// Control over a served socket: drop every open connection, as a restarted or wedged server would.
+///
+/// It holds a second handle to each connection only while that connection is served. A handle kept after its
+/// connection ended would hold the socket open and spend one descriptor of the test process per connection ever
+/// made, for as long as the process runs. A melt-cli scheduler test polls the fixture many times a second, and on a
+/// loaded host it runs long enough for those handles, across every test in the one test process, to reach the
+/// descriptor limit (`EMFILE`) and break other tests' sockets (feature `melt-tests-hold-under-host-load`).
+/// Once its handler returns, a connection is closed, as a real server's would be.
 #[derive(Clone, Default)]
-pub struct ServerControl(Arc<Mutex<Vec<UnixStream>>>);
+pub struct ServerControl(Arc<Mutex<OpenConnections>>);
+
+#[derive(Default)]
+struct OpenConnections {
+    next: u64,
+    open: BTreeMap<u64, UnixStream>,
+}
 
 impl ServerControl {
     /// Close every connection now. The listener keeps accepting, so a client may dial again.
     pub fn drop_connections(&self) {
         let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        for s in v.drain(..) {
+        for (_, s) in std::mem::take(&mut v.open) {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// Keep a handle to `conn` while it is served. [`ServerControl::release`] with the returned key lets it go.
+    fn hold(&self, conn: &UnixStream) -> Option<u64> {
+        let c = conn.try_clone().ok()?;
+        let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let id = v.next;
+        v.next += 1;
+        v.open.insert(id, c);
+        Some(id)
+    }
+
+    /// Let go of the handle `hold` kept, once its connection is served.
+    fn release(&self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .open
+                .remove(&id);
+        }
+    }
+
+    /// How many connections are held now.
+    pub fn open_connections(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).open.len()
     }
 }
 
@@ -873,12 +912,14 @@ fn listen(
         .spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { continue };
-                if let Ok(c) = conn.try_clone() {
-                    held.0.lock().unwrap_or_else(|p| p.into_inner()).push(c);
-                }
+                let id = held.hold(&conn);
                 let b = backend.clone();
                 let check = checks(&conn);
-                std::thread::spawn(move || serve_connection(b, check, conn));
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    serve_connection(b, check, conn);
+                    held.release(id);
+                });
             }
         })?;
     Ok(control)
