@@ -40,9 +40,10 @@ bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh <mode>
 - Use `scripts/ci-image-hand-run.sh` for every run in the image, such as `bash scripts/ci-image-hand-run.sh cargo test -p ccsd-core --test rotation_pg_process`. See "Running the gates in the CI image by hand" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 - Register the build dir before your first run: `d="$HOME/tmp/monorepo-ci-user/$(basename "$PWD")"; mkdir -p "$d"; forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. For a feature with open criteria `adopt-merged` keeps the dir until the last item is ticked, so do not release it before that. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
+- After each merge to `main`, warm the shared compile store from the main checkout: `bash scripts/warm-compile-store.sh`. See "Standing setup for hand runs" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.
-- Keep disk above 40 GB. Every worker builds in `$HOME/tmp/monorepo-ci-user/<worktree name>`, the one root, derived from its worktree path. Never invent another dir name. The script removes the dir when it ends. Remove it by hand with `rm -rf` on that path if the script was killed. The shared compile store setup is `loop-shared-compile-store-for-hand-runs` in the plan.
+- Keep disk above 40 GB. Every worker builds in `$HOME/tmp/monorepo-ci-user/<worktree name>`, the one root, derived from its worktree path. Never invent another dir name. The script keeps the dir between runs and removes only one run's parts. `forgectl adopt-merged` or `forgectl build-output release` frees it. A run under the disk floor refuses to start. The shared compile store setup is `loop-shared-compile-store-for-hand-runs` in the plan.
 
 ## Harness defects
 
