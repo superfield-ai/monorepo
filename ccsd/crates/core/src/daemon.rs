@@ -194,8 +194,16 @@ pub struct Daemon {
 
 impl Daemon {
     /// Binds the listening socket. Must be called inside a Tokio runtime.
+    ///
+    /// The socket is bound with `ccsd_peercred::bind_private`: mode 0600 before
+    /// it reaches its path, whatever the process umask, and only a dead socket
+    /// already at the path is replaced (review of 11 December 2026, findings I5
+    /// and I7). An operator who opens it to another UID changes its mode after
+    /// the bind.
     pub fn bind(config: Config) -> io::Result<Self> {
-        let listener = UnixListener::bind(&config.socket_path)?;
+        let std_listener = ccsd_peercred::bind_private(&config.socket_path)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(std_listener)?;
         Ok(Self {
             listener,
             config: Arc::new(config),

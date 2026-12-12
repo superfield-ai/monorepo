@@ -66,6 +66,11 @@ pub trait HostFacts {
     fn mount_options(&self, p: &Path) -> Option<Vec<String>>;
     fn user_exists(&self, uid: u32) -> bool;
     fn exe_path(&self) -> Option<PathBuf>;
+    /// The path with every symlink resolved, if it resolves. The checks walk
+    /// the directories above both the named path and this one.
+    fn real_path(&self, _p: &Path) -> Option<PathBuf> {
+        None
+    }
     /// Where the `fastenv-ns` launcher is, if it is installed and executable.
     fn egress_launcher(&self) -> Option<PathBuf>;
 }
@@ -77,6 +82,9 @@ pub struct Spec {
     pub service_uid: u32,
     pub store_dir: PathBuf,
     pub socket: PathBuf,
+    /// Every program the daemon runs besides its own executable, such as the
+    /// audit shipper. Each must belong to root like the daemon itself.
+    pub programs: Vec<PathBuf>,
 }
 
 impl Spec {
@@ -133,6 +141,57 @@ fn owned_dir(f: &dyn HostFacts, p: &Path, uid: u32, exact_0700: bool) -> Result<
     Ok(())
 }
 
+/// The directories above `p`, by its name and by its resolved path, nearest
+/// first, each once.
+fn ancestors_of(f: &dyn HostFacts, p: &Path) -> Vec<PathBuf> {
+    let named = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for q in [Some(named), f.real_path(p)].into_iter().flatten() {
+        for a in q.ancestors().skip(1) {
+            if !a.as_os_str().is_empty() && !out.iter().any(|o| o == a) {
+                out.push(a.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
+/// Whether a path is writable by group or other, other than a sticky
+/// directory. The sticky exemption applies to directories only (review
+/// finding I2).
+fn loosely_writable(a: &PathFacts) -> bool {
+    a.mode & 0o022 != 0 && !(a.is_dir && a.mode & 0o1000 != 0)
+}
+
+/// Review of 11 December 2026, finding I3: a writer of any directory above the
+/// store or socket directory can move it aside and put its own in its place.
+/// Each one must belong to root or core and be closed to group and other
+/// writes, unless it is a sticky directory.
+fn parents_ok(f: &dyn HostFacts, p: &Path, core_uid: u32) -> Result<(), String> {
+    for a in ancestors_of(f, p) {
+        let s = f
+            .stat(&a)
+            .ok_or_else(|| format!("{} could not be inspected", a.display()))?;
+        if s.uid != 0 && s.uid != core_uid {
+            return Err(format!(
+                "{} above {} is owned by uid {}, not root or core",
+                a.display(),
+                p.display(),
+                s.uid
+            ));
+        }
+        if loosely_writable(&s) {
+            return Err(format!(
+                "{} above {} is group or other writable (mode {:04o})",
+                a.display(),
+                p.display(),
+                s.mode & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn uids(f: &dyn HostFacts, s: &Spec) -> Result<(), String> {
     if s.core_uid == 0 || s.service_uid == 0 {
         return Err("a core or service uid is root".into());
@@ -152,7 +211,8 @@ fn uids(f: &dyn HostFacts, s: &Spec) -> Result<(), String> {
 }
 
 fn socket_file(f: &dyn HostFacts, s: &Spec) -> Result<(), String> {
-    // A socket that is not there yet is created inside the core-owned directory.
+    // A socket that is not there yet is created inside the core-owned
+    // directory by `Daemon::bind`, which binds it 0600 whatever the umask.
     match f.stat(&s.socket) {
         None => Ok(()),
         Some(p) if p.uid != s.core_uid => Err(format!(
@@ -234,31 +294,37 @@ fn no_writable_exec(f: &dyn HostFacts, s: &Spec) -> Result<(), String> {
     let exe = f
         .exe_path()
         .ok_or_else(|| "the executable path could not be read".to_string())?;
-    // The program and every directory above it: nobody but root or core writes.
-    for p in exe.ancestors() {
-        if p.as_os_str().is_empty() {
-            continue;
-        }
+    for p in std::iter::once(&exe).chain(&s.programs) {
+        root_program(f, p)?;
+    }
+    Ok(())
+}
+
+/// A program the daemon runs: it and every directory above it belong to root,
+/// and nobody else writes them. A core-owned program of mode 0555 fails too,
+/// because its owner can chmod it writable again (review findings L2 and I2).
+/// A sticky directory may be other writable. A sticky file may not.
+fn root_program(f: &dyn HostFacts, exe: &Path) -> Result<(), String> {
+    let named = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let mut all = vec![named.clone()];
+    all.extend(f.real_path(exe).filter(|r| *r != named));
+    all.extend(ancestors_of(f, exe));
+    for p in &all {
         let Some(a) = f.stat(p) else {
             return Err(format!("{} could not be inspected", p.display()));
         };
-        if a.mode & 0o022 != 0 && a.mode & 0o1000 == 0 {
+        if loosely_writable(&a) {
             return Err(format!(
                 "{} is group or other writable (mode {:04o})",
                 p.display(),
                 a.mode & 0o7777
             ));
         }
-        if a.uid != 0 && a.uid != s.core_uid {
-            return Err(format!("{} is owned by uid {}", p.display(), a.uid));
-        }
-        // Core's own UID must not be able to rewrite the program or its
-        // directories: a core compromise would persist (review finding L2).
-        if a.uid == s.core_uid && a.mode & 0o200 != 0 {
+        if a.uid != 0 {
             return Err(format!(
-                "{} is owned by the core uid and owner writable (mode {:04o}), it must belong to root",
+                "{} is owned by uid {}, it must belong to root",
                 p.display(),
-                a.mode & 0o7777
+                a.uid
             ));
         }
     }
@@ -293,8 +359,16 @@ fn egress_launcher_ok(f: &dyn HostFacts) -> Result<(), String> {
 pub fn check(s: &Spec, f: &dyn HostFacts) -> Vec<Outcome> {
     let mut v = vec![
         res(CONTROLS[0], uids(f, s)),
-        res(CONTROLS[1], owned_dir(f, &s.store_dir, s.core_uid, true)),
-        res(CONTROLS[2], owned_dir(f, s.socket_dir(), s.core_uid, false)),
+        res(
+            CONTROLS[1],
+            owned_dir(f, &s.store_dir, s.core_uid, true)
+                .and_then(|()| parents_ok(f, &s.store_dir, s.core_uid)),
+        ),
+        res(
+            CONTROLS[2],
+            owned_dir(f, s.socket_dir(), s.core_uid, false)
+                .and_then(|()| parents_ok(f, s.socket_dir(), s.core_uid)),
+        ),
         res(CONTROLS[3], socket_file(f, s)),
         res(CONTROLS[4], memlock(f)),
         res(CONTROLS[5], dumps(f)),
@@ -367,6 +441,8 @@ useradd --system --no-create-home --shell /usr/sbin/nologin -g {service} {servic
 # store-dir-owner-mode and socket-dir-owner-mode: core owns both\n\
 install -d -o {core} -g {core} -m 0700 {st}\n\
 install -d -o {core} -g {core} -m 0755 {sd}\n\
+# Every directory above both belongs to root or {core}, and only a sticky one\n\
+# may be group or other writable.\n\
 \n\
 # socket-file-mode: the socket stays in the core-owned directory. If one is\n\
 # left over, it must be owned by core with no access for other users:\n\
@@ -377,9 +453,10 @@ install -d -o {core} -g {core} -m 0755 {sd}\n\
 #   tmpfs {sd} tmpfs nosuid,nodev,noexec,mode=0755,uid={core} 0 0\n\
 # The store needs a disk filesystem mounted with: nosuid,nodev,noexec\n\
 \n\
-# no-writable-executables: the program belongs to root, nobody else writes it\n\
-chown root:root {ccsd}\n\
-chmod 0755 {ccsd}\n\
+# no-writable-executables: every program ccsd runs belongs to root, nobody else\n\
+# writes it, and every directory above it belongs to root too\n\
+chown root:root {ccsd} {shipper}\n\
+chmod 0755 {ccsd} {shipper}\n\
 \n\
 # memory-locking, core-dumps-disabled, no-capabilities: systemd unit lines for ccsd\n\
 #   [Service]\n\
@@ -398,6 +475,7 @@ chmod 0755 {ccsd}\n\
 # Then verify as the core user:\n\
 #   sudo -u {core} ccsd-ctl install check --service-uid <uid of {service}> --store-dir {st} --socket {sock}\n",
         ccsd = ccsd.display(),
+        shipper = ccsd.with_file_name("ccsd-audit-shipper").display(),
         sock = socket.display(),
         sk = socket.display(),
     )
@@ -498,6 +576,9 @@ impl HostFacts for RealFacts {
     }
     fn exe_path(&self) -> Option<PathBuf> {
         std::env::current_exe().ok()
+    }
+    fn real_path(&self, p: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(p).ok()
     }
     fn egress_launcher(&self) -> Option<PathBuf> {
         let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")

@@ -47,6 +47,8 @@ pub const PROFILE: &str = "operator-seal-local";
 /// Core's file holding its registered instance identity, in the store directory.
 pub const INSTANCE_FILE: &str = "seal-instance";
 const REGISTRY_FILE: &str = "registry.cbor";
+/// The registry before a save, kept until the save is durable (finding L6).
+const REGISTRY_PREV_FILE: &str = "registry.cbor.prev";
 const MAX_FRAME: usize = MAX_PLAINTEXT + 4096;
 /// How long the client waits for a reply the service gives without writing to
 /// its disk, and how long the service waits for a request and for its reply to
@@ -192,6 +194,9 @@ pub struct SealService {
     /// how many requests were held so far. See [`SealService::stall`].
     #[cfg(test)]
     stalled: Mutex<Option<(u8, Duration, usize)>>,
+    /// Test-only: every directory sync of [`SealService::save`] fails.
+    #[cfg(test)]
+    fail_dir_sync: AtomicBool,
 }
 
 impl SealService {
@@ -252,6 +257,8 @@ impl SealService {
             defeat_binding_check: false,
             #[cfg(test)]
             stalled: Mutex::new(None),
+            #[cfg(test)]
+            fail_dir_sync: AtomicBool::new(false),
         })
     }
 
@@ -301,10 +308,41 @@ impl SealService {
         f.write_all(&codec::encode(&value))
             .and_then(|_| f.sync_all())
             .map_err(|_| SealError::Unavailable)?;
-        fs::rename(&tmp, self.dir.join(REGISTRY_FILE)).map_err(|_| SealError::Unavailable)?;
-        File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| SealError::Unavailable)
+        // Review finding L6: every caller rolls memory back when this fails,
+        // so a rename whose directory sync fails is undone on disk too. The
+        // old registry is kept as a hard link until the sync succeeds.
+        let path = self.dir.join(REGISTRY_FILE);
+        let prev = self.dir.join(REGISTRY_PREV_FILE);
+        let _ = fs::remove_file(&prev);
+        let had = match fs::hard_link(&path, &prev) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(SealError::Unavailable),
+        };
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&prev);
+            return Err(SealError::Unavailable);
+        }
+        if self.sync_dir().is_err() {
+            let _ = if had {
+                fs::rename(&prev, &path)
+            } else {
+                fs::remove_file(&path)
+            };
+            let _ = self.sync_dir();
+            return Err(SealError::Unavailable);
+        }
+        let _ = fs::remove_file(&prev);
+        Ok(())
+    }
+
+    /// Syncs the service directory, so a rename in it is durable.
+    fn sync_dir(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_dir_sync.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        File::open(&self.dir).and_then(|d| d.sync_all())
     }
 
     /// Answers one request body with one response body. Never panics on input.
@@ -689,14 +727,27 @@ fn op_of(request: &[u8]) -> Option<u8> {
 
 /// Opens the socket to a group (ADR 0038): owner and group may connect, the
 /// peer UID check still decides who is answered. `None` keeps it 0600.
+///
+/// The service binary sets the group inside the private bind directory with
+/// `ccsd_peercred::bind_private_group`. This acts on a path that already
+/// exists, so it refuses anything but a socket and never follows a symlink
+/// (review of 11 December 2026, finding I6).
 pub fn set_socket_access(socket: &Path, gid: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+    if !fs::symlink_metadata(socket)?.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a socket", socket.display()),
+        ));
+    }
     let mode = match gid {
         Some(g) => {
             let c = std::ffi::CString::new(socket.as_os_str().as_bytes())
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            // SAFETY: `c` is a valid NUL-terminated path. uid -1 leaves the owner.
-            if unsafe { libc::chown(c.as_ptr(), u32::MAX, g) } != 0 {
+            // SAFETY: `c` is a valid NUL-terminated path. uid -1 leaves the
+            // owner. lchown never follows a symlink.
+            if unsafe { libc::lchown(c.as_ptr(), u32::MAX, g) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             0o660
