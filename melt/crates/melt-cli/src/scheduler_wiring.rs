@@ -6269,6 +6269,10 @@ pub(crate) mod tests {
     /// starved CPU a renewal the operator issued on time reached the token file 9.1 seconds later (feature
     /// `melt-tests-hold-under-host-load`). At 30 seconds the margin is 10.
     const RENEW_TTL_SECS: u64 = 30;
+    /// The lifetime of the one token a run without renewal is given. The replicas must start under it, after a start
+    /// that the slow-start defeat run delays by 8 seconds. At 20 seconds a full melt-cli run pinned to 4 CPUs started
+    /// no replica before it lapsed (feature `melt-tests-hold-under-host-load`).
+    const NO_RENEW_TTL_SECS: u64 = 40;
 
     /// Runs only when `run_enrolled` re-executes this binary with the spec to run: it is the `melt deploy scheduler`
     /// process, with the reconcile timings the other tests use. In an ordinary run it returns at once.
@@ -6425,8 +6429,8 @@ pub(crate) mod tests {
 
     /// Run the scheduler process under a token file, crash one replica 9 seconds after the first token expires, and
     /// say whether a new replica started within `within` of that. With `renew` the token lives [`RENEW_TTL_SECS`] and is
-    /// renewed. Without it the token lives 20, so a start that a loaded host slows by many seconds still finds the
-    /// token valid, and the scheduler ends itself when it lapses.
+    /// renewed. Without it the token lives [`NO_RENEW_TTL_SECS`], so a start that a loaded host slows by many seconds
+    /// still finds the token valid, and the scheduler ends itself when it lapses.
     fn replica_started_after_15s(
         tag: &str,
         renew: bool,
@@ -6467,7 +6471,14 @@ pub(crate) mod tests {
                     },
                 )
             } else {
-                watcher_token::run_enrolled(&operator, principal, Some(20), &to, &argv, announce)
+                watcher_token::run_enrolled(
+                    &operator,
+                    principal,
+                    Some(NO_RENEW_TTL_SECS),
+                    &to,
+                    &argv,
+                    announce,
+                )
             }
         })
     }
@@ -6913,7 +6924,8 @@ pub(crate) mod tests {
         ));
     }
 
-    /// A slow start without renewal: the replicas still come up under the 20-second token, and none starts after it
+    /// A slow start without renewal: the replicas still come up under the [`NO_RENEW_TTL_SECS`] token, and none starts
+    /// after it
     /// lapses.
     #[test]
     fn defeat_run_a_slow_start_without_renew_starts_no_replica_after_its_token_expires() {
