@@ -95,6 +95,11 @@ pub struct Workload {
     /// The spec says `accounts: separate`: the workload runs as its numeric `user`, an account of its own, on every
     /// tier ("Separate accounts" in `docs/design/deploy.md`, `ServiceSpec::own_account`).
     pub own_account: bool,
+    /// `provider: fastenv` with `fastenv.accounts` only: the host UID this workload runs under, one of the
+    /// `fastenv.accounts` entries. Its jobs run under that account's own fastenv server, so their kernel UID is the
+    /// account's. `user` stays the image's user on this provider ("Separate accounts" in
+    /// `docs/design/deploy.md`).
+    pub account: Option<u32>,
     pub network: Network,
     /// With `network: bridge`, the names of the other jobs and services of this spec that this one may reach, and
     /// that may reach it (docs/design/runtime.md, "Bridge network"). Refused on any other network.
@@ -645,6 +650,18 @@ pub struct FastenvConn {
     pub upstream_max_import_bytes: Option<u64>,
 }
 
+/// One `fastenv.accounts` entry: a fastenv server that runs as the workload account `uid` and serves only the
+/// workloads that name it in `account` ("Separate accounts" in `docs/design/deploy.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastenvAccount {
+    pub uid: u32,
+    /// The account's group. A bare `uid` is its own group, as `melt deploy` reads a numeric user.
+    pub gid: u32,
+    /// The account's server: its socket, its deployment and its token source. The section's `registry` and
+    /// import caps are copied into it.
+    pub conn: FastenvConn,
+}
+
 impl FastenvConn {
     /// The byte caps of an upstream import: the spec's, else the defaults.
     pub fn import_caps(&self) -> melt_runtime::ImportCaps {
@@ -815,6 +832,13 @@ pub struct Spec {
     pub provider: Option<String>,
     pub tier: Option<String>,
     pub fastenv: Option<FastenvConn>,
+    /// `fastenv.accounts`: one fastenv server per workload account, under `accounts: separate` with
+    /// `provider: fastenv`. `fastenv` is then `None`, and `melt deploy` runs the native client of each account as
+    /// that account (`crate::native_deploy::accounts`).
+    pub fastenv_accounts: Vec<FastenvAccount>,
+    /// Set only on the spec of one account that [`Spec::for_account`] makes: the account's UID. Its native record,
+    /// file store and scheduler directory live in `<root>/native/accounts/<uid>/`.
+    pub native_account: Option<u32>,
     /// The queue API the scheduler loop reads, when a service sets `scale`.
     pub queue_api: Option<QueueApiConn>,
     /// Export this deploy's spans and usage metrics to a collector. Legacy launcher only.
@@ -832,6 +856,9 @@ pub struct Spec {
     /// the deploy refuses a spec that leaves one to the deploying UID (ccsd ADR 0035, item 14). The default is the
     /// one-account model, for development and staging only.
     pub separate_accounts: bool,
+    /// The text the spec was parsed from. `melt deploy` hands it to each workload account's native client under
+    /// `fastenv.accounts`, which may not read the administrator's spec file.
+    pub source: String,
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
@@ -1334,6 +1361,12 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             ));
         }
     }
+    let account = match f.number("account")? {
+        None => None,
+        Some(n) => Some(
+            u32::try_from(n).map_err(|_| format!("{section}.{name}.account must be a host UID"))?,
+        ),
+    };
     f.done()?;
     if let Some(skip) = &skip_if_exists {
         if !volumes.values().any(|t| under_target(skip, t).is_some()) {
@@ -1344,6 +1377,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     }
     Ok(Workload {
         own_account: false,
+        account,
         name,
         image,
         layout,
@@ -1519,6 +1553,175 @@ fn parse_key_source(
             })
         }
     }
+}
+
+/// The fields of the single-server `fastenv` section that belong to each `fastenv.accounts` entry instead.
+const ONE_SERVER_FIELDS: [&str; 5] = [
+    "socket",
+    "deployment",
+    "token_file",
+    "token_ccsd",
+    "ccsd_socket",
+];
+
+/// The `fastenv` section: one server (`socket`, `deployment`, a token source), or `accounts:`, one server per workload
+/// account. `registry` and the import caps belong to the section and are copied into every account's server.
+fn parse_fastenv_section(v: &Value) -> Result<(Option<FastenvConn>, Vec<FastenvAccount>), String> {
+    let mut ff = Fields::new("fastenv", v)?;
+    let registry = ff.string("registry")?;
+    let upstream_max_blob_bytes = ff.number("upstream_max_blob_bytes")?;
+    let upstream_max_import_bytes = ff.number("upstream_max_import_bytes")?;
+    for (key, v) in [
+        ("upstream_max_blob_bytes", upstream_max_blob_bytes),
+        ("upstream_max_import_bytes", upstream_max_import_bytes),
+    ] {
+        if v == Some(0) {
+            return Err(format!("fastenv: {key} must be more than 0"));
+        }
+    }
+    if let Some(r) = &registry {
+        crate::native_deploy::registry_host(r).map_err(|e| format!("fastenv: registry {e}"))?;
+    }
+    let server = |ff: &mut Fields, what: &str| -> Result<FastenvConn, String> {
+        let c = FastenvConn {
+            socket: PathBuf::from(ff.required("socket")?),
+            token: parse_fastenv_token(ff).map_err(|e| match what {
+                "fastenv" => e,
+                _ => format!("{what}: {}", e.trim_start_matches("fastenv: ")),
+            })?,
+            deployment: ff.required("deployment")?,
+            registry: registry.clone(),
+            upstream_max_blob_bytes,
+            upstream_max_import_bytes,
+        };
+        if !c.socket.is_absolute() {
+            return Err(if what == "fastenv" {
+                "fastenv socket must be an absolute path".into()
+            } else {
+                format!("{what}.socket must be an absolute path")
+            });
+        }
+        Ok(c)
+    };
+    let Some(list) = ff.get("accounts") else {
+        let c = server(&mut ff, "fastenv")?;
+        ff.done()?;
+        return Ok((Some(c), Vec::new()));
+    };
+    let named: Vec<&str> = ONE_SERVER_FIELDS
+        .iter()
+        .copied()
+        .filter(|k| ff.get(k).is_some())
+        .collect();
+    if !named.is_empty() {
+        return Err(format!(
+            "fastenv: {} name one server, and fastenv.accounts names one server per workload account. Put the socket, deployment and token of each server in its fastenv.accounts entry",
+            named.join(", ")
+        ));
+    }
+    ff.done()?;
+    let Value::Array(entries) = list else {
+        return Err("fastenv.accounts must be a list".into());
+    };
+    if entries.is_empty() {
+        return Err("fastenv.accounts must name at least one account".into());
+    }
+    let mut out: Vec<FastenvAccount> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let what = format!("fastenv.accounts[{i}]");
+        let mut ef = Fields::new(&what, e)?;
+        let id = |ef: &mut Fields, key: &'static str| -> Result<Option<u32>, String> {
+            ef.number(key)?
+                .map(|n| u32::try_from(n).map_err(|_| format!("{what}.{key} must be a host id")))
+                .transpose()
+        };
+        let uid = id(&mut ef, "uid")?.ok_or_else(|| format!("{what}.uid is required"))?;
+        let gid = id(&mut ef, "gid")?.unwrap_or(uid);
+        let conn = server(&mut ef, &what)?;
+        ef.done()?;
+        if uid == 0 || gid == 0 {
+            return Err(format!(
+                "{what}: an account of root (0) is refused. Each workload account is an account of its own, never root"
+            ));
+        }
+        for (j, o) in out.iter().enumerate() {
+            let clash = |field: &str, value: String| {
+                Err(format!(
+                    "{what}.{field}: {value} is also fastenv.accounts[{j}].{field}. Each workload account runs a fastenv server of its own, with its own socket and deployment"
+                ))
+            };
+            if o.conn.socket == conn.socket {
+                return clash("socket", conn.socket.display().to_string());
+            }
+            if o.conn.deployment == conn.deployment {
+                return clash("deployment", conn.deployment.clone());
+            }
+            if o.uid == uid {
+                return clash("uid", uid.to_string());
+            }
+        }
+        out.push(FastenvAccount { uid, gid, conn });
+    }
+    Ok((None, out))
+}
+
+/// The spec-level rules of `fastenv.accounts` and `account`, at parse time, so a refused spec changes nothing. The
+/// image user never stands in for a host account: under `accounts: separate` the native provider needs one fastenv
+/// server per workload account, because one server runs every job as its own UID (fastenv RL-6, "Separate accounts"
+/// in `docs/design/deploy.md`).
+fn check_fastenv_accounts(
+    native: bool,
+    separate: bool,
+    accounts: &[FastenvAccount],
+    jobs: &[Workload],
+    services: &[Workload],
+    snapshot: bool,
+) -> Result<(), String> {
+    if native && separate && accounts.is_empty() {
+        return Err("deploy spec: accounts: separate with provider: fastenv needs fastenv.accounts, one fastenv server per workload account, each running as that account. One fastenv server runs every job as its own UID, and a workload's user is a user of its image, not a host account, so the single-server fastenv section is refused".into());
+    }
+    if !accounts.is_empty() && !separate {
+        return Err("deploy spec: fastenv.accounts needs accounts: separate. The one-account model runs one fastenv server, named by fastenv.socket".into());
+    }
+    let workloads = jobs
+        .iter()
+        .map(|w| ("jobs", w))
+        .chain(services.iter().map(|w| ("services", w)));
+    for (section, w) in workloads {
+        let at = format!("{section}.{}", w.name);
+        if separate && w.native.credentials.as_deref() == Some("ccsd-proxy") {
+            return Err(format!(
+                "{at}.credentials: ccsd-proxy is refused under accounts: separate. CCSD's fastenv watcher is enrolled with one fastenv server, and under accounts: separate each workload account runs a server of its own"
+            ));
+        }
+        let Some(uid) = w.account else {
+            continue;
+        };
+        if accounts.is_empty() {
+            return Err(format!(
+                "{at}.account needs fastenv.accounts with accounts: separate and provider: fastenv. On every other spec the workload runs under the one server or launcher of the deploy"
+            ));
+        }
+        if uid == 0 {
+            return Err(format!(
+                "{at}.account is root (0). A workload account is an account of its own, never root"
+            ));
+        }
+        if !accounts.iter().any(|a| a.uid == uid) {
+            return Err(format!(
+                "{at}.account: {uid} is no fastenv.accounts entry's uid. Each workload account runs a fastenv server of its own, named in fastenv.accounts"
+            ));
+        }
+        if w.volumes_of.is_some() {
+            return Err(format!(
+                "{at}.volumes_of: under fastenv.accounts each workload runs under a fastenv server of its own, and one server's volumes are not another's"
+            ));
+        }
+    }
+    if !accounts.is_empty() && snapshot {
+        return Err("snapshot: its tool jobs run under one fastenv server, and fastenv.accounts runs one server per workload account. A snapshot under fastenv.accounts is not built yet, so it is refused".into());
+    }
+    Ok(())
 }
 
 /// The token source of the `fastenv` section: exactly one of `token_file`, a host file, and `token_ccsd`, the CCSD
@@ -1949,36 +2152,9 @@ impl Spec {
         rf.done()?;
         let provider = f.string("provider")?;
         let tier = f.string("tier")?;
-        let fastenv = match f.get("fastenv") {
-            None => None,
-            Some(v) => {
-                let mut ff = Fields::new("fastenv", v)?;
-                let c = FastenvConn {
-                    socket: PathBuf::from(ff.required("socket")?),
-                    token: parse_fastenv_token(&mut ff)?,
-                    deployment: ff.required("deployment")?,
-                    registry: ff.string("registry")?,
-                    upstream_max_blob_bytes: ff.number("upstream_max_blob_bytes")?,
-                    upstream_max_import_bytes: ff.number("upstream_max_import_bytes")?,
-                };
-                for (key, v) in [
-                    ("upstream_max_blob_bytes", c.upstream_max_blob_bytes),
-                    ("upstream_max_import_bytes", c.upstream_max_import_bytes),
-                ] {
-                    if v == Some(0) {
-                        return Err(format!("fastenv: {key} must be more than 0"));
-                    }
-                }
-                ff.done()?;
-                if let Some(r) = &c.registry {
-                    crate::native_deploy::registry_host(r)
-                        .map_err(|e| format!("fastenv: registry {e}"))?;
-                }
-                if !c.socket.is_absolute() {
-                    return Err("fastenv socket must be an absolute path".into());
-                }
-                Some(c)
-            }
+        let (fastenv, fastenv_accounts) = match f.get("fastenv") {
+            None => (None, Vec::new()),
+            Some(v) => parse_fastenv_section(v)?,
         };
         let queue_api = f.get("queue_api").map(parse_queue_api).transpose()?;
         let telemetry = match f.get("telemetry") {
@@ -2004,11 +2180,13 @@ impl Spec {
         }
         let selection = melt_runtime::native::select(provider.as_deref(), tier.as_deref())
             .map_err(|r| format!("deploy spec: {r}"))?;
-        if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none()
+        if matches!(selection, melt_runtime::native::Selection::Native { .. })
+            && fastenv.is_none()
+            && fastenv_accounts.is_empty()
         {
             return Err("deploy spec: provider fastenv needs a fastenv section (socket, token_file or token_ccsd with ccsd_socket, deployment)".into());
         }
-        if provider.is_none() && fastenv.is_some() {
+        if provider.is_none() && (fastenv.is_some() || !fastenv_accounts.is_empty()) {
             return Err("deploy spec: a fastenv section needs provider: fastenv".into());
         }
         if !root.is_absolute() || !cgroup.is_absolute() {
@@ -2057,6 +2235,14 @@ impl Spec {
         for w in jobs.iter_mut().chain(services.iter_mut()) {
             w.own_account = separate_accounts;
         }
+        check_fastenv_accounts(
+            provider.is_some(),
+            separate_accounts,
+            &fastenv_accounts,
+            &jobs,
+            &services,
+            snapshot.is_some(),
+        )?;
         let pg_rotation = match f.get("pg_rotation") {
             None => Vec::new(),
             Some(v) => pg_rotation::parse_list(v)?,
@@ -2272,17 +2458,52 @@ impl Spec {
             provider,
             tier,
             fastenv,
+            fastenv_accounts,
+            native_account: None,
             queue_api,
             telemetry,
             snapshot,
             pg_rotation,
             telemetry_readers,
             separate_accounts,
+            source: text.to_string(),
         };
         spec.order()?;
         spec.check_snapshot()?;
         spec.check_registry()?;
         Ok(spec)
+    }
+
+    /// The spec one account's native client runs: the account's own server as `fastenv`, only the workloads that
+    /// name the account, and no broker, because brokers are the administrator's and stay outside fastenv. Each
+    /// workload of the account keeps only the `after` names of its own account: the order across accounts is the
+    /// administrator's, which runs one account's client at a time in the run order. `None` for a UID that is no
+    /// `fastenv.accounts` entry's.
+    pub fn for_account(&self, uid: u32) -> Option<Spec> {
+        let a = self.fastenv_accounts.iter().find(|a| a.uid == uid)?;
+        let mine = |w: &&Workload| w.account == Some(uid);
+        let keep =
+            |list: &[Workload]| -> Vec<Workload> { list.iter().filter(mine).cloned().collect() };
+        let mut jobs = keep(&self.jobs);
+        let mut services = keep(&self.services);
+        let names: BTreeSet<String> = jobs
+            .iter()
+            .chain(&services)
+            .map(|w| w.name.clone())
+            .collect();
+        for w in jobs.iter_mut().chain(services.iter_mut()) {
+            w.after.retain(|n| names.contains(n));
+        }
+        Some(Spec {
+            jobs,
+            services,
+            fastenv: Some(a.conn.clone()),
+            fastenv_accounts: Vec::new(),
+            native_account: Some(uid),
+            pg_rotation: Vec::new(),
+            telemetry_readers: Vec::new(),
+            ..self.clone()
+        })
     }
 
     /// Every broker `melt deploy` starts and keeps: each `pg_rotation:` entry's, then each `telemetry_readers:`
@@ -3927,6 +4148,11 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
             return Ok((0, String::new()));
         }
     }
+    if args.first().map(String::as_str) == Some(crate::native_deploy::accounts::CHILD) {
+        // The native client of one workload account under `fastenv.accounts`, started by `melt deploy` as that
+        // account. It reads the spec on its standard input.
+        return crate::native_deploy::accounts::child(&args[1..]);
+    }
     pg_session::remember_spec_file(args.get(1).or(args.first()));
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
@@ -3945,6 +4171,9 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     };
     let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let spec = Spec::parse(&text)?;
+    if let Some(r) = crate::native_deploy::accounts::not_built(&spec, sub) {
+        return Ok((r.code, join(r.lines)));
+    }
     match sub {
         "plan" => {
             let r = plan::plan(&spec)?;

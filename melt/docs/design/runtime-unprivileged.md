@@ -105,6 +105,8 @@ The entry binary uses the same path. The launcher runs the rewritten entry direc
 
 The service runs as the invoking user. An image's `User` and a spec's `user` do not change that, and neither is refused, so neither needs `weak_isolation_ok`. This follows the owner decision: the tier never assumes root, and a non-root image user is the normal case. A private network still needs `weak_isolation_ok`. A writable root is still refused.
 
+On the native provider (`provider: fastenv`) `user` is also a user of the image, mapped inside the job, and the job's host UID is its fastenv server's. A user of the image is never a host account. Under `accounts: separate` the native provider takes the host account from `account:` and runs one fastenv server per account ("Separate accounts on the fastenv provider" in `docs/design/deploy.md`). A spec that would let the image user stand in for an account is refused at parse time.
+
 ### testpg
 
 `plain::image` uses the same `retarget::tree` on the flattened image, once per digest. `initdb` and `postgres` are started directly. `initdb` starts `postgres` through the host's `sh`, and `postgres` then gets the image's loader and libraries from its own headers. The hand-written `postgres` script and `postgres.real` are gone. The rewritten image is unpacked to `rootfs/<digest>.exec`, so a `rootfs/<digest>` that an older build made and still uses is left alone. For a uid with no passwd entry, the image's `libnss_wrapper.so` is preloaded by name (`LD_PRELOAD=libnss_wrapper.so`). An image program finds it in the image through its `DT_RPATH`. The host's `sh` that `initdb` starts looks the name up among host libraries, so it loads the host's own copy or none, never the image's.

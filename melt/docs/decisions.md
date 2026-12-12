@@ -4,6 +4,18 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-12: separate accounts on the fastenv provider run one fastenv server per workload account
+
+Status: engineering choice from canon, for feature `melt-fastenv-separate-accounts`. It changes no direction: fastenv's UID model, its socket grant and RL-6 stay as they are. The rules are in [design/deploy.md](design/deploy.md), "Separate accounts on the fastenv provider".
+Choice:
+- Each workload account runs a `fastenv serve` of its own, as that account, named in `fastenv.accounts`. Each native job and service names `account: <uid>`. `user` stays a user of the image.
+- `melt deploy`, `plan`, `status`, `stop` and `scheduler` run as CCSD's administrator and start the native client of each account as that account (`melt deploy account-child`, through `melt_runtime::as_account`), so a controller's UID always equals its server's.
+- Each account's record lives in `<root>/native/accounts/<uid>/`. A one-account spec keeps its path.
+- A spec with `accounts: separate`, `provider: fastenv` and the single-server section is refused at parse time, so the image user never stands in for an account. `credentials: ccsd-proxy` under `accounts: separate` is refused by name until CCSD's fastenv watcher spans several servers.
+Alternatives: one server that maps many UIDs (refused: the grant tier maps one id, RL-6 at `crates/fastenv/docs/prd.md`, and the socket grant refuses every host-account key, `crates/fastenv/docs/service-seam.md`); reusing `user` as the host account (refused: on the native provider it already names the image's user, and the native reference example relies on it); a forked child that runs the client without exec (refused: forking a process that may hold other threads' locks is not safe for arbitrary code, and a fresh exec starts the account's client with nothing of the administrator's memory).
+Reason: several servers, each under its own account, give each job its own kernel UID with no change to fastenv. CCSD and the brokers already tell workloads apart by that UID.
+Not proven: the CI host has one account (25 November 2026), so CI takes the accounts as UIDs of one process. The hand run with real accounts and real `fastenv serve` per account has not run (`ci/not-run-in-ci.tsv`). The owner's no-second-UID words (`crates/fastenv/docs/prd.md`) are read as being about the development and CI host. Real accounts appear only on a disposable host and on a deploy host, as the separate-accounts decision of 8 December 2026 already has them.
+
 ## 2026-12-03: carbonext staging and development hosts run on one account, with the full risk accepted
 
 Status: owner decisions of 1 and 3 December 2026, for feature `ccsd-hand-bound-db-session-renewal`. The rules and the limits are in [design/deploy.md](design/deploy.md), "Operator order for a new host", "The one-account model".
