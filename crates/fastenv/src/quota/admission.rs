@@ -852,6 +852,41 @@ impl Ledger {
         self.release_holder(holder)
     }
 
+    /// Lower one holder's charge to `to`, for a holder whose need has shrunk:
+    /// a closed log spool keeps only the bytes it still holds. Every dimension
+    /// of `to` must be at most the current charge, so a shrink can never take
+    /// capacity and is never refused by a budget. A raise is refused as
+    /// `shrink-raises` and changes nothing. Returns false if nothing is
+    /// reserved for `holder`. If the lower charge cannot be made durable the
+    /// old charge stays: capacity is never freed on an outcome that is not
+    /// stored.
+    pub fn shrink(&self, holder: &str, to: Resources) -> Result<bool, AdmissionError> {
+        let mut g = self.lock();
+        let Some(r) = g.reservations.get(holder) else {
+            return Ok(false);
+        };
+        if let Some(d) = to.exceeds(&r.amount) {
+            return Err(invalid(
+                "reservation",
+                &format!(
+                    "shrink-raises: {} {} is above the charged {}",
+                    d.name(),
+                    to.get(d),
+                    r.amount.get(d)
+                ),
+            ));
+        }
+        if to == r.amount {
+            return Ok(true);
+        }
+        let mut next = g.clone();
+        if let Some(r) = next.reservations.get_mut(holder) {
+            r.amount = to;
+        }
+        self.commit(&mut g, next)?;
+        Ok(true)
+    }
+
     fn release_holder(&self, holder: &str) -> Result<bool, AdmissionError> {
         let mut g = self.lock();
         if !g.reservations.contains_key(holder) {
@@ -1020,5 +1055,101 @@ impl Ledger {
             return Err(AdmissionError::UnsupportedDiskGuarantee);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn res(log_bytes: u64, records: u64) -> Resources {
+        Resources {
+            log_bytes,
+            records,
+            ..Resources::default()
+        }
+    }
+
+    fn all(v: u64) -> Resources {
+        Dim::ALL
+            .into_iter()
+            .fold(Resources::default(), |r, d| r.with(d, v))
+    }
+
+    fn log(holder: &str, amount: Resources) -> ReserveRequest {
+        ReserveRequest {
+            holder: holder.to_owned(),
+            node: "grant".to_owned(),
+            kind: Kind::Log,
+            class: Class::Work,
+            amount,
+        }
+    }
+
+    #[test]
+    fn shrink_lowers_a_charge_and_never_refuses() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let config = DomainConfig {
+            capacity: all(1 << 20),
+            control_plane: all(1 << 10),
+            headroom: all(1 << 10),
+        };
+        let l = Ledger::open(tmp.path(), config).expect("open the ledger");
+        // The grant holds exactly two spools of 1000 bytes.
+        l.add_grant(DOMAIN, "grant", all(1 << 12).with(Dim::LogBytes, 2000))
+            .expect("the grant");
+        l.reserve(log("log:a", res(1000, 1))).expect("a");
+        l.reserve(log("log:b", res(1000, 1))).expect("b");
+        let full = l.reserve(log("log:c", res(1000, 1))).expect_err("full");
+        assert!(
+            matches!(
+                full,
+                AdmissionError::Exhausted {
+                    dim: Dim::LogBytes,
+                    ..
+                }
+            ),
+            "{full:?}"
+        );
+
+        // With the budget exhausted, a shrink still succeeds: it takes nothing.
+        assert!(l.shrink("log:a", res(40, 1)).expect("lowered"));
+        assert_eq!(l.reservation("log:a").unwrap().amount, res(40, 1));
+        assert_eq!(l.usage("grant").unwrap().log_bytes, 1040);
+        // The capacity it gave back admits new work.
+        l.reserve(log("log:c", res(900, 1)))
+            .expect("the freed room fits");
+
+        // A raise in any dimension is refused by name and changes nothing,
+        // and it is never a budget refusal even with the budget full.
+        let raise = l.shrink("log:a", res(41, 1)).expect_err("a raise");
+        assert!(
+            matches!(&raise, AdmissionError::Invalid { reason, .. } if reason.starts_with("shrink-raises")),
+            "{raise:?}"
+        );
+        let raise = l
+            .shrink("log:a", res(10, 2))
+            .expect_err("a raise in records");
+        assert!(
+            !matches!(raise, AdmissionError::Exhausted { .. }),
+            "{raise:?}"
+        );
+        assert_eq!(l.reservation("log:a").unwrap().amount, res(40, 1));
+
+        // The same charge is a no-op; an unknown holder is reported, not refused.
+        assert!(l.shrink("log:a", res(40, 1)).expect("same"));
+        assert!(!l.shrink("log:nobody", res(0, 0)).expect("unknown"));
+
+        // The lower charge is durable: a reopen sees it.
+        drop(l);
+        let l = Ledger::open(tmp.path(), config).expect("reopen");
+        assert_eq!(l.reservation("log:a").unwrap().amount, res(40, 1));
+        assert!(l.audit().is_empty(), "{:?}", l.audit());
+
+        // A shrink whose lower charge cannot be stored keeps the old charge.
+        l.set_write_failure(true);
+        assert!(l.shrink("log:a", res(0, 1)).is_err());
+        l.set_write_failure(false);
+        assert_eq!(l.reservation("log:a").unwrap().amount, res(40, 1));
     }
 }

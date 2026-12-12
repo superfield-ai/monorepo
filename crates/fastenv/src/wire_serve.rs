@@ -294,6 +294,11 @@ pub struct CaptureConfig {
     /// The most redacted bytes one job's public stream retains. Default: `max_raw_bytes`.
     #[serde(default)]
     pub max_public_bytes: Option<u64>,
+    /// How long an ended job's closed capture stays readable before retention releases it. Default: 7 days
+    /// (`log_pipeline::DEFAULT_ENDED_RETENTION_SECS`). A new job's capture that would not fit releases the oldest
+    /// closed captures sooner.
+    #[serde(default)]
+    pub ended_retention_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -367,6 +372,9 @@ impl OperatorConfig {
             }
             if c.max_raw_bytes == 0 || c.max_public_bytes == Some(0) {
                 return refuse("operator config: capture needs max_raw_bytes above zero");
+            }
+            if c.ended_retention_secs == Some(0) {
+                return refuse("operator config: capture.ended_retention_secs must be above zero");
             }
         }
         if let Some(i) = &self.images {
@@ -693,6 +701,9 @@ fn capture_for(
     settings.max_public_bytes = cap
         .max_public_bytes
         .unwrap_or_else(|| cap.max_raw_bytes.saturating_add(settings.max_segment_bytes));
+    if let Some(secs) = cap.ended_retention_secs {
+        settings.ended_retention_secs = secs;
+    }
     Ok(crate::wire_server::LogCapture {
         settings,
         monitoring: crate::log_pipeline::Monitoring::Declared,
@@ -1076,8 +1087,19 @@ mod tests {
         assert_eq!(c.settings.max_raw_bytes, 4096);
         assert_eq!(c.settings.max_public_bytes, 4096 + 64 * 1024);
         assert_eq!(c.spool_dir, Some("/spool".into()));
+        assert_eq!(
+            c.settings.ended_retention_secs,
+            crate::log_pipeline::DEFAULT_ENDED_RETENTION_SECS
+        );
+        let kept = OperatorConfig::parse(
+            r#"{"state_dir":"/s","capture":{"max_raw_bytes":4096,"ended_retention_secs":3600}}"#,
+        )
+        .unwrap();
+        let c = server_config(&kept, "boot", &p).unwrap().capture.unwrap();
+        assert_eq!(c.settings.ended_retention_secs, 3600);
         for bad in [
             r#"{"state_dir":"/s","capture":{"max_raw_bytes":0}}"#,
+            r#"{"state_dir":"/s","capture":{"max_raw_bytes":1,"ended_retention_secs":0}}"#,
             r#"{"state_dir":"/s","capture":{"spool_dir":"rel","max_raw_bytes":1}}"#,
             r#"{"state_dir":"/s","capture":{}}"#,
             r#"{"state_dir":"/s","capture":{"max_raw_bytes":1,"max_bytes":2}}"#,

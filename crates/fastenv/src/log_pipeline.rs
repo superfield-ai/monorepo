@@ -56,6 +56,10 @@
 //     any work-class capacity is taken, and capture never draws on it. Closing
 //     a capture, recording its gaps and releasing it take no work budget, so
 //     termination stays possible with the work budget exhausted.
+//   - A closed capture is charged only the bytes its spool still retains, at
+//     close and again at every open. Closed captures are released after
+//     `ended_retention_secs`, and the oldest go first when a new capture would
+//     not fit. An open capture is never shrunk or released for room.
 //
 // Not implemented here, and not claimed: the signed source-registration policy
 // (ADR 0006) is an operator-configured enrollment value here, not a signature;
@@ -163,6 +167,8 @@ pub const MAX_BATCH_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MONITOR_LAG_MS: u64 = 30_000;
 /// Headroom one capture reserves for its own gap and terminal records.
 pub const CLEANUP_RECORD_BYTES: u64 = 4096;
+/// How long a closed capture of an ended job is kept by default: 7 days.
+pub const DEFAULT_ENDED_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 const STATE_VERSION: u32 = 1;
 const SCAN_DOMAIN: &str = "fastenv-log-scan-1";
 
@@ -220,6 +226,10 @@ pub struct Settings {
     /// registration is CCSD's and is not implemented here; this is the
     /// operator-configured stand-in, and it is named as such.
     pub monitor_authorization: String,
+    /// How long a closed capture of an ended job is kept for its logs stream
+    /// before a retention pass releases it. A new capture that would not fit
+    /// the budget releases the oldest closed captures sooner.
+    pub ended_retention_secs: u64,
 }
 
 impl Settings {
@@ -235,6 +245,7 @@ impl Settings {
             monitor_lag_ms: DEFAULT_MONITOR_LAG_MS,
             policy_epoch: NonZeroU64::new(1).unwrap(),
             monitor_authorization: String::new(),
+            ended_retention_secs: DEFAULT_ENDED_RETENTION_SECS,
         }
     }
 }
@@ -695,6 +706,11 @@ struct IncState {
     /// Every reason this incarnation's coverage is not complete.
     incomplete: Vec<String>,
     released: bool,
+    /// When the capture closed, on the pipeline's clock. Zero for a capture
+    /// that is open, or that a state written before this field closed: the
+    /// next open stamps that one with its own time.
+    #[serde(default)]
+    closed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1143,6 +1159,11 @@ pub enum Defeat {
     AckBeforeIncidentsDurable,
     /// Publish up to the capture frontier instead of the acknowledged cursor.
     PublishBeforeAck,
+    /// Keep a closed capture's whole spool bound charged until it is removed,
+    /// the way the pipeline did before a capture gave its unused bound back:
+    /// no shrink at close or at a restart, and no capture released to make
+    /// room for a new one.
+    ClosedCaptureKeepsItsBound,
 }
 
 // ---- the pipeline ------------------------------------------------------------
@@ -1234,6 +1255,7 @@ impl Pipeline {
             },
         };
         state.capture_generation += 1;
+        let now = clock.now_ms();
         let mut restored = Restored {
             capture_generation: state.capture_generation,
             ..Restored::default()
@@ -1361,6 +1383,9 @@ impl Pipeline {
                 restored.gaps.push((inc.clone(), g));
                 restored.lost_capture.push(inc.clone());
             }
+            if st.closed_ms == 0 {
+                st.closed_ms = now;
+            }
             let _ = gen;
         }
         store.write(&state).map_err(from_store)?;
@@ -1378,6 +1403,14 @@ impl Pipeline {
             #[cfg(debug_assertions)]
             defeat: Mutex::new(Defeat::None),
         };
+        // Every capture left is closed now. Its charge drops to the bytes its
+        // spool still holds on disk, so a restart never carries a whole spool
+        // bound for a job that has ended.
+        for (inc, st) in &p.lock().incarnations {
+            if !st.released {
+                p.settle_charge(inc, st);
+            }
+        }
         Ok((p, restored))
     }
 
@@ -1476,8 +1509,10 @@ impl Pipeline {
                 return Err(PipelineError::AlreadyCapturing { incarnation: id });
             }
         }
-        self.ledger
-            .reserve(ReserveRequest {
+        self.retain_locked(&mut g)?;
+        self.reserve_reclaiming(
+            &mut g,
+            ReserveRequest {
                 holder: cleanup_holder(&id),
                 node: self.settings.node.clone(),
                 kind: Kind::Log,
@@ -1487,22 +1522,26 @@ impl Pipeline {
                     log_bytes: CLEANUP_RECORD_BYTES,
                     ..Resources::default()
                 },
-            })
-            .map_err(PipelineError::CleanupHeadroom)?;
-        let work = self.ledger.reserve(ReserveRequest {
-            holder: work_holder(&id),
-            node: self.settings.node.clone(),
-            kind: Kind::Log,
-            class: Class::Work,
-            amount: Resources {
-                records: 1,
-                log_bytes: self
-                    .settings
-                    .max_raw_bytes
-                    .saturating_add(self.settings.max_public_bytes),
-                ..Resources::default()
             },
-        });
+        )
+        .map_err(PipelineError::CleanupHeadroom)?;
+        let work = self.reserve_reclaiming(
+            &mut g,
+            ReserveRequest {
+                holder: work_holder(&id),
+                node: self.settings.node.clone(),
+                kind: Kind::Log,
+                class: Class::Work,
+                amount: Resources {
+                    records: 1,
+                    log_bytes: self
+                        .settings
+                        .max_raw_bytes
+                        .saturating_add(self.settings.max_public_bytes),
+                    ..Resources::default()
+                },
+            },
+        );
         if let Err(e) = work {
             let _ = self.ledger.release_uncgrouped(&cleanup_holder(&id));
             return Err(PipelineError::Budget(e));
@@ -1557,6 +1596,7 @@ impl Pipeline {
             scanned_bytes: 0,
             incomplete: Vec::new(),
             released: false,
+            closed_ms: 0,
         };
         let mut next = g.clone();
         next.incarnations.insert(id.clone(), st);
@@ -1852,12 +1892,113 @@ impl Pipeline {
         if g.incarnations[&id].closed {
             return Ok(());
         }
+        let now = self.clock.now_ms();
         let mut next = g.clone();
-        next.incarnations
-            .get_mut(&id)
-            .expect("checked above")
-            .closed = true;
-        self.commit(&mut g, next)
+        let st = next.incarnations.get_mut(&id).expect("checked above");
+        st.closed = true;
+        st.closed_ms = now;
+        self.commit(&mut g, next)?;
+        // No more bytes can arrive, so the unused rest of the spool bound goes
+        // back to the budget now, not when the job is removed. A job that is
+        // never removed would otherwise hold its whole bound for ever.
+        self.settle_charge(&id, &g.incarnations[&id]);
+        Ok(())
+    }
+
+    /// Lower a closed capture's work charge to the raw and public bytes its
+    /// spool still holds. Only ever lowers it: a closed capture takes no new
+    /// budget. A failed shrink keeps the higher charge, which frees nothing on
+    /// an outcome that is not stored.
+    fn settle_charge(&self, id: &str, st: &IncState) {
+        if !st.closed || st.released || self.defeat() == Defeat::ClosedCaptureKeepsItsBound {
+            return;
+        }
+        let held = st
+            .retained_raw_bytes()
+            .saturating_add(st.retained_public_bytes());
+        let Some(r) = self.ledger.reservation(&work_holder(id)) else {
+            return;
+        };
+        if held < r.amount.log_bytes {
+            let _ = self.ledger.shrink(
+                &work_holder(id),
+                Resources {
+                    log_bytes: held,
+                    ..r.amount
+                },
+            );
+        }
+    }
+
+    /// Release every closed capture that closed `ended_retention_secs` ago or
+    /// earlier. A capture still open is never touched. Returns the captures it
+    /// released. `open_capture` runs it before it charges a new spool.
+    pub fn retain(&self) -> Result<Vec<IncarnationId>, PipelineError> {
+        let mut g = self.lock();
+        self.retain_locked(&mut g)
+    }
+
+    fn retain_locked(
+        &self,
+        g: &mut std::sync::MutexGuard<'_, State>,
+    ) -> Result<Vec<IncarnationId>, PipelineError> {
+        let now = self.clock.now_ms();
+        let keep_ms = self.settings.ended_retention_secs.saturating_mul(1000);
+        let expired: Vec<String> = g
+            .incarnations
+            .iter()
+            .filter(|(_, st)| {
+                st.closed && !st.released && now.saturating_sub(st.closed_ms) >= keep_ms
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in expired {
+            self.release_locked(g, &id)?;
+            if let Ok(i) = IncarnationId::parse(&id) {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The closed capture that closed first, the one budget pressure releases
+    /// next. Ties go to the lower id, so the choice is deterministic.
+    fn oldest_closed(&self, g: &State) -> Option<String> {
+        g.incarnations
+            .iter()
+            .filter(|(_, st)| st.closed && !st.released)
+            .min_by_key(|(id, st)| (st.closed_ms, (*id).clone()))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Reserve, and when the budget or the cleanup headroom is full, release
+    /// the oldest closed capture and try again, until the reservation fits or
+    /// no closed capture is left. A live capture is never released for room.
+    fn reserve_reclaiming(
+        &self,
+        g: &mut std::sync::MutexGuard<'_, State>,
+        req: ReserveRequest,
+    ) -> Result<(), AdmissionError> {
+        loop {
+            let e = match self.ledger.reserve(req.clone()) {
+                Ok(_) => return Ok(()),
+                Err(e) => e,
+            };
+            let pressure = matches!(
+                e,
+                AdmissionError::Exhausted { .. } | AdmissionError::HeadroomExhausted { .. }
+            );
+            if !pressure || self.defeat() == Defeat::ClosedCaptureKeepsItsBound {
+                return Err(e);
+            }
+            let Some(oldest) = self.oldest_closed(g) else {
+                return Err(e);
+            };
+            if self.release_locked(g, &oldest).is_err() {
+                return Err(e);
+            }
+        }
     }
 
     /// Give the spool back: both reservations released, every file removed.
@@ -1868,18 +2009,30 @@ impl Pipeline {
         if !g.incarnations.contains_key(&id) {
             return Err(PipelineError::UnknownIncarnation { incarnation: id });
         }
-        let mut next = g.clone();
-        let st = next.incarnations.get_mut(&id).expect("checked above");
+        self.release_locked(&mut g, &id)
+    }
+
+    fn release_locked(
+        &self,
+        g: &mut std::sync::MutexGuard<'_, State>,
+        id: &str,
+    ) -> Result<(), PipelineError> {
+        let now = self.clock.now_ms();
+        let mut next = (**g).clone();
+        let st = next.incarnations.get_mut(id).expect("the caller checked");
         st.released = true;
         st.closed = true;
-        self.commit(&mut g, next)?;
-        let _ = fs::remove_dir_all(self.raw_dir(&id));
-        let _ = fs::remove_dir_all(self.public_dir(&id));
+        if st.closed_ms == 0 {
+            st.closed_ms = now;
+        }
+        self.commit(g, next)?;
+        let _ = fs::remove_dir_all(self.raw_dir(id));
+        let _ = fs::remove_dir_all(self.public_dir(id));
         self.ledger
-            .release_uncgrouped(&work_holder(&id))
+            .release_uncgrouped(&work_holder(id))
             .map_err(PipelineError::Budget)?;
         self.ledger
-            .release_uncgrouped(&cleanup_holder(&id))
+            .release_uncgrouped(&cleanup_holder(id))
             .map_err(PipelineError::CleanupHeadroom)?;
         Ok(())
     }
@@ -2642,6 +2795,9 @@ impl Pipeline {
         self.commit(&mut g, next)?;
         let pruned = self.prune_locked(&mut g, &id)?;
         let _ = pruned;
+        // Publication after the close moves bytes from raw to public and
+        // prunes raw. Settle again, so the charge follows what is retained.
+        self.settle_charge(&id, &g.incarnations[&id]);
         Ok(Published {
             from_raw,
             through_raw,
@@ -4543,5 +4699,241 @@ mod tests {
             "and the source reports a complete scan with no incident"
         );
         assert!(p.coverage(&id).complete, "{:?}", p.coverage(&id));
+    }
+
+    // ---- the budget an ended job gives back -----------------------------------
+
+    /// The grant the tight fixtures charge capture to.
+    const TIGHT: &str = "grant-tight";
+    /// One spool bound under `settings()`: raw plus public.
+    const SPOOL: u64 = 1024 + 4096;
+
+    /// A ledger whose `TIGHT` grant holds exactly `spools` spool bounds, and a
+    /// headroom that holds far more cleanup records than that, so the work
+    /// budget is the one that runs out.
+    fn tight(spools: u64) -> (Fx, Settings) {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let dir = tmp.path().to_path_buf();
+        let mut headroom = small();
+        headroom.log_bytes = 1 << 20;
+        let config = DomainConfig {
+            capacity: capacity(),
+            control_plane: small(),
+            headroom,
+        };
+        let l = Ledger::open(&dir.join("admission"), config).expect("open the ledger");
+        let budget = config.work_budget().expect("a budget");
+        l.add_grant(DOMAIN, NODE, budget).expect("the grant");
+        let mut limits = budget;
+        limits.log_bytes = spools * SPOOL;
+        l.add_grant(NODE, TIGHT, limits).expect("the tight grant");
+        let mut s = settings();
+        s.node = TIGHT.to_owned();
+        (
+            Fx {
+                _tmp: tmp,
+                dir,
+                clock: Manual::new(),
+                ledger: Arc::new(l),
+            },
+            s,
+        )
+    }
+
+    fn charge(f: &Fx, id: &IncarnationId) -> u64 {
+        f.ledger
+            .reservation(&work_holder(&id.to_string()))
+            .map(|r| r.amount.log_bytes)
+            .unwrap_or(0)
+    }
+
+    fn retained(p: &Pipeline, id: &IncarnationId) -> u64 {
+        let g = p.lock();
+        let st = &g.incarnations[&id.to_string()];
+        st.retained_raw_bytes() + st.retained_public_bytes()
+    }
+
+    /// Bytes the capture's raw and public files hold on disk.
+    fn on_disk(p: &Pipeline, id: &IncarnationId) -> u64 {
+        let mut n = 0;
+        for d in [p.raw_dir(&id.to_string()), p.public_dir(&id.to_string())] {
+            for e in fs::read_dir(d).expect("the capture's dir") {
+                n += e.expect("an entry").metadata().expect("its size").len();
+            }
+        }
+        n
+    }
+
+    /// Open, write to and close `n` captures in turn. Returns each one's
+    /// charge and retained bytes right after its close, or the first refusal.
+    fn open_write_close(f: &Fx, p: &Pipeline, n: u64) -> Result<Vec<(u64, u64)>, PipelineError> {
+        let mut out = Vec::new();
+        for i in 1..=n {
+            let id = inc(i);
+            p.open_capture(&id, Monitoring::Declared)?;
+            p.append(&id, format!("job {i} printed this line\n").as_bytes())?;
+            p.close_capture(&id)?;
+            out.push((charge(f, &id), retained(p, &id)));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn closed_captures_never_exhaust_the_log_budget() {
+        let (f, s) = tight(4);
+        let (p, _) = f.open_with(s);
+        let seen = open_write_close(&f, &p, 20).expect("the 20th open_capture succeeds");
+        assert_eq!(seen.len(), 20);
+        for (i, (charged, held)) in seen.iter().enumerate() {
+            assert!(*held > 0, "capture {} kept its line", i + 1);
+            assert_eq!(
+                charged,
+                held,
+                "capture {} is charged its retained bytes after close",
+                i + 1
+            );
+        }
+        // Nothing was released to make room: the shrink at close alone kept
+        // the budget open, and every ended job's output is still readable.
+        assert_eq!(p.captures().len(), 20);
+        let total: u64 = seen.iter().map(|(_, h)| h).sum();
+        assert_eq!(f.ledger.usage(TIGHT).unwrap().log_bytes, total);
+        // An ended job's output stays readable after its charge shrank.
+        while p.publish(&inc(1)).expect("publish").public_bytes > 0 {}
+        assert!(public_text(&p, &inc(1)).contains("job 1 printed this line"));
+        assert!(f.ledger.audit().is_empty(), "{:?}", f.ledger.audit());
+    }
+
+    #[test]
+    fn defeat_run_a_closed_capture_that_keeps_its_bound_exhausts_the_log_budget() {
+        let (f, s) = tight(4);
+        let (p, _) = f.open_with(s);
+        p.set_defeat(Defeat::ClosedCaptureKeepsItsBound);
+        let e = open_write_close(&f, &p, 20)
+            .expect_err("with the bound kept after close, the budget runs out");
+        assert!(
+            matches!(
+                e,
+                PipelineError::Budget(AdmissionError::Exhausted {
+                    dim: crate::quota::admission::Dim::LogBytes,
+                    ..
+                })
+            ),
+            "{e:?}"
+        );
+        // Four ended jobs hold the whole budget, the staging failure exactly.
+        assert_eq!(f.ledger.usage(TIGHT).unwrap().log_bytes, 4 * SPOOL);
+    }
+
+    #[test]
+    fn a_restart_charges_closed_captures_by_their_retained_bytes() {
+        let (f, s) = tight(8);
+        let ids: Vec<IncarnationId> = (1..=4).map(inc).collect();
+        {
+            // The previous daemon kept every bound, as the pipeline did before
+            // this fix, and died with the fourth capture still open.
+            let (p, _) = f.open_with(s.clone());
+            p.set_defeat(Defeat::ClosedCaptureKeepsItsBound);
+            for (n, id) in ids.iter().enumerate() {
+                p.open_capture(id, Monitoring::Declared).expect("open");
+                let line = format!("{}\n", "x".repeat(100 * (n + 1)));
+                p.append(id, line.as_bytes()).expect("append");
+            }
+            p.publish(&ids[0]).expect("publish");
+            for id in &ids[..3] {
+                p.close_capture(id).expect("close");
+            }
+            for id in &ids {
+                assert_eq!(charge(&f, id), SPOOL, "the old charge is the whole bound");
+            }
+        }
+        let (p, restored) = f.open_with(s);
+        assert_eq!(restored.lost_capture, vec![ids[3].to_string()]);
+        let mut sum = 0;
+        for id in &ids {
+            let held = retained(&p, id);
+            assert_eq!(held, on_disk(&p, id), "the record matches the files");
+            assert_eq!(charge(&f, id), held, "{id} is charged what it retains");
+            sum += held;
+        }
+        assert!(retained(&p, &ids[0]) > 0 && sum < SPOOL);
+        assert_eq!(f.ledger.usage(TIGHT).unwrap().log_bytes, sum);
+        let cleanup = f.ledger.cleanup_usage();
+        assert_eq!(cleanup.records, 4);
+        assert_eq!(cleanup.log_bytes, 4 * CLEANUP_RECORD_BYTES);
+        // The holders a restart reconciles against still name every capture.
+        assert_eq!(p.holders().len(), 8);
+    }
+
+    #[test]
+    fn retention_reclaims_the_oldest_ended_capture_for_a_new_one() {
+        let (f, mut s) = tight(3);
+        s.ended_retention_secs = 3600;
+        let (p, _) = f.open_with(s);
+        let full_line = format!("{}\n", "y".repeat(1023));
+
+        // A live capture holds one whole bound and is never closed here.
+        let live = inc(100);
+        p.open_capture(&live, Monitoring::Declared)
+            .expect("the live capture");
+        p.append(&live, b"still running\n").expect("append");
+
+        // Five ended jobs each keep a full 1024-byte raw spool. With the live
+        // bound that leaves exactly one more bound of room, so the sixth fits.
+        for i in 1..=6 {
+            let id = inc(i);
+            p.open_capture(&id, Monitoring::Declared).expect("fits");
+            p.append(&id, full_line.as_bytes()).expect("append");
+            p.close_capture(&id).expect("close");
+            assert_eq!(charge(&f, &id), 1024);
+            f.clock.advance(1_000);
+        }
+        assert_eq!(p.captures().len(), 7);
+        let c1_raw = p.raw_dir(&inc(1).to_string());
+        assert!(c1_raw.exists());
+
+        // The seventh does not fit beside them: the oldest ended capture goes.
+        let c7 = inc(7);
+        p.open_capture(&c7, Monitoring::Declared)
+            .expect("room is made by releasing the oldest ended capture");
+        assert!(p.capture(&inc(1)).is_none(), "the oldest is released");
+        assert!(!c1_raw.exists(), "its raw dir is deleted");
+        assert!(
+            !p.public_dir(&inc(1).to_string()).exists(),
+            "and its public dir"
+        );
+        assert_eq!(charge(&f, &inc(1)), 0);
+        for i in 2..=6 {
+            assert!(p.capture(&inc(i)).is_some(), "capture {i} is kept");
+        }
+        // The live capture is never shrunk or reclaimed for room.
+        assert!(p.capture(&live).is_some_and(|c| !c.closed));
+        assert_eq!(charge(&f, &live), SPOOL);
+        p.append(&c7, b"seventh\n").expect("append");
+        p.close_capture(&c7).expect("close");
+
+        // Age: captures 2 to 4 closed an hour ago or more, 5 to 7 did not.
+        let closed_at = |i: u64| p.lock().incarnations[&inc(i).to_string()].closed_ms;
+        let now = f.clock.now_ms();
+        f.clock.advance(closed_at(4) + 3_600_000 - now);
+        let released = p.retain().expect("a retention pass");
+        assert_eq!(released, vec![inc(2), inc(3), inc(4)]);
+        for i in 2..=4 {
+            assert!(p.capture(&inc(i)).is_none(), "capture {i} aged out");
+            assert!(!p.raw_dir(&inc(i).to_string()).exists());
+        }
+        for i in 5..=7 {
+            assert!(
+                p.capture(&inc(i)).is_some(),
+                "capture {i} is younger and kept"
+            );
+        }
+        // Still running, so retention leaves it alone however old it is.
+        f.clock.advance(10 * 3_600_000);
+        let released = p.retain().expect("a retention pass");
+        assert_eq!(released, vec![inc(5), inc(6), inc(7)]);
+        assert!(p.capture(&live).is_some_and(|c| !c.closed));
+        assert_eq!(charge(&f, &live), SPOOL);
+        assert!(f.ledger.audit().is_empty(), "{:?}", f.ledger.audit());
     }
 }

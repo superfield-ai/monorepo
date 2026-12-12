@@ -234,6 +234,11 @@ fn reserve() -> Resources {
 }
 
 fn open_pipeline(dir: &Path, settings: &Settings) -> (Pipeline, Restored) {
+    let (p, restored, _) = open_pipeline_and_ledger(dir, settings);
+    (p, restored)
+}
+
+fn open_pipeline_and_ledger(dir: &Path, settings: &Settings) -> (Pipeline, Restored, Arc<Ledger>) {
     let config = DomainConfig {
         capacity: capacity(),
         control_plane: reserve(),
@@ -245,14 +250,16 @@ fn open_pipeline(dir: &Path, settings: &Settings) -> (Pipeline, Restored) {
             .add_grant(DOMAIN, NODE, config.work_budget().expect("a work budget"))
             .expect("the grant");
     }
-    Pipeline::open(
+    let ledger = Arc::new(ledger);
+    let (p, restored) = Pipeline::open(
         &dir.join("logs"),
-        Arc::new(ledger),
+        Arc::clone(&ledger),
         Arc::new(SystemClock),
         Redactor::new(fingerprints()),
         settings.clone(),
     )
-    .expect("open the pipeline")
+    .expect("open the pipeline");
+    (p, restored, ledger)
 }
 
 fn enroll(p: &Pipeline) -> MonitorEnrollment {
@@ -698,6 +705,60 @@ fn the_capture_that_did_not_survive_a_restart_fails_closed_for_credentialed_work
     assert!(!batch.bytes.is_empty(), "the durable bytes are still there");
     assert!(!p.coverage(&id).complete);
     p.release_capture(&id).expect("cleanup is never blocked");
+}
+
+#[test]
+fn a_restart_over_closed_captures_charges_only_what_their_spools_hold() {
+    // A host that ran jobs for weeks before this fix: every ended job's capture
+    // is closed and still charged its whole spool bound, because only a remove
+    // gave it back. The restart must not carry those bounds forward.
+    let fx = Fx::new("closed");
+    let settings = settings_from_env_or_default();
+    let bound = settings.max_raw_bytes + settings.max_public_bytes;
+    let ids: Vec<IncarnationId> = (1..=5)
+        .map(|n| IncarnationId::parse(&uuid(n)).unwrap())
+        .collect();
+    {
+        let (p, _, ledger) = open_pipeline_and_ledger(&fx.dir, &settings);
+        p.set_defeat(Defeat::ClosedCaptureKeepsItsBound);
+        for (n, id) in ids.iter().enumerate() {
+            p.open_capture(id, Monitoring::Declared).expect("open");
+            // A real process writes the job's output into a real pipe.
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(flood_script(3 * (n + 1)))
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn the workload");
+            let mut out = child.stdout.take().unwrap();
+            p.pump(id, &mut out).expect("pump to the end");
+            child.wait().unwrap();
+            assert!(p.capture(id).unwrap().closed, "pump closed it at EOF");
+        }
+        p.publish(&ids[0]).expect("publish");
+        let usage = ledger.usage(NODE).unwrap().log_bytes;
+        assert_eq!(usage, 5 * bound, "every ended job holds its whole bound");
+    }
+    let (p, _, ledger) = open_pipeline_and_ledger(&fx.dir, &settings);
+    let usage = || ledger.usage(NODE).unwrap().log_bytes;
+    let mut sum = 0;
+    for id in &ids {
+        let v = p.capture(id).expect("still readable");
+        let held = v.retained_raw_bytes + v.retained_public_bytes;
+        assert!(held > 0 && held < bound, "{id}: {held}");
+        sum += held;
+    }
+    assert_eq!(usage(), sum, "charged only what the spools hold");
+    assert_eq!(
+        ledger.cleanup_usage().records,
+        5,
+        "plus one cleanup record each"
+    );
+    // The capacity freed admits a new job's spool at once.
+    let next = IncarnationId::parse(&uuid(6)).unwrap();
+    p.open_capture(&next, Monitoring::Declared)
+        .expect("a new capture fits");
+    assert_eq!(usage(), sum + bound);
 }
 
 // ---- defeat runs -------------------------------------------------------------
