@@ -23,9 +23,10 @@ fail() {
   exit 1
 }
 
-# The line number of the first `step "<name>"` call in a script.
+# The line number of the first `step "<name>"` call in a script, bare or as `if step "<name>" <kind>...; then` (a step a
+# proof can reuse, gate-steps-reuse-proofs-for-identical-trees).
 step_line() {
-  grep -n "^  step \"$2\"\$\|^step \"$2\"\$" "$1" | head -n 1 | cut -d: -f1
+  grep -nE "^ *(if )?step \"$2\"( .*; then)?\$" "$1" | head -n 1 | cut -d: -f1
 }
 
 # Fails unless the cheap tests step comes before every long gate in the script at $1.
@@ -69,7 +70,7 @@ awk '
   /^if \[ "\$mode" = "ci" \] \|\| \[ "\$mode" = "ctl" \]; then$/ && !held { buf = $0; held = 1; next }
   held == 1 { buf = buf "\n" $0; if ($0 == "fi") { held = 2 } ; next }
   { print }
-  /^  cargo clippy / && held == 2 { print "  step \"cheap tests\""; held = 3 }
+  /^ +cargo clippy / && held == 2 { print "  step \"cheap tests\""; held = 3 }
 ' "$ROOT/scripts/ci-gates.sh" >"$TMP/defeated.sh"
 if check_order "$TMP/defeated.sh" 2>/dev/null; then
   fail "defeat: the order check passed with the cheap tests step after clippy"

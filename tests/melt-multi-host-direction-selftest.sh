@@ -95,7 +95,8 @@ expect_fail "ENV-C-021 not pending" "melt/docs/blueprint/conformance.yaml"
 
 # wiring: both command strings sit in the document conformance step of ci-gates.sh.
 conformance_step() {
-  awk '/^step "document conformance"$/ { s = 1; next } s && /^step "/ { s = 0 } s' "$1"
+  # A step a proof may reuse is written `if step "<name>" check; then` (gate-steps-reuse-proofs-for-identical-trees).
+  awk '/^(if )?step "document conformance"( .*; then)?$/ { s = 1; next } s && /^(if )?step "/ { s = 0 } s' "$1"
 }
 wired() {
   local text

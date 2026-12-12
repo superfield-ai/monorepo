@@ -53,6 +53,14 @@ It also prints the two records ctl's contextctl tests publish
 they are written under the run's build directory, which is per-run, so a green
 run keeps no copy unless the log does.
 
+A test step scripts/ci-gates.sh reused from a proof of the identical tree and
+image (gate-steps-reuse-proofs-for-identical-trees) ran no test in this run.
+The file GATE_REUSED_COUNTS names holds one line per such step, "<collected>
+<TAB> <executed> <TAB> <step> <TAB> <source log>", and those counts join the
+totals: the executed ones as passed, the rest as ignored. The source run's
+run-time skips come back through FORGE_TEST_SKIP_LOG, so they still leave
+`executed`.
+
 `--checks N` adds N document checks to both counts. The `docs` mode of
 scripts/ci-gates.sh passes the number of checks it ran. Each check is a script
 or selftest that exited 0, so it counts as collected and as executed.
@@ -157,6 +165,30 @@ def per_check(lines, targets):
             })
             current = None
     return checks
+
+
+def reused_counts(path):
+    """The (collected, executed, step, source) of each test step reused from a proof, from GATE_REUSED_COUNTS."""
+    rows = []
+    if not path or not os.path.isfile(path):
+        return rows
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                rows.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else "", parts[3] if len(parts) > 3 else ""))
+    return rows
+
+
+def add_reused(c, rows):
+    """Add the counts of reused test steps: executed as passed, the rest of collected as ignored."""
+    c = dict(c)
+    for collected, executed, _step, _source in rows:
+        c["passed"] += executed
+        c["ignored"] += max(0, collected - executed)
+        c["executed"] += executed
+        c["collected"] += max(collected, executed)
+    return c
 
 
 def add_checks(c, checks):
@@ -300,6 +332,15 @@ def main():
         want = {"collected": 7, "executed": 6, "passed": 5, "failed": 1, "ignored": 1, "binaries": 2}
         assert got == want, got
         assert counts(["running 0 tests"])["executed"] == 0
+        with tempfile.TemporaryDirectory() as d:
+            rc = os.path.join(d, "reused")
+            with open(rc, "w", encoding="utf-8") as f:
+                f.write("10\t8\tcargo test\t/logs/a\nbad line\n")
+            rows = reused_counts(rc)
+            assert rows == [(10, 8, "cargo test", "/logs/a")], rows
+            r = add_reused(counts(["test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"]), rows)
+            assert (r["collected"], r["executed"], r["passed"], r["ignored"]) == (12, 9, 9, 3), r
+            assert reused_counts(os.path.join(d, "absent")) == []
         with_checks = add_checks(got, 4)
         assert (with_checks["collected"], with_checks["executed"], with_checks["checks"]) == (11, 10, 4)
         assert got["collected"] == 7, "add_checks must not change its input"
@@ -540,6 +581,10 @@ def main():
         log_lines = f.readlines()
     c = counts(log_lines)
     checks_run = per_check(log_lines, cargo_targets()) if c["binaries"] else []
+    reused = reused_counts(os.environ.get("GATE_REUSED_COUNTS"))
+    for collected, executed, step, source in reused:
+        print(f"reused: {step}: {collected} collected, {executed} executed, from {source}")
+    c = add_reused(c, reused)
     for check in checks_run:
         if check["failed"]:
             print("failing check: {test_binary} in package {package}: {failed} failed".format(**check))
