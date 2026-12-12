@@ -1,11 +1,12 @@
 //! `melt telemetry` as a real process through a real CCSD Postgres broker, with no password (ccsd ADR 0013).
 //!
-//! The broker comes from the shared test helper `melt_test::ccsd::BrokeredPg` (feature `ccsd-broker`): testpg, a
-//! real core in this process with the role's random password in its vault, and the real broker on a Unix socket. The
-//! role owns its database and uses SCRAM, so a client with no password could not log in on its own. The test seeds
-//! the `episodes` store through that broker as the role, writes one error span, and runs `melt telemetry top` with
-//! `env_clear` and the broker's settings only. It covers the default mode named and unset, and the refusal of a
-//! password in that mode before any connection. `tests/telemetry.rs` covers the lower-security opt-in over TCP.
+//! The broker comes from the shared test helper `melt_test::ccsd::BrokeredPg` (feature `ccsd-broker`): Postgres from
+//! `melt_runtime::testpg`, a real core in this process with the role's random password in its vault, and the real
+//! broker on a Unix socket. The role owns its database and uses SCRAM, so a client with no password could not log in
+//! on its own. The test seeds the `episodes` store through that broker as the role, writes one error span, and runs
+//! `melt telemetry top` with `env_clear` and the broker's settings only. It covers the default mode named and unset,
+//! and the refusal of a password in that mode before any connection. `tests/telemetry.rs` covers the lower-security
+//! opt-in over TCP.
 
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, OnceLock};
