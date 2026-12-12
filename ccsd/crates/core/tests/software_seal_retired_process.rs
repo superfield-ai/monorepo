@@ -499,9 +499,14 @@ fn a_software_store_leaves_through_the_one_way_exit() {
 }
 
 /// The default feature build: `cargo build -p ccsd-core --bin ccsd`, as the
-/// release build runs it. Built once per test binary.
+/// release build runs it. Built once per test binary, into its own target
+/// directory `<target>/default-ccsd`: built into the shared one it would
+/// replace the test-feature `ccsd` every later test of this run starts.
 fn default_ccsd() -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // `<target>/<profile>/deps/software_seal_retired_process-<hash>`.
+    let exe = std::env::current_exe().expect("this test binary");
+    let target = exe.ancestors().nth(3).expect("a target directory");
     let out = Command::new(cargo)
         .args([
             "build",
@@ -511,7 +516,9 @@ fn default_ccsd() -> PathBuf {
             "--bin",
             "ccsd",
             "--message-format=json",
+            "--target-dir",
         ])
+        .arg(target.join("default-ccsd"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stderr(Stdio::inherit())
         .output()
