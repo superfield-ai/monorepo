@@ -769,6 +769,7 @@ impl Drop for Run {
         self.scheduler.take();
         self.admin_broker.take();
         self.ccsd.take();
+        self.seal.take();
         for c in &mut self.serve {
             c.kill();
         }
@@ -1139,6 +1140,7 @@ fn step_build(run: &mut Run) -> Step {
         ("ccsd-core", "ccsd"),
         ("ccsd-core", "ccsd-ctl"),
         ("ccsd-core", "ccsd-pg-broker"),
+        ("ccsd-core", "ccsd-seal-service"),
     ] {
         workspace_bin(package, bin);
     }
@@ -2077,11 +2079,13 @@ fn step_cleanup(run: &mut Run) -> Step {
         .iter()
         .chain(&run.registry)
         .chain(&run.ccsd)
+        .chain(&run.seal)
         .chain(&run.admin_broker)
         .map(|p| p.child.id().to_string())
         .collect();
-    if operator.len() != 5 {
-        return Err(format!("the run holds {} servers, not 5", operator.len()));
+    // Two servers, the registry, ccsd, its seal service and the administrator's `session keep`.
+    if operator.len() != 6 {
+        return Err(format!("the run holds {} servers, not 6", operator.len()));
     }
     // The administrator's broker is the one child of the operator's `session keep` command.
     let keeper = run.admin_broker.as_ref().map_or(0, |p| p.child.id());
