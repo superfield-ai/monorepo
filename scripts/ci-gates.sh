@@ -492,6 +492,9 @@ if step "ci gate order" check; then
   check bash tests/ci-image-hand-run-logs-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh
+  # The gate helper and the batch script, each with a defeat run (gate-batches-and-helper-in-repo).
+  check bash tests/gate-packages-selftest.sh
+  check bash tests/integration-batch-selftest.sh
   check bash scripts/check-cargo-config.sh
   check bash tests/cargo-config-selftest.sh
   check bash scripts/check-node-disk-ledger.sh
