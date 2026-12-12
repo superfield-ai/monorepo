@@ -85,14 +85,25 @@ hand=(bash scripts/ci-image-hand-run.sh)
 skip=$(FORGE_DOCKER_API_CHILD=1 sh ci/not-run-in-ci.sh --skip-args) || die "ci/not-run-in-ci.sh --skip-args failed"
 read -r -a skip_args <<<"$(echo "$skip" | tr '\n' ' ')"
 
+# The ctl package names, read before the fast gate so a missing tool stops the job before anything runs. The parse
+# uses python3, which the CI image has; the image has no jq, and a jq parse once read no names there.
+command -v python3 >/dev/null 2>&1 || die "python3 is not on PATH: it parses cargo metadata"
+meta=$(cargo metadata --no-deps --format-version 1) || die "cargo metadata failed"
+names=$(printf '%s' "$meta" | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if "/ctl/" in p["manifest_path"]:
+        print(p["name"])
+') || die "python3 could not parse the cargo metadata output"
+ctl_names=" $(echo "$names" | tr '\n' ' ') "
+[ -n "$names" ] || [ $# -eq 0 ] || die "cargo metadata named no ctl package"
+
 echo "== fast gate at $sha"
 "${hand[@]}" bash scripts/ci-gates.sh fast || {
   echo "== fast gate FAILED"
   finish fail "$@"
 }
 
-ctl_names=" $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.manifest_path | test("/ctl/")) | .name' | tr '\n' ' ') "
-[ "$ctl_names" != "  " ] || [ $# -eq 0 ] || die "cargo metadata named no ctl package"
 other=()
 ctl=()
 for p in "$@"; do
