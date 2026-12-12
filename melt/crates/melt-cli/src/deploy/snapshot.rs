@@ -663,6 +663,13 @@ pub(crate) fn restore_native(
     ))
 }
 
+/// The snapshot's database service and the database a restore replaces, for the restart that follows a restore
+/// on the native provider.
+pub(crate) fn database_of(spec: &Spec) -> Result<(String, String), String> {
+    let db = database(spec)?;
+    Ok((db.w.name.clone(), db.database.clone()))
+}
+
 /// The restore's checks of a label, for a test that shows a snapshot is restorable as any other.
 #[cfg(test)]
 pub(crate) fn checked_for_test(spec: &Spec, label: &str) -> Result<(), String> {
