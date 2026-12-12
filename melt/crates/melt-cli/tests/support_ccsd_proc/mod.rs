@@ -1,5 +1,6 @@
 //! The shipped `ccsd` and `ccsd-ctl` binaries as processes, for the deploy tests that need a real core with its own
-//! command line (`tests/deploy_pg_rotation.rs`, `tests/deploy_redeploy_after_stop.rs`).
+//! command line (`tests/deploy_pg_rotation.rs`, `tests/deploy_redeploy_after_stop.rs`), and on the operator seal
+//! (`tests/init_host_remote_seal.rs`).
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -167,4 +168,107 @@ pub fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
     ];
     a.extend(extra.iter().cloned());
     a
+}
+
+// ---- the operator seal -------------------------------------------------------
+
+/// The shipped `ccsd-seal-service`, holding CCSD's KEK in a directory of its own (ccsd ADR 0022), for a core started
+/// with [`SealService::ccsd_flags`]. The host guide `melt new` writes starts CCSD this way (feature
+/// `melt-host-guide-uses-remote-operator-seal`). On one host the socket is the service's own, with no ssh forward.
+#[allow(dead_code)]
+pub struct SealService {
+    pub proc: Proc,
+    /// The service's KEK directory.
+    pub dir: PathBuf,
+    pub socket: PathBuf,
+    /// The service's public key, hex, which core pins.
+    pub key: String,
+}
+
+#[allow(dead_code)]
+impl SealService {
+    /// Starts the service with its KEK in `dir/key` and its socket at `dir/seal.sock`.
+    pub fn start(dir: &Path) -> SealService {
+        let (key_dir, socket) = (dir.join("key"), dir.join("seal.sock"));
+        let mut cmd = Command::new(ccsd_bin("ccsd-seal-service"));
+        cmd.arg("--dir")
+            .arg(&key_dir)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--allow-uid", &me().to_string()]);
+        let proc = Proc::spawn(cmd, "listening on");
+        let log = proc.log();
+        let key = log
+            .lines()
+            .find_map(|l| l.strip_prefix("ccsd-seal-service: public key "))
+            .unwrap_or_else(|| panic!("no public key line: {log}"))
+            .trim()
+            .to_string();
+        SealService {
+            proc,
+            dir: key_dir,
+            socket,
+            key,
+        }
+    }
+
+    /// The flags that make core keep no KEK of its own and ask this service, pinned to its UID and key.
+    pub fn ccsd_flags(&self) -> Vec<String> {
+        vec![
+            "--seal-service".to_string(),
+            self.socket.display().to_string(),
+            "--seal-service-uid".to_string(),
+            me().to_string(),
+            "--seal-service-key".to_string(),
+            self.key.clone(),
+        ]
+    }
+
+    /// The service's KEK bytes, after the 16-byte header of `software.kek`.
+    pub fn kek(&self) -> Vec<u8> {
+        let k = std::fs::read(self.dir.join("software.kek")).expect("the service's KEK");
+        assert_eq!(k.len(), 48);
+        k[16..].to_vec()
+    }
+}
+
+/// [`start_ccsd`] on the operator seal: the seal service starts first, in `seal_dir`, and core gets its flags after
+/// `args`.
+#[allow(dead_code)]
+pub fn start_ccsd_sealed(sock: &Path, args: &[String], seal_dir: &Path) -> (Proc, SealService) {
+    let seal = SealService::start(seal_dir);
+    let mut all = args.to_vec();
+    all.extend(seal.ccsd_flags());
+    (start_ccsd(sock, &all), seal)
+}
+
+/// Every path under `dir` that is a software KEK: a `kek` directory, a file whose name starts with `software.kek`, or
+/// a file that holds one of `keys`.
+#[allow(dead_code)]
+pub fn kek_paths_under(dir: &Path, keys: &[&[u8]]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if name == "kek" {
+                    found.push(e.path());
+                }
+                dirs.push(e.path());
+            } else if kind.is_file() {
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                if name.starts_with("software.kek")
+                    || keys.iter().any(|k| bytes.windows(k.len()).any(|w| w == *k))
+                {
+                    found.push(e.path());
+                }
+            }
+        }
+    }
+    found
 }

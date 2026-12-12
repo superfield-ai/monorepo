@@ -51,19 +51,49 @@ A database password always comes from CCSD, Superfield's credential manager. No 
 
 Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt`.
 
-**One account, for development and staging only.** These steps run CCSD, its brokers, `melt deploy` and every workload on one Unix account, yours. CCSD tells callers apart only by Unix account. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). Superfield's owner accepted this wider risk on 3 December 2026 for carbonext staging and for development hosts, not for production. Do not use these steps for production. Separate accounts need a Melt feature that does not exist yet.
+**One account, for development and staging only.** These steps run CCSD, its brokers, `melt deploy` and every workload on one Unix account, yours. CCSD tells callers apart only by Unix account. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault. Its key is not on the serving host: step 1 keeps it in the seal service on your control host. While the forward is up, a process of the shared account can still ask that service to unseal (ccsd ADR 0022). Superfield's owner accepted on 3 December 2026 the vault and its key file under one account for carbonext staging and for development hosts. That acceptance now covers only `melt dev` and test fixtures, which keep the key beside a throwaway store. Do not use these steps for production. Separate accounts need a Melt feature that does not exist yet.
 
 You run every command as yourself, an ordinary user and not root, CCSD's administrator. `melt deploy` then runs every job and service as your UID too, and warns you that isolation is weak. So every CCSD session in these steps names your UID, every password is stored for your UID, and every broker runs as you under `ccsd-ctl session keep`, which renews its session.
 
-These hand steps are for a development or staging host that serves the release. A dev run of a `provider: fastenv` spec needs none of steps 1 to 4: `melt dev up <spec> --root <dir> --relay <file>` starts a CCSD of its own on a new store under `<dir>/ccsd`, applies a development policy, imports a generated admin password that no file, argument or environment variable ever holds, and starts the admin role's brokers. `melt dev stop <dir>` removes all of it. `melt dev run` and `melt dev hold` do the same. The spec's `root` and CCSD socket are then under `<dir>`, written as `@ROOT@/...`.
+These hand steps are for a development or staging host that serves the release. A dev run of a `provider: fastenv` spec needs none of steps 1 to 4: `melt dev up <spec> --root <dir> --relay <file>` starts a CCSD of its own on a new store under `<dir>/ccsd`, with the software key beside that store, applies a development policy, imports a generated admin password that no file, argument or environment variable ever holds, and starts the admin role's brokers. `melt dev stop <dir>` removes all of it, the key included. That key is the one development-only exception to the remote seal, and it ends when CCSD retires its software seal (ccsd ADR 0005). `melt dev run` and `melt dev hold` do the same. The spec's `root` and CCSD socket are then under `<dir>`, written as `@ROOT@/...`.
 
-1. Start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Keep it running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`.
+1. Start CCSD on the remote operator seal. CCSD's key, the KEK that seals its vault, stays in `ccsd-seal-service` on your control host, never on the serving host (ccsd ADR 0022, profile `operator-seal-remote-ssh`). A supervised `ssh -N -R` from the control host puts the service's socket on the serving host, and CCSD pins the service's public key. A store whose key is already on the serving host moves with "Moving a host to the remote seal" below.
+
+   An administrator sets these four lines in the serving host's `/etc/ssh/sshd_config` once, then reloads sshd. `StreamLocalBindUnlink yes` lets a reconnect replace a stale socket file. `StreamLocalBindMask 0177` makes the socket mode 0600. OpenSSH refuses a forwarded socket while TCP forwarding is off, so both forwarding lines are needed.
+
+   ```text
+   StreamLocalBindUnlink yes
+   StreamLocalBindMask 0177
+   AllowStreamLocalForwarding remote
+   AllowTcpForwarding remote
+   ```
+
+   On the control host, as yourself, start the seal service and keep it running. It makes its key directory on its first start and prints `ccsd-seal-service: public key HEX`. Copy that key, because CCSD pins it below. Then start the forward under a loop that starts ssh again when it exits. Put the serving host's ssh address in place of `SERVING_HOST`. Add its host key to your `known_hosts` first, because `StrictHostKeyChecking=yes` refuses an unknown one. `ExitOnForwardFailure=yes` makes ssh exit when sshd does not make the socket. The `ServerAlive` options end a dead connection within 15 seconds, so the loop connects again.
 
    ```sh
+   # On the control host.
+   mkdir -p -m 700 "$HOME/ccsd-seal/__NAME__"
+   ccsd-seal-service --dir "$HOME/ccsd-seal/__NAME__/key" --socket "$HOME/ccsd-seal/__NAME__/seal.sock" \
+     --allow-uid "$(id -u)" &
+   while true; do
+     ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
+       -o StrictHostKeyChecking=yes \
+       -R "/var/lib/ccsd/__NAME__/seal.sock:$HOME/ccsd-seal/__NAME__/seal.sock" SERVING_HOST
+     sleep 5
+   done &
+   ```
+
+   On the serving host, start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Put the service's public key in place of `SERVICE_KEY`. `--seal-service-uid` is your UID on the serving host, the account the forward logs in as, which owns the socket. Keep CCSD running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`, with the same seal flags.
+
+   ```sh
+   # On the serving host.
    ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" \
      --store /var/lib/ccsd/__NAME__/store --create-store --admin "$(id -u)" \
-     --pg-broker "$(id -u)=melt-pg"
+     --pg-broker "$(id -u)=melt-pg" \
+     --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY
    ```
+
+   CCSD refuses to start while the socket is missing, and while another UID holds it. In that second case it names `--seal-service-uid`. It never falls back to a key on its own disk. While the forward is down, CCSD refuses each call that needs the key with `Unavailable`. Once ssh connects again, the same CCSD process serves again. A process of your account on the serving host can still ask the service for unseals through the socket while the forward is up. Root there can read the keys in CCSD's memory (ccsd ADR 0022, "Residual risks of `operator-seal-remote-ssh`").
 
 2. Import the Postgres admin password into CCSD with `ccsd-ctl vault import`. It is the database server's own password. It is a Tier 1 vault entry at `/melt/db/postgres` for the brokers of provider `melt-pg`, owned by your UID, the UID that runs `melt deploy`, `melt init-host` and the `seed` job. The command reads the password once, from a prompt with echo off, or from standard input. It never takes it as an argument, a file or an environment variable, and it never prints it. It makes the vault when there is none. Nobody needs to know this password, because every login goes through a broker, so let a generator make it:
 
@@ -226,6 +256,36 @@ These hand steps are for a development or staging host that serves the release. 
 
 Every later release is step 9 alone, with new images built, copied and checked as in "Before the first deploy", their digests and a new `release` label, and the health broker of step 4 and the brokers of step 7 running.
 
+## Moving a host to the remote seal
+
+A host set up before this guide used the remote seal started `ccsd` with no `--seal-service`. That `ccsd` keeps its key in `kek/` inside its store, beside the vault, so a reader of the store's files opens every secret. Move such a host once, in this order. No secret is stored again.
+
+1. Set up the control host and the forward as step 1 of "The first deploy" says, and copy the service's public key. Leave the old `ccsd` running.
+2. Move the vault to the service. `seal migrate` rewraps every entry under the service's key and prints `migrated entries N`. The same `ccsd` process serves at once. While it runs, the old start has no `--seal-service-key`, so only the socket's UID is checked: the forward must log in as the account that runs `ccsd`.
+
+   ```sh
+   sock=/var/lib/ccsd/__NAME__/core.sock
+   ccsd-ctl --socket "$sock" seal migrate /var/lib/ccsd/__NAME__/seal.sock
+   ```
+
+3. Stop `ccsd`, then start it again with the seal flags. The old command line no longer starts, because the vault now names the service. Put the store ID in place of `STORE_ID` and the service's key in place of `SERVICE_KEY`. Keep every other flag the old start had, such as `--responder` or `--rotation-provider`.
+
+   ```sh
+   ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" \
+     --store /var/lib/ccsd/__NAME__/store --store-id STORE_ID --admin "$(id -u)" \
+     --pg-broker "$(id -u)=melt-pg" \
+     --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY
+   ```
+
+4. Erase the old key. `seal erase-retired` removes the retired key file from the store's `kek/`. Every secret stored before the move still releases through the service.
+
+   ```sh
+   sock=/var/lib/ccsd/__NAME__/core.sock
+   ccsd-ctl --socket "$sock" seal erase-retired
+   ```
+
+Under a `team` policy, a plain `seal migrate` and a plain `seal erase-retired` are refused `QuorumRequired`. For each, write the request with `ccsd-ctl --socket "$sock" seal request migrate /var/lib/ccsd/__NAME__/seal.sock --out-dir DIR`, or `seal request erase-retired --out-dir DIR`. The roster's approvers read it with `ccsd-approver show` and sign it with `ccsd-approver sign`. `ccsd-approver bundle` joins the signatures into one file. Then run the step with `--bundle FILE` added (ccsd ADR 0029).
+
 ## A dev deployment
 
 `runbooks/deployment-dev.yaml` brings the server up on one developer host through `melt dev up`, and records each step. It uses `deploy/dev.yaml` and `deploy/dev.relay.json`. There is no database and no CCSD. The host needs the fastenv host grant and a delegated cgroup v2 subtree, and you are not root.
@@ -338,8 +398,8 @@ An app behind a CCSD broker builds one pool for each database role it uses, such
 
 ## Limits
 
-- Each broker of this guide runs under `ccsd-ctl session keep`. The command renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). Nothing starts the command itself again. After a reboot, start `ccsd` and then each broker of steps 4 and 7, or run them all under your host's process supervisor. When CCSD stopped without closing its store, as on a power loss, it first needs `--responder` and a reconcile (ccsd ADR 0010), and grants nothing until then.
-- One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging only, never for production. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault and its key file, so a process that can read those files can read every stored secret (read in docs, not run). Superfield's owner accepted this wider risk on 3 December 2026 for carbonext staging and for development hosts, not for production. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
+- Each broker of this guide runs under `ccsd-ctl session keep`. The command renews the session, starts a broker that exited again, binds a new session after a restart of CCSD, and binds nothing after a denial (ccsd ADR 0035). Nothing starts the command itself again. After a reboot, check that the seal service and the forward of step 1 run on the control host, then start `ccsd` and each broker of steps 4 and 7, or run them all under your host's process supervisor. When CCSD stopped without closing its store, as on a power loss, it first needs `--responder` and a reconcile (ccsd ADR 0010), and grants nothing until then.
+- One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging only, never for production. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault. The key stays in the seal service on your control host, but while the forward is up a process of the shared account can ask that service to unseal (ccsd ADR 0022). The owner's acceptance of 3 December 2026 of the vault and its key file under one account now covers only `melt dev` and test fixtures. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
 - A workload that runs under another UID than yours gets no kept session, because only a session's owner may renew it. `ccsd-ctl session bind --uid` gives it 60 seconds, for a password stored for that UID.
 - These steps do not work as root. `ccsd-ctl` refuses root as a secret's owner and as a session's principal, and the broker refuses to run as root.
 - A kept or supervised session is not served without limit. Every renewal is a record in CCSD's journal, which holds at most 64 MiB and is never compacted. By an estimate from one measurement (270 bytes each 20 seconds for each session), the three sessions of steps 4 and 7 fill it in about 19 days, and the seven with those of step 6 in about 8 days. Other calls fill it sooner. CCSD then refuses every call (`JournalFault`). No command compacts it. Watch the size of `journal.log` in the store.
