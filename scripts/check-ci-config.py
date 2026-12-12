@@ -110,7 +110,10 @@ def check(root):
         if "docs" in names and names.index("blueprint") > names.index("docs"):
             err("the blueprint profile must come before docs: the first profile that covers the diff wins, "
                 "and `docs` matches '**/*.md' anywhere")
-    if not re.search(r"^bash blueprint/ci/gates\.sh ", gates, re.M):
+    # At top level, or in the body of the top-level `if step "blueprint gates" ...; then`, which a proof of an
+    # identical tree may reuse (gate-steps-reuse-proofs-for-identical-trees).
+    if not re.search(r"^bash blueprint/ci/gates\.sh |^if step \"blueprint gates\"[^\n]*; then\n(?:  [^\n]*\n|\n)*?  bash blueprint/ci/gates\.sh ",
+                     gates, re.M):
         err("scripts/ci-gates.sh does not run blueprint/ci/gates.sh in every mode: a blueprint change "
             "mixed with another product's would skip Blueprint's rule validation")
 

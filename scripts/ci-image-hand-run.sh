@@ -25,6 +25,16 @@
 # warm-store builds merged main's tests (`cargo test --no-run`) in the image and writes them to the host compile
 # store, so a new worktree restores main's crates instead of compiling them. It runs only on a clean tree whose
 # HEAD is main's commit. Branch code never writes the host store: every other run mounts it read-only.
+#
+# Result reuse on an identical tree (docs/engineering-strategy.md section 4, gate-steps-reuse-proofs-for-identical-trees).
+# A run computes the tree id of the worktree, uncommitted and untracked files included (a temporary index, git add -A,
+# git write-tree), and the monorepo-ci image id. It passes both to the container as GATE_TREE_ID and GATE_IMAGE_ID and
+# mounts the proof store of that pair, ~/tmp/monorepo-gate-proofs/<tree>-<image>/, read-only at the same path
+# (GATE_PROOF_DIR). scripts/ci-gates.sh then reuses each step a proof there covers. After the container exits, this
+# script keeps the run's output as gate.log in the run's log directory and writes one proof for each proof-eligible
+# step that ended ok (scripts/gate-proofs.py). A failed step writes nothing, a test step that executed no test writes
+# nothing, and the container never writes the store. CI_FULL=1 reaches the container and mounts no store, so nothing
+# is reused, but its passing steps still write proofs.
 set -euo pipefail
 
 if [ $# -eq 0 ]; then
@@ -62,6 +72,9 @@ if [ "$(free_gb)" -lt "$floor_gb" ]; then
     fi
 fi
 
+# The run's log directory: the logs copied out of the build dir, and the gate log the proofs point to.
+run_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+logs_dir=$HOME/tmp/monorepo-hand-run-logs/$name/$(date -u +%Y%m%dT%H%M%SZ)-$$
 # Copy the run's logs out of the build dir, then print where they are. Never fails the run.
 keep_logs() (
     set +e
@@ -70,7 +83,7 @@ keep_logs() (
     # Directories only. A file may be a hardlink into the host compile store (a host build's restore), and a chmod
     # through it would make the store's file writable, which the wrapper then refuses as restore-failed.
     find . -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null
-    dest=$HOME/tmp/monorepo-hand-run-logs/$name/$(date -u +%Y%m%dT%H%M%SZ)-$$
+    dest=$logs_dir
     list=$(mktemp "$HOME/tmp/hand-run-logs.XXXXXX") || {
         echo "ci-image-hand-run: cannot list the logs, so they stay in the build dir $d" >&2
         exit 1
@@ -189,4 +202,55 @@ if [ "$warm" = 1 ]; then
     set -- cargo test --locked --offline "$@" --no-run
 fi
 
-docker run "${args[@]}" monorepo-ci "$@"
+# The tree id of the worktree with every uncommitted and untracked file included, from a temporary index. Ignored
+# files are not part of it. Prints nothing when git cannot say.
+gate_tree_id() {
+    local idx=$d/.gate-proof-index.$$ src tree=""
+    rm -f "$idx"
+    src=$(git rev-parse --path-format=absolute --git-path index) || return 0
+    if [ -f "$src" ]; then cp "$src" "$idx" || return 0; fi
+    if GIT_INDEX_FILE=$idx git add -A . >/dev/null 2>&1; then
+        tree=$(GIT_INDEX_FILE=$idx git write-tree 2>/dev/null) || tree=""
+    fi
+    rm -f "$idx"
+    printf '%s' "$tree"
+}
+
+image=monorepo-ci
+proof_dir=""
+if [ "$warm" = 0 ]; then
+    tree_id=$(gate_tree_id)
+    image_id=$(docker image inspect --format '{{.Id}}' monorepo-ci 2>/dev/null) || image_id=""
+    image_id=${image_id#sha256:}
+    case "$tree_id" in *[!0-9a-f]*) tree_id="" ;; esac
+    case "$image_id" in *[!0-9a-f]*) image_id="" ;; esac
+    if [ -n "$tree_id" ] && [ -n "$image_id" ]; then
+        # The run uses the image it measured, so a rebuild during the run cannot put two images under one proof.
+        image=sha256:$image_id
+        proof_dir=$HOME/tmp/monorepo-gate-proofs/$tree_id-$image_id
+        mkdir -p "$proof_dir"
+        args+=(-e GATE_TREE_ID="$tree_id" -e GATE_IMAGE_ID="$image_id")
+        if [ "${CI_FULL:-0}" != 1 ]; then
+            args+=(-v "$proof_dir:$proof_dir:ro" -e GATE_PROOF_DIR="$proof_dir")
+        fi
+    else
+        echo "ci-image-hand-run: no tree id or image id, so this run reuses no step and writes no proof" >&2
+    fi
+fi
+if [ -n "${CI_FULL:-}" ]; then args+=(-e CI_FULL="$CI_FULL"); fi
+
+if [ -z "$proof_dir" ]; then
+    docker run "${args[@]}" "$image" "$@"
+    exit
+fi
+
+# The proofs come from the step markers in the run's output, so the output is kept as it streams.
+mkdir -p "$logs_dir"
+gate_log=$logs_dir/gate.log
+set +e
+docker run "${args[@]}" "$image" "$@" | tee "$gate_log"
+rc=${PIPESTATUS[0]}
+set -e
+python3 "$PWD/scripts/gate-proofs.py" write "$gate_log" "$proof_dir" "$tree_id" "$image_id" "$run_time" ||
+    echo "ci-image-hand-run: could not write the step proofs" >&2
+exit "$rc"
