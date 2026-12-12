@@ -312,6 +312,11 @@ pub enum Defeat {
     /// last-writer-wins update does. A caller that read generation 1 then overwrites the spec a
     /// later replace made.
     NoGenerationCompare,
+    /// Keep an ended job's descriptors until `remove` (`fastenv-serve-releases-job-pipes`): the
+    /// status pipe, the relay and the relay agent's pidfd of a job that exited, was stopped or failed
+    /// at `activate` stay open, the way the daemon held them before this feature. A daemon whose
+    /// client never removes then holds one pipe per job it has ever run, until it runs out.
+    KeepJobDescriptorsUntilRemove,
     /// Start each job's launcher from the thread serving the connection that sent `prepare`, instead
     /// of from the server's own launch thread (`fastenv-job-outlives-preparing-connection`). fastenv-ns
     /// sets a parent-death signal, and Linux sends it when the thread that forked it ends, so the job
@@ -1044,7 +1049,8 @@ impl Server {
                 | Defeat::RelayRenewTimedJob
                 | Defeat::RelayRenewUnenrolled
                 | Defeat::RelayRenewRevoked
-                | Defeat::RelayRenewFencedJob => crate::journal::Defeat::None,
+                | Defeat::RelayRenewFencedJob
+                | Defeat::KeepJobDescriptorsUntilRemove => crate::journal::Defeat::None,
             };
         }
         let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -1684,6 +1690,8 @@ impl Server {
         // The charge, the volumes and the deadline go back only on a cgroup proven empty.
         if let Some(proof) = recovery::confirm_cleanup(self.probe.as_ref(), &name).proof() {
             self.close_relay(inc);
+            // An `Uncertain` job of this daemon whose cgroup now reads empty gives back its pipes.
+            self.release_job(inc);
             let _ = self.ledger.release(inc.as_str(), proof);
             self.detach_volumes(inc, proof, &Proven { _cleaned: proof });
             let _ = self.deadlines.release(inc);
@@ -3372,6 +3380,38 @@ impl Server {
         kill_relay_agent(&agent);
     }
 
+    /// Give back every descriptor this daemon opened for one job whose end is recorded: the barrier
+    /// pipe, the launcher's status pipe, the relay's pairs and listeners, and the relay agent's pidfd.
+    /// The job's process is already reaped, or is reaped here, and its cgroup read empty, so nothing
+    /// writes to these any more. The journal record, the cgroup directory, the spool and the charge
+    /// are not touched: `remove` still gives those back, and finds nothing of this left to close
+    /// (`fastenv-serve-releases-job-pipes`).
+    fn release_job(&self, inc: &IncarnationId) {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::KeepJobDescriptorsUntilRemove {
+            return;
+        }
+        let job = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+        let Some(mut job) = job else {
+            return;
+        };
+        if let Some(r) = job.relay.take() {
+            r.revoke();
+            r.close();
+        }
+        kill_relay_agent(&job.relay_agent.take());
+        if let Some(b) = job.barrier.take() {
+            b.abort();
+        }
+        if let Some(reap) = job.reap.take() {
+            reap();
+        }
+    }
+
     /// Probe the job's readiness through the declared health endpoint its spec
     /// named. A spec with no readiness probe, or one on a daemon with no
     /// relay, reports nothing: a readiness that was not measured is never
@@ -3705,10 +3745,12 @@ impl Server {
                 cgroup: o.cgroup,
             },
             Ok(None) => {
+                // The held process is gone, so the job has ended: what was opened for it goes now.
+                self.release_job(&inc);
                 return Err(StepError::Failed {
                     reason: "the prepared job is gone".to_owned(),
                     lifecycle: Some((inc, Lifecycle::Exited, Some(ExitView::Unobserved))),
-                })
+                });
             }
             Err(e) => {
                 return Err(StepError::Unknown(format!(
@@ -3961,6 +4003,9 @@ impl Server {
         }
         drop(held);
         self.close_relay(inc);
+        // The end is recorded and the cgroup read empty: the job's pipes go now, not at a
+        // `remove` that may never come.
+        self.release_job(inc);
         let _ = self.ledger.release(inc.as_str(), &proof);
         // The process was reaped and its cgroup read empty, so the writer is proven over and its
         // volumes detach. The data stays.
@@ -4068,6 +4113,9 @@ impl Server {
         };
         // As for a job's own exit: the output is in the spool before the job reads ended.
         self.finish_capture(&target);
+        // The job is reaped and its cgroup read empty: its pipes go with the stop, whether or not
+        // a `remove` follows.
+        self.release_job(&target);
         let _ = self.ledger.release(target.as_str(), &proof);
         // The cgroup was killed, reaped and read empty, so the writer is proven over and its
         // volumes detach. The data stays.

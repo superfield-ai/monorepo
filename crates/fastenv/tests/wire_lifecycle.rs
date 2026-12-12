@@ -35,6 +35,11 @@
 //     turns off incarnation verification. A stop that names an incarnation that
 //     has already exited ends the replacement instead. With it on the stale stop
 //     is refused by name and the replacement keeps running.
+//   - `defeat_run_keeping_job_descriptors_until_remove_the_daemon_leaks_one_pipe_per_job`
+//     keeps an ended job's descriptors until `remove`, as the daemon did before
+//     `fastenv-serve-releases-job-pipes`. Jobs that end with no `remove` then
+//     grow the daemon's pipe count by one each, so
+//     `a_long_running_server_frees_every_ended_jobs_descriptors` would fail.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -468,6 +473,9 @@ fn wire_lifecycle_daemon_helper() {
             Ok("no-unrecorded-hold") => wire_server::Defeat::NoUnrecordedHold,
             Ok("no-refused-write-hold") => wire_server::Defeat::NoRefusedWriteHold,
             Ok("release-outside-gate") => wire_server::Defeat::ReleaseOutsideGate,
+            Ok("keep-job-descriptors-until-remove") => {
+                wire_server::Defeat::KeepJobDescriptorsUntilRemove
+            }
             _ => wire_server::Defeat::None,
         };
         cfg.stop_pause = std::env::var_os("FASTENV_WIRE_STOP_PAUSE").map(PathBuf::from);
@@ -476,6 +484,18 @@ fn wire_lifecycle_daemon_helper() {
             .ok()
             .map(|s| Duration::from_secs(s.parse().expect("FASTENV_WIRE_RECHECK_SECS")));
     }
+    // How old the domain watchdog's heartbeat may be, and how long `prepare` waits for it to
+    // acknowledge a deadline, for the tests that start one.
+    if let Ok(ms) = std::env::var("FASTENV_WIRE_WATCHDOG_STALE_MS") {
+        cfg.watchdog_stale_after_ms = ms.parse().expect("FASTENV_WIRE_WATCHDOG_STALE_MS");
+    }
+    if let Ok(ms) = std::env::var("FASTENV_WIRE_DEADLINE_ACK_MS") {
+        cfg.deadline_ack_wait_ms = ms.parse().expect("FASTENV_WIRE_DEADLINE_ACK_MS");
+    }
+    // A run longer than the default token lifetime asks for a longer one.
+    let token_ttl_ms = std::env::var("FASTENV_WIRE_TOKEN_TTL_MS")
+        .ok()
+        .map(|ms| ms.parse().expect("FASTENV_WIRE_TOKEN_TTL_MS"));
     // While the named file exists, the journal refuses every lifecycle record.
     if let Some(refuse) = std::env::var_os("FASTENV_WIRE_REFUSE_LIFECYCLE").map(PathBuf::from) {
         let hook: FaultHook = Arc::new(move |kind, point, _| {
@@ -516,7 +536,7 @@ fn wire_lifecycle_daemon_helper() {
         .expect("enroll the caller");
     let issued = server
         .authority()
-        .issue_root(PRINCIPAL, JOB, grant(), None, None)
+        .issue_root(PRINCIPAL, JOB, grant(), token_ttl_ms, None)
         .expect("issue the caller's token");
 
     let listener = fastenv::service::bind(&sock).expect("bind the socket");
@@ -2603,4 +2623,487 @@ fn defeat_run_without_incarnation_verification_a_stale_stop_kills_the_replacemen
         "the defeat run: with it off the stale stop ends the replacement, so the \
          check is load-bearing"
     );
+}
+
+// ---- an ended job holds no descriptor in the daemon ---------------------------
+//
+// Feature `fastenv-serve-releases-job-pipes`. On a long-running server a job
+// that exited or was stopped kept its launcher status pipe until a `remove`
+// that the scheduler never sent, so the daemon ran out of descriptors. These
+// tests count the pipe and socket entries of the daemon process itself.
+
+/// How far the daemon's count may sit above its baseline and still be "back".
+const DESCRIPTOR_SLACK: usize = 2;
+/// How many jobs each half of the long-running test runs.
+const LONG_RUN_JOBS: usize = 200;
+
+/// The pipe and socket entries of `/proc/<pid>/fd`.
+fn pipes_and_sockets(pid: u32) -> (usize, usize) {
+    let mut pipes = 0;
+    let mut sockets = 0;
+    let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).expect("read the daemon's fds");
+    for e in dir.filter_map(Result::ok) {
+        let Ok(target) = std::fs::read_link(e.path()) else {
+            continue;
+        };
+        let t = target.to_string_lossy();
+        if t.starts_with("pipe:") {
+            pipes += 1;
+        } else if t.starts_with("socket:") {
+            sockets += 1;
+        }
+    }
+    (pipes, sockets)
+}
+
+fn within_slack(now: (usize, usize), base: (usize, usize)) -> bool {
+    now.0 <= base.0 + DESCRIPTOR_SLACK && now.1 <= base.1 + DESCRIPTOR_SLACK
+}
+
+/// Wait, bounded, for the daemon's count to come back to `base`, and return the
+/// count it reads then. A connection the daemon has not yet seen close may hold
+/// a socket for a moment, so the read is retried rather than taken once.
+fn settled_count(pid: u32, base: (usize, usize)) -> (usize, usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = pipes_and_sockets(pid);
+        if within_slack(now, base) || Instant::now() >= deadline {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The daemon's count before the first job, once the connection that created
+/// the service has closed.
+fn baseline(pid: u32) -> (usize, usize) {
+    std::thread::sleep(Duration::from_millis(300));
+    pipes_and_sockets(pid)
+}
+
+/// The one service of these tests: a shell that exits 0 at once, or, while
+/// `<job>/<mode>/linger` exists, execs a long sleep. `wall_clock_secs` zero is
+/// an untimed service.
+fn switch_spec(job_dir: &Path, mode: &str, wall_clock_secs: u64) -> ServiceSpec {
+    let dir = job_dir.join(mode);
+    let mut s = spec(job_dir, mode, "none", "grant");
+    s.command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!(
+            "echo ran >> {d}/ran; if [ -e {d}/linger ]; then exec sleep 300; fi; exit 0",
+            d = dir.display()
+        ),
+    ];
+    s.limits.wall_clock_secs = Some(wall_clock_secs);
+    s
+}
+
+/// A request ID no other request of this test process has used.
+fn fresh_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1 << 32);
+    N.fetch_add(1, Ordering::SeqCst)
+}
+
+fn create_switch(d: &Daemon, f: &Fixture, mode: &str, wall_clock_secs: u64) -> SessionId {
+    std::fs::create_dir_all(f.job.join(mode)).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let created = d
+        .client()
+        .submit(&envelope(
+            &session,
+            fresh_request(),
+            None,
+            None,
+            Mutation::Create {
+                spec: switch_spec(&f.job, mode, wall_clock_secs),
+            },
+        ))
+        .expect("create");
+    assert_eq!(succeeded(&created)["generation"], json!(1));
+    session
+}
+
+/// Prepare the next incarnation of generation 1: its id and held pid, or the answer.
+fn prepare_next(d: &Daemon, session: &SessionId) -> Result<(IncarnationId, u32), BackendError> {
+    let op = d.client().submit(&envelope(
+        session,
+        fresh_request(),
+        Some(1),
+        None,
+        Mutation::Prepare,
+    ))?;
+    match &op.state {
+        OperationState::Succeeded { result } => Ok((
+            IncarnationId::parse(result["incarnation"].as_str().unwrap()).unwrap(),
+            result["pid"].as_u64().unwrap() as u32,
+        )),
+        other => panic!("prepare neither succeeded nor was refused: {other:?}"),
+    }
+}
+
+fn activate_inc(
+    d: &Daemon,
+    session: &SessionId,
+    inc: &IncarnationId,
+) -> Result<Operation, BackendError> {
+    d.client().submit(&envelope(
+        session,
+        fresh_request(),
+        Some(1),
+        Some(inc),
+        Mutation::Activate,
+    ))
+}
+
+fn stop_inc(d: &Daemon, session: &SessionId, inc: &IncarnationId) {
+    let stopped = d
+        .client()
+        .submit(&envelope(
+            session,
+            fresh_request(),
+            Some(1),
+            Some(inc),
+            Mutation::Stop { grace_secs: 0 },
+        ))
+        .expect("stop");
+    assert!(stopped.is_succeeded(), "{stopped:?}");
+}
+
+/// What one long run read from the daemon: before the first job, after the jobs
+/// that ended on their own, and after the jobs that were stopped.
+struct LongRun {
+    base: (usize, usize),
+    after_exits: (usize, usize),
+    after_stops: (usize, usize),
+}
+
+/// Run `jobs` jobs to their own exit, then `jobs` jobs ended by `stop`, all on
+/// one daemon process and with no `remove`, and read its descriptors.
+fn long_run(tag: &str, defeat: Option<&str>, jobs: usize) -> LongRun {
+    let f = Fixture::new(tag);
+    let client_pid = caller_pid();
+    // Hundreds of jobs on a loaded host can outlast the default 15 minute token.
+    let ttl = fastenv::socket_grant::MAX_TTL_MS.to_string();
+    let mut env = vec![
+        ("FASTENV_WIRE_CLIENT_PID", client_pid.as_str()),
+        ("FASTENV_WIRE_TOKEN_TTL_MS", ttl.as_str()),
+    ];
+    if let Some(name) = defeat {
+        env.push(("FASTENV_WIRE_DEFEAT", name));
+    }
+    let d = f.daemon(&env);
+    let pid = d.child.id();
+    let session = create_switch(&d, &f, tag, 0);
+    let base = baseline(pid);
+
+    for _ in 0..jobs {
+        let (inc, _) = prepare_next(&d, &session).expect("prepare");
+        let activated = activate_inc(&d, &session, &inc).expect("activate");
+        assert!(activated.is_succeeded(), "{activated:?}");
+        assert!(
+            wait_lifecycle(&d, &inc, Lifecycle::Exited, Duration::from_secs(15)),
+            "the job's own exit was not recorded: {:?}",
+            lifecycle_of(&d, &inc)
+        );
+    }
+    let after_exits = settled_count(pid, base);
+
+    std::fs::write(f.job.join(tag).join("linger"), b"1").unwrap();
+    for _ in 0..jobs {
+        let (inc, _) = prepare_next(&d, &session).expect("prepare");
+        let activated = activate_inc(&d, &session, &inc).expect("activate");
+        let job_pid = succeeded(&activated)["pid"].as_u64().unwrap() as u32;
+        stop_inc(&d, &session, &inc);
+        assert!(wait_gone(job_pid, Duration::from_secs(10)), "the job lives");
+        assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Exited));
+    }
+    let after_stops = settled_count(pid, base);
+    d.kill();
+    LongRun {
+        base,
+        after_exits,
+        after_stops,
+    }
+}
+
+/// A daemon that runs many short jobs, none of them removed, holds no more pipes
+/// or sockets at the end than before the first one: every job's own exit and
+/// every `stop` gives back what the daemon opened for it.
+#[test]
+fn a_long_running_server_frees_every_ended_jobs_descriptors() {
+    let r = long_run("fds", None, LONG_RUN_JOBS);
+    assert!(
+        within_slack(r.after_exits, r.base),
+        "after {LONG_RUN_JOBS} own exits with no remove the daemon holds (pipes, sockets) {:?}, \
+         against {:?} before the first job",
+        r.after_exits,
+        r.base
+    );
+    assert!(
+        within_slack(r.after_stops, r.base),
+        "after {LONG_RUN_JOBS} stops with no remove the daemon holds (pipes, sockets) {:?}, \
+         against {:?} before the first job",
+        r.after_stops,
+        r.base
+    );
+}
+
+/// Defeat run. With an ended job's descriptors kept until `remove`, the same run
+/// leaves the daemon one pipe per job it ever ran, so the test above fails.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_keeping_job_descriptors_until_remove_the_daemon_leaks_one_pipe_per_job() {
+    const JOBS: usize = 20;
+    let r = long_run("fds-off", Some("keep-job-descriptors-until-remove"), JOBS);
+    assert!(
+        r.after_exits.0 >= r.base.0 + JOBS,
+        "the defeat run: {JOBS} own exits should leave at least {JOBS} pipes behind, \
+         read {:?} against {:?}",
+        r.after_exits,
+        r.base
+    );
+    assert!(
+        r.after_stops.0 >= r.after_exits.0 + JOBS,
+        "the defeat run: {JOBS} stops should leave at least {JOBS} more pipes behind, \
+         read {:?} against {:?}",
+        r.after_stops,
+        r.after_exits
+    );
+    assert!(
+        !within_slack(r.after_exits, r.base) && !within_slack(r.after_stops, r.base),
+        "the defeat run must fail the long-running test's assertions"
+    );
+}
+
+/// The domain watchdog, for the failed `prepare` and `activate` cases. Not a
+/// test: it runs only when a test starts this binary again with
+/// FASTENV_WIRE_WATCHDOG=1, and it never returns.
+#[test]
+fn wire_lifecycle_watchdog_helper() {
+    if std::env::var("FASTENV_WIRE_WATCHDOG").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("FASTENV_WIRE_DIR").unwrap());
+    let report_path = PathBuf::from(std::env::var_os("FASTENV_WIRE_REPORT").unwrap());
+    // SAFETY: getuid cannot fail.
+    assert_ne!(unsafe { libc::getuid() }, 0, "the watchdog is rootless");
+    let host = fixture::Host::new(&dir.join("host")).expect("the fixture host");
+    let boot = host_boot_id().expect("boot id");
+    let settings = fastenv::watchdog::Settings {
+        pause_acknowledgment: std::env::var("FASTENV_WIRE_PAUSE_ACK").as_deref() == Ok("1"),
+        ..fastenv::watchdog::Settings::default()
+    };
+    let report = |line: String| {
+        let tmp = report_path.with_extension("tmp");
+        std::fs::write(&tmp, &line).unwrap();
+        std::fs::rename(&tmp, &report_path).unwrap();
+    };
+    let dog = match fastenv::watchdog::Supervisor::open(
+        &dir.join("state").join(fastenv::watchdog::DIR),
+        &boot,
+        Box::new(host.probe()),
+        Arc::new(fastenv::journal::SystemClock),
+        settings,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            report(format!("error {e}"));
+            std::process::exit(3);
+        }
+    };
+    report(format!("epoch {}", dog.epoch()));
+    dog.run();
+}
+
+/// A domain watchdog this test started; killed when dropped.
+struct Dog(Child);
+
+impl Drop for Dog {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start the domain watchdog over `f`'s state and wait until it holds the domain.
+fn start_watchdog(f: &Fixture, name: &str, pause_ack: bool) -> Dog {
+    let report = f.dir.join(format!("wd-{name}"));
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "wire_lifecycle_watchdog_helper",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("FASTENV_WIRE_WATCHDOG", "1")
+    .env("FASTENV_WIRE_DIR", &f.dir)
+    .env("FASTENV_WIRE_REPORT", &report)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    if pause_ack {
+        cmd.env("FASTENV_WIRE_PAUSE_ACK", "1");
+    }
+    let dog = Dog(cmd.spawn().expect("spawn the watchdog"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(t) = std::fs::read_to_string(&report) {
+            assert!(
+                t.starts_with("epoch "),
+                "the watchdog did not take the domain: {t}"
+            );
+            return dog;
+        }
+        assert!(Instant::now() < deadline, "the watchdog never reported");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How old the watchdog's heartbeat may be before the daemon reads it as gone.
+/// Generous, so a loaded host does not read a live watchdog as gone.
+const WIRE_WATCHDOG_STALE_MS: u64 = 5_000;
+
+/// What the failed-step test read: the baseline, then the count after each case.
+struct FailedSteps {
+    base: (usize, usize),
+    after_unacknowledged_prepare: (usize, usize),
+    after_gone_activate: (usize, usize),
+    after_refused_activate_and_stop: (usize, usize),
+}
+
+fn failed_steps(tag: &str) -> FailedSteps {
+    let f = Fixture::new(tag);
+    // The first watchdog holds the domain and acknowledges nothing.
+    let silent = start_watchdog(&f, "silent", true);
+    let client_pid = caller_pid();
+    let stale = WIRE_WATCHDOG_STALE_MS.to_string();
+    let d = f.daemon(&[
+        ("FASTENV_WIRE_CLIENT_PID", client_pid.as_str()),
+        ("FASTENV_WIRE_WATCHDOG_STALE_MS", stale.as_str()),
+        ("FASTENV_WIRE_DEADLINE_ACK_MS", "1000"),
+    ]);
+    let pid = d.child.id();
+    // A timed service, so `prepare` and `activate` each need the watchdog.
+    let session = create_switch(&d, &f, tag, 3_600);
+    let base = baseline(pid);
+
+    // A prepare refused after the launcher held the job: the deadline is never
+    // acknowledged, so the held job is abandoned.
+    match prepare_next(&d, &session) {
+        Err(BackendError::Refused(r)) => assert!(
+            r.reason.starts_with("deadline-not-acknowledged"),
+            "the prepare was refused for another reason: {r:?}"
+        ),
+        other => panic!("an unacknowledged deadline must refuse the prepare: {other:?}"),
+    }
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "the abandoned job left a cgroup: {:?}",
+        f.reserved_cgroups()
+    );
+    let after_unacknowledged_prepare = settled_count(pid, base);
+    drop(silent);
+
+    // A watchdog that acknowledges takes the domain.
+    let dog = start_watchdog(&f, "acking", false);
+
+    // An activate that fails because the held job is gone: it was killed at its barrier.
+    let (inc, held_pid) = prepare_next(&d, &session).expect("prepare under a live watchdog");
+    // SAFETY: the held job this test prepared through the daemon.
+    unsafe { libc::kill(held_pid as i32, libc::SIGKILL) };
+    assert!(
+        wait_gone(held_pid, Duration::from_secs(10)),
+        "the held job lives"
+    );
+    let failed = activate_inc(&d, &session, &inc);
+    assert!(did_not_succeed(&failed), "{failed:?}");
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Exited));
+    let after_gone_activate = settled_count(pid, base);
+
+    // An activate refused because the deadline's acknowledgment is no longer live:
+    // the watchdog that gave it is gone. The job stays held, as the contract says,
+    // and a stop with no remove gives back its descriptors.
+    let (inc, held_pid) = prepare_next(&d, &session).expect("prepare under a live watchdog");
+    drop(dog);
+    std::thread::sleep(Duration::from_millis(WIRE_WATCHDOG_STALE_MS + 1_500));
+    match activate_inc(&d, &session, &inc) {
+        Err(BackendError::Refused(r)) => assert_eq!(
+            r.missing_capability.as_deref(),
+            Some("deadline"),
+            "the activate was refused for another reason: {r:?}"
+        ),
+        other => panic!("an activate with no live acknowledgment must be refused: {other:?}"),
+    }
+    assert!(alive(held_pid), "a refused activate leaves the job held");
+    assert_eq!(f.ran_lines(tag), 0, "a refused activate ran image code");
+    stop_inc(&d, &session, &inc);
+    assert!(
+        wait_gone(held_pid, Duration::from_secs(10)),
+        "the held job lives"
+    );
+    let after_refused_activate_and_stop = settled_count(pid, base);
+    d.kill();
+    FailedSteps {
+        base,
+        after_unacknowledged_prepare,
+        after_gone_activate,
+        after_refused_activate_and_stop,
+    }
+}
+
+/// A prepare refused after the launcher held the job, an activate that fails
+/// because the held job is gone, and an activate refused for its deadline then
+/// stopped, each leave the daemon's pipes and sockets at their baseline, with
+/// no `remove`.
+#[test]
+fn a_failed_prepare_or_activate_frees_its_descriptors() {
+    let r = failed_steps("fds-fail");
+    for (what, now) in [
+        (
+            "a prepare refused after hold",
+            r.after_unacknowledged_prepare,
+        ),
+        ("an activate whose held job is gone", r.after_gone_activate),
+        (
+            "an activate refused for its deadline, then stopped",
+            r.after_refused_activate_and_stop,
+        ),
+    ] {
+        assert!(
+            within_slack(now, r.base),
+            "after {what} the daemon holds (pipes, sockets) {now:?}, against {:?} before it",
+            r.base
+        );
+    }
+}
+
+/// `remove` of a job whose descriptors were already given back at its end
+/// succeeds, and the incarnation reads removed.
+#[test]
+fn remove_after_the_descriptors_were_released_succeeds() {
+    let f = Fixture::new("fds-rm");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let session = create_switch(&d, &f, "fds-rm", 0);
+    let (inc, _) = prepare_next(&d, &session).expect("prepare");
+    activate_inc(&d, &session, &inc).expect("activate");
+    assert!(wait_lifecycle(
+        &d,
+        &inc,
+        Lifecycle::Exited,
+        Duration::from_secs(15)
+    ));
+    let removed = d.client().submit(&envelope(
+        &session,
+        fresh_request(),
+        Some(1),
+        Some(&inc),
+        Mutation::Remove,
+    ));
+    let ok = matches!(&removed, Ok(o) if o.is_succeeded());
+    let after = lifecycle_of(&d, &inc);
+    d.kill();
+    assert!(ok, "{removed:?}");
+    assert_eq!(after, Some(Lifecycle::Removed));
 }
