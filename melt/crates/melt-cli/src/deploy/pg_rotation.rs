@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 use super::{DbCredentials, Fields, Spec, Workload};
 
 /// A database password is a Tier 1 vault entry (ccsd ADR 0008).
-const TIER: u8 = 1;
+pub(super) const TIER: u8 = 1;
 /// A bound session lasts at most this long (runtime chapter 7, step 2).
 pub(super) const SESSION_SECS: u64 = 60;
 pub(super) const CCSD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,6 +96,21 @@ pub struct PgRotationSpec {
     /// Grant the group table and sequence rights on schema `public`, but for the names listed.
     pub grant_tables: Option<GrantTables>,
     pub broker_bin: Option<PathBuf>,
+    /// True for a `pg_rotation:` entry: its broker starts in rotation mode. False for a `telemetry_readers:` entry
+    /// (`super::telemetry_readers`), which shares the session bind, the launch, the supervisor and the stop, and
+    /// whose broker gets no `--rotation-*` flag. Its group, pair, rotation administrator and `admin_path` are empty.
+    pub rotation: bool,
+}
+
+impl PgRotationSpec {
+    /// How this entry names itself in what the deploy prints.
+    pub fn label(&self) -> String {
+        if self.rotation {
+            format!("pg_rotation {}", self.role)
+        } else {
+            format!("telemetry reader {}", self.role)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -169,7 +184,7 @@ pub(super) fn me() -> u32 {
 }
 
 /// A Postgres role name this module puts in SQL: lowercase letters, digits and `_`, 1 to 63 bytes, a letter or `_` first.
-fn valid_role(n: &str) -> bool {
+pub(super) fn valid_role(n: &str) -> bool {
     !n.is_empty()
         && n.len() <= 63
         && !n.starts_with(|c: char| c.is_ascii_digit())
@@ -183,7 +198,7 @@ pub(super) fn is_host_port(v: &str) -> bool {
         .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
 }
 
-fn valid_vault_path(p: &str) -> bool {
+pub(super) fn valid_vault_path(p: &str) -> bool {
     p.starts_with('/')
         && p.len() > 1
         && p.len() <= 200
@@ -192,7 +207,7 @@ fn valid_vault_path(p: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
 }
 
-fn endpoint_of(what: &str, f: &mut Fields<'_>) -> Result<Endpoint, String> {
+pub(super) fn endpoint_of(what: &str, f: &mut Fields<'_>) -> Result<Endpoint, String> {
     let endpoint = PathBuf::from(f.required("endpoint")?);
     let socket = f
         .number("socket")?
@@ -386,6 +401,7 @@ fn parse_entry(i: usize, v: &Value) -> Result<PgRotationSpec, String> {
         member_of,
         grant_tables,
         broker_bin,
+        rotation: true,
     })
 }
 
@@ -494,14 +510,17 @@ pub(super) fn lock_state(spec: &Spec) -> Result<fs::File, String> {
     }
 }
 
-fn ccsd_failure(d: &PgRotationSpec, step: &str, e: CcsdError) -> String {
+pub(super) fn ccsd_failure(d: &PgRotationSpec, step: &str, e: CcsdError) -> String {
+    let paths = if d.rotation {
+        format!("{} and {}", d.path, d.admin_path)
+    } else {
+        d.path.clone()
+    };
     format!(
-        "pg_rotation {}: CCSD at {} refused {step}: {e}. It needs the deploying UID as an --admin, and a policy that allows UID {} on {} and {}",
-        d.role,
+        "{}: CCSD at {} refused {step}: {e}. It needs the deploying UID as an --admin, and a policy that allows UID {} on {paths}",
+        d.label(),
         d.ccsd_socket.display(),
         d.owner_uid,
-        d.path,
-        d.admin_path
     )
 }
 
@@ -516,8 +535,8 @@ pub(crate) fn plan_lines(spec: &Spec) -> Vec<String> {
                 "starts ccsd-pg-broker in rotation mode"
             };
             format!(
-                "pg_rotation {}: provisions rotation admin {}, group {} and logins {} and {} once through the admin broker at {}, then {have} at {}",
-                d.role,
+                "{}: provisions rotation admin {}, group {} and logins {} and {} once through the admin broker at {}, then {have} at {}",
+                d.label(),
                 d.rotation_admin,
                 d.group,
                 d.blue,
@@ -544,7 +563,17 @@ pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
         for (what, uid) in [("owner_uid", d.owner_uid), ("broker_uid", d.broker_uid)] {
             if uid == 0 {
                 out.push(format!(
-                    "pg_rotation {}: {what} is root (0). CCSD refuses root as a session's principal and the broker refuses to run as root",
+                    "{}: {what} is root (0). CCSD refuses root as a session's principal and the broker refuses to run as root",
+                    d.label()
+                ));
+            }
+        }
+    }
+    for (i, d) in spec.telemetry_readers.iter().enumerate() {
+        for (what, uid) in [("owner_uid", d.owner_uid), ("broker_uid", d.broker_uid)] {
+            if uid == 0 {
+                out.push(format!(
+                    "telemetry_readers[{i}] ({}): {what} is root (0). CCSD refuses root as a session's principal and the broker refuses to run as root",
                     d.role
                 ));
             }
@@ -622,12 +651,37 @@ pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
             ));
         }
     }
+    for (i, d) in spec.telemetry_readers.iter().enumerate() {
+        let at = format!("accounts: separate: telemetry_readers[{i}] ({})", d.role);
+        if d.owner_uid == admin {
+            out.push(format!(
+                "{at}: owner_uid is the deploying UID {admin}, which is CCSD's administrator. Name the operator's own UID"
+            ));
+        }
+        if d.broker_uid == admin {
+            out.push(format!(
+                "{at}: broker_uid is the deploying UID {admin}, which is CCSD's administrator. Name an account of the broker's own"
+            ));
+        }
+        if d.broker_uid == d.owner_uid {
+            out.push(format!(
+                "{at}: broker_uid and owner_uid are both {}. The broker and the operator are two accounts",
+                d.owner_uid
+            ));
+        }
+        if let Some((_, w)) = seen.iter().find(|(u, _)| *u == d.broker_uid) {
+            out.push(format!(
+                "{at}: broker_uid {} is the account of {w}. A broker's account runs no workload",
+                d.broker_uid
+            ));
+        }
+    }
     out
 }
 
 /// The sockets the declarations will listen on, which a plan must not call missing.
 pub(crate) fn declared_sockets(spec: &Spec) -> Vec<PathBuf> {
-    spec.pg_rotation.iter().map(|d| d.broker.path()).collect()
+    spec.brokers().map(|d| d.broker.path()).collect()
 }
 
 /// Provisions and starts every declaration. `Ok` lines say what happened. An `Err` names the declaration and the
@@ -650,12 +704,12 @@ pub(crate) fn ensure(spec: &Spec) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
+pub(super) fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
     let p = d.admin_broker.path();
     if !is_socket(&p) {
         return Err(format!(
-            "pg_rotation {}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the administrator {} on database {} first, because provisioning reaches Postgres only through it",
-            d.role,
+            "{}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the administrator {} on database {} first, because provisioning reaches Postgres only through it",
+            d.label(),
             p.display(),
             d.admin_role,
             d.database
@@ -676,8 +730,8 @@ fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String> {
             return database_not_running(d, &p);
         }
         format!(
-            "pg_rotation {}: cannot log in as {} through its broker at {}: {e}",
-            d.role,
+            "{}: cannot log in as {} through its broker at {}: {e}",
+            d.label(),
             d.admin_role,
             p.display()
         )
@@ -694,8 +748,8 @@ const UPSTREAM_UNREACHABLE: &str = "ccsd broker: upstream unreachable";
 /// (`docs/design/deploy.md`, "Redeploy after stop").
 fn database_not_running(d: &PgRotationSpec, broker: &Path) -> String {
     format!(
-        "pg_rotation {}: the administrator's broker at {} cannot reach its Postgres (this entry's upstream is {}). The database is most likely not running, as after melt deploy stop or on a new host: pg_rotation provisions before melt deploy starts any service. Run the database-alone step first: melt deploy a spec with only the database service and its setup jobs (deploy/database.yaml from melt new). Then give the broker a new session if its own has ended, and run melt deploy on this spec again. If the database does run, check the broker's --upstream. See melt/docs/design/deploy.md, \"Redeploy after stop\"",
-        d.role,
+        "{}: the administrator's broker at {} cannot reach its Postgres (this entry's upstream is {}). The database is most likely not running, as after melt deploy stop or on a new host: pg_rotation and telemetry_readers provision before melt deploy starts any service. Run the database-alone step first: melt deploy a spec with only the database service and its setup jobs (deploy/database.yaml from melt new). Then give the broker a new session if its own has ended, and run melt deploy on this spec again. If the database does run, check the broker's --upstream. See melt/docs/design/deploy.md, \"Redeploy after stop\"",
+        d.label(),
         broker.display(),
         d.upstream
     )
@@ -728,7 +782,7 @@ fn roles_present(admin: &mut Connection, d: &PgRotationSpec) -> Result<Vec<Strin
                 Some(names[3].as_str()),
             ],
         )
-        .map_err(|e| format!("pg_rotation {}: cannot read pg_roles: {e}", d.role))?;
+        .map_err(|e| format!("{}: cannot read pg_roles: {e}", d.label()))?;
     Ok(rows
         .rows
         .iter()
@@ -737,11 +791,11 @@ fn roles_present(admin: &mut Connection, d: &PgRotationSpec) -> Result<Vec<Strin
 }
 
 fn q(d: &PgRotationSpec, name: &str) -> Result<String, String> {
-    quote_ident(name).map_err(|_| format!("pg_rotation {}: {name} holds a NUL", d.role))
+    quote_ident(name).map_err(|_| format!("{}: {name} holds a NUL", d.label()))
 }
 
 fn lit(d: &PgRotationSpec, s: &str) -> Result<String, String> {
-    quote_literal(s).map_err(|_| format!("pg_rotation {}: a value holds a NUL", d.role))
+    quote_literal(s).map_err(|_| format!("{}: a value holds a NUL", d.label()))
 }
 
 /// The statements of the ceremony in one batch, so Postgres makes all of it or none. Passwords arrive as verifiers.
@@ -808,8 +862,12 @@ fn provision(d: &PgRotationSpec) -> Result<String, String> {
     let present = roles_present(&mut admin, d)?;
     if present.len() == names.len() {
         return Ok(format!(
-            "pg_rotation {}: roles {}, {}, {} and {} exist, so nothing was provisioned and no password changed",
-            d.role, d.rotation_admin, d.group, d.blue, d.green
+            "{}: roles {}, {}, {} and {} exist, so nothing was provisioned and no password changed",
+            d.label(),
+            d.rotation_admin,
+            d.group,
+            d.blue,
+            d.green
         ));
     }
     if !present.is_empty() {
@@ -819,8 +877,8 @@ fn provision(d: &PgRotationSpec) -> Result<String, String> {
             .map(|n| n.as_str())
             .collect();
         return Err(format!(
-            "pg_rotation {}: part of the role set exists ({}) and part is missing ({}). Drop the part or make the rest by hand, because a deploy does not guess which password the survivors hold",
-            d.role,
+            "{}: part of the role set exists ({}) and part is missing ({}). Drop the part or make the rest by hand, because a deploy does not guess which password the survivors hold",
+            d.label(),
             present.join(", "),
             missing.join(", ")
         ));
@@ -835,8 +893,8 @@ fn provision(d: &PgRotationSpec) -> Result<String, String> {
     let connect = || {
         CcsdClient::connect(&d.ccsd_socket, CCSD_TIMEOUT).map_err(|e| {
             format!(
-                "pg_rotation {}: cannot reach the CCSD daemon at {}: {e}",
-                d.role,
+                "{}: cannot reach the CCSD daemon at {}: {e}",
+                d.label(),
                 d.ccsd_socket.display()
             )
         })
@@ -866,10 +924,10 @@ fn provision(d: &PgRotationSpec) -> Result<String, String> {
     )?);
     admin
         .batch_execute(&sql)
-        .map_err(|e| format!("pg_rotation {}: provisioning the roles failed: {e}", d.role))?;
+        .map_err(|e| format!("{}: provisioning the roles failed: {e}", d.label()))?;
     Ok(format!(
-        "pg_rotation {}: provisioned rotation admin {}, group {} and logins {} (active) and {}, and stored {} and {} in CCSD",
-        d.role, d.rotation_admin, d.group, d.blue, d.green, d.path, d.admin_path
+        "{}: provisioned rotation admin {}, group {} and logins {} (active) and {}, and stored {} and {} in CCSD",
+        d.label(), d.rotation_admin, d.group, d.blue, d.green, d.path, d.admin_path
     ))
 }
 
@@ -901,12 +959,12 @@ pub(super) fn hex(b: &[u8]) -> String {
 }
 
 /// Start the broker in rotation mode under a session this process binds as a CCSD administrator.
-fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
+pub(super) fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
     let sock = d.broker.path();
     if listening(&sock) {
         return Ok(format!(
-            "pg_rotation {}: a broker already listens at {}, so none was started",
-            d.role,
+            "{}: a broker already listens at {}, so none was started",
+            d.label(),
             sock.display()
         ));
     }
@@ -914,8 +972,8 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
         // A broker that died leaves its socket. Nothing answers on it.
         fs::remove_file(&sock).map_err(|e| {
             format!(
-                "pg_rotation {}: cannot remove the stale socket {}: {e}",
-                d.role,
+                "{}: cannot remove the stale socket {}: {e}",
+                d.label(),
                 sock.display()
             )
         })?;
@@ -923,9 +981,17 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
     let child = launch(spec, d, false)?;
     // Detached: the broker is its own process, and nothing here waits on it.
     drop(child);
+    if !d.rotation {
+        return Ok(format!(
+            "{}: started ccsd-pg-broker at {} for UID {}",
+            d.label(),
+            sock.display(),
+            d.owner_uid
+        ));
+    }
     Ok(format!(
-        "pg_rotation {}: started ccsd-pg-broker in rotation mode at {} (pair {} and {}, group {})",
-        d.role,
+        "{}: started ccsd-pg-broker in rotation mode at {} (pair {} and {}, group {})",
+        d.label(),
         sock.display(),
         d.blue,
         d.green,
@@ -935,7 +1001,11 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
 
 /// The tag a role's service ID and digest derive from.
 fn tag_of(d: &PgRotationSpec) -> String {
-    format!("melt-pg-rotation:{}", d.role)
+    if d.rotation {
+        format!("melt-pg-rotation:{}", d.role)
+    } else {
+        format!("melt-telemetry-reader:{}", d.role)
+    }
 }
 
 /// The service ID and digest a role's session is bound with, which a renewal presents again.
@@ -962,18 +1032,17 @@ pub(super) fn launch(
 ) -> Result<std::process::Child, String> {
     let sock = d.broker.path();
     let dir = state_dir(spec);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {}: {e}", d.label(), dir.display()))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, dir.display()))?;
+        .map_err(|e| format!("{}: {}: {e}", d.label(), dir.display()))?;
 
     let mut incarnation = [0u8; 16];
     getrandom::fill(&mut incarnation).map_err(|e| format!("no randomness: {e}"))?;
     let (service_id, digest) = binding_of(d);
     let mut ccsd = CcsdClient::connect(&d.ccsd_socket, CCSD_TIMEOUT).map_err(|e| {
         format!(
-            "pg_rotation {}: cannot reach the CCSD daemon at {}: {e}",
-            d.role,
+            "{}: cannot reach the CCSD daemon at {}: {e}",
+            d.label(),
             d.ccsd_socket.display()
         )
     })?;
@@ -1000,8 +1069,8 @@ pub(super) fn launch(
     // A host restart can take the endpoint directory with it.
     fs::create_dir_all(&d.broker.endpoint).map_err(|e| {
         format!(
-            "pg_rotation {}: cannot make the endpoint directory {}: {e}",
-            d.role,
+            "{}: cannot make the endpoint directory {}: {e}",
+            d.label(),
             d.broker.endpoint.display()
         )
     })?;
@@ -1014,7 +1083,7 @@ pub(super) fn launch(
         .mode(0o600)
         .open(&sf)
         .and_then(|mut f| f.write_all(record.as_bytes()))
-        .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, sf.display()))?;
+        .map_err(|e| format!("{}: {}: {e}", d.label(), sf.display()))?;
 
     let log = log_file(spec, d);
     let stderr = fs::OpenOptions::new()
@@ -1023,7 +1092,7 @@ pub(super) fn launch(
         .truncate(true)
         .mode(0o600)
         .open(&log)
-        .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, log.display()))?;
+        .map_err(|e| format!("{}: {}: {e}", d.label(), log.display()))?;
     let program = broker_program(d);
     let mut cmd = Command::new(&program);
     cmd.arg("--core-socket")
@@ -1036,14 +1105,16 @@ pub(super) fn launch(
         .args(["--socket-number", &d.broker.socket.to_string()])
         .args(["--upstream", &d.upstream])
         .args(["--path", &d.path, "--database", &d.database])
-        .args(["--role", &d.role, "--scope", &d.scope])
-        .args(["--rotation-admin-path", &d.admin_path])
-        .args(["--rotation-admin-role", &d.rotation_admin])
-        .args(["--rotation-admin-owner-uid", &d.owner_uid.to_string()])
-        .args(["--rotation-group", &d.group])
-        .args(["--rotation-blue", &d.blue])
-        .args(["--rotation-green", &d.green])
-        .env_clear()
+        .args(["--role", &d.role, "--scope", &d.scope]);
+    if d.rotation {
+        cmd.args(["--rotation-admin-path", &d.admin_path])
+            .args(["--rotation-admin-role", &d.rotation_admin])
+            .args(["--rotation-admin-owner-uid", &d.owner_uid.to_string()])
+            .args(["--rotation-group", &d.group])
+            .args(["--rotation-blue", &d.blue])
+            .args(["--rotation-green", &d.green]);
+    }
+    cmd.env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
@@ -1055,8 +1126,9 @@ pub(super) fn launch(
         // `CAP_SETUID` and `CAP_SETGID`, which the deploying account holds or the start fails and names them.
         let gid = primary_gid(d.broker_uid).ok_or_else(|| {
             format!(
-                "pg_rotation {}: broker_uid {} has no account on this host",
-                d.role, d.broker_uid
+                "{}: broker_uid {} has no account on this host",
+                d.label(),
+                d.broker_uid
             )
         })?;
         // The endpoint directory is the broker's own: the deploying UID cannot give it away (no `CAP_CHOWN`), so the
@@ -1065,8 +1137,8 @@ pub(super) fn launch(
             Ok(m) if m.uid() == d.broker_uid => {}
             Ok(m) => {
                 return Err(format!(
-                    "pg_rotation {}: the endpoint directory {} is owned by UID {}, and the broker runs as UID {}. Make it the broker's own before the deploy",
-                    d.role,
+                    "{}: the endpoint directory {} is owned by UID {}, and the broker runs as UID {}. Make it the broker's own before the deploy",
+                    d.label(),
                     d.broker.endpoint.display(),
                     m.uid(),
                     d.broker_uid
@@ -1074,8 +1146,8 @@ pub(super) fn launch(
             }
             Err(e) => {
                 return Err(format!(
-                    "pg_rotation {}: the endpoint directory {} cannot be read ({e}). The operator makes it before the deploy, owned by UID {}, the broker's account",
-                    d.role,
+                    "{}: the endpoint directory {} cannot be read ({e}). The operator makes it before the deploy, owned by UID {}, the broker's account",
+                    d.label(),
                     d.broker.endpoint.display(),
                     d.broker_uid
                 ))
@@ -1089,8 +1161,8 @@ pub(super) fn launch(
     }
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "pg_rotation {}: cannot start {}: {e}. Name its path with broker_bin{}",
-            d.role,
+            "{}: cannot start {}: {e}. Name its path with broker_bin{}",
+            d.label(),
             program.display(),
             if separate {
                 ". Running the broker as UID {} needs CAP_SETUID and CAP_SETGID on the deploying account"
@@ -1106,14 +1178,14 @@ pub(super) fn launch(
         .truncate(true)
         .mode(0o600)
         .open(pid_file(spec, d))
-        .map_err(|e| format!("pg_rotation {}: pid file: {e}", d.role))?;
+        .map_err(|e| format!("{}: pid file: {e}", d.label()))?;
     let _ = writeln!(pid, "{}", child.id());
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!(
-                "pg_rotation {}: the broker exited ({status}): {}",
-                d.role,
+                "{}: the broker exited ({status}): {}",
+                d.label(),
                 fs::read_to_string(&log).unwrap_or_default().trim()
             ));
         }
@@ -1124,8 +1196,8 @@ pub(super) fn launch(
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "pg_rotation {}: the broker did not listen at {} within {}s: {}",
-                d.role,
+                "{}: the broker did not listen at {} within {}s: {}",
+                d.label(),
                 sock.display(),
                 READY_TIMEOUT.as_secs(),
                 fs::read_to_string(&log).unwrap_or_default().trim()
@@ -1197,8 +1269,7 @@ pub(super) fn end_process(pid: i32) -> bool {
 /// What `melt deploy status` prints for each declaration: whether the broker's CCSD session is kept alive, and the
 /// failure by name when it is not.
 pub(crate) fn status(spec: &Spec) -> Vec<String> {
-    spec.pg_rotation
-        .iter()
+    spec.brokers()
         .map(|d| super::pg_session::status_line(spec, d))
         .collect()
 }
@@ -1215,10 +1286,13 @@ pub(crate) fn resume(spec: &Spec, disabled: bool) -> (i32, Vec<String>) {
             )],
         );
     }
-    if spec.pg_rotation.is_empty() {
+    if spec.brokers().next().is_none() {
         return (
             0,
-            vec!["the spec declares no pg_rotation, so nothing was resumed".into()],
+            vec![
+                "the spec declares no pg_rotation or telemetry_readers, so nothing was resumed"
+                    .into(),
+            ],
         );
     }
     match super::unless_stopping(spec, "melt deploy resume", || resume_held(spec)) {
@@ -1231,7 +1305,7 @@ fn resume_held(spec: &Spec) -> Result<super::Report, String> {
     let _lock = lock_state(spec)?;
     let mut code = 0;
     let mut lines = Vec::new();
-    for d in &spec.pg_rotation {
+    for d in spec.brokers() {
         match super::pg_session::resume(spec, d) {
             Ok(l) => lines.extend(l),
             Err(e) => {
@@ -1248,11 +1322,11 @@ fn resume_held(spec: &Spec) -> Result<super::Report, String> {
 pub(crate) fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut left = Vec::new();
-    if spec.pg_rotation.is_empty() {
+    if spec.brokers().next().is_none() {
         return Ok(out);
     }
     let _lock = lock_state(spec)?;
-    for d in &spec.pg_rotation {
+    for d in spec.brokers() {
         // The supervisor first, or it would start the broker again.
         let supervisor = super::pg_session::stop_supervisor(spec, d);
         let broker = kill_broker(spec, d);
@@ -1262,14 +1336,11 @@ pub(crate) fn stop(spec: &Spec) -> Result<Vec<String>, String> {
                 Some(pid) if runs(pid) => {
                     gone = false;
                     left.push(format!(
-                        "pg_rotation {}: the {what} (pid {pid}) still runs after SIGKILL",
-                        d.role
+                        "{}: the {what} (pid {pid}) still runs after SIGKILL",
+                        d.label()
                     ));
                 }
-                Some(pid) => out.push(format!(
-                    "pg_rotation {}: stopped the {what} (pid {pid})",
-                    d.role
-                )),
+                Some(pid) => out.push(format!("{}: stopped the {what} (pid {pid})", d.label())),
                 None => {}
             }
         }

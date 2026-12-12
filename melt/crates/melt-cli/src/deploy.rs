@@ -50,6 +50,7 @@ pub(crate) mod pg_rotation;
 pub(crate) mod pg_session;
 pub(crate) mod plan;
 pub(crate) mod snapshot;
+pub(crate) mod telemetry_readers;
 
 /// Where a service sees its secrets.
 pub const SECRETS_TARGET: &str = "/run/secrets";
@@ -823,6 +824,10 @@ pub struct Spec {
     /// ccsd-managed database credentials: a blue and green login pair CCSD rotates, which `melt deploy` provisions and
     /// whose broker it starts in rotation mode. Empty is today's deploy.
     pub pg_rotation: Vec<pg_rotation::PgRotationSpec>,
+    /// An operator's read-only telemetry roles (`docs/design/deploy.md`, "An operator's telemetry reader"): for each,
+    /// `melt deploy` provisions a login that may only read schema `episodes`, stores its password in CCSD for the
+    /// operator's UID and starts a plain `ccsd-pg-broker` for it. Empty is today's deploy.
+    pub telemetry_readers: Vec<pg_rotation::PgRotationSpec>,
     /// `accounts: separate`: CCSD's administrator, each broker and each workload run as accounts of their own, and
     /// the deploy refuses a spec that leaves one to the deploying UID (ccsd ADR 0035, item 14). The default is the
     /// one-account model, for development and staging only.
@@ -2056,6 +2061,10 @@ impl Spec {
             None => Vec::new(),
             Some(v) => pg_rotation::parse_list(v)?,
         };
+        let telemetry_readers = match f.get("telemetry_readers") {
+            None => Vec::new(),
+            Some(v) => telemetry_readers::parse_list(v)?,
+        };
         f.done()?;
         if services.is_empty() {
             return Err("deploy spec: at least one service is required".into());
@@ -2253,6 +2262,7 @@ impl Spec {
         }
         let all: Vec<&Workload> = jobs.iter().chain(&services).collect();
         pg_rotation::check_against_workloads(&pg_rotation, &all)?;
+        telemetry_readers::check(&telemetry_readers, &jobs, &services, &pg_rotation)?;
         let spec = Spec {
             release,
             root,
@@ -2266,12 +2276,19 @@ impl Spec {
             telemetry,
             snapshot,
             pg_rotation,
+            telemetry_readers,
             separate_accounts,
         };
         spec.order()?;
         spec.check_snapshot()?;
         spec.check_registry()?;
         Ok(spec)
+    }
+
+    /// Every broker `melt deploy` starts and keeps: each `pg_rotation:` entry's, then each `telemetry_readers:`
+    /// entry's. They share the session supervisor, `melt deploy status`, `resume` and `stop`.
+    pub(crate) fn brokers(&self) -> impl Iterator<Item = &pg_rotation::PgRotationSpec> {
+        self.pg_rotation.iter().chain(&self.telemetry_readers)
     }
 
     /// The order in which a run does its steps. Without any `after` it is every job in listed order, then every
@@ -3581,6 +3598,7 @@ fn deploy_held(spec: &Spec) -> Result<Report, String> {
     // The broker it starts is the one the workloads' own checks look for, so it runs first. A spec with no
     // `pg_rotation:` is untouched.
     lines.extend(pg_rotation::ensure(spec)?);
+    lines.extend(telemetry_readers::ensure(spec)?);
     // Every refusal that needs no runtime comes before one is opened, which writes the runtime root.
     if spec
         .jobs
@@ -3896,7 +3914,7 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     if args == ["--help"] {
         return Ok((
             0,
-            format!("{usage}\nresume: after a host restart, start the session supervisor and broker of each pg_rotation entry again\nforget-job: after emptying a volume a run_once job writes, remove the job from the deployment record so the next deploy runs it\n"),
+            format!("{usage}\nresume: after a host restart, start the session supervisor and broker of each pg_rotation and telemetry_readers entry again\nforget-job: after emptying a volume a run_once job writes, remove the job from the deployment record so the next deploy runs it\n"),
         ));
     }
     if let [sub, file, role] = args {
