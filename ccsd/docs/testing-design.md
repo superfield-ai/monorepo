@@ -91,6 +91,8 @@ Use Rust for the runner/driver to fit the workspace, with protocol-independent f
 
 Containers on one kernel do not prove containment from host root. L2 must use independent host trust domains; its test controller/hypervisor remains trusted. A local fake seal backend proves interface behavior, not TPM/KMS/Enclave resistance.
 
+The two-host suite of 11 December 2026 (`crates/core/tests/two_host_process.rs`, feature `ccsd-m5-two-host-evidence-optional`) runs at the tier `two-container-local`: two containers with their own network namespace, address, disk and identity on one kernel. Its evidence check names the tier from the hosts' `boot_id`, and it reports `two-vm-local` only for two kernels. It is not L2. The PKCS#11 seal it qualifies runs on a software token (`pkcs11-software-token`), which proves the interface, not hardware resistance.
+
 ### 3.3 Result semantics and making the harness first
 
 An initial deliberately unsafe specimen uses synthetic secrets in environment variables; exposure probes must find those known leaks. A second deliberately overpermissive specimen grants the wrong principal access; service-side authorization assertions must catch it. These are harness self-tests, never proposed CCSD implementations.

@@ -10,9 +10,17 @@ description = "Hosted entry point for Superfield repositories and workloads"
 # (ci/affected-packages.py). `scripts/ci-gates.sh` fails when a test builds a package not named here.
 [package.metadata.ci]
 builds = ["ccsd-core", "melt-cli", "fastenv"]
-# Run-time reads: tests/dave.rs runs ../blueprint/engine/serve.ts, and src/engine_promotion.rs reads
-# research-program.md and thresholds.json. blueprint/ is a lane that selects no Cargo package, so these select it.
-reads = ["blueprint/engine", "blueprint/docs/research-program.md", "blueprint/evaluation/thresholds.json"]
+# Run-time reads: tests/dave.rs runs ../blueprint/engine/serve.ts, src/engine_promotion.rs reads
+# research-program.md and thresholds.json, and tests/hosted_owner_repos_dataset.rs runs the harness on the owner-repos
+# set. blueprint/ is a lane that selects no Cargo package, so these select it.
+reads = [
+    "blueprint/engine",
+    "blueprint/docs/research-program.md",
+    "blueprint/evaluation",
+    "blueprint/evaluate_baselines.ts",
+    "blueprint/tests/fixtures/reviewed-owner-repos.json",
+    "blueprint/tests/fixtures/owner-repos-sources.json",
+]
 
 [[bin]]
 name = "superfield-platform"

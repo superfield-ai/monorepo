@@ -221,14 +221,21 @@ fn app_entry(
         tenant.name,
         digest,
         &format!(
-            "    env:\n      PORT: {port}\n      APP_VERSION: \"{version}\"\n      APP_HEALTHY: \"{}\"\n      APP_TRACE_ID: {trace}\n      OTEL_EXPORTER_OTLP_ENDPOINT: https://{addr}:{edge}/v1/telemetry\n      OTEL_TOKEN_FILE: /run/secrets/token\n      OTEL_CA_FILE: /run/secrets/ca\n    secrets: {{token: {}, ca: {}}}\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n    stop_grace_secs: 2\n",
+            "    env:\n      PORT: {port}\n      APP_VERSION: \"{version}\"\n      APP_HEALTHY: \"{}\"\n      APP_TRACE_ID: {trace}\n      OTEL_EXPORTER_OTLP_ENDPOINT: https://{addr}:{edge}/v1/telemetry\n      OTEL_TOKEN_FILE: /run/secrets/token\n{connect}      OTEL_CA_FILE: /run/secrets/ca\n    secrets: {{token: {}, ca: {}}}\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n    stop_grace_secs: 2\n",
             u8::from(healthy),
             tenant.ingest.display(),
             ca.display(),
             port = tenant.port.port,
             trace = tenant.trace,
-            addr = t.addr,
+            addr = t.host(),
             edge = h.edge_port,
+            // On the ACME tier the endpoint names the DNS name, which TLS verifies, and the app connects to the
+            // address, since a workload on the unprivileged tier reaches no DNS server.
+            connect = if t.acme.is_some() {
+                format!("      OTEL_EXPORTER_OTLP_CONNECT: {}:{}\n", t.addr, h.edge_port)
+            } else {
+                String::new()
+            },
         ),
         &[h.edge_port],
     )
@@ -248,14 +255,16 @@ fn customer_apps_on_the_host_target_survive_a_restart_roll_back_and_export_telem
     assert!(platform != app1 && app1 != app2, "the images must differ");
 
     // The edge's public origin is the host target's address, which `sf` and the apps reach without a resolver.
-    // The DNS name is probed by name below.
+    // The DNS name is probed by name below. On the `local-acme-separate-host` tier the origin is the DNS name, which
+    // the host's resolver answers, since the ACME certificate names only the name.
     let edge = h
         .edge(
             &platform,
             &token,
             &format!(
                 "      PLATFORM_PUBLIC_ORIGIN: https://{}:{}\n",
-                t.addr, t.port
+                t.host(),
+                t.port
             ),
         )
         .replace(
@@ -275,7 +284,7 @@ fn customer_apps_on_the_host_target_survive_a_restart_roll_back_and_export_telem
     assert_eq!(run.code, 0, "{}", run.text);
     assert_eq!(h.service(&alone, "platform").0, "healthy");
     let mut api: Target = h.target("platform", h.edge_port, &platform);
-    api.origin = format!("https://{}:{}", t.addr, t.port);
+    api.origin = format!("https://{}:{}", t.host(), t.port);
     api.ca = Some(t.ca.clone());
     let (s, body) = t.curl(&t.ca, "GET", "/health", "", "").unwrap();
     assert_eq!(s, 200, "{body}");
@@ -485,9 +494,15 @@ fn customer_apps_on_the_host_target_survive_a_restart_roll_back_and_export_telem
     );
 
     record(&format!(
-        "target={} tier=\"{}\" tls=verified-by-deploy-configured-authority apps=2 tenants=2 restart=all-workloads-killed-and-redeployed telemetry=per-tenant cross-tenant-reads-refused={denied} broken-release=rolled-back not-proven=\"real production address, public DNS or authority, deploy executor launching the app\"",
+        "target={} tier=\"{}\" {} tls=verified apps=2 app-export=\"{}\" tenants=2 restart=all-workloads-killed-and-redeployed telemetry=per-tenant cross-tenant-reads-refused={denied} broken-release=rolled-back not-proven=\"real production address, public DNS or authority, deploy executor launching the app\"",
         t.named(),
-        t.tier()
+        t.tier(),
+        t.chain_note(&h.scratch),
+        if t.acme.is_some() {
+            "to the address, TLS verified for the name: a workload on the unprivileged tier reaches no DNS server"
+        } else {
+            "to the address"
+        }
     ));
     h.stop(&v1);
 }

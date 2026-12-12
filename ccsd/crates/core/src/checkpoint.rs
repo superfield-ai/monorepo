@@ -351,6 +351,9 @@ pub struct RemoteCheckpointStore {
     socket: PathBuf,
     /// Core's publisher key. With it every publish is signed.
     publisher: Option<Arc<CheckpointSigner>>,
+    /// The service's UID. With it nothing is sent to a socket the kernel says
+    /// another UID listens on (review of 11 December 2026, finding C3).
+    peer_uid: Option<u32>,
 }
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -360,7 +363,16 @@ impl RemoteCheckpointStore {
         Self {
             socket: socket.to_path_buf(),
             publisher: None,
+            peer_uid: None,
         }
+    }
+
+    /// Talks only to a service whose kernel-reported UID is `uid`. A socket
+    /// held by any other UID is [`CheckpointError::Invalid`] and is sent
+    /// nothing.
+    pub fn with_peer_uid(mut self, uid: u32) -> Self {
+        self.peer_uid = Some(uid);
+        self
     }
 
     /// Signs every publish with `signer`, the key the service pins.
@@ -372,6 +384,12 @@ impl RemoteCheckpointStore {
     fn call(&self, op: u8, payload: &[u8]) -> Result<Vec<u8>, CheckpointError> {
         let un = |_| CheckpointError::Unavailable;
         let mut c = UnixStream::connect(&self.socket).map_err(un)?;
+        if let Some(want) = self.peer_uid {
+            match ccsd_peercred::peer_credentials(&c) {
+                Ok(p) if p.uid == want => {}
+                _ => return Err(CheckpointError::Invalid),
+            }
+        }
         c.set_read_timeout(Some(DEADLINE)).map_err(un)?;
         c.set_write_timeout(Some(DEADLINE)).map_err(un)?;
         let mut req = vec![op];

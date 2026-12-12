@@ -53,6 +53,7 @@ use support::LISTEN_WAIT;
 
 use ccsd_audit::sink::{RemoteSink, StreamId};
 use ccsd_audit::verifier::{Alarm, Verifier};
+use ccsd_audit::verifier_server::fetch_epochs;
 use ccsd_core::approval::{ApprovalAction, ApprovalRequest, Bundle};
 use ccsd_core::fencing::{
     Attestation, Carrier, Exception, FenceConfig, FenceSigner, FencingMode, LocalItem1, Roster,
@@ -558,6 +559,7 @@ fn pair(tag: u8, mode: FencingMode, lifetime: u64, defeat: bool) -> Pair {
             uid: me(),
             evidence: FencingEvidence::TrustedInfrastructure,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },
@@ -650,13 +652,18 @@ fn subject(p: &Pair, status: &str) -> Subject {
     }
 }
 
+/// The verifier counts B's incarnation as newer only once B's record 1
+/// verifies under a key B names over its checked socket (review finding R1).
 fn verifier(p: &Pair) -> Verifier {
-    Verifier::new(
+    let mut v = Verifier::new(
         Box::new(RemoteSink::new(&p.sink_sock)),
         [0; 65],
         [0; 32],
         ReceiptIssuer::from_seed(&[5; 32], [4; 16]).unwrap(),
-    )
+    );
+    v.set_epochs(fetch_epochs(&p.b.socket, me()).unwrap())
+        .unwrap();
+    v
 }
 
 fn alarm_height(alarms: &[Alarm], stream: StreamId) -> Option<u64> {
@@ -664,7 +671,10 @@ fn alarm_height(alarms: &[Alarm], stream: StreamId) -> Option<u64> {
         let Alarm::OldIncarnationAdvanced {
             stream: s,
             sequence,
-        } = a;
+        } = a
+        else {
+            return None;
+        };
         (*s == stream).then_some(*sequence)
     })
 }

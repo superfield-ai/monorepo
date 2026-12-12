@@ -358,7 +358,12 @@ impl Runtime {
             g.receipt_shipper(uid)?;
             let r = g.receipts.as_ref().ok_or(Refusal::Unauthorized)?;
             let start = after.max(r.pending.base.saturating_sub(1));
-            let skip = usize::try_from(start + 1 - r.pending.base).unwrap_or(usize::MAX);
+            // Checked: `after` comes from the shipper and may be u64::MAX.
+            let skip = start
+                .checked_add(1)
+                .and_then(|n| n.checked_sub(r.pending.base))
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(usize::MAX);
             let records = r
                 .pending
                 .records

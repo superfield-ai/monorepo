@@ -158,6 +158,7 @@ fn restored(fencing: Option<FencingSetup>) -> (Env, Runtime) {
             uid: ADMIN,
             evidence,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },
@@ -322,6 +323,7 @@ fn a_restore_with_fencing_refuses_the_development_exception() {
             uid: ADMIN,
             evidence: FencingEvidence::DevelopmentUnfenced,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },

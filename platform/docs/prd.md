@@ -49,6 +49,15 @@ Decided by the owner on 28 October 2026. Platform follows the Vercel shape: a se
 | Cluster management          | The hosts and capacity a customer's deployments run on: placement, health, rollback, and scaling, administered through the API and generated UI, never through a config-file edit.      | Melt runtime, Melt scheduler               |
 | Agentic enterprise framework | Melt, the opinionated Rust framework for agentic enterprise applications, and its fully managed hosting. This is the Next.js analogue: the framework is open and the hosting is the product. | Melt                                       |
 
+**Local provider list, 11 December 2026.** Owner decision 11 December 2026 ("Optional items built against local real counterparts" in section 4 of [`docs/engineering-strategy.md`](../../docs/engineering-strategy.md)): inference provider routing and Dave are proven against real OpenAI-compatible inference servers run on the developer host, at tier `local-open-model-providers`. The list, in routing order:
+
+| Provider (ledger name)               | Server                                         | Model ID (pinned by model file sha256)                                                                 |
+| ------------------------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `local-qwen2.5-0.5b-instruct-q4_k_m` | llama.cpp `llama-server` build 13171, loopback | `qwen2.5-0.5b-instruct-q4_k_m@sha256:74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db` |
+| `local-smollm2-360m-instruct-q8_0`   | llama.cpp `llama-server` build 13171, loopback | `smollm2-360m-instruct-q8_0@sha256:48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`   |
+
+Each server requires an API key held in a 0600 file outside the repository, which `PLATFORM_DAVE_PROVIDERS_FILE` names. The hand run is the `#[ignore]`d test `dave_answers_through_each_local_open_weights_provider_and_an_outage_fails_over_with_one_bill` in `platform/tests/dave.rs`, logged in [`hand-runs/dave-local-open-model-providers-2026-12-11.log`](hand-runs/dave-local-open-model-providers-2026-12-11.log). The owner's rented providers stay optional adapters, swappable at any time by an edit of the provider list.
+
 A customer may use any one-off service without Melt. A Melt application on managed hosting uses them all through the framework. Section 5 of [`docs/engineering-strategy.md`](../../docs/engineering-strategy.md) says in what order each service ships, and the appendix there maps each to a customer milestone.
 
 ## User journeys

@@ -50,7 +50,18 @@ pub trait HostFacts {
     fn dumpable(&self) -> Option<i32>;
     /// The effective capability set of this process.
     fn cap_eff(&self) -> Option<u64>;
+    /// Every capability the process holds or can raise: effective, permitted
+    /// and ambient. A process with CapEff 0 and a full CapPrm (a root wrapper
+    /// that only called `seteuid`) can raise them again.
+    fn caps_held(&self) -> Option<u64> {
+        self.cap_eff()
+    }
     fn euid(&self) -> u32;
+    /// Whether any real, effective or saved UID or GID is 0. A saved UID of 0
+    /// lets the process `setuid(0)` back.
+    fn any_root_id(&self) -> bool {
+        self.euid() == 0
+    }
     /// Mount options of the mount that holds the path.
     fn mount_options(&self, p: &Path) -> Option<Vec<String>>;
     fn user_exists(&self, uid: u32) -> bool;
@@ -186,7 +197,12 @@ fn caps(f: &dyn HostFacts) -> Result<(), String> {
     if f.euid() == 0 {
         return Err("the process runs as root".into());
     }
-    match f.cap_eff() {
+    // Review of 11 December 2026, finding I4: CapEff and the euid alone miss a
+    // saved root UID and a permitted or ambient set that can be raised.
+    if f.any_root_id() {
+        return Err("a real, saved or group id of the process is root".into());
+    }
+    match f.caps_held() {
         Some(0) => Ok(()),
         Some(c) => Err(format!("the process holds capabilities {c:#x}")),
         None => Err("the capability set could not be read".into()),
@@ -287,12 +303,14 @@ pub fn check(s: &Spec, f: &dyn HostFacts) -> Vec<Outcome> {
         res(CONTROLS[8], no_writable_exec(f, s)),
     ];
     v.push(res(EGRESS, egress_launcher_ok(f)));
-    // Test-only. `CCSD_TEST_SKIP_INSTALL_CHECK=<control name>` skips that
-    // control, to show hardened startup then proceeds (defeat run of the
-    // process test). Without the feature the variable is not read.
+    // Test-only. `CCSD_TEST_SKIP_INSTALL_CHECK=<control name>[,<name>...]`
+    // skips those controls, and `all` skips every one, to show hardened startup
+    // then proceeds (defeat runs of the process tests). Without the feature
+    // the variable is not read.
     #[cfg(feature = "test-defeat-skip-install-check")]
     if let Ok(skip) = std::env::var("CCSD_TEST_SKIP_INSTALL_CHECK") {
-        for c in v.iter_mut().filter(|c| c.name == skip) {
+        let skipped = |name: &str| skip.split(',').any(|n| n == "all" || n == name);
+        for c in v.iter_mut().filter(|c| skipped(c.name)) {
             c.failed = None;
         }
     }
@@ -397,6 +415,17 @@ fn facts_of(m: &std::fs::Metadata) -> PathFacts {
     }
 }
 
+/// The union of the named capability sets in a `/proc/<pid>/status` text.
+/// None if any of them is missing or does not parse.
+fn status_caps(status: &str, names: &[&str]) -> Option<u64> {
+    let mut all = 0u64;
+    for n in names {
+        let l = status.lines().find_map(|l| l.strip_prefix(n))?;
+        all |= u64::from_str_radix(l.trim(), 16).ok()?;
+    }
+    Some(all)
+}
+
 impl HostFacts for RealFacts {
     fn stat(&self, p: &Path) -> Option<PathFacts> {
         std::fs::metadata(p).ok().map(|m| facts_of(&m))
@@ -423,12 +452,25 @@ impl HostFacts for RealFacts {
     }
     fn cap_eff(&self) -> Option<u64> {
         let s = std::fs::read_to_string("/proc/self/status").ok()?;
-        let l = s.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
-        u64::from_str_radix(l.trim(), 16).ok()
+        status_caps(&s, &["CapEff:"])
+    }
+    fn caps_held(&self) -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        status_caps(&s, &["CapEff:", "CapPrm:", "CapAmb:"])
     }
     fn euid(&self) -> u32 {
         // SAFETY: geteuid has no preconditions.
         unsafe { libc::geteuid() }
+    }
+    fn any_root_id(&self) -> bool {
+        let (mut r, mut e, mut s) = (0, 0, 0);
+        // SAFETY: the three pointers are valid for writes of one id each.
+        let u = unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+        let (mut gr, mut ge, mut gs) = (0, 0, 0);
+        // SAFETY: as above.
+        let g = unsafe { libc::getresgid(&mut gr, &mut ge, &mut gs) };
+        // A failed read counts as root: fail closed.
+        u != 0 || g != 0 || [r, e, s, gr, ge, gs].contains(&0)
     }
     fn mount_options(&self, p: &Path) -> Option<Vec<String>> {
         let real = std::fs::canonicalize(p).ok()?;

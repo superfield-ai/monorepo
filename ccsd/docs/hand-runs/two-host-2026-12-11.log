@@ -1,0 +1,79 @@
+# ccsd-m5-two-host-evidence-optional hand run, 2026-12-11T19:35:00Z, commit f5ad781054c2b2766cf5b9d00129ae13667c3b0e
+# host tier two-container-local (fastenv microVMs not run: firecracker is not installed on this host); docker 29.1.3, image debian:stable-slim, uid 1003, kernel 6.8.0-147-generic
+$ cargo test -p ccsd-core --test two_host_process -- --ignored --nocapture --test-threads=1
+     Running tests/two_host_process.rs ($HOME/tmp/monorepo-ci-user/wt-ccsd-m5-two-host-evidence-optional/debug/deps/two_host_process-5a911d50e3a3c15c)
+running 9 tests
+test defeat_run_one_network_namespace_and_one_identity_is_refused_as_two_host_evidence ...
+host c2h-onens-4072760-a hostname host-a address 10.231.180.10 identity 8e839b409eac6f0874b3d097e6298da5 net net:[4026533745] mnt mnt:[4026533719] uts uts:[4026533741] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-onens-WQDGey/a
+host c2h-onens-4072760-b hostname host-a address 10.231.180.10 identity 8e839b409eac6f0874b3d097e6298da5 net net:[4026533745] mnt mnt:[4026533930] uts uts:[4026533931] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-onens-WQDGey/a
+two-host evidence check: REFUSED: one network namespace on both sides (net:[4026533745]); one network address on both sides (10.231.180.10); one hostname on both sides (host-a); one host identity on both sides (8e839b409eac6f0874b3d097e6298da5); one disk on both sides ($HOME/tmp/c2h-onens-WQDGey/a)
+PASS defeat_run_one_network_namespace_and_one_identity_is_refused_as_two_host_evidence
+ok
+test defeat_run_two_hosts_a_store_without_the_head_check_believes_the_stale_snapshot ... host c2h-freshd-4072760-a hostname host-a address 10.231.187.10 identity d8ea0f0aa35cdad41c026754231f1d1a net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-freshd-RsztY8/a
+host c2h-freshd-4072760-b hostname host-b address 10.231.187.20 identity c37d901d842156be2eb650c90f8d2151 net net:[4026533935] mnt mnt:[4026533930] uts uts:[4026533931] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-freshd-RsztY8/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+host A committed twice; host B's sink holds both checkpoints
+host B: the old backup is refused StaleBackup, the newest restores with freshness proven
+stale sink snapshot on host B, old backup: ok true: old_writer NOT FENCED (--development-unfenced): the old writer may still serve
+PASS defeat_run_two_hosts_a_store_without_the_head_check_believes_the_stale_snapshot
+ok
+test relay_entry ... ok
+test two_hosts_a_partitioned_sink_denies_grants_after_the_deadline_and_a_receipt_lifts_it ... host c2h-sink-4072760-a hostname host-a address 10.231.194.10 identity 15d43b1080c3135c6d1cd7c50609a8a3 net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-sink-xAazQ9/a
+host c2h-sink-4072760-b hostname host-b address 10.231.194.20 identity adcc509064cd88533d10824067a93366 net net:[4026533872] mnt mnt:[4026533867] uts uts:[4026533868] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-sink-xAazQ9/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+across the network: acknowledged 4 of head 4, receipts from host B
+partitioned host A: grants denied with code 22 after 59.998493386s without a receipt
+repaired: the backlog reached host B's sink and a receipt lifted the denial
+PASS two_hosts_a_partitioned_sink_denies_grants_after_the_deadline_and_a_receipt_lifts_it
+ok
+test two_hosts_a_replaced_host_takes_a_new_identity_and_the_old_one_is_refused ... host c2h-identity-4072760-a hostname host-a address 10.231.201.10 identity f2ff44f913c97fb20644071610936c2c net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-identity-y5x2Q1/a
+host c2h-identity-4072760-b hostname host-b address 10.231.201.20 identity b06e52398eefae58ec0f3a4f955064c5 net net:[4026533872] mnt mnt:[4026533867] uts uts:[4026533868] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-identity-y5x2Q1/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+host B restored shard A into incarnation 2: old identity 326bac44293f77fa9efa9307a6ec9a79 new identity 30692b8c19bdc4b47e4cbf8e780375c6
+returned host A with the revoked identity: refused to start
+the new identity on host B serves shard A's secret; shard B and the service KEK unchanged
+PASS two_hosts_a_replaced_host_takes_a_new_identity_and_the_old_one_is_refused
+ok
+test two_hosts_external_freshness_restore_refuses_a_stale_sink_snapshot ... host c2h-fresh-4072760-a hostname host-a address 10.231.208.10 identity 35752ed16da63b5125ce2cfe9ba808bf net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-fresh-QUKybU/a
+host c2h-fresh-4072760-b hostname host-b address 10.231.208.20 identity be00180f51ca8cc5177f3c97741cf954 net net:[4026533872] mnt mnt:[4026533867] uts uts:[4026533868] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-fresh-QUKybU/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+host A committed twice; host B's sink holds both checkpoints
+host B: the old backup is refused StaleBackup, the newest restores with freshness proven
+stale sink snapshot on host B, old backup: ok false: ccsd-ctl: restore refused: Vault(CheckpointUnavailable)
+PASS two_hosts_external_freshness_restore_refuses_a_stale_sink_snapshot
+ok
+test two_hosts_recovery_after_a_partition_and_a_lost_seal_service ... host c2h-recover-4072760-a hostname host-a address 10.231.215.10 identity 4594bff85818bcb0c9a3419a24227cc6 net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-recover-3W3cTc/a
+host c2h-recover-4072760-b hostname host-b address 10.231.215.20 identity 3ed95b22f6ec51b5fad2b7a4c51878c5 net net:[4026533872] mnt mnt:[4026533867] uts uts:[4026533868] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-recover-3W3cTc/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+partitioned host A: shard A refused to start: ccsd: --store: cannot open $HOME/tmp/c2h-recover-3W3cTc/a/store: Vault(Seal(ServiceNotAuthenticated))
+repaired: shard A starts again and serves over the network
+seal service down on host B: shard A refused to start
+recovered: the service returned with the same key and shard A's enrollment intact
+PASS two_hosts_recovery_after_a_partition_and_a_lost_seal_service
+ok
+test two_hosts_shard_access_enrollment_and_containment ... host c2h-access-4072760-a hostname host-a address 10.231.22.10 identity b444d77bb0c795db5996c27e9d4bf765 net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-access-B0ocQg/a
+host c2h-access-4072760-b hostname host-b address 10.231.22.20 identity a3255b8482d7788ed094bbcf9f378236 net net:[4026533872] mnt mnt:[4026533867] uts uts:[4026533868] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-access-B0ocQg/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+tier two-container-local: shard A in c2h-access-4072760-a reaches the seal service in c2h-access-4072760-b at 10.231.22.20:7001
+enrolled: host A store dabfee71e79723a78276563ee5bb725a instance 7175c701c5655060c28e71a26ed0416d, host B store 931044269d341cf48445c20a17b0eb26 instance 325ed13979fece59952efde6ca89650c
+containment: no KEK and no plaintext in host A's view; neither host sees the other's disk; one kernel shared, so host root is not contained
+clone on host B refused at start
+PASS two_hosts_shard_access_enrollment_and_containment
+ok
+test two_hosts_the_service_kek_rotation_waits_for_a_partitioned_shard ... host c2h-rotate-4072760-a hostname host-a address 10.231.29.10 identity 40e293c844d9e187151d42507b4c190e net net:[4026533746] mnt mnt:[4026533741] uts uts:[4026533742] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-rotate-uYIwr6/a
+host c2h-rotate-4072760-b hostname host-b address 10.231.29.20 identity 3dc69598f24d29afedbddd1450c40a74 net net:[4026533872] mnt mnt:[4026533867] uts uts:[4026533868] boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9 kernel 6.8.0-147-generic disk $HOME/tmp/c2h-rotate-uYIwr6/b
+two-host evidence check: ACCEPTED, tier two-container-local
+one kernel is shared (boot_id 0ccf7c42-5aaa-416b-9102-157484f2e9c9): not separate machines
+partitioned host A: rotate-kek failed: ccsd-ctl: seal rotate-kek: refused: Vault(Seal(ServiceNotAuthenticated)); nothing changed
+promote refused while shard A has not rewrapped: ccsd-ctl: seal-service promote: RotationIncomplete
+repaired: shard A rewrapped over the network, the KEK promoted, both shards reopen
+PASS two_hosts_the_service_kek_rotation_waits_for_a_partitioned_shard
+ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 375.46s
+exit 0

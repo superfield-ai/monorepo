@@ -17,10 +17,11 @@
 //! * Provider and local expiry are separate. A provider window longer than the
 //!   one reserved is rejected. It is never truncated or relabeled.
 //!
-//! What is not implemented: any real provider wire adapter (the GitHub App
-//! installation token path of ADR 0002 is built in `provider_github.rs`, with
-//! its App JWT signed by core in `app_jwt.rs`, and proven against a fixture
-//! only). `inspect` reconciliation of an ambiguous mint is the optional
+//! Real provider adapters: the Forgejo access token adapter
+//! (`provider_forgejo.rs`) is proven against a real local Forgejo at the tier
+//! local-forge-provider. The GitHub App installation token path of ADR 0002 is
+//! built in `provider_github.rs`, with its App JWT signed by core in
+//! `app_jwt.rs`, and proven against a fixture only. `inspect` reconciliation of an ambiguous mint is the optional
 //! [`ProviderAdapter::inspect`] below, proven against the fixture only. The optional
 //! `stage_rotation`, `canary` and `retire` operations (ADR 0007) have a
 //! default body that reports `Unsupported`: an adapter that does not implement

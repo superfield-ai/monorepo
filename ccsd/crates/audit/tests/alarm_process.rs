@@ -21,6 +21,14 @@
 //!   `--test-reset-heights` the same run raises nothing, so the test above
 //!   fails against it.
 //! * `a_damaged_or_missing_heights_file_refuses_receipts_and_names_the_file`.
+//! * `junk_at_a_newer_incarnation_refuses_no_receipt_and_freezes_nothing`
+//!   (review finding R1, feature
+//!   `ccsd-review-verifier-newer-incarnation-from-authenticated-source`): junk
+//!   appended through the sink socket to stream `(store, u64::MAX, 0)` neither
+//!   refuses a receipt for the live stream nor changes the frozen heights, and
+//!   raises one alarm, not one per record.
+//! * `defeat_the_directory_name_rule_refuses_the_live_stream_for_junk`: with
+//!   `--test-incarnation-by-name` the same run is refused as `OldIncarnation`.
 //!
 //! One UID is expected: the two processes are not two accounts.
 //!
@@ -132,6 +140,13 @@ impl Rig {
         self.verifier = Some(ready(c));
     }
 
+    /// Pins `c`'s audit key in the verifier's key file, as an operator pins
+    /// the key of a restarted core. The receipt path and the alarm thread
+    /// both read it.
+    fn pin(&self, c: &Chain) {
+        std::fs::write(self.dir.join("v/key"), hex(&c.signer.public_key())).unwrap();
+    }
+
     fn alarms(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("v/alarms"))
             .unwrap_or_default()
@@ -158,6 +173,7 @@ fn advance_old(rig: &mut Rig, skip: bool) -> Chain {
         rig.sink.append(old.stream, s, &old.object(s)).unwrap();
     }
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
+    rig.pin(&new);
     rig.start_with(skip, &["--init-frozen-heights", "1"]);
     pause();
     assert!(rig.alarms().is_empty(), "alarm before any advance");
@@ -222,6 +238,7 @@ fn restart_after_gap(rig: &mut Rig, extra: &[&str]) -> Chain {
         rig.sink.append(old.stream, s, &old.object(s)).unwrap();
     }
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
+    rig.pin(&new);
     rig.start_with(false, &["--init-frozen-heights", "1"]);
     pause();
     rig.verifier = None;
@@ -275,6 +292,7 @@ fn a_damaged_or_missing_heights_file_refuses_receipts_and_names_the_file() {
         rig.sink.append(old.stream, s, &old.object(s)).unwrap();
     }
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
+    rig.pin(&new);
     rig.start_with(false, &["--init-frozen-heights", "1"]);
     pause();
     let remote = ccsd_audit::verifier_server::RemoteVerifier::new(&rig.dir.join("v.sock"));
@@ -303,4 +321,99 @@ fn a_damaged_or_missing_heights_file_refuses_receipts_and_names_the_file() {
     // Restored: the refusal is about the hash again.
     std::fs::write(&file, good).unwrap();
     assert!(!ask().contains("FrozenHeights"));
+}
+
+fn junk() -> ccsd_audit::sink::StreamId {
+    ccsd_audit::sink::StreamId {
+        store_id: STORE,
+        incarnation: u64::MAX,
+        epoch: 0,
+    }
+}
+
+/// A live stream of two records under the pinned key, a running verifier,
+/// then junk appended to `(store, u64::MAX, 0)` through the sink socket.
+/// Returns the live chain and the frozen heights file as it was before the junk.
+fn live_then_junk(rig: &mut Rig, extra: &[&str]) -> (Chain, Vec<u8>) {
+    let live = Chain::new(1, 2);
+    for s in 1..=2 {
+        rig.sink.append(live.stream, s, &live.object(s)).unwrap();
+    }
+    rig.pin(&live);
+    let mut args = vec!["--init-frozen-heights", "1"];
+    args.extend_from_slice(extra);
+    rig.start_with(false, &args);
+    pause();
+    let heights = std::fs::read(rig.dir.join("v/state/frozen-heights")).unwrap();
+    rig.sink.append(junk(), 1, b"junk record one").unwrap();
+    (live, heights)
+}
+
+#[test]
+fn junk_at_a_newer_incarnation_refuses_no_receipt_and_freezes_nothing() {
+    let mut rig = Rig::new("junk");
+    let (mut live, heights) = live_then_junk(&mut rig, &[]);
+    let remote = ccsd_audit::verifier_server::RemoteVerifier::new(&rig.dir.join("v.sock"));
+    let r = remote.request(live.stream, 2, live.hash(2));
+    assert!(r.is_ok(), "the live stream is refused: {r:?}");
+    let file = rig.dir.join("v/state/frozen-heights");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        heights,
+        "frozen heights moved"
+    );
+    // The live stream and the junk stream both advance.
+    for s in 3..=4 {
+        live.push();
+        rig.sink.append(live.stream, s, &live.object(s)).unwrap();
+    }
+    rig.sink.append(junk(), 2, b"junk record two").unwrap();
+    rig.sink.append(junk(), 3, b"junk record three").unwrap();
+    assert!(wait_alarms(&rig, 1, 20), "the junk stream raised no alarm");
+    pause();
+    pause();
+    let want = format!(
+        "ALARM UnverifiedStream store={} incarnation={} epoch=0",
+        hex(&STORE),
+        u64::MAX
+    );
+    assert_eq!(
+        rig.alarms(),
+        vec![want.clone()],
+        "one alarm, not one per record"
+    );
+    assert_eq!(rig.stderr().matches(&want).count(), 1);
+    assert!(!rig.stderr().contains("OldIncarnationAdvanced"));
+    let r = remote.request(live.stream, 4, live.hash(4));
+    assert!(r.is_ok(), "the live stream is refused: {r:?}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        heights,
+        "frozen heights moved"
+    );
+    // A restart does not raise the junk stream again.
+    rig.start_verifier(false);
+    pause();
+    assert_eq!(rig.alarms(), vec![want]);
+}
+
+#[test]
+fn defeat_the_directory_name_rule_refuses_the_live_stream_for_junk() {
+    let mut rig = Rig::new("junk-defeat");
+    let (live, heights) = live_then_junk(&mut rig, &["--test-incarnation-by-name", "1"]);
+    let remote = ccsd_audit::verifier_server::RemoteVerifier::new(&rig.dir.join("v.sock"));
+    // The test above would fail: the live stream is refused for good, and
+    // the junk freezes it.
+    let e = remote.request(live.stream, 2, live.hash(2)).unwrap_err();
+    assert!(e.contains("OldIncarnation"), "{e}");
+    let file = rig.dir.join("v/state/frozen-heights");
+    let end = Instant::now() + Duration::from_secs(20);
+    while std::fs::read(&file).unwrap() == heights && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(
+        std::fs::read(&file).unwrap(),
+        heights,
+        "the live stream is frozen"
+    );
 }

@@ -227,15 +227,26 @@ impl std::fmt::Debug for SoftwareSeal {
 }
 
 /// Zero-fills, syncs and removes a key file. Best effort on a copy-on-write
-/// disk: the overwrite is not a guarantee against forensic recovery.
-fn erase_file(path: &Path) {
+/// disk: the overwrite is not a guarantee against forensic recovery. Errors
+/// when the file is still there afterwards, or the removal was not synced, so
+/// a caller never reports a KEK erased that a backup could still open (review
+/// of 11 December 2026, finding S2). A missing file is erased.
+fn erase_file(path: &Path) -> std::io::Result<()> {
     if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
         let zeros = [0u8; 8 + 8 + KEY_LEN];
         let _ = f.write_all(&zeros).and_then(|_| f.sync_all());
     }
-    let _ = fs::remove_file(path);
-    if let Some(d) = path.parent() {
-        let _ = File::open(d).and_then(|d| d.sync_all());
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::other("key file still present after erase"));
+    }
+    match path.parent() {
+        Some(d) => File::open(d).and_then(|d| d.sync_all()),
+        None => Ok(()),
     }
 }
 
@@ -391,18 +402,19 @@ impl SoftwareSeal {
 
     /// Removes a staged KEK that no committed vault uses.
     pub(crate) fn discard_next(dir: &Path) {
-        erase_file(&dir.join(KEK_NEXT_FILE));
+        let _ = erase_file(&dir.join(KEK_NEXT_FILE));
     }
 
-    /// Overwrites and removes the retired KEK. Missing is fine.
-    pub(crate) fn erase_retired(dir: &Path) {
-        erase_file(&dir.join(KEK_RETIRED_FILE));
+    /// Overwrites and removes the retired KEK. Missing is fine. Errors when
+    /// the file survives.
+    pub(crate) fn erase_retired(dir: &Path) -> Result<(), SealError> {
+        erase_file(&dir.join(KEK_RETIRED_FILE)).map_err(|_| SealError::Unavailable)
     }
 
     /// Overwrites and removes the KEK file itself (a migration to another
-    /// backend leaves it as the retired material).
-    pub(crate) fn erase_current(dir: &Path) {
-        erase_file(&dir.join(KEK_FILE));
+    /// backend leaves it as the retired material). Errors when it survives.
+    pub(crate) fn erase_current(dir: &Path) -> Result<(), SealError> {
+        erase_file(&dir.join(KEK_FILE)).map_err(|_| SealError::Unavailable)
     }
 
     pub fn path(&self) -> &Path {
@@ -439,29 +451,7 @@ impl SealBackend for SoftwareSeal {
         {
             return Err(SealError::InvalidBinding);
         }
-        let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| SealError::Unavailable)?;
-        let cipher = XChaCha20Poly1305::new((&self.kek[..]).into());
-        let aad = if defeat_binding() {
-            Vec::new()
-        } else {
-            binding.aad()
-        };
-        let ct = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: key,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| SealError::Unavailable)?;
-        let mut out = Vec::with_capacity(HEADER_LEN + ct.len());
-        out.push(BLOB_VERSION);
-        out.extend_from_slice(&binding.hash());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        Ok(out)
+        seal_blob(&self.kek, key, binding)
     }
 
     fn unseal(
@@ -470,35 +460,11 @@ impl SealBackend for SoftwareSeal {
         binding: &Binding,
         _auth: &UnsealAuth,
     ) -> Result<Zeroizing<Vec<u8>>, SealError> {
-        if blob.len() < HEADER_LEN + TAG_LEN
-            || blob.len() > HEADER_LEN + MAX_PLAINTEXT + TAG_LEN
-            || blob[0] != BLOB_VERSION
-        {
-            return Err(SealError::CorruptBlob);
-        }
+        check_blob_shape(blob)?;
         if binding.config_digest != self.config_digest() || binding.epoch != self.epoch {
             return Err(SealError::InvalidBinding);
         }
-        if !defeat_binding() && blob[1..33] != binding.hash() {
-            return Err(SealError::InvalidBinding);
-        }
-        let nonce = &blob[33..HEADER_LEN];
-        let cipher = XChaCha20Poly1305::new((&self.kek[..]).into());
-        let aad = if defeat_binding() {
-            Vec::new()
-        } else {
-            binding.aad()
-        };
-        cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: &blob[HEADER_LEN..],
-                    aad: &aad,
-                },
-            )
-            .map(Zeroizing::new)
-            .map_err(|_| SealError::CorruptBlob)
+        open_blob(&self.kek, blob, binding)
     }
 
     fn health(&self) -> Health {
@@ -508,6 +474,80 @@ impl SealBackend for SoftwareSeal {
             Health::Unavailable
         }
     }
+}
+
+/// Wraps `key` under `kek` for `binding`: `version || binding hash || nonce
+/// || ciphertext || tag`. The caller has checked the epoch, the configuration
+/// digest and the length. Shared by every backend that holds a KEK in memory
+/// while it works ([`SoftwareSeal`], `crate::pkcs11_seal::Pkcs11Seal`).
+pub(crate) fn seal_blob(
+    kek: &[u8; KEY_LEN],
+    key: &[u8],
+    binding: &Binding,
+) -> Result<Vec<u8>, SealError> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| SealError::Unavailable)?;
+    let cipher = XChaCha20Poly1305::new((&kek[..]).into());
+    let aad = if defeat_binding() {
+        Vec::new()
+    } else {
+        binding.aad()
+    };
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: key,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| SealError::Unavailable)?;
+    let mut out = Vec::with_capacity(HEADER_LEN + ct.len());
+    out.push(BLOB_VERSION);
+    out.extend_from_slice(&binding.hash());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Refuses a blob whose length or version is wrong before any key is used.
+pub(crate) fn check_blob_shape(blob: &[u8]) -> Result<(), SealError> {
+    if blob.len() < HEADER_LEN + TAG_LEN
+        || blob.len() > HEADER_LEN + MAX_PLAINTEXT + TAG_LEN
+        || blob[0] != BLOB_VERSION
+    {
+        return Err(SealError::CorruptBlob);
+    }
+    Ok(())
+}
+
+/// Opens a blob made by [`seal_blob`] under `kek` for `binding`.
+pub(crate) fn open_blob(
+    kek: &[u8; KEY_LEN],
+    blob: &[u8],
+    binding: &Binding,
+) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    check_blob_shape(blob)?;
+    if !defeat_binding() && blob[1..33] != binding.hash() {
+        return Err(SealError::InvalidBinding);
+    }
+    let nonce = &blob[33..HEADER_LEN];
+    let cipher = XChaCha20Poly1305::new((&kek[..]).into());
+    let aad = if defeat_binding() {
+        Vec::new()
+    } else {
+        binding.aad()
+    };
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: &blob[HEADER_LEN..],
+                aad: &aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| SealError::CorruptBlob)
 }
 
 /// An AEAD key built for one entry. Exposed to the vault only.
@@ -557,6 +597,29 @@ pub(crate) const AEAD_NONCE_LEN: usize = NONCE_LEN;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retired KEK that cannot be removed is reported, never claimed erased.
+    #[test]
+    fn an_erase_that_leaves_the_key_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kek");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(KEK_RETIRED_FILE), [1u8; 48]).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let r = SoftwareSeal::erase_retired(&dir);
+        let left = SoftwareSeal::has_retired(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(left, "the directory is read-only, so the file stays");
+        assert_eq!(r, Err(SealError::Unavailable));
+        assert_eq!(SoftwareSeal::erase_retired(&dir), Ok(()));
+        assert!(!SoftwareSeal::has_retired(&dir));
+        assert_eq!(
+            SoftwareSeal::erase_retired(&dir),
+            Ok(()),
+            "missing is erased"
+        );
+    }
 
     fn seal() -> (tempfile::TempDir, SoftwareSeal) {
         let d = tempfile::tempdir().unwrap();

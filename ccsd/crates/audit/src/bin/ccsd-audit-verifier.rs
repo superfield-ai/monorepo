@@ -24,6 +24,16 @@
 //! verifier refuse every receipt and name the file.
 //! The test-only `--test-skip-scan` runs the timer and never scans, and
 //! `--test-reset-heights` empties the persisted heights at start.
+//!
+//! In both modes the process at `--sink` must run as `--sink-uid N` (default:
+//! the verifier's own UID). The kernel's answer is checked before a byte is
+//! sent, so a process that bound the sink path first cannot serve records the
+//! sink never kept (review finding R4). With `--serve`, `--socket-gid GID`
+//! opens the socket 0660 to that group (ADR 0038), and `--allow-uid U1,U2`
+//! names the peers answered (default: the verifier's own UID). The test-only
+//! `--test-skip-sink-peer-check 1` skips the sink check (the defeat run).
+//! The test-only `--test-incarnation-by-name` counts any stream id the sink
+//! holds as proof of its incarnation, the rule before review finding R1.
 
 use std::path::PathBuf;
 
@@ -38,6 +48,24 @@ fn arr<const N: usize>(s: &str) -> [u8; N] {
     unhex(s)
         .and_then(|v| v.try_into().ok())
         .expect("bad hex length")
+}
+
+/// The sink client: the peer at `--sink` must run as `--sink-uid`.
+fn remote_sink(m: &std::collections::HashMap<String, String>) -> RemoteSink {
+    let path = m.get("--sink").unwrap_or_else(|| panic!("missing --sink"));
+    #[allow(unused_mut)]
+    let mut r = RemoteSink::new(&PathBuf::from(path));
+    if let Some(uid) = m.get("--sink-uid") {
+        r = r.with_sink_uid(uid.parse().unwrap_or_else(|_| {
+            eprintln!("--sink-uid needs a UID");
+            std::process::exit(2)
+        }));
+    }
+    #[cfg(feature = "test-defeat-sink-peer-check")]
+    {
+        r.skip_peer_check = m.contains_key("--test-skip-sink-peer-check");
+    }
+    r
 }
 
 fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
@@ -59,12 +87,7 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         },
         None => KeySource::File(PathBuf::from(get("--audit-key-file"))),
     };
-    let mut v = Verifier::new(
-        Box::new(RemoteSink::new(&PathBuf::from(get("--sink")))),
-        [0; 65],
-        [0; 32],
-        issuer,
-    );
+    let mut v = Verifier::new(Box::new(remote_sink(m)), [0; 65], [0; 32], issuer);
     // The heights file is opened here and read again before every receipt.
     // A bad directory stops the process. A bad file refuses receipts.
     let state = m.get("--alarm-file").map(|_| {
@@ -85,29 +108,69 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
             m.get("--scan-interval-ms")
                 .map_or(1000, |v| v.parse().expect("scan interval")),
         );
-        let sink = PathBuf::from(get("--sink"));
+        let sink = remote_sink(m);
         let file = PathBuf::from(file);
         let dir = state.clone().expect("state dir");
         let seed = arr::<32>(seed_text.trim());
         let key_id = arr(&get("--key-id"));
         let skip = cfg!(feature = "test-skip-scan") && m.contains_key("--test-skip-scan");
+        let by_name = m.contains_key("--test-incarnation-by-name");
+        // The alarm thread reads the same key source as the receipt path.
+        let alarm_keys = keys.clone();
         // The verifier is built in the thread: its sink handle is not Send.
         std::thread::spawn(move || {
             let issuer = ReceiptIssuer::from_seed(&seed, key_id).expect("seed");
             let store = FrozenStore::open(&dir, false).expect("state dir");
-            let v = Verifier::new(Box::new(RemoteSink::new(&sink)), [0; 65], [0; 32], issuer)
-                .with_frozen_store(store);
-            let mut watch = AlarmWatch::new(v, &file).expect("alarm file");
+            #[allow(unused_mut)]
+            let mut v =
+                Verifier::new(Box::new(sink), [0; 65], [0; 32], issuer).with_frozen_store(store);
+            #[cfg(feature = "test-defeat-incarnation-by-name")]
+            {
+                v.incarnation_by_name = by_name;
+            }
+            let _ = by_name;
+            let mut watch = AlarmWatch::new(v, &file)
+                .expect("alarm file")
+                .with_keys(alarm_keys);
             loop {
                 watch.tick(skip);
                 std::thread::sleep(every);
             }
         });
     }
+    #[cfg(feature = "test-defeat-incarnation-by-name")]
+    {
+        v.incarnation_by_name = m.contains_key("--test-incarnation-by-name");
+    }
+    let gid: Option<u32> = m.get("--socket-gid").map(|g| {
+        g.parse().unwrap_or_else(|_| {
+            eprintln!("--socket-gid needs a GID");
+            std::process::exit(2)
+        })
+    });
+    let mut server = VerifierServer::new(v, Some(keys));
+    if let Some(list) = m.get("--allow-uid") {
+        let uids: Result<Vec<u32>, _> = list.split(',').map(str::parse).collect();
+        match uids {
+            Ok(u) if !u.is_empty() => server = server.with_allowed_uids(u),
+            _ => {
+                eprintln!("--allow-uid needs a comma-separated list of UIDs");
+                std::process::exit(2)
+            }
+        }
+    }
     let _ = std::fs::remove_file(socket);
-    let listener = ccsd_peercred::bind_private(std::path::Path::new(socket)).expect("bind");
+    // 0600 by default. With --socket-gid the group may connect (mode 0660),
+    // set before the socket reaches its path. The UID list decides who is
+    // answered.
+    let listener = ccsd_peercred::bind_private_group(std::path::Path::new(socket), gid)
+        .unwrap_or_else(|e| {
+            let group = gid.map_or_else(String::new, |g| format!(" for --socket-gid {g}"));
+            eprintln!("bind {socket}{group}: {e}");
+            std::process::exit(2)
+        });
     println!("ready");
-    let _ = VerifierServer::new(v, Some(keys)).serve(&listener);
+    let _ = server.serve(&listener);
 }
 
 fn main() {
@@ -132,7 +195,7 @@ fn main() {
         epoch: p[2].parse().expect("epoch"),
     };
     let mut v = Verifier::new(
-        Box::new(RemoteSink::new(&PathBuf::from(get("--sink")))),
+        Box::new(remote_sink(&m)),
         arr(&get("--audit-key")),
         [0; 32],
         issuer,

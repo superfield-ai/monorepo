@@ -1,0 +1,44 @@
+# Hand run: Dave through two local open-weights providers (feature platform-dave-real-provider-evidence-optional)
+# Tier: local-open-model-providers (owner decision 11 December 2026). Advisory: CI never starts this test.
+# Date: 2026-12-11 (UTC). Host: Linux x86_64, 16 cores, 62 GB RAM, CPU inference, no GPU. Run as the developer's own user.
+# Commit under test: the branch head that adds this log (test platform/tests/dave.rs).
+# Server: llama.cpp llama-server build 13171 (commit 88405c1af), the release asset llama-b13171-bin-ubuntu-x64.tar.gz.
+# Models (pinned by file sha256 in PINNED_MODELS of platform/tests/dave.rs):
+#   qwen2.5-0.5b-instruct-q4_k_m.gguf  sha256 74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+#     from huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
+#   smollm2-360m-instruct-q8_0.gguf    sha256 48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201
+#     from huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF
+# Credential: a fresh key per run in a 0600 file in the test's own temp directory (outside the repository).
+#   Both servers take it with --api-key-file. Platform reads it through api_key_file in PLATFORM_DAVE_PROVIDERS_FILE.
+# Command:
+#   PLATFORM_DAVE_LLAMA_SERVER=~/tmp/dave-local-providers/llama/llama-b13171/llama-server \
+#   PLATFORM_DAVE_LOCAL_MODELS=~/tmp/dave-local-providers/models/qwen2.5-0.5b-instruct-q4_k_m.gguf:~/tmp/dave-local-providers/models/smollm2-360m-instruct-q8_0.gguf \
+#   TMPDIR=~/tmp/dave-local-providers/tmp \
+#   cargo test -p superfield-platform --test dave -- --ignored --nocapture --exact \
+#     dave_answers_through_each_local_open_weights_provider_and_an_outage_fails_over_with_one_bill
+# Ledger rows print as: idempotency key, provider, model ID, input tokens, output tokens, amount (minor units, test
+# price), agent, service, unit.
+
+Fri Dec 11 05:04:53 PM UTC 2026
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 34.69s
+     Running tests/dave.rs (~/tmp/monorepo-ci-user/wt-platform-dave-real-provider-evidence-optional/host-target/debug/deps/dave-55f9971eda1ca28c)
+
+running 1 test
+price version 1 (USD, 1 prices) is in force for new usage
+provider local-qwen2.5-0.5b-instruct-q4_k_m serves qwen2.5-0.5b-instruct-q4_k_m@sha256:74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db at http://127.0.0.1:45257/v1
+provider local-smollm2-360m-instruct-q8_0 serves smollm2-360m-instruct-q8_0@sha256:48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201 at http://127.0.0.1:35125/v1
+reply through local-qwen2.5-0.5b-instruct-q4_k_m: 385 in, 33 out, ledger row [Some("dave:c2f53214-c544-49e5-858f-b303aa764a7c:each-0"), Some("local-qwen2.5-0.5b-instruct-q4_k_m"), Some("qwen2.5-0.5b-instruct-q4_k_m@sha256:74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"), Some("385"), Some("33"), Some("100"), Some("c3003af3-a38c-4f96-af91-4865df1e7429"), Some("dave"), Some("reply")], text String("Hello! To begin, I need to create a repository on the Superfield Git remote. Could you please provide me with a short lowercase name for this repository?")
+reply through local-smollm2-360m-instruct-q8_0: 236 in, 19 out, ledger row [Some("dave:139703a3-8071-4477-a71a-05fbde8f5163:each-1"), Some("local-smollm2-360m-instruct-q8_0"), Some("smollm2-360m-instruct-q8_0@sha256:48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201"), Some("236"), Some("19"), Some("100"), Some("c3003af3-a38c-4f96-af91-4865df1e7429"), Some("dave"), Some("reply")], text String("You're already onboarding. I'm here to help. What's your first step?")
+wrong key for local-qwen2.5-0.5b-instruct-q4_k_m: 502 model_providers_exhausted, ledger unchanged at 2 rows
+outage of local-qwen2.5-0.5b-instruct-q4_k_m: answered by local-smollm2-360m-instruct-q8_0, one ledger row [Some("dave:da7864ae-4cbb-4e91-8c19-01ae60c3a4c0:outage"), Some("local-smollm2-360m-instruct-q8_0"), Some("smollm2-360m-instruct-q8_0@sha256:48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201"), Some("230"), Some("10"), Some("100"), Some("c3003af3-a38c-4f96-af91-4865df1e7429"), Some("dave"), Some("reply")]
+every provider down: 502 model_providers_exhausted, ledger unchanged at 3 rows
+test dave_answers_through_each_local_open_weights_provider_and_an_outage_fails_over_with_one_bill has been running for over 60 seconds
+defeat run (meter-every-attempt): the failover billed 2 rows
+test dave_answers_through_each_local_open_weights_provider_and_an_outage_fails_over_with_one_bill ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 74.08s
+
+
+real	1m48.828s
+user	0m50.696s
+sys	0m9.370s

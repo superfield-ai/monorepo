@@ -17,6 +17,7 @@
 //! in a two-account deployment. It is not signed: a party that can write both
 //! the sink and this directory can roll both back. That is not proven here.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -34,6 +35,9 @@ use sha2::{Digest, Sha256};
 use crate::sink::{hex, unhex, AuditSink, SinkError, StreamId};
 
 const HEAD_FILE: &str = "checkpoint.head";
+
+/// The sequence and hash of the newest checkpoint whose chain verified.
+type VerifiedPrefix = (u64, [u8; 32]);
 
 /// The sink stream a store's checkpoints live in. Its store id is derived, so
 /// it never collides with the store's audit stream.
@@ -82,6 +86,11 @@ pub struct CheckpointService {
     signer: CheckpointSigner,
     head_dir: PathBuf,
     lock: Mutex<()>,
+    /// Per store: the sequence and hash of the newest checkpoint whose chain
+    /// from 1 verified. A publish or a read verifies only what is past it.
+    /// (Review finding R2 and C4, 11 December 2026: each call re-read and
+    /// re-verified the whole chain.)
+    verified: Mutex<HashMap<[u8; 16], VerifiedPrefix>>,
     auth: Option<PublisherAuth>,
     #[cfg(feature = "test-defeat-checkpoint-head")]
     pub skip_head_check: bool,
@@ -111,6 +120,7 @@ impl CheckpointService {
             signer,
             head_dir: head_dir.to_path_buf(),
             lock: Mutex::new(()),
+            verified: Mutex::new(HashMap::new()),
             auth: None,
             #[cfg(feature = "test-defeat-checkpoint-head")]
             skip_head_check: false,
@@ -176,6 +186,63 @@ impl CheckpointService {
         fs::rename(&tmp, &path)
     }
 
+    /// Checks the retained chain from sequence 1 to `top`. The part below the
+    /// verified prefix is not read again: the prefix's own object is read back
+    /// and must hash the same. Returns the checkpoint at `top` and its object.
+    fn verify_chain(
+        &self,
+        store_id: [u8; 16],
+        top: u64,
+    ) -> Result<(Checkpoint, SignedCheckpoint), CheckpointError> {
+        let stream = checkpoint_stream(store_id);
+        let key = self.signer.public_key();
+        let mut verified = self.verified.lock().unwrap_or_else(|p| p.into_inner());
+        let mut newest = None;
+        if let Some(&(seq, hash)) = verified.get(&store_id) {
+            if seq <= top {
+                let obj = self.sink.read(stream, seq).map_err(sink_err)?;
+                if let Some(s) = SignedCheckpoint::from_object(&obj).filter(|s| s.hash() == hash) {
+                    let c = s.checkpoint().map_err(|_| CheckpointError::Invalid)?;
+                    newest = Some((c, s));
+                }
+            }
+        }
+        if newest.is_none() {
+            verified.remove(&store_id);
+        }
+        let (mut done, mut prev) = newest
+            .as_ref()
+            .map_or((0, [0u8; 32]), |(c, s): &(Checkpoint, SignedCheckpoint)| {
+                (c.seq, s.hash())
+            });
+        while done < top {
+            let want = usize::try_from(top - done).unwrap_or(usize::MAX).min(256);
+            let objs = self
+                .sink
+                .read_batch(stream, done + 1, want)
+                .map_err(sink_err)?;
+            if objs.is_empty() {
+                return Err(sink_err(SinkError::NotFound));
+            }
+            for obj in objs {
+                let seq = done + 1;
+                let s = SignedCheckpoint::from_object(&obj).ok_or(CheckpointError::Invalid)?;
+                if !s.verify(&key) {
+                    return Err(CheckpointError::Invalid);
+                }
+                let c = s.checkpoint().map_err(|_| CheckpointError::Invalid)?;
+                if c.seq != seq || c.prev != prev || c.body.store_id != store_id {
+                    return Err(CheckpointError::Invalid);
+                }
+                prev = s.hash();
+                done = seq;
+                verified.insert(store_id, (done, prev));
+                newest = Some((c, s));
+            }
+        }
+        newest.ok_or(CheckpointError::Invalid)
+    }
+
     /// Checks the retained chain from sequence 1 and the live head. Returns
     /// the newest checkpoint and its object.
     fn verified_newest(
@@ -183,39 +250,26 @@ impl CheckpointService {
         store_id: [u8; 16],
     ) -> Result<Option<(Checkpoint, SignedCheckpoint)>, CheckpointError> {
         let stream = checkpoint_stream(store_id);
-        let seqs = self.sink.sequences(stream).map_err(sink_err)?;
+        // One bounded answer, however long the chain is.
+        let span = self.sink.span(stream).map_err(sink_err)?;
         #[cfg_attr(not(feature = "test-defeat-checkpoint-head"), allow(unused_mut))]
         let mut head = self.read_head(store_id)?;
         #[cfg(feature = "test-defeat-checkpoint-head")]
-        if self.skip_head_check && seqs.is_empty() {
+        if self.skip_head_check && span.highest == 0 {
             return Ok(None);
         }
-        let Some(&top) = seqs.last() else {
+        let top = span.highest;
+        if top == 0 {
             // Nothing retained. A head that says otherwise is a wiped sink.
             return match head {
                 Some(_) => Err(CheckpointError::Stale),
                 None => Ok(None),
             };
-        };
-        if seqs != (1..=top).collect::<Vec<_>>() {
+        }
+        if span.contiguous != top {
             return Err(CheckpointError::Invalid);
         }
-        let mut prev = [0u8; 32];
-        let mut newest = None;
-        for seq in 1..=top {
-            let obj = self.sink.read(stream, seq).map_err(sink_err)?;
-            let s = SignedCheckpoint::from_object(&obj).ok_or(CheckpointError::Invalid)?;
-            if !s.verify(&self.signer.public_key()) {
-                return Err(CheckpointError::Invalid);
-            }
-            let c = s.checkpoint().map_err(|_| CheckpointError::Invalid)?;
-            if c.seq != seq || c.prev != prev || c.body.store_id != store_id {
-                return Err(CheckpointError::Invalid);
-            }
-            prev = s.hash();
-            newest = Some((c, s));
-        }
-        let (c, s) = newest.expect("top >= 1");
+        let (c, s) = self.verify_chain(store_id, top)?;
         #[cfg(feature = "test-defeat-checkpoint-head")]
         if self.skip_head_check {
             head = Some((c.seq, s.hash()));
@@ -245,15 +299,31 @@ impl CheckpointStore for CheckpointService {
                 // restore trusts, so a lower one would let an older backup pass.
                 // A later incarnation (a restore) may start lower. The same
                 // position needs the same manifest (a retry), else it is a fork.
-                // An older incarnation keeps publishing until fenced out: its
-                // checkpoints are retained, and its lower counters are refused.
-                // (Review finding, ADR 0031.)
+                // Once a later incarnation has published, an older one is
+                // refused whatever its counter: an old writer that keeps
+                // committing until it is fenced out would otherwise become
+                // newest, make the restored store's backups stale and let its
+                // own superseded lineage restore as a second copy of the new
+                // incarnation (review of 11 December 2026, finding C2, ADR
+                // 0031). Its commits stand and stay unpublished.
                 if self.jump_too_far(body, Some(&c)) {
                     return Err(CheckpointError::Invalid);
                 }
                 let b = &body;
                 let w = &c.body;
-                if b.incarnation < w.incarnation && b.vault_counter < w.vault_counter {
+                if b.incarnation < w.incarnation {
+                    return Err(CheckpointError::Stale);
+                }
+                // With publisher authentication (the hardened store) a later
+                // incarnation must also move the counter forward. A proven
+                // restore starts at the backup's counter plus one, which is
+                // above the newest, so only a reset would start lower, and a
+                // reset would let every old backup pass as fresh (review of
+                // 11 December 2026, finding C1).
+                if self.auth.is_some()
+                    && b.incarnation > w.incarnation
+                    && b.vault_counter <= w.vault_counter
+                {
                     return Err(CheckpointError::Stale);
                 }
                 if b.incarnation == w.incarnation {

@@ -448,6 +448,7 @@ fn restored_host(w: &World, tag: u8, mode: FencingMode, lifetime: u64, defeat: b
             uid: me(),
             evidence: FencingEvidence::TrustedInfrastructure,
             freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
                 counter: info.counter,
                 manifest_hash: info.manifest_hash,
             },

@@ -884,6 +884,7 @@ fn drill_request(src: &Source) -> RestoreRequest {
         uid: ADMIN,
         evidence: FencingEvidence::DevelopmentUnfenced,
         freshness: Freshness::Checkpoint {
+            incarnation: src.info.incarnation,
             counter: src.info.counter,
             manifest_hash: src.info.manifest_hash,
         },
@@ -989,8 +990,21 @@ fn restore_refusals() {
     // Freshness: a backup older than the external checkpoint.
     let mut r = drill_request(&src);
     r.freshness = Freshness::Checkpoint {
+        incarnation: src.info.incarnation,
         counter: src.info.counter + 1,
         manifest_hash: src.info.manifest_hash,
+    };
+    assert_eq!(
+        Runtime::restore(t().cfg(), &src.backup, r).unwrap_err(),
+        Refusal::Vault(VaultFault::StaleBackup)
+    );
+    // A backup of an older incarnation is stale even with a higher counter:
+    // the newer incarnation superseded its lineage (finding C2).
+    let mut r = drill_request(&src);
+    r.freshness = Freshness::Checkpoint {
+        incarnation: src.info.incarnation + 1,
+        counter: src.info.counter.saturating_sub(1),
+        manifest_hash: [0; 32],
     };
     assert_eq!(
         Runtime::restore(t().cfg(), &src.backup, r).unwrap_err(),
@@ -999,6 +1013,7 @@ fn restore_refusals() {
     // Same counter, different content than the checkpoint recorded.
     let mut r = drill_request(&src);
     r.freshness = Freshness::Checkpoint {
+        incarnation: src.info.incarnation,
         counter: src.info.counter,
         manifest_hash: [0; 32],
     };
