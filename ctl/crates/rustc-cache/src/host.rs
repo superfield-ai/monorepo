@@ -289,12 +289,19 @@ pub fn status(store: &Path, roots: &[PathBuf], recent: usize) -> String {
     let entries = crate::evict::entries(store);
     let bytes: u64 = entries.iter().map(|e| e.bytes).sum();
     out.push_str(&format!("entries {}\n", entries.len()));
+    // `rustc-cache-writable-store-files-never-heal`: entries every restore
+    // refuses until the next eviction pass removes them.
+    let writable = entries.iter().filter(|e| e.writable).count();
+    out.push_str(&format!("writable_entries {writable}\n"));
     out.push_str(&format!("store_bytes {bytes}\n"));
     out.push_str(&format!("budget_bytes {}\n", crate::evict::budget(store)));
     let mut log = std::fs::read_to_string(store.join("events.log.1")).unwrap_or_default();
     log.push_str(&std::fs::read_to_string(store.join("events.log")).unwrap_or_default());
     let all = crate::stats::counts(&log);
     out.push_str(&format!("hits {}\nmisses {}\n", all.hits, all.misses));
+    for (kind, n) in &all.restore_failed {
+        out.push_str(&format!("restore_failed {kind} {n}\n"));
+    }
     let builds = crate::stats::builds(&log);
     for (id, c) in builds.iter().skip(builds.len().saturating_sub(recent)) {
         let passes: u64 = c.passthrough.values().sum();

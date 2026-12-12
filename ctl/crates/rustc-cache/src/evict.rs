@@ -68,6 +68,9 @@ pub struct Entry {
     pub dir: PathBuf,
     pub bytes: u64,
     pub last_use: SystemTime,
+    /// An output file is writable: changed through a link, so the entry can
+    /// no longer be trusted (`rustc-cache-writable-store-files-never-heal`).
+    pub writable: bool,
 }
 
 /// Every entry in the store, oldest last use first.
@@ -85,11 +88,14 @@ pub fn entries(store: &Path) -> Vec<Entry> {
             let Ok(files) = std::fs::read_dir(&dir) else {
                 continue;
             };
-            let bytes = files
-                .flatten()
-                .filter_map(|f| f.metadata().ok())
-                .map(|m| m.len())
-                .sum();
+            let (mut bytes, mut writable) = (0, false);
+            for f in files.flatten() {
+                let Ok(m) = f.metadata() else { continue };
+                bytes += m.len();
+                writable |= m.is_file()
+                    && !m.permissions().readonly()
+                    && f.file_name() != crate::store::META;
+            }
             let last_use = std::fs::metadata(dir.join(crate::store::META))
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -97,6 +103,7 @@ pub fn entries(store: &Path) -> Vec<Entry> {
                 dir,
                 bytes,
                 last_use,
+                writable,
             });
         }
     }
@@ -107,6 +114,8 @@ pub fn entries(store: &Path) -> Vec<Entry> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
     pub removed: u64,
+    /// Of `removed`, the entries removed because an output was writable.
+    pub removed_writable: u64,
     pub freed_bytes: u64,
     pub kept_bytes: u64,
     pub kept_entries: u64,
@@ -165,9 +174,23 @@ pub fn evict(store: &Path, budget: u64) -> Report {
             }
         }
     }
-    let all = entries(store);
-    let mut total: u64 = all.iter().map(|e| e.bytes).sum();
     let mut report = Report::default();
+    // `rustc-cache-writable-store-files-never-heal`: a hardlinked restore
+    // shares the store file's inode, so a `chmod` in a target dir makes the
+    // store file writable. Every restore then refuses the entry, and a reader
+    // of a read-only mount can never remove it. The host's own pass does,
+    // whatever the budget, so a later build stores it again read-only.
+    let (bad, all): (Vec<Entry>, Vec<Entry>) = entries(store).into_iter().partition(|e| e.writable);
+    for (n, e) in bad.iter().enumerate() {
+        let gone = tmp.join(format!("writable-{}-{n}", std::process::id()));
+        if std::fs::rename(&e.dir, &gone).is_ok() {
+            remove_tree(&gone);
+            report.removed += 1;
+            report.removed_writable += 1;
+            report.freed_bytes += e.bytes;
+        }
+    }
+    let mut total: u64 = all.iter().map(|e| e.bytes).sum();
     for (n, e) in all.iter().enumerate() {
         if total <= budget {
             report.kept_entries = (all.len() - n) as u64;
@@ -297,6 +320,41 @@ mod tests {
             "the reader saw a partial entry: {ok} of 2 outputs restorable mid-eviction"
         );
         assert!(store.lookup(key).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `rustc-cache-writable-store-files-never-heal`: an entry whose output
+    /// was made writable through a hardlink is removed by the host's pass at
+    /// any budget, and the next store writes it read-only again. Defeat run:
+    /// without the writable sweep the entry stays and every restore of it,
+    /// read-only ones included, keeps failing as `writable`.
+    #[test]
+    fn the_pass_removes_an_entry_with_a_writable_output_and_a_store_heals_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("writable");
+        let store = Store::new(&d.join("s"));
+        let (bad, good) = ("ab12000000", "cd34000000");
+        put(&store, bad, b"poisoned", &d);
+        put(&store, good, b"fine", &d);
+        let file = store.entry_dir(bad).join("libx.rlib");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let out = d.join("reader");
+        std::fs::create_dir_all(&out).unwrap();
+        let e = crate::store::restore_copy(&store.entry_dir(bad), "libx.rlib", &out).unwrap_err();
+        assert_eq!(crate::store::failure_kind(&e), "writable");
+
+        let r = evict(store.root(), u64::MAX);
+        assert_eq!((r.removed, r.removed_writable), (1, 1), "{r:?}");
+        assert!(store.lookup(bad).is_none(), "the writable entry stayed");
+        assert!(
+            store.lookup(good).is_some(),
+            "a read-only entry was removed"
+        );
+
+        put(&store, bad, b"poisoned", &d);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444, "stored again as {mode:o}");
+        crate::store::restore_copy(&store.entry_dir(bad), "libx.rlib", &out).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

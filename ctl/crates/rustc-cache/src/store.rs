@@ -266,6 +266,50 @@ fn make_writable_tree(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `rustc-cache-writable-store-files-never-heal`: the error a restore
+/// returns for a store file that is not read-only. A hardlinked restore
+/// shares the store file's inode, so a `chmod` in a target dir reaches it.
+#[derive(Debug)]
+pub struct WritableStoreFile(pub PathBuf);
+
+impl std::fmt::Display for WritableStoreFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "store file {} is writable", self.0.display())
+    }
+}
+
+impl std::error::Error for WritableStoreFile {}
+
+/// The kind of a failed restore, the sixth field of a `restore-failed`
+/// event: `writable` (a store file someone made writable), `not-found` (the
+/// entry moved away, as eviction does), `invalid` (an output name that is
+/// not one plain file name) or `io` (anything else).
+pub fn failure_kind(e: &std::io::Error) -> &'static str {
+    if e.get_ref()
+        .is_some_and(|r| r.downcast_ref::<WritableStoreFile>().is_some())
+    {
+        return "writable";
+    }
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "not-found",
+        std::io::ErrorKind::InvalidData => "invalid",
+        _ => "io",
+    }
+}
+
+/// True when any stored output of the entry directory `dir` is writable.
+/// Store files are written read-only; a writable one was changed through a
+/// link and the entry can no longer be trusted.
+pub fn has_writable_output(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|f| {
+            f.file_name() != META
+                && f.metadata()
+                    .is_ok_and(|m| m.is_file() && !m.permissions().readonly())
+        })
+    })
+}
+
 /// Restore `name` from the entry into `out_dir`: a reflink where the
 /// filesystem supports it, else a hardlink on one mount, else a copy. The
 /// restored file's modification time is set to now so cargo's own freshness
@@ -340,7 +384,7 @@ fn restore_from(
     if link && !std::fs::metadata(&from)?.permissions().readonly() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("store file {} is writable", from.display()),
+            WritableStoreFile(from),
         ));
     }
     let how = if link && reflink(&from, &to).is_ok() {
@@ -403,6 +447,34 @@ mod tests {
             "a restore wrote outside the out-dir"
         );
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_restore_names_its_kind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-rc-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (entry, out) = (dir.join("entry"), dir.join("out"));
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(entry.join("libw.rlib"), b"w").unwrap();
+        std::fs::set_permissions(
+            entry.join("libw.rlib"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(has_writable_output(&entry));
+        let kind = |name: &str| failure_kind(&restore_copy(&entry, name, &out).unwrap_err());
+        assert_eq!(kind("libw.rlib"), "writable");
+        assert_eq!(kind("libgone.rlib"), "not-found");
+        assert_eq!(kind("../x"), "invalid");
+        std::fs::set_permissions(
+            entry.join("libw.rlib"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        assert!(!has_writable_output(&entry));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

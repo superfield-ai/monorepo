@@ -14,6 +14,10 @@ pub struct Counts {
     /// Files restored per method across the hits (the `restore` event field).
     pub restored: crate::store::RestoreCounts,
     pub passthrough: BTreeMap<String, u64>,
+    /// `restore-failed` passthroughs by failure kind (the sixth field:
+    /// `writable`, `not-found`, `invalid`, `io`; `unknown` for a line written
+    /// before the field existed).
+    pub restore_failed: BTreeMap<String, u64>,
 }
 
 /// Fold `events.log` lines (`kind\tdetail\tbytes[\tbuild[\tsource]]`).
@@ -47,6 +51,11 @@ pub fn counts(log: &str) -> Counts {
                 *c.passthrough
                     .entry(detail.unwrap_or("?").to_string())
                     .or_insert(0) += 1;
+                if detail == Some("restore-failed") {
+                    *c.restore_failed
+                        .entry(restore.unwrap_or("unknown").to_string())
+                        .or_insert(0) += 1;
+                }
             }
             _ => {}
         }
@@ -130,6 +139,9 @@ pub fn report(dir: &Path) -> String {
     for (reason, n) in &c.passthrough {
         out.push_str(&format!("rustc_cache_passthrough {reason} {n}\n"));
     }
+    for (kind, n) in &c.restore_failed {
+        out.push_str(&format!("rustc_cache_restore_failed {kind} {n}\n"));
+    }
     out
 }
 
@@ -165,6 +177,23 @@ mod tests {
             (2, 3, 1)
         );
         assert_eq!(c.read_only_hits, 1);
+    }
+
+    #[test]
+    fn restore_failures_are_counted_by_kind() {
+        let c = counts(
+            "pass\trestore-failed\ta\t7\tread-only\twritable\n\
+             pass\trestore-failed\tb\t7\t-\twritable\n\
+             pass\trestore-failed\tc\t7\t-\tnot-found\n\
+             pass\trestore-failed\td\t7\n\
+             pass\tquery\t-\t7\n",
+        );
+        assert_eq!(c.passthrough["restore-failed"], 4);
+        assert_eq!(c.restore_failed["writable"], 2);
+        assert_eq!(c.restore_failed["not-found"], 1);
+        assert_eq!(c.restore_failed["unknown"], 1);
+        assert_eq!(c.restore_failed.len(), 3);
+        assert_eq!(c.hits + c.read_only_hits, 0);
     }
 
     #[test]

@@ -1736,7 +1736,8 @@ pub enum CacheCommands {
     },
     /// Set the store's size budget (`40G`, `512M`, bytes).
     Budget { size: String },
-    /// Evict least recently used entries until the store fits its budget.
+    /// Remove every entry with a writable output file, then evict least
+    /// recently used entries until the store fits its budget.
     Evict,
 }
 

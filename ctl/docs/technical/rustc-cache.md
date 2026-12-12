@@ -216,9 +216,29 @@ target-dir size: with N worktrees the raw store plus N linked target dirs is
 smaller than N copied ones.
 
 Store files are read-only, so a write through a hardlinked artifact is
-refused. A `chmod` through the link would still reach the shared inode, so a
-hit that finds a writable store file refuses the entry, deletes it and
-recompiles. Measured on the scratch workspace in `tests/real_cargo.rs`: the
+refused. A `chmod` in a target dir still reaches the store through the
+hardlink: the target file and the store file are one inode, so making one
+writable makes both writable. A script's `chmod -R u+rwX` before `rm`, or a
+developer answering rustc's "output file ... is not writeable -- check its
+permissions", does exactly that. Every restore then refuses the entry.
+
+The repair (`rustc-cache-writable-store-files-never-heal`):
+
+- A host build that hits a writable store file refuses the entry, deletes it
+  and recompiles.
+- A reader of a read-only store (`FORGE_RUSTC_CACHE_READ_ONLY_DIR`, the CI
+  image's mount of the host store) never changes that store. It refuses the
+  entry and compiles, and the entry stays.
+- The host's eviction pass removes every entry with a writable output file,
+  whatever the budget, so a later host build stores it again read-only. The
+  wrapper runs the pass after a store. `forgectl cache evict` runs it now.
+- The `restore-failed` event names the failure kind as its sixth field
+  (`writable`, `not-found`, `invalid` or `io`; the fifth is the source).
+  `stats` prints `rustc_cache_restore_failed <kind> <n>`, and
+  `forgectl cache status` prints `restore_failed <kind> <n>` and
+  `writable_entries <n>`.
+
+Measured on the scratch workspace in `tests/real_cargo.rs`: the
 second worktree adds under 10 percent of the first, and copy mode adds about
 the full size again.
 
@@ -365,7 +385,9 @@ store, three target dirs at different paths):
 - Budget: `FORGE_RUSTC_CACHE_BUDGET` (for example `40G`), else the `budget`
   file in the store (`forgectl cache budget 40G`), else 32 GiB.
 - Last use is the entry's `meta.json` mtime, touched on every hit.
-- Eviction removes the least recently used entries until the store fits.
+- Eviction first removes every entry with a writable output file (see
+  "Restore by link"), then the least recently used entries until the store
+  fits.
   An entry is first **renamed** out of `entries/` into `tmp/`, then deleted,
   so a reader sees a whole entry or none: the same rule as insertion (write
   into `tmp/`, rename into place). A reader that had found an entry just
