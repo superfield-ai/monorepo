@@ -12,11 +12,24 @@ use std::path::{Path, PathBuf};
 #[derive(Subcommand, Debug)]
 pub enum BuildOutputCommands {
     /// Record who owns a build output dir. Run it when the dir is created.
+    ///
+    /// `register <FEATURE> <DIR>` for one feature's dir. `register --batch
+    /// <NAME> --feature <ID>... <DIR>` for a batch's dir: it is freed once
+    /// every member feature is merged or abandoned.
     Register {
-        /// The feature the dir was built for.
-        feature: String,
-        /// The absolute path of the dir (a cargo target dir, for instance).
-        dir: PathBuf,
+        /// `<FEATURE> <DIR>`, or `<DIR>` alone with `--batch`. FEATURE is the
+        /// feature the dir was built for. DIR is the absolute path of the dir
+        /// (a cargo target dir, for instance).
+        #[arg(value_names = ["FEATURE", "DIR"], num_args = 1..=2, required = true)]
+        args: Vec<String>,
+        /// The batch the dir was built for, such as `integration-<name>`. It
+        /// must not be a plan feature id. Name each member with `--feature`.
+        #[arg(long)]
+        batch: Option<String>,
+        /// A member feature of the batch. Repeat it for each member. Each
+        /// must be in the plan.
+        #[arg(long = "feature", value_name = "ID")]
+        members: Vec<String>,
         /// A worktree path, or `ci-user:<name>`.
         #[arg(long)]
         owner: String,
@@ -201,6 +214,62 @@ fn record_logs(db: &mut Database, feature: &str, logs_root: &Path, now: u64) -> 
     new
 }
 
+/// The record's feature, its batch members and its dir, from the `register`
+/// arguments. One feature: `<FEATURE> <DIR>`, in the plan. A batch:
+/// `--batch <NAME> --feature <ID>... <DIR>`, each member in the plan, and the
+/// name no plan feature's id. A register that names no plan feature is refused.
+fn register_target(
+    db: &Database,
+    args: Vec<String>,
+    batch: Option<String>,
+    members: Vec<String>,
+) -> Result<(String, Vec<String>, PathBuf), String> {
+    let mut args = args.into_iter();
+    let Some(name) = batch else {
+        if !members.is_empty() {
+            return Err("--feature names a batch member: pass --batch <name> with it".into());
+        }
+        let (Some(feature), Some(dir)) = (args.next(), args.next()) else {
+            return Err(
+                "register needs <FEATURE> <DIR>, or --batch <NAME> --feature <ID>... <DIR>".into(),
+            );
+        };
+        if !db.features.contains_key(&feature) {
+            return Err(format!("feature {feature} is not in the plan"));
+        }
+        return Ok((feature, Vec::new(), PathBuf::from(dir)));
+    };
+    let (Some(dir), None) = (args.next(), args.next()) else {
+        return Err(
+            "with --batch, register takes the dir alone: --batch <NAME> --feature <ID>... <DIR>"
+                .into(),
+        );
+    };
+    if let Err(why) = build_logs::feature_dir(Path::new("/"), &name) {
+        return Err(format!("batch name {why}"));
+    }
+    if db.features.contains_key(&name) {
+        return Err(format!(
+            "batch name {name} is a plan feature id: a forgectl without batches would free the dir by that feature alone"
+        ));
+    }
+    if members.is_empty() {
+        return Err(format!(
+            "batch {name} names no member feature: pass --feature <id> for each"
+        ));
+    }
+    let mut seen = Vec::new();
+    for id in members {
+        if !db.features.contains_key(&id) {
+            return Err(format!("feature {id} is not in the plan"));
+        }
+        if !seen.contains(&id) {
+            seen.push(id);
+        }
+    }
+    Ok((name, seen, PathBuf::from(dir)))
+}
+
 fn ledger_or_refuse(given: Option<PathBuf>) -> Result<PathBuf, CommandOutcome> {
     given.or_else(default_ledger).ok_or_else(|| {
         eprintln!("cannot find the ledger: run inside a repo or pass --ledger");
@@ -211,28 +280,38 @@ fn ledger_or_refuse(given: Option<PathBuf>) -> Result<PathBuf, CommandOutcome> {
 pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64) -> CommandOutcome {
     match command {
         BuildOutputCommands::Register {
-            feature,
-            dir,
+            args,
+            batch,
+            members,
             owner,
             ledger,
         } => {
+            let (feature, members, dir) = match register_target(db, args, batch, members) {
+                Ok(t) => t,
+                Err(why) => {
+                    eprintln!("{why}");
+                    return CommandOutcome::refused();
+                }
+            };
             let ledger = match ledger_or_refuse(ledger) {
                 Ok(l) => l,
                 Err(o) => return o,
             };
-            if !db.features.contains_key(&feature) {
-                eprintln!("feature {feature} is not in the plan");
-                return CommandOutcome::refused();
-            }
             let root = match build_root_or_refuse() {
                 Ok(r) => r,
                 Err(o) => return o,
+            };
+            let whom = if members.is_empty() {
+                feature.clone()
+            } else {
+                format!("batch {feature} ({})", members.join(", "))
             };
             match build_output::register(
                 &ledger,
                 &root,
                 OwnerRecord {
-                    feature: feature.clone(),
+                    feature,
+                    members,
                     dir: dir.clone(),
                     owner,
                     created: now,
@@ -240,7 +319,7 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
             ) {
                 Ok(()) => {
                     println!(
-                        "Registered {} for {feature} in {}.",
+                        "Registered {} for {whom} in {}.",
                         dir.display(),
                         ledger.display()
                     );
@@ -324,13 +403,17 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
             match build_output::read_ledger(&ledger) {
                 Ok(records) => {
                     for r in records {
-                        println!(
+                        let mut row = format!(
                             "{}\t{}\t{}\t{}",
                             r.feature,
                             r.dir.display(),
                             r.owner,
                             r.created
                         );
+                        if !r.members.is_empty() {
+                            row.push_str(&format!("\tbatch of {}", r.members.join(",")));
+                        }
+                        println!("{row}");
                     }
                     CommandOutcome::ok()
                 }

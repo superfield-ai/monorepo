@@ -11,6 +11,11 @@
 #          branch (feature/<id> unless given) with --no-ff, and records `<id> <merge sha>` in the batch map,
 #          integration-map in the worktree's own git dir. Run it again on an existing batch to add features. A
 #          conflict aborts that merge and stops. It then lists the feature build dirs the batch makes removable.
+#          It makes the batch build dir <build root>/integration-<name> and registers it for every feature in the
+#          map with `forgectl build-output register --batch integration-<name> --feature <id>...`, so the last
+#          member's `forgectl adopt-merged` frees it. A forgectl whose register has no --batch registers nothing:
+#          create then says to remove the dir by hand. INTEGRATION_FORGECTL names the forgectl (default forgectl),
+#          INTEGRATION_BUILD_ROOT the build root (default ~/tmp/monorepo-ci-user).
 # packages prints the packages the batch's gate job tests: ci/select-packages.sh on the batch head against trunk.
 #          Selection works per changed file, so this is the union of the features' own selections.
 # land     checks that the last line of the evidence file is a `gate-packages pass` line whose sha is the batch
@@ -30,7 +35,8 @@ trunk=${CI_TRUNK:-main}
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "not in a git repository"
 repo=$(basename "$(dirname "$common")")
 wt_root=${INTEGRATION_WORKTREE_ROOT:-$HOME/tmp/superfield-worktrees/$repo}
-build_root=$HOME/tmp/monorepo-ci-user
+build_root=${INTEGRATION_BUILD_ROOT:-$HOME/tmp/monorepo-ci-user}
+fctl=${INTEGRATION_FORGECTL:-forgectl}
 
 # The batch worktree the caller stands in: its root, branch and map.
 in_batch() {
@@ -88,7 +94,25 @@ cmd_create() {
     [ -d "$fw/target" ] && echo "removable now: $fw/target"
     [ -d "$build_root/$(basename "$fw")" ] && echo "removable now: $build_root/$(basename "$fw")"
   done <"$map"
-  echo "forgectl build-output register refuses a batch, so remove $build_root/integration-$name by hand when its job ends."
+  register_batch_dir "integration-$name" "$map"
+}
+
+# register_batch_dir <batch> <map>: own <build root>/<batch> for every feature in the map, so the last member's
+# adopt-merged frees it (forgectl-build-output-owns-batch-dirs). A forgectl without --batch registers nothing.
+register_batch_dir() {
+  local batch=$1 map=$2 dir=$build_root/$1 id sha help args=()
+  help=$("$fctl" build-output register --help 2>/dev/null || true)
+  if [[ "$help" != *--batch* ]]; then
+    echo "the forgectl on PATH cannot register a batch, so remove $dir by hand when its job ends."
+    return 0
+  fi
+  while read -r id sha; do args+=(--feature "$id"); done <"$map"
+  mkdir -p "$dir"
+  if "$fctl" build-output register --batch "$batch" "${args[@]}" "$dir" --owner "ci-user:${USER:-$(id -un)}"; then
+    echo "registered $dir for batch $batch: the last member's forgectl adopt-merged frees it"
+  else
+    echo "integration-batch: forgectl build-output register refused $dir, so remove it by hand when its job ends" >&2
+  fi
 }
 
 cmd_packages() {
@@ -140,7 +164,15 @@ cmd_land() {
     echo "  forgectl adopt-merged $id --commit $sha"
   done <"$map"
   echo "  git worktree remove $root"
-  echo "  rm -rf $build_root/$(basename "$root")"
+  local dir
+  dir=$build_root/$(basename "$root")
+  # The ledger stores the canonical path.
+  dir=$(readlink -f "$dir" 2>/dev/null || echo "$dir")
+  if "$fctl" build-output list 2>/dev/null | awk -F'\t' -v d="$dir" '$2==d{f=1} END{exit !f}'; then
+    echo "  (the last adopt-merged frees $dir: it is registered for the batch)"
+  else
+    echo "  rm -rf $dir"
+  fi
 }
 
 cmd=${1:-}
