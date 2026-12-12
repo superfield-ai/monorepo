@@ -778,18 +778,112 @@ pub fn replica_stop_bound(scale: &ScaleConfig) -> Duration {
     )
 }
 
+/// The file under `<root>/native/<deployment>.scheduler/` where `melt deploy scheduler` records each replica it
+/// exits still holding, and why ([`LeftReplica`]). A scheduler that exits holding none removes it. `melt deploy
+/// stop` reads it to say why a replica it cannot prove stopped was left.
+pub const SCHEDULER_LEFT: &str = "scheduler.left";
+
+/// One replica a scheduler exited still holding: one line of [`SCHEDULER_LEFT`], `<id> <incarnation> <reason>`.
+/// The incarnation is `none` when the replica held none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftReplica {
+    pub id: String,
+    pub incarnation: String,
+    pub reason: String,
+}
+
+impl LeftReplica {
+    fn of(r: &fastenv::reservations::Replica, reason: String) -> LeftReplica {
+        LeftReplica {
+            id: r.id.to_string(),
+            incarnation: r
+                .incarnation
+                .as_ref()
+                .map_or_else(|| "none".into(), ToString::to_string),
+            reason,
+        }
+    }
+
+    /// The record line. A reason is kept on one line.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.id,
+            self.incarnation,
+            self.reason.replace(['\n', '\r'], " ")
+        )
+    }
+
+    /// A record line read back. `None` for a line that is not one.
+    pub fn parse(line: &str) -> Option<LeftReplica> {
+        let mut parts = line.splitn(3, ' ');
+        let (id, incarnation) = (parts.next()?, parts.next()?);
+        if id.is_empty() || incarnation.is_empty() {
+            return None;
+        }
+        Some(LeftReplica {
+            id: id.to_owned(),
+            incarnation: incarnation.to_owned(),
+            reason: parts.next().unwrap_or("").to_owned(),
+        })
+    }
+}
+
+/// Write `left` to the record at `path`, or remove the record when `left` is empty.
+pub fn write_scheduler_left(path: &std::path::Path, left: &[LeftReplica]) -> Result<(), String> {
+    let done = if left.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    } else {
+        let text: String = left.iter().map(|l| l.line() + "\n").collect();
+        std::fs::write(path, text)
+    };
+    done.map_err(|e| format!("cannot record {}: {e}", path.display()))
+}
+
+/// The record at `path`, empty when there is none.
+pub fn read_scheduler_left(path: &std::path::Path) -> Result<Vec<LeftReplica>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t.lines().filter_map(LeftReplica::parse).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Whether `text` names the replica `id`, and not one whose id only begins with it.
+fn names_replica(text: &str, id: &str) -> bool {
+    text.match_indices(id).any(|(i, _)| {
+        !text[i + id.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// What [`retire`] could not end: the lines it reports, and one [`LeftReplica`] for each replica still held.
+#[derive(Debug, Default)]
+pub struct Unretired {
+    pub lines: Vec<String>,
+    pub replicas: Vec<LeftReplica>,
+}
+
 /// Drain, stop and release every replica the authority holds, for the stop request of `melt deploy stop`
 /// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` the error names each replica still held
 /// and what the last pass observed. It returns at once, naming the reason, when `refused` says the job token can end
-/// nothing more.
+/// nothing more. Each replica left carries the last observation that named it, such as the provider's answer to its
+/// stop, or else what the last pass observed.
 pub fn retire(
     w: &mut Wired,
     bound: Duration,
     mut refused: impl FnMut() -> Option<String>,
     mut observe: impl FnMut(&TickReport, &[OrphanFinding]),
-) -> Result<(), Vec<String>> {
+) -> Result<(), Unretired> {
     let until = std::time::Instant::now() + bound;
     let mut why: Vec<String> = Vec::new();
+    // The last observation that named each replica.
+    let mut about: BTreeMap<String, String> = BTreeMap::new();
     loop {
         let held = w.scheduler.held_replicas();
         if held.as_ref().is_ok_and(|h| h.is_empty()) {
@@ -797,28 +891,50 @@ pub fn retire(
         }
         let over = refused();
         if over.is_some() || std::time::Instant::now() >= until {
-            let mut left = match held {
-                Ok(h) => h
-                    .iter()
-                    .map(|r| {
-                        format!(
-                            "{} is still held, {}, incarnation {}",
-                            r.id,
-                            r.state.name(),
-                            r.incarnation
-                                .as_ref()
-                                .map_or_else(|| "none".into(), ToString::to_string)
-                        )
-                    })
-                    .collect(),
-                Err(e) => vec![format!("the held replicas cannot be read: {e:?}")],
+            let ran_out = format!(
+                "it was still held when the scheduler's stop bound of {} s ran out, and no pass named a reason",
+                bound.as_secs()
+            );
+            let reason = |id: &str| match (&over, about.get(id)) {
+                (Some(o), _) => format!("the scheduler stopped: {o}"),
+                (None, Some(a)) => a.clone(),
+                (None, None) if !why.is_empty() => why.join("; "),
+                (None, None) => ran_out.clone(),
+            };
+            let mut left = match &held {
+                Ok(h) => Unretired {
+                    lines: h
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{} is still held, {}, incarnation {}",
+                                r.id,
+                                r.state.name(),
+                                r.incarnation
+                                    .as_ref()
+                                    .map_or_else(|| "none".into(), ToString::to_string)
+                            )
+                        })
+                        .collect(),
+                    replicas: h
+                        .iter()
+                        .map(|r| LeftReplica::of(r, reason(&r.id)))
+                        .collect(),
+                },
+                Err(e) => Unretired {
+                    lines: vec![format!("the held replicas cannot be read: {e:?}")],
+                    replicas: Vec::new(),
+                },
             };
             // The refused token explains every replica left, and the caller names it.
             if over.is_none() {
-                left.append(&mut why);
+                left.lines.append(&mut why);
             }
             return Err(left);
         }
+        let ids: Vec<String> = held
+            .map(|h| h.iter().map(|r| r.id.clone()).collect())
+            .unwrap_or_default();
         let launcher = Arc::clone(&w.launcher);
         let findings = w.scheduler.keeping_lease(|_| launcher.stop_orphans());
         let report = w.scheduler.retire_tick();
@@ -826,6 +942,11 @@ pub fn retire(
             why = vec!["another controller holds the lease".into()];
         } else if !report.observations.is_empty() {
             why = report.observations.clone();
+        }
+        for o in report.observations.iter().chain(&report.stop_failing) {
+            for id in ids.iter().filter(|id| names_replica(o, id)) {
+                about.insert(id.clone(), o.clone());
+            }
         }
         observe(&report, &findings);
         std::thread::sleep(Duration::from_millis(100));
@@ -836,7 +957,9 @@ pub fn retire(
 /// call before a service is set up. Every service is wired before any loop
 /// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_replicas` set when a
 /// loop stops, its replicas are drained, stopped and released before the call returns ([`retire`]), and a replica
-/// that could not be is the error. Without it they are left as they are, for a successor to adopt.
+/// that could not be is the error. Without it they are left as they are, for a successor to adopt. Once the loops
+/// ran, each replica left by a failed retire or a refused job token is recorded in [`SCHEDULER_LEFT`] beside the
+/// services' state directories, with its reason, and a run that left none removes the record.
 pub fn run_scaled(
     configs: Vec<WireConfig>,
     deps: &dyn ScaleDeps,
@@ -846,6 +969,11 @@ pub fn run_scaled(
 ) -> Result<Vec<String>, String> {
     let mut wired = Vec::new();
     let mut every = Duration::from_secs(60);
+    // Every service's state directory is `<root>/native/<deployment>.scheduler/<service>`.
+    let record = configs
+        .first()
+        .and_then(|c| c.state_dir.parent())
+        .map(|d| d.join(SCHEDULER_LEFT));
     for cfg in configs {
         let service = cfg.service.clone();
         let bound = deps.stop_bound(&cfg.scale);
@@ -903,13 +1031,14 @@ pub fn run_scaled(
     }
     let lines = Mutex::new(Vec::new());
     let left = Mutex::new(Vec::new());
+    let unended: Mutex<Vec<LeftReplica>> = Mutex::new(Vec::new());
     let refused = Mutex::new(None);
     let loops = AtomicUsize::new(wired.len());
     deps.ready();
     std::thread::scope(|s| {
         s.spawn(|| watch_token(deps, every, &loops, stop, &refused));
         for (service, bound, w) in wired.iter_mut() {
-            let (lines, left) = (&lines, &left);
+            let (lines, left, unended) = (&lines, &left, &unended);
             let (refused, ends) = (&refused, LoopEnds(&loops));
             let (service, bound): (&str, Duration) = (service, *bound);
             s.spawn(move || {
@@ -931,24 +1060,51 @@ pub fn run_scaled(
                     .push(format!(
                         "{service}: scheduler loop stopped after {ticks} reconcile passes"
                     ));
+                let over = || refused.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if !retire_replicas.load(Ordering::SeqCst) {
+                    // A refused token ended the loop: what it still holds is left, for that reason.
+                    if let (Some(why), Ok(held)) = (over(), w.scheduler.held_replicas()) {
+                        unended.lock().unwrap_or_else(|p| p.into_inner()).extend(
+                            held.iter().map(|r| {
+                                LeftReplica::of(r, format!("the scheduler stopped: {why}"))
+                            }),
+                        );
+                    }
                     return;
                 }
-                let over = || refused.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 match retire(w, bound, over, see) {
                     Ok(()) => lines
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(format!("{service}: every replica is stopped and released")),
-                    Err(why) => left
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .extend(why.into_iter().map(|w| format!("{service}: {w}"))),
+                    Err(why) => {
+                        left.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(why.lines.into_iter().map(|w| format!("{service}: {w}")));
+                        unended
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(why.replicas);
+                    }
                 }
             });
         }
     });
     let left = left.into_inner().unwrap_or_else(|p| p.into_inner());
+    let unended = unended.into_inner().unwrap_or_else(|p| p.into_inner());
+    let recorded = record
+        .as_deref()
+        .map_or(Ok(()), |p| write_scheduler_left(p, &unended));
+    if let Err(e) = recorded {
+        let held = if left.is_empty() {
+            String::new()
+        } else {
+            format!(". {}", left.join(". "))
+        };
+        return Err(format!(
+            "the scheduler could not record what it left: {e}{held}"
+        ));
+    }
     if let Some(why) = refused.into_inner().unwrap_or_else(|p| p.into_inner()) {
         let held = if left.is_empty() {
             "Its replicas are left as they are".to_owned()
@@ -6530,6 +6686,172 @@ pub(crate) mod tests {
                 .any(|l| l == "render: every replica is stopped and released"),
             "{:?}",
             report.lines
+        );
+    }
+
+    /// The `scheduler.left` record of `spec`.
+    fn scheduler_left_of(spec: &crate::deploy::Spec) -> PathBuf {
+        crate::native_deploy::stop_request(spec).with_file_name(SCHEDULER_LEFT)
+    }
+
+    #[test]
+    fn a_scheduler_that_cannot_stop_a_replica_records_it_and_the_stop_names_the_reason() {
+        let mut r = Returns::new("stop-left-reason");
+        let (stop, scheduler, dbl) = with_a_running_scheduler(
+            &mut r,
+            false,
+            |deps| {
+                deps.refuse_stop = true;
+                deps.stop_bound = Some(Duration::from_secs(5));
+            },
+            |spec| crate::native_deploy::stop_with(spec, &Procs(false)).unwrap(),
+        );
+        assert_eq!(scheduler.code, 1, "{:?}", scheduler.lines);
+        let running = dbl.running();
+        assert_eq!(running.len(), 2, "the refusal left the replicas");
+        // The stop names the provider's answer and the operator verb that ends the incarnation, for each replica.
+        assert_eq!(stop.code, 1, "{:?}", stop.lines);
+        for seq in [1, 2] {
+            let id = format!("could not stop: replica/scaled/render/{seq}: ");
+            assert!(
+                stop.lines.iter().any(|s| s.starts_with(&id)
+                    && s.contains("still runs on this host")
+                    && s.contains("provider-keeps-the-replica")),
+                "{:?}",
+                stop.lines
+            );
+        }
+        for (_, inc) in &running {
+            assert!(
+                stop.lines
+                    .iter()
+                    .any(|s| s.starts_with("could not stop: replica/scaled/render/")
+                        && s.contains(&format!("fastenv stop-incarnation {inc}"))),
+                "{:?}",
+                stop.lines
+            );
+        }
+        // The scheduler recorded each replica it left, its incarnation and the provider's answer.
+        let left = read_scheduler_left(&scheduler_left_of(&r.spec)).unwrap();
+        assert_eq!(left.len(), 2, "{left:?}");
+        for seq in [1, 2] {
+            let id = format!("replica/scaled/render/{seq}");
+            let l = left
+                .iter()
+                .find(|l| l.id == id)
+                .unwrap_or_else(|| panic!("{id}: {left:?}"));
+            assert!(
+                running.iter().any(|(_, i)| i.to_string() == l.incarnation),
+                "{l:?} {running:?}"
+            );
+            assert!(l.reason.contains("provider-keeps-the-replica"), "{l:?}");
+        }
+        assert_eq!(held_replicas_of(&r.spec), 2, "no live replica is released");
+        // Once the incarnations are ended outside melt, as `fastenv stop-incarnation` does, the next stop releases
+        // each as already gone and exits 0.
+        for (_, inc) in &running {
+            dbl.crash(inc);
+        }
+        let again = crate::native_deploy::stop_with(&r.spec, &Procs(true)).unwrap();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+        for seq in [1, 2] {
+            let id = format!("replica/scaled/render/{seq}: already gone, ");
+            assert!(
+                again.lines.iter().any(|l| l.starts_with(&id)),
+                "{:?}",
+                again.lines
+            );
+        }
+        assert_eq!(held_replicas_of(&r.spec), 0, "{:?}", again.lines);
+        assert!(
+            !scheduler_left_of(&r.spec).exists(),
+            "a released replica leaves the record"
+        );
+    }
+
+    #[test]
+    fn a_scheduler_run_after_a_stop_that_left_a_live_replica_ends_it_on_the_next_stop() {
+        let mut r = Returns::new("stop-left-rerun");
+        let (code, out) = deploy_within(&r.spec_path, 120).expect("melt deploy returned");
+        assert_eq!(code, 0, "{out}");
+        let dbl = Dbl::default();
+        let mut deps = test_deps(
+            &dbl,
+            r.stb.server.local_addr(),
+            r.client_id.take().unwrap(),
+            &r.pki,
+        );
+        deps.refuse_stop = true;
+        deps.stop_bound = Some(Duration::from_secs(5));
+        let done = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&r.stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&done),
+        );
+        let spec = &r.spec;
+        // The first run cannot stop its replicas, so the stop that asks it exits 1.
+        let (first, stop) = {
+            let ready = Mutex::new(BTreeSet::new());
+            let deps = &deps;
+            let observe = |_: &str, t: &TickReport, _: &[OrphanFinding]| {
+                ready.lock().unwrap().extend(t.ready.iter().cloned());
+                deps.clock.pass();
+            };
+            std::thread::scope(|s| {
+                let first =
+                    s.spawn(|| scheduler_with(spec, begin_run(spec)?, deps, &observe, fast));
+                let until = std::time::Instant::now() + Duration::from_secs(120);
+                while (ready.lock().unwrap().len() < 2 || dbl.running().len() < 2)
+                    && std::time::Instant::now() < until
+                    && !first.is_finished()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let stop = crate::native_deploy::stop_with(spec, &Procs(false)).unwrap();
+                (first.join().unwrap().unwrap(), stop)
+            })
+        };
+        assert_eq!(first.code, 1, "{:?}", first.lines);
+        assert_eq!(stop.code, 1, "{:?}", stop.lines);
+        assert_eq!(dbl.running().len(), 2, "{:?}", stop.lines);
+        assert_eq!(held_replicas_of(spec), 2, "{:?}", stop.lines);
+        assert!(scheduler_left_of(spec).exists());
+        // The second run, whose stops the provider carries out, adopts the live replicas. The next stop ends them.
+        deps.refuse_stop = false;
+        let (second, again) = {
+            let passes = AtomicUsize::new(0);
+            let deps = &deps;
+            let observe = |_: &str, _: &TickReport, _: &[OrphanFinding]| {
+                passes.fetch_add(1, Ordering::SeqCst);
+                deps.clock.pass();
+            };
+            std::thread::scope(|s| {
+                let second = s.spawn(|| {
+                    TEST_KEEP_REPLICAS.with(|d| d.set(false));
+                    scheduler_with(spec, begin_run(spec)?, deps, &observe, fast)
+                });
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while passes.load(Ordering::SeqCst) < 3
+                    && std::time::Instant::now() < until
+                    && !second.is_finished()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let again = crate::native_deploy::stop_with(spec, &Procs(false)).unwrap();
+                (second.join().unwrap().unwrap(), again)
+            })
+        };
+        done.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        assert_eq!(again.code, 0, "{:?} {:?}", again.lines, second.lines);
+        assert_eq!(second.code, 0, "{:?}", second.lines);
+        assert!(dbl.running().is_empty(), "{:?}", dbl.running());
+        assert_eq!(held_replicas_of(spec), 0, "{:?}", again.lines);
+        assert!(
+            !scheduler_left_of(spec).exists(),
+            "a scheduler that left nothing removes the record"
         );
     }
 

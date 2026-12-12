@@ -30,7 +30,8 @@ use super::{
 };
 use crate::deploy::{Report, Spec, Step};
 use crate::scheduler_wiring::{
-    open_authority, replica_stop_bound, ProviderRecord, SeenIncarnations,
+    open_authority, read_scheduler_left, replica_stop_bound, write_scheduler_left, LeftReplica,
+    ProviderRecord, SeenIncarnations, SCHEDULER_LEFT,
 };
 
 /// The lock each `melt deploy scheduler` process of a deployment holds, shared, for as long as it runs.
@@ -320,9 +321,25 @@ fn stop_name(
         .map(|stopped| stopped.iter().map(ToString::to_string).collect())
 }
 
+/// Why the last scheduler left the held replica `replica`, from its [`SCHEDULER_LEFT`] record. A record line of
+/// another incarnation is an older one, and is not this replica's reason.
+fn left_reason(left: &[LeftReplica], replica: &Replica) -> String {
+    let inc = replica
+        .incarnation
+        .as_ref()
+        .map_or_else(|| "none".into(), ToString::to_string);
+    left.iter()
+        .find(|l| l.id == replica.id && l.incarnation == inc)
+        .map_or_else(
+            || "the scheduler recorded no reason".to_owned(),
+            |l| format!("the scheduler left it: {}", l.reason),
+        )
+}
+
 /// The replicas the scheduler's record still holds, after no scheduler runs. A clean stop leaves none. One that is
-/// left is stopped by its exact incarnation when this job token sees it. One it does not see is reported: a replica
-/// belongs to the principal the scheduler ran as, so an empty answer proves nothing.
+/// left is stopped by its exact incarnation when this job token sees it. One it does not see is reported, with the
+/// reason the scheduler recorded when it left it ([`SCHEDULER_LEFT`]) and the two ways to end it: a replica belongs
+/// to the principal the scheduler ran as, so an empty answer proves nothing.
 fn sweep_replicas(
     spec: &Spec,
     backend: &Arc<dyn Backend>,
@@ -350,6 +367,15 @@ fn sweep_replicas(
             return;
         }
     };
+    let left_path = stop_request(spec).with_file_name(SCHEDULER_LEFT);
+    let left = read_scheduler_left(&left_path).unwrap_or_else(|e| {
+        out.left.push(format!(
+            "replicas: why the scheduler left them is unknown: {e}"
+        ));
+        Vec::new()
+    });
+    // The replicas this stop released, which leave the record.
+    let mut released: BTreeSet<String> = BTreeSet::new();
     let seen = match SeenIncarnations::open(&stop_request(spec).with_file_name("incarnations.json"))
     {
         Ok(s) => Arc::new(s),
@@ -420,7 +446,8 @@ fn sweep_replicas(
             let (name, views) = match observed {
                 Ok(o) => o,
                 Err(e) => {
-                    out.left.push(format!("{id}: {e}"));
+                    out.left
+                        .push(format!("{id}: {e}. {}", left_reason(&left, replica)));
                     continue;
                 }
             };
@@ -433,8 +460,15 @@ fn sweep_replicas(
                 });
             if views.is_empty() || ended {
                 let not_proven = |why: String| {
+                    let reason = left_reason(&left, replica);
+                    let end = match replica.incarnation.as_ref() {
+                        Some(inc) => format!(
+                            "Run `fastenv stop-incarnation {inc}` on the operator socket, then melt deploy stop <spec.yaml> again; or run melt deploy scheduler <spec.yaml>, then melt deploy stop <spec.yaml> again"
+                        ),
+                        None => "Run melt deploy scheduler <spec.yaml>, then melt deploy stop <spec.yaml> again".to_owned(),
+                    };
                     format!(
-                        "{id}: the scheduler's record holds it and this job token sees no service {name}, so it is not proven stopped{why}. Run melt deploy scheduler <spec.yaml>, then melt deploy stop <spec.yaml> again"
+                        "{id}: the scheduler's record holds it and this job token sees no service {name}, so it is not proven stopped{why}. Why it is held: {reason}. {end}"
                     )
                 };
                 let Some(inc) = replica.incarnation.as_ref() else {
@@ -465,9 +499,12 @@ fn sweep_replicas(
                 };
                 match proof {
                     Ok(why) => match release_held(&authority, c, &deployment, replica) {
-                        Ok(()) => out.lines.push(format!(
-                            "{id}: already gone, {why}. Its reservation is released. Its enrolled certificate is not touched by stop"
-                        )),
+                        Ok(()) => {
+                            released.insert(id.clone());
+                            out.lines.push(format!(
+                                "{id}: already gone, {why}. Its reservation is released. Its enrolled certificate is not touched by stop"
+                            ))
+                        }
                         Err(e) => out.left.push(format!(
                             "{id}: already gone, {why}, but its reservation could not be released: {e}"
                         )),
@@ -490,6 +527,16 @@ fn sweep_replicas(
                 }
                 Err(e) => out.left.push(format!("{id}: {e}")),
             }
+        }
+    }
+    // A replica this stop released is no longer held, so its record line goes.
+    if !released.is_empty() {
+        let kept: Vec<LeftReplica> = left
+            .into_iter()
+            .filter(|l| !released.contains(&l.id))
+            .collect();
+        if let Err(e) = write_scheduler_left(&left_path, &kept) {
+            out.left.push(format!("replicas: {e}"));
         }
     }
 }
