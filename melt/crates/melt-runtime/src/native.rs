@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use fastenv::backend::{
     Backend, BackendError, Capabilities, DeploymentId, Envelope, ExitView, Generation, HealthState,
     IncarnationId, Lifecycle, Mutation, Operation, OperationState, Refusal, RequestId, Scope,
-    ServiceId, ServiceSpec, ServiceView, SessionId, PROTOCOL_VERSION,
+    ServiceId, ServiceSpec, ServiceView, SessionId, PROTOCOL_VERSION, SESSION_RETRY_WINDOW,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -255,10 +255,44 @@ pub struct State {
     pub deployment: String,
     pub release: String,
     pub session: String,
+    /// When `session` was opened, in milliseconds since the Unix epoch. fastenv refuses a session
+    /// [`SESSION_RETRY_WINDOW`] after it opened, so a record session older than [`SESSION_RENEW_AGE`] is replaced
+    /// before the next send. A record written before the field loads with none: its age is not known, and a
+    /// `session-expired` refusal replaces it instead (`docs/design/deploy.md`, "Native deployment client, as
+    /// implemented").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_opened_ms: Option<u64>,
     pub seq: u64,
     pub services: BTreeMap<String, ServiceRecord>,
     #[serde(skip)]
     path: PathBuf,
+}
+
+/// A record session this old is replaced before the next send. fastenv ends a session at
+/// [`SESSION_RETRY_WINDOW`] (24 hours). The hour of margin keeps a run that starts just before that line from
+/// crossing it partway, as the scheduler loop's own `SESSION_MAX_AGE` does.
+pub const SESSION_RENEW_AGE: Duration = Duration::from_secs(23 * 60 * 60);
+
+/// Whether the provider refused a session as expired. The provider's refusal and the wire client's own, for a
+/// connection past its window, both come before any effect.
+fn session_expired(e: &BackendError) -> bool {
+    match e {
+        BackendError::SessionExpired => true,
+        BackendError::Refused(r) => r.field == "session" && r.reason == "session-expired",
+        _ => false,
+    }
+}
+
+/// The refusal [`Deployer`] reports for an expired session it did not, or could not, replace.
+fn session_expired_refusal() -> Refusal {
+    Refusal::new("session", "session-expired", None)
+}
+
+fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// A step run right before a job that runs: the job's name and the report's lines. See [`Deployer::reconcile_with`].
@@ -357,13 +391,14 @@ impl State {
         }
     }
 
-    fn fresh(path: &Path, d: &Desired) -> Result<State, String> {
+    fn fresh(path: &Path, d: &Desired, now_ms: u64) -> Result<State, String> {
         Ok(State {
             provider: d.provider,
             tier: d.tier.clone(),
             deployment: d.deployment.to_string(),
             release: d.release.clone(),
             session: random_uuid()?,
+            session_opened_ms: Some(now_ms),
             seq: 0,
             services: BTreeMap::new(),
             path: path.to_owned(),
@@ -509,6 +544,28 @@ impl std::fmt::Display for DeployError {
 
 impl std::error::Error for DeployError {}
 
+/// One send's outcome short of a result: an expired session, which [`Deployer::send`] replaces once, or any other
+/// error.
+enum SendError {
+    SessionExpired,
+    Deploy(DeployError),
+}
+
+impl SendError {
+    fn into_deploy(self) -> DeployError {
+        match self {
+            SendError::SessionExpired => DeployError::Refused(vec![session_expired_refusal()]),
+            SendError::Deploy(e) => e,
+        }
+    }
+}
+
+impl From<DeployError> for SendError {
+    fn from(e: DeployError) -> SendError {
+        SendError::Deploy(e)
+    }
+}
+
 /// Which deliberate fault a defeat run injects. `None` in every real use.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -522,6 +579,9 @@ pub enum Defeat {
     /// Preflight does not ask fastenv's per-grant relay check, so a crossed grant is refused only when
     /// the provider sees the spec, after an earlier stop.
     SkipRelayGrantCheck,
+    /// Keep the record's session for good, as melt did before `melt-native-deploy-renews-its-fastenv-session`:
+    /// no renewal by age, and none on a `session-expired` refusal.
+    KeepExpiredSession,
 }
 
 #[derive(Clone, Debug)]
@@ -582,6 +642,10 @@ pub struct Deployer<'a> {
     state_path: PathBuf,
     opts: Options,
     before_activate: Option<&'a BeforeActivate<'a>>,
+    /// Milliseconds since the Unix epoch. The system clock unless a test sets one ([`Deployer::with_clock`]).
+    clock: Option<&'a (dyn Fn() -> u64 + 'a)>,
+    /// One line per record session this deployer replaced, for the run's report.
+    renewals: std::sync::Mutex<Vec<String>>,
 }
 
 /// The caller's step between a workload's `prepare` and its `activate`, given the workload's name and the exact
@@ -605,7 +669,66 @@ impl<'a> Deployer<'a> {
             state_path,
             opts,
             before_activate: None,
+            clock: None,
+            renewals: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Read the time from `clock` (milliseconds since the Unix epoch) instead of the system clock. The tests move
+    /// it past fastenv's session retry window.
+    pub fn with_clock(mut self, clock: &'a (dyn Fn() -> u64 + 'a)) -> Deployer<'a> {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.map_or_else(system_now_ms, |c| c())
+    }
+
+    /// The renewal lines since the last call.
+    fn take_renewals(&self) -> Vec<String> {
+        std::mem::take(&mut *self.renewals.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Replace the record's session with a new one opened now, and save the record before anything is sent under
+    /// it. Nothing is sent here: fastenv opens a session at its first request. Request ids derive from the session,
+    /// so every later request id is new too. An intent the record still holds keeps its request id, and is looked
+    /// up by that id, which the provider answers for any session of the same principal.
+    fn renew_session(&self, st: &mut State, why: &str) -> Result<(), DeployError> {
+        let old = std::mem::replace(&mut st.session, random_uuid().map_err(DeployError::Io)?);
+        st.session_opened_ms = Some(self.now_ms());
+        st.save().map_err(DeployError::Io)?;
+        self.renewals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(format!(
+            "fastenv session {old} {why}: opened session {} and saved it in the deployment record",
+            st.session
+        ));
+        Ok(())
+    }
+
+    /// Replace the record's session when its recorded age has reached [`SESSION_RENEW_AGE`]. A record with no
+    /// opened time keeps its session until the provider refuses it.
+    fn renew_if_aged(&self, st: &mut State) -> Result<(), DeployError> {
+        if self.opts.defeat == Defeat::KeepExpiredSession {
+            return Ok(());
+        }
+        let Some(opened) = st.session_opened_ms else {
+            return Ok(());
+        };
+        let age = self.now_ms().saturating_sub(opened);
+        if age >= SESSION_RENEW_AGE.as_millis() as u64 {
+            let hours = age / 3_600_000;
+            self.renew_session(
+                st,
+                &format!(
+                    "was opened {hours} h ago and fastenv ends a session at {} h",
+                    SESSION_RETRY_WINDOW.as_secs() / 3600
+                ),
+            )?;
+        }
+        Ok(())
     }
 
     /// Run `step` for every workload between its `prepare` and its `activate` ([`BeforeActivate`]).
@@ -1186,6 +1309,8 @@ impl<'a> Deployer<'a> {
         op
     }
 
+    /// Send one step under the record's session. A refusal of that session as expired had no effect: the session
+    /// is replaced and saved, and the step is sent once more, under the new session and so under a new request id.
     #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
@@ -1197,7 +1322,37 @@ impl<'a> Deployer<'a> {
         incarnation: Option<IncarnationId>,
         body: Mutation,
     ) -> Result<Value, DeployError> {
-        let io = |e: String| DeployError::Io(e);
+        let first = self.send_once(
+            st,
+            desired,
+            name,
+            step,
+            expected,
+            incarnation.clone(),
+            body.clone(),
+        );
+        match first {
+            Err(SendError::SessionExpired) if self.opts.defeat != Defeat::KeepExpiredSession => {
+                self.renew_session(st, "was refused session-expired by the provider")?;
+                self.send_once(st, desired, name, step, expected, incarnation, body)
+                    .map_err(SendError::into_deploy)
+            }
+            other => other.map_err(SendError::into_deploy),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_once(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        name: &str,
+        step: &str,
+        expected: Option<Generation>,
+        incarnation: Option<IncarnationId>,
+        body: Mutation,
+    ) -> Result<Value, SendError> {
+        let io = |e: String| SendError::Deploy(DeployError::Io(e));
         st.seq += 1;
         let request = request_for(&st.session, name, st.seq);
         if let Some(rec) = st.services.get_mut(name) {
@@ -1207,35 +1362,40 @@ impl<'a> Deployer<'a> {
             });
         }
         st.save().map_err(io)?;
-        let session = SessionId::parse(&st.session).map_err(|e| DeployError::Io(e.to_string()))?;
+        let session = SessionId::parse(&st.session).map_err(|e| io(e.to_string()))?;
         let env = Envelope {
             protocol: PROTOCOL_VERSION,
             session: session.clone(),
-            request: RequestId::parse(&request).map_err(|e| DeployError::Io(e.to_string()))?,
+            request: RequestId::parse(&request).map_err(|e| io(e.to_string()))?,
             scope: Self::scope(&desired.deployment, name)
-                .map_err(|r| DeployError::Refused(vec![r]))?,
+                .map_err(|r| SendError::Deploy(DeployError::Refused(vec![r])))?,
             expected_generation: expected,
             incarnation,
             body,
         };
-        let clear = |st: &mut State| -> Result<(), DeployError> {
+        let clear = |st: &mut State| -> Result<(), SendError> {
             if let Some(rec) = st.services.get_mut(name) {
                 rec.intent = None;
             }
-            st.save().map_err(DeployError::Io)
+            st.save().map_err(io)
         };
         let op = match self.backend.submit(&env) {
             Ok(op) => op,
+            // Refused before any effect: the caller may send the step again under a new session.
+            Err(e) if session_expired(&e) => {
+                clear(st)?;
+                return Err(SendError::SessionExpired);
+            }
             Err(BackendError::Refused(r)) => {
                 clear(st)?;
-                return Err(DeployError::Refused(vec![r]));
+                return Err(DeployError::Refused(vec![r]).into());
             }
             Err(BackendError::NotSent(m)) => {
                 clear(st)?;
-                return Err(DeployError::Io(format!("{step}: not sent: {m}")));
+                return Err(DeployError::Io(format!("{step}: not sent: {m}")).into());
             }
             // The effect may have happened: the intent stays so the next run resolves it first.
-            Err(e) => return Err(DeployError::Unknown(format!("{name} {step}: {e}"))),
+            Err(e) => return Err(DeployError::Unknown(format!("{name} {step}: {e}")).into()),
         };
         match self.settle(op, &session).state {
             OperationState::Succeeded { result } => {
@@ -1248,20 +1408,25 @@ impl<'a> Deployer<'a> {
                     reason: format!("{name} {step}: {reason}"),
                     rolled_back: vec![],
                     lines: vec![],
-                })
+                }
+                .into())
             }
             OperationState::Unknown { reason } => {
-                Err(DeployError::Unknown(format!("{name} {step}: {reason}")))
+                Err(DeployError::Unknown(format!("{name} {step}: {reason}")).into())
             }
             OperationState::Pending => Err(DeployError::Unknown(format!(
                 "{name} {step}: still pending at the deadline"
-            ))),
+            ))
+            .into()),
         }
     }
 
     /// Resolve the intents a crashed run left. Success and failure clear them. An unknown stops the deploy.
+    ///
+    /// Each intent is looked up by its own request id. fastenv answers that for any session of the same principal,
+    /// so an intent sent under a session since replaced is resolved under the current one. A refusal of the current
+    /// session as expired replaces it, and the lookup is asked once more, before anything is sent under the new one.
     fn resolve_intents(&self, st: &mut State, lines: &mut Vec<String>) -> Result<(), DeployError> {
-        let session = SessionId::parse(&st.session).map_err(|e| DeployError::Io(e.to_string()))?;
         let names: Vec<String> = st.services.keys().cloned().collect();
         for n in names {
             let Some(intent) = st.services[&n].intent.clone() else {
@@ -1269,7 +1434,22 @@ impl<'a> Deployer<'a> {
             };
             let req =
                 RequestId::parse(&intent.request).map_err(|e| DeployError::Io(e.to_string()))?;
-            match self.backend.operation(&session, &req) {
+            let parse = |st: &State| {
+                SessionId::parse(&st.session).map_err(|e| DeployError::Io(e.to_string()))
+            };
+            let mut session = parse(st)?;
+            let mut answer = self.backend.operation(&session, &req);
+            if matches!(&answer, Err(e) if session_expired(e))
+                && self.opts.defeat != Defeat::KeepExpiredSession
+            {
+                self.renew_session(st, "was refused session-expired by the provider")?;
+                session = parse(st)?;
+                answer = self.backend.operation(&session, &req);
+            }
+            match answer {
+                Err(e) if session_expired(&e) => {
+                    return Err(DeployError::Refused(vec![session_expired_refusal()]))
+                }
                 Ok(op) => match self.settle(op, &session).state {
                     OperationState::Unknown { reason } => {
                         return Err(DeployError::Unknown(format!(
@@ -1552,8 +1732,9 @@ impl<'a> Deployer<'a> {
             };
             let mut st = match State::load(&self.state_path)? {
                 Some(s) => s,
-                None => State::fresh(&self.state_path, &desired)?,
+                None => State::fresh(&self.state_path, &desired, self.now_ms())?,
             };
+            self.renew_if_aged(&mut st).map_err(|e| e.to_string())?;
             match self.stop_exact(&mut st, &desired, name, &inc) {
                 Ok(()) => {
                     if let Some(rec) = st.services.get_mut(name) {
@@ -1600,6 +1781,7 @@ impl<'a> Deployer<'a> {
         let Some(mut st) = State::load(&self.state_path).map_err(DeployError::Io)? else {
             return Ok(lines);
         };
+        self.renew_if_aged(&mut st)?;
         for s in &desired.services {
             if except.contains(&s.name.as_str()) {
                 continue;
@@ -1644,7 +1826,9 @@ impl<'a> Deployer<'a> {
                 }
             }
         }
-        Ok(lines)
+        let mut renewed = self.take_renewals();
+        renewed.append(&mut lines);
+        Ok(renewed)
     }
 
     // -- reconcile --------------------------------------------------------------------------------------------
@@ -1667,10 +1851,14 @@ impl<'a> Deployer<'a> {
         self.preflight(desired, state.as_ref())?;
         let mut st = match state.take() {
             Some(s) => s,
-            None => State::fresh(&self.state_path, desired).map_err(DeployError::Io)?,
+            None => {
+                State::fresh(&self.state_path, desired, self.now_ms()).map_err(DeployError::Io)?
+            }
         };
         let mut report = Report::default();
         st.release = desired.release.clone();
+        // An aged session is replaced before anything is sent, the lookups of earlier intents included.
+        self.renew_if_aged(&mut st)?;
         self.resolve_intents(&mut st, &mut report.lines)?;
         // Resolving may have changed what is observed, so the plan is made again from the record.
         let plan = self.plan(desired, Some(&st))?;
@@ -1756,6 +1944,7 @@ impl<'a> Deployer<'a> {
             }
         }
         st.save().map_err(DeployError::Io)?;
+        report.lines.extend(self.take_renewals());
         report
             .lines
             .push(format!("release {} is reconciled", desired.release));
@@ -2163,6 +2352,7 @@ mod tests {
             deployment: "nr".into(),
             release: "r1".into(),
             session: "5b2f4c1e-0000-4000-8000-000000000001".into(),
+            session_opened_ms: None,
             seq: 4,
             services: BTreeMap::new(),
             path: path.clone(),
@@ -2198,6 +2388,7 @@ mod tests {
             deployment: "nr".into(),
             release: "r1".into(),
             session: "5b2f4c1e-0000-4000-8000-000000000001".into(),
+            session_opened_ms: None,
             seq: 17,
             services: BTreeMap::new(),
             path: path.clone(),
