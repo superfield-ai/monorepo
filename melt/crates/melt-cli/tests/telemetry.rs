@@ -1,7 +1,8 @@
 //! `melt telemetry trace` as a real process against real Postgres. Covers the acceptance criteria (one
 //! trace's spans and logs come back joined by trace id, across tiers), the authority paths (no read role, a
 //! tenant-bound caller, a database role without the grant), and the failure paths (a malformed id, an unknown
-//! id, a bad flag, and missing database settings).
+//! id, a bad flag, and missing database settings). These runs reach Postgres over TCP with a password, so they set
+//! the lower-security opt-in `MELT_DB_CREDENTIALS=ccsd-env-lower-security`.
 
 use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
@@ -103,7 +104,8 @@ fn setup() -> Scope {
     pg
 }
 
-/// `user` is a role stem, such as `app_rw`. It runs as the scope's role of that name, in the scope's database.
+/// `user` is a role stem, such as `app_rw`. It runs as the scope's role of that name, in the scope's database, over
+/// TCP with a password, so in the lower-security opt-in. `tests/telemetry_broker.rs` covers the default broker mode.
 fn melt(pg: &Scope, user: &str, scopes: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_melt"))
         .arg("telemetry")
@@ -113,6 +115,7 @@ fn melt(pg: &Scope, user: &str, scopes: &str, args: &[&str]) -> Output {
         .env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", pg.name(user))
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
         .env("MELT_DB_PASSWORD", "pw")
         .env("MELT_DB_NAME", pg.name("superfield_app"))
         .env("MELT_OPERATOR_SCOPES", scopes)
@@ -261,6 +264,7 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
         .env("MELT_DB_HOST", "127.0.0.1")
         .env("MELT_DB_PORT", "1")
         .env("MELT_DB_USER", pg.name("app_rw"))
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
         .env("MELT_DB_PASSWORD", "pw")
         .env("MELT_DB_NAME", pg.name("superfield_app"))
         .env("MELT_OPERATOR_SCOPES", &scopes)
