@@ -162,7 +162,7 @@ fn write_status(spec: &Spec, d: &PgRotationSpec, state: &str, renewed: u64, deta
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .and_then(|_| fs::rename(&tmp, &file));
     if let Err(e) = wrote {
-        eprintln!("pg_rotation {}: cannot record the status: {e}", d.role);
+        eprintln!("{}: cannot record the status: {e}", d.label());
     }
 }
 
@@ -316,11 +316,9 @@ pub(super) fn supervise(spec: &Spec, role: &str) -> Result<(), String> {
 }
 
 fn supervise_with(spec: &Spec, role: &str, judge: Judge) -> Result<(), String> {
-    let d = spec
-        .pg_rotation
-        .iter()
-        .find(|d| d.role == role)
-        .ok_or_else(|| format!("the spec declares no pg_rotation role {role}"))?;
+    let d = spec.brokers().find(|d| d.role == role).ok_or_else(|| {
+        format!("the spec declares no pg_rotation or telemetry_readers role {role}")
+    })?;
     let (mut session, mut incarnation) = read_session(spec, d)?;
     // `melt deploy resume` records `restarting` before it starts this process.
     let before = read_recorded(spec, d).filter(|r| r.state == "restarting");
@@ -509,8 +507,8 @@ pub(super) fn forget(spec: &Spec, d: &PgRotationSpec) {
 pub(super) fn resume(spec: &Spec, d: &PgRotationSpec) -> Result<Vec<String>, String> {
     if !session_file(spec, d).exists() {
         return Ok(vec![format!(
-            "pg_rotation {}: nothing to resume, the deploy state holds no session (never deployed, or stopped)",
-            d.role
+            "{}: nothing to resume, the deploy state holds no session (never deployed, or stopped)",
+            d.label()
         )]);
     }
     ensure_supervisor(spec, d, true).inspect_err(|e| {
@@ -530,24 +528,24 @@ pub(super) fn ensure_supervisor(
 ) -> Result<Vec<String>, String> {
     if !session_file(spec, d).exists() {
         return Ok(vec![format!(
-            "pg_rotation {}: the broker was not started by this deploy, so melt does not renew its session",
-            d.role
+            "{}: the broker was not started by this deploy, so melt does not renew its session",
+            d.label()
         )]);
     }
     if let Some(pid) = supervisor_pid(spec, d) {
         return Ok(vec![format!(
-            "pg_rotation {}: session supervisor already runs (pid {pid})",
-            d.role
+            "{}: session supervisor already runs (pid {pid})",
+            d.label()
         )]);
     }
     let file = SPEC_FILE.get().ok_or_else(|| {
         format!(
-            "pg_rotation {}: the spec's path is unknown, so no session supervisor can start",
-            d.role
+            "{}: the spec's path is unknown, so no session supervisor can start",
+            d.label()
         )
     })?;
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("pg_rotation {}: cannot find melt: {e}", d.role))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("{}: cannot find melt: {e}", d.label()))?;
     if restart {
         let renewed = read_recorded(spec, d).map_or(0, |r| r.renewed);
         write_status(
@@ -568,7 +566,7 @@ pub(super) fn ensure_supervisor(
         .truncate(true)
         .mode(0o600)
         .open(&log)
-        .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, log.display()))?;
+        .map_err(|e| format!("{}: {}: {e}", d.label(), log.display()))?;
     let mut child = Command::new(exe)
         .args(["deploy", "pg-supervise"])
         .arg(file)
@@ -579,19 +577,14 @@ pub(super) fn ensure_supervisor(
         // Its own process group, so it outlives this deploy.
         .process_group(0)
         .spawn()
-        .map_err(|e| {
-            format!(
-                "pg_rotation {}: cannot start the session supervisor: {e}",
-                d.role
-            )
-        })?;
+        .map_err(|e| format!("{}: cannot start the session supervisor: {e}", d.label()))?;
     let pid = child.id();
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!(
-                "pg_rotation {}: the session supervisor exited ({status}): {}",
-                d.role,
+                "{}: the session supervisor exited ({status}): {}",
+                d.label(),
                 fs::read_to_string(&log).unwrap_or_default().trim()
             ));
         }
@@ -604,8 +597,8 @@ pub(super) fn ensure_supervisor(
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "pg_rotation {}: the session supervisor did not start within {}s",
-                d.role,
+                "{}: the session supervisor did not start within {}s",
+                d.label(),
                 READY_TIMEOUT.as_secs()
             ));
         }
@@ -614,19 +607,19 @@ pub(super) fn ensure_supervisor(
     // Detached: nothing here waits on it.
     drop(child);
     Ok(vec![format!(
-        "pg_rotation {}: started the session supervisor (pid {pid}), which renews the broker's session and rebinds it after a core restart",
-        d.role
+        "{}: started the session supervisor (pid {pid}), which renews the broker's session and rebinds it after a core restart",
+        d.label()
     )])
 }
 
 /// The `melt deploy status` line for `d`. A failure is named, never silent.
 pub(super) fn status_line(spec: &Spec, d: &PgRotationSpec) -> String {
-    let role = &d.role;
+    let role = d.label();
     let Some(r) = read_recorded(spec, d) else {
         return if session_file(spec, d).exists() {
-            format!("pg_rotation {role}: FAILED: no session status is recorded, so the broker's session is not known to be renewed")
+            format!("{role}: FAILED: no session status is recorded, so the broker's session is not known to be renewed")
         } else {
-            format!("pg_rotation {role}: no session supervisor (the broker was not started by this deploy, or none runs)")
+            format!("{role}: no session supervisor (the broker was not started by this deploy, or none runs)")
         };
     };
     let stale = now_unix().saturating_sub(r.at);
@@ -634,39 +627,39 @@ pub(super) fn status_line(spec: &Spec, d: &PgRotationSpec) -> String {
         return match r.state.as_str() {
             // `melt deploy resume` is starting it now.
             "restarting" if stale <= READY_TIMEOUT.as_secs() => format!(
-                "pg_rotation {role}: DEGRADED: {} (since unix {})",
+                "{role}: DEGRADED: {} (since unix {})",
                 r.detail, r.at
             ),
             "restart_failed" => format!(
-                "pg_rotation {role}: FAILED: the session supervisor restart failed at unix {}: {}",
+                "{role}: FAILED: the session supervisor restart failed at unix {}: {}",
                 r.at, r.detail
             ),
             _ => format!(
-                "pg_rotation {role}: FAILED: the session supervisor is not running (it last recorded {} at unix {}: {}). The broker's session is no longer renewed, so it stops serving within {SESSION_SECS}s of the last renewal (unix {}). Run melt deploy resume <spec.yaml>",
+                "{role}: FAILED: the session supervisor is not running (it last recorded {} at unix {}: {}). The broker's session is no longer renewed, so it stops serving within {SESSION_SECS}s of the last renewal (unix {}). Run melt deploy resume <spec.yaml>",
                 r.state, r.at, r.detail, r.renewed
             ),
         };
     };
     match r.state.as_str() {
         "ok" | "degraded" if stale > SESSION_SECS => format!(
-            "pg_rotation {role}: FAILED: the session supervisor (pid {pid}) has not reported for {stale}s, last at unix {}",
+            "{role}: FAILED: the session supervisor (pid {pid}) has not reported for {stale}s, last at unix {}",
             r.at
         ),
         "ok" if !super::pg_rotation::listening(&d.broker.path()) => format!(
-            "pg_rotation {role}: FAILED: the broker does not listen at {} (supervisor pid {pid} last renewed at unix {})",
+            "{role}: FAILED: the broker does not listen at {} (supervisor pid {pid} last renewed at unix {})",
             d.broker.path().display(),
             r.renewed
         ),
         "ok" => format!(
-            "pg_rotation {role}: broker serving, session renewed at unix {} by supervisor pid {pid} ({})",
+            "{role}: broker serving, session renewed at unix {} by supervisor pid {pid} ({})",
             r.renewed, r.detail
         ),
         "degraded" | "restarting" => format!(
-            "pg_rotation {role}: DEGRADED: {} (supervisor pid {pid}, last renewed at unix {})",
+            "{role}: DEGRADED: {} (supervisor pid {pid}, last renewed at unix {})",
             r.detail, r.renewed
         ),
         _ => format!(
-            "pg_rotation {role}: FAILED: {} (supervisor pid {pid}, last renewed at unix {})",
+            "{role}: FAILED: {} (supervisor pid {pid}, last renewed at unix {})",
             r.detail, r.renewed
         ),
     }

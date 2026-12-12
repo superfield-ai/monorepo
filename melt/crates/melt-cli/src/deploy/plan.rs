@@ -59,6 +59,7 @@ pub fn plan(spec: &Spec) -> Result<Report, String> {
 /// Names each declaration's actions ahead of the rest of the report. Nothing is provisioned or started.
 fn with_pg_rotation(spec: &Spec, mut report: Report) -> Report {
     let mut lines = super::pg_rotation::plan_lines(spec);
+    lines.extend(super::telemetry_readers::plan_lines(spec));
     lines.append(&mut report.lines);
     report.lines = lines;
     report
@@ -68,9 +69,9 @@ fn with_pg_rotation(spec: &Spec, mut report: Report) -> Report {
 /// `pg_rotation:` entry's administrator broker comes first, because the deploy provisions through it first.
 fn needed_brokers(spec: &Spec) -> Vec<(String, PathBuf, String)> {
     let mut out = Vec::new();
-    for d in &spec.pg_rotation {
+    for d in spec.brokers() {
         out.push((
-            format!("pg_rotation {}: admin broker unreachable", d.role),
+            format!("{}: admin broker unreachable", d.label()),
             d.admin_broker.path(),
             format!(
                 "the administrator {} on database {}",

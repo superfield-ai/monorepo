@@ -211,7 +211,7 @@ pub fn plan(spec: &Value, relay: &[Declared]) -> Result<DevPlan, PlanRefusal> {
 }
 
 /// The spec of a run's first phase, the database alone: each `scram_verifier` job and each service that mounts a
-/// volume such a job mounts writable, with no `queue_api` and no `pg_rotation`. All else is `spec`'s. `None` when no
+/// volume such a job mounts writable, with no `queue_api`, no `pg_rotation` and no `telemetry_readers`. All else is `spec`'s. `None` when no
 /// service mounts such a volume, as for a spec with no `scram_verifier`: it then has no database of its own.
 pub fn database_phase(spec: &Value) -> Option<Value> {
     let jobs: Vec<&Value> = section(spec, "jobs")
@@ -235,6 +235,7 @@ pub fn database_phase(spec: &Value) -> Option<Value> {
     fields.insert("services".into(), json!(services));
     fields.remove("queue_api");
     fields.remove("pg_rotation");
+    fields.remove("telemetry_readers");
     Some(cut)
 }
 

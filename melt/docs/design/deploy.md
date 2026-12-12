@@ -755,6 +755,52 @@ Feature `platform-customer-telemetry`. A spec may carry `telemetry: { collector:
 - Collector egress for a workload is not added by this section. A native workload names `collector` in its `egress`, as before.
 - Evidence: the unit tests of `deploy.rs` and `melt-telemetry/src/exporter.rs`, and `platform/tests/customer_telemetry.rs`, which posts the exporter's rows to a running Platform. Advisory: no Docker daemon, grant host or real collector host exists in the sandbox, so a `melt deploy` run that ships spans from a launched workload is not observed.
 
+## An operator's telemetry reader
+
+Feature `melt-deploy-telemetry-reader-role-and-broker`. Code: `crates/melt-cli/src/deploy/telemetry_readers.rs`, with the session bind, launch, supervisor, status, `resume` and `stop` of `pg_rotation.rs` and `pg_session.rs`. Test: `crates/melt-cli/tests/deploy_telemetry_readers.rs`. Decisions: ccsd ADR 0013 (a broker admits only its session's principal, item 3) and ccsd ADR 0035 (the session supervisor).
+
+An application's broker serves only the application's UID, and its role may write the whole database. So an operator account cannot read telemetry through it, and should not hold its rights. A spec gives an operator a role that may only read schema `episodes`, and a broker bound to the operator's UID, with a top-level `telemetry_readers:` list. It is not a key under `telemetry:`, which is the exporter block.
+
+```yaml
+telemetry_readers:
+  - role: telemetry_ro
+    database: superfield_app
+    owner_uid: 1001 # the operator's account; defaults to the deploying UID
+    broker: { endpoint: /var/lib/ccsd/app/pg/telemetry-ro, socket: 5432 }
+    admin: { role: postgres, endpoint: /var/lib/ccsd/app/pg/admin-app, socket: 5432 }
+    ccsd_socket: /run/ccsd/core.sock
+    upstream: '127.0.0.1:5432'
+    # Optional, with their defaults: path /melt/db/<role>, provider melt-pg, scope connect, broker_uid the deployer's,
+    # broker_bin (ccsd-pg-broker beside melt, then PATH)
+```
+
+`melt deploy` does this for each entry, on both providers, after the `pg_rotation:` entries and before any workload check:
+
+1. Provisions through the admin broker, with `search_path = pg_catalog` pinned as for `pg_rotation:`. With no role of that name, it makes `role` once: `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a member of no role. Its password is random. It goes to CCSD at `path` (Tier 1, `provider`, owned by `owner_uid`) and, as a SCRAM-SHA-256 verifier only, to Postgres. Then, on every deploy, in one batch: `CONNECT` on the database, `CREATE SCHEMA IF NOT EXISTS episodes`, `USAGE` on schema `episodes`, `SELECT` on every table in it, and `ALTER DEFAULT PRIVILEGES FOR ROLE <admin role> IN SCHEMA episodes GRANT SELECT ON TABLES`, so a table the administrator makes there later is readable with no second deploy. A deploy that finds the role prints `role <role> exists, so no password changed` and changes no password. A role of that name that holds more (a superuser, `CREATEDB`, `CREATEROLE`, `BYPASSRLS`, replication, no login, or any membership) is refused by name, not narrowed.
+2. Starts `ccsd-pg-broker` in plain mode, with no `--rotation-*` flag, on the endpoint as `broker_uid`, under a session it binds as CCSD's administrator for `owner_uid` on `path`. A broker that already listens is kept.
+3. Starts the session supervisor, which renews that session past its 60 second bound, as for `pg_rotation:`.
+
+`melt deploy plan` prints `telemetry reader <role>: database <db>, schema episodes read-only, broker <socket> for uid <owner_uid> (...)`, and names an unreachable admin broker as a step it cannot plan. It provisions and starts nothing. `melt deploy status` prints a `telemetry reader <role>:` line, `melt deploy resume` starts its supervisor again, and `melt deploy stop` ends its broker and supervisor. The state files sit beside the rotation entries' in `<root>/pg-rotation/`, named by role.
+
+Refusals, by `telemetry_readers[<n>]` and the field, exit 2 with nothing changed: a role name outside `a-z`, `0-9` and `_`; a role that is the admin role, a workload's database role, or a role a `pg_rotation:` entry makes or names; a broker socket that is the admin's, a workload's, a `pg_rotation:` entry's or another reader's; a `path` another entry names; a non-absolute `ccsd_socket`, `broker_bin` or endpoint; an unknown field. Root as `owner_uid` or `broker_uid` is refused in either model. With `accounts: separate` ("Separate accounts") an `owner_uid` or `broker_uid` equal to the deploying UID, a `broker_uid` equal to `owner_uid`, and a `broker_uid` a workload runs as are refused.
+
+The operator's step stays the policy rule: an `authorize` rule that allows `owner_uid` on `path` with the entry's scope and upstream, as for `pg_rotation:`. Then, as `owner_uid`, `MELT_DB_HOST=/var/lib/ccsd/app/pg/telemetry-ro MELT_DB_PORT=5432 MELT_DB_USER=telemetry_ro MELT_DB_NAME=superfield_app MELT_OPERATOR_SCOPES=telemetry.read melt telemetry top` reads with no password ([../debugging.md](../debugging.md)). A write, DDL, or a read outside schema `episodes` through that broker fails with SQLSTATE 42501.
+
+Not in scope: a schema other than `episodes`; tables the application role, not the admin role, makes in `episodes` later (the default privileges are the admin role's); rotation of the reader's password; `melt init-host` roles files; `melt dev run`, which starts no reader.
+
+| Request | Outcome | Evidence |
+| --- | --- | --- |
+| One deploy makes the role with login and nothing more, stores its password in CCSD for `owner_uid`, and starts a plain broker at the entry's socket | Built, advisory: real Postgres, `ccsd`, broker and `melt deploy`, one UID | `deploy_provisions_the_reader_and_starts_its_broker` |
+| `melt telemetry top` through the reader's broker with no password returns the seeded error group | Built, advisory | `melt_telemetry_reads_through_the_reader_broker` |
+| The reader reads `episodes`; a write, a read of a `public` table and DDL fail with 42501 | Built, advisory | `the_reader_reads_episodes_and_nothing_else` |
+| A table the administrator makes in `episodes` later is readable with no second deploy | Built, advisory | `a_later_episodes_table_is_readable` |
+| A second deploy changes no password | Built, advisory | `a_redeploy_changes_no_password` |
+| The reader's broker serves past the 60 second session bound | Built, advisory | `the_reader_broker_serves_past_the_session_bound` |
+| `melt deploy stop` leaves no reader broker, supervisor or socket | Built, advisory | `stop_ends_the_reader_broker` |
+| Parse and account refusals by entry and field; the plan line; no broker from a plan | Built | `deploy::telemetry_readers` unit tests |
+| Defeat runs: a `public` grant fails the read-only test; no default privileges fail the later-table test | Recorded in the feature's handoff | the two tests above, run against the changed provisioning |
+| Separate operator and broker accounts on a real host | Not built here | the separate-accounts refusals are unit tests only |
+
 ## Provider and profile selection
 
 Designed 25 October 2026 by feature `fastenv-general-runtime-design`. The Melt-side client is implemented by feature `melt-runtime-fastenv-provider` ("Native deployment client, as implemented" below). It is off unless a spec names `provider: fastenv`. A spec without `provider` runs on `melt-runtime`'s own launcher exactly as before, and that remains the default until a separate consumer cutover passes its evidence.

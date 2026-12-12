@@ -2630,10 +2630,16 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     // A snapshot's brokers and each workload's are checked before any change, so a deploy whose snapshot cannot be
     // taken or whose workload has no broker changes nothing.
     // A declared rotation broker is started here, ahead of the check that looks for it.
-    let pg_rotation_lines = match crate::deploy::pg_rotation::ensure(spec) {
+    let mut pg_rotation_lines = match crate::deploy::pg_rotation::ensure(spec) {
         Ok(l) => l,
         Err(e) => return Ok(refused(vec![e])),
     };
+    // An operator's telemetry reader: its role, its CCSD entry and its broker (`docs/design/deploy.md`, "An
+    // operator's telemetry reader").
+    match crate::deploy::telemetry_readers::ensure(spec) {
+        Ok(l) => pg_rotation_lines.extend(l),
+        Err(e) => return Ok(refused(vec![e])),
+    }
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
     brokers.extend(scram_verifier_socket_refusals(spec));
