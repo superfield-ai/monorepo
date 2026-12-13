@@ -1316,10 +1316,28 @@ pub fn scheduler_dir(spec: &Spec, service: &str) -> PathBuf {
         .as_ref()
         .map(|c| c.deployment.as_str())
         .unwrap_or("-");
-    spec.root
-        .join("native")
+    native_dir(spec)
         .join(format!("{deployment}.scheduler"))
         .join(service)
+}
+
+/// Where the native records of a spec live: `<root>/native`, or `<root>/native/accounts/<uid>` for the spec of one
+/// workload account under `fastenv.accounts` ([`Spec::for_account`]). A one-account spec keeps its path, so nothing
+/// written before `fastenv.accounts` moves.
+pub(crate) fn native_dir(spec: &Spec) -> PathBuf {
+    let dir = spec.root.join("native");
+    match spec.native_account {
+        Some(uid) => dir.join("accounts").join(uid.to_string()),
+        None => dir,
+    }
+}
+
+/// The deployment record of `deployment` for this spec, under [`native_dir`].
+pub(crate) fn record_path(spec: &Spec, deployment: &DeploymentId) -> PathBuf {
+    match spec.native_account {
+        Some(_) => native_dir(spec).join(format!("{deployment}.json")),
+        None => State::path_for(&spec.root, deployment),
+    }
 }
 
 /// The file `melt deploy stop` writes to ask the running scheduler loops of a deployment to stop.
@@ -1329,8 +1347,7 @@ pub fn stop_request(spec: &Spec) -> PathBuf {
         .as_ref()
         .map(|c| c.deployment.as_str())
         .unwrap_or("-");
-    spec.root
-        .join("native")
+    native_dir(spec)
         .join(format!("{deployment}.scheduler"))
         .join("stop")
 }
@@ -1381,6 +1398,7 @@ thread_local! {
     pub(crate) static DEFEAT_DROP_INITIAL_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(crate) mod accounts;
 mod stop;
 pub use stop::stop;
 pub(crate) use stop::{running, BACKUP_WORKER_LOCK, SCHEDULER_LOCK};
@@ -1849,7 +1867,7 @@ pub fn forget_job_with(spec: &Spec, job: &str, defeat: NativeDefeat) -> Result<R
         .ok_or("the native spec has no fastenv section")?;
     let deployment =
         DeploymentId::parse(&conn.deployment).map_err(|e| format!("fastenv.deployment: {e}"))?;
-    let path = State::path_for(&spec.root, &deployment);
+    let path = record_path(spec, &deployment);
     let not_in = Report {
         code: 0,
         lines: vec![format!(
@@ -2180,7 +2198,7 @@ pub fn restore_with(spec: &Spec, label: &str, defeat: NativeDefeat) -> Result<Re
     }
     let want = desired(spec).map_err(|rs| rs.join("; "))?;
     let backend = connect(spec)?;
-    let path = State::path_for(&spec.root, &want.deployment);
+    let path = record_path(spec, &want.deployment);
     let binds = ActivationBinds::of(spec);
     let step = |name: &str, inc: &IncarnationId| before_activate(&backend, &binds, name, inc);
     let d = Deployer::new(&backend, path, options(spec)).with_before_activate(&step);
@@ -2583,13 +2601,22 @@ pub fn backup_worker(spec: &Spec) -> Result<Report, String> {
 }
 
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        return accounts::deploy(spec);
+    }
+    deploy_one(spec, None)
+}
+
+/// The deploy of one server's spec: the whole spec, or one account's under `fastenv.accounts`. `run_jobs` is the
+/// administrator's decision for a workload account's jobs ([`melt_runtime::native::Options::run_jobs`]).
+pub(crate) fn deploy_one(spec: &Spec, run_jobs: Option<bool>) -> Result<Report, String> {
     // DEFEAT HOOK (debug builds only): the grant-host defeat run drives the shipped binary, so it selects
     // `SkipPointsCheck` by variable.
     #[cfg(debug_assertions)]
     if std::env::var_os("MELT_DEFEAT_SKIP_POINTS_CHECK").is_some() {
-        return deploy_with(spec, NativeDefeat::SkipPointsCheck);
+        return deploy_jobs(spec, NativeDefeat::SkipPointsCheck, run_jobs);
     }
-    deploy_with(spec, NativeDefeat::None)
+    deploy_jobs(spec, NativeDefeat::None, run_jobs)
 }
 
 /// The defeat run `SkipUpstreamImport`: put each upstream image's own name back in the desired state.
@@ -2613,7 +2640,23 @@ fn keep_upstream_names(spec: &Spec, want: &mut Desired) {
 }
 
 #[doc(hidden)]
+// The binary deploys through `deploy_one`. The defeat runs call this.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> {
+    deploy_jobs(spec, defeat, None)
+}
+
+fn deploy_jobs(
+    spec: &Spec,
+    defeat: NativeDefeat,
+    run_jobs: Option<bool>,
+) -> Result<Report, String> {
+    if spec.fastenv.is_none() {
+        // A `fastenv.accounts` spec reaches a server only through each account's own spec.
+        return Ok(refused(vec![
+            "fastenv.accounts: the native client runs one account's spec at a time".into(),
+        ]));
+    }
     if let Some(r) = fastenv_token_refusal(spec) {
         return Ok(refused(vec![r]));
     }
@@ -2676,7 +2719,7 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     } else {
         preflight_scaled(&backend, &configs)?
     };
-    let path = State::path_for(&spec.root, &want.deployment);
+    let path = record_path(spec, &want.deployment);
     let state = State::load(&path)?;
     let mut lines = if defeat == NativeDefeat::IgnoreRunOnce {
         Vec::new()
@@ -2718,13 +2761,15 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             return Ok(Report { code: 1, lines });
         }
     }
-    let mut report = if want.services.is_empty() {
+    // A workload account whose one workload is a job has no service, and runs the job when the administrator says
+    // a service of another account changes.
+    let mut report = if want.services.is_empty() && !(run_jobs.is_some() && !want.jobs.is_empty()) {
         Report {
             code: 0,
             lines: Vec::new(),
         }
     } else {
-        reconcile_guarded(spec, &backend, &want, defeat)?
+        reconcile_guarded(spec, &backend, &want, defeat, run_jobs)?
     };
     lines.append(&mut report.lines);
     report.lines = lines;
@@ -2792,21 +2837,35 @@ fn mapping_lines(spec: &Spec) -> Vec<String> {
 /// [`plan`] with a defeat run's fault. Only `SkipScaledPreflight` changes what a plan does.
 #[doc(hidden)]
 pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Report, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        return accounts::plan(spec, reach);
+    }
+    Ok(plan_one(spec, reach, defeat, None)?.0)
+}
+
+/// The plan of one server's spec, and whether a service of it changes. `run_jobs` is the administrator's decision
+/// for a workload account's jobs, as the deploy takes it.
+pub(crate) fn plan_one(
+    spec: &Spec,
+    reach: Reach,
+    defeat: NativeDefeat,
+    run_jobs: Option<bool>,
+) -> Result<(Report, bool), String> {
     let mut want = match desired(spec) {
         Ok(d) => d,
-        Err(rs) => return Ok(refused(rs)),
+        Err(rs) => return Ok((refused(rs), false)),
     };
     let configs = match wire_configs(spec) {
         Ok(c) => c,
-        Err(rs) => return Ok(refused(rs)),
+        Err(rs) => return Ok((refused(rs), false)),
     };
     if let Some(r) = fastenv_token_refusal(spec) {
-        return Ok(refused(vec![r]));
+        return Ok((refused(vec![r]), false));
     }
     // The deploy refuses a layout that lacks a point, so the plan does too.
     let points = layout_point_refusals(spec);
     if !points.is_empty() {
-        return Ok(refused(points));
+        return Ok((refused(points), false));
     }
     // The deploy refuses a snapshot or a workload whose brokers are not ready, so the plan does too.
     let mut brokers = snapshot::native_broker_refusals(spec);
@@ -2815,11 +2874,11 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     brokers.extend(ccsd_secret_socket_refusals(spec));
     let (brokers, unplanned) = broker_checks(spec, brokers);
     if !brokers.is_empty() || !unplanned.is_empty() {
-        return Ok(not_planned(brokers, unplanned));
+        return Ok((not_planned(brokers, unplanned), false));
     }
     let backend = connect(spec)?;
     if reach == Reach::Apply {
-        return reconcile(spec, &backend, &want);
+        return Ok((reconcile(spec, &backend, &want, run_jobs)?, false));
     }
     // The scaled services are admitted against the provider's capabilities as the deploy admits them.
     let mut scaled_refusals = if defeat == NativeDefeat::SkipScaledPreflight {
@@ -2827,7 +2886,7 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     } else {
         preflight_scaled(&backend, &configs)?
     };
-    let path = State::path_for(&spec.root, &want.deployment);
+    let path = record_path(spec, &want.deployment);
     let state = State::load(&path)?;
     let skipped = skip_run_once(spec, &mut want, state.as_ref());
     let d = Deployer::new(&backend, path, options(spec));
@@ -2839,16 +2898,17 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
         Err(DeployError::Refused(rs)) => {
             let mut all: Vec<String> = rs.iter().map(|r| r.to_string()).collect();
             all.append(&mut scaled_refusals);
-            return Ok(refused(all));
+            return Ok((refused(all), false));
         }
-        Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
+        Err(DeployError::Drift(m)) => return Ok((refused(vec![m]), false)),
         Err(e) => return Err(e.to_string()),
     };
     if !scaled_refusals.is_empty() {
-        return Ok(refused(scaled_refusals));
+        return Ok((refused(scaled_refusals), false));
     }
     // Jobs run only when some service changes, as `Deployer::reconcile` decides.
-    let any_change = services.iter().any(|p| p.action != Action::Adopt);
+    let changes = services.iter().any(|p| p.action != Action::Adopt);
+    let any_change = run_jobs.unwrap_or(changes);
     let mut lines = vec![format!(
         "plan for release {} on the native provider fastenv, tier {}. Nothing was changed.",
         spec.release, want.tier
@@ -2944,14 +3004,23 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
             }
         }
     }
-    Ok(Report { code: 0, lines })
+    Ok((Report { code: 0, lines }, changes))
 }
 
-fn reconcile(spec: &Spec, backend: &RereadBackend, want: &Desired) -> Result<Report, String> {
-    let path = State::path_for(&spec.root, &want.deployment);
+fn reconcile(
+    spec: &Spec,
+    backend: &RereadBackend,
+    want: &Desired,
+    run_jobs: Option<bool>,
+) -> Result<Report, String> {
+    let path = record_path(spec, &want.deployment);
     let binds = ActivationBinds::of(spec);
     let step = |name: &str, inc: &IncarnationId| before_activate(backend, &binds, name, inc);
-    let d = Deployer::new(backend, path, options(spec)).with_before_activate(&step);
+    let opts = Options {
+        run_jobs,
+        ..options(spec)
+    };
+    let d = Deployer::new(backend, path, opts).with_before_activate(&step);
     report_of(d.reconcile(want))
 }
 
@@ -2963,12 +3032,13 @@ fn reconcile_guarded(
     backend: &RereadBackend,
     want: &Desired,
     defeat: NativeDefeat,
+    run_jobs: Option<bool>,
 ) -> Result<Report, String> {
     let Some(snap) = &spec.snapshot else {
-        return reconcile(spec, backend, want);
+        return reconcile(spec, backend, want, run_jobs);
     };
     let tools = ProviderTools::new(spec)?;
-    let path = State::path_for(&spec.root, &want.deployment);
+    let path = record_path(spec, &want.deployment);
     let binds = ActivationBinds::of(spec);
     let step = |name: &str, inc: &IncarnationId| before_activate(backend, &binds, name, inc);
     let d = Deployer::new(backend, path, options(spec)).with_before_activate(&step);
@@ -3039,6 +3109,9 @@ fn report_of(result: Result<melt_runtime::native::Report, DeployError>) -> Resul
 }
 
 pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        return accounts::status(spec);
+    }
     let want = desired(spec).map_err(|rs| rs.join("; "))?;
     let mut lines: Vec<String> = spec
         .services
@@ -3055,7 +3128,7 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
         return Ok(lines);
     }
     let backend = connect(spec)?;
-    let path = State::path_for(&spec.root, &want.deployment);
+    let path = record_path(spec, &want.deployment);
     let mut out = Deployer::new(&backend, path, options(spec))
         .status(&want)
         .map_err(|e| e.to_string())?;
@@ -7234,3 +7307,6 @@ mod broker_entry_tests;
 
 #[cfg(test)]
 mod scram_verifier_tests;
+
+#[cfg(test)]
+mod accounts_tests;

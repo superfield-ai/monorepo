@@ -1,0 +1,363 @@
+//! `accounts: separate` with `provider: fastenv` (feature `melt-fastenv-separate-accounts`): the parse of
+//! `fastenv.accounts` and `account`, and each refusal, by its line, its exit code and nothing changed. The routing of
+//! each account's client to its own server is `tests/native_separate_accounts.rs`, which drives the binary.
+//!
+//! Evidence class: the parse and refusal code runs for real. The first test serves a fixture provider
+//! (`native_job_fixture::FixtureProvider`) on a unix socket, so a spec the parse let through would reach it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+
+use crate::deploy::Spec;
+
+const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+const BOUNDS: &str = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+
+/// A fresh directory for one test. The runtime root is `<dir>/melt`, which no refusal may create.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!(
+            "melt-fastenv-accounts-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.0.join("melt")
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `melt deploy <spec>` as the binary runs it: the exit code and what it prints. A spec the parse refuses is exit 2,
+/// as `main` maps an `Err` of `deploy::cli`.
+fn deploy_cli(dir: &Path, text: &str) -> (i32, String) {
+    let file = dir.join("spec.yaml");
+    fs::write(&file, text).unwrap();
+    match crate::deploy::cli(&[file.display().to_string()]) {
+        Ok(r) => r,
+        Err(e) => (2, format!("error: {e}")),
+    }
+}
+
+/// A two-service spec under `accounts: separate` with one fastenv server per account: web on 5101, api on 5102.
+fn accounts_text(dir: &Path) -> String {
+    let d = dir.display();
+    format!(
+        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: web}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: api}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/web]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/api]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5102\n"
+    )
+}
+
+/// Exit 2, a line that contains `line`, and nothing under the runtime root.
+fn assert_refused(dir: &Dir, text: &str, line: &str) {
+    let (code, out) = deploy_cli(&dir.0, text);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains(line), "wanted {line:?} in:\n{out}");
+    assert!(!dir.root().exists(), "the runtime root was written:\n{out}");
+}
+
+// ---- the image user never stands in for an account ------------------------------------------------------------
+
+const IMAGE_PASSWD: &str =
+    "root:x:0:0:root:/root:/bin/sh\napp:x:5101:5101::/srv:/bin/sh\nworker:x:5102:5102::/srv:/bin/sh\n";
+
+/// An image whose `/etc/passwd` names the users 5101 and 5102, put in the image store `<root>/images`, where the
+/// native mapping reads a workload's user. Returns the image's index digest.
+fn passwd_image_in_store(root: &Path) -> String {
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_ustar();
+    h.set_mode(0o644);
+    h.set_size(IMAGE_PASSWD.len() as u64);
+    b.append_data(&mut h, "etc/passwd", IMAGE_PASSWD.as_bytes())
+        .unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &b.into_inner().unwrap()).unwrap();
+    let image = super::support_registry::two_platform_image(&[gz.finish().unwrap()]);
+    let blobs = root.join("images/blobs/sha256");
+    fs::create_dir_all(&blobs).unwrap();
+    for (digest, bytes) in &image.blobs {
+        fs::write(blobs.join(digest.trim_start_matches("sha256:")), bytes).unwrap();
+    }
+    image.index
+}
+
+/// Criterion 1. Before this feature, a spec whose numeric users each resolve in their image was accepted, and every
+/// workload ran as the one fastenv server's UID. It is refused at parse time, naming `fastenv.accounts`, and the
+/// served provider sees nothing.
+#[test]
+fn separate_accounts_on_one_fastenv_server_is_refused_at_parse_even_when_every_user_resolves() {
+    let dir = Dir::new("one-server");
+    let provider = FixtureProvider::new();
+    provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
+    serve(&dir.0.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
+    fs::write(dir.0.join("fastenv.token"), "job-token\n").unwrap();
+    let index = passwd_image_in_store(&dir.root());
+    let d = dir.0.display();
+    let workload = |name: &str, user: &str| {
+        format!("  - name: {name}\n    image: registry.example/app:1@{index}\n    entrypoint: [/{name}]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    user: '{user}'\n")
+    };
+    let one_server = format!(
+        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: shop}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n{}{}",
+        workload("web", "5101"),
+        workload("api", "5102")
+    );
+    // Each user resolves in the image: the mapping alone would let the spec through.
+    let plain = Spec::parse(&one_server.replace("accounts: separate\n", "")).unwrap();
+    let want = super::desired(&plain).expect("both users resolve in the image");
+    assert_eq!(want.services.len(), 2);
+
+    let (code, out) = deploy_cli(&dir.0, &one_server);
+    assert_eq!(code, 2, "{out}");
+    assert!(
+        out.contains("accounts: separate with provider: fastenv needs fastenv.accounts"),
+        "{out}"
+    );
+    assert!(
+        provider.effects().is_empty(),
+        "the provider was sent {:?}",
+        provider.effects()
+    );
+    let under_root: Vec<_> = fs::read_dir(dir.root())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(under_root, ["images"], "the deploy wrote under the root");
+}
+
+// ---- each refusal ----------------------------------------------------------------------------------------------
+
+#[test]
+fn a_native_workload_with_no_account_is_refused() {
+    let dir = Dir::new("no-account");
+    let text = accounts_text(&dir.0).replace("    account: 5102\n", "");
+    assert_refused(
+        &dir,
+        &text,
+        "refused: accounts: separate: services.api.account is missing",
+    );
+}
+
+#[test]
+fn an_account_of_root_is_refused() {
+    let dir = Dir::new("root");
+    let text = accounts_text(&dir.0).replace("account: 5102", "account: 0");
+    assert_refused(&dir, &text, "services.api.account is root (0)");
+}
+
+#[test]
+fn an_account_equal_to_the_deploying_uid_is_refused() {
+    let dir = Dir::new("admin");
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    let text = accounts_text(&dir.0)
+        .replace("uid: 5102", &format!("uid: {me}"))
+        .replace("account: 5102", &format!("account: {me}"));
+    assert_refused(
+        &dir,
+        &text,
+        &format!(
+            "refused: accounts: separate: services.api.account is UID {me}, the deploying UID"
+        ),
+    );
+}
+
+/// The api's database entry is rotated by a declaration whose broker runs as 5101, web's account.
+fn with_rotation(dir: &Path, owner: u32, broker: u32) -> String {
+    accounts_text(dir).replace(
+        "    account: 5102\n",
+        "    account: 5102\n    database: {role: app_rw, name: appdb, endpoint: /nonexistent/pg-api, socket: 6571, volume: pg-api}\n",
+    ) + &format!(
+        "pg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: /nonexistent/pg-api, socket: 6571}}\n    admin: {{role: postgres, endpoint: /nonexistent/pg-adm, socket: 6571}}\n    ccsd_socket: /nonexistent/ccsd.sock\n    upstream: '127.0.0.1:6570'\n    owner_uid: {owner}\n    broker_uid: {broker}\n"
+    )
+}
+
+#[test]
+fn an_account_equal_to_a_broker_uid_is_refused() {
+    let dir = Dir::new("broker");
+    assert_refused(
+        &dir,
+        &with_rotation(&dir.0, 5102, 5101),
+        "refused: accounts: separate: pg_rotation app_rw: broker_uid 5101 is the account of service web",
+    );
+}
+
+#[test]
+fn a_rotation_owner_that_is_not_the_workload_account_is_refused() {
+    let dir = Dir::new("owner");
+    assert_refused(
+        &dir,
+        &with_rotation(&dir.0, 5103, 5201),
+        "refused: accounts: separate: pg_rotation app_rw: owner_uid 5103 is not the account of api (5102)",
+    );
+}
+
+#[test]
+fn two_workloads_on_one_account_are_refused() {
+    let dir = Dir::new("shared");
+    let text = accounts_text(&dir.0).replace("account: 5102", "account: 5101");
+    assert_refused(
+        &dir,
+        &text,
+        "refused: accounts: separate: service api and service web both name account 5101",
+    );
+}
+
+#[test]
+fn two_fastenv_accounts_entries_sharing_a_socket_are_refused() {
+    let dir = Dir::new("socket");
+    let d = dir.0.display();
+    let text = accounts_text(&dir.0).replace(
+        &format!("{d}/b/fastenv.sock"),
+        &format!("{d}/a/fastenv.sock"),
+    );
+    assert_refused(
+        &dir,
+        &text,
+        &format!(
+            "fastenv.accounts[1].socket: {d}/a/fastenv.sock is also fastenv.accounts[0].socket"
+        ),
+    );
+}
+
+#[test]
+fn fastenv_accounts_without_accounts_separate_is_refused() {
+    let dir = Dir::new("not-separate");
+    let text = accounts_text(&dir.0).replace("accounts: separate\n", "");
+    assert_refused(
+        &dir,
+        &text,
+        "deploy spec: fastenv.accounts needs accounts: separate",
+    );
+}
+
+#[test]
+fn ccsd_proxy_credentials_under_accounts_separate_are_refused() {
+    let dir = Dir::new("ccsd-proxy");
+    let text = accounts_text(&dir.0).replace(
+        "    account: 5102\n",
+        "    account: 5102\n    credentials: {mode: ccsd-proxy}\n",
+    );
+    assert_refused(
+        &dir,
+        &text,
+        "services.api.credentials: ccsd-proxy is refused under accounts: separate",
+    );
+}
+
+// ---- the parse ------------------------------------------------------------------------------------------------
+
+#[test]
+fn fastenv_accounts_parse_into_one_server_per_account_and_one_spec_per_account() {
+    let dir = Dir::new("parse");
+    let spec = Spec::parse(&accounts_text(&dir.0)).unwrap();
+    assert!(spec.fastenv.is_none());
+    let uids: Vec<(u32, u32, &str)> = spec
+        .fastenv_accounts
+        .iter()
+        .map(|a| (a.uid, a.gid, a.conn.deployment.as_str()))
+        .collect();
+    assert_eq!(uids, [(5101, 5101, "web"), (5102, 5102, "api")]);
+    // `user` stays the image's user; `account` is the host UID.
+    assert_eq!(spec.services[0].account, Some(5101));
+    let web = spec.for_account(5101).unwrap();
+    assert_eq!(
+        web.services
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>(),
+        ["web"]
+    );
+    assert_eq!(web.fastenv.as_ref().unwrap().deployment, "web");
+    assert_eq!(web.native_account, Some(5101));
+    // Each account's record lives under its own directory. A one-account spec keeps its path.
+    let id = fastenv::backend::DeploymentId::parse("web").unwrap();
+    assert_eq!(
+        super::record_path(&web, &id),
+        dir.root().join("native/accounts/5101/web.json")
+    );
+    assert!(spec.for_account(4242).is_none());
+}
+
+#[test]
+fn single_server_fields_beside_fastenv_accounts_are_refused_by_name() {
+    let dir = Dir::new("both");
+    let d = dir.0.display();
+    let text = accounts_text(&dir.0).replace(
+        "fastenv:\n  accounts:",
+        &format!("fastenv:\n  socket: {d}/fastenv.sock\n  accounts:"),
+    );
+    assert_refused(&dir, &text, "fastenv: socket name one server");
+}
+
+#[test]
+fn an_account_that_no_entry_serves_is_refused_by_name() {
+    let dir = Dir::new("no-entry");
+    let text = accounts_text(&dir.0).replace("account: 5102", "account: 5109");
+    assert_refused(
+        &dir,
+        &text,
+        "services.api.account: 5109 is no fastenv.accounts entry's uid",
+    );
+}
+
+#[test]
+fn an_account_on_a_one_server_spec_is_refused_by_name() {
+    let dir = Dir::new("one-server-account");
+    let d = dir.0.display();
+    let text = format!(
+        "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: shop}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/web]\n    profile: native-service\n{BOUNDS}    health: {{kind: tcp, port: 9100}}\n    account: 5101\n"
+    );
+    assert_refused(&dir, &text, "services.web.account needs fastenv.accounts");
+}
+
+#[test]
+fn the_commands_not_built_for_fastenv_accounts_are_refused_by_name() {
+    let dir = Dir::new("not-built");
+    let file = dir.0.join("spec.yaml");
+    fs::write(&file, accounts_text(&dir.0)).unwrap();
+    let f = file.display().to_string();
+    for args in [
+        vec!["backup".to_string(), f.clone()],
+        vec!["forget-job".to_string(), f.clone(), "seed".to_string()],
+    ] {
+        let (code, out) = crate::deploy::cli(&args).unwrap();
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("is not built for fastenv.accounts"), "{out}");
+    }
+    assert!(!dir.root().exists());
+}
+
+// ---- the canonical document --------------------------------------------------------------------------------------
+
+/// deploy.md's Limits line for `provider: fastenv` under "Separate accounts" is replaced by the per-account server
+/// model, and the old sentence is gone.
+#[test]
+fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/deploy.md");
+    let doc = fs::read_to_string(&path).unwrap();
+    for gone in [
+        "so a spec with `accounts: separate` and that provider is refused at the mapping, as any `user` is",
+        "Separate accounts run on melt's own launcher.",
+    ] {
+        assert!(!doc.contains(gone), "deploy.md still says: {gone}");
+    }
+    for kept in [
+        "### Separate accounts on the fastenv provider",
+        "one fastenv server per workload account",
+        "`<root>/native/accounts/<uid>/`",
+    ] {
+        assert!(doc.contains(kept), "deploy.md lacks: {kept}");
+    }
+}
