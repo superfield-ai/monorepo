@@ -12,13 +12,28 @@
 # The skip args are the rows the lane never starts: FORGE_DOCKER_API_CHILD=1 sh ci/not-run-in-ci.sh --skip-args.
 # Steps 2 and 3 both run, so the log lists every failure.
 #
+# Name at least one package: a job with none is refused (exit 2) before anything runs.
+#
+# Each run ends one of four ways: it ran and passed; it ran and failed; it was refused, because
+# scripts/ci-image-hand-run.sh exited 3 with its `ci-image-hand-run: refused:` line before it started the command
+# (the disk floor); or it was empty, because a package run exited 0 with no `test result:` line, so no test binary
+# ran. A refused or empty run did not run. It is never read as a failed test, and never as a pass.
+#
 # Evidence. The job reads HEAD when it starts and again when it ends. It writes one line, to stdout and appended
 # to FILE when --evidence is given:
 #   gate-packages <pass|fail|void> sha=<HEAD> tree=<tree id> packages=<a,b,...> time=<UTC>
+#   gate-packages refused sha=<HEAD> tree=<tree id> packages=<ran> not_run=<did not run> reason=<why> time=<UTC>
+# pass: every run ran and passed. fail: a run ran and failed, and every run ran. refused: a run was refused or
+# empty; it wins over fail. Its packages= lists only the packages whose run started and ended, not_run= the rest,
+# and reason= is floor (a package run refused), empty (a package run ran no test) or fast-refused (the fast gate
+# refused, so no package run started). A refused job prints `gate-packages: the <run> did not run: <reason>` on
+# stderr and closes with `== NOT RUN ...`. Free the cause and run the whole job again: a rerun after refused covers
+# the whole selection, never only the packages that did not run.
 # The sha is the commit whose tree ran. A tree with uncommitted or untracked files is refused, because no sha names
-# it. A HEAD that moved during the job makes the result void (exit 3): the run tested neither sha. A batch's
-# evidence once named a stale sha, because the caller wrote the sha it had submitted, not the one that ran.
-# Exit codes: 0 pass, 1 fail, 2 usage or refused, 3 void.
+# it. A HEAD that moved during the job makes the result void (exit 3): the run tested neither sha. Void wins over
+# every other verdict. A batch's evidence once named a stale sha, because the caller wrote the sha it had submitted,
+# not the one that ran.
+# Exit codes: 0 pass, 1 fail, 2 usage or refused before the job started, 3 void, 4 a run was refused or empty.
 # Its self-test is tests/gate-packages-selftest.sh.
 set -uo pipefail
 
@@ -44,6 +59,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ $# -gt 0 ] || die "name at least one package"
+
 root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git worktree"
 cd "$root" || die "cannot enter $root"
 if [ -n "$evidence" ]; then
@@ -56,12 +73,19 @@ clean || die "the tree has uncommitted or untracked files, so no sha names it: c
 sha=$(git rev-parse HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
 
+joined() (
+  IFS=,
+  echo "$*"
+)
+
+# record <verdict> <package>...: the evidence line. A refused line also names not_run= and reason= from the
+# not_run and reasons arrays.
 record() {
-  local verdict=$1 line
-  line="gate-packages $verdict sha=$sha tree=$tree packages=$(
-    IFS=,
-    echo "${*:2}"
-  ) time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local verdict=$1 line extra=""
+  if [ "$verdict" = refused ]; then
+    extra=" not_run=$(joined "${not_run[@]}") reason=$(joined "${reasons[@]}")"
+  fi
+  line="gate-packages $verdict sha=$sha tree=$tree packages=$(joined "${@:2}")$extra time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "$line"
   if [ -n "$evidence" ]; then echo "$line" >>"$evidence"; fi
 }
@@ -77,8 +101,42 @@ finish() {
     exit 3
   fi
   record "$verdict" "$@"
-  [ "$verdict" = pass ] && exit 0
+  case "$verdict" in
+    pass) exit 0 ;;
+    refused) exit 4 ;;
+  esac
   exit 1
+}
+
+# Runs that did not run: the packages they would have tested, and why (floor, empty, fast-refused).
+not_run=()
+reasons=()
+add_reason() {
+  local r
+  for r in "${reasons[@]}"; do [ "$r" = "$1" ] && return 0; done
+  reasons+=("$1")
+}
+
+# hand_run <kind> <command...>: one hand run, its output shown as it comes and kept in a temp file, then classified.
+# Sets `ending` to pass, fail, refused or empty. kind is fast or packages: only a package run can be empty, since
+# only a cargo test run prints `test result:` lines.
+mkdir -p "$HOME/tmp"
+run_out=$(mktemp "$HOME/tmp/gate-packages-run.XXXXXX") || die "cannot make a temp file under $HOME/tmp"
+trap 'rm -f "$run_out"' EXIT
+hand_run() {
+  local kind=$1 rc
+  shift
+  "${hand[@]}" "$@" 2>&1 | tee "$run_out"
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" = 3 ] && grep -q '^ci-image-hand-run: refused:' "$run_out"; then
+    ending=refused
+  elif [ "$rc" != 0 ]; then
+    ending=fail
+  elif [ "$kind" = packages ] && ! grep -q 'test result:' "$run_out"; then
+    ending=empty
+  else
+    ending=pass
+  fi
 }
 
 hand=(bash scripts/ci-image-hand-run.sh)
@@ -96,32 +154,74 @@ for p in json.load(sys.stdin)["packages"]:
         print(p["name"])
 ') || die "python3 could not parse the cargo metadata output"
 ctl_names=" $(echo "$names" | tr '\n' ' ') "
-[ -n "$names" ] || [ $# -eq 0 ] || die "cargo metadata named no ctl package"
+[ -n "$names" ] || die "cargo metadata named no ctl package"
 
 echo "== fast gate at $sha"
-"${hand[@]}" bash scripts/ci-gates.sh fast || {
-  echo "== fast gate FAILED"
-  finish fail "$@"
-}
+hand_run fast bash scripts/ci-gates.sh fast
+case "$ending" in
+  refused)
+    echo "gate-packages: the fast gate did not run: fast-refused (scripts/ci-image-hand-run.sh refused it)" >&2
+    not_run=("$@")
+    add_reason fast-refused
+    echo "== NOT RUN (a refused run is not a failed test: free the cause and run the whole job again)"
+    finish refused
+    ;;
+  fail)
+    echo "== fast gate FAILED"
+    finish fail "$@"
+    ;;
+esac
 
 other=()
 ctl=()
 for p in "$@"; do
-  if [[ "$ctl_names" == *" $p "* ]]; then ctl+=(-p "$p"); else other+=(-p "$p"); fi
+  if [[ "$ctl_names" == *" $p "* ]]; then ctl+=("$p"); else other+=("$p"); fi
 done
 
-st=0
+# package_run <label> <package>...: one cargo test run over the named packages, and its ending recorded.
+failed=0
+ran=" "
+package_run() {
+  local label=$1 why a args=()
+  shift
+  for a in "$@"; do args+=(-p "$a"); done
+  hand_run packages cargo test --no-fail-fast "${args[@]}" -- --exact "${skip_args[@]}"
+  case "$ending" in
+    pass) ran+="$* " ;;
+    fail)
+      failed=1
+      ran+="$* "
+      ;;
+    refused | empty)
+      if [ "$ending" = refused ]; then
+        why="floor (scripts/ci-image-hand-run.sh refused it: the disk is under its floor)"
+        add_reason floor
+      else
+        why="empty (it exited 0 with no 'test result:' line, so no test binary ran)"
+        add_reason empty
+      fi
+      echo "gate-packages: the $label did not run: $why" >&2
+      not_run+=("$@")
+      ;;
+  esac
+}
 if [ ${#other[@]} -gt 0 ]; then
-  echo "== package tests (one run): ${other[*]}"
-  "${hand[@]}" cargo test --no-fail-fast "${other[@]}" -- --exact "${skip_args[@]}" || st=1
+  echo "== package tests (one run): ${other[*]/#/-p }"
+  package_run "package tests" "${other[@]}"
 fi
 if [ ${#ctl[@]} -gt 0 ]; then
-  echo "== package tests (ctl run): ${ctl[*]}"
-  "${hand[@]}" cargo test --no-fail-fast "${ctl[@]}" -- --exact "${skip_args[@]}" || st=1
+  echo "== package tests (ctl run): ${ctl[*]/#/-p }"
+  package_run "ctl package tests" "${ctl[@]}"
 fi
-if [ $st -ne 0 ]; then
+if [ $failed -ne 0 ]; then
   echo "== FAILED (see the 'test result: FAILED' and 'error: test failed' lines above)"
-  finish fail "$@"
 fi
+if [ ${#not_run[@]} -gt 0 ]; then
+  echo "== NOT RUN (a refused run is not a failed test: free the cause and run the whole job again)"
+  ran_list=()
+  for p in "$@"; do [[ "$ran" == *" $p "* ]] && ran_list+=("$p"); done
+  finish refused "${ran_list[@]}"
+fi
+[ $failed -ne 0 ] && finish fail "$@"
 echo "== ALL PACKAGES PASSED"
 finish pass "$@"

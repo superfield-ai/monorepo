@@ -19,7 +19,8 @@
 # packages prints the packages the batch's gate job tests: ci/select-packages.sh on the batch head against trunk.
 #          Selection works per changed file, so this is the union of the features' own selections.
 # land     checks that the last line of the evidence file is a `gate-packages pass` line whose sha is the batch
-#          HEAD and whose packages hold every package `packages` prints. It then fast-forwards trunk in the
+#          HEAD and whose packages hold every package `packages` prints. A `gate-packages refused` line is refused
+#          with the names of its not_run packages: free the cause and run the whole job again. It then fast-forwards trunk in the
 #          principal checkout to that sha under `flock -o -w 900 <lock>`. The lock defaults to
 #          <git common dir>/superfield-merge.lock (INTEGRATION_MERGE_LOCK or --lock overrides it). It prints the push,
 #          the `forgectl adopt-merged <id> --commit <sha>` line of each feature, and the cleanup. It runs none of them.
@@ -138,7 +139,13 @@ cmd_land() {
   local head line ev_sha ev_pkgs pkgs p missing=()
   head=$(git -C "$root" rev-parse HEAD)
   line=$(grep '^gate-packages ' "$evidence" | tail -n 1 || true)
-  case "$line" in "gate-packages pass "*) ;; *) die "the last evidence line is not a pass: ${line:-none}" ;; esac
+  case "$line" in
+    "gate-packages pass "*) ;;
+    "gate-packages refused "*)
+      die "the last evidence line is refused: these packages did not run: $(sed -n 's/.* not_run=\([^ ]*\) .*/\1/p' <<<"$line" | tr , ' ').
+Free the cause and run the whole gate job again: ${line}" ;;
+    *) die "the last evidence line is not a pass: ${line:-none}" ;;
+  esac
   ev_sha=$(sed -n 's/.* sha=\([0-9a-f]*\) .*/\1/p' <<<"$line")
   [ "$ev_sha" = "$head" ] || die "the evidence names $ev_sha, but the batch HEAD is $head: run the gate job again on HEAD"
   ev_pkgs=",$(sed -n 's/.* packages=\([^ ]*\) .*/\1/p' <<<"$line"),"
