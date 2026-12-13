@@ -135,6 +135,18 @@ impl ReceiptIssuer {
     }
 }
 
+/// The key id `ccsd-ctl verifier-key create` gives a receipt issuer: the first
+/// 16 bytes of SHA-256 over a domain and the issuer's public key, so the same
+/// seed always has the same id and two seeds almost never share one.
+pub fn issuer_key_id(public_key: &[u8; 32]) -> [u8; 16] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"ccsd-receipt-issuer-key-id-v1\0");
+    ctx.update(public_key);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&ctx.finish().as_ref()[..16]);
+    id
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptError {
     BadKey,

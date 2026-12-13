@@ -17,7 +17,8 @@ use std::path::PathBuf;
 /// (file, function, the token the body must contain).
 const GATED: &[(&str, &str, &str)] = &[
     ("runtime.rs", "prepare_session", "audit_gate"),
-    ("runtime.rs", "bind_session", "audit_gate"),
+    ("runtime.rs", "bind_session", "bind_prepared"),
+    ("runtime.rs", "bind_prepared", "audit_gate"),
     ("runtime.rs", "authorize_use", "audit_gate"),
     ("runtime.rs", "renew_session", "audit_gate"),
     ("runtime.rs", "operator_renew_session", "renew_session"),
@@ -62,6 +63,7 @@ const GATED: &[(&str, &str, &str)] = &[
 
 /// Gated functions that are not `pub fn` of `impl Runtime`.
 const INNER: &[&str] = &[
+    "bind_prepared",
     "proxy_gate",
     "reauthorize_stream",
     "admit",

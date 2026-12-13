@@ -562,6 +562,22 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
             "--allow-uid" => {
                 allowed_uids.insert(uid("--allow-uid", &value()?)?);
             }
+            // Test-only, for `tests/session_keep_process.rs`: smaller journal
+            // bounds for this process, and the defeat run of the renewal fold.
+            #[cfg(feature = "test-journal-bounds")]
+            "--test-journal-bounds" => {
+                let v = value()?;
+                let bad = || format!("--test-journal-bounds must be BYTES:RECORDS, got {v:?}");
+                let (b, r) = v.split_once(':').ok_or_else(bad)?;
+                let (b, r): (u64, u64) =
+                    (b.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?);
+                if b == 0 || r == 0 {
+                    return Err(bad());
+                }
+                ccsd_core::journal::set_test_bounds(b, r);
+            }
+            #[cfg(feature = "test-journal-bounds")]
+            "--test-no-renewal-fold" => ccsd_core::runtime::set_test_no_renewal_fold(),
             "--frame-deadline-ms" => {
                 let v = value()?;
                 let ms: u64 = v.parse().map_err(|_| format!("invalid deadline {v:?}"))?;

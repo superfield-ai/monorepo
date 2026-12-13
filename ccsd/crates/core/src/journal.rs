@@ -198,6 +198,17 @@ pub enum Event {
         expiry: u64,
         time: u64,
     },
+    /// The renewals of a bound session that a compaction folded into one
+    /// record (ADR 0024, "Renewals of an open session"): the newest expiry,
+    /// and `time`, the time of the newest renewal folded. Replay takes it in
+    /// place of the renewals: it must extend, it must lie inside the session's
+    /// window from `time`, and it must not outlast the job deadline. Only a
+    /// compaction writes one. Journal type 42. Holds no evidence and no secret.
+    SessionRenewalsFolded {
+        id: [u8; 16],
+        expiry: u64,
+        time: u64,
+    },
     Denial {
         latch_seq: u64,
         scope: Scope,
@@ -525,6 +536,7 @@ impl Event {
             | Event::SessionBound { time, .. }
             | Event::SessionClosed { time, .. }
             | Event::SessionRenewed { time, .. }
+            | Event::SessionRenewalsFolded { time, .. }
             | Event::Denial { time, .. }
             | Event::ReconcileConfirmed { time, .. }
             | Event::AuditOnly { time }
@@ -596,6 +608,9 @@ impl Event {
             ]),
             Event::SessionRenewed { id, expiry, time } => {
                 array(vec![uint(19), bytes(id), uint(*expiry), uint(*time)])
+            }
+            Event::SessionRenewalsFolded { id, expiry, time } => {
+                array(vec![uint(42), bytes(id), uint(*expiry), uint(*time)])
             }
             Event::SessionBound { id, time } => array(vec![uint(6), bytes(id), uint(*time)]),
             Event::SessionClosed { id, reason, time } => {
@@ -1114,6 +1129,11 @@ impl Event {
                 request_hash: f.fixed()?,
             },
             19 => Event::SessionRenewed {
+                id: f.fixed()?,
+                expiry: f.u64()?,
+                time: f.u64()?,
+            },
+            42 => Event::SessionRenewalsFolded {
                 id: f.fixed()?,
                 expiry: f.u64()?,
                 time: f.u64()?,
@@ -2274,6 +2294,11 @@ mod tests {
                 id: [1; 16],
                 expiry: 9,
                 time: 9,
+            },
+            Event::SessionRenewalsFolded {
+                id: [1; 16],
+                expiry: 90,
+                time: 70,
             },
             Event::SessionBound {
                 id: [1; 16],

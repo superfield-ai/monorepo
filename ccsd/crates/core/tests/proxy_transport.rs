@@ -1763,14 +1763,19 @@ fn resolver_of(ips: &[&str]) -> Option<Arc<dyn ccsd_core::broker::Resolver + Sen
 const GOOD_REQ: &[u8] =
     b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi";
 
-/// One request through a plaintext-test proxy, answered to EOF or a short wait.
+/// One request through a plaintext-test proxy, read to the proxy's close.
+/// The proxy closes every exchange: after the upstream's answer, and after a
+/// refusal (`Connection: close`). So the reply is read to that close under one
+/// deadline, never to a pause: a loaded host can be silent longer than a short
+/// idle limit before the proxied answer arrives.
 async fn one_request(proxy_addr: SocketAddr, ca_pem: &str) -> String {
     let mut tls = tls_over_tunnel(proxy_addr, ca_pem, DEST_8443).await;
     tls.write_all(GOOD_REQ).await.unwrap();
     let mut all = Vec::new();
     let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        match tokio::time::timeout(Duration::from_millis(1500), tls.read(&mut buf)).await {
+        match tokio::time::timeout_at(deadline, tls.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => all.extend_from_slice(&buf[..n]),
         }
@@ -2063,13 +2068,19 @@ fn process_leaks(pid: u32, secret: &[u8]) -> bool {
     })
 }
 
+/// One request through the proxy process, read to the proxy's close. The
+/// proxy closes every exchange: after the upstream's answer, and after a
+/// refusal (`Connection: close`). So the reply is read to that close under one
+/// deadline, never to a pause: a loaded host can be silent longer than a short
+/// idle limit before the proxied answer arrives.
 async fn process_request(p: &ProxyProcess) -> String {
     let mut tls = tls_over_tunnel(p.addr, &p.ca_pem, DEST_8443).await;
     tls.write_all(GOOD_REQ).await.unwrap();
     let mut all = Vec::new();
     let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        match tokio::time::timeout(Duration::from_millis(1500), tls.read(&mut buf)).await {
+        match tokio::time::timeout_at(deadline, tls.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => all.extend_from_slice(&buf[..n]),
         }

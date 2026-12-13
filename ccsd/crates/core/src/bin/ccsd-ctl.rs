@@ -45,6 +45,7 @@
 //!     [--checkpoint-hardened] [--development-reset] [--profile development|hardened]
 //!     [--fencing-config FILE] [--seal-socket SOCKET] [--development-unfenced] (ADR 0039)
 //! ccsd-ctl receipt-key create FILE
+//! ccsd-ctl verifier-key create FILE
 //! ccsd-ctl release-key create FILE
 //! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
 //! ccsd-ctl artifacts sign --dir DIR --key KEYFILE
@@ -230,6 +231,15 @@
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
 //!   enrolls in fastenv's domain policy. FILE is the `receipt_key_file` of
 //!   `ccsd --fastenv`. It opens no socket.
+//! * `verifier-key create FILE` makes the audit verifier's Ed25519 seed from
+//!   the OS CSPRNG and writes it to FILE as 64 hex digits, mode 0600,
+//!   refusing a FILE that exists. FILE is the `--seed-file` of
+//!   `ccsd-audit-verifier`. It prints `KEYID:PUBKEY` on one line: the
+//!   verifier's `--key-id` is the part before the colon, and the whole line is
+//!   the value of `ccsd --receipt-issuer-key`, which pins this verifier as the
+//!   issuer of the receipts that let core compact its journal (ADR 0024). The
+//!   key id is derived from the public key
+//!   (`ccsd_core::receipt::issuer_key_id`). It opens no socket.
 //!
 //! The policy authoring file is a JSON document, the flow subset of the YAML
 //! that ADR 0004 names. An unknown or repeated field, a repeated set member,
@@ -341,7 +351,8 @@ const USAGE: &str = "usage:
   ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
   ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] [--checkpoint-socket SOCKET --checkpoint-key HEX64] [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
-  ccsd-ctl receipt-key create FILE";
+  ccsd-ctl receipt-key create FILE
+  ccsd-ctl verifier-key create FILE";
 
 /// Longest workload name.
 const MAX_NAME_LEN: usize = ccsd_core::broker_supervisor::MAX_WORKLOAD_NAME_LEN;
@@ -1061,6 +1072,30 @@ fn receipt_key_create(file: &Path) -> Result<[u8; 65], Failure> {
     Ok(signer.public_key())
 }
 
+/// Writes a new audit verifier seed to `file`, which must not exist, with mode
+/// 0600, as the 64 hex digits `ccsd-audit-verifier --seed-file` reads. Returns
+/// the key id and the public key.
+fn verifier_key_create(file: &Path) -> Result<([u8; 16], [u8; 32]), Failure> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..])
+        .map_err(|e| Failure::Core(format!("no CSPRNG for a verifier key: {e}")))?;
+    let issuer = ccsd_core::receipt::ReceiptIssuer::from_seed(&seed, [0; 16])
+        .map_err(|_| Failure::Core("the new verifier seed makes no key".into()))?;
+    let public = issuer.public_key();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .map_err(|e| Failure::Usage(format!("verifier-key create {}: {e}", file.display())))?;
+    let text = zeroize::Zeroizing::new(format!("{}\n", hex(&seed[..])));
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| Failure::Core(format!("verifier-key create {}: {e}", file.display())))?;
+    Ok((ccsd_core::receipt::issuer_key_id(&public), public))
+}
+
 /// One `rotation` command. Core reads the caller from the socket.
 fn rotation(
     socket: &Path,
@@ -1662,6 +1697,17 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             println!("public_key {}", hex(&public));
             Ok(())
         }
+        (Some("verifier-key"), Some("create")) => {
+            let f = it
+                .next()
+                .ok_or_else(|| Failure::Usage("a seed FILE is required".into()))?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            let (id, public) = verifier_key_create(Path::new(&f))?;
+            println!("{}:{}", hex(&id), hex(&public));
+            Ok(())
+        }
         (Some("vault"), Some("import")) => {
             let socket = need_socket(socket)?;
             let a = parse_import_args(it).map_err(Failure::Usage)?;
@@ -1835,144 +1881,5 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ID: &str = "000102030405060708090a0b0c0d0e0f";
-
-    fn file(rule_extra: &str) -> String {
-        format!(
-            r#"{{"store_id":"{ID}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"r","kind":"allow","actions":["authorize"],"uids":[65532],"paths":["/melt/db/app_rw"],"tiers":[1]{rule_extra}}}]}}"#
-        )
-    }
-
-    #[test]
-    fn a_file_compiles_to_the_typed_policy() {
-        let p = compile(&file(
-            r#","max_local_lifetime_secs":60,"scopes":["connect"],"destinations":["127.0.0.1:5432"],"delivery_modes":["ccsd-proxy"]"#,
-        ))
-        .unwrap();
-        assert_eq!(p.store_id, hex16("x", ID).unwrap());
-        assert_eq!(p.mode, Mode::Development);
-        let r = &p.rules[0];
-        assert_eq!(r.kind, RuleKind::Allow);
-        assert_eq!(r.selectors.uids, BTreeSet::from([65532]));
-        assert_eq!(
-            r.constraints.delivery_modes,
-            Some(BTreeSet::from([DeliveryMode::CcsdProxy]))
-        );
-        assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
-    }
-
-    #[test]
-    fn the_argon2id_hash_delivery_mode_compiles_by_its_name() {
-        let p = compile(&file(r#","delivery_modes":["argon2id-hash"]"#)).unwrap();
-        assert_eq!(
-            p.rules[0].constraints.delivery_modes,
-            Some(BTreeSet::from([DeliveryMode::Argon2idHash]))
-        );
-        assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
-    }
-
-    #[test]
-    fn the_scram_verifier_delivery_mode_compiles_by_its_name() {
-        let p = compile(&file(r#","delivery_modes":["scram-verifier"]"#)).unwrap();
-        assert_eq!(
-            p.rules[0].constraints.delivery_modes,
-            Some(BTreeSet::from([DeliveryMode::ScramVerifier]))
-        );
-        assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
-    }
-
-    #[test]
-    fn a_bad_file_is_refused_by_name() {
-        let err = |extra: &str| compile(&file(extra)).unwrap_err();
-        assert!(err(r#","colour":"red""#).contains("unknown field"));
-        assert!(err(r#","tiers":[2]"#).contains("duplicate field"));
-        assert!(err(r#","scopes":["a","a"]"#).contains("scopes repeats"));
-        assert!(err(r#","delivery_modes":["carrier-pigeon"]"#).contains("unknown variant"));
-        assert!(
-            compile(&file("").replace(r#""uids":[65532]"#, r#""uids":[]"#))
-                .unwrap_err()
-                .contains("EmptySelector")
-        );
-        assert!(compile(&file("").replace(ID, "zz"))
-            .unwrap_err()
-            .contains("store_id"));
-        assert!(
-            compile(&file("").replace(r#""policy_epoch":1"#, r#""policy_epoch":0"#))
-                .unwrap_err()
-                .contains("policy_epoch")
-        );
-    }
-
-    fn bind(a: &[&str]) -> Result<BindArgs, String> {
-        parse_bind(a.iter().map(|s| s.to_string()))
-    }
-
-    const DIGEST: &str = "sha256:0101010101010101010101010101010101010101010101010101010101010101";
-
-    #[test]
-    fn a_bind_names_its_workload_uid_path_destination_and_digest() {
-        let base = [
-            "--workload",
-            "server",
-            "--uid",
-            "65532",
-            "--path",
-            "/melt/db/app_rw",
-            "--destination",
-            "127.0.0.1:5432",
-            "--digest",
-            DIGEST,
-        ];
-        let b = bind(&base).unwrap();
-        assert_eq!((b.uid, b.tier, b.lifetime_secs), (65532, 1, 60));
-        assert_eq!(service_id("server"), service_id("server"));
-        assert_ne!(service_id("server"), service_id("seed"));
-        for (i, flag) in ["--workload", "--uid", "--path", "--destination", "--digest"]
-            .iter()
-            .enumerate()
-        {
-            let mut v = base.to_vec();
-            v.drain(2 * i..2 * i + 2);
-            assert!(bind(&v).unwrap_err().contains(flag), "{flag}");
-        }
-        let with = |flag: &str, val: &str| {
-            let mut v = base.to_vec();
-            v.extend([flag, val]);
-            bind(&v)
-        };
-        assert!(with("--uid", "0").unwrap_err().contains("root"));
-        assert!(with("--digest", &format!("sha256:{}", "0".repeat(64)))
-            .unwrap_err()
-            .contains("placeholder"));
-        assert!(with("--lifetime-secs", "61")
-            .unwrap_err()
-            .contains("1 to 60"));
-        assert!(with("--destination", "nowhere")
-            .unwrap_err()
-            .contains("HOST:PORT"));
-        assert!(with("--workload", "a b")
-            .unwrap_err()
-            .contains("invalid name"));
-    }
-
-    #[test]
-    fn a_created_receipt_key_is_private_reads_back_and_is_never_overwritten() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let f = d.path().join("receipt.key");
-        let public = match receipt_key_create(&f) {
-            Ok(p) => p,
-            Err(_) => panic!("created"),
-        };
-        let m = std::fs::metadata(&f).unwrap();
-        assert_eq!(m.permissions().mode() & 0o777, 0o600);
-        let text = std::fs::read_to_string(&f).unwrap();
-        let signer = ccsd_core::binding::ReceiptSigner::from_key_text(&text).unwrap();
-        assert_eq!(signer.public_key(), public);
-        assert!(matches!(receipt_key_create(&f), Err(Failure::Usage(_))));
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
-    }
-}
+#[path = "ccsd-ctl/tests.rs"]
+mod tests;

@@ -131,6 +131,8 @@ pub use db_ops::{
 };
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
+#[cfg(feature = "test-journal-bounds")]
+pub use journal_compact::set_test_no_renewal_fold;
 pub use journal_compact::{
     compact_store, plan as plan_compaction, CompactReport, Cut, JournalFill,
 };
@@ -1520,6 +1522,31 @@ impl Replay {
                 s.rec.expiry = *expiry;
                 s.renewed_at = *time;
             }
+            // The renewals a compaction folded (ADR 0024, "Renewals of an open
+            // session"). The newest renewal was taken at `time`, so the rule
+            // of each renewal holds for it from there: it extends, it is no
+            // earlier than the last extension, and it stays inside the window
+            // and the job deadline. That each folded renewal came before the
+            // expiry of the one before was checked when core wrote it.
+            Event::SessionRenewalsFolded { id, expiry, time } => {
+                let s = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or(corrupt("folded renewals of unknown session"))?;
+                if s.status != Status::Bound {
+                    return Err(corrupt("folded renewals of a session that is not bound"));
+                }
+                if *expiry <= s.rec.expiry
+                    || *time < s.renewed_at
+                    || *time >= *expiry
+                    || *expiry > time.saturating_add(s.rec.window_secs)
+                    || (s.rec.job_deadline != 0 && *expiry > s.rec.job_deadline)
+                {
+                    return Err(corrupt("folded renewals out of bounds"));
+                }
+                s.rec.expiry = *expiry;
+                s.renewed_at = *time;
+            }
             Event::SessionBound { id, .. } => {
                 let s = self
                     .sessions
@@ -2307,12 +2334,30 @@ impl Runtime {
 
     /// Step 5: bind the session to the observed incarnation. Single use.
     pub fn bind_session(&self, uid: u32, id: [u8; 16], ev: Evidence) -> Result<(), Refusal> {
+        self.bind_prepared(uid, id, ev, false)
+    }
+
+    /// [`Runtime::bind_session`]. With `core_observed`, core itself is the
+    /// observer (an administrator's bind, `operator_ops.rs`), so the evidence
+    /// is observed at the time of this check, under the lock: core's own
+    /// observation is never stale by the time the prepare record and the state
+    /// lock took on a loaded host.
+    pub(crate) fn bind_prepared(
+        &self,
+        uid: u32,
+        id: [u8; 16],
+        mut ev: Evidence,
+        core_observed: bool,
+    ) -> Result<(), Refusal> {
         let g = self.lock_state()?;
         self.deferred(g, |g| {
             if let Err(r) = g.audit_gate() {
                 return g.refuse(uid, AuditAction::SessionBind, id, r);
             }
             let now = g.check_session(uid, &id, AuditAction::SessionBind)?;
+            if core_observed {
+                ev.observed_at = now;
+            }
             let s = &g.sessions[&id];
             let fail = if s.status != Status::Prepared {
                 Some(Refusal::Replay)

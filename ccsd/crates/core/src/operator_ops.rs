@@ -69,7 +69,11 @@ impl Runtime {
             observed_at,
         };
         let id = self.prepare_session(owner_uid, ids, request)?;
-        self.bind_session(owner_uid, id, evidence)?;
+        // Core is the observer here, so the bind observes at its own check:
+        // the time taken above, before the prepare record was written, could
+        // be more than LIVENESS_MAX_AGE_SECS old by then on a loaded host, and
+        // core refused its own bind as StaleLiveness.
+        self.bind_prepared(owner_uid, id, evidence, true)?;
         let mut g = self.guard()?;
         let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(
