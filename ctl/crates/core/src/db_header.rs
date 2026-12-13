@@ -98,6 +98,10 @@ pub struct Database {
     /// Conflicting paths from failed composition in merge queue, keyed by feature id.
     #[serde(default)]
     pub composition_conflicts: HashMap<String, Vec<String>>,
+    /// Composed batches, keyed by name (`forgectl-merge-feature-lands-batch-local`).
+    /// Node-local beside the queue, in `local.json`, so a batch write rewrites no feature file.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub batches: HashMap<String, crate::batches::BatchRecord>,
 
     /// What the plan store looked like when this database was loaded.
     ///

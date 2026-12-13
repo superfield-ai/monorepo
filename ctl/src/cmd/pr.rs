@@ -52,7 +52,13 @@ pub(super) fn execute(
             }
         }
         PrCommands::Merge { id, no_push } => {
-            super::execute(db, Commands::MergeFeature { id, no_push }, agent, now)
+            let batch = false;
+            super::execute(
+                db,
+                Commands::MergeFeature { id, no_push, batch },
+                agent,
+                now,
+            )
         }
     }
 }

@@ -147,6 +147,7 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
             Commands::MergeFeature {
                 id: "a".to_string(),
                 no_push: false,
+                batch: false,
             },
             None,
             0,
@@ -182,6 +183,7 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
             Commands::MergeFeature {
                 id: "b".to_string(),
                 no_push: false,
+                batch: false,
             },
             None,
             0,
@@ -287,6 +289,7 @@ fn arbiter_unreachable_lands_the_merge_locally_and_other_work_proceeds() {
             Commands::MergeFeature {
                 id: "q".to_string(),
                 no_push: false,
+                batch: false,
             },
             None,
             0,

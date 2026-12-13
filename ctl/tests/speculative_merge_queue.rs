@@ -96,6 +96,7 @@ fn test_cli_queue_add_and_inspection() {
             &mut db,
             Commands::CheckMergeReady {
                 id: "feat-a".to_string(),
+                batch: false,
             },
             None,
             0,
@@ -113,6 +114,7 @@ fn test_cli_queue_add_and_inspection() {
             Commands::MergeFeature {
                 id: "feat-a".to_string(),
                 no_push: true,
+                batch: false,
             },
             None,
             0,
@@ -123,5 +125,57 @@ fn test_cli_queue_add_and_inspection() {
     assert_eq!(current_trunk, comp_a.commit_sha);
     assert_eq!(db.features["feat-a"].status, FeatureStatus::Merged);
 
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// `forgectl-merge-feature-lands-batch-local`: a queued feature cannot join a
+/// batch, and a batch member cannot join the queue. Each refusal is exit 6.
+#[test]
+fn test_batch_compose_of_a_queued_feature_is_refused() {
+    let _guard = lock_cwd();
+    let (repo, mut db) = repo_with_ready_feature("forgectl-spec-queue-batch-a", "feat-a");
+    in_dir(&repo, || {
+        let added = execute_command(
+            &mut db,
+            Commands::QueueAdd {
+                id: "feat-a".into(),
+            },
+            None,
+            1,
+        );
+        assert!(added.is_dirty());
+        let compose = forgectl::BatchCommands::BatchCompose {
+            name: "n".into(),
+            members: vec!["feat-a".into()],
+        };
+        let refused = execute_command(&mut db, Commands::Batch(compose), None, 2);
+        assert_eq!(refused.exit_code(), EXIT_REFUSED);
+        assert!(db.batch("n").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn test_queue_add_of_a_batch_member_is_refused() {
+    let _guard = lock_cwd();
+    let (repo, mut db) = repo_with_ready_feature("forgectl-spec-queue-batch-b", "feat-a");
+    in_dir(&repo, || {
+        let compose = forgectl::BatchCommands::BatchCompose {
+            name: "n".into(),
+            members: vec!["feat-a".into()],
+        };
+        let composed = execute_command(&mut db, Commands::Batch(compose), None, 1);
+        assert!(composed.is_dirty(), "compose stores the batch");
+        let refused = execute_command(
+            &mut db,
+            Commands::QueueAdd {
+                id: "feat-a".into(),
+            },
+            None,
+            2,
+        );
+        assert_eq!(refused.exit_code(), EXIT_REFUSED);
+        assert_eq!(db.queue_position("feat-a"), None);
+    });
     let _ = std::fs::remove_dir_all(&repo);
 }
