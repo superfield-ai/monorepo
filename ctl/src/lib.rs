@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod cmd;
-pub use cmd::build_output::BuildOutputCommands;
 pub use cmd::batch::BatchCommands;
+pub use cmd::build_output::BuildOutputCommands;
 pub use cmd::flake_audit::FlakeAuditCommands;
 
 pub use forge_core::claim_state;

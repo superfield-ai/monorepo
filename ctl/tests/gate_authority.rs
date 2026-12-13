@@ -455,7 +455,10 @@ fn the_gate_classifier_names_only_real_subcommands() {
         Commands::ShowFeature { id: "a".into() },
         Commands::CheckClean,
         Commands::SyncAll { id: "a".into() },
-        Commands::CheckMergeReady { id: "a".into(), batch: false },
+        Commands::CheckMergeReady {
+            id: "a".into(),
+            batch: false,
+        },
         Commands::IdleWork,
         Commands::ShowChecklist { id: "a".into() },
     ] {

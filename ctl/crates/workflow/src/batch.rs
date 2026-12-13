@@ -28,7 +28,12 @@ pub fn repo_dir(db: &Database) -> Option<String> {
 fn resolve(rev: &str, dir: Option<&str>) -> Option<String> {
     let r = forge_git::run_in(
         "git",
-        &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
         dir,
     );
     let sha = r.stdout.trim();
@@ -49,16 +54,25 @@ pub fn compose_batch(
     if name.trim().is_empty()
         || !forge_git::run_in("git", &["check-ref-format", "--branch", &branch], dir).exit_ok
     {
-        return Err(format!("{name}: not a usable batch name ({branch} is not a valid branch)"));
+        return Err(format!(
+            "{name}: not a usable batch name ({branch} is not a valid branch)"
+        ));
     }
     if db.features.contains_key(name) {
-        return Err(format!("{name}: is a feature id; a batch needs a name of its own"));
+        return Err(format!(
+            "{name}: is a feature id; a batch needs a name of its own"
+        ));
     }
-    if db.batch(name).is_some_and(|b| b.state == BatchState::Landed) {
+    if db
+        .batch(name)
+        .is_some_and(|b| b.state == BatchState::Landed)
+    {
         return Err(format!("{name}: already landed; compose under a new name"));
     }
     if ids.is_empty() {
-        return Err(format!("{name}: names no member; pass --feature <id> for each"));
+        return Err(format!(
+            "{name}: names no member; pass --feature <id> for each"
+        ));
     }
     let mut chain: Vec<(String, String)> = Vec::new();
     let mut members: Vec<BatchMember> = Vec::new();
@@ -79,7 +93,9 @@ pub fn compose_batch(
             return Err(format!("{id}: already in the live batch {}", other.name));
         }
         if db.queue_position(id).is_some() {
-            return Err(format!("{id}: is in the merge queue; a queued feature cannot join a batch"));
+            return Err(format!(
+                "{id}: is in the merge queue; a queued feature cannot join a batch"
+            ));
         }
         for dep in &f.dependencies {
             let open = db.features.get(dep).is_none_or(|d| !d.status.is_done());
@@ -129,7 +145,10 @@ pub fn compose_batch(
         dir,
     );
     if !set.exit_ok {
-        return Err(format!("could not point {branch} at {tip_commit}: {}", set.stderr.trim()));
+        return Err(format!(
+            "could not point {branch} at {tip_commit}: {}",
+            set.stderr.trim()
+        ));
     }
     Ok(BatchRecord {
         name: name.to_string(),
@@ -226,7 +245,11 @@ fn check_packages(db: &Database, record: &BatchRecord, packages: &[String]) -> R
     let trunk = db.effective_default_branch().to_string();
     let has_selector = forge_git::run_in(
         "git",
-        &["cat-file", "-e", &format!("{trunk}:ci/affected-packages.py")],
+        &[
+            "cat-file",
+            "-e",
+            &format!("{trunk}:ci/affected-packages.py"),
+        ],
         dir.as_deref(),
     )
     .exit_ok;
@@ -240,12 +263,12 @@ fn check_packages(db: &Database, record: &BatchRecord, packages: &[String]) -> R
             record.branch()
         ));
     };
-    let expected = match crate::package_scope::expected_packages(&checkout, &trunk, &record.tip_commit)
-    {
-        Ok(Some(expected)) => expected,
-        Ok(None) => return Ok(()),
-        Err(why) => return Err(format!("trunk's selector could not be rerun: {why}")),
-    };
+    let expected =
+        match crate::package_scope::expected_packages(&checkout, &trunk, &record.tip_commit) {
+            Ok(Some(expected)) => expected,
+            Ok(None) => return Ok(()),
+            Err(why) => return Err(format!("trunk's selector could not be rerun: {why}")),
+        };
     let recorded = forge_core::package_selection::PackageSelection {
         mode: "scoped".to_string(),
         reason: String::new(),
@@ -260,32 +283,39 @@ fn check_packages(db: &Database, record: &BatchRecord, packages: &[String]) -> R
 }
 
 /// Record the last `gate-packages` line of `text` for the tip of batch `name`.
-pub fn record_batch_evidence(
-    db: &mut Database,
-    name: &str,
-    text: &str,
-    now: u64,
-) -> RecordOutcome {
+pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64) -> RecordOutcome {
     let Some(record) = db.batch(name).cloned() else {
-        return refuse(format!("{name}: no batch of that name; run `forgectl batch-compose` first"));
+        return refuse(format!(
+            "{name}: no batch of that name; run `forgectl batch-compose` first"
+        ));
     };
     if record.state == BatchState::Landed {
         return refuse(format!("{name}: already landed"));
     }
     let Some(line) = last_gate_line(text) else {
-        return refuse(format!("{name}: the evidence holds no `gate-packages` line"));
+        return refuse(format!(
+            "{name}: the evidence holds no `gate-packages` line"
+        ));
     };
     if line.sha != record.tip_commit {
         return refuse(format!(
             "{name}: sha mismatch: the line names {}, the batch tip is {}",
-            if line.sha.is_empty() { "no sha" } else { &line.sha },
+            if line.sha.is_empty() {
+                "no sha"
+            } else {
+                &line.sha
+            },
             record.tip_commit
         ));
     }
     if line.tree != record.tip_tree {
         return refuse(format!(
             "{name}: tree mismatch: the line names {}, the batch tip tree is {}",
-            if line.tree.is_empty() { "no tree" } else { &line.tree },
+            if line.tree.is_empty() {
+                "no tree"
+            } else {
+                &line.tree
+            },
             record.tip_tree
         ));
     }
@@ -309,7 +339,11 @@ pub fn record_batch_evidence(
         let why = match line.verdict.as_str() {
             "refused" => format!(
                 "{name}: the run was refused, so it did not run: not run: {}",
-                if line.not_run.is_empty() { "unnamed".to_string() } else { line.not_run.join(", ") }
+                if line.not_run.is_empty() {
+                    "unnamed".to_string()
+                } else {
+                    line.not_run.join(", ")
+                }
             ),
             other => format!("{name}: the run reads {other}, so the batch reads red"),
         };
@@ -330,7 +364,9 @@ pub fn record_batch_evidence(
     db.put_batch(stored);
     RecordOutcome {
         stored: true,
-        result: Ok(format!("{name}: recorded a hand-run pass for the batch tip {tip}")),
+        result: Ok(format!(
+            "{name}: recorded a hand-run pass for the batch tip {tip}"
+        )),
     }
 }
 
@@ -356,7 +392,9 @@ pub fn batch_refusals(db: &Database, name: &str) -> Vec<String> {
     let dir = repo_dir(db);
     let dir = dir.as_deref();
     let Some(record) = db.batch(name) else {
-        return vec![format!("{name}: NOT ready — no-such-batch: run `forgectl batch-compose {name}` first")];
+        return vec![format!(
+            "{name}: NOT ready — no-such-batch: run `forgectl batch-compose {name}` first"
+        )];
     };
     if record.state == BatchState::Landed {
         return vec![format!("{name}: NOT ready — already-landed")];
@@ -413,7 +451,10 @@ pub fn batch_refusals(db: &Database, name: &str) -> Vec<String> {
     if current.as_deref() != Some(record.expected_trunk.as_str()) {
         lines.push(format!(
             "{name}: NOT ready — {}",
-            run_stale(&record.expected_trunk, current.as_deref().unwrap_or("nothing"))
+            run_stale(
+                &record.expected_trunk,
+                current.as_deref().unwrap_or("nothing")
+            )
         ));
     }
     if let Some(checkout) = trunk_checkout(&trunk, dir) {
@@ -458,7 +499,10 @@ pub fn promote_batch(db: &Database, name: &str) -> Result<String, LandError> {
     trunk_ref
         .promote(&record.expected_trunk, &record.tip_commit)
         .map_err(|lost| {
-            LandError::Refused(format!("{name}: NOT ready — {}", run_stale(&lost.expected, &lost.actual)))
+            LandError::Refused(format!(
+                "{name}: NOT ready — {}",
+                run_stale(&lost.expected, &lost.actual)
+            ))
         })?;
     if crash_point() == CrashPoint::BeforePromotion {
         panic!("simulated crash before promotion");
@@ -491,7 +535,11 @@ fn follow_trunk(trunk: &str, from: &str, to: &str, dir: Option<&str>) {
     let Some(checkout) = trunk_checkout(trunk, dir) else {
         return;
     };
-    let at_from = forge_git::run_in("git", &["diff-index", "--cached", "--quiet", from], Some(&checkout));
+    let at_from = forge_git::run_in(
+        "git",
+        &["diff-index", "--cached", "--quiet", from],
+        Some(&checkout),
+    );
     if !at_from.exit_ok {
         return;
     }

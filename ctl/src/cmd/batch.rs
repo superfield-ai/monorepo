@@ -64,7 +64,10 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
                 let mut value = serde_json::to_value(record).unwrap_or_default();
                 value["verdict"] = record.verdict_label().into();
                 value["branch"] = record.branch().into();
-                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_default()
+                );
                 return CommandOutcome::ok();
             }
             println!("Batch: {} ({})", record.name, record.branch());
@@ -143,7 +146,12 @@ pub(super) fn check_batch(db: &Database, name: &str) -> CommandOutcome {
 }
 
 /// `merge-feature --batch <NAME> --no-push`: land the batch whole.
-pub(super) fn merge_batch(db: &mut Database, name: &str, no_push: bool, now: u64) -> CommandOutcome {
+pub(super) fn merge_batch(
+    db: &mut Database,
+    name: &str,
+    no_push: bool,
+    now: u64,
+) -> CommandOutcome {
     if !no_push {
         eprintln!(
             "{name}: NOT ready — batch-push-not-built: a batch lands on the local trunk only; pass --no-push"

@@ -15,12 +15,12 @@ mod support;
 mod adopt_merged_command;
 #[path = "auto_loop.rs"]
 mod auto_loop;
-#[path = "batch_merge.rs"]
-mod batch_merge;
 #[path = "backup.rs"]
 mod backup;
 #[path = "backup_command.rs"]
 mod backup_command;
+#[path = "batch_merge.rs"]
+mod batch_merge;
 #[path = "binary_version_stamp.rs"]
 mod binary_version_stamp;
 #[path = "bootstrap_ci.rs"]

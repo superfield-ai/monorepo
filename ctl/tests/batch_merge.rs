@@ -267,7 +267,11 @@ impl Batch {
             lines
         };
         let said = pick(&String::from_utf8_lossy(&check.stdout));
-        assert!(!said.is_empty(), "check-merge-ready named no reason: {}", out(&check));
+        assert!(
+            !said.is_empty(),
+            "check-merge-ready named no reason: {}",
+            out(&check)
+        );
         assert_eq!(said, pick(&String::from_utf8_lossy(&landing.stderr)));
     }
 
@@ -276,7 +280,10 @@ impl Batch {
         for id in ids {
             assert_ne!(self.status(id), "merged", "{id} reads merged");
             assert!(
-                git_ok(&self.repo, &["rev-parse", "--verify", &format!("feature/{id}")]),
+                git_ok(
+                    &self.repo,
+                    &["rev-parse", "--verify", &format!("feature/{id}")]
+                ),
                 "feature/{id} was deleted"
             );
         }
@@ -284,7 +291,11 @@ impl Batch {
 }
 
 fn three(name: &str) -> Batch {
-    Batch::new(name, &[("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")], false)
+    Batch::new(
+        name,
+        &[("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")],
+        false,
+    )
 }
 
 #[test]
@@ -310,9 +321,15 @@ fn batch_compose_stores_three_members_in_order_on_a_first_parent_chain() {
     let chain = git(&b.repo, &["log", "--first-parent", "--format=%H %s", &tip]);
     let lines: Vec<&str> = chain.lines().collect();
     assert_eq!(lines.len(), 4, "{chain}");
-    for (line, (id, member)) in lines.iter().zip(["c", "b", "a"].iter().zip(members.iter().rev())) {
+    for (line, (id, member)) in lines
+        .iter()
+        .zip(["c", "b", "a"].iter().zip(members.iter().rev()))
+    {
         assert!(line.ends_with(&format!(" merge: {id}")), "{chain}");
-        assert!(line.starts_with(member["merge_commit"].as_str().unwrap()), "{chain}");
+        assert!(
+            line.starts_with(member["merge_commit"].as_str().unwrap()),
+            "{chain}"
+        );
     }
     assert!(lines[3].starts_with(&trunk), "{chain}");
     assert_eq!(b.rev("main"), trunk, "compose moves no trunk");
@@ -320,13 +337,26 @@ fn batch_compose_stores_three_members_in_order_on_a_first_parent_chain() {
 
 #[test]
 fn batch_compose_with_a_conflicting_member_names_it_and_writes_nothing() {
-    let b = Batch::new("conflict", &[("a", "a.txt"), ("b", "same.txt"), ("c", "same.txt")], false);
+    let b = Batch::new(
+        "conflict",
+        &[("a", "a.txt"), ("b", "same.txt"), ("c", "same.txt")],
+        false,
+    );
     let o = b.compose("n", &["a", "b", "c"]);
     assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
     let said = out(&o);
-    assert!(said.contains("c: merge conflicts") && said.contains("same.txt"), "{said}");
-    assert_eq!(b.run(&["show-batch", "n"]).status.code(), Some(EXIT_REFUSED));
-    assert!(!git_ok(&b.repo, &["rev-parse", "--verify", "integration/n"]));
+    assert!(
+        said.contains("c: merge conflicts") && said.contains("same.txt"),
+        "{said}"
+    );
+    assert_eq!(
+        b.run(&["show-batch", "n"]).status.code(),
+        Some(EXIT_REFUSED)
+    );
+    assert!(!git_ok(
+        &b.repo,
+        &["rev-parse", "--verify", "integration/n"]
+    ));
 }
 
 #[test]
@@ -344,15 +374,25 @@ fn batch_compose_refuses_bad_members_and_a_feature_name_writing_nothing() {
         ("x2", &["done"], "done: already done"),
         ("x3", &["a"], "a: already in the live batch live"),
         ("x4", &["c"], "c: is in the merge queue"),
-        ("x5", &["b"], "b: depends on a, which is open and not earlier"),
+        (
+            "x5",
+            &["b"],
+            "b: depends on a, which is open and not earlier",
+        ),
         ("b", &["c"], "b: is a feature id"),
     ];
     for (name, ids, why) in cases {
         let o = b.compose(name, ids);
         assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{name}: {}", out(&o));
         assert!(out(&o).contains(why), "{name}: {}", out(&o));
-        assert_eq!(b.run(&["show-batch", name]).status.code(), Some(EXIT_REFUSED));
-        assert!(!git_ok(&b.repo, &["rev-parse", "--verify", &format!("integration/{name}")]));
+        assert_eq!(
+            b.run(&["show-batch", name]).status.code(),
+            Some(EXIT_REFUSED)
+        );
+        assert!(!git_ok(
+            &b.repo,
+            &["rev-parse", "--verify", &format!("integration/{name}")]
+        ));
     }
 }
 
@@ -377,12 +417,25 @@ fn batch_record_refuses_a_stale_sha_or_tree_and_a_red_line() {
     let trunk_tree = b.rev("main^{tree}");
     let main = b.rev("main");
     let stale_sha = b.evidence("n", "pass-sha", &main, &tree, "");
-    let said = b.refused(&["batch-record", "n", "--evidence", stale_sha.to_str().unwrap()]);
+    let said = b.refused(&[
+        "batch-record",
+        "n",
+        "--evidence",
+        stale_sha.to_str().unwrap(),
+    ]);
     assert!(said.contains("sha mismatch"), "{said}");
     let stale_tree = b.evidence("n", "pass-tree", &tip, &trunk_tree, "");
-    let said = b.refused(&["batch-record", "n", "--evidence", stale_tree.to_str().unwrap()]);
+    let said = b.refused(&[
+        "batch-record",
+        "n",
+        "--evidence",
+        stale_tree.to_str().unwrap(),
+    ]);
     assert!(said.contains("tree mismatch"), "{said}");
-    assert!(b.show("n").get("evidence").is_none(), "a mismatch stores nothing");
+    assert!(
+        b.show("n").get("evidence").is_none(),
+        "a mismatch stores nothing"
+    );
     for verdict in ["fail", "void"] {
         let file = b.evidence("n", verdict, &tip, &tree, "");
         let said = b.refused(&["batch-record", "n", "--evidence", file.to_str().unwrap()]);
@@ -393,7 +446,10 @@ fn batch_record_refuses_a_stale_sha_or_tree_and_a_red_line() {
     let said = b.refused(&["batch-record", "n", "--evidence", file.to_str().unwrap()]);
     assert!(said.contains("not run: x, y"), "{said}");
     let o = b.land("n");
-    assert!(out(&o).contains("batch-not-green"), "a red line never clears the batch");
+    assert!(
+        out(&o).contains("batch-not-green"),
+        "a red line never clears the batch"
+    );
     b.record_pass("n");
     assert_eq!(b.show("n")["verdict"], "green");
     assert_eq!(b.show("n")["evidence"]["source"], "hand-run");
@@ -410,7 +466,16 @@ fn batch_record_refuses_packages_that_omit_one_trunk_selects() {
     let tip = b.rev("integration/n");
     let tree = b.rev("integration/n^{tree}");
     let checkout = b.root.join("tip");
-    git(&b.repo, &["worktree", "add", "-q", checkout.to_str().unwrap(), "integration/n"]);
+    git(
+        &b.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            checkout.to_str().unwrap(),
+            "integration/n",
+        ],
+    );
     let line = |packages: &str| {
         let path = b.root.join(format!("evidence-{packages}"));
         std::fs::write(
@@ -420,10 +485,23 @@ fn batch_record_refuses_packages_that_omit_one_trunk_selects() {
         .unwrap();
         path
     };
-    let said = b.refused(&["batch-record", "n", "--evidence", line("alpha").to_str().unwrap()]);
-    assert!(said.contains("package selection mismatch") && said.contains("beta"), "{said}");
+    let said = b.refused(&[
+        "batch-record",
+        "n",
+        "--evidence",
+        line("alpha").to_str().unwrap(),
+    ]);
+    assert!(
+        said.contains("package selection mismatch") && said.contains("beta"),
+        "{said}"
+    );
     assert!(b.show("n").get("evidence").is_none());
-    b.ok(&["batch-record", "n", "--evidence", line("alpha,beta").to_str().unwrap()]);
+    b.ok(&[
+        "batch-record",
+        "n",
+        "--evidence",
+        line("alpha,beta").to_str().unwrap(),
+    ]);
     assert_eq!(b.show("n")["verdict"], "green");
 }
 
@@ -437,13 +515,27 @@ fn a_green_batch_lands_whole_in_one_plan_commit() {
     std::fs::create_dir_all(build.join("target")).unwrap();
     std::fs::write(build.join("target/artifact"), "x").unwrap();
     b.ok(&[
-        "build-output", "register", "--batch", "n", "--feature", "a", "--feature", "b",
-        "--feature", "c", build.to_str().unwrap(), "--owner", "ci-user:test",
+        "build-output",
+        "register",
+        "--batch",
+        "n",
+        "--feature",
+        "a",
+        "--feature",
+        "b",
+        "--feature",
+        "c",
+        build.to_str().unwrap(),
+        "--owner",
+        "ci-user:test",
     ]);
     let tip = b.rev("integration/n");
     let members = b.show("n")["members"].clone();
     let commits_before = plan_commit_count(&b.store);
-    assert!(!b.derived()["features"]["a"]["claimed_by"].is_null(), "a is claimed");
+    assert!(
+        !b.derived()["features"]["a"]["claimed_by"].is_null(),
+        "a is claimed"
+    );
 
     let o = b.land("n");
     assert!(o.status.success(), "{}", out(&o));
@@ -456,17 +548,37 @@ fn a_green_batch_lands_whole_in_one_plan_commit() {
     let derived = b.derived();
     for m in members.as_array().unwrap() {
         let id = m["id"].as_str().unwrap();
-        assert_eq!(b.status(id), "merged", "atomic save: {id} Merged in the same plan commit");
-        assert_eq!(derived["features"][id]["merge_commit"], m["merge_commit"], "{id}");
-        assert!(derived["features"][id]["claimed_by"].is_null(), "{id} claim released");
-        assert!(!git_ok(&b.repo, &["rev-parse", "--verify", &format!("feature/{id}")]));
+        assert_eq!(
+            b.status(id),
+            "merged",
+            "atomic save: {id} Merged in the same plan commit"
+        );
+        assert_eq!(
+            derived["features"][id]["merge_commit"], m["merge_commit"],
+            "{id}"
+        );
+        assert!(
+            derived["features"][id]["claimed_by"].is_null(),
+            "{id} claim released"
+        );
+        assert!(!git_ok(
+            &b.repo,
+            &["rev-parse", "--verify", &format!("feature/{id}")]
+        ));
     }
-    assert!(!git_ok(&b.repo, &["rev-parse", "--verify", "integration/n"]));
+    assert!(!git_ok(
+        &b.repo,
+        &["rev-parse", "--verify", "integration/n"]
+    ));
     let shown = b.show("n");
     assert_eq!(shown["state"], "landed");
     assert_eq!(shown["landed"]["new_trunk"], tip.as_str());
     assert_eq!(shown["landed"]["order"], serde_json::json!(["a", "b", "c"]));
-    assert!(!build.exists(), "the batch build dir is released: {}", out(&o));
+    assert!(
+        !build.exists(),
+        "the batch build dir is released: {}",
+        out(&o)
+    );
 }
 
 #[test]
@@ -490,7 +602,10 @@ fn a_trunk_commit_after_compose_refuses_run_stale() {
     let b = three("run-stale");
     assert!(b.compose("n", &["a", "b", "c"]).status.success());
     b.record_pass("n");
-    git(&b.repo, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+    git(
+        &b.repo,
+        &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+    );
     let trunk = b.rev("main");
     let o = b.land("n");
     assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
@@ -507,7 +622,11 @@ fn a_trunk_commit_racing_the_ref_move_refuses_run_stale() {
     assert!(b.compose("n", &["a", "b", "c"]).status.success());
     b.record_pass("n");
     let real_git = String::from_utf8(
-        Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
     )
     .unwrap()
     .trim()
@@ -525,7 +644,11 @@ fn a_trunk_commit_racing_the_ref_move_refuses_run_stale() {
         repo = b.repo.display(),
     );
     support::write_executable_atomic(&b.root.join("shim/git"), shim.as_bytes());
-    let path = format!("{}:{}", b.root.join("shim").display(), std::env::var("PATH").unwrap());
+    let path = format!(
+        "{}:{}",
+        b.root.join("shim").display(),
+        std::env::var("PATH").unwrap()
+    );
     let o = b
         .cmd(&["merge-feature", "n", "--batch", "--no-push"])
         .env("PATH", path)
@@ -546,7 +669,10 @@ fn a_commit_on_the_batch_branch_refuses_batch_tip_moved() {
     b.record_pass("n");
     let trunk = b.rev("main");
     git(&b.repo, &["checkout", "-q", "integration/n"]);
-    git(&b.repo, &["commit", "-q", "--allow-empty", "-m", "fix only here"]);
+    git(
+        &b.repo,
+        &["commit", "-q", "--allow-empty", "-m", "fix only here"],
+    );
     git(&b.repo, &["checkout", "-q", "main"]);
     let o = b.land("n");
     assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
@@ -558,13 +684,22 @@ fn a_commit_on_the_batch_branch_refuses_batch_tip_moved() {
 #[test]
 fn a_member_with_an_open_criterion_refuses_the_whole_batch() {
     let b = three("open-criterion");
-    b.ok(&["reopen-checklist-item", "b", "legacy-acceptance-criteria", "legacy-1"]);
+    b.ok(&[
+        "reopen-checklist-item",
+        "b",
+        "legacy-acceptance-criteria",
+        "legacy-1",
+    ]);
     assert!(b.compose("n", &["a", "b", "c"]).status.success());
     b.record_pass("n");
     let trunk = b.rev("main");
     let o = b.land("n");
     assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
-    assert!(out(&o).contains("b: NOT ready — open-criteria"), "{}", out(&o));
+    assert!(
+        out(&o).contains("b: NOT ready — open-criteria"),
+        "{}",
+        out(&o)
+    );
     assert!(!out(&o).contains("a: NOT ready"), "{}", out(&o));
     b.assert_same_reasons("n", &o);
     b.assert_nothing_landed(&trunk, &["a", "b", "c"]);
@@ -584,15 +719,25 @@ fn a_crash_after_promotion_is_finished_by_queue_reconcile() {
     assert!(!o.status.success(), "{}", out(&o));
     assert_eq!(b.rev("main"), tip, "trunk moved before the crash");
     for id in ["a", "b", "c"] {
-        assert_ne!(b.status(id), "merged", "{id}: nothing saved before the crash");
+        assert_ne!(
+            b.status(id),
+            "merged",
+            "{id}: nothing saved before the crash"
+        );
     }
     let said = b.ok(&["queue-reconcile"]);
     assert!(said.contains("Reconciled: a, b, c"), "{said}");
     for id in ["a", "b", "c"] {
         assert_eq!(b.status(id), "merged", "{id}");
-        assert!(!git_ok(&b.repo, &["rev-parse", "--verify", &format!("feature/{id}")]));
+        assert!(!git_ok(
+            &b.repo,
+            &["rev-parse", "--verify", &format!("feature/{id}")]
+        ));
     }
-    assert!(!git_ok(&b.repo, &["rev-parse", "--verify", "integration/n"]));
+    assert!(!git_ok(
+        &b.repo,
+        &["rev-parse", "--verify", "integration/n"]
+    ));
     assert_eq!(b.show("n")["state"], "landed");
 }
 
@@ -642,7 +787,10 @@ fn a_flowd_that_denies_the_caller_refuses_the_landing_and_an_allowing_one_audits
     assert!(o.status.success(), "{}", out(&o));
     let audit = std::fs::read_to_string(b.log_root.join("gate-audit.jsonl")).unwrap();
     let line = audit.lines().last().unwrap();
-    assert!(line.contains("batch n") && line.contains("members a, b, c"), "{audit}");
+    assert!(
+        line.contains("batch n") && line.contains("members a, b, c"),
+        "{audit}"
+    );
 }
 
 #[test]

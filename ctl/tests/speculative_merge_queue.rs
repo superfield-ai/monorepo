@@ -135,7 +135,14 @@ fn test_batch_compose_of_a_queued_feature_is_refused() {
     let _guard = lock_cwd();
     let (repo, mut db) = repo_with_ready_feature("forgectl-spec-queue-batch-a", "feat-a");
     in_dir(&repo, || {
-        let added = execute_command(&mut db, Commands::QueueAdd { id: "feat-a".into() }, None, 1);
+        let added = execute_command(
+            &mut db,
+            Commands::QueueAdd {
+                id: "feat-a".into(),
+            },
+            None,
+            1,
+        );
         assert!(added.is_dirty());
         let compose = forgectl::BatchCommands::BatchCompose {
             name: "n".into(),
@@ -159,7 +166,14 @@ fn test_queue_add_of_a_batch_member_is_refused() {
         };
         let composed = execute_command(&mut db, Commands::Batch(compose), None, 1);
         assert!(composed.is_dirty(), "compose stores the batch");
-        let refused = execute_command(&mut db, Commands::QueueAdd { id: "feat-a".into() }, None, 2);
+        let refused = execute_command(
+            &mut db,
+            Commands::QueueAdd {
+                id: "feat-a".into(),
+            },
+            None,
+            2,
+        );
         assert_eq!(refused.exit_code(), EXIT_REFUSED);
         assert_eq!(db.queue_position("feat-a"), None);
     });
