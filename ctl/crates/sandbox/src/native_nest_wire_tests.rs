@@ -99,6 +99,17 @@ fn sleeping_leaves(server: &str, scope: &str) -> usize {
         .count()
 }
 
+/// Wait until [`level`]'s command really runs in `scope`: both of its `sleep 300` leaves, the main one and the
+/// detached one, are alive. A wait on the marker in a command line is not enough: the scope's barrier shell carries
+/// the whole command in its arguments, and so does every `sleep 0.05` it forks until that fork execs, so the marker
+/// shows up twice before the command has started. The barrier runs one `sleep` at a time, so two live leaves mean
+/// the barrier is done and the command forked both.
+fn wait_both_leaves(server: &str, scope: &str) {
+    wait_for(&format!("both sleep leaves of {scope}"), || {
+        sleeping_leaves(server, scope) >= 2
+    });
+}
+
 fn kill9(pid: i32) {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
@@ -1001,11 +1012,10 @@ fn a_three_level_hostile_launch_runs_real_processes_and_is_ended_with_its_whole_
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", job_policy(4), None);
     let lv = launch_three(&mut ctl, &marker);
-    wait_for("detached children of all three levels", || {
-        [marker.clone(), format!("{marker}2"), format!("{marker}3")]
-            .iter()
-            .all(|m| process_inventory(&format!("{m}-detached")).len() >= 2)
-    });
+    let server = s.dir.to_string_lossy().to_string();
+    for scope in [&lv.l1, &lv.l2, &lv.l3] {
+        wait_both_leaves(&server, scope);
+    }
     // The kernel view: l1's inventory holds its own process and every descendant's, l3's holds only its own.
     // Wait until the process tree stops changing, so three reads describe one moment.
     let read = || {
@@ -1186,9 +1196,7 @@ fn defeat_run_acknowledging_an_empty_immediate_scope_is_rejected_by_the_subtree_
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", job_policy(4), None);
     let lv = launch_three(&mut ctl, &marker);
-    wait_for("the detached child of the third level", || {
-        process_inventory(&format!("{marker}3-detached")).len() >= 2
-    });
+    wait_both_leaves(&s.dir.to_string_lossy(), &lv.l3);
     s.state.lock().unwrap().stop_leaves_descendants = true;
     // Honest: the stop reaches only the immediate process. The inventory lists the rest, so cleanup is not done.
     let honest = ctl.close(&lv.l3);
