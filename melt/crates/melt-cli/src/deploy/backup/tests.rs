@@ -32,6 +32,13 @@ const T0: i64 = 1_793_750_400;
 const AGENT: &str = "melt_ops";
 /// The socket numbers of the admin role's brokers in the broker volume: main, maintenance, staging, scratch.
 const BROKERS: [u16; 4] = [6581, 6582, 6583, 6584];
+/// The socket of the admin role's broker on the second database, `snapshot: databases:` (feature
+/// `melt-snapshot-covers-several-databases`).
+const OTHER_BROKER: u16 = 6585;
+
+/// A test switch of the tool runner: fail the program named here when it reaches the database named here, by its
+/// `-d` or by the dump of that database it reads (`<label>/databases/<name>/dump`).
+type Fail = Option<(&'static str, String)>;
 
 /// One backup check at a time on the cluster: every check restores into the one scratch database `melt_verify`.
 static VERIFY: Mutex<()> = Mutex::new(());
@@ -56,6 +63,7 @@ struct PgTools {
     /// Cut the dump short right after `pg_dump` wrote it: its header and table of contents still read back, and
     /// its data does not restore.
     corrupt: bool,
+    fail: Fail,
     seen: Mutex<Vec<String>>,
 }
 
@@ -73,6 +81,7 @@ impl NativeTools for PgTools {
             &command,
             what,
             self.corrupt,
+            self.fail.as_ref().map(|(p, d)| (*p, d.as_str())),
         );
         if r.is_ok() || !r.as_ref().unwrap_err().contains("cannot run") {
             self.seen.lock().unwrap().push(what.to_string());
@@ -97,6 +106,7 @@ fn run_real_tool(
     command: &[String],
     what: &str,
     corrupt: bool,
+    fail: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let (host, port, brokers) = cluster;
     let flag = |f: &str| {
@@ -105,6 +115,17 @@ fn run_real_tool(
             .position(|a| a == f)
             .map(|i| command[i + 1].clone())
     };
+    if let Some((program, database)) = fail {
+        let reaches = flag("-d").as_deref() == Some(database)
+            || command
+                .iter()
+                .any(|a| a.contains(&format!("/databases/{database}/")));
+        if command[0].rsplit('/').next() == Some(program) && reaches {
+            return Err(format!(
+                "{what} ended with Some(1): the test switch failed {program} for database {database}"
+            ));
+        }
+    }
     let mut args: Vec<String> = Vec::new();
     let mut it = command[1..].iter();
     while let Some(a) = it.next() {
@@ -160,7 +181,10 @@ fn run_real_tool(
 /// A database with data, a queue database, and a native spec whose snapshot section names the database.
 struct Env {
     dir: PathBuf,
+    pg: &'static testpg::SharedPg,
     data: TestDb,
+    /// The second database, which `snapshot: databases:` names, when the test covers two.
+    other: Option<TestDb>,
     queue_db: TestDb,
     keep: u64,
     /// The brokers' listening sockets in the broker volume, held for the test's life.
@@ -170,6 +194,16 @@ struct Env {
 
 impl Env {
     fn new(tag: &str, keep: u64) -> Env {
+        Env::with(tag, keep, false)
+    }
+
+    /// An env whose snapshot also names a second database, `snapshot: databases: [{name, socket}]`, holding rows of
+    /// its own in a table of its own.
+    fn two(tag: &str, keep: u64) -> Env {
+        Env::with(tag, keep, true)
+    }
+
+    fn with(tag: &str, keep: u64, two: bool) -> Env {
         let dir = std::env::temp_dir().join(format!("mbk-{}-{tag}", std::process::id()));
         let verify = VERIFY.lock().unwrap_or_else(|p| p.into_inner());
         let _ = fs::remove_dir_all(&dir);
@@ -179,6 +213,7 @@ impl Env {
         fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
         let brokers = BROKERS
             .iter()
+            .chain(two.then_some(&OTHER_BROKER))
             .map(|s| {
                 std::os::unix::net::UnixListener::bind(
                     dir.join("pgb").join(format!(".s.PGSQL.{s}")),
@@ -198,11 +233,24 @@ impl Env {
                  insert into t select i, md5(i::text) || md5((i * 7)::text) from generate_series(1, 5000) i;",
             )
             .unwrap();
+        let other = two.then(|| {
+            let other = pg.database();
+            other
+                .connect()
+                .batch_execute(
+                    "create table audit (n int primary key, what text not null);
+                     insert into audit select i, 'audit row ' || i from generate_series(1, 300) i;",
+                )
+                .unwrap();
+            other
+        });
         let queue_db = pg.database();
         apply(&mut queue_db.connect()).unwrap();
         Env {
             dir,
+            pg,
             data,
+            other,
             queue_db,
             keep,
             _brokers: brokers,
@@ -223,12 +271,23 @@ impl Env {
         let bin = programs().bin_dir.display();
         let (db, keep) = (&self.data.name, self.keep);
         let [m, t, s, v] = BROKERS;
+        let databases = match &self.other {
+            Some(o) => format!(
+                ", databases: [{{name: {}, socket: {OTHER_BROKER}}}]",
+                o.name
+            ),
+            None => String::new(),
+        };
         format!(
-            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, user: postgres, database: {db}, broker_volume: {{volume: pgb, volume_dir: {d}/pgb, main: {m}, maintenance: {t}, staging: {s}, scratch: {v}}}, keep_backups: {keep}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, user: postgres, database: {db}, broker_volume: {{volume: pgb, volume_dir: {d}/pgb, main: {m}, maintenance: {t}, staging: {s}, scratch: {v}}}, keep_backups: {keep}{databases}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
         )
     }
 
     fn tools(&self, corrupt: bool) -> PgTools {
+        self.failing(corrupt, None)
+    }
+
+    fn failing(&self, corrupt: bool, fail: Fail) -> PgTools {
         PgTools {
             snaps: self.snaps(),
             host: self.data.host().to_string(),
@@ -236,6 +295,7 @@ impl Env {
             brokers: self.brokers(),
             client_env: self.data.client_env(),
             corrupt,
+            fail,
             seen: Mutex::new(Vec::new()),
         }
     }
@@ -249,6 +309,9 @@ impl Env {
             (s, "melt_restore".into()),
             (v, BROKER_SCRATCH.into()),
         ]
+        .into_iter()
+        .chain(self.other.as_ref().map(|o| (OTHER_BROKER, o.name.clone())))
+        .collect()
     }
 
     fn queue(&self) -> Queue {
@@ -284,7 +347,7 @@ impl Env {
 
     fn database_exists(&self, name: &str) -> bool {
         let r = self
-            .data
+            .queue_db
             .connect()
             .query(
                 "select count(*)::text from pg_database where datname = $1",
@@ -292,6 +355,49 @@ impl Env {
             )
             .unwrap();
         r.rows[0][0].as_deref() == Some("1")
+    }
+
+    /// The databases a restore builds that are left on the cluster: `melt_restore` and `melt_restore_<n>`.
+    fn staging_left(&self) -> Vec<String> {
+        let r = self
+            .queue_db
+            .connect()
+            .batch_execute(
+                "select datname from pg_database where datname = 'melt_restore' or datname ~ '^melt_restore_[0-9]+$' order by 1",
+            )
+            .unwrap();
+        r.rows.iter().filter_map(|row| row[0].clone()).collect()
+    }
+
+    /// What one database holds: each table of `public` with its row count and a hash of its rows. A database that
+    /// does not exist reads as `None`.
+    fn holds(&self, name: &str) -> Option<String> {
+        if !self.database_exists(name) {
+            return None;
+        }
+        let mut opts = self.data.options();
+        opts.database = name.to_string();
+        let mut c = melt_pg::Connection::connect(&opts).unwrap();
+        let tables = c
+            .batch_execute(
+                "select table_name from information_schema.tables where table_schema = 'public' order by 1",
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        for t in tables.rows.iter().filter_map(|r| r[0].clone()) {
+            let r = c
+                .batch_execute(&format!(
+                    "select count(*)::text || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from {t} x"
+                ))
+                .unwrap();
+            out.push(format!("{t}={}", r.rows[0][0].clone().unwrap_or_default()));
+        }
+        Some(out.join(";"))
+    }
+
+    /// The second database's name.
+    fn other(&self) -> &str {
+        &self.other.as_ref().expect("an env of two databases").name
     }
 }
 
@@ -757,6 +863,20 @@ fn native_provider(
     melt_runtime::native_job_fixture::FixtureProvider,
     std::sync::Arc<Mutex<Vec<String>>>,
 ) {
+    let (p, seen, _) = native_provider_failing(env, stop);
+    (p, seen)
+}
+
+/// [`native_provider`], with a switch the test sets to fail one tool job for one database ([`Fail`]).
+#[allow(clippy::type_complexity)]
+fn native_provider_failing(
+    env: &Env,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    melt_runtime::native_job_fixture::FixtureProvider,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<Mutex<Fail>>,
+) {
     use melt_runtime::native_job_fixture::{serve, FixtureProvider};
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
@@ -769,7 +889,13 @@ fn native_provider(
     provider.set_volume_root(&env.dir);
     serve(&env.dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (p, snaps, log) = (provider.clone(), env.snaps(), Arc::clone(&seen));
+    let fail: Arc<Mutex<Fail>> = Arc::new(Mutex::new(None));
+    let (p, snaps, log, switch) = (
+        provider.clone(),
+        env.snaps(),
+        Arc::clone(&seen),
+        Arc::clone(&fail),
+    );
     let (host, port, brokers, client_env) = (
         env.data.host().to_string(),
         env.data.port(),
@@ -809,6 +935,7 @@ fn native_provider(
                     ])
                 );
                 let program = cmd[0].rsplit('/').next().unwrap().to_string();
+                let fail = switch.lock().unwrap().clone();
                 let r = run_real_tool(
                     &snaps,
                     (&host, port, &brokers),
@@ -816,6 +943,7 @@ fn native_provider(
                     &cmd,
                     &program,
                     false,
+                    fail.as_ref().map(|(p, d)| (*p, d.as_str())),
                 );
                 log.lock().unwrap().push(format!(
                     "{program}: {}",
@@ -826,7 +954,7 @@ fn native_provider(
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     });
-    (provider, seen)
+    (provider, seen, fail)
 }
 
 /// Native test: `melt deploy backup` on a native fixture spec, deployed first, takes a verified labeled backup with
@@ -900,4 +1028,306 @@ fn defeat_without_the_native_branch_a_native_spec_is_refused_and_no_backup_appea
     };
     assert!(e.contains("runs on the legacy launcher"), "{e}");
     assert!(env.labels().is_empty(), "{:?}", env.labels());
+}
+
+// ---- a snapshot of several databases (feature melt-snapshot-covers-several-databases) ----
+
+/// The sha256 of a file, as the record keeps it.
+fn sha256_of(path: &std::path::Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    crate::deploy::hex(&Sha256::digest(fs::read(path).unwrap()))
+}
+
+/// A native env of two databases, deployed through the fixture provider, with `spec.yaml` written. Returns the
+/// spec's path, the stop flag, the tool jobs' log and the failure switch.
+#[allow(clippy::type_complexity)]
+fn deployed_two(
+    env: &Env,
+) -> (
+    PathBuf,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<Mutex<Fail>>,
+    melt_runtime::native_job_fixture::FixtureProvider,
+) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (provider, seen, fail) = native_provider_failing(env, Arc::clone(&stop));
+    let path = env.dir.join("spec.yaml");
+    fs::write(&path, env.spec_text()).unwrap();
+    let deployed = crate::native_deploy::deploy(&env.spec()).unwrap();
+    assert_eq!(deployed.code, 0, "{:?}", deployed.lines);
+    (path, stop, seen, fail, provider)
+}
+
+/// `melt deploy <verb> <spec> [args]`, as the command line runs it.
+fn melt_deploy(verb: &str, path: &std::path::Path, rest: &[&str]) -> Result<(i32, String), String> {
+    let mut args = vec![verb.to_string(), path.display().to_string()];
+    args.extend(rest.iter().map(|a| a.to_string()));
+    crate::deploy::cli(&args)
+}
+
+/// The backup labels on disk that are not in `before`.
+fn new_labels(env: &Env, before: &[String]) -> Vec<String> {
+    env.labels()
+        .into_iter()
+        .filter(|l| !before.contains(l))
+        .collect()
+}
+
+/// Criterion 1: a native spec whose snapshot names database A and `databases: [B]`. `melt deploy backup` writes one
+/// label whose record lists A and B, each with a dump whose sha256 matches. Both databases are dropped, and
+/// `melt deploy restore` brings each back with exactly its own rows.
+#[test]
+fn a_backup_and_its_restore_cover_every_database_the_snapshot_names() {
+    use std::sync::atomic::Ordering;
+    let env = Env::two("several", 7);
+    let (a, b) = (env.data.name.clone(), env.other().to_string());
+    let (path, stop, _seen, _fail, _provider) = deployed_two(&env);
+    let held = (env.holds(&a).unwrap(), env.holds(&b).unwrap());
+    assert!(held.0.starts_with("t=5000:"), "{}", held.0);
+    assert!(held.1.starts_with("audit=300:"), "{}", held.1);
+    let before = env.labels();
+
+    let (code, text) = melt_deploy("backup", &path, &[]).unwrap();
+    assert_eq!(code, 0, "{text}");
+    let new = new_labels(&env, &before);
+    assert_eq!(new.len(), 1, "{new:?} {text}");
+    let label = &new[0];
+    for d in [&a, &b] {
+        assert!(
+            text.contains(&format!(
+                "backup {label}: database {d}: taken, and restored into a scratch database that was dropped again"
+            )),
+            "{text}"
+        );
+    }
+    let record = env.record(label);
+    assert_eq!(record["database"], json!(a));
+    let listed = record["databases"].as_array().expect("a databases list");
+    let names: Vec<&str> = listed
+        .iter()
+        .map(|e| e["database"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [a.as_str(), b.as_str()]);
+    let dir = env.snaps().join(label);
+    assert_eq!(listed[0]["dump"], "dump");
+    assert_eq!(listed[1]["dump"], json!(format!("databases/{b}/dump")));
+    for e in listed {
+        let dump = dir.join(e["dump"].as_str().unwrap());
+        assert!(fs::read(&dump).unwrap().starts_with(b"PGDMP"));
+        assert_eq!(e["dump_sha256"], json!(sha256_of(&dump)), "{e}");
+        assert_eq!(e["dump_bytes"], json!(fs::metadata(&dump).unwrap().len()));
+    }
+    // The top-level fields stay the snapshot's own database's, so a reader of a one-database record still reads it.
+    assert_eq!(record["dump_sha256"], listed[0]["dump_sha256"]);
+    assert!(!env.database_exists(BROKER_SCRATCH));
+
+    for d in [&a, &b] {
+        env.pg
+            .psql(&format!("drop database \"{d}\" with (force)"))
+            .unwrap();
+        assert!(!env.database_exists(d));
+    }
+    let (code, text) = melt_deploy("restore", &path, &[label]).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(code, 0, "{text}");
+    for d in [&a, &b] {
+        assert!(
+            text.contains(&format!("database {d} is back at snapshot {label}")),
+            "{text}"
+        );
+    }
+    // Each database holds exactly its own rows again: A only `t`, B only `audit`.
+    assert_eq!((env.holds(&a).unwrap(), env.holds(&b).unwrap()), held);
+    assert_eq!(env.staging_left(), Vec::<String>::new());
+}
+
+/// Criterion 2: a pg_dump that fails for B fails the whole backup. It exits 1 naming B, leaves no label directory,
+/// appends `outcome: failed` naming B, and the retention removes nothing.
+#[test]
+fn a_failed_dump_of_one_database_fails_the_whole_backup_and_keeps_no_label() {
+    use std::sync::atomic::Ordering;
+    let env = Env::two("faildump", 1);
+    let b = env.other().to_string();
+    let (path, stop, _seen, fail, _provider) = deployed_two(&env);
+    // One backup kept: a backup that was taken would make the retention (keep 1) remove it.
+    let (code, text) = melt_deploy("backup", &path, &[]).unwrap();
+    assert_eq!(code, 0, "{text}");
+    let before = env.labels();
+
+    *fail.lock().unwrap() = Some(("pg_dump", b.clone()));
+    let (code, text) = melt_deploy("backup", &path, &[]).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&format!("database {b}")), "{text}");
+    assert_eq!(
+        env.labels(),
+        before,
+        "a failed backup left or removed a label"
+    );
+    let last = env.log().pop().unwrap();
+    assert_eq!(last["outcome"], "failed", "{last}");
+    assert!(
+        last["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("database {b}")),
+        "{last}"
+    );
+    assert!(last.get("removed").is_none(), "{last}");
+}
+
+/// Criterion 3: a pg_restore that fails for B leaves A and B as they were, and leaves no database the restore built.
+#[test]
+fn a_failed_restore_of_one_database_leaves_every_database_as_it_was() {
+    use std::sync::atomic::Ordering;
+    let env = Env::two("failrestore", 7);
+    let (a, b) = (env.data.name.clone(), env.other().to_string());
+    let (path, stop, _seen, fail, _provider) = deployed_two(&env);
+    let before = env.labels();
+    let (code, text) = melt_deploy("backup", &path, &[]).unwrap();
+    assert_eq!(code, 0, "{text}");
+    let label = new_labels(&env, &before).pop().unwrap();
+    // Rows written after the backup, which a whole restore would remove.
+    env.data
+        .connect()
+        .batch_execute("insert into t values (100001, 'after the backup')")
+        .unwrap();
+    env.other
+        .as_ref()
+        .unwrap()
+        .connect()
+        .batch_execute("insert into audit values (100001, 'after the backup')")
+        .unwrap();
+    let held = (env.holds(&a), env.holds(&b));
+
+    *fail.lock().unwrap() = Some(("pg_restore", b.clone()));
+    let (code, text) = melt_deploy("restore", &path, &[&label]).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&format!("database {b}")), "{text}");
+    assert_eq!((env.holds(&a), env.holds(&b)), held);
+    assert_eq!(env.staging_left(), Vec::<String>::new());
+}
+
+/// Criterion 4: a label whose record lists only A, against a spec naming A and B, is refused naming B, and a label
+/// whose B dump has one changed byte is refused naming B's dump. Neither runs a tool, so no database is touched.
+#[test]
+fn a_label_that_does_not_cover_the_specs_databases_or_whose_dump_changed_is_refused() {
+    let env = Env::two("refuse", 7);
+    let (a, b) = (env.data.name.clone(), env.other().to_string());
+    let two = env.spec();
+    // The spec without `databases`: a label of A alone.
+    let one = Spec::parse(&env.spec_text().replace(
+        &format!(", databases: [{{name: {b}, socket: {OTHER_BROKER}}}]"),
+        "",
+    ))
+    .unwrap();
+    assert!(one.snapshot.as_ref().unwrap().databases.is_empty());
+    let tools = env.tools(false);
+    let only_a = run_with(&Tools::Native(&tools), &one, Defeat::default())
+        .unwrap()
+        .label;
+    let tools = env.tools(false);
+    let Err(e) = snapshot::restore_native(&two, &only_a, &tools) else {
+        panic!("a label of A alone restored over A and B");
+    };
+    assert!(e.contains(&format!("does not cover database {b}")), "{e}");
+    assert!(
+        tools.seen.lock().unwrap().is_empty(),
+        "a refusal ran a tool"
+    );
+
+    let both = run_with(&Tools::Native(&env.tools(false)), &two, Defeat::default())
+        .unwrap()
+        .label;
+    let dump = env.snaps().join(&both).join(format!("databases/{b}/dump"));
+    let mut bytes = fs::read(&dump).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(&dump, bytes).unwrap();
+    let held = (env.holds(&a), env.holds(&b));
+    let tools = env.tools(false);
+    let Err(e) = snapshot::restore_native(&two, &both, &tools) else {
+        panic!("a label with a changed dump restored");
+    };
+    assert!(
+        e.contains("is damaged") && e.contains(&format!("databases/{b}/dump")),
+        "{e}"
+    );
+    assert!(
+        tools.seen.lock().unwrap().is_empty(),
+        "a refusal ran a tool"
+    );
+    assert_eq!((env.holds(&a), env.holds(&b)), held);
+}
+
+/// Criterion 5: a label written before this feature, whose record has no `databases`, restores with a spec that
+/// names no `databases`.
+#[test]
+fn a_label_with_no_databases_in_its_record_restores_with_a_spec_that_names_none() {
+    let env = Env::new("oldlabel", 7);
+    let a = env.data.name.clone();
+    let spec = env.spec();
+    let label = run_with(&Tools::Native(&env.tools(false)), &spec, Defeat::default())
+        .unwrap()
+        .label;
+    // The record a one-database spec writes is the record written before several databases: no `databases`, and
+    // the dump at `<label>/dump`.
+    let record = env.record(&label);
+    assert!(record.get("databases").is_none(), "{record}");
+    assert!(env.snaps().join(&label).join("dump").exists());
+    assert!(!env.snaps().join(&label).join("databases").exists());
+    let held = env.holds(&a);
+    env.data
+        .connect()
+        .batch_execute("delete from t where id <= 10")
+        .unwrap();
+    assert_ne!(env.holds(&a), held);
+    let tools = env.tools(false);
+    let r = snapshot::restore_native(&spec, &label, &tools).unwrap();
+    assert_eq!(r.code, 0, "{:?}", r.lines);
+    assert_eq!(
+        r.lines.last().unwrap(),
+        &format!("database {a} is back at snapshot {label}. A rollback of images and configuration is separate: run melt deploy with the release that matches it")
+    );
+    assert_eq!(env.holds(&a), held);
+    // Built and swapped as before: one prepare, one pg_restore, one swap.
+    assert_eq!(
+        *tools.seen.lock().unwrap(),
+        ["restore: prepare", "restore: pg_restore", "restore: swap"]
+    );
+}
+
+/// Defeat run: dump only the snapshot's own database, as before `snapshot: databases:`. The label then lists A alone,
+/// so the first criterion's assertions fail: B has no record entry, no dump, and its restore is refused by name.
+#[test]
+fn defeat_a_snapshot_of_only_its_own_database_leaves_the_second_out() {
+    let env = Env::two("defeatseveral", 7);
+    let (a, b) = (env.data.name.clone(), env.other().to_string());
+    let spec = env.spec();
+    let tools = env.tools(false);
+    snapshot::DUMP_ONLY_OWN.with(|d| d.set(true));
+    let r = run_with(&Tools::Native(&tools), &spec, Defeat::default());
+    snapshot::DUMP_ONLY_OWN.with(|d| d.set(false));
+    let label = r.unwrap().label;
+    let record = env.record(&label);
+    let names: Vec<&str> = record["databases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["database"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [a.as_str()], "the defeat still covered {b}");
+    assert!(!env
+        .snaps()
+        .join(&label)
+        .join(format!("databases/{b}/dump"))
+        .exists());
+    let Err(e) = snapshot::restore_native(&spec, &label, &env.tools(false)) else {
+        panic!("the defeat's label restored over A and B");
+    };
+    assert!(e.contains(&format!("does not cover database {b}")), "{e}");
 }

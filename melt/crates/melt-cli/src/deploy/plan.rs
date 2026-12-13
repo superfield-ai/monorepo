@@ -104,6 +104,21 @@ fn needed_brokers(spec: &Spec) -> Vec<(String, PathBuf, String)> {
                 ));
             }
         }
+        // Each other database the snapshot covers has the admin role's broker of its own.
+        for d in &s.databases {
+            let path = match (&d.broker, &s.native) {
+                (super::SnapshotDatabaseBroker::Endpoint(e), _) => e.path(),
+                (super::SnapshotDatabaseBroker::Socket(socket), Some(n)) => {
+                    n.brokers.volume_dir.join(format!(".s.PGSQL.{socket}"))
+                }
+                (super::SnapshotDatabaseBroker::Socket(_), None) => continue,
+            };
+            out.push((
+                format!("snapshot: databases {}", d.name),
+                path,
+                format!("the admin role on database {}", d.name),
+            ));
+        }
     }
     for (kind, w) in spec
         .jobs

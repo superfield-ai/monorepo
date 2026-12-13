@@ -2204,7 +2204,7 @@ fn restart_after_restore(
     if defeat == NativeDefeat::SkipRestartAfterRestore {
         return Vec::new();
     }
-    let (service, database) = match snapshot::database_of(spec) {
+    let (service, databases) = match snapshot::database_of(spec) {
         Ok(v) => v,
         Err(e) => {
             return vec![format!(
@@ -2212,12 +2212,23 @@ fn restart_after_restore(
             )]
         }
     };
-    let cause = format!("database {database} was restored to snapshot {label}");
+    let cause = restore_cause(&databases, label);
     match d.restart_running(want, &[service.as_str()], label, &cause) {
         Ok(lines) => lines,
         Err(e) => vec![format!(
             "error: the services were not all restarted after the restore: {e}. Run melt deploy <spec.yaml> again"
         )],
+    }
+}
+
+/// Why the services restart after a restore: every database it restored, the snapshot's own first.
+fn restore_cause(databases: &[String], label: &str) -> String {
+    match databases {
+        [one] => format!("database {one} was restored to snapshot {label}"),
+        many => format!(
+            "databases {} were restored to snapshot {label}",
+            many.join(", ")
+        ),
     }
 }
 
@@ -3090,6 +3101,20 @@ mod tests {
     }
 
     const NATIVE_TOP: &str = "provider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}\n";
+
+    /// Feature `melt-snapshot-covers-several-databases`: the restart after a restore names every database it
+    /// restored, the snapshot's own first, and one database as before.
+    #[test]
+    fn the_restart_cause_names_every_restored_database() {
+        assert_eq!(
+            restore_cause(&["app".into()], "l1"),
+            "database app was restored to snapshot l1"
+        );
+        assert_eq!(
+            restore_cause(&["app".into(), "audit".into()], "l1"),
+            "databases app, audit were restored to snapshot l1"
+        );
+    }
 
     #[test]
     fn the_legacy_spec_selects_no_provider() {
