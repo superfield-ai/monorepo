@@ -45,6 +45,7 @@
 //!     [--checkpoint-hardened] [--development-reset] [--profile development|hardened]
 //!     [--fencing-config FILE] [--seal-socket SOCKET] [--development-unfenced] (ADR 0039)
 //! ccsd-ctl receipt-key create FILE
+//! ccsd-ctl verifier-key create FILE
 //! ccsd-ctl release-key create FILE
 //! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
 //! ccsd-ctl artifacts sign --dir DIR --key KEYFILE
@@ -230,6 +231,15 @@
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
 //!   enrolls in fastenv's domain policy. FILE is the `receipt_key_file` of
 //!   `ccsd --fastenv`. It opens no socket.
+//! * `verifier-key create FILE` makes the audit verifier's Ed25519 seed from
+//!   the OS CSPRNG and writes it to FILE as 64 hex digits, mode 0600,
+//!   refusing a FILE that exists. FILE is the `--seed-file` of
+//!   `ccsd-audit-verifier`. It prints `KEYID:PUBKEY` on one line: the
+//!   verifier's `--key-id` is the part before the colon, and the whole line is
+//!   the value of `ccsd --receipt-issuer-key`, which pins this verifier as the
+//!   issuer of the receipts that let core compact its journal (ADR 0024). The
+//!   key id is derived from the public key
+//!   (`ccsd_core::receipt::issuer_key_id`). It opens no socket.
 //!
 //! The policy authoring file is a JSON document, the flow subset of the YAML
 //! that ADR 0004 names. An unknown or repeated field, a repeated set member,
@@ -341,7 +351,8 @@ const USAGE: &str = "usage:
   ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
   ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] [--checkpoint-socket SOCKET --checkpoint-key HEX64] [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
-  ccsd-ctl receipt-key create FILE";
+  ccsd-ctl receipt-key create FILE
+  ccsd-ctl verifier-key create FILE";
 
 /// Longest workload name.
 const MAX_NAME_LEN: usize = ccsd_core::broker_supervisor::MAX_WORKLOAD_NAME_LEN;
@@ -1061,6 +1072,30 @@ fn receipt_key_create(file: &Path) -> Result<[u8; 65], Failure> {
     Ok(signer.public_key())
 }
 
+/// Writes a new audit verifier seed to `file`, which must not exist, with mode
+/// 0600, as the 64 hex digits `ccsd-audit-verifier --seed-file` reads. Returns
+/// the key id and the public key.
+fn verifier_key_create(file: &Path) -> Result<([u8; 16], [u8; 32]), Failure> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..])
+        .map_err(|e| Failure::Core(format!("no CSPRNG for a verifier key: {e}")))?;
+    let issuer = ccsd_core::receipt::ReceiptIssuer::from_seed(&seed, [0; 16])
+        .map_err(|_| Failure::Core("the new verifier seed makes no key".into()))?;
+    let public = issuer.public_key();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .map_err(|e| Failure::Usage(format!("verifier-key create {}: {e}", file.display())))?;
+    let text = zeroize::Zeroizing::new(format!("{}\n", hex(&seed[..])));
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| Failure::Core(format!("verifier-key create {}: {e}", file.display())))?;
+    Ok((ccsd_core::receipt::issuer_key_id(&public), public))
+}
+
 /// One `rotation` command. Core reads the caller from the socket.
 fn rotation(
     socket: &Path,
@@ -1662,6 +1697,17 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             println!("public_key {}", hex(&public));
             Ok(())
         }
+        (Some("verifier-key"), Some("create")) => {
+            let f = it
+                .next()
+                .ok_or_else(|| Failure::Usage("a seed FILE is required".into()))?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            let (id, public) = verifier_key_create(Path::new(&f))?;
+            println!("{}:{}", hex(&id), hex(&public));
+            Ok(())
+        }
         (Some("vault"), Some("import")) => {
             let socket = need_socket(socket)?;
             let a = parse_import_args(it).map_err(Failure::Usage)?;
@@ -1974,5 +2020,93 @@ mod tests {
         assert_eq!(signer.public_key(), public);
         assert!(matches!(receipt_key_create(&f), Err(Failure::Usage(_))));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+    }
+
+    /// Criterion 1: `verifier-key create` writes a 0600 seed, never over a
+    /// file that exists, and its `KEYID:PUBKEY` is taken by `ccsd
+    /// --receipt-issuer-key` and verifies a receipt the verifier signs with
+    /// that seed, read as `ccsd-audit-verifier --seed-file` reads it.
+    #[test]
+    fn a_created_verifier_key_is_private_never_overwritten_and_pins_the_verifiers_receipts() {
+        use ccsd_core::receipt::{
+            Receipt, ReceiptConfig, ReceiptIssuer, ReceiptTracker, RecordLog,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("verifier.seed");
+        let (id, public) = match verifier_key_create(&f) {
+            Ok(p) => p,
+            Err(_) => panic!("created"),
+        };
+        let m = std::fs::metadata(&f).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(matches!(verifier_key_create(&f), Err(Failure::Usage(_))));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+        let printed = format!("{}:{}", hex(&id), hex(&public));
+
+        // `ccsd` takes the printed value.
+        let spec = d.path().join("shipper.json");
+        let sink = d.path().join("sink.sock");
+        std::fs::write(
+            &spec,
+            serde_json::json!({"uid": 1000, "sink_socket": sink}).to_string(),
+        )
+        .unwrap();
+        let mut args = ccsd_core::shipper::AuditShipArgs::default();
+        for (flag, v) in [
+            ("--audit-shipper", spec.display().to_string()),
+            ("--receipt-issuer-key", printed.clone()),
+        ] {
+            let mut v = Some(v);
+            args.take(flag, &mut || Ok(v.take().unwrap())).unwrap();
+        }
+        let setup = args.receipt_setup().unwrap();
+        assert_eq!(setup.trust, ccsd_core::receipt::Trust::Receipts);
+        assert_eq!(setup.pinned.len(), 1);
+
+        // The verifier reads the seed file and signs with the key id before
+        // the colon, as `ccsd-audit-verifier --seed-file F --key-id ID` does.
+        let seed_text = ccsd_core::artifacts::read_secret_file(&f).unwrap();
+        let seed: [u8; 32] = ccsd_audit::sink::unhex(seed_text.trim())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key_id: [u8; 16] = ccsd_audit::sink::unhex(printed.split(':').next().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let verifier = ReceiptIssuer::from_seed(&seed, key_id).unwrap();
+        struct Log;
+        impl RecordLog for Log {
+            fn record_hash(&self, _: u64) -> Option<[u8; 32]> {
+                Some([7; 32])
+            }
+        }
+        let receipt = |issuer: &ReceiptIssuer| {
+            issuer.sign(Receipt {
+                store_id: [9; 16],
+                store_incarnation: 1,
+                stream_epoch: 1,
+                sequence: 5,
+                record_hash: [7; 32],
+                retained_at: 1_000,
+                receipt_key_id: [0; 16],
+            })
+        };
+        let tracker = || {
+            let cfg = ReceiptConfig::new(
+                [9; 16],
+                1,
+                1,
+                setup.pinned.clone(),
+                ccsd_core::platform::Profile::Development,
+            );
+            ReceiptTracker::new(cfg, 1_000).unwrap()
+        };
+        assert_eq!(tracker().accept(&receipt(&verifier), &Log, 1_000), Ok(5));
+        // Another seed under the same key id is refused.
+        let other = ReceiptIssuer::from_seed(&[3; 32], key_id).unwrap();
+        assert!(tracker().accept(&receipt(&other), &Log, 1_000).is_err());
     }
 }

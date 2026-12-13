@@ -1797,6 +1797,112 @@ mod tests {
         );
     }
 
+    /// Why `guide` does not ship and verify CCSD's audit records so that its journal compacts (feature
+    /// `ccsd-journal-compacts-on-a-melt-deployed-host`, ccsd ADR 0024), or nothing: every first `ccsd` start names
+    /// `--audit-shipper` and `--receipt-issuer-key`, the guide starts `ccsd-audit-sink` and `ccsd-audit-verifier
+    /// --serve` with `--core-socket`, makes the verifier's key with `ccsd-ctl verifier-key create`, states the 60 s
+    /// deadline, the off-host choice and its trade, and no longer says the journal is never compacted.
+    fn audit_shipping_problems(guide: &str) -> Vec<String> {
+        let commands = guide_commands(guide);
+        let mut problems = Vec::new();
+        let first = commands
+            .iter()
+            .find(|c| c[0] == "ccsd" && c.iter().any(|w| w == "--create-store"));
+        match first {
+            None => problems.push("no first ccsd start".to_string()),
+            Some(c) => {
+                for flag in ["--audit-shipper", "--receipt-issuer-key"] {
+                    if !c.iter().any(|w| w == flag) {
+                        problems.push(format!(
+                            "the first ccsd start lacks {flag}: {}",
+                            c.join(" ")
+                        ));
+                    }
+                }
+            }
+        }
+        let has = |program: &str, flags: &[&str]| {
+            commands
+                .iter()
+                .any(|c| c[0] == program && flags.iter().all(|f| c.iter().any(|w| w == f)))
+        };
+        if !has("ccsd-audit-sink", &["--dir", "--socket"]) {
+            problems.push("no ccsd-audit-sink command".to_string());
+        }
+        if !has(
+            "ccsd-audit-verifier",
+            &[
+                "--serve",
+                "--core-socket",
+                "--core-uid",
+                "--seed-file",
+                "--key-id",
+            ],
+        ) {
+            problems.push("no ccsd-audit-verifier --serve with --core-socket".to_string());
+        }
+        if !guide.contains("ccsd-ctl verifier-key create") {
+            problems.push("no ccsd-ctl verifier-key create".to_string());
+        }
+        for (said, why) in [
+            ("60 seconds", "the 60 s deadline"),
+            ("code 22", "the refusal code of the deadline"),
+            ("on the control host", "the off-host choice"),
+            ("The trade:", "the trade of the off-host choice"),
+            (
+                "no retention guarantee against root",
+                "the limit of the local sink",
+            ),
+        ] {
+            if !guide.contains(said) {
+                problems.push(format!("the guide does not state {why}"));
+            }
+        }
+        for stale in ["never compacted", "No command compacts it"] {
+            if guide.contains(stale) {
+                problems.push(format!("the guide still says {stale:?}"));
+            }
+        }
+        problems
+    }
+
+    /// Criterion 6 of `ccsd-journal-compacts-on-a-melt-deployed-host`: the guide `melt new` writes ships and
+    /// verifies CCSD's audit records, so that its journal compacts.
+    #[test]
+    fn the_deploy_guide_ships_and_verifies_ccsds_audit_so_its_journal_compacts() {
+        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == "docs/deploy.md")
+            .map(|(_, text)| text)
+            .expect("docs/deploy.md is written");
+        assert_eq!(audit_shipping_problems(&guide), Vec::<String>::new());
+    }
+
+    /// Defeat run: the guide with `--receipt-issuer-key` taken out of its ccsd start, and with the old Limits line put
+    /// back, fails the check above.
+    #[test]
+    fn defeat_run_a_guide_without_the_pinned_issuer_key_fails_the_audit_shipping_check() {
+        let guide = DEPLOY_GUIDE.replace("__NAME__", "demo");
+        let cut = guide.replacen(
+            " \\\n     --receipt-issuer-key \"$(cat /var/lib/ccsd/demo/audit/issuer.key)\"",
+            "",
+            1,
+        );
+        assert_ne!(cut, guide, "the guide pins the issuer key");
+        let problems = audit_shipping_problems(&cut);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("lacks --receipt-issuer-key")),
+            "{problems:?}"
+        );
+        let stale = format!("{guide}\nThe journal is never compacted.\n");
+        assert!(audit_shipping_problems(&stale)
+            .iter()
+            .any(|p| p.contains("never compacted")));
+    }
+
     /// `melt/docs/design/deploy.md`'s by-hand paragraph names the daemon's broker supervisor (ccsd ADR 0013).
     #[test]
     fn the_deploy_design_doc_names_the_daemon_broker_supervisor() {

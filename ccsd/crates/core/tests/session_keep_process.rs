@@ -12,8 +12,16 @@
 //! store. Both run here as written, with the real service and a stand-in for `ssh` that links the forwarded socket path
 //! to the service's socket on the same host.
 //!
+//! The guide's step 1 also starts `ccsd-audit-sink` and `ccsd-audit-verifier --serve`, and `ccsd` with
+//! `--audit-shipper` and `--receipt-issuer-key` (feature `ccsd-journal-compacts-on-a-melt-deployed-host`). The guide
+//! tests run them as written, with the audit crate's shipped (default feature) programs. Under the small journal bound
+//! of the feature `test-journal-bounds`, the three kept sessions of steps 4 and 7 make core compact its journal each
+//! time it passes half the bound, across a restart of core, and the sink keeps every record core signed.
+//!
 //! NOT PROVEN (evidence tier: advisory, local): one UID is administrator, session owner, broker, workload and
-//! responder. A crash of core is simulated with SIGKILL. No host is rebooted. No real ssh forward.
+//! responder, and runs the shipper, the sink and the verifier. A crash of core is simulated with SIGKILL. No host is
+//! rebooted. No real ssh forward. The sink and the verifier on the control host, the guide's other choice, are not run.
+//! The journal bound is 48 records, not 64 MiB, so the multi-day run is three compactions in minutes on the wall clock.
 
 // The software seal is retired from every supported path (feature
 // `ccsd-software-seal-retired`). This test starts `ccsd` on the software KEK
@@ -30,9 +38,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use ccsd_audit::sink::{AuditSink, LocalSink, StreamId};
+use ccsd_audit::verifier::{EpochInfo, Verifier};
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED, OUTCOME_DENIED_BASE};
 use ccsd_core::journal::{CloseReason, Event};
+use ccsd_core::receipt::ReceiptIssuer;
 use ccsd_core::runtime::verify_audit_trail;
+use ccsd_protocol::audit_wire::AuditEpochWire;
 use ccsd_protocol::{read_frame, write_frame, Frame, Message};
 use fallible_iterator::FallibleIterator;
 use melt_runtime::testpg::{TestPg, USER};
@@ -1273,8 +1285,8 @@ fn guide_control_host(
     let blocks = guide_section_step_blocks("The first deploy", 1);
     assert_eq!(
         blocks.len(),
-        2,
-        "step 1: the control host, then ccsd: {blocks:?}"
+        3,
+        "step 1: the control host, the audit sink and verifier, then ccsd: {blocks:?}"
     );
     assert!(blocks[0].contains("ccsd-seal-service") && blocks[0].contains("ssh -N"));
     let control = fill(blocks[0].clone()).replace("SERVING_HOST", "serving-host");
@@ -1324,6 +1336,24 @@ impl Shell {
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
+
+    /// SIGTERM to every process the script started, then waits until none is left, as a host's supervisor stops a
+    /// service. `ccsd` closes its store cleanly on SIGTERM.
+    fn stop(&mut self) {
+        let group = self.child.id() as i32;
+        // SAFETY: the group of our own child, which this test started.
+        unsafe { libc::kill(-group, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let _ = self.child.try_wait();
+            // SAFETY: signal 0 only asks whether the group has a member.
+            if unsafe { libc::kill(-group, 0) } != 0 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "a stopped script left a process");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for Shell {
@@ -1362,22 +1392,172 @@ exec "$@" $ids
     )
 }
 
+/// What a [`GuideHost`] runs besides the guide's commands as written.
+#[derive(Clone, Copy)]
+struct GuideRun<'a> {
+    /// `session keep` renews. Off for the defeat run of the renewal.
+    renewal: bool,
+    /// The four admin brokers of step 6 run too. Without them the host keeps the three sessions of steps 4 and 7,
+    /// as one does once `melt init-host` is done.
+    init_brokers: bool,
+    /// Step 1's `ccsd` pins the verifier's key. Off for the defeat run of the receipts.
+    pin_issuer: bool,
+    /// Test-only flags put at the end of step 1's `ccsd` command.
+    ccsd_extra: &'a str,
+}
+
+impl GuideRun<'static> {
+    /// Steps 1 to 4, the broker loop of step 6 and step 7, as written.
+    const ALL: GuideRun<'static> = GuideRun {
+        renewal: true,
+        init_brokers: true,
+        pin_issuer: true,
+        ccsd_extra: "",
+    };
+}
+
+/// The brokers of steps 4 and 7.
+const KEPT_BROKERS: [(&str, &str, &str); 3] =
+    [GUIDE_BROKERS[0], GUIDE_BROKERS[5], GUIDE_BROKERS[6]];
+
+/// The audit crate's programs as an operator installs them: its shipped build, with no test feature. Built once
+/// for each test binary into a target directory of its own, `<target>/default-ccsd`, which the default `ccsd` of
+/// `software_seal_retired_process.rs` shares, since both build `ccsd-core` with its default features. Built into the
+/// shared one it would replace the test-feature programs that the audit crate's own tests start. The directory that
+/// holds them.
+fn audit_bins() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        // `<target>/<profile>/deps/session_keep_process-<hash>`.
+        let exe = std::env::current_exe().expect("this test binary");
+        let target = exe.ancestors().nth(3).expect("a target directory");
+        let mut cmd = Command::new(cargo);
+        cmd.args(["build", "-q", "-p", "ccsd-audit"]);
+        for bin in [
+            "ccsd-audit-sink",
+            "ccsd-audit-verifier",
+            "ccsd-audit-shipper",
+        ] {
+            cmd.args(["--bin", bin]);
+        }
+        if exe
+            .ancestors()
+            .nth(2)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "release")
+        {
+            cmd.arg("--release");
+        }
+        let out = cmd
+            .args(["--message-format=json", "--target-dir"])
+            .arg(target.join("default-ccsd"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for the audit programs");
+        assert!(out.status.success(), "cargo build -p ccsd-audit failed");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let shipper = stdout
+            .lines()
+            .filter_map(|line| line.split("\"executable\":\"").nth(1))
+            .filter_map(|rest| rest.split('"').next())
+            .find(|p| p.ends_with("/ccsd-audit-shipper"))
+            .expect("cargo reported no ccsd-audit-shipper");
+        Path::new(shipper).parent().unwrap().to_path_buf()
+    })
+}
+
+/// `script` without the line that starts with `flag`, its last, and without the `\` before it.
+fn without_last_flag(script: &str, flag: &str) -> String {
+    let mut lines: Vec<&str> = script.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with(flag))
+        .unwrap_or_else(|| panic!("no {flag} in {script}"));
+    assert_eq!(at + 1, lines.len(), "{flag} is not the last line: {script}");
+    lines.remove(at);
+    let prev = lines.last_mut().unwrap();
+    *prev = prev.strip_suffix(" \\").expect("a continued line");
+    format!("{}\n", lines.join("\n"))
+}
+
+/// One compaction core logged: the journal's records and bytes before and after.
+#[derive(Debug, Clone, Copy)]
+struct Compaction {
+    records_before: u64,
+    bytes_after: u64,
+    records_after: u64,
+}
+
+/// The compactions `log` names, in order.
+fn compactions(log: &str) -> Vec<Compaction> {
+    log.lines()
+        .filter_map(|l| l.strip_prefix("ccsd: compacted the journal from "))
+        .map(|rest| {
+            let w: Vec<&str> = rest.split_whitespace().collect();
+            let n = |i: usize| -> u64 { w[i].trim_end_matches(',').parse().unwrap() };
+            // `B0 to B1 bytes and from R0 to R1 records, ...`
+            Compaction {
+                bytes_after: n(2),
+                records_before: n(6),
+                records_after: n(8),
+            }
+        })
+        .collect()
+}
+
+fn info(e: &AuditEpochWire) -> (StreamId, EpochInfo) {
+    (
+        StreamId {
+            store_id: e.store_id,
+            incarnation: e.incarnation,
+            epoch: e.epoch,
+        },
+        EpochInfo {
+            audit_key: e.audit_key,
+            prev_head: e.prev_head,
+            records: e.records,
+            head_hash: e.head_hash,
+        },
+    )
+}
+
 /// A new host after the commands of steps 1 to 4, the broker loop of step 6, and step 7 of the guide, run as written.
 /// Placeholders are filled in as the guide says, the paths move under a temporary directory, and `127.0.0.1:5432` is
 /// the test Postgres. Two things stand in. `openssl` prints that server's password, so step 2 imports it. `melt
 /// init-host`, which is not this crate's program, is replaced by the import of the one role password the server's
 /// broker reads, for the owner the guide gives it.
 struct GuideHost {
-    dir: tempfile::TempDir,
-    _ccsd: Shell,
+    path: String,
+    brokers: &'static [(&'static str, &'static str, &'static str)],
+    store_id: String,
+    /// Step 1's `ccsd` command, as run.
+    serving: String,
+    /// Step 1's audit block, as run.
+    audit_script: String,
+    ccsd: Option<Shell>,
+    /// The log of each `ccsd` started, in order.
+    ccsd_logs: Vec<PathBuf>,
+    audit: Vec<Shell>,
     steps: Shell,
-    /// Dropped last: the seal service outlives the ccsd that asks it.
+    /// The seal service outlives the ccsd that asks it.
     _control: Shell,
+    /// Removed last, once every process is gone.
+    dir: tempfile::TempDir,
 }
 
 impl GuideHost {
     fn new(renewal: bool) -> GuideHost {
+        GuideHost::start(GuideRun {
+            renewal,
+            ..GuideRun::ALL
+        })
+    }
+
+    fn start(run: GuideRun) -> GuideHost {
         let password = app_databases();
+        let audit_bins = audit_bins();
         let dir = private_dir();
         let root = dir.path().to_str().unwrap().to_string();
         let bin = dir.path().join("bin");
@@ -1386,11 +1566,16 @@ impl GuideHost {
             &bin.join("openssl"),
             &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", pg().password),
         );
-        if !renewal {
+        if !run.renewal {
             program(&bin.join("ccsd-ctl"), &ctl_without_renewal());
         }
         let shipped = Path::new(env!("CARGO_BIN_EXE_ccsd")).parent().unwrap();
-        let path = format!("{}:{}:/usr/bin:/bin", bin.display(), shipped.display());
+        let path = format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            bin.display(),
+            audit_bins.display(),
+            shipped.display()
+        );
         let uid = me().to_string();
         let digest = format!("sha256:{}", hex(&DIGEST));
         let fill = |text: String| {
@@ -1403,26 +1588,51 @@ impl GuideHost {
                 .replace("sha256:SERVER_DIGEST", &digest)
         };
 
-        // Step 1 as written: the control host's seal service and forward, then ccsd pinned to the service's key.
+        // Step 1 as written: the control host's seal service and forward, the audit sink and verifier, then ccsd
+        // pinned to the service's key and to the verifier's.
         let (control, key) = guide_control_host(dir.path(), &bin, &path, &fill);
-        let serving = guide_section_step_blocks("The first deploy", 1)[1].clone();
-        let serving = fill(serving).replace("SERVICE_KEY", &key);
-        let ccsd = Shell::start(&serving, &path, dir.path().join("ccsd.log"));
+        let blocks = guide_section_step_blocks("The first deploy", 1);
+        let audit_script = fill(blocks[1].clone());
+        assert!(
+            audit_script.contains("ccsd-audit-sink ")
+                && audit_script.contains("ccsd-audit-verifier --serve "),
+            "{audit_script}"
+        );
+        let audit = Shell::start(&audit_script, &path, dir.path().join("audit.log"));
+        let sockets = [
+            dir.path().join("audit/sink.sock"),
+            dir.path().join("audit/verifier.sock"),
+        ];
+        wait_for(
+            "ran the guide's audit sink and verifier",
+            60,
+            || audit.log(),
+            || sockets.iter().all(|s| UnixStream::connect(s).is_ok()),
+        );
+        let mut serving = fill(blocks[2].clone()).replace("SERVICE_KEY", &key);
+        if !run.pin_issuer {
+            serving = without_last_flag(&serving, "--receipt-issuer-key");
+        }
+        if !run.ccsd_extra.is_empty() {
+            serving = format!("{} {}\n", serving.trim_end(), run.ccsd_extra);
+        }
+        let log = dir.path().join("ccsd.log");
+        let ccsd = Shell::start(&serving, &path, log.clone());
         wait_for(
             "ran the guide's ccsd",
             60,
             || ccsd.log(),
             || ccsd.log().contains("listening on"),
         );
-        let log = ccsd.log();
-        let created = log
+        let log_text = ccsd.log();
+        let created = log_text
             .lines()
             .find(|l| l.contains("created store"))
-            .unwrap_or_else(|| panic!("no created store line: {log}"));
+            .unwrap_or_else(|| panic!("no created store line: {log_text}"));
         let store_id = created.rsplit(' ').next().unwrap().to_string();
 
         let six = guide_step(6);
-        let (brokers, init_host) = six
+        let (init_brokers, init_host) = six
             .split_once("melt init-host ")
             .expect("step 6 runs init-host");
         let (_, owner) = init_host.split_once("--owner-uid ").expect("an owner");
@@ -1431,16 +1641,17 @@ impl GuideHost {
             "printf '%s\\n' '{password}' | ccsd-ctl --socket \"$sock\" vault import --path /melt/db/app_rw \
              --owner-uid {owner} --tier 1 --provider melt-pg\n"
         );
-        let script = [
+        let mut parts = vec![
             guide_step(2),
             guide_step(3).replace("STORE_ID", &store_id),
             guide_step(4),
-            brokers.to_string(),
-            stand_in,
-            guide_step(7),
-        ]
-        .map(&fill)
-        .concat();
+        ];
+        if run.init_brokers {
+            parts.push(init_brokers.to_string());
+        }
+        parts.push(stand_in);
+        parts.push(guide_step(7));
+        let script: String = parts.into_iter().map(&fill).collect();
         for placeholder in ["__", "STORE_ID", "_UID", "_DIGEST", "/var/lib/ccsd"] {
             assert!(!script.contains(placeholder), "{placeholder}: {script}");
         }
@@ -1451,15 +1662,34 @@ impl GuideHost {
             "a software KEK dir in the store"
         );
         GuideHost {
-            dir,
-            _ccsd: ccsd,
+            path,
+            brokers: if run.init_brokers {
+                &GUIDE_BROKERS
+            } else {
+                &KEPT_BROKERS
+            },
+            store_id,
+            serving,
+            audit_script,
+            ccsd: Some(ccsd),
+            ccsd_logs: vec![log],
+            audit: vec![audit],
             steps,
             _control: control,
+            dir,
         }
     }
 
     fn socket_of(&self, broker: &str) -> PathBuf {
         self.dir.path().join(format!("pg/{broker}/.s.PGSQL.5432"))
+    }
+
+    fn core_socket(&self) -> PathBuf {
+        self.dir.path().join("core.sock")
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.dir.path().join("store/journal.log")
     }
 
     /// Waits until every broker of the guide listens, and returns the time then: every session is bound by it.
@@ -1469,7 +1699,7 @@ impl GuideHost {
             60,
             || self.steps.log(),
             || {
-                GUIDE_BROKERS
+                self.brokers
                     .iter()
                     .all(|(b, _, _)| self.socket_of(b).exists())
             },
@@ -1477,19 +1707,31 @@ impl GuideHost {
         Instant::now()
     }
 
-    /// The job's login through each broker, 90 seconds after `bound_at`.
-    fn logins_90_seconds_after(&self, bound_at: Instant) -> Vec<(&str, Result<String, String>)> {
-        std::thread::sleep(Duration::from_secs(90).saturating_sub(bound_at.elapsed()));
-        assert!(bound_at.elapsed() >= Duration::from_secs(90));
-        GUIDE_BROKERS
+    /// The job's login through each broker, now.
+    fn logins(&self) -> Vec<(&str, Result<String, String>)> {
+        self.brokers
             .iter()
             .map(|(b, role, db)| (*b, login_as(&self.socket_of(b), role, db)))
             .collect()
     }
 
+    /// The job's login through each broker, 90 seconds after `bound_at`.
+    fn logins_90_seconds_after(&self, bound_at: Instant) -> Vec<(&str, Result<String, String>)> {
+        std::thread::sleep(Duration::from_secs(90).saturating_sub(bound_at.elapsed()));
+        assert!(bound_at.elapsed() >= Duration::from_secs(90));
+        self.logins()
+    }
+
+    fn expected_logins(&self) -> Vec<(&str, Result<String, String>)> {
+        self.brokers
+            .iter()
+            .map(|(b, role, _)| (*b, Ok(role.to_string())))
+            .collect()
+    }
+
     /// Every session core journaled a renewal of, with the new expiry of each.
     fn renewed(&self) -> std::collections::BTreeMap<[u8; 16], Vec<u64>> {
-        let (events, _) = replay(&self.dir.path().join("store/journal.log"));
+        let (events, _) = replay(&self.journal());
         let mut out = std::collections::BTreeMap::<[u8; 16], Vec<u64>>::new();
         for e in events {
             if let Event::SessionRenewed { id, expiry, .. } = e {
@@ -1497,6 +1739,175 @@ impl GuideHost {
             }
         }
         out
+    }
+
+    /// Every log of every `ccsd` started, in order.
+    fn ccsd_log(&self) -> String {
+        self.ccsd_logs
+            .iter()
+            .map(|l| std::fs::read_to_string(l).unwrap_or_default())
+            .collect()
+    }
+
+    fn compactions(&self) -> Vec<Compaction> {
+        compactions(&self.ccsd_log())
+    }
+
+    /// The records of the journal now.
+    fn journal_records(&self) -> u64 {
+        replay(&self.journal()).0.len() as u64
+    }
+
+    /// Core never wrote its journal fault marker, and no log names `JournalFault`.
+    fn no_journal_fault(&self) {
+        assert!(
+            !self.dir.path().join("store/journal.fault").exists(),
+            "core faulted its journal: {}",
+            self.ccsd_log()
+        );
+        let logs = format!("{}{}", self.ccsd_log(), self.steps.log());
+        assert!(!logs.contains("JournalFault"), "{logs}");
+    }
+
+    /// Stops `ccsd` as a supervisor would and starts it again as step 1 says for a later start: with `--store-id` in
+    /// place of `--create-store`, with the same seal and audit flags.
+    fn restart_ccsd(&mut self) {
+        self.ccsd.take().expect("ccsd runs").stop();
+        // The socket file a stopped ccsd leaves.
+        let _ = std::fs::remove_file(self.core_socket());
+        let again = self
+            .serving
+            .replace("--create-store", &format!("--store-id {}", self.store_id));
+        assert_ne!(again, self.serving);
+        let log = self
+            .dir
+            .path()
+            .join(format!("ccsd-{}.log", self.ccsd_logs.len() + 1));
+        let ccsd = Shell::start(&again, &self.path, log.clone());
+        wait_for(
+            "restarted the guide's ccsd",
+            60,
+            || ccsd.log(),
+            || ccsd.log().contains("listening on"),
+        );
+        self.ccsd = Some(ccsd);
+        self.ccsd_logs.push(log);
+    }
+
+    /// The pid of the guide's verifier: a process whose command line names `ccsd-audit-verifier` and this host's
+    /// directory.
+    fn verifier_pid(&self) -> Option<i32> {
+        let root = self.dir.path().to_str().unwrap();
+        std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+            // The program itself, not the shell whose script names it.
+            let mut args = cmd.split(|b| *b == 0).map(String::from_utf8_lossy);
+            let program = args.next()?;
+            (program.ends_with("ccsd-audit-verifier") && args.any(|a| a.contains(root)))
+                .then_some(pid)
+        })
+    }
+
+    /// SIGKILL to the verifier.
+    fn kill_verifier(&self) {
+        let pid = self.verifier_pid().expect("the verifier runs");
+        // SAFETY: a process this test started, found by its command line under this test's directory.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_for("the verifier ended", 30, String::new, || !running(pid));
+    }
+
+    /// Starts the verifier again with the lines of step 1's audit block: all but the sink's. The key line skips a
+    /// seed that exists.
+    fn start_verifier(&mut self) {
+        let script: String = self
+            .audit_script
+            .lines()
+            .filter(|l| !l.starts_with("ccsd-audit-sink "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let log = self
+            .dir
+            .path()
+            .join(format!("audit-{}.log", self.audit.len() + 1));
+        let shell = Shell::start(&script, &self.path, log);
+        let socket = self.dir.path().join("audit/verifier.sock");
+        wait_for(
+            "restarted the guide's verifier",
+            60,
+            || shell.log(),
+            || UnixStream::connect(&socket).is_ok(),
+        );
+        self.audit.push(shell);
+    }
+
+    /// The audit epochs core reports on its socket, asked as the verifier's UID.
+    fn audit_epochs(&self) -> Vec<AuditEpochWire> {
+        let mut s = UnixStream::connect(self.core_socket()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write_frame(
+            &mut s,
+            &Frame {
+                request_id: [7; 16],
+                message: Message::AuditEpochsRequest,
+            },
+        )
+        .unwrap();
+        match read_frame(&mut s).unwrap().message {
+            Message::AuditEpochs { epochs } => epochs,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    /// Every audit record core signed, in every epoch, is in the sink, and the sink's copy verifies as one chain:
+    /// a fresh verifier told core's epochs signs a receipt for the head of each, which it does only after it read
+    /// every record of that epoch and of each earlier one back from the sink (ADR 0032). Returns the records.
+    fn sink_holds_every_record(&self, epochs: usize) -> Vec<AuditRecord> {
+        let sink_dir = self.dir.path().join("audit/sink");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let list = loop {
+            let list = self.audit_epochs();
+            assert_eq!(list.len(), epochs, "{list:?}");
+            let cur = list.last().unwrap();
+            let mut v = Verifier::new(
+                Box::new(LocalSink::open(&sink_dir).unwrap()),
+                cur.audit_key,
+                cur.prev_head,
+                ReceiptIssuer::from_seed(&[1; 32], [1; 16]).unwrap(),
+            );
+            v.set_epochs(list.iter().map(info)).unwrap();
+            let refused: Vec<String> = list
+                .iter()
+                .filter_map(|e| {
+                    let (s, i) = info(e);
+                    v.request_receipt(s, i.records, i.head_hash, now())
+                        .err()
+                        .map(|r| format!("epoch {}: {r:?}", e.epoch))
+                })
+                .collect();
+            if refused.is_empty() {
+                break list;
+            }
+            assert!(Instant::now() < deadline, "{refused:?}");
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        // One chain across the restarts: each epoch begins at the head of the one before.
+        for w in list.windows(2) {
+            assert_eq!(w[1].prev_head, w[0].head_hash, "{list:?}");
+        }
+        let sink = LocalSink::open(&sink_dir).unwrap();
+        let mut records = Vec::new();
+        for e in &list {
+            let (stream, i) = info(e);
+            assert!(sink.span(stream).unwrap().contiguous >= i.records, "{e:?}");
+            for seq in 1..=i.records {
+                let object = sink.read(stream, seq).unwrap();
+                let rec = AuditRecord::decode(&object[..object.len() - 64]).unwrap();
+                assert_eq!(rec.sequence, seq);
+                records.push(rec);
+            }
+        }
+        records
     }
 }
 
@@ -1512,11 +1923,7 @@ fn following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind(
     let bound_at = host.every_broker_listens();
 
     let logins = host.logins_90_seconds_after(bound_at);
-    let expected: Vec<(&str, Result<String, String>)> = GUIDE_BROKERS
-        .iter()
-        .map(|(b, role, _)| (*b, Ok(role.to_string())))
-        .collect();
-    assert_eq!(logins, expected, "{}", host.steps.log());
+    assert_eq!(logins, host.expected_logins(), "{}", host.steps.log());
 
     let renewed = host.renewed();
     assert_eq!(renewed.len(), GUIDE_BROKERS.len(), "{renewed:?}");
@@ -1558,6 +1965,199 @@ fn defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refus
         assert!(refused.contains("(refusal 14)"), "{broker}: {refused}");
     }
     assert!(host.renewed().is_empty(), "{:?}", host.renewed());
+}
+
+// ---- the guide's audit steps: core compacts its journal on a deployed host -----
+
+/// The journal bound of the guide's compaction tests (ccsd-core feature `test-journal-bounds`): 48 records, with room
+/// in bytes. The three kept sessions of steps 4 and 7 renew every 20 seconds, so they pass half of it about once a
+/// minute, as they pass half of 64 MiB in days.
+const SMALL_RECORDS: u64 = 48;
+const SMALL_BYTES: u64 = 4 << 20;
+
+fn small_bound() -> String {
+    format!("--test-journal-bounds {SMALL_BYTES}:{SMALL_RECORDS}")
+}
+
+impl GuideHost {
+    /// Waits until core has compacted its journal `n` times in all. Each compaction began past half the bound and
+    /// left the journal under half of it, and right after each one every broker's login succeeds. Core never faults
+    /// its journal meanwhile.
+    fn compacts_until(&self, n: usize, checked: &mut usize) {
+        let threshold = SMALL_RECORDS / 2;
+        let deadline = Instant::now() + Duration::from_secs(180 * n as u64);
+        loop {
+            let seen = self.compactions();
+            for c in &seen[*checked..] {
+                assert!(c.records_before >= threshold, "{c:?}");
+                assert!(
+                    c.records_after < threshold && c.bytes_after < SMALL_BYTES / 2,
+                    "a compaction left the journal over half its bound: {c:?}\n{}",
+                    self.ccsd_log()
+                );
+                assert_eq!(self.logins(), self.expected_logins(), "{c:?}");
+            }
+            *checked = seen.len();
+            self.no_journal_fault();
+            if *checked >= n {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{checked} of {n} compactions: {}",
+                self.ccsd_log()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Criteria 2, 3 and 4 on the commands themselves: following the guide's audit steps as written, with real `ccsd`,
+/// `ccsd-audit-shipper`, `ccsd-audit-sink`, `ccsd-audit-verifier` and `ccsd-ctl session keep` on one host and one
+/// UID, the three kept sessions of steps 4 and 7 drive the journal past half its bound again and again. After each
+/// compaction the journal is under half the bound and every login succeeds. The journal core restarts on holds the
+/// folded renewals. Afterwards every audit record core signed, in both epochs, is in the sink and verifies as one
+/// chain, and every renewal core decided was allowed.
+#[test]
+fn following_the_guides_audit_steps_the_journal_compacts_each_time_it_passes_half_its_bound() {
+    let extra = small_bound();
+    let mut host = GuideHost::start(GuideRun {
+        init_brokers: false,
+        ccsd_extra: &extra,
+        ..GuideRun::ALL
+    });
+    host.every_broker_listens();
+    let mut checked = 0;
+    host.compacts_until(2, &mut checked);
+    // The real daemon restarts on a compacted journal that holds folded renewals.
+    let (events, _) = replay(&host.journal());
+    let folded = events
+        .iter()
+        .filter(|e| matches!(e, Event::SessionRenewalsFolded { .. }))
+        .count();
+    assert!(folded >= 1, "{events:?}");
+    host.restart_ccsd();
+    host.compacts_until(checked.max(2) + 1, &mut checked);
+    host.compacts_until(3, &mut checked);
+    let log = host.ccsd_log();
+    let after_restart =
+        compactions(&std::fs::read_to_string(host.ccsd_logs.last().unwrap()).unwrap());
+    assert!(!after_restart.is_empty(), "{log}");
+
+    let records = host.sink_holds_every_record(2);
+    let renewals: Vec<u16> = records
+        .iter()
+        .filter(|r| r.action == AuditAction::SessionRenew as u8)
+        .map(|r| r.outcome)
+        .collect();
+    // Each of the three kept sessions was renewed: the records the fold removed from the journal are in the sink.
+    let allowed = renewals.iter().filter(|o| **o == OUTCOME_ALLOWED).count();
+    assert!(allowed >= 3, "{renewals:?}");
+    assert!(
+        renewals
+            .iter()
+            .all(|o| *o == OUTCOME_ALLOWED || *o == RENEW_TOO_EARLY),
+        "{renewals:?}"
+    );
+    assert!(records
+        .iter()
+        .any(|r| r.action == AuditAction::JournalCompacted as u8));
+    host.no_journal_fault();
+}
+
+/// Defeat run of the receipts: the same steps with `--receipt-issuer-key` taken out of step 1's `ccsd`, so core runs
+/// on the development trust. The journal passes half its bound and stays past it: core never compacts.
+#[test]
+fn defeat_run_following_the_guide_without_the_pinned_issuer_key_the_journal_never_compacts() {
+    let extra = small_bound();
+    let host = GuideHost::start(GuideRun {
+        init_brokers: false,
+        pin_issuer: false,
+        ccsd_extra: &extra,
+        ..GuideRun::ALL
+    });
+    host.every_broker_listens();
+    let threshold = SMALL_RECORDS / 2;
+    wait_for(
+        "the journal passed half its bound",
+        300,
+        || host.ccsd_log(),
+        || host.journal_records() >= threshold,
+    );
+    std::thread::sleep(Duration::from_secs(30));
+    assert!(host.journal_records() >= threshold);
+    assert_eq!(host.compactions().len(), 0, "{}", host.ccsd_log());
+}
+
+/// Defeat run of the fold: the same steps with the test-only `--test-no-renewal-fold`. Core compacts, but every
+/// renewal of the kept sessions stays, so a compaction leaves the journal over half its bound.
+#[test]
+fn defeat_run_with_the_renewal_fold_turned_off_a_compaction_leaves_the_journal_over_half_its_bound()
+{
+    let extra = format!("{} --test-no-renewal-fold", small_bound());
+    let host = GuideHost::start(GuideRun {
+        init_brokers: false,
+        ccsd_extra: &extra,
+        ..GuideRun::ALL
+    });
+    host.every_broker_listens();
+    let threshold = SMALL_RECORDS / 2;
+    wait_for(
+        "a compaction left the journal over half its bound",
+        600,
+        || host.ccsd_log(),
+        || {
+            host.compactions()
+                .iter()
+                .any(|c| c.records_after >= threshold)
+        },
+    );
+}
+
+/// Criterion 5: in the guide's layout, a killed verifier makes core refuse a new grant with code 22 once 60 seconds
+/// pass with no receipt, and the verifier started again with the guide's lines lifts it. No audit record is lost:
+/// the sink holds every one and it verifies.
+#[test]
+fn following_the_guide_a_killed_verifier_stops_new_grants_after_60_seconds_and_its_restart_lifts_that(
+) {
+    let mut host = GuideHost::start(GuideRun {
+        init_brokers: false,
+        ..GuideRun::ALL
+    });
+    host.every_broker_listens();
+    wait_for(
+        "every login succeeds",
+        60,
+        || host.steps.log(),
+        || host.logins() == host.expected_logins(),
+    );
+    host.kill_verifier();
+    let killed = Instant::now();
+    // Inside the deadline a new grant still succeeds.
+    assert_eq!(host.logins(), host.expected_logins());
+    let (health, role, db) = KEPT_BROKERS[0];
+    let refused =
+        |r: &Result<String, String>| r.as_ref().is_err_and(|e| e.contains("(refusal 22)"));
+    wait_for(
+        "core refused a login with code 22",
+        150,
+        || host.ccsd_log(),
+        || refused(&login_as(&host.socket_of(health), role, db)),
+    );
+    assert!(
+        killed.elapsed() >= Duration::from_secs(55),
+        "refused after {:?}",
+        killed.elapsed()
+    );
+    host.start_verifier();
+    wait_for(
+        "every login succeeds again",
+        120,
+        || host.steps.log(),
+        || host.logins() == host.expected_logins(),
+    );
+    host.sink_holds_every_record(1);
+    host.no_journal_fault();
 }
 
 // ---- the guide's move of a software-sealed host to the remote seal ------------

@@ -25,13 +25,17 @@
 //! `SecretReleased`, `VaultBackedUp`, `CleanShutdown`), the `Started` events
 //! (replaced by [`Event::Compacted`], which keeps each epoch's key, count and
 //! head), and the bind and renewal records of sessions already closed. The
+//! renewals of a session still open are folded into one
+//! [`Event::SessionRenewalsFolded`] at the place of the newest one, which
+//! replays to the same expiry and the same time of the last extension, so a
+//! session kept for days costs one record, not one each 20 seconds. The
 //! state the removed audit records fed (the newest hash, the fence step
 //! records, the signing refusal summaries) is carried by
 //! [`Event::Compacted`], so a restart, the audit verifier and the epochs
 //! answer see the same chain. The records after the cut stay as they are, so
 //! the shipper still reads them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -86,6 +90,46 @@ fn is_fence_action(action: u8) -> bool {
     .any(|a| action == *a as u8)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the calling thread's compactions keep every renewal.
+    pub(crate) static TEST_NO_FOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "test-journal-bounds")]
+static PROCESS_NO_FOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only: every compaction of this process keeps every renewal, the
+/// defeat run of the renewal fold (`ccsd --test-no-renewal-fold`).
+#[cfg(feature = "test-journal-bounds")]
+pub fn set_test_no_renewal_fold() {
+    PROCESS_NO_FOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a compaction folds the renewals of an open session. Always, but
+/// for the defeat runs.
+fn fold_renewals() -> bool {
+    #[cfg(test)]
+    if TEST_NO_FOLD.with(|f| f.get()) {
+        return false;
+    }
+    #[cfg(feature = "test-journal-bounds")]
+    if PROCESS_NO_FOLD.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    true
+}
+
+/// The renewals of one open session in the prefix a compaction rewrites.
+struct Renewals {
+    /// How many records: renewals and earlier folds.
+    count: usize,
+    /// Where the newest one is in the prefix.
+    last: usize,
+    expiry: u64,
+    time: u64,
+}
+
 /// The records of the compacted journal, from the records of the journal.
 pub fn plan(items: Vec<Item>, cut: Cut) -> Result<Vec<Item>, JournalError> {
     let end = match cut {
@@ -115,7 +159,8 @@ pub fn plan(items: Vec<Item>, cut: Cut) -> Result<Vec<Item>, JournalError> {
     let mut summaries: Vec<(u32, u64, u64)> = Vec::new();
     let mut time = 0u64;
     let mut closed: HashSet<[u8; 16]> = HashSet::new();
-    for (event, audit) in prefix {
+    let mut renewals: HashMap<[u8; 16], Renewals> = HashMap::new();
+    for (i, (event, audit)) in prefix.iter().enumerate() {
         time = time.max(event.time());
         match event {
             Event::Compacted {
@@ -145,6 +190,16 @@ pub fn plan(items: Vec<Item>, cut: Cut) -> Result<Vec<Item>, JournalError> {
             Event::SessionClosed { id, .. } => {
                 closed.insert(*id);
             }
+            Event::SessionRenewed { id, expiry, time }
+            | Event::SessionRenewalsFolded { id, expiry, time } => {
+                let r = renewals.entry(*id).or_insert(Renewals {
+                    count: 0,
+                    last: i,
+                    expiry: *expiry,
+                    time: *time,
+                });
+                (r.count, r.last, r.expiry, r.time) = (r.count + 1, i, *expiry, *time);
+            }
             _ => {}
         }
         if let Some(a) = audit {
@@ -173,7 +228,8 @@ pub fn plan(items: Vec<Item>, cut: Cut) -> Result<Vec<Item>, JournalError> {
         .max(1);
     let part =
         |n: usize, len: usize| (n * COMPACTED_CHUNK).min(len)..((n + 1) * COMPACTED_CHUNK).min(len);
-    for (event, _) in prefix {
+    let fold = fold_renewals();
+    for (i, (event, _)) in prefix.iter().enumerate() {
         match event {
             Event::Bootstrap { .. } => {
                 out.push((event.clone(), None));
@@ -197,8 +253,25 @@ pub fn plan(items: Vec<Item>, cut: Cut) -> Result<Vec<Item>, JournalError> {
             | Event::SecretReleased { .. }
             | Event::VaultBackedUp { .. }
             | Event::CleanShutdown { .. } => {}
-            Event::SessionBound { id, .. } | Event::SessionRenewed { id, .. }
+            Event::SessionBound { id, .. }
+            | Event::SessionRenewed { id, .. }
+            | Event::SessionRenewalsFolded { id, .. }
                 if closed.contains(id) => {}
+            Event::SessionRenewed { id, .. } | Event::SessionRenewalsFolded { id, .. }
+                if fold && renewals[id].count > 1 =>
+            {
+                let r = &renewals[id];
+                if r.last == i {
+                    out.push((
+                        Event::SessionRenewalsFolded {
+                            id: *id,
+                            expiry: r.expiry,
+                            time: r.time,
+                        },
+                        None,
+                    ));
+                }
+            }
             _ => out.push((event.clone(), None)),
         }
     }
