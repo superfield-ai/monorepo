@@ -2334,12 +2334,30 @@ impl Runtime {
 
     /// Step 5: bind the session to the observed incarnation. Single use.
     pub fn bind_session(&self, uid: u32, id: [u8; 16], ev: Evidence) -> Result<(), Refusal> {
+        self.bind_prepared(uid, id, ev, false)
+    }
+
+    /// [`Runtime::bind_session`]. With `core_observed`, core itself is the
+    /// observer (an administrator's bind, `operator_ops.rs`), so the evidence
+    /// is observed at the time of this check, under the lock: core's own
+    /// observation is never stale by the time the prepare record and the state
+    /// lock took on a loaded host.
+    pub(crate) fn bind_prepared(
+        &self,
+        uid: u32,
+        id: [u8; 16],
+        mut ev: Evidence,
+        core_observed: bool,
+    ) -> Result<(), Refusal> {
         let g = self.lock_state()?;
         self.deferred(g, |g| {
             if let Err(r) = g.audit_gate() {
                 return g.refuse(uid, AuditAction::SessionBind, id, r);
             }
             let now = g.check_session(uid, &id, AuditAction::SessionBind)?;
+            if core_observed {
+                ev.observed_at = now;
+            }
             let s = &g.sessions[&id];
             let fail = if s.status != Status::Prepared {
                 Some(Refusal::Replay)

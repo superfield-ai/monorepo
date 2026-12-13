@@ -1490,9 +1490,11 @@ struct Compaction {
     records_after: u64,
 }
 
-/// The compactions `log` names, in order.
+/// The compactions `log` names, in order. Only whole lines count: core may be writing the log as it is read, and a
+/// line cut short has no numbers to parse yet.
 fn compactions(log: &str) -> Vec<Compaction> {
-    log.lines()
+    log.split_inclusive('\n')
+        .filter_map(|l| l.strip_suffix('\n'))
         .filter_map(|l| l.strip_prefix("ccsd: compacted the journal from "))
         .map(|rest| {
             let w: Vec<&str> = rest.split_whitespace().collect();

@@ -162,6 +162,49 @@ fn code(r: &Refusal) -> u16 {
     refusal_code(r)
 }
 
+// ---- the administrator's bind on a loaded host -----------------------------------------------------------------
+
+/// Core is the observer of an administrator's bind, so a slow prepare never makes that bind stale. The clock here
+/// moves 3 seconds at each read, as a loaded host's prepare record and state lock can: the time core took before the
+/// prepare is more than `LIVENESS_MAX_AGE_SECS` old at the bind check, and core refused its own bind as
+/// `StaleLiveness` (seen as refusal 17 from `ccsd-ctl session keep` in the batch gate of 13 December 2026). A stale
+/// observation from any other caller is still refused.
+#[test]
+fn an_administrators_bind_is_never_stale_on_a_slow_host_and_a_callers_stale_evidence_still_is() {
+    let e = env();
+    let step = Arc::new(AtomicU64::new(0));
+    let mut cfg = e.cfg();
+    let (time, s) = (Arc::clone(&e.time), Arc::clone(&step));
+    cfg.clock = Arc::new(move || {
+        let d = s.load(Ordering::SeqCst);
+        time.fetch_add(d, Ordering::SeqCst) + d
+    });
+    let rt = e.fresh(cfg);
+    step.store(3, Ordering::SeqCst);
+    let id = rt
+        .operator_bind_session(ADMIN, WORK_A, ids(1), req_for(WORK_A, "/app/key"))
+        .unwrap();
+    step.store(0, Ordering::SeqCst);
+    rt.authorize_use(WORK_A, id, live(&e, 1)).unwrap();
+    // The control: a caller's own evidence, 6 seconds old at the bind, is still stale.
+    let prepared = rt
+        .prepare_session(WORK_A, ids(2), req_for(WORK_A, "/app/key"))
+        .unwrap();
+    let old = e.now();
+    e.advance(LIVENESS_MAX_AGE_SECS + 1);
+    let ev = Evidence {
+        incarnation_id: ids(2).incarnation_id,
+        nonce: ids(2).nonce,
+        service_id: ids(2).service_id,
+        digest: ids(2).digest,
+        observed_at: old,
+    };
+    assert_eq!(
+        rt.bind_session(WORK_A, prepared, ev),
+        Err(Refusal::StaleLiveness)
+    );
+}
+
 // ---- session renewal for another UID --------------------------------------------------------------------------
 
 #[test]
