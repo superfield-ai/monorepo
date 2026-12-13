@@ -2,7 +2,7 @@
 # Publish the Melt consumer CI image of one melt release tag and record its digest (`consumer-melt-ci-image`,
 # docs/design/consumer-ci.md). The owner runs this. It is outward-facing: it pushes to a registry.
 #
-#   melt/ci/publish-consumer-image.sh <melt/vYYYY.MM.DD>
+#   melt/ci/publish-consumer-image.sh <melt/vX.Y.Z, or a legacy date tag melt/v2026.11.0{3,5,6}>
 #
 # 1. Builds the image with build-consumer-image.sh (a real tag only, never --at).
 # 2. Runs consumer-image-test.sh on it (tools, offline, and the git-cache defeat run) and stops on any failure.
@@ -15,8 +15,18 @@
 # holds the monorepo's history, closed products included (docs/decisions.md, 2026-11-04 consumer CI image entry).
 set -euo pipefail
 
-tag=${1:?usage: publish-consumer-image.sh <melt/vYYYY.MM.DD>}
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=release-tag-form.sh
+. "$here/release-tag-form.sh"
+tag=${1:-}
+if [ -z "$tag" ] || [ $# -ne 1 ]; then
+  echo "usage: publish-consumer-image.sh $MELT_TAG_USAGE" >&2
+  exit 2
+fi
+if ! melt_release_tag_ok "$tag"; then
+  echo "publish-consumer-image: '$tag' is not a melt release tag $MELT_TAG_USAGE" >&2
+  exit 2
+fi
 repo=$(git -C "$here" rev-parse --show-toplevel)
 doc="$repo/melt/docs/design/consumer-ci.md"
 registry=${MELT_CI_REGISTRY:-ghcr.io/superfield-ai/melt-ci}
