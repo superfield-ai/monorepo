@@ -254,11 +254,13 @@ fn a_socket_directory_another_real_account_owns_is_refused() {
     let socket = foreign.join("fastenv.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::os::unix::fs::chown(&foreign, Some(a.broker), gid_of(a.broker)).unwrap();
+    // Both accounts serve a workload: an entry that serves none is refused first, by name.
     let file = spec(
         &dir,
         a,
         (socket.to_str().unwrap(), &sb),
-        &probe("services", "wa", a.wa, "sleep", ""),
+        &(probe("services", "wa", a.wa, "sleep", "")
+            + &probe("services", "wb", a.wb, "sleep", "").replace("services:\n", "")),
     );
     let (code, out) = melt(&[], &file, &[]);
     assert_eq!(code, 2, "{out}");
@@ -430,7 +432,8 @@ fn defeat_run_a_client_in_the_administrators_process_is_refused_by_the_accounts_
         &dir,
         a,
         (&sa, &sb),
-        &probe("services", "wb", a.wb, "sleep", ""),
+        &(probe("services", "wa", a.wa, "sleep", "")
+            + &probe("services", "wb", a.wb, "sleep", "").replace("services:\n", "")),
     );
     let (code, out) = melt(&[], &file, &[("MELT_DEFEAT_ACCOUNT_CLIENT_IN_ADMIN", "1")]);
     assert_ne!(code, 0, "{out}");
