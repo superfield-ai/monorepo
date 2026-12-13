@@ -23,6 +23,15 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 **All hosts must upgrade together.** Every host that writes a plan installs this
 release before any of them runs `adopt-merged` on a feature with open criteria.
 
+- `batch-compose`, `show-batch`, `batch-record`, `check-merge-ready --batch`
+  and `merge-feature --batch --no-push` land a batch of features whole. The
+  batch is composed into one tip, one hand-run `gate-packages` line is bound to
+  that tip, and trunk moves once, by compare-and-swap, to the tested commit.
+  Every member is marked merged in the same save. `queue-reconcile` finishes a
+  batch that crashed after trunk moved. `queue-add` refuses a batch member.
+  `merge-feature --batch` without `--no-push` refuses `batch-push-not-built`.
+  Batch records live in `local.json`; forgectl 0.23.0 and older keep them and
+  do not read them.
 - `adopt-merged` on a feature with an open checklist item records the merge and
   leaves the feature `merged-pending-criteria`. Ticking the last item completes
   it, dated by that tick.

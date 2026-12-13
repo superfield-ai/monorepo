@@ -127,6 +127,10 @@ Builds under `<repo-root>/target/` are excluded at every position, deliberately,
 
 This plugin builds nothing and knows nothing about how the binary it finds was produced. Which build a repo should be running, and when it gets replaced, is that repo's business.
 
+## Landing a batch
+
+Several finished features can be gated once and land together. `forgectl batch-compose <name> --feature <a> --feature <b>` merges them in order onto trunk and points `integration/<name>` at the tip. Run the gate on that tip, then `forgectl batch-record <name> --evidence <file>`. `forgectl check-merge-ready <name> --batch` names every reason it cannot land, and `forgectl merge-feature <name> --batch --no-push` lands the whole batch in one compare-and-swap, or nothing. A fix for a clash between two members goes on a member branch, never on `integration/<name>`; compose again and run the gate again.
+
 ## Replanning is not gated
 
 The `replan` skill covers the commands that re-wire the DAG — dependency edges, parallelism, `bump`/`bump-now`, taking work back out of a group, reopening work someone dropped. forgectl gates none of them: its old `spec`/`plan`/`replan` capability families were removed on 4 November 2026, because any caller could grant them to itself. Every plan edit runs for any caller, and the plan's git history is the record of who changed what. The full statement is under *Capabilities* in the root `architecture.md`.

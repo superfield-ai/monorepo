@@ -19,6 +19,8 @@ mod auto_loop;
 mod backup;
 #[path = "backup_command.rs"]
 mod backup_command;
+#[path = "batch_merge.rs"]
+mod batch_merge;
 #[path = "binary_version_stamp.rs"]
 mod binary_version_stamp;
 #[path = "bootstrap_ci.rs"]

@@ -367,12 +367,20 @@ impl Database {
     /// and lose the audit change, which no rerun repairs
     /// (`adopt-merged-skips-flake-audit-merge-hook`).
     pub fn save_feature_with_flake_audits(&self, feature: &str) {
+        self.save_features_with_flake_audits(&[feature.to_string()]);
+    }
+
+    /// [`save_feature_with_flake_audits`](Self::save_feature_with_flake_audits)
+    /// for several features bound as one set: a batch lands in one save or not at all.
+    pub fn save_features_with_flake_audits(&self, features: &[String]) {
         let mut set: std::collections::BTreeSet<(String, String)> = self
             .flake_audits
             .keys()
             .map(|id| ("flake-audits".to_string(), id.clone()))
             .collect();
-        set.insert(("features".to_string(), feature.to_string()));
+        for feature in features {
+            set.insert(("features".to_string(), feature.clone()));
+        }
         self.store.borrow_mut().bound.push(set);
     }
 

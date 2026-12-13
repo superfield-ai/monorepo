@@ -317,6 +317,8 @@ pub struct LocalState {
     pub merge_queue: Vec<crate::types::QueueEntry>,
     #[serde(default)]
     pub composition_conflicts: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub batches: BTreeMap<String, crate::batches::BatchRecord>,
 }
 
 impl LocalState {
@@ -350,6 +352,11 @@ impl LocalState {
                 .iter()
                 .map(|(id, paths)| (id.clone(), paths.clone()))
                 .collect(),
+            batches: db
+                .batches
+                .iter()
+                .map(|(name, batch)| (name.clone(), batch.clone()))
+                .collect(),
         }
     }
 
@@ -366,6 +373,7 @@ impl LocalState {
         db.remediation_attempts = self.remediation_attempts.into_iter().collect();
         db.merge_queue = self.merge_queue;
         db.composition_conflicts = self.composition_conflicts.into_iter().collect();
+        db.batches = self.batches.into_iter().collect();
     }
 }
 
@@ -971,7 +979,9 @@ pub(super) fn derived_rule(field: &str) -> Rule {
 /// make `is_spinning` under-count exactly when two agents are churning.
 fn local_rule(field: &str) -> Rule {
     match field {
-        "flows" | "flow_executions" | "vendors" | "remediation_attempts" => Rule::Entries,
+        "flows" | "flow_executions" | "vendors" | "remediation_attempts" | "batches" => {
+            Rule::Entries
+        }
         "select_history" => Rule::Log,
         "merge_queue" | "composition_conflicts" => Rule::Whole,
         _ => Rule::Whole,

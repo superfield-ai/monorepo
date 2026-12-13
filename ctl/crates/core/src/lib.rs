@@ -33,6 +33,8 @@ mod config_layers;
 mod config_sections;
 mod dag;
 mod db;
+mod db_batch;
+pub use db_batch::CI_REASONS as BATCH_MEMBER_CI_REASONS;
 mod db_queue;
 // Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod evidence;

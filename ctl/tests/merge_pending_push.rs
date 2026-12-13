@@ -24,6 +24,7 @@ fn merge(db: &mut Database, repo: &Path) -> CommandOutcome {
             Commands::MergeFeature {
                 id: "a".to_string(),
                 no_push: false,
+                batch: false,
             },
             None,
             0,
