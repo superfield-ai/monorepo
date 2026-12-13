@@ -1421,10 +1421,11 @@ const KEPT_BROKERS: [(&str, &str, &str); 3] =
     [GUIDE_BROKERS[0], GUIDE_BROKERS[5], GUIDE_BROKERS[6]];
 
 /// The audit crate's programs as an operator installs them: its shipped build, with no test feature. Built once
-/// for each test binary into a target directory of its own, `<target>/default-ccsd`, which the default `ccsd` of
-/// `software_seal_retired_process.rs` shares, since both build `ccsd-core` with its default features. Built into the
-/// shared one it would replace the test-feature programs that the audit crate's own tests start. The directory that
-/// holds them.
+/// for each test binary into a target directory of its own, `<target>/session-keep-audit`. Built into the shared one
+/// it would replace the test-feature programs that the audit crate's own tests start. The guide's `PATH` lists this
+/// directory before the test-feature `ccsd`, so it must hold no core program: `<target>/default-ccsd`, where
+/// `software_seal_retired_process.rs` builds a featureless `ccsd`, would put that one first once it has run, and the
+/// guide's `ccsd --test-journal-bounds` would be refused. The directory that holds them.
 fn audit_bins() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -1451,7 +1452,7 @@ fn audit_bins() -> &'static Path {
         }
         let out = cmd
             .args(["--message-format=json", "--target-dir"])
-            .arg(target.join("default-ccsd"))
+            .arg(target.join("session-keep-audit"))
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stderr(Stdio::inherit())
             .output()
@@ -1464,7 +1465,22 @@ fn audit_bins() -> &'static Path {
             .filter_map(|rest| rest.split('"').next())
             .find(|p| p.ends_with("/ccsd-audit-shipper"))
             .expect("cargo reported no ccsd-audit-shipper");
-        Path::new(shipper).parent().unwrap().to_path_buf()
+        let dir = Path::new(shipper).parent().unwrap().to_path_buf();
+        // A core program here would shadow the test-feature one the guide's `PATH` lists after this directory.
+        for core in [
+            "ccsd",
+            "ccsd-ctl",
+            "ccsd-pg-broker",
+            "ccsd-seal-service",
+            "ccsd-proxy",
+        ] {
+            assert!(
+                !dir.join(core).exists(),
+                "{core} is in the audit programs' directory {}, ahead of the test-feature build",
+                dir.display()
+            );
+        }
+        dir
     })
 }
 

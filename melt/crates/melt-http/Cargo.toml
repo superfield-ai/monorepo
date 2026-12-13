@@ -44,6 +44,9 @@ socket2 = "0.6"
 tokio-io-timeout = "1.2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The connector trait the outside egress connector implements under hyper-rustls (src/egress.rs). Trait only, the
+# version hyper-util and hyper-rustls already link; no tower middleware (melt/docs/decisions.md, 2026-12-12).
+tower-service = "0.3"
 uuid = { version = "1.26.1", features = ["v4"] }
 # The Mozilla root set for the opt-in `ClientBuilder::trust_public_roots` (melt/docs/decisions.md, 2026-11-13, the
 # amendment of 2026-10-09). Taken directly, not through hyper-rustls's `webpki-roots` feature, which stays off.
@@ -62,6 +65,12 @@ p256 = { version = "0.14.0", features = ["ecdsa"] }
 # The HTTP/2 client of the 25 KiB each second test in src/server.rs, which chooses when it grants room.
 h2 = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs", "test-util"] }
+# tests/outside_egress.rs: the client through fastenv's real relay outside class, with the relay agent forked as its
+# own process, as melt-quic's tests/relay_datagram.rs does. Melt may link fastenv (scripts/product-deps.toml). rcgen
+# makes the test authority and the leaves for the `.test` hosts, at the version and features fastenv's tests pin.
+fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+libc = "0.2"
 
 # These tests drive the bearer or session middleware, so they need `auth`.
 [[test]]
@@ -95,4 +104,9 @@ required-features = ["auth"]
 # The client-credentials provider against a local fake token endpoint and a real melt-cred lease socket.
 [[test]]
 name = "oauth"
+required-features = ["oauth"]
+
+# The outside egress map's `oauth::ClientCredentials` case through the relay; every other case is tests/outside_egress.rs.
+[[test]]
+name = "outside_egress_oauth"
 required-features = ["oauth"]

@@ -9,6 +9,10 @@
 //! A client trusts one or the other, never both. There are no operating system roots and no
 //! switch that turns verification off. A client built without trust refuses `https` URLs before
 //! it connects, so a missing authority is a clear error, not a handshake failure.
+//!
+//! A client with an outside egress map (`ClientBuilder::outside_egress`, or `MELT_OUTSIDE_EGRESS` in the
+//! environment) connects a declared outside host through its loopback relay port and refuses any other non-loopback
+//! host before it resolves or connects (see `crate::egress`).
 
 use std::fmt;
 use std::sync::Arc;
@@ -22,6 +26,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use tokio::time::Instant;
 
+use crate::egress::{Egress, EgressConnector, OutsideEgress, Refusal, OUTSIDE_EGRESS_VAR};
 use crate::middleware::new_span_id;
 use crate::{empty, full, header, Body, Bytes, Ctx, Incoming, Method, TraceContext};
 
@@ -39,6 +44,11 @@ pub enum ClientError {
     Transport(String),
     /// The response body was larger than the caller allowed.
     TooLarge,
+    /// The client has an outside egress map and this non-loopback `host:port` is not in it. Nothing was resolved
+    /// or connected. It names the host and port only, never the URL's path or query.
+    EgressNotDeclared { host: String, port: u16 },
+    /// `MELT_OUTSIDE_EGRESS` does not parse, so this client sends nothing. It names the variable and the entry.
+    Egress(String),
 }
 
 impl fmt::Display for ClientError {
@@ -50,6 +60,11 @@ impl fmt::Display for ClientError {
             ClientError::Timeout => write!(f, "request timed out"),
             ClientError::Transport(m) => write!(f, "transport error: {m}"),
             ClientError::TooLarge => write!(f, "response body too large"),
+            ClientError::EgressNotDeclared { host, port } => write!(
+                f,
+                "{host}:{port} is not a declared outside egress host ({OUTSIDE_EGRESS_VAR}), so nothing was sent"
+            ),
+            ClientError::Egress(m) => write!(f, "outside egress refused: {m}"),
         }
     }
 }
@@ -84,6 +99,7 @@ pub struct ClientBuilder {
     timeout: Duration,
     connect_timeout: Duration,
     bearer: Option<String>,
+    egress: Option<OutsideEgress>,
 }
 
 impl ClientBuilder {
@@ -140,6 +156,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Connect each declared outside `host:port` through its relay listen port on `127.0.0.1`, keep the TLS name
+    /// and the `Host` header the real host's, send a loopback host as before, and refuse any other host with
+    /// `ClientError::EgressNotDeclared` before any DNS lookup or connect. Without this call, `build` reads
+    /// `MELT_OUTSIDE_EGRESS` from the environment (melt/docs/design/http.md, "Client").
+    pub fn outside_egress(mut self, map: OutsideEgress) -> ClientBuilder {
+        self.egress = Some(map);
+        self
+    }
+
+    /// Build the client. With no `outside_egress` call it takes `MELT_OUTSIDE_EGRESS` from the environment; unset,
+    /// the client connects to each URL's own host. A variable that does not parse makes every `send` fail with
+    /// `ClientError::Egress`, never a fallback to a direct connect.
     pub fn build(self) -> Client {
         let trusted = !matches!(self.trust, Trust::None);
         let roots = match self.trust {
@@ -156,11 +184,18 @@ impl ClientBuilder {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(self.connect_timeout));
+        let egress: Egress = match self.egress {
+            Some(map) => Some(Arc::new(Ok(map))),
+            None => OutsideEgress::from_env().transpose().map(Arc::new),
+        };
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_or_http()
             .enable_all_versions()
-            .wrap_connector(http);
+            .wrap_connector(EgressConnector {
+                inner: http,
+                egress,
+            });
         let inner =
             hyper_util::client::legacy::Client::builder(TokioExecutor::new()).build(connector);
         Client {
@@ -175,7 +210,7 @@ impl ClientBuilder {
 /// A pooled HTTP/1.1 and HTTP/2 client. Cloning it shares the pool.
 #[derive(Clone)]
 pub struct Client {
-    inner: hyper_util::client::legacy::Client<HttpsConnector<HttpConnector>, Body>,
+    inner: hyper_util::client::legacy::Client<HttpsConnector<EgressConnector>, Body>,
     trusted: bool,
     timeout: Duration,
     bearer: Option<Arc<str>>,
@@ -231,6 +266,7 @@ impl Client {
             timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
             bearer: None,
+            egress: None,
         }
     }
 
@@ -306,7 +342,9 @@ impl Client {
         }
         let response = match tokio::time::timeout_at(deadline, self.inner.request(req)).await {
             Err(_) => return Err(ClientError::Timeout),
-            Ok(Err(e)) => return Err(ClientError::Transport(chain(&e))),
+            Ok(Err(e)) => {
+                return Err(refusal(&e).unwrap_or_else(|| ClientError::Transport(chain(&e))))
+            }
             Ok(Ok(r)) => r,
         };
         Ok(ClientResponse {
@@ -392,6 +430,25 @@ pub fn retry_delay(
         Some(d) => d.min(cap),
         None => backoff(base, cap, retry),
     }
+}
+
+/// The outside egress refusal the connector returned, if that is why the request failed. It happened before any
+/// DNS lookup or connect.
+fn refusal(e: &(dyn std::error::Error + 'static)) -> Option<ClientError> {
+    let mut cur = Some(e);
+    while let Some(c) = cur {
+        if let Some(r) = c.downcast_ref::<Refusal>() {
+            return Some(match r {
+                Refusal::NotDeclared { host, port } => ClientError::EgressNotDeclared {
+                    host: host.clone(),
+                    port: *port,
+                },
+                Refusal::Malformed(m) => ClientError::Egress(m.to_string()),
+            });
+        }
+        cur = c.source();
+    }
+    None
 }
 
 /// hyper-util's error says only "client error (Connect)". The cause says why.

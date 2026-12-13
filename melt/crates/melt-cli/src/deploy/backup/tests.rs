@@ -618,6 +618,98 @@ fn defeat_a_backup_without_the_restore_check_keeps_a_corrupt_dump() {
         .any(|w| w.starts_with("verify")));
 }
 
+/// A tool runner that counts the tool jobs in flight. Each run holds its slot a while before the real tool, so two
+/// backups that overlap are seen to.
+struct Overlap {
+    inner: PgTools,
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl NativeTools for Overlap {
+    fn run(
+        &self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        what: &str,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.now.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(n, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let r = self.inner.run(command, env, what);
+        self.now.fetch_sub(1, SeqCst);
+        r
+    }
+
+    fn db_healthy(&self) -> Result<bool, String> {
+        self.inner.db_healthy()
+    }
+}
+
+/// Two backup tasks handed to one worker's handler, the second while the first still runs, as a window fired during a
+/// backup. The second starts 1.2 s after the first, so its label (to the second) is not the first one's: the first's
+/// tools hold their slot 500 ms each, so it still runs then. The most tool jobs that were in flight together, and
+/// each task's outcome.
+fn two_windows_at_once(tag: &str, defeat: Defeat) -> (usize, [Outcome; 2]) {
+    let env = Env::new(tag, 7);
+    let handler = BackupHandler {
+        defeat,
+        ..BackupHandler::new(
+            env.spec(),
+            Overlap {
+                inner: env.tools(false),
+                now: Default::default(),
+                most: Default::default(),
+            },
+        )
+    };
+    let task = |id: &str| Task {
+        id: id.into(),
+        job_type: BACKUP_JOB_TYPE.into(),
+        payload: json!({}),
+        idempotency_key: id.into(),
+        attempt: 1,
+        max_attempts: 1,
+        token: format!("token-{id}"),
+        traceparent: None,
+    };
+    let outcomes = std::thread::scope(|s| {
+        let a = s.spawn(|| handler.handle(&task("first")));
+        let b = s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            handler.handle(&task("second"))
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let most = handler.tools.most.load(std::sync::atomic::Ordering::SeqCst);
+    (most, outcomes)
+}
+
+/// The worker runs several tasks at once, and every backup of a spec starts its tools as one provider job and checks
+/// its dump in one scratch database. A second backup waits for the one in progress, and both are verified backups.
+#[test]
+fn a_backup_fired_while_one_runs_waits_for_it_and_both_complete() {
+    let (most, outcomes) = two_windows_at_once("overlap", Defeat::default());
+    assert_eq!(most, 1, "two backups ran their tool jobs at once");
+    for o in &outcomes {
+        assert!(matches!(o, Outcome::Done(_)), "{outcomes:?}");
+    }
+}
+
+/// Defeat run: with the handler letting a second backup run alongside, their tool jobs overlap.
+#[test]
+fn defeat_a_handler_that_runs_backups_concurrently_overlaps_their_tool_jobs() {
+    let (most, _) = two_windows_at_once(
+        "overlapdefeat",
+        Defeat {
+            run_concurrently: true,
+            ..Defeat::default()
+        },
+    );
+    assert!(most >= 2, "the defeat ran no tool jobs at once: {most}");
+}
+
 /// Take a snapshot before a migration, then `n` backups with `defeat`. Returns the pre-migration label and the
 /// backup labels in the order they were taken.
 fn premigration_then_backups(env: &Env, n: usize, defeat: Defeat) -> (String, Vec<String>) {
