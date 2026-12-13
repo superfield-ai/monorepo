@@ -485,6 +485,7 @@ pub fn every_gated_command() -> Vec<Commands> {
         Commands::MergeFeature {
             id: "a".into(),
             no_push: false,
+            batch: false,
         },
         Commands::AdoptMerged {
             id: "a".into(),

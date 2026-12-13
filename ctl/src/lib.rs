@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 mod cmd;
 pub use cmd::build_output::BuildOutputCommands;
+pub use cmd::batch::BatchCommands;
 pub use cmd::flake_audit::FlakeAuditCommands;
 
 pub use forge_core::claim_state;
@@ -641,6 +642,9 @@ pub enum Commands {
     },
     CheckMergeReady {
         id: String,
+        /// ID names a batch (`batch-compose`): print every reason it cannot land, by member.
+        #[arg(long)]
+        batch: bool,
     },
     CheckGroupComplete {
         id: String,
@@ -1171,7 +1175,12 @@ pub enum Commands {
         /// follows a successful merge automatically.
         #[arg(long)]
         no_push: bool,
+        /// ID names a batch (`batch-compose`): land it whole, in one compare-and-swap.
+        #[arg(long)]
+        batch: bool,
     },
+    #[command(flatten)]
+    Batch(BatchCommands),
     /// Ask flowd to push the release tag `<group>/v<version>` for a commit
     /// that is already green for that group and already on trunk
     ReleaseTag {

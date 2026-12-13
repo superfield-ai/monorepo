@@ -15,6 +15,8 @@ mod support;
 mod adopt_merged_command;
 #[path = "auto_loop.rs"]
 mod auto_loop;
+#[path = "batch_merge.rs"]
+mod batch_merge;
 #[path = "backup.rs"]
 mod backup;
 #[path = "backup_command.rs"]

@@ -1400,7 +1400,8 @@ pub(super) fn execute(
             CommandOutcome::ok()
         }
 
-        Commands::CheckMergeReady { id } => {
+        Commands::CheckMergeReady { id, batch: true } => super::batch::check_batch(db, &id),
+        Commands::CheckMergeReady { id, .. } => {
             // An id the plan does not hold is refused rather than answered:
             // `check_merge_ready` would report it as the blocking reason
             // `feature-not-found`, which reads exactly like a real verdict
