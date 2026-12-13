@@ -567,12 +567,19 @@ impl Database {
             .features
             .get_mut(id)
             .expect("the record was just thawed");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // A force-wontfix stays in the record as history; it no longer
+        // stands (`forgectl-force-close-unattested`).
+        for close in feature.force_closes.iter_mut() {
+            if close.reopened_at.is_none() {
+                close.reopened_at = Some(now);
+            }
+        }
         feature.status = FeatureStatus::Proposed;
         feature.archived_at = None;
         if feature.pending_merge.is_some() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
             dag::recompute_status(feature, now);
         }
         // The wontfix date is not this feature's completion date any more.
@@ -1259,6 +1266,7 @@ impl Database {
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
+            force_closes: Vec::new(),
         };
         self.add_feature(feature);
         Ok(format!(

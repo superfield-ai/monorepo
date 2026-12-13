@@ -383,6 +383,31 @@ fn resolve_scalar<T: Clone + PartialEq>(
     }
 }
 
+/// Both sides' force-close history, oldest first. A close is history, never
+/// a preference, so neither side's entry is dropped: the same close on both
+/// sides is kept once, and a `reopened_at` either side stamped is kept.
+fn union_force_closes(
+    ours: &[crate::types::ForceClose],
+    theirs: &[crate::types::ForceClose],
+) -> Vec<crate::types::ForceClose> {
+    let same = |a: &crate::types::ForceClose, b: &crate::types::ForceClose| {
+        a.kind == b.kind && a.by == b.by && a.at == b.at && a.reason == b.reason
+    };
+    let mut merged: Vec<crate::types::ForceClose> = ours.to_vec();
+    for close in theirs {
+        match merged.iter_mut().find(|m| same(m, close)) {
+            Some(m) => {
+                if m.reopened_at.is_none() {
+                    m.reopened_at = close.reopened_at;
+                }
+            }
+            None => merged.push(close.clone()),
+        }
+    }
+    merged.sort_by_key(|c| c.at);
+    merged
+}
+
 /// List fields: set union, order from the later writer (per the proposal's
 /// field table) — the later side's list first, then whatever the earlier
 /// side added that is not already present. This is an add-wins union: an
@@ -871,12 +896,16 @@ fn merge_feature(
             &theirs.pending_merge,
             ctx,
         ),
+        force_closes: union_force_closes(&ours.force_closes, &theirs.force_closes),
     };
     // A side that completed the feature has moved the commit out of the key.
     if merged.outcome.as_deref() == Some("merged") {
         merged.pending_merge = None;
     }
-    merged.format_version = schema::feature_format_version(merged.pending_merge.as_deref());
+    merged.format_version = schema::feature_format_version(
+        merged.pending_merge.as_deref(),
+        !merged.force_closes.is_empty(),
+    );
 
     yaml::emit(&merged).map_err(|e| {
         Conflict::generic(

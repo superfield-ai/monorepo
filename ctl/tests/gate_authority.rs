@@ -380,7 +380,10 @@ fn gate_commands_are_decided_by_flowd_only() {
     ] {
         assert!(!is_gate_command(&cmd), "{:?} must be plan-only", cmd);
     }
-    assert_eq!(gate_commands(), vec!["merge-feature", "release-tag"]);
+    assert_eq!(
+        gate_commands(),
+        vec!["merge-feature", "release-tag", "force-close"]
+    );
     // The commands the removed families used to gate are plain commands now.
     // The helper lists the gate family too; those are classified by name.
     let gate_names = gate_commands();

@@ -46,6 +46,7 @@ fn forgectl(repo: &Path, store: &Path, xdg: Option<&Path>, args: &[&str]) -> Out
         Some(x) => cmd.env("XDG_CONFIG_HOME", x),
         None => cmd.env_remove("XDG_CONFIG_HOME"),
     };
+    support::lib_helpers::allow_force_close(&mut cmd, args);
     cmd.output().unwrap()
 }
 
@@ -2007,7 +2008,11 @@ fn queue_reconcile_saves_the_removal_of_a_waiting_features_entry() {
 fn reopen_returns_a_dropped_waiting_feature_to_waiting_and_says_so() {
     let (root, repo, store, merged) = setup_with_criteria("reopen-waiting");
     ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
-    ok(&repo, &store, &["set-status", "ext", "wontfix"]);
+    ok(
+        &repo,
+        &store,
+        &["force-close", "ext", "--wontfix", "--reason", "test"],
+    );
     assert_eq!(feature_yaml(&store, "ext"), "", "it is archived");
 
     let said = ok(&repo, &store, &["reopen", "ext"]);
@@ -2030,7 +2035,11 @@ fn reopen_returns_a_dropped_waiting_feature_to_waiting_and_says_so() {
 fn reopen_completes_a_dropped_waiting_feature_with_nothing_left_open() {
     let (root, repo, store, merged) = setup_with_criteria("reopen-ticked");
     ok(&repo, &store, &["adopt-merged", "ext", "--commit", &merged]);
-    ok(&repo, &store, &["set-status", "ext", "wontfix"]);
+    ok(
+        &repo,
+        &store,
+        &["force-close", "ext", "--wontfix", "--reason", "test"],
+    );
     tick(&repo, &store, "legacy-1");
     tick(&repo, &store, "legacy-2");
 

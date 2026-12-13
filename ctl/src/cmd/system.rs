@@ -64,7 +64,8 @@ fn export_envelope(
             );
             exported.insert(
                 "completion_outcome".to_string(),
-                serde_json::json!(feature.status.to_string()),
+                // A force-close outranks the plain status: it attests nothing.
+                serde_json::json!(feature.completion_outcome()),
             );
             exported.insert(
                 "completion_source".to_string(),
@@ -587,6 +588,7 @@ mod tests {
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
+            force_closes: Vec::new(),
         }
     }
 

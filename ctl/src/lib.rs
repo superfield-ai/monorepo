@@ -220,9 +220,32 @@ pub enum Commands {
         #[arg(long = "parallel-safe", hide = true, allow_hyphen_values = true)]
         removed_safety_flag: Option<String>,
     },
+    /// Removed (owner decision, 12 December 2026): every status is derived.
+    /// Refused for every value, naming `force-close` and `remove-feature`.
     SetStatus {
         id: String,
         status: FeatureStatus,
+    },
+    /// Close a feature without a gated merge, for plan cleanup only. It
+    /// attests nothing: every reader marks the feature UNATTESTED, and it
+    /// never counts as a gated merge. `--merged` needs a commit on trunk that
+    /// contains the local branch tip (the tip itself without `--commit`).
+    /// Open criteria stay open. flowd's policy decides who may run it.
+    #[command(group(clap::ArgGroup::new("force_kind").required(true).args(["merged", "wontfix"])))]
+    ForceClose {
+        id: String,
+        /// The work is on trunk: record the commit and read Merged.
+        #[arg(long)]
+        merged: bool,
+        /// Archive the feature as wontfix.
+        #[arg(long)]
+        wontfix: bool,
+        /// The trunk commit, with `--merged` only. Defaults to the branch tip.
+        #[arg(long, requires = "merged")]
+        commit: Option<String>,
+        /// Why the feature is closed without a gated merge. Required, not blank.
+        #[arg(long, required = true, allow_hyphen_values = true, value_parser = reason_value_parser)]
+        reason: String,
     },
     /// Record a feature merged outside forgectl (a PR elsewhere, say). Refuses
     /// unless `--commit` is on trunk and contains the feature's local branch

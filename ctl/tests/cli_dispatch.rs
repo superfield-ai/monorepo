@@ -155,8 +155,10 @@ fn cmd_set_status_backward_rejected() {
     assert_eq!(db.features["a"].status, FeatureStatus::Qa);
 }
 
+/// `forgectl-force-close-unattested`: `set-status` accepts no value at all,
+/// `wontfix` included. The close is `force-close`, marked unattested.
 #[test]
-fn cmd_set_status_rejects_everything_but_wontfix() {
+fn cmd_set_status_rejects_every_status_wontfix_included() {
     for status in [
         FeatureStatus::Proposed,
         FeatureStatus::Specced,
@@ -164,12 +166,13 @@ fn cmd_set_status_rejects_everything_but_wontfix() {
         FeatureStatus::Coded,
         FeatureStatus::Qa,
         FeatureStatus::Merged,
+        FeatureStatus::Wontfix,
     ] {
         let mut db = Database::new();
         let mut a = make_feature("a");
         a.status = FeatureStatus::Proposed;
         db.add_feature(a);
-        let dirty = execute_command(
+        let outcome = execute_command(
             &mut db,
             Commands::SetStatus {
                 id: "a".to_string(),
@@ -177,38 +180,10 @@ fn cmd_set_status_rejects_everything_but_wontfix() {
             },
             None,
             0,
-        )
-        .is_dirty();
-        assert!(!dirty, "{:?} must be rejected", status);
+        );
+        assert!(!outcome.is_dirty(), "{:?} must be rejected", status);
+        assert_eq!(outcome.exit_code(), 6, "{:?} exits EXIT_REFUSED", status);
         assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
-    }
-}
-
-#[test]
-fn cmd_set_status_wontfix_still_works_from_any_non_terminal_status() {
-    for status in [
-        FeatureStatus::Proposed,
-        FeatureStatus::Specced,
-        FeatureStatus::InProgress,
-        FeatureStatus::Coded,
-        FeatureStatus::Qa,
-    ] {
-        let mut db = Database::new();
-        let mut a = make_feature("a");
-        a.status = status;
-        db.add_feature(a);
-        let dirty = execute_command(
-            &mut db,
-            Commands::SetStatus {
-                id: "a".to_string(),
-                status: FeatureStatus::Wontfix,
-            },
-            None,
-            0,
-        )
-        .is_dirty();
-        assert!(dirty, "wontfix from {:?} should be accepted", status);
-        assert_eq!(db.features["a"].status, FeatureStatus::Wontfix);
     }
 }
 

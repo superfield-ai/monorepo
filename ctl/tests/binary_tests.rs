@@ -67,6 +67,8 @@ mod flow_engine_names;
 mod flowd_v2_platform_qualification;
 #[path = "flowd_v2_retire_uid_authority.rs"]
 mod flowd_v2_retire_uid_authority;
+#[path = "force_close_command.rs"]
+mod force_close_command;
 #[path = "gate_authority.rs"]
 mod gate_authority;
 #[path = "gh_compat.rs"]

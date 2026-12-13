@@ -4,6 +4,22 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
 ## Unreleased
 
+- `force-close <id> --merged [--commit <sha>] | --wontfix --reason <text>`
+  closes a feature without a gated merge, for plan cleanup only (owner
+  decision, 12 December 2026). It runs no CI and ticks nothing. Every reader
+  marks the feature `UNATTESTED`: `show-feature`, `show --completed`,
+  `archive-status --month`, and the export's `completion_outcome`
+  (`force-merged`, `force-wontfix`). `archive-status` counts it on its own
+  line, never as merged. It is in flowd's gate family: a policy that does not
+  list `force-close` refuses it with exit 3. A feature file that carries the
+  close is written at format version 8, which forgectl 0.23.0 and older refuse
+  to load, as for an open-criteria merge.
+- `set-status` is removed: every value, `wontfix` included, is refused with
+  exit 6, naming `force-close` and `remove-feature`. Scripts that ran
+  `set-status <id> wontfix` move to `force-close <id> --wontfix --reason <text>`.
+- `adopt-merged` prints a deprecation line on stderr on every call. Its exit
+  codes and stdout are unchanged. It is removed in a later release.
+
 **All hosts must upgrade together.** Every host that writes a plan installs this
 release before any of them runs `adopt-merged` on a feature with open criteria.
 

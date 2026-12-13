@@ -51,6 +51,7 @@ pub fn make_feature(id: &str) -> Feature {
         ci_output: None,
         adopted_ci_evidence: None,
         superseded_merge_commits: Vec::new(),
+        force_closes: Vec::new(),
     }
 }
 
@@ -593,6 +594,26 @@ pub fn start_scratch_flowd_in(
         );
     });
     (socket_path, log_root)
+}
+
+/// A scratch `XDG_CONFIG_HOME` pointing at one in-process flowd whose policy
+/// grants `force-close`, started once and shared by every test in the binary.
+/// `force-close` is gate family (`forgectl-force-close-unattested`), so a test
+/// that closes a feature as a fixture needs a flowd that allows it.
+pub fn force_close_xdg() -> &'static Path {
+    static XDG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    XDG.get_or_init(|| {
+        let (socket, _log_root) = start_scratch_flowd_granting(&["force-close"], None);
+        xdg_config_home_for(&socket)
+    })
+}
+
+/// Point `cmd` at [`force_close_xdg`] when `args` run `force-close`, and
+/// leave it alone otherwise.
+pub fn allow_force_close(cmd: &mut std::process::Command, args: &[&str]) {
+    if args.first() == Some(&"force-close") {
+        cmd.env("XDG_CONFIG_HOME", force_close_xdg());
+    }
 }
 
 /// A socket path nothing is listening on — for a test proving the

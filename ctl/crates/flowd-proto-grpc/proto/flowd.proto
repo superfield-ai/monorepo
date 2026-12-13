@@ -254,6 +254,10 @@ enum GateActionType {
   // adopt-merged-external-evidence: policy plus audit only; carries
   // feature_id and data_json. The caller performs the local write.
   ADOPT_MERGED = 7;
+  // forgectl-force-close-unattested: policy plus audit only; carries
+  // feature_id and data_json (kind, caller, reason, commit). The caller
+  // performs the local write.
+  FORCE_CLOSE = 8;
 }
 
 message GateAction {

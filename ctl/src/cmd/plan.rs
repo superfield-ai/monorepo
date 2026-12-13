@@ -48,7 +48,8 @@ fn show_plan_feature_json(
         );
         object.insert(
             "completion_outcome".to_string(),
-            serde_json::json!(feature.status.to_string()),
+            // A force-close outranks the plain status: it attests nothing.
+            serde_json::json!(feature.completion_outcome()),
         );
         object.insert(
             "completion_source".to_string(),
@@ -130,7 +131,37 @@ fn show_row_line(row: &forge_core::FeatureRow) -> String {
     if !row.open_items.is_empty() {
         line.push_str(&format!("  open: {}", row.open_items.join(", ")));
     }
+    if let Some(kind) = &row.unattested {
+        line.push_str(&format!("  UNATTESTED ({kind})"));
+    }
     line
+}
+
+/// How the archived features in `ids` closed: merged with no force-close,
+/// wontfix with none, and force-closed of either kind. A force-closed feature
+/// is never counted as merged (`forgectl-force-close-unattested`).
+#[derive(Default)]
+struct OutcomeCounts {
+    merged: usize,
+    wontfix: usize,
+    force_merged: usize,
+    force_wontfix: usize,
+}
+
+fn outcome_counts<'a>(db: &Database, ids: impl Iterator<Item = &'a String>) -> OutcomeCounts {
+    let mut counts = OutcomeCounts::default();
+    for id in ids {
+        let Some(f) = db.features.get(id) else {
+            continue;
+        };
+        match (f.active_force_close().map(|c| c.kind), f.status) {
+            (Some(forge_core::ForceCloseKind::Merged), _) => counts.force_merged += 1,
+            (Some(forge_core::ForceCloseKind::Wontfix), _) => counts.force_wontfix += 1,
+            (None, FeatureStatus::Wontfix) => counts.wontfix += 1,
+            (None, _) => counts.merged += 1,
+        }
+    }
+    counts
 }
 
 /// Whether `gid` or any group under it holds a row `show` kept.
@@ -1537,6 +1568,22 @@ pub(super) fn execute(
         }
 
         Commands::ArchiveStatus { month, json } => {
+            // An archived record is a stub until its file is read, and only
+            // the file says whether it was force-closed. Read the month asked
+            // for, or the whole archive for the totals.
+            let wanted_key = month.as_deref().and_then(schema::month_key);
+            let to_read: Vec<String> = db
+                .archive_index()
+                .into_iter()
+                .filter(|(key, _)| wanted_key.is_none_or(|w| w == *key))
+                .flat_map(|(_, held)| held.features)
+                .collect();
+            for id in &to_read {
+                if let Err(why) = db.thaw_feature(id) {
+                    println!("{why}");
+                    return CommandOutcome::failed();
+                }
+            }
             let index = db.archive_index();
             let active_features = db
                 .features
@@ -1552,11 +1599,23 @@ pub(super) fn execute(
                 };
                 let empty = forge_core::ArchiveMonth::default();
                 let held = index.get(&key).unwrap_or(&empty);
+                let unattested = |id: &String| {
+                    db.features
+                        .get(id)
+                        .and_then(|f| f.active_force_close())
+                        .map(|c| c.kind.as_str())
+                };
                 if json {
+                    let force_closed: serde_json::Map<String, serde_json::Value> = held
+                        .features
+                        .iter()
+                        .filter_map(|id| unattested(id).map(|k| (id.clone(), k.into())))
+                        .collect();
                     return print_json(&serde_json::json!({
                         "month": wanted,
                         "features": held.features,
                         "groups": held.groups,
+                        "force_closed": force_closed,
                     }));
                 }
                 println!(
@@ -1568,7 +1627,10 @@ pub(super) fn execute(
                 if !held.features.is_empty() {
                     println!("  features:");
                     for id in &held.features {
-                        println!("    {}", id);
+                        match unattested(id) {
+                            Some(kind) => println!("    {}  UNATTESTED ({})", id, kind),
+                            None => println!("    {}", id),
+                        }
                     }
                 }
                 if !held.groups.is_empty() {
@@ -1582,6 +1644,7 @@ pub(super) fn execute(
 
             let features: usize = index.values().map(|m| m.features.len()).sum();
             let groups: usize = index.values().map(|m| m.groups.len()).sum();
+            let outcomes = outcome_counts(db, index.values().flat_map(|m| m.features.iter()));
 
             if json {
                 // Newest first here too, so the reading and the machine views
@@ -1603,6 +1666,12 @@ pub(super) fn execute(
                         "features": features,
                         "groups": groups,
                         "months": index.len(),
+                    },
+                    "outcomes": {
+                        "merged": outcomes.merged,
+                        "wontfix": outcomes.wontfix,
+                        "force_merged": outcomes.force_merged,
+                        "force_wontfix": outcomes.force_wontfix,
                     },
                     "active": {
                         "features": active_features,
@@ -1627,6 +1696,17 @@ pub(super) fn execute(
                     features,
                     groups,
                     index.len()
+                );
+                println!(
+                    "  merged          {:>4}   merge-feature or adopt-merged",
+                    outcomes.merged
+                );
+                println!("  wontfix         {:>4}", outcomes.wontfix);
+                println!(
+                    "  force-closed    {:>4}   UNATTESTED: {} force-merged, {} force-wontfix; never counted as merged",
+                    outcomes.force_merged + outcomes.force_wontfix,
+                    outcomes.force_merged,
+                    outcomes.force_wontfix
                 );
                 println!("  forgectl archive-status --month <YYYY-MM> lists one month by id.");
             }

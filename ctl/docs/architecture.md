@@ -295,9 +295,21 @@ Where a Migrate or Contract step must wait for another, that is a `depends_on` e
 proposed -> specced -> in-progress -> coded -> qa -> merged
                                            \-> wontfix
             adopt-merged with open items -> merged-pending-criteria -> merged
+            force-close --merged | --wontfix  -> merged | wontfix (UNATTESTED)
 ```
 
-`merged` and `wontfix` are terminal, reachable from any non-terminal state, and are the only statuses ever hand-set — `merged` by `merge-feature`, `wontfix` by `set-status <id> wontfix` (the *only* status `set-status` still accepts; every other target is rejected with a pointer at what to run instead). A feature is "done" when status is `merged` or `wontfix`.
+`merged` and `wontfix` are terminal, reachable from any non-terminal state, and are the only statuses a command sets rather than derives — `merged` by `merge-feature`, and either one by `force-close`. `set-status` accepts no value since 12 December 2026: it is refused with exit 6 and names `force-close` and `remove-feature`. A feature is "done" when status is `merged` or `wontfix`.
+
+#### Force-close: a close with no gated merge
+
+`forgectl-force-close-unattested`, owner decision of 12 December 2026. `force-close <id> --merged [--commit <sha>] --reason <text>` or `force-close <id> --wontfix --reason <text>` closes a feature for plan cleanup. Exactly one kind and a reason that is not blank are required; argument parsing refuses anything else.
+
+- **It attests nothing.** It runs no CI, reads no CI result, checks no criterion, review or compliance note, and changes no CI field. Open criteria stay open, and a `--merged` feature still reads `merged`, not `merged-pending-criteria`.
+- **The one check.** `--merged` needs a commit reachable from trunk that contains the feature's local branch tip when there is one (`forge_core::force_close::check_landed`, shared with `adopt-merged`). Without `--commit` the branch tip itself must be on trunk. Otherwise exit 6, nothing written.
+- **The record.** A `ForceClose` fact (kind `force-merged` or `force-wontfix`, the caller, the time, the reason) is appended to `force_closes` in the feature file. A file that carries it is written at format version 8, as the marker `8 upgrade forgectl past 0.23.0: force-closed, not damaged`, so a build that would drop the key refuses the file instead. `--merged` records the commit as `merge_commit`; `--wontfix` sets `wontfix`. The claim is released and the speculative queue entry dropped.
+- **Every reader marks it.** `show-feature` prints `UNATTESTED: force-closed (<kind>) by <caller> at <time>: <reason>`. `show --completed` and `archive-status --month` mark the row `UNATTESTED`. `export` and `show --json` write `completion_outcome: force-merged | force-wontfix` in place of the status. `archive-status` counts force-closed features on their own line, never as merged.
+- **Dependents.** Merged and wontfix both count as done, so a dependent becomes selectable whichever kind was used. `reopen` takes a force-wontfix feature back, stamps the fact `reopened_at` and keeps it as history, and the dependent is blocked again.
+- **Who may run it.** It is in flowd's gate family: flowd's policy decides it, and its audit line names the id, the kind, the caller and the reason. A policy refusal exits 3 and changes nothing. The plan write stays in forgectl. Only the owner runs it, for plan cleanup (`docs/engineering-strategy.md`, "Rules that keep the loop honest").
 
 Reaching either one moves the feature's file out of `features/` and into
 `archive/<YYYY>/<MM>/features/<id>.yaml`, partitioned by the month it completed
@@ -316,7 +328,7 @@ inverse for `wontfix`, and it gives back the file it started with.
 - **No selector offers it.** `next`, `show --ready`, the selection commands and `workctl queue` leave it out, because there is nothing to build. `show` lists it under `MERGED, CRITERIA OPEN` with its open items, and `show-feature` prints the recorded commit. `claim <id>` still takes it by name, and `lease-batch` neither renews nor reports that claim. `check-merge-ready` answers `merged-pending-criteria`.
 - **Completion.** `complete-checklist-item` on the last open item moves the commit to `merge_commit`, sets `merged`, releases the claim, archives the file and releases the build folders. The completion date is the last tick's, not the merge commit's. `dag::recompute_status` applies the same rule on every load.
 - **No other way out.** `set-criteria` with no criterion is refused on such a feature. Adoption drops its speculative queue entry, and the queue neither promotes nor reconciles it. `queue-reconcile` saves the removal of a stale entry it drops.
-- **Correcting it.** The same commit again changes nothing. Another commit is refused as `merge-already-recorded` unless `--replace` names the recorded one. `set-status <id> wontfix` still applies. `reopen` then gives the feature back as it was, `merged-pending-criteria` with its recorded commit, or `merged` if no item is open.
+- **Correcting it.** The same commit again changes nothing. Another commit is refused as `merge-already-recorded` unless `--replace` names the recorded one. `force-close <id> --wontfix --reason <text>` still applies. `reopen` then gives the feature back as it was, `merged-pending-criteria` with its recorded commit, or `merged` if no item is open.
 - **Flake audits** move at adoption, when the commit is on trunk: a repair's skip is lifted then, so its criteria can run the test.
 - **A feature already `merged`** stays merged, with or without open items.
 
@@ -393,7 +405,7 @@ its own — and that made an abandoned branch indistinguishable from an active
 one, because `draft` means `ahead == 0`: the branch has no commits. The fact
 that most strongly says nobody has done anything was being read as somebody is
 working, and the state had no exit, since `release-claim` deliberately leaves
-status as found, `set-status` accepts only `wontfix`, and every `sync-*`
+status as found, `set-status` accepted only `wontfix` (and since 12 December 2026 nothing), and every `sync-*`
 re-derives the same value. A feature sat `in-progress` with no worker and no
 commits, offered by `select-batch` the whole time.
 
@@ -586,7 +598,7 @@ forgectl used to gate plan edits behind three capability families, `spec`, `plan
 
 A stale script may still export the old variable. forgectl reads it only to say so: when it is set and not empty, forgectl prints one line to stderr saying the variable is ignored and naming the owner decision, once per process, and the command runs exactly as it would without it. Nothing parses the value, so a typo or the long-retired `gate` token no longer exits 2.
 
-One family is left, and it is not forgectl's: `merge-feature`, `release-tag` and `pr merge` are decided by flowd's policy file. `set-ci`, `adopt-merged`, `set-default-branch` and `import` left it on 14 November 2026 (`forgectl-gate-authority-not-caller-chosen`): flowd only answered `done` and forgectl writes the plan itself. The family is advisory on a developer host, because `FLOWD_SOCKET`, `XDG_CONFIG_HOME` and `HOME` let the caller pick the daemon. `is_gate_command` (`src/fragments/capabilities.rs`) is an exhaustive match over every command, so a new command is a compile error until it is classified. No gate command is sent to flowd before the plan store is loaded: `merge-feature` and `release-tag` need plan data to build their request and are resolved inside their own arms. The interactive shell routes every dispatched line the same way, so entering the shell is not a way around flowd.
+One family is left, and it is not forgectl's: `merge-feature`, `release-tag`, `force-close` and `pr merge` are decided by flowd's policy file. `force-close` joined on 12 December 2026 (`forgectl-force-close-unattested`): flowd answers `done` and writes the audit line with the kind, the caller and the reason, and forgectl writes the plan, as for `merge-feature --no-push`. `set-ci`, `adopt-merged`, `set-default-branch` and `import` left it on 14 November 2026 (`forgectl-gate-authority-not-caller-chosen`): flowd only answered `done` and forgectl writes the plan itself. The family is advisory on a developer host, because `FLOWD_SOCKET`, `XDG_CONFIG_HOME` and `HOME` let the caller pick the daemon. `is_gate_command` (`src/fragments/capabilities.rs`) is an exhaustive match over every command, so a new command is a compile error until it is classified. No gate command is sent to flowd before the plan store is loaded: `merge-feature`, `release-tag` and `force-close` need plan data to build their request and are resolved inside their own arms. The interactive shell routes every dispatched line the same way, so entering the shell is not a way around flowd.
 
 `FORGECTL_AGENT`, if set, names the caller in claims and refusal messages. It grants nothing — it is a label for the log, not an identity check. [Node identity](#node-identity) and [admission](#admission-and-the-roster) answer *who this is*; they grant no plan edit either.
 
@@ -619,9 +631,10 @@ flowd is the one system-level daemon in this system — a per-node process, its 
 | Command | Mutates | Description |
 |---|---|---|
 | `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated; the problem statement may not be blank). Every feature is presumed parallel safe; record an ordering with `add-dependency`. `--parallel-safe` is a hidden stub that refuses, exit nonzero, nothing written (owner decision of 12 November 2026, [decisions.md](decisions.md)) |
-| `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)). A verdict on real work, not a delete — for a record that should never have existed, see `remove-feature` |
+| `set-status <id> <status>` | no | Removed (owner decision, 12 December 2026): refused with exit 6 for every value, naming `force-close <id> --wontfix --reason <text>` and `remove-feature <id>`. Every status is derived, see [Status lifecycle](#status-lifecycle) |
+| `force-close <id> --merged [--commit <sha>] \| --wontfix --reason <text>` | yes | Close a feature without a gated merge, for plan cleanup only. Marked UNATTESTED everywhere it is read and never counted as a gated merge; gate family, decided by flowd's policy. See [Force-close](#force-close-a-close-with-no-gated-merge). `wontfix` is a verdict, not a delete — for a record that should never have existed, see `remove-feature` |
 | `remove-feature <id>` | yes | Delete a feature's record outright — one commit, whose subject is the invocation, so `git -C <store> log` says what went and `git revert` puts it back. Refused while another feature depends on the id, a group lists it as a child or names it as its scout feature, or a barrier lists it as a prerequisite — the refusal names the holder. There is no `--force`, because the selectors (`feature_deps_closed`, `group_complete`) read a deleted id as work that has not finished: the dependent never becomes ready, the group never completes, and neither stall says why. `validate-feature` *does* name a dangling dependency, but only for the one record you ask it about. Works on an archived record too |
-| `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed`, or as it was if it was [waiting on open criteria](#a-merge-with-open-criteria) (`merged` is refused — merged-ness is read back from git, so it would not stick). The inverse of `set-status`, which can only ever remove work from the selectable set |
+| `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed`, or as it was if it was [waiting on open criteria](#a-merge-with-open-criteria) (`merged` is refused — merged-ness is read back from git, so it would not stick). The inverse of `force-close --wontfix`, and it keeps the force-close fact as history |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current). Needs `gate`: a green stamp is a claim, not a record of git/CI reality on its own |
 | `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
@@ -712,7 +725,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `show-waterfall` | no | Deprecated alias of `show`. Prints a deprecation note on stderr |
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
-| `archive-status [--month YYYY-MM] [--json]` | no | Report what is archived per completion month, and how much is still active; `--month` lists one month by id |
+| `archive-status [--month YYYY-MM] [--json]` | no | Report what is archived per completion month, and how much is still active; `--month` lists one month by id. Counts merged, wontfix and force-closed features on separate lines (a force-close is never counted as merged), and `--month` marks a force-closed row `UNATTESTED`. Reads the archived files it counts |
 | `export` | no | Dump full DB as `{"schema_version", "db"}` JSON to stdout; done features carry completion time, outcome, provenance and resolution |
 | `import [file] [--force]` | yes | Restore a database from `export`'s JSON (stdin if no file given); refuses to overwrite an existing file without `--force`. Needs `gate`: `--force` replaces every feature and group the store holds, the strongest rewrite forgectl offers |
 | `node init` | writes a file, not the plan | Generate this node's Ed25519 key if it has none, and print the identity; idempotent |

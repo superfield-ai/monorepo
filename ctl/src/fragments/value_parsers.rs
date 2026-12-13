@@ -32,6 +32,16 @@ fn ordering_value_parser() -> impl clap::builder::TypedValueParser<Value = Check
     })
 }
 
+/// `force-close --reason`: refused at argument parsing when empty or blank,
+/// so a close that says nothing about why never reaches the plan.
+fn reason_value_parser(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("the reason must not be empty or blank".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// A problem statement as it should be stored, or the reason it must not be.
 ///
 /// Every route by which a problem statement reaches a feature goes through

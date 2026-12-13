@@ -271,6 +271,69 @@ pub struct Feature {
     /// export taken before this key existed still imports.
     #[serde(default)]
     pub superseded_merge_commits: Vec<String>,
+    /// Every `force-close` this feature has had, oldest first
+    /// (`forgectl-force-close-unattested`). A close without a gated merge
+    /// attests nothing, so every reader marks the feature unattested while
+    /// the last entry is live ([`Feature::active_force_close`]). `reopen`
+    /// stamps an entry `reopened_at` and keeps it, so the history survives.
+    /// Authored, so it lives in the plan file; omitted when empty, so a
+    /// feature that was never force-closed exports the bytes it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_closes: Vec<ForceClose>,
+}
+
+/// How a `force-close` closed a feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForceCloseKind {
+    /// `--merged`: the work is on trunk, recorded as `merge_commit`.
+    #[serde(rename = "force-merged")]
+    Merged,
+    /// `--wontfix`: the feature is archived as wontfix.
+    #[serde(rename = "force-wontfix")]
+    Wontfix,
+}
+
+impl ForceCloseKind {
+    /// The spelling every reader prints, and the export's `completion_outcome`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForceCloseKind::Merged => "force-merged",
+            ForceCloseKind::Wontfix => "force-wontfix",
+        }
+    }
+
+    /// The status this kind closes a feature at.
+    pub fn status(self) -> crate::model::FeatureStatus {
+        match self {
+            ForceCloseKind::Merged => crate::model::FeatureStatus::Merged,
+            ForceCloseKind::Wontfix => crate::model::FeatureStatus::Wontfix,
+        }
+    }
+}
+
+impl std::fmt::Display for ForceCloseKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One `force-close`: what it closed the feature as, who ran it, when, and
+/// why. It never stands for a gated merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceClose {
+    pub kind: ForceCloseKind,
+    /// `$FORGECTL_AGENT`, or the generated name `claim` records.
+    pub by: String,
+    /// Unix seconds.
+    pub at: u64,
+    pub reason: String,
+    /// The trunk commit a `--merged` close recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Unix seconds of the `reopen` that took the feature back. `None` while
+    /// the close stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_at: Option<u64>,
 }
 
 /// An entry in forgectl's speculative merge queue (`forgectl-speculative-merge-queue`).
@@ -506,6 +569,7 @@ impl Feature {
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
+            force_closes: Vec::new(),
         }
     }
 
@@ -590,6 +654,37 @@ impl Feature {
             std::mem::take(&mut self.checklist),
             &self.acceptance_criteria,
         );
+    }
+
+    /// The force-close that still stands: the last one, while it has not been
+    /// reopened and the feature still reads as that close left it. `None`
+    /// for a feature that was never force-closed, or that came back out.
+    pub fn active_force_close(&self) -> Option<&ForceClose> {
+        self.force_closes
+            .last()
+            .filter(|c| c.reopened_at.is_none() && self.status == c.kind.status())
+    }
+
+    /// What the export writes as `completion_outcome`: the force-close kind
+    /// while one stands, the plain status otherwise.
+    pub fn completion_outcome(&self) -> String {
+        match self.active_force_close() {
+            Some(c) => c.kind.as_str().to_string(),
+            None => self.status.to_string(),
+        }
+    }
+
+    /// The `show-feature` line for a standing force-close, if any.
+    pub fn unattested_line(&self) -> Option<String> {
+        self.active_force_close().map(|c| {
+            format!(
+                "UNATTESTED: force-closed ({}) by {} at {}: {}",
+                c.kind,
+                c.by,
+                crate::plan::schema::instant_label(c.at),
+                c.reason
+            )
+        })
     }
 
     /// The commit this feature's work merged at: the merge commit of a merged
