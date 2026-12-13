@@ -4,7 +4,7 @@
 [package]
 name = "melt-flow"
 description = "The product worker host: runs a versioned flow as one queue task on the shared flow driver, with model calls through melt-inference and the event log in the product's Postgres."
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -18,7 +18,7 @@ forge-flow-model = { version = "0.21.0", path = "../../../crates/flow-model" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker or melt-inference delete forces
 # these two dependency lines to change (melt-flow is melt-inference's only dependent).
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
-melt-inference = { version = "=0.1.0", path = "../melt-inference" }
+melt-inference = { version = "=0.1.1", path = "../melt-inference" }
 # The typed done payload (`host::DonePayload`) and pending handle (`prompt_port::PendingHandle`).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -61,5 +61,5 @@ anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 melt-http = { version = "0.1.0", path = "../melt-http", default-features = false }
 melt-quic = { version = "0.1.0", path = "../melt-quic" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
-melt-test = { version = "=0.1.0", path = "../melt-test" }
+melt-test = { version = "=0.1.1", path = "../melt-test" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }

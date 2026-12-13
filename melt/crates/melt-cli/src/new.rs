@@ -304,8 +304,9 @@ impl MeltSource {
     }
 }
 
-/// The version every melt crate carries, inherited from the monorepo root `[workspace.package]`.
-const MELT_VERSION: &str = "0.1.0";
+/// The version every melt crate carries: melt's own version line, a literal `version` in each melt crate manifest
+/// (`docs/design/new.md`, Pinning).
+const MELT_VERSION: &str = "0.1.1";
 
 impl Default for MeltSource {
     fn default() -> Self {
