@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-13: `melt/v0.1.1` is the melt pin of carbonext 0.2.0, and melt crates have their own version line
+
+Status: owner decision of 13 December 2026, relayed by the carbonext release planning session: cut `melt/v0.1.1` for carbonext 0.2.0 and leave `melt/v0.1.0` where it is. The rules are in [design/new.md](design/new.md), "Pinning" and "How the melt version moves", and in `melt/CHANGELOG.md`.
+Choice:
+- Every melt crate manifest under `melt/` writes a literal `version = "0.1.1"` in place of `version.workspace = true`. The exact pins between melt crates move to `=0.1.1`. `MELT_VERSION` in `crates/melt-cli/src/new.rs` moves to 0.1.1 in the same commit. The shared `[workspace.package]` version stays 0.1.0 for ccsd, anomaly and `crates/*`.
+- `melt/v0.1.1` names `9e8da9ed2ecd07e6e1283941f17d8c3b45ed0b6d`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section. The planning session pushes the tag once both are on the trunk.
+- `melt/v0.1.0` stays on `a234bfc60de3588b7caff486f3f94583b0959935`. It is pushed and carbonext 0.1.0 cites it.
+- ctl's release bump (`ctl/AGENTS.md`, the release cycle, step 1) runs from `ctl/`, so it leaves `melt/` out.
+Alternatives: moving `melt/v0.1.0` to the newer commit (refused by the owner: a pushed tag is never moved); moving the shared workspace version to 0.1.1 (not taken: it would move ccsd, anomaly and `crates/*` with melt, which is why `design/new.md` asked for melt's own line); tagging the merge commit after the version change (not taken: the version commit itself is on the trunk once merged, and naming it keeps the tag on the smallest change).
+
 ## 2026-12-13: melt release tags are semver, `melt/vX.Y.Z`, and the first is `melt/v0.1.0`
 
 Status: owner decision of 13 December 2026, relayed by the carbonext release planning session, for feature `melt-semver-release-tags`. The rules are in [design/new.md](design/new.md), "Pinning", and in `melt/CHANGELOG.md`.

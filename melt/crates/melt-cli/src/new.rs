@@ -272,7 +272,7 @@ fn ci_dockerfile(image: Option<&str>) -> String {
 
 /// The melt release tag that `melt new` pins by default: the newest `melt/v*` tag, which must sit on the monorepo trunk
 /// and have a section in `melt/CHANGELOG.md`. Move it to each new melt release tag (`docs/design/new.md`, Pinning).
-pub const DEFAULT_MELT_TAG: &str = "melt/v0.1.0";
+pub const DEFAULT_MELT_TAG: &str = "melt/v0.1.1";
 
 /// How a melt dependency line is pinned. Both forms are exact: a branch is never accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,8 +304,9 @@ impl MeltSource {
     }
 }
 
-/// The version every melt crate carries, inherited from the monorepo root `[workspace.package]`.
-const MELT_VERSION: &str = "0.1.0";
+/// The version every melt crate carries: melt's own version line, a literal `version` in each melt crate manifest
+/// (`docs/design/new.md`, Pinning).
+const MELT_VERSION: &str = "0.1.1";
 
 impl Default for MeltSource {
     fn default() -> Self {
