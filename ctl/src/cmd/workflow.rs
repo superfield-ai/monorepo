@@ -938,6 +938,13 @@ pub(super) fn execute(
                     return CommandOutcome::refused();
                 }
             };
+            if let Some(batch) = db.live_batch_of(&id) {
+                eprintln!(
+                    "{}: is a member of the live batch {}; it lands with the batch",
+                    id, batch.name
+                );
+                return CommandOutcome::refused();
+            }
             let pos = db.queue_add(&id, &branch, &sha, now);
             println!("{}: queue position: {}", id, pos);
             CommandOutcome::changed()
@@ -951,11 +958,14 @@ pub(super) fn execute(
                 .and_then(|p| p.to_str())
                 .map(str::to_string);
             let queued = db.merge_queue.len();
-            let reconciled =
+            let mut reconciled =
                 forge_workflow::speculative_queue::reconcile_queue(db, repo_dir.as_deref());
+            let queue_reconciled = reconciled.len();
+            // A batch that crashed after trunk moved finishes here too.
+            reconciled.extend(forge_workflow::batch::reconcile_batches(db));
             // An entry can leave the queue without admitting anything: that is
             // a change to save too.
-            let stale = queued - db.merge_queue.len() - reconciled.len();
+            let stale = queued - db.merge_queue.len() - queue_reconciled;
             if stale > 0 {
                 println!("Removed {stale} stale queue entry(s)");
             }

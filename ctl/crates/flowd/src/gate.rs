@@ -105,6 +105,31 @@ pub fn resolve_gate(
         PolicyOutcome::Allowed(idx) => idx,
     };
 
+    // `forgectl-merge-feature-lands-batch-local`: a batch lands only when the
+    // policy allows every member, and its audit line names the batch and each.
+    let batch = batch_of(&request);
+    if let Some((name, members)) = &batch {
+        for member in members {
+            let outcome = match_policy_at(
+                &ctx.policy,
+                ctx.loaded_policy_path(),
+                uid,
+                &request.project,
+                &request.command,
+                member,
+                now,
+            );
+            if let PolicyOutcome::Refused(refusal) = outcome {
+                let detail = format!("batch {name}: member {member}: {}", refusal.reason);
+                audit(log_root, uid, pid, &request, "refused", &detail, None);
+                return GateResponse::Refused {
+                    reason: refusal.reason,
+                    fix: Some(refusal.fix),
+                };
+            }
+        }
+    }
+
     // `merge-feature --no-push` never advances shared trunk — this repo's
     // own `capability_families!` doc comment on the gate family is why it
     // stays gate-family regardless ("declaring a feature merged is a
@@ -145,7 +170,14 @@ pub fn resolve_gate(
         // The caller performs the local write." — nothing else for flowd
         // to do for `set-ci`/`set-default-branch`/`import`,
         // and (per this arm's own comment above) `merge-feature --no-push`.
-        let detail = format!("{} permitted for uid {uid}", request.command);
+        let detail = match &batch {
+            Some((name, members)) => format!(
+                "{} permitted for uid {uid}: batch {name}, members {}",
+                request.command,
+                members.join(", ")
+            ),
+            None => format!("{} permitted for uid {uid}", request.command),
+        };
         audit(
             log_root,
             uid,
@@ -157,6 +189,22 @@ pub fn resolve_gate(
         );
         forge_core::bound::wire::GateResponse::Done { output: detail }
     }
+}
+
+/// The batch name and member ids a `merge-feature --batch` request carries.
+fn batch_of(request: &GateRequest) -> Option<(String, Vec<String>)> {
+    if request.command != "merge-feature" {
+        return None;
+    }
+    let name = request.args.get("batch")?.as_str()?.to_string();
+    let members = request
+        .args
+        .get("members")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| m.as_str().map(str::to_string))
+        .collect();
+    Some((name, members))
 }
 
 /// Every passing run recorded for `sha` under `project`, as the workflow hash

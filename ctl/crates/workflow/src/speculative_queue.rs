@@ -77,22 +77,50 @@ pub fn compose_speculative_tree(
         }
     };
 
-    let ahead_entries: Vec<(String, String)> = db.merge_queue[..pos - 1]
+    let mut chain: Vec<(String, String)> = db.merge_queue[..pos - 1]
         .iter()
         .map(|e| (e.feature_id.clone(), e.branch_sha.clone()))
         .collect();
-
     let feature_entry = &db.merge_queue[pos - 1];
-    let feature_sha = feature_entry.branch_sha.clone();
+    chain.push((feature_id.to_string(), feature_entry.branch_sha.clone()));
 
-    let mut current_commit = trunk_head;
-    let mut entries_included = Vec::new();
+    let links = compose_chain(&trunk_head, &chain, "speculative merge: ", dir)?;
+    let (tree_sha, commit_sha) = links.last().cloned().expect("the chain holds the feature");
+    let expected_trunk_parent = if links.len() > 1 {
+        links[links.len() - 2].1.clone()
+    } else {
+        trunk_head
+    };
+    let entries_included = chain[..chain.len() - 1]
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
 
-    // 1. Merge each entry ahead in order onto current_commit
-    for (ahead_id, ahead_sha) in ahead_entries {
+    Ok(SpeculativeComposition {
+        tree_sha,
+        commit_sha,
+        expected_trunk_parent,
+        entries_included,
+    })
+}
+
+/// Merge each `(id, sha)` of `chain` in order onto `base` with `git merge-tree
+/// --write-tree` and `git commit-tree`, the message `<prefix><id>`. Returns each
+/// link's `(tree, commit)`. The first parent of every commit is the one before,
+/// so the first-parent chain of the last commit is `base` then one commit per
+/// link. A conflict names the link and its paths, and writes no ref.
+pub fn compose_chain(
+    base: &str,
+    chain: &[(String, String)],
+    message_prefix: &str,
+    dir: Option<&str>,
+) -> Result<Vec<(String, String)>, CompositionConflict> {
+    let mut current_commit = base.to_string();
+    let mut links = Vec::new();
+    for (id, sha) in chain {
         let r = forge_git::run_in(
             "git",
-            &["merge-tree", "--write-tree", &current_commit, &ahead_sha],
+            &["merge-tree", "--write-tree", &current_commit, sha],
             dir,
         );
         if !r.exit_ok {
@@ -104,22 +132,20 @@ pub fn compose_speculative_tree(
                 paths.push("composition-conflict".to_string());
             }
             return Err(CompositionConflict {
-                conflicting_feature: ahead_id,
+                conflicting_feature: id.clone(),
                 conflicting_paths: paths,
             });
         }
-
         let tree = match r.stdout.lines().next().map(str::trim) {
             Some(t) if !t.is_empty() => t.to_string(),
             _ => {
                 return Err(CompositionConflict {
-                    conflicting_feature: ahead_id,
+                    conflicting_feature: id.clone(),
                     conflicting_paths: vec!["invalid-merge-tree".to_string()],
                 });
             }
         };
-
-        let commit_msg = format!("speculative merge: {}", ahead_id);
+        let commit_msg = format!("{message_prefix}{id}");
         let commit_res = forge_git::run_in(
             "git",
             &[
@@ -128,7 +154,7 @@ pub fn compose_speculative_tree(
                 "-p",
                 &current_commit,
                 "-p",
-                &ahead_sha,
+                sha,
                 "-m",
                 &commit_msg,
             ],
@@ -136,7 +162,7 @@ pub fn compose_speculative_tree(
         );
         if !commit_res.exit_ok {
             return Err(CompositionConflict {
-                conflicting_feature: ahead_id,
+                conflicting_feature: id.clone(),
                 conflicting_paths: vec![format!(
                     "commit-tree failed: {}",
                     commit_res.stderr.trim()
@@ -144,70 +170,9 @@ pub fn compose_speculative_tree(
             });
         }
         current_commit = commit_res.stdout.trim().to_string();
-        entries_included.push(ahead_id);
+        links.push((tree, current_commit.clone()));
     }
-
-    let expected_trunk_parent = current_commit.clone();
-
-    // 2. Merge feature_id's branch onto current_commit
-    let r = forge_git::run_in(
-        "git",
-        &["merge-tree", "--write-tree", &current_commit, &feature_sha],
-        dir,
-    );
-    if !r.exit_ok {
-        let mut paths = parse_conflicting_paths(&r.stdout);
-        if paths.is_empty() {
-            paths = parse_conflicting_paths(&r.stderr);
-        }
-        if paths.is_empty() {
-            paths.push("composition-conflict".to_string());
-        }
-        return Err(CompositionConflict {
-            conflicting_feature: feature_id.to_string(),
-            conflicting_paths: paths,
-        });
-    }
-
-    let tree_sha = match r.stdout.lines().next().map(str::trim) {
-        Some(t) if !t.is_empty() => t.to_string(),
-        _ => {
-            return Err(CompositionConflict {
-                conflicting_feature: feature_id.to_string(),
-                conflicting_paths: vec!["invalid-merge-tree".to_string()],
-            });
-        }
-    };
-
-    let commit_msg = format!("speculative merge: {}", feature_id);
-    let commit_res = forge_git::run_in(
-        "git",
-        &[
-            "commit-tree",
-            &tree_sha,
-            "-p",
-            &current_commit,
-            "-p",
-            &feature_sha,
-            "-m",
-            &commit_msg,
-        ],
-        dir,
-    );
-    if !commit_res.exit_ok {
-        return Err(CompositionConflict {
-            conflicting_feature: feature_id.to_string(),
-            conflicting_paths: vec![format!("commit-tree failed: {}", commit_res.stderr.trim())],
-        });
-    }
-    let commit_sha = commit_res.stdout.trim().to_string();
-
-    Ok(SpeculativeComposition {
-        tree_sha,
-        commit_sha,
-        expected_trunk_parent,
-        entries_included,
-    })
+    Ok(links)
 }
 
 /// Crash injection point for testing failure and recovery.
@@ -233,6 +198,25 @@ pub fn set_crash_point(point: CrashPoint) {
 /// Enable or disable CAS validation for the current thread.
 pub fn set_disable_cas(disabled: bool) {
     DISABLE_CAS.set(disabled);
+}
+
+/// The crash point in force: the thread's, or the `FORGECTL_CRASH_*_PROMOTION`
+/// environment a subprocess test sets.
+pub fn crash_point() -> CrashPoint {
+    if CRASH_POINT.get() != CrashPoint::None {
+        CRASH_POINT.get()
+    } else if std::env::var("FORGECTL_CRASH_BEFORE_PROMOTION").is_ok() {
+        CrashPoint::BeforePromotion
+    } else if std::env::var("FORGECTL_CRASH_AFTER_PROMOTION").is_ok() {
+        CrashPoint::AfterPromotion
+    } else {
+        CrashPoint::None
+    }
+}
+
+/// Whether the compare-and-swap is off (`FORGECTL_DISABLE_CAS`, for the defeat run).
+pub fn cas_disabled() -> bool {
+    DISABLE_CAS.get() || std::env::var("FORGECTL_DISABLE_CAS").is_ok()
 }
 
 /// Whether the speculative queue is currently recomposing and rerunning entries.

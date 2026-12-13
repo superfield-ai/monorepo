@@ -1,11 +1,14 @@
-//! Pending batch proposals. Contract only.
+//! Pending batch proposals, and the record of a composed batch
+//! (`forgectl-merge-feature-lands-batch-local`).
 
 use crate::evidence::CandidateBinding;
 
 // Plan: forgectl-dynamic-lanes-and-pending-batches
 // Intent: derive interference from live inputs while preserving atomic admission.
 // Approach: explicit interference provenance and global barriers before pending-batch composition.
-// Status: contract types; the derivation, splitting and barrier logic lives in `crate::lanes`. The singleton queue remains authoritative.
+// Status: contract types; the derivation, splitting and barrier logic lives in `crate::lanes`. The singleton queue
+// and `batch-compose` both land work: a composed batch lands whole through `merge-feature --batch`, using
+// `lanes::TrunkRef` and `lanes::AdmissionRecord`. Splitting and `LiveGraph` still have no caller.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InterferenceEdge {
     pub left: String,
@@ -32,4 +35,99 @@ pub trait PendingBatchComposer {
     type Error;
     fn compose(&self, intent: &PendingBatchIntent) -> Result<Self::UnadmittedTree, Self::Error>;
     fn discard_unadmitted(&self, tree: Self::UnadmittedTree) -> Result<(), Self::Error>;
+}
+
+/// Where a composed batch stands. A batch is live until it lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BatchState {
+    Composed,
+    Landed,
+}
+
+impl BatchState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BatchState::Composed => "composed",
+            BatchState::Landed => "landed",
+        }
+    }
+}
+
+/// One member of a batch, in merge order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchMember {
+    pub id: String,
+    pub branch: String,
+    /// The branch tip the batch merged.
+    pub branch_sha: String,
+    /// 1-based position in the batch.
+    pub position: usize,
+    /// The `merge: <id>` commit of this member in the batch chain. It becomes
+    /// the member's `merge_commit` when the batch lands.
+    pub merge_commit: String,
+}
+
+/// One `gate-packages` line recorded for a batch tip by `batch-record`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchEvidence {
+    /// `pass`, `fail`, `void` or `refused`.
+    pub verdict: String,
+    pub sha: String,
+    pub tree: String,
+    pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<String>,
+    /// Always `hand-run` for now: no flowd run stands behind the line.
+    pub source: String,
+    pub recorded_at: u64,
+}
+
+/// A composed batch: the tested tip, the trunk it expects, and its members.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchRecord {
+    pub name: String,
+    pub expected_trunk: String,
+    pub tip_commit: String,
+    pub tip_tree: String,
+    pub state: BatchState,
+    pub members: Vec<BatchMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<BatchEvidence>,
+    pub composed_at: u64,
+    /// The admission, once the batch landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<crate::lanes::AdmissionRecord>,
+}
+
+impl BatchRecord {
+    /// The branch that points at the tip.
+    pub fn branch(&self) -> String {
+        batch_branch(&self.name)
+    }
+
+    /// Whether recorded evidence clears this tip: a `pass` for its sha and tree.
+    pub fn is_green(&self) -> bool {
+        self.evidence.as_ref().is_some_and(|e| {
+            e.verdict == "pass" && e.sha == self.tip_commit && e.tree == self.tip_tree
+        })
+    }
+
+    /// `green`, `red` (a recorded non-pass line) or `untested`.
+    pub fn verdict_label(&self) -> &'static str {
+        match &self.evidence {
+            _ if self.is_green() => "green",
+            Some(_) => "red",
+            None => "untested",
+        }
+    }
+
+    pub fn member_ids(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.id.clone()).collect()
+    }
+}
+
+/// `integration/<name>`.
+pub fn batch_branch(name: &str) -> String {
+    format!("integration/{name}")
 }

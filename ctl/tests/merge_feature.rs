@@ -50,6 +50,7 @@ fn merge_feature_pushes_trunk_when_origin_is_configured() {
                 id: "a".to_string(),
 
                 no_push: false,
+                batch: false,
             },
             None,
             0,
@@ -106,6 +107,7 @@ fn merge_feature_releases_the_claim() {
                 id: "a".to_string(),
 
                 no_push: true,
+                batch: false,
             },
             None,
             1_000,
@@ -159,6 +161,7 @@ fn merge_feature_no_push_flag_skips_push_even_with_origin() {
                 id: "a".to_string(),
 
                 no_push: true,
+                batch: false,
             },
             None,
             0,
@@ -214,6 +217,7 @@ fn merge_feature_without_a_push_config_still_lands_on_local_trunk() {
                 id: "a".to_string(),
 
                 no_push: false,
+                batch: false,
             },
             None,
             0,
@@ -255,6 +259,7 @@ fn merge_feature_refuses_cleanly_when_flowd_is_not_running() {
                 id: "a".to_string(),
 
                 no_push: false,
+                batch: false,
             },
             None,
             0,
@@ -313,6 +318,7 @@ fn merge_feature_refuses_when_the_branch_moved_since_the_gate_ran() {
                 id: "a".to_string(),
 
                 no_push: true,
+                batch: false,
             },
             None,
             0,
@@ -408,6 +414,7 @@ fn merge_feature_reclaims_the_cache_partition_of_the_worktree_it_removes() {
             Commands::MergeFeature {
                 id: "a".to_string(),
                 no_push: true,
+                batch: false,
             },
             None,
             1_000,
@@ -458,6 +465,7 @@ fn merge_feature_refuses_a_verdict_that_lacks_trunk_then_merges_after_rebase() {
                 id: "a".to_string(),
 
                 no_push: true,
+                batch: false,
             },
             None,
             0,
@@ -488,6 +496,7 @@ fn merge_feature_refuses_a_verdict_that_lacks_trunk_then_merges_after_rebase() {
                 id: "a".to_string(),
 
                 no_push: true,
+                batch: false,
             },
             None,
             0,
