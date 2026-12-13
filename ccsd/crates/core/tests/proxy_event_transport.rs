@@ -764,9 +764,16 @@ async fn a_proxy_that_dies_is_a_source_unavailable_and_one_that_ends_cleanly_is_
         monitor.all()
     );
 
-    // A killed proxy is a source unavailable.
+    // A killed proxy is a source unavailable. The proxy connects to the
+    // monitor lazily, from a helper thread, once it has an event to send, so
+    // its event reaching the monitor is what shows the transport is up. A kill
+    // before that would end no connection, and there would be no transport to
+    // lose.
     let mut dying = start_proxy(&core, &up, &ca, &sock, &[]);
     traffic(&dying, 1).await;
+    wait_for("the dying proxy's event", 20, || {
+        (monitor.events().len() >= 2).then_some(())
+    });
     let _ = dying.child.kill();
     let _ = dying.child.wait();
     monitor.wait_line("transport down", 20);
