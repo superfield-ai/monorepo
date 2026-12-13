@@ -413,11 +413,19 @@ fn start_proxy(core: &Core, up: &Upstream, up_ca: &PerRunCa, sock: &Path, extra:
     }
 }
 
+/// How long one proxied exchange may take, start to close. The proxy ends
+/// every exchange by closing the connection: after the upstream's answer, and
+/// after a refusal (`Connection: close`). So the reply is read to that close,
+/// never to a pause: a loaded host can be silent longer than any short idle
+/// limit before the proxied answer arrives.
+const EXCHANGE_DEADLINE: Duration = Duration::from_secs(30);
+
 async fn read_all(s: &mut (impl AsyncReadExt + Unpin)) -> String {
     let mut all = Vec::new();
     let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + EXCHANGE_DEADLINE;
     loop {
-        match tokio::time::timeout(Duration::from_millis(1500), s.read(&mut buf)).await {
+        match tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => all.extend_from_slice(&buf[..n]),
         }
@@ -643,10 +651,12 @@ async fn defeat_run_an_event_that_carries_the_request_line_fails_the_secret_test
 /// Sends `n` requests, each answered, and returns once all are.
 async fn traffic(p: &Proxy, n: usize) {
     for _ in 0..n {
+        let started = Instant::now();
         let r = request_via(p, DEST, GOOD_REQ).await;
         assert!(
             r.starts_with("HTTP/1.1 200 OK"),
-            "a proxied request failed: {r}"
+            "a proxied request failed after {:?}: {r}",
+            started.elapsed()
         );
     }
 }
