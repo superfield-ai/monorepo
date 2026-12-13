@@ -58,9 +58,11 @@ workspace `.cargo/config.toml`), and `scripts/check-release.sh` and
 so `CARGO_TARGET_DIR` wins when set, as it does for cargo. Tags in the monorepo: a bare `v<version>` is
 ctl's release tag, and no other product cuts one. A product that starts
 versioned releases names its tags `<product>/v<version>`. Plan-group tags,
-`<group>/vYYYY.MM.DD`, are shared by every product's groups. Melt's release tags `melt/vYYYY.MM.DD` each
-need a section in `melt/CHANGELOG.md` and move `DEFAULT_MELT_TAG` in
-`melt/crates/melt-cli/src/new.rs` (`melt/docs/design/new.md`, Pinning). The first
+`<group>/vYYYY.MM.DD`, are shared by every product's groups. Melt's release tags are semver,
+`melt/vX.Y.Z`, where X.Y.Z equals the melt crate version at the tagged commit (owner decision, 13 December
+2026). The first is `melt/v0.1.0`. `melt/v2026.11.03`, `.05` and `.06` are legacy date tags, and no new
+date tag is cut for melt. Each melt release tag needs a section in `melt/CHANGELOG.md` and moves
+`DEFAULT_MELT_TAG` in `melt/crates/melt-cli/src/new.rs` (`melt/docs/design/new.md`, Pinning). The first
 release cut from the monorepo was `v0.11.0` on 23 October 2026.
 
 1. **Bump the workspace version.** Every crate manifest in this workspace

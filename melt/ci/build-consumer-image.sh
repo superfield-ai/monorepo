@@ -2,7 +2,7 @@
 # Build the Melt consumer CI image for one melt release tag, locally (`consumer-melt-ci-image`,
 # docs/design/consumer-ci.md). It publishes nothing: melt/ci/publish-consumer-image.sh does that.
 #
-#   melt/ci/build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch, tag or commit sha>]
+#   melt/ci/build-consumer-image.sh <melt/vX.Y.Z, or a legacy date tag melt/v2026.11.0{3,5,6}> [--name <image:tag>] [--at <branch, tag or commit sha>]
 #
 # Run it from a monorepo checkout that holds the tag. It stages a build context under
 # ${MELT_CI_STAGING:-$HOME/tmp}, removed on exit:
@@ -17,7 +17,10 @@
 # Prints the built image id on the last line.
 set -euo pipefail
 
-usage() { echo "usage: build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch, tag or commit sha>]" >&2; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=release-tag-form.sh
+. "$here/release-tag-form.sh"
+usage() { echo "usage: build-consumer-image.sh $MELT_TAG_USAGE [--name <image:tag>] [--at <branch, tag or commit sha>]" >&2; exit 2; }
 tag=${1:-}
 [ -n "$tag" ] || usage
 shift
@@ -30,12 +33,12 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
-if ! [[ $tag =~ ^melt/v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[a-z0-9.]+)?$ ]]; then
-  echo "build-consumer-image: '$tag' is not a melt release tag (melt/vYYYY.MM.DD)" >&2
+# A -suffix is for --at test builds only: a real tag is exactly melt/vX.Y.Z or a legacy date tag.
+if ! melt_release_tag_ok "$tag" ${at:+suffix-ok}; then
+  echo "build-consumer-image: '$tag' is not a melt release tag $MELT_TAG_USAGE" >&2
   exit 2
 fi
 
-here=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 ref=${at:-$tag}
 if [ -z "$at" ]; then

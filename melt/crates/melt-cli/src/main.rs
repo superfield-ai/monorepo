@@ -660,9 +660,9 @@ mod tests {
 
         #[test]
         fn melt_tag_flag_writes_the_tag() {
-            let dir = scaffold("tag", &["--melt-tag", "melt/v2099.01.01"]);
+            let dir = scaffold("tag", &["--melt-tag", "melt/v99.0.0"]);
             let core = core_manifest(&dir);
-            assert!(core.contains("tag = \"melt/v2099.01.01\""), "{core}");
+            assert!(core.contains("tag = \"melt/v99.0.0\""), "{core}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 

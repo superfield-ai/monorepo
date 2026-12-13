@@ -4,6 +4,17 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-13: melt release tags are semver, `melt/vX.Y.Z`, and the first is `melt/v0.1.0`
+
+Status: owner decision of 13 December 2026, relayed by the carbonext release planning session, for feature `melt-semver-release-tags`. The rules are in [design/new.md](design/new.md), "Pinning", and in `melt/CHANGELOG.md`.
+Choice:
+- A melt release tag is `melt/vX.Y.Z`, where X.Y.Z equals the melt crate version at the tagged commit. Dates no longer name melt releases.
+- The first is `melt/v0.1.0` at `a234bfc60de3588b7caff486f3f94583b0959935`, the melt pin of the carbonext 0.1.0 release. The planning session pushes the tag after its changelog section lands. Until then `changelog_tags` lets the newest section wait for its tag, if its commit is on the trunk.
+- `melt/v2026.11.03`, `.05` and `.06` stay as legacy date tags. They are pushed, and carbonext cites one. No new date tag is cut.
+- A date tag sorts above `melt/v0.1.0` by semver, so no tool picks the newest melt tag by sorting. `DEFAULT_MELT_TAG` names it.
+- Melt crates inherit the shared workspace version. Before `melt/v0.2.0` they get their own literal version line (`design/new.md`, "How the melt version moves").
+Alternatives: keeping date tags (not taken: they name nothing the crates say, and consumers already write `version = "0.1.0"`); retagging the date tags (not taken: they are pushed and cited).
+
 ## 2026-12-03: carbonext staging and development hosts run on one account, with the full risk accepted
 
 Status: owner decisions of 1 and 3 December 2026, for feature `ccsd-hand-bound-db-session-renewal`. The rules and the limits are in [design/deploy.md](design/deploy.md), "Operator order for a new host", "The one-account model".

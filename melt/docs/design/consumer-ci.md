@@ -38,7 +38,7 @@ Copy the image of your app's melt tag into the `FROM` line of your app's `ci/Doc
 - `melt/ci/consumer-image-test.sh <image>` runs the image tests: the tools test, the offline test, and the git-cache defeat run. Its `app-crates` mode runs the app-crates test and its defeat run (see "An app's own crates").
 - `melt/ci/publish-consumer-image.sh <tag>` is the owner's step. It builds, runs every test, pushes to `ghcr.io/superfield-ai/melt-ci:<tag with / as ->`, and records the registry digest in the table above. It needs `docker login ghcr.io` with write access to the org's packages. The registry choice is in `docs/decisions.md`, 2026-11-04.
 
-Cut a melt release in this order: tag it (`new.md`, Pinning), publish its image, then commit the new row with the `DEFAULT_MELT_TAG` move.
+Cut a melt release in this order: land its `melt/CHANGELOG.md` section with the `DEFAULT_MELT_TAG` move, push its tag `melt/vX.Y.Z` (`new.md`, Pinning), then publish its image and commit the new row. Both scripts accept `melt/vX.Y.Z` and the three legacy date tags `melt/v2026.11.03`, `.05` and `.06`, and refuse any other form (`melt/ci/release-tag-form.sh`).
 
 ## A consumer's first CI config
 
