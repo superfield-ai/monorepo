@@ -413,11 +413,19 @@ fn start_proxy(core: &Core, up: &Upstream, up_ca: &PerRunCa, sock: &Path, extra:
     }
 }
 
+/// How long one proxied exchange may take, start to close. The proxy ends
+/// every exchange by closing the connection: after the upstream's answer, and
+/// after a refusal (`Connection: close`). So the reply is read to that close,
+/// never to a pause: a loaded host can be silent longer than any short idle
+/// limit before the proxied answer arrives.
+const EXCHANGE_DEADLINE: Duration = Duration::from_secs(30);
+
 async fn read_all(s: &mut (impl AsyncReadExt + Unpin)) -> String {
     let mut all = Vec::new();
     let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + EXCHANGE_DEADLINE;
     loop {
-        match tokio::time::timeout(Duration::from_millis(1500), s.read(&mut buf)).await {
+        match tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => all.extend_from_slice(&buf[..n]),
         }
@@ -643,10 +651,12 @@ async fn defeat_run_an_event_that_carries_the_request_line_fails_the_secret_test
 /// Sends `n` requests, each answered, and returns once all are.
 async fn traffic(p: &Proxy, n: usize) {
     for _ in 0..n {
+        let started = Instant::now();
         let r = request_via(p, DEST, GOOD_REQ).await;
         assert!(
             r.starts_with("HTTP/1.1 200 OK"),
-            "a proxied request failed: {r}"
+            "a proxied request failed after {:?}: {r}",
+            started.elapsed()
         );
     }
 }
@@ -754,9 +764,16 @@ async fn a_proxy_that_dies_is_a_source_unavailable_and_one_that_ends_cleanly_is_
         monitor.all()
     );
 
-    // A killed proxy is a source unavailable.
+    // A killed proxy is a source unavailable. The proxy connects to the
+    // monitor lazily, from a helper thread, once it has an event to send, so
+    // its event reaching the monitor is what shows the transport is up. A kill
+    // before that would end no connection, and there would be no transport to
+    // lose.
     let mut dying = start_proxy(&core, &up, &ca, &sock, &[]);
     traffic(&dying, 1).await;
+    wait_for("the dying proxy's event", 20, || {
+        (monitor.events().len() >= 2).then_some(())
+    });
     let _ = dying.child.kill();
     let _ = dying.child.wait();
     monitor.wait_line("transport down", 20);

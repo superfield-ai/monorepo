@@ -589,6 +589,11 @@ pub struct Options {
     pub health_deadline: Duration,
     pub poll: Duration,
     pub stop_grace_secs: u64,
+    /// Whether the jobs of this run run, decided by the caller. `None` is the default rule: jobs run only when some
+    /// service of the same deployment changes. `melt deploy` sets it under `fastenv.accounts`, where each workload
+    /// account is a deployment of its own on a server of its own, so a job's deployment holds no service and the
+    /// rule is applied across every account's plan instead ("Separate accounts" in `melt/docs/design/deploy.md`).
+    pub run_jobs: Option<bool>,
     #[doc(hidden)]
     pub defeat: Defeat,
 }
@@ -599,6 +604,7 @@ impl Default for Options {
             health_deadline: Duration::from_secs(60),
             poll: Duration::from_millis(100),
             stop_grace_secs: 10,
+            run_jobs: None,
             defeat: Defeat::None,
         }
     }
@@ -1865,7 +1871,10 @@ impl<'a> Deployer<'a> {
         let job_plan = self.plan_jobs(desired, Some(&st))?;
         // Jobs run only when some service changes, as on the legacy launcher, so a repeat of the same release
         // touches nothing.
-        let run_jobs = plan.iter().any(|p| p.action != Action::Adopt);
+        let run_jobs = self
+            .opts
+            .run_jobs
+            .unwrap_or_else(|| plan.iter().any(|p| p.action != Action::Adopt));
         let mut done: Vec<(String, Option<Applied>, bool)> = Vec::new();
         for step in desired.steps() {
             let name = match step {

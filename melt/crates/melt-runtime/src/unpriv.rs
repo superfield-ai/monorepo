@@ -842,6 +842,60 @@ unsafe fn become_account(uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Run `cmd` as the account `uid`/`gid` and nothing more: between `fork` and `exec` the child sets `no_new_privs`,
+/// drops every supplementary group, sets its real, effective and saved UID and GID to the account's
+/// ([`become_account`]), and drops every capability ([`drop_capabilities`]). `melt deploy` starts the native
+/// client of each workload account this way under `accounts: separate` with `fastenv.accounts`, so the controller
+/// that dials an account's fastenv server has that server's UID ("Separate accounts" in
+/// `melt/docs/design/deploy.md`). The invoking account needs `CAP_SETUID` and `CAP_SETGID` unless it already is
+/// the account.
+///
+/// One case is let through: a process that already runs as exactly `uid` and `gid` (real, effective and saved)
+/// and may not call `setgroups` keeps the supplementary groups it was started with. Without `CAP_SETGID` it holds
+/// nothing it could give up there. This is the one-account CI host, where the tests take the accounts as UIDs of
+/// one process (`melt/docs/decisions.md`). The deploy never asks for it on a real host: the deploying UID is
+/// refused as a workload account.
+pub fn as_account(cmd: &mut Command, uid: u32, gid: u32) {
+    // SAFETY: the closure makes only raw system calls and allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            match become_account(uid, gid) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) && already(uid, gid) => {}
+                Err(e) => return Err(e),
+            }
+            // `become_account` stops at the first failing call, so after a let-through `setgroups` the ids are
+            // set again here. Each is a no-op for a process that already holds them.
+            for r in [
+                libc::syscall(libc::SYS_setresgid, gid, gid, gid),
+                libc::syscall(libc::SYS_setresuid, uid, uid, uid),
+            ] {
+                if r != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            drop_capabilities()
+        });
+    }
+}
+
+/// This process's real, effective and saved UID and GID are all `uid` and `gid`. Raw system calls only.
+///
+/// # Safety
+///
+/// Callable between `fork` and `exec`.
+unsafe fn already(uid: u32, gid: u32) -> bool {
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    let (mut rg, mut eg, mut sg) = (0, 0, 0);
+    libc::getresuid(&mut r, &mut e, &mut s) == 0
+        && libc::getresgid(&mut rg, &mut eg, &mut sg) == 0
+        && [r, e, s] == [uid; 3]
+        && [rg, eg, sg] == [gid; 3]
+}
+
 /// Remove a container directory. When a service ran as an account of its own, the directories it owns hold its
 /// files, which the invoking account cannot remove: `rm` runs as their owner first to empty them, and the invoking
 /// account then removes the rest. The common case, every directory the invoking account's, is one removal.

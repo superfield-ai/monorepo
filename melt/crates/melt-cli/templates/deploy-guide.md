@@ -83,15 +83,39 @@ These hand steps are for a development or staging host that serves the release. 
    done &
    ```
 
-   On the serving host, start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Put the service's public key in place of `SERVICE_KEY`. `--seal-service-uid` is your UID on the serving host, the account the forward logs in as, which owns the socket. Keep CCSD running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`, with the same seal flags.
+   On the serving host, first start CCSD's audit sink and audit verifier, and keep both running. CCSD signs an audit record for every grant, renewal and refusal and keeps it in its journal. `ccsd-audit-shipper`, which CCSD starts itself, copies each record to the sink. The verifier reads each record back from the sink and signs a receipt for it. CCSD compacts its journal only behind such a receipt, so without these two the journal grows until CCSD refuses every call ("Limits" below). Install `ccsd-audit-sink`, `ccsd-audit-verifier` and `ccsd-audit-shipper` from the build host and check them as you check `ccsd`.
+
+   `ccsd-ctl verifier-key create` makes the verifier's key once. It writes the seed file with mode 0600, refuses to replace a file that exists, and prints `KEYID:PUBKEY`. The block keeps that line in `issuer.key`, because the verifier takes the key ID before the colon and CCSD pins the whole line with `--receipt-issuer-key`. The verifier learns CCSD's audit keys from CCSD's socket with `--core-socket` and `--core-uid` (ccsd ADR 0032). So it signs a receipt only once every earlier record of the store is in the sink, and it waits until CCSD is up. `shipper.json` names the account of the shipper and of the verifier, and the two sockets. Here all three run as you, each in a directory of its own with mode 0700.
+
+   ```sh
+   # On the serving host.
+   audit=/var/lib/ccsd/__NAME__/audit
+   mkdir -p -m 700 "$audit" "$audit/sink" "$audit/verifier"
+   [ -e "$audit/verifier/seed" ] || ccsd-ctl verifier-key create "$audit/verifier/seed" > "$audit/issuer.key"
+   cat > "$audit/shipper.json" <<JSON
+   {"uid": $(id -u), "sink_socket": "$audit/sink.sock", "verifier_socket": "$audit/verifier.sock", "verifier_uid": $(id -u)}
+   JSON
+   issuer=$(cat "$audit/issuer.key")
+   ccsd-audit-sink --dir "$audit/sink" --socket "$audit/sink.sock" &
+   ccsd-audit-verifier --serve "$audit/verifier.sock" --sink "$audit/sink.sock" \
+     --seed-file "$audit/verifier/seed" --key-id "${issuer%%:*}" \
+     --core-socket /var/lib/ccsd/__NAME__/core.sock --core-uid "$(id -u)" &
+   ```
+
+   Then start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Put the service's public key in place of `SERVICE_KEY`. `--seal-service-uid` is your UID on the serving host, the account the forward logs in as, which owns the socket. `--audit-shipper` makes CCSD start the shipper as the account `shipper.json` names, and start it again when it exits. `--receipt-issuer-key` pins the verifier's key. Keep CCSD running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`, with the same seal and audit flags.
 
    ```sh
    # On the serving host.
    ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" \
      --store /var/lib/ccsd/__NAME__/store --create-store --admin "$(id -u)" \
      --pg-broker "$(id -u)=melt-pg" \
-     --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY
+     --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY \
+     --audit-shipper /var/lib/ccsd/__NAME__/audit/shipper.json \
+     --audit-shipper-bin "$(command -v ccsd-audit-shipper)" \
+     --receipt-issuer-key "$(cat /var/lib/ccsd/__NAME__/audit/issuer.key)"
    ```
+
+   With the key pinned, only the verifier's receipt lets CCSD drop audit records from its journal, and only records the sink holds. When no valid receipt arrives for 60 seconds, CCSD refuses each new grant and each broker reauthorization with code 22 (`AuditDeadline`) until one does (ccsd ADR 0024). A stopped sink or verifier therefore stops new database connections after a minute. A restarted one lifts the refusal, and no record is lost, because CCSD keeps every record the sink has not confirmed. "Shipping CCSD's audit records" below covers the sink on the control host and a store that ran before these flags.
 
    CCSD refuses to start while the socket is missing, and while another UID holds it. In that second case it names `--seal-service-uid`. It never falls back to a key on its own disk. While the forward is down, CCSD refuses each call that needs the key with `Unavailable`. Once ssh connects again, the same CCSD process serves again. A process of your account on the serving host can still ask the service for unseals through the socket while the forward is up. Root there can read the keys in CCSD's memory (ccsd ADR 0022, "Residual risks of `operator-seal-remote-ssh`").
 
@@ -288,6 +312,18 @@ Do this move before you install a `ccsd` that no longer has the software seal (c
 
 Under a `team` policy, a plain `seal migrate` and a plain `seal erase-retired` are refused `QuorumRequired`. For each, write the request with `ccsd-ctl --socket "$sock" seal request migrate /var/lib/ccsd/__NAME__/seal.sock --out-dir DIR`, or `seal request erase-retired --out-dir DIR`. The roster's approvers read it with `ccsd-approver show` and sign it with `ccsd-approver sign`. `ccsd-approver bundle` joins the signatures into one file. Then run the step with `--bundle FILE` added (ccsd ADR 0029).
 
+## Shipping CCSD's audit records
+
+Step 1 of "The first deploy" runs the sink and the verifier on the serving host. That is the default, and it has these limits:
+
+- The sink is a directory of write-once files (ccsd ADR 0023). It gives no retention guarantee against root on the serving host, or against your account, which runs CCSD, the sink and every workload. A taken-over workload could remove records the sink holds. A real object-lock or WORM sink is not built.
+- Nothing prunes the sink's directory. It grows by the size of every audit record CCSD signs, which is most of what the journal grew by before. Watch its size as you watch the store's.
+- After a reboot, start the sink and the verifier of step 1 before CCSD, with the same lines without the key line. Or run all three under your host's process supervisor.
+
+**The sink and the verifier on the control host.** You may run the sink and the verifier on your control host beside the seal service instead. The same supervised `ssh` then carries their two sockets to the serving host with two more `-R` options, and CCSD's socket back to the control host with `-L` for the verifier's `--core-socket`. `--core-uid` is then your UID on the control host, the account that runs the forward, so the verifier's check of who answers on CCSD's socket checks the forward only. The trade: the records the sink holds survive a lost serving host, and root on the serving host cannot remove them. But a forward that stays down for more than 60 seconds makes CCSD refuse new grants and broker reauthorization with code 22 until it is back, as a stopped verifier does. With the forward of step 1 down, CCSD also cannot unseal. No test runs this layout. The layout of step 1 is the one the tests run.
+
+**A store that ran before these flags.** Stop CCSD, run the audit block of step 1, and start CCSD again with `--store-id` and the three audit flags. CCSD's journal still holds every record it signed since the store was made. The shipper sends the earlier epochs of the store first, and the verifier signs no receipt for the current epoch until they are in the sink (ccsd ADR 0032). Until the first receipt, CCSD refuses new grants with code 22. A journal of 2.7 MB holds about 11,000 records, which ship in under a minute. Then CCSD compacts the journal at its next receipt once it is half full.
+
 ## A dev deployment
 
 `runbooks/deployment-dev.yaml` brings the server up on one developer host through `melt dev up`, and records each step. It uses `deploy/dev.yaml` and `deploy/dev.relay.json`. There is no database and no CCSD. The host needs the fastenv host grant and a delegated cgroup v2 subtree, and you are not root.
@@ -404,7 +440,7 @@ An app behind a CCSD broker builds one pool for each database role it uses, such
 - One account runs CCSD, the brokers, `melt deploy` and every workload. A workload can open CCSD's socket as you, its administrator, and you are the broker's UID too. So a workload that is taken over could ask CCSD for a database password. Superfield's owner has accepted that risk for development and staging only, never for production. The shared account is CCSD's administrator, so a taken-over workload could change the policy, replace stored secrets, bind sessions and get any secret released to that account (read in code, not run). The shared account also owns CCSD's vault. The key stays in the seal service on your control host, but while the forward is up a process of the shared account can ask that service to unseal (ccsd ADR 0022). The owner's acceptance of 3 December 2026 of the vault and its key file under one account now covers only `melt dev` and test fixtures. CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). This guide does not cover that: `session keep` cannot start such a broker, and a session `ccsd-ctl session bind` binds for it is never renewed, so it ends after 60 seconds.
 - A workload that runs under another UID than yours gets no kept session, because only a session's owner may renew it. `ccsd-ctl session bind --uid` gives it 60 seconds, for a password stored for that UID.
 - These steps do not work as root. `ccsd-ctl` refuses root as a secret's owner and as a session's principal, and the broker refuses to run as root.
-- A kept or supervised session is not served without limit. Every renewal is a record in CCSD's journal, which holds at most 64 MiB and is never compacted. By an estimate from one measurement (270 bytes each 20 seconds for each session), the three sessions of steps 4 and 7 fill it in about 19 days, and the seven with those of step 6 in about 8 days. Other calls fill it sooner. CCSD then refuses every call (`JournalFault`). No command compacts it. Watch the size of `journal.log` in the store.
+- A kept or supervised session is not served without limit. Every renewal is a record in CCSD's journal, which holds at most 64 MiB. CCSD compacts the journal while it runs, once it is half full and the verifier of step 1 has signed a receipt for the records it drops (ccsd ADR 0024). A compaction keeps one record for all the renewals of each session that is still open, so kept sessions take the journal back under half after each compaction. Without the sink and the verifier nothing is compacted. Then, by an estimate from one measurement (270 bytes each 20 seconds for each session), the three sessions of steps 4 and 7 fill the journal in about 19 days, and the seven with those of step 6 in about 8 days. CCSD then refuses every call (`JournalFault`). `ccsd-ctl journal compact --store DIR` compacts the journal of a stopped CCSD. Watch the size of `journal.log` in the store, and CCSD's warning at 75 percent.
 - `ccsd --pg-workload FILE` makes CCSD's daemon start one broker for each session bound for that workload. The daemon starts it again when it exits (ccsd ADR 0013, "Broker supervision"). It does not renew a session that `ccsd-ctl session bind` binds. CCSD renews only a session its fastenv watcher bound (`ccsd --fastenv`).
 - A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor. It renews the broker's session and binds a new one when CCSD says the session is over, never after a denial (ccsd ADR 0035).
 - `ccsd-ctl session bind` states the workload's image digest. No lifecycle watcher observed the workload, so CCSD trusts the administrator's statement.

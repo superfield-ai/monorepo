@@ -40,9 +40,14 @@ const MAINTENANCE: u16 = 6582;
 const STAGING: u16 = 6583;
 const SEED: u16 = 6584;
 const SCRATCH: u16 = 6585;
+/// The admin role's broker on the second database, `audit` (feature `melt-snapshot-covers-several-databases`).
+const AUDIT: u16 = 6586;
 
 /// The seed of the first release: the schema and a row.
 const SEED_V1: &str = "q -c \"create table if not exists kept (v text primary key); insert into kept values ('by v1') on conflict do nothing\"";
+
+/// The first release's seed, and a second database `audit` on the same server.
+const SEED_TWO: &str = "q -c \"create table if not exists kept (v text primary key); insert into kept values ('by v1') on conflict do nothing\" && q -c \"create database audit\"";
 
 /// A migration that changes the schema and the rows, commits, and then fails.
 const SEED_FAILING: &str = "q -c \"alter table kept add column extra int; create table added_by_v2 (x int); insert into kept values ('by v2')\" && exit 3";
@@ -61,6 +66,8 @@ struct Host {
     seed: Dir,
     /// On `melt_verify`: a backup's check restores into it.
     scratch: Dir,
+    /// On `audit`, the second database a snapshot of two covers.
+    audit: Dir,
     /// Renew the brokers' sessions for as long as the host lives.
     _renew: Vec<KeepAlive>,
     port: u16,
@@ -158,6 +165,7 @@ impl Host {
         let staging = serve("st", STAGING, "melt_restore");
         let seed = serve("sd", SEED, "postgres");
         let scratch = serve("vf", SCRATCH, "melt_verify");
+        let audit = serve("au", AUDIT, "audit");
         Host {
             dir,
             ccsd,
@@ -166,6 +174,7 @@ impl Host {
             staging,
             seed,
             scratch,
+            audit,
             _renew: renew,
             port,
             password,
@@ -188,10 +197,24 @@ impl Host {
 
     /// [`Host::spec`], and with `scratch` the snapshot also names the scratch broker a backup's check needs.
     fn spec_with(&self, seed_sh: &str, app_tag: &str, scratch: bool) -> String {
+        self.spec_full(seed_sh, app_tag, scratch, false)
+    }
+
+    /// [`Host::spec_with`], and with `two` the snapshot also covers `audit` through its own broker
+    /// (`snapshot: databases:`).
+    fn spec_full(&self, seed_sh: &str, app_tag: &str, scratch: bool, two: bool) -> String {
         let scratch = if scratch {
             format!(
                 ", scratch: {{endpoint: {}, socket: {SCRATCH}}}",
                 self.scratch.0.display()
+            )
+        } else {
+            String::new()
+        };
+        let databases = if two {
+            format!(
+                ", databases: [{{name: audit, broker: {{endpoint: {}, socket: {AUDIT}}}}}]",
+                self.audit.0.display()
             )
         } else {
             String::new()
@@ -206,7 +229,7 @@ impl Host {
         format!(
             "release: pg\n\
              runtime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
-             snapshot: {{service: postgres, before: seed, pg_bin: {BIN}, brokers: {{maintenance: {{endpoint: {mt}, socket: {MAINTENANCE}}}, staging: {{endpoint: {st}, socket: {STAGING}}}{scratch}}}}}\n\
+             snapshot: {{service: postgres, before: seed, pg_bin: {BIN}, brokers: {{maintenance: {{endpoint: {mt}, socket: {MAINTENANCE}}}, staging: {{endpoint: {st}, socket: {STAGING}}}{scratch}}}{databases}}}\n\
              jobs:\n  - name: seed\n    image: {image}\n{layout}\
              \x20   entrypoint: [/bin/sh, -c]\n\
              \x20   args: ['{script}']\n\
@@ -278,12 +301,27 @@ impl Host {
 
     /// A login through the health check's broker, with no password, and one query.
     fn sql(&self, q: &str) -> Result<String, String> {
+        self.sql_through(&self.health, HEALTH, "postgres", q)
+    }
+
+    /// A login through the admin role's broker on `audit`, with no password, and one query.
+    fn audit_sql(&self, q: &str) -> Result<String, String> {
+        self.sql_through(&self.audit, AUDIT, "audit", q)
+    }
+
+    fn sql_through(
+        &self,
+        broker: &Dir,
+        socket: u16,
+        database: &str,
+        q: &str,
+    ) -> Result<String, String> {
         let mut c = Connection::connect(&ConnectOptions {
-            host: self.health.0.display().to_string(),
-            port: HEALTH,
+            host: broker.0.display().to_string(),
+            port: socket,
             user: "postgres".into(),
             password: Redacted::new(String::new()),
-            database: "postgres".into(),
+            database: database.into(),
             timeout: Some(Duration::from_secs(30)),
             statement_timeout: None,
         })
@@ -325,6 +363,7 @@ impl Host {
             &self.staging.0,
             &self.seed.0,
             &self.scratch.0,
+            &self.audit.0,
         ] {
             out.extend(files_holding(d, self.password.as_bytes()));
         }
@@ -519,4 +558,84 @@ fn a_legacy_backup_without_the_scratch_broker_is_refused_by_name() {
         "0"
     );
     assert_eq!(h.no_secret_scan(), Vec::<PathBuf>::new());
+}
+
+/// Feature `melt-snapshot-covers-several-databases`, criterion 7: on the legacy launcher a backup and a restore of
+/// two databases on one server, `postgres` and `audit`, go through the admin role's real CCSD brokers, one per
+/// database, and succeed. No password file, `.pgpass` file or `PGPASSFILE` is written: the tool containers' environment
+/// is empty, and the scan finds nothing under the deploy directory, CCSD's store or any broker's endpoint.
+#[test]
+fn a_backup_and_restore_of_two_databases_go_through_ccsd_brokers_with_no_password_or_pgpass_file() {
+    let h = Host::new("two");
+    // The first deploy creates `audit`. Its snapshot before the seed covers `postgres` alone, because `audit` does
+    // not exist until the seed runs.
+    let (code, out) = h.melt(&[], Some(&h.spec_full(SEED_TWO, "1", true, false)));
+    assert_eq!(code, 0, "{out}");
+    h.audit_sql("create table entries (n int primary key, what text not null); insert into entries select i, 'audit ' || i from generate_series(1, 50) i")
+        .unwrap();
+    h.sql("insert into kept values ('row a')").unwrap();
+    let audit_rows = || {
+        h.audit_sql("select count(*)::text || ':' || string_agg(what, ',' order by n) from entries")
+            .unwrap()
+    };
+    let (state, audit) = (h.state(), audit_rows());
+
+    let (code, bout) = h.melt(&["backup"], Some(&h.spec_full(SEED_TWO, "1", true, true)));
+    assert_eq!(code, 0, "{bout}");
+    let line = bout
+        .lines()
+        .find(|l| {
+            l.starts_with("backup ")
+                && l.contains(": database audit: taken, and restored into a scratch database")
+        })
+        .unwrap_or_else(|| panic!("no backup of audit in the run:\n{bout}"));
+    let label = line["backup ".len()..line.find(':').unwrap()].to_string();
+    assert!(
+        bout.contains(&format!("backup {label}: database postgres: taken")),
+        "{bout}"
+    );
+    let snap = h.dir.join("runtime/deploy/snapshots").join(&label);
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(snap.join("snapshot.json")).unwrap()).unwrap();
+    let names: Vec<&str> = record["databases"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no databases in {record}"))
+        .iter()
+        .map(|e| e["database"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["postgres", "audit"], "{record}");
+    assert!(fs::read(snap.join("databases/audit/dump"))
+        .unwrap()
+        .starts_with(b"PGDMP"));
+    assert_eq!(last_backup(&h)["outcome"], "taken");
+
+    // Rows written after the backup, in both databases, which the restore removes.
+    h.sql("insert into kept values ('row late')").unwrap();
+    h.audit_sql("insert into entries values (51, 'late')")
+        .unwrap();
+    assert_ne!((h.state(), audit_rows()), (state.clone(), audit.clone()));
+    let (code, rout) = h.melt(&["restore", &label], None);
+    assert_eq!(code, 0, "{rout}");
+    for d in ["postgres", "audit"] {
+        assert!(
+            rout.contains(&format!("database {d} is back at snapshot {label}")),
+            "{rout}"
+        );
+    }
+    assert_eq!((h.state(), audit_rows()), (state, audit));
+    assert_eq!(
+        h.sql("select count(*)::text from pg_database where datname ~ '^melt_(restore|verify)'")
+            .unwrap(),
+        "0"
+    );
+
+    assert!(!h.dir.join("runtime/secrets").exists(), "no secret copied");
+    assert_eq!(h.no_secret_scan(), Vec::<PathBuf>::new());
+    for text in [&out, &bout, &rout] {
+        assert!(
+            !text.contains(&h.password),
+            "the run's output holds the password"
+        );
+        assert!(!text.contains("PGPASSFILE"), "{text}");
+    }
 }

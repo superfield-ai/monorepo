@@ -45,6 +45,9 @@ pub(crate) const BACKUP_LOG: &str = "backups.jsonl";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Backup {
     pub label: String,
+    /// Every database the backup covers, the snapshot's own first, when the spec names several
+    /// (`snapshot: databases:`). Empty when it names none.
+    pub databases: Vec<String>,
     /// The backups the retention removed, oldest first.
     pub removed: Vec<String>,
 }
@@ -78,7 +81,11 @@ pub(crate) fn run_with(tools: &Tools, spec: &Spec, defeat: Defeat) -> Result<Bac
     .and_then(|label| {
         let removed = prune(spec, snap.keep_backups, defeat.ignore_kind)
             .map_err(|e| format!("backup {label} was taken, and the retention failed: {e}"))?;
-        Ok(Backup { label, removed })
+        Ok(Backup {
+            label,
+            removed,
+            databases: snapshot::listed_databases(spec),
+        })
     });
     record(spec, &result);
     result
@@ -322,10 +329,20 @@ fn cli_held(spec: &Spec, defeat: CliDefeat) -> Result<Report, String> {
 pub(crate) fn report(result: Result<Backup, String>) -> Report {
     match result {
         Ok(b) => {
-            let mut lines = vec![format!(
-                "backup {}: taken, and restored into a scratch database that was dropped again",
-                b.label
-            )];
+            let mut lines: Vec<String> = if b.databases.is_empty() {
+                vec![format!(
+                    "backup {}: taken, and restored into a scratch database that was dropped again",
+                    b.label
+                )]
+            } else {
+                b.databases
+                    .iter()
+                    .map(|d| format!(
+                        "backup {}: database {d}: taken, and restored into a scratch database that was dropped again",
+                        b.label
+                    ))
+                    .collect()
+            };
             lines.extend(
                 b.removed
                     .iter()

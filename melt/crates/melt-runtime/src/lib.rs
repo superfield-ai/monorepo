@@ -87,4 +87,4 @@ pub use rootless::Mode;
 pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
 pub use store::{ImageStore, ImportCaps, ResolvedImage};
 pub use telemetry::{SpanSink, TelemetryConfig, DEFAULT_SAMPLE_INTERVAL};
-pub use unpriv::{Tier, TIER_CAP};
+pub use unpriv::{as_account, Tier, TIER_CAP};

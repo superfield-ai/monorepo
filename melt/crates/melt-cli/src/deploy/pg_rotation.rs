@@ -583,6 +583,9 @@ pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
         return out;
     }
     let mut seen: Vec<(u32, String)> = Vec::new();
+    // `provider: fastenv` with `fastenv.accounts`: the account is the workload's `account`, and its `user` is a user
+    // of its image, which no host account stands in for.
+    let native = !spec.fastenv_accounts.is_empty();
     for (kind, w) in spec
         .jobs
         .iter()
@@ -590,6 +593,34 @@ pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
         .chain(spec.services.iter().map(|w| ("service", w)))
     {
         let at = format!("{kind} {}", w.name);
+        if native {
+            let section = if kind == "job" { "jobs" } else { "services" };
+            let Some(uid) = w.account else {
+                out.push(format!(
+                    "accounts: separate: {section}.{}.account is missing. On provider: fastenv each workload names the host UID of its fastenv.accounts entry, and its user is a user of its image, not a host account",
+                    w.name
+                ));
+                continue;
+            };
+            if uid == 0 {
+                out.push(format!(
+                    "accounts: separate: {section}.{}.account is root (0)",
+                    w.name
+                ));
+            } else if uid == admin {
+                out.push(format!(
+                    "accounts: separate: {section}.{}.account is UID {uid}, the deploying UID, which is CCSD's administrator. The administrator's account runs no workload",
+                    w.name
+                ));
+            } else if let Some((_, other)) = seen.iter().find(|(u, _)| *u == uid) {
+                out.push(format!(
+                    "accounts: separate: {at} and {other} both name account {uid}. Each workload runs as an account of its own"
+                ));
+            } else {
+                seen.push((uid, at));
+            }
+            continue;
+        }
         let user = w.user.as_deref();
         // Digits and one colon only: `+5001` parses as a number and is no account name.
         let strict = user.is_some_and(|u| u.bytes().all(|b| b.is_ascii_digit() || b == b':'));
@@ -651,6 +682,9 @@ pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
             ));
         }
     }
+    if native {
+        out.extend(native_account_refusals(spec));
+    }
     for (i, d) in spec.telemetry_readers.iter().enumerate() {
         let at = format!("accounts: separate: telemetry_readers[{i}] ({})", d.role);
         if d.owner_uid == admin {
@@ -673,6 +707,46 @@ pub(crate) fn account_refusals(spec: &Spec) -> Vec<String> {
             out.push(format!(
                 "{at}: broker_uid {} is the account of {w}. A broker's account runs no workload",
                 d.broker_uid
+            ));
+        }
+    }
+    out
+}
+
+/// The account rules of `fastenv.accounts` that need the workloads' accounts: a `pg_rotation` entry's `owner_uid` is
+/// the account of the workload whose database entry it rotates, because the broker reads the job's host UID, which
+/// is now its account's, as the session's owner. And every account serves a workload.
+fn native_account_refusals(spec: &Spec) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in &spec.pg_rotation {
+        for w in spec.jobs.iter().chain(&spec.services) {
+            let hit = w.databases.iter().any(|e| {
+                e.role == d.role
+                    && e.name == d.database
+                    && matches!(&e.credentials, DbCredentials::Broker { endpoint, socket, .. }
+                        if *endpoint == d.broker.endpoint && *socket == d.broker.socket)
+            });
+            if hit && w.account.is_some_and(|a| a != d.owner_uid) {
+                out.push(format!(
+                    "accounts: separate: pg_rotation {}: owner_uid {} is not the account of {} ({}), whose database entry it rotates. The broker reads the job's host UID, its account's, as the session's owner",
+                    d.role,
+                    d.owner_uid,
+                    w.name,
+                    w.account.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    for (i, a) in spec.fastenv_accounts.iter().enumerate() {
+        if !spec
+            .jobs
+            .iter()
+            .chain(&spec.services)
+            .any(|w| w.account == Some(a.uid))
+        {
+            out.push(format!(
+                "accounts: separate: fastenv.accounts[{i}] (UID {}) serves no workload. Name it in the account of the workload it runs, or remove it",
+                a.uid
             ));
         }
     }

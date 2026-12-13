@@ -21,7 +21,7 @@ use fastenv::backend::{
 };
 use fastenv::journal::SystemClock;
 use fastenv::reservations::{ControllerIdentity, DurableRecord, Liveness, Replica};
-use melt_runtime::native::{Deployer, Options, State};
+use melt_runtime::native::{Deployer, Options};
 use melt_runtime::scheduler_launcher::service_for;
 
 use super::{
@@ -607,6 +607,9 @@ fn drain_pause() {
 /// 1 when a process could not be proven stopped, with one `could not stop:` line for each. A `not checked:` line names
 /// what the token cannot see.
 pub fn stop(spec: &Spec) -> Result<Report, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        return super::accounts::stop(spec);
+    }
     stop_with(spec, &ProcCgroups::host())
 }
 
@@ -620,7 +623,7 @@ pub(crate) fn stop_with(spec: &Spec, probe: &dyn ProcessProbe) -> Result<Report,
         .clone();
     let deployment = DeploymentId::parse(&deployment).map_err(|e| e.to_string())?;
     let tier = spec.tier.clone().unwrap_or_default();
-    let record = State::path_for(&spec.root, &deployment);
+    let record = super::record_path(spec, &deployment);
     let mut out = Outcome::default();
 
     let path = stop_request(spec);

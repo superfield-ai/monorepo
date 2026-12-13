@@ -95,6 +95,11 @@ pub struct Workload {
     /// The spec says `accounts: separate`: the workload runs as its numeric `user`, an account of its own, on every
     /// tier ("Separate accounts" in `docs/design/deploy.md`, `ServiceSpec::own_account`).
     pub own_account: bool,
+    /// `provider: fastenv` with `fastenv.accounts` only: the host UID this workload runs under, one of the
+    /// `fastenv.accounts` entries. Its jobs run under that account's own fastenv server, so their kernel UID is the
+    /// account's. `user` stays the image's user on this provider ("Separate accounts" in
+    /// `docs/design/deploy.md`).
+    pub account: Option<u32>,
     pub network: Network,
     /// With `network: bridge`, the names of the other jobs and services of this spec that this one may reach, and
     /// that may reach it (docs/design/runtime.md, "Bridge network"). Refused on any other network.
@@ -645,6 +650,18 @@ pub struct FastenvConn {
     pub upstream_max_import_bytes: Option<u64>,
 }
 
+/// One `fastenv.accounts` entry: a fastenv server that runs as the workload account `uid` and serves only the
+/// workloads that name it in `account` ("Separate accounts" in `docs/design/deploy.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastenvAccount {
+    pub uid: u32,
+    /// The account's group. A bare `uid` is its own group, as `melt deploy` reads a numeric user.
+    pub gid: u32,
+    /// The account's server: its socket, its deployment and its token source. The section's `registry` and
+    /// import caps are copied into it.
+    pub conn: FastenvConn,
+}
+
 impl FastenvConn {
     /// The byte caps of an upstream import: the spec's, else the defaults.
     pub fn import_caps(&self) -> melt_runtime::ImportCaps {
@@ -702,6 +719,26 @@ pub struct SnapshotSpec {
     /// How many scheduled backups the retention keeps, the newest first ("Scheduled backup" in deploy.md). A
     /// snapshot before a migration is never counted or removed.
     pub keep_backups: u64,
+    /// `snapshot: databases:`, the other databases of the same Postgres service that every snapshot, backup and
+    /// restore covers, in spec order, after the snapshot's own (feature `melt-snapshot-covers-several-databases`).
+    /// Each names the admin role's CCSD broker on it. Empty for a spec that names none, which behaves as before.
+    pub databases: Vec<SnapshotDatabase>,
+}
+
+/// One entry of `snapshot: databases:`: another database of the snapshot's Postgres service, and the admin role's
+/// CCSD broker on it. A broker serves one role on one database (ccsd ADR 0013, step 11), so each has its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDatabase {
+    pub name: String,
+    pub broker: SnapshotDatabaseBroker,
+}
+
+/// How a `snapshot: databases:` entry names its broker: `broker: {endpoint, socket}` on the legacy launcher, or
+/// `socket`, a socket in the snapshot's `broker_volume`, on the native provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotDatabaseBroker {
+    Endpoint(BrokerEndpoint),
+    Socket(u16),
 }
 
 /// The backups the retention keeps when `snapshot:` names no `keep_backups`.
@@ -815,6 +852,13 @@ pub struct Spec {
     pub provider: Option<String>,
     pub tier: Option<String>,
     pub fastenv: Option<FastenvConn>,
+    /// `fastenv.accounts`: one fastenv server per workload account, under `accounts: separate` with
+    /// `provider: fastenv`. `fastenv` is then `None`, and `melt deploy` runs the native client of each account as
+    /// that account (`crate::native_deploy::accounts`).
+    pub fastenv_accounts: Vec<FastenvAccount>,
+    /// Set only on the spec of one account that [`Spec::for_account`] makes: the account's UID. Its native record,
+    /// file store and scheduler directory live in `<root>/native/accounts/<uid>/`.
+    pub native_account: Option<u32>,
     /// The queue API the scheduler loop reads, when a service sets `scale`.
     pub queue_api: Option<QueueApiConn>,
     /// Export this deploy's spans and usage metrics to a collector. Legacy launcher only.
@@ -832,6 +876,9 @@ pub struct Spec {
     /// the deploy refuses a spec that leaves one to the deploying UID (ccsd ADR 0035, item 14). The default is the
     /// one-account model, for development and staging only.
     pub separate_accounts: bool,
+    /// The text the spec was parsed from. `melt deploy` hands it to each workload account's native client under
+    /// `fastenv.accounts`, which may not read the administrator's spec file.
+    pub source: String,
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
@@ -1334,6 +1381,12 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             ));
         }
     }
+    let account = match f.number("account")? {
+        None => None,
+        Some(n) => Some(
+            u32::try_from(n).map_err(|_| format!("{section}.{name}.account must be a host UID"))?,
+        ),
+    };
     f.done()?;
     if let Some(skip) = &skip_if_exists {
         if !volumes.values().any(|t| under_target(skip, t).is_some()) {
@@ -1344,6 +1397,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     }
     Ok(Workload {
         own_account: false,
+        account,
         name,
         image,
         layout,
@@ -1521,6 +1575,175 @@ fn parse_key_source(
     }
 }
 
+/// The fields of the single-server `fastenv` section that belong to each `fastenv.accounts` entry instead.
+const ONE_SERVER_FIELDS: [&str; 5] = [
+    "socket",
+    "deployment",
+    "token_file",
+    "token_ccsd",
+    "ccsd_socket",
+];
+
+/// The `fastenv` section: one server (`socket`, `deployment`, a token source), or `accounts:`, one server per workload
+/// account. `registry` and the import caps belong to the section and are copied into every account's server.
+fn parse_fastenv_section(v: &Value) -> Result<(Option<FastenvConn>, Vec<FastenvAccount>), String> {
+    let mut ff = Fields::new("fastenv", v)?;
+    let registry = ff.string("registry")?;
+    let upstream_max_blob_bytes = ff.number("upstream_max_blob_bytes")?;
+    let upstream_max_import_bytes = ff.number("upstream_max_import_bytes")?;
+    for (key, v) in [
+        ("upstream_max_blob_bytes", upstream_max_blob_bytes),
+        ("upstream_max_import_bytes", upstream_max_import_bytes),
+    ] {
+        if v == Some(0) {
+            return Err(format!("fastenv: {key} must be more than 0"));
+        }
+    }
+    if let Some(r) = &registry {
+        crate::native_deploy::registry_host(r).map_err(|e| format!("fastenv: registry {e}"))?;
+    }
+    let server = |ff: &mut Fields, what: &str| -> Result<FastenvConn, String> {
+        let c = FastenvConn {
+            socket: PathBuf::from(ff.required("socket")?),
+            token: parse_fastenv_token(ff).map_err(|e| match what {
+                "fastenv" => e,
+                _ => format!("{what}: {}", e.trim_start_matches("fastenv: ")),
+            })?,
+            deployment: ff.required("deployment")?,
+            registry: registry.clone(),
+            upstream_max_blob_bytes,
+            upstream_max_import_bytes,
+        };
+        if !c.socket.is_absolute() {
+            return Err(if what == "fastenv" {
+                "fastenv socket must be an absolute path".into()
+            } else {
+                format!("{what}.socket must be an absolute path")
+            });
+        }
+        Ok(c)
+    };
+    let Some(list) = ff.get("accounts") else {
+        let c = server(&mut ff, "fastenv")?;
+        ff.done()?;
+        return Ok((Some(c), Vec::new()));
+    };
+    let named: Vec<&str> = ONE_SERVER_FIELDS
+        .iter()
+        .copied()
+        .filter(|k| ff.get(k).is_some())
+        .collect();
+    if !named.is_empty() {
+        return Err(format!(
+            "fastenv: {} name one server, and fastenv.accounts names one server per workload account. Put the socket, deployment and token of each server in its fastenv.accounts entry",
+            named.join(", ")
+        ));
+    }
+    ff.done()?;
+    let Value::Array(entries) = list else {
+        return Err("fastenv.accounts must be a list".into());
+    };
+    if entries.is_empty() {
+        return Err("fastenv.accounts must name at least one account".into());
+    }
+    let mut out: Vec<FastenvAccount> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let what = format!("fastenv.accounts[{i}]");
+        let mut ef = Fields::new(&what, e)?;
+        let id = |ef: &mut Fields, key: &'static str| -> Result<Option<u32>, String> {
+            ef.number(key)?
+                .map(|n| u32::try_from(n).map_err(|_| format!("{what}.{key} must be a host id")))
+                .transpose()
+        };
+        let uid = id(&mut ef, "uid")?.ok_or_else(|| format!("{what}.uid is required"))?;
+        let gid = id(&mut ef, "gid")?.unwrap_or(uid);
+        let conn = server(&mut ef, &what)?;
+        ef.done()?;
+        if uid == 0 || gid == 0 {
+            return Err(format!(
+                "{what}: an account of root (0) is refused. Each workload account is an account of its own, never root"
+            ));
+        }
+        for (j, o) in out.iter().enumerate() {
+            let clash = |field: &str, value: String| {
+                Err(format!(
+                    "{what}.{field}: {value} is also fastenv.accounts[{j}].{field}. Each workload account runs a fastenv server of its own, with its own socket and deployment"
+                ))
+            };
+            if o.conn.socket == conn.socket {
+                return clash("socket", conn.socket.display().to_string());
+            }
+            if o.conn.deployment == conn.deployment {
+                return clash("deployment", conn.deployment.clone());
+            }
+            if o.uid == uid {
+                return clash("uid", uid.to_string());
+            }
+        }
+        out.push(FastenvAccount { uid, gid, conn });
+    }
+    Ok((None, out))
+}
+
+/// The spec-level rules of `fastenv.accounts` and `account`, at parse time, so a refused spec changes nothing. The
+/// image user never stands in for a host account: under `accounts: separate` the native provider needs one fastenv
+/// server per workload account, because one server runs every job as its own UID (fastenv RL-6, "Separate accounts"
+/// in `docs/design/deploy.md`).
+fn check_fastenv_accounts(
+    native: bool,
+    separate: bool,
+    accounts: &[FastenvAccount],
+    jobs: &[Workload],
+    services: &[Workload],
+    snapshot: bool,
+) -> Result<(), String> {
+    if native && separate && accounts.is_empty() {
+        return Err("deploy spec: accounts: separate with provider: fastenv needs fastenv.accounts, one fastenv server per workload account, each running as that account. One fastenv server runs every job as its own UID, and a workload's user is a user of its image, not a host account, so the single-server fastenv section is refused".into());
+    }
+    if !accounts.is_empty() && !separate {
+        return Err("deploy spec: fastenv.accounts needs accounts: separate. The one-account model runs one fastenv server, named by fastenv.socket".into());
+    }
+    let workloads = jobs
+        .iter()
+        .map(|w| ("jobs", w))
+        .chain(services.iter().map(|w| ("services", w)));
+    for (section, w) in workloads {
+        let at = format!("{section}.{}", w.name);
+        if separate && w.native.credentials.as_deref() == Some("ccsd-proxy") {
+            return Err(format!(
+                "{at}.credentials: ccsd-proxy is refused under accounts: separate. CCSD's fastenv watcher is enrolled with one fastenv server, and under accounts: separate each workload account runs a server of its own"
+            ));
+        }
+        let Some(uid) = w.account else {
+            continue;
+        };
+        if accounts.is_empty() {
+            return Err(format!(
+                "{at}.account needs fastenv.accounts with accounts: separate and provider: fastenv. On every other spec the workload runs under the one server or launcher of the deploy"
+            ));
+        }
+        if uid == 0 {
+            return Err(format!(
+                "{at}.account is root (0). A workload account is an account of its own, never root"
+            ));
+        }
+        if !accounts.iter().any(|a| a.uid == uid) {
+            return Err(format!(
+                "{at}.account: {uid} is no fastenv.accounts entry's uid. Each workload account runs a fastenv server of its own, named in fastenv.accounts"
+            ));
+        }
+        if w.volumes_of.is_some() {
+            return Err(format!(
+                "{at}.volumes_of: under fastenv.accounts each workload runs under a fastenv server of its own, and one server's volumes are not another's"
+            ));
+        }
+    }
+    if !accounts.is_empty() && snapshot {
+        return Err("snapshot: its tool jobs run under one fastenv server, and fastenv.accounts runs one server per workload account. A snapshot under fastenv.accounts is not built yet, so it is refused".into());
+    }
+    Ok(())
+}
+
 /// The token source of the `fastenv` section: exactly one of `token_file`, a host file, and `token_ccsd`, the CCSD
 /// static secret that the daemon at `ccsd_socket` releases (ccsd ADR 0012). Nothing here asks CCSD.
 fn parse_fastenv_token(ff: &mut Fields) -> Result<TokenSource, String> {
@@ -1599,6 +1822,11 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         ));
     }
     let keep_backups = sf.number("keep_backups")?.unwrap_or(DEFAULT_KEEP_BACKUPS);
+    let databases = sf
+        .get("databases")
+        .map(parse_snapshot_databases)
+        .transpose()?
+        .unwrap_or_default();
     let brokers = sf.get("brokers").map(parse_snapshot_brokers).transpose()?;
     let broker_volume = sf
         .get("broker_volume")
@@ -1677,7 +1905,75 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         native,
         brokers,
         keep_backups,
+        databases,
     })
+}
+
+/// The names a `snapshot: databases:` entry may not take: the databases the snapshot's own tools create, drop and
+/// rename (`template1`, `melt_restore`, `melt_restore_<n>`, `melt_verify`), and `template0`.
+pub(crate) fn snapshot_reserved_database(name: &str) -> bool {
+    ["template0", "template1", "melt_restore", "melt_verify"].contains(&name)
+        || name
+            .strip_prefix("melt_restore_")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `snapshot: databases: [{name, broker: {endpoint, socket}} | {name, socket}, ..]`. A name is also a directory of
+/// the label (`<label>/databases/<name>/`), so it is 1 to 63 of letters, digits, `_` and `-`. The rules that need
+/// the provider or the other brokers are in `check_snapshot`.
+fn parse_snapshot_databases(v: &Value) -> Result<Vec<SnapshotDatabase>, String> {
+    let list = v
+        .as_array()
+        .ok_or("snapshot: databases must be a list of {name, broker} or {name, socket}")?;
+    let mut out: Vec<SnapshotDatabase> = Vec::new();
+    for (i, e) in list.iter().enumerate() {
+        let mut f = Fields::new(&format!("snapshot databases {i}"), e)?;
+        let name = f.required("name")?;
+        let what = format!("snapshot: databases {name}");
+        let broker = f
+            .get("broker")
+            .map(|b| parse_broker_endpoint(&format!("{what}: broker"), b))
+            .transpose()?;
+        let socket = f
+            .number("socket")?
+            .map(|n| {
+                u16::try_from(n)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("{what}: socket needs a number from 1 to 65535"))
+            })
+            .transpose()?;
+        f.done()?;
+        if name.is_empty()
+            || name.len() > 63
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "{what}: a listed database name is 1 to 63 of letters, digits, '_' and '-', because it also names the label's directory databases/<name>"
+            ));
+        }
+        if snapshot_reserved_database(&name) {
+            return Err(format!(
+                "{what}: {name} is a database the snapshot's own tools create, drop or rename (template0, template1, melt_restore, melt_restore_<n>, melt_verify), so it cannot be covered"
+            ));
+        }
+        if out.iter().any(|d| d.name == name) {
+            return Err(format!("snapshot: databases names {name} twice"));
+        }
+        let broker = match (broker, socket) {
+            (Some(b), None) => SnapshotDatabaseBroker::Endpoint(b),
+            (None, Some(s)) => SnapshotDatabaseBroker::Socket(s),
+            _ => {
+                return Err(format!(
+                    "{what} needs one of broker {{endpoint, socket}} (the legacy launcher) or socket (in the native broker_volume), the admin role's CCSD broker on it"
+                ))
+            }
+        };
+        out.push(SnapshotDatabase { name, broker });
+    }
+    Ok(out)
 }
 
 /// The refusal of a legacy snapshot whose database's `pg` health check names `password_secret`: the snapshot would
@@ -1949,36 +2245,9 @@ impl Spec {
         rf.done()?;
         let provider = f.string("provider")?;
         let tier = f.string("tier")?;
-        let fastenv = match f.get("fastenv") {
-            None => None,
-            Some(v) => {
-                let mut ff = Fields::new("fastenv", v)?;
-                let c = FastenvConn {
-                    socket: PathBuf::from(ff.required("socket")?),
-                    token: parse_fastenv_token(&mut ff)?,
-                    deployment: ff.required("deployment")?,
-                    registry: ff.string("registry")?,
-                    upstream_max_blob_bytes: ff.number("upstream_max_blob_bytes")?,
-                    upstream_max_import_bytes: ff.number("upstream_max_import_bytes")?,
-                };
-                for (key, v) in [
-                    ("upstream_max_blob_bytes", c.upstream_max_blob_bytes),
-                    ("upstream_max_import_bytes", c.upstream_max_import_bytes),
-                ] {
-                    if v == Some(0) {
-                        return Err(format!("fastenv: {key} must be more than 0"));
-                    }
-                }
-                ff.done()?;
-                if let Some(r) = &c.registry {
-                    crate::native_deploy::registry_host(r)
-                        .map_err(|e| format!("fastenv: registry {e}"))?;
-                }
-                if !c.socket.is_absolute() {
-                    return Err("fastenv socket must be an absolute path".into());
-                }
-                Some(c)
-            }
+        let (fastenv, fastenv_accounts) = match f.get("fastenv") {
+            None => (None, Vec::new()),
+            Some(v) => parse_fastenv_section(v)?,
         };
         let queue_api = f.get("queue_api").map(parse_queue_api).transpose()?;
         let telemetry = match f.get("telemetry") {
@@ -2004,11 +2273,13 @@ impl Spec {
         }
         let selection = melt_runtime::native::select(provider.as_deref(), tier.as_deref())
             .map_err(|r| format!("deploy spec: {r}"))?;
-        if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none()
+        if matches!(selection, melt_runtime::native::Selection::Native { .. })
+            && fastenv.is_none()
+            && fastenv_accounts.is_empty()
         {
             return Err("deploy spec: provider fastenv needs a fastenv section (socket, token_file or token_ccsd with ccsd_socket, deployment)".into());
         }
-        if provider.is_none() && fastenv.is_some() {
+        if provider.is_none() && (fastenv.is_some() || !fastenv_accounts.is_empty()) {
             return Err("deploy spec: a fastenv section needs provider: fastenv".into());
         }
         if !root.is_absolute() || !cgroup.is_absolute() {
@@ -2057,6 +2328,14 @@ impl Spec {
         for w in jobs.iter_mut().chain(services.iter_mut()) {
             w.own_account = separate_accounts;
         }
+        check_fastenv_accounts(
+            provider.is_some(),
+            separate_accounts,
+            &fastenv_accounts,
+            &jobs,
+            &services,
+            snapshot.is_some(),
+        )?;
         let pg_rotation = match f.get("pg_rotation") {
             None => Vec::new(),
             Some(v) => pg_rotation::parse_list(v)?,
@@ -2272,17 +2551,52 @@ impl Spec {
             provider,
             tier,
             fastenv,
+            fastenv_accounts,
+            native_account: None,
             queue_api,
             telemetry,
             snapshot,
             pg_rotation,
             telemetry_readers,
             separate_accounts,
+            source: text.to_string(),
         };
         spec.order()?;
         spec.check_snapshot()?;
         spec.check_registry()?;
         Ok(spec)
+    }
+
+    /// The spec one account's native client runs: the account's own server as `fastenv`, only the workloads that
+    /// name the account, and no broker, because brokers are the administrator's and stay outside fastenv. Each
+    /// workload of the account keeps only the `after` names of its own account: the order across accounts is the
+    /// administrator's, which runs one account's client at a time in the run order. `None` for a UID that is no
+    /// `fastenv.accounts` entry's.
+    pub fn for_account(&self, uid: u32) -> Option<Spec> {
+        let a = self.fastenv_accounts.iter().find(|a| a.uid == uid)?;
+        let mine = |w: &&Workload| w.account == Some(uid);
+        let keep =
+            |list: &[Workload]| -> Vec<Workload> { list.iter().filter(mine).cloned().collect() };
+        let mut jobs = keep(&self.jobs);
+        let mut services = keep(&self.services);
+        let names: BTreeSet<String> = jobs
+            .iter()
+            .chain(&services)
+            .map(|w| w.name.clone())
+            .collect();
+        for w in jobs.iter_mut().chain(services.iter_mut()) {
+            w.after.retain(|n| names.contains(n));
+        }
+        Some(Spec {
+            jobs,
+            services,
+            fastenv: Some(a.conn.clone()),
+            fastenv_accounts: Vec::new(),
+            native_account: Some(uid),
+            pg_rotation: Vec::new(),
+            telemetry_readers: Vec::new(),
+            ..self.clone()
+        })
     }
 
     /// Every broker `melt deploy` starts and keeps: each `pg_rotation:` entry's, then each `telemetry_readers:`
@@ -2443,13 +2757,61 @@ impl Spec {
             }
             (None, false) => {}
         }
+        // A listed database on the legacy launcher names its broker's endpoint directory, as every legacy broker does.
+        for d in &s.databases {
+            if let SnapshotDatabaseBroker::Socket(_) = d.broker {
+                return Err(format!(
+                    "snapshot: databases {} names socket, a socket in the native broker_volume. The legacy launcher has no broker volume: name broker {{endpoint, socket}}, the admin role's CCSD broker on {}",
+                    d.name, d.name
+                ));
+            }
+        }
         match (db.health.as_ref().map(|h| &h.probe), &s.brokers) {
-            (Some(Probe::PostgresBroker { endpoint, socket, .. }), Some(b)) => {
+            (
+                Some(Probe::PostgresBroker {
+                    endpoint,
+                    socket,
+                    database: own,
+                    ..
+                }),
+                Some(b),
+            ) => {
                 // The health check's broker serves the snapshot's own database, so no other may share its socket.
                 let main = BrokerEndpoint {
                     endpoint: endpoint.clone(),
                     socket: *socket,
                 };
+                // Each listed database is another database, with a broker no other broker shares.
+                let mut taken: Vec<(String, PathBuf)> = vec![("the pg health check's broker".into(), main.path())];
+                for (k, e) in [
+                    ("dump", b.dump.as_ref()),
+                    ("maintenance", Some(&b.maintenance)),
+                    ("staging", Some(&b.staging)),
+                    ("scratch", b.scratch.as_ref()),
+                ] {
+                    if let Some(e) = e {
+                        taken.push((format!("brokers {k}"), e.path()));
+                    }
+                }
+                for d in &s.databases {
+                    if &d.name == own {
+                        return Err(format!(
+                            "snapshot: databases names {}, the snapshot's own database, which every snapshot covers first",
+                            d.name
+                        ));
+                    }
+                    let SnapshotDatabaseBroker::Endpoint(e) = &d.broker else {
+                        unreachable!("refused above");
+                    };
+                    if let Some((k, _)) = taken.iter().find(|(_, p)| *p == e.path()) {
+                        return Err(format!(
+                            "snapshot: databases {} broker {} is also {k}. A broker serves one database, so each needs its own",
+                            d.name,
+                            e.path().display()
+                        ));
+                    }
+                    taken.push((format!("the broker of databases {}", d.name), e.path()));
+                }
                 if b.dump.as_ref().is_some_and(|d| d.path() == main.path()) {
                     return Err(format!(
                         "snapshot: brokers dump is {}, the pg health check's broker. A broker admits only its session's principal UID, so the tools' dump broker is never the health check's",
@@ -2553,6 +2915,45 @@ impl Spec {
                 "snapshot: service {} is scaled, and a snapshot needs one database",
                 s.service
             ));
+        }
+        // A listed database on the native provider names a socket in the broker volume, as every native broker is.
+        let mut taken: Vec<(String, u16)> = n
+            .brokers
+            .sockets()
+            .into_iter()
+            .map(|(k, s)| (format!("broker_volume {k}"), s))
+            .collect();
+        for d in &s.databases {
+            let socket = match d.broker {
+                SnapshotDatabaseBroker::Socket(socket) => socket,
+                SnapshotDatabaseBroker::Endpoint(_) => {
+                    return Err(format!(
+                        "snapshot: databases {} names broker, a host endpoint directory, which the native provider does not mount. On provider: fastenv name socket, the socket of the admin role's CCSD broker on {} in broker_volume",
+                        d.name, d.name
+                    ))
+                }
+            };
+            if d.name == n.database {
+                return Err(format!(
+                    "snapshot: databases names {}, the snapshot's own database, which every snapshot covers first",
+                    d.name
+                ));
+            }
+            if let Some((k, _)) = taken.iter().find(|(_, t)| *t == socket) {
+                return Err(format!(
+                    "snapshot: databases {} socket {socket} is also {k}. A broker serves one database, so each needs its own",
+                    d.name
+                ));
+            }
+            let path = n.brokers.volume_dir.join(format!(".s.PGSQL.{socket}"));
+            if path.as_os_str().len() > MAX_SOCKET_PATH {
+                return Err(format!(
+                    "snapshot: databases {} socket {} is longer than {MAX_SOCKET_PATH} bytes, the limit of a Unix socket path",
+                    d.name,
+                    path.display()
+                ));
+            }
+            taken.push((format!("the broker of databases {}", d.name), socket));
         }
         let bv = &n.brokers.volume;
         if self
@@ -3398,6 +3799,22 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
                     ));
                 }
             }
+            for d in &spec.snapshot.as_ref().expect("matched above").databases {
+                let SnapshotDatabaseBroker::Endpoint(e) = &d.broker else {
+                    continue;
+                };
+                let listening = fs::symlink_metadata(e.path())
+                    .map(|m| m.file_type().is_socket())
+                    .unwrap_or(false);
+                if !listening {
+                    out.push(format!(
+                        "snapshot: databases {}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the admin role on database {} on that endpoint first",
+                        d.name,
+                        e.path().display(),
+                        d.name
+                    ));
+                }
+            }
         }
         for db in &w.databases {
             match &db.credentials {
@@ -3927,6 +4344,11 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
             return Ok((0, String::new()));
         }
     }
+    if args.first().map(String::as_str) == Some(crate::native_deploy::accounts::CHILD) {
+        // The native client of one workload account under `fastenv.accounts`, started by `melt deploy` as that
+        // account. It reads the spec on its standard input.
+        return crate::native_deploy::accounts::child(&args[1..]);
+    }
     pg_session::remember_spec_file(args.get(1).or(args.first()));
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
@@ -3945,6 +4367,9 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     };
     let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let spec = Spec::parse(&text)?;
+    if let Some(r) = crate::native_deploy::accounts::not_built(&spec, sub) {
+        return Ok((r.code, join(r.lines)));
+    }
     match sub {
         "plan" => {
             let r = plan::plan(&spec)?;
@@ -5268,6 +5693,152 @@ mod tests {
             assert!(e.contains("snapshot: password_secret is refused"), "{e}");
             assert!(Spec::parse(&snap_text_pw(net, "")).is_ok(), "{net:?}");
         }
+    }
+
+    /// Feature `melt-snapshot-covers-several-databases`, criterion 6: `snapshot: databases:` names the other
+    /// databases a snapshot covers, each with the admin role's broker on it. Every shape that would cover a database
+    /// twice, cover one the tools create or rename, share a broker, or name the other provider's broker is refused by
+    /// name when the spec loads, before the host is touched.
+    #[test]
+    fn a_snapshot_of_several_databases_is_refused_by_name_for_every_bad_list() {
+        let host = "    network: host\n";
+        let legacy = |list: &str| {
+            snap_text(
+                host,
+                &SNAP.replacen("}}}\n", &format!("}}}}, databases: [{list}]}}\n"), 1),
+            )
+        };
+        let s = Spec::parse(&legacy(
+            "{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}",
+        ))
+        .unwrap();
+        let d = &s.snapshot.as_ref().unwrap().databases;
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "audit");
+        assert_eq!(
+            d[0].broker,
+            SnapshotDatabaseBroker::Endpoint(BrokerEndpoint {
+                endpoint: PathBuf::from("/run/ccsd/a"),
+                socket: 20
+            })
+        );
+        // A spec with no list covers the snapshot's own database alone, as before.
+        assert!(Spec::parse(&snap_text(host, SNAP))
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .databases
+            .is_empty());
+        let refused = |text: String, want: &str| {
+            let e = Spec::parse(&text).unwrap_err();
+            assert!(e.contains(want), "{want:?} not in: {e}");
+        };
+        refused(
+            legacy("{name: app, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "snapshot: databases names app, the snapshot's own database",
+        );
+        refused(
+            legacy("{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}, {name: audit, broker: {endpoint: /run/ccsd/b, socket: 21}}"),
+            "snapshot: databases names audit twice",
+        );
+        for reserved in [
+            "template0",
+            "template1",
+            "melt_restore",
+            "melt_restore_2",
+            "melt_verify",
+        ] {
+            refused(
+                legacy(&format!("{{name: {reserved}, broker: {{endpoint: /run/ccsd/a, socket: 20}}}}")),
+                &format!("snapshot: databases {reserved}: {reserved} is a database the snapshot's own tools create, drop or rename"),
+            );
+        }
+        // Not reserved: a name that only starts like one.
+        assert!(Spec::parse(&legacy(
+            "{name: melt_restore_x, broker: {endpoint: /run/ccsd/a, socket: 20}}"
+        ))
+        .is_ok());
+        for (shared, other) in [
+            ("{endpoint: /run/ccsd/m, socket: 11}", "brokers maintenance"),
+            ("{endpoint: /run/ccsd/s, socket: 12}", "brokers staging"),
+            ("{endpoint: /run/ccsd/d, socket: 9}", "brokers dump"),
+            (
+                "{endpoint: /run/ccsd/h, socket: 10}",
+                "the pg health check's broker",
+            ),
+        ] {
+            refused(
+                legacy(&format!("{{name: audit, broker: {shared}}}")),
+                &format!("is also {other}. A broker serves one database"),
+            );
+        }
+        refused(
+            legacy("{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}, {name: ledger, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "snapshot: databases ledger broker /run/ccsd/a/.s.PGSQL.20 is also the broker of databases audit",
+        );
+        refused(
+            legacy("{name: audit, socket: 20}"),
+            "snapshot: databases audit names socket, a socket in the native broker_volume",
+        );
+        refused(
+            legacy("{name: audit}"),
+            "snapshot: databases audit needs one of broker",
+        );
+        refused(
+            legacy("{name: a/b, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "1 to 63 of letters",
+        );
+
+        // The native provider: each listed database names a socket in the broker volume.
+        let native = |list: &str| {
+            format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/f.sock, token_file: /srv/f.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: /pg/bin, volume: snaps, volume_dir: /srv/snaps, user: postgres, database: app, broker_volume: {{volume: pgb, volume_dir: /srv/pgb, main: 1, maintenance: 2, staging: 3, scratch: 4}}, databases: [{list}]}}\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
+            )
+        };
+        let s = Spec::parse(&native("{name: audit, socket: 5}")).unwrap();
+        assert_eq!(
+            s.snapshot.unwrap().databases[0].broker,
+            SnapshotDatabaseBroker::Socket(5)
+        );
+        refused(
+            native("{name: audit, broker: {endpoint: /run/ccsd/a, socket: 20}}"),
+            "snapshot: databases audit names broker, a host endpoint directory",
+        );
+        refused(
+            native("{name: app, socket: 5}"),
+            "snapshot: databases names app, the snapshot's own database",
+        );
+        refused(
+            native("{name: audit, socket: 5}, {name: audit, socket: 6}"),
+            "snapshot: databases names audit twice",
+        );
+        for reserved in [
+            "template0",
+            "template1",
+            "melt_restore",
+            "melt_restore_1",
+            "melt_verify",
+        ] {
+            refused(
+                native(&format!("{{name: {reserved}, socket: 5}}")),
+                "is a database the snapshot's own tools create, drop or rename",
+            );
+        }
+        for (socket, other) in [
+            (1, "main"),
+            (2, "maintenance"),
+            (3, "staging"),
+            (4, "scratch"),
+        ] {
+            refused(
+                native(&format!("{{name: audit, socket: {socket}}}")),
+                &format!("snapshot: databases audit socket {socket} is also broker_volume {other}"),
+            );
+        }
+        refused(
+            native("{name: audit, socket: 5}, {name: ledger, socket: 5}"),
+            "snapshot: databases ledger socket 5 is also the broker of databases audit",
+        );
     }
 
     /// ccsd ADR 0013, step 13: a broker admits only its session's principal UID. A database service that names a

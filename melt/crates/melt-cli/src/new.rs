@@ -272,7 +272,7 @@ fn ci_dockerfile(image: Option<&str>) -> String {
 
 /// The melt release tag that `melt new` pins by default: the newest `melt/v*` tag, which must sit on the monorepo trunk
 /// and have a section in `melt/CHANGELOG.md`. Move it to each new melt release tag (`docs/design/new.md`, Pinning).
-pub const DEFAULT_MELT_TAG: &str = "melt/v2026.11.06";
+pub const DEFAULT_MELT_TAG: &str = "melt/v0.1.0";
 
 /// How a melt dependency line is pinned. Both forms are exact: a branch is never accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -769,9 +769,41 @@ mod tests {
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
-    /// Why `tag` cannot be the default pin: it is unknown, names no commit, or is not an ancestor of the trunk.
-    /// A missing git or a checkout without the tag is an error, never a pass.
-    fn tag_on_the_trunk(tag: &str) -> Result<(), String> {
+    /// The commit a section `## <tag>` of a changelog names on its `- Commit:` line, when that section is the newest.
+    /// This is the pending release (`docs/design/new.md`, Pinning): its tag is pushed after the section lands.
+    fn pending_release_commit(changelog: &str, tag: &str) -> Option<String> {
+        let mut heads = changelog.split("\n## ").skip(1);
+        let newest = heads.next()?;
+        let (head, body) = newest.split_once('\n')?;
+        if head.trim() != tag {
+            return None;
+        }
+        let line = body
+            .lines()
+            .take_while(|l| !l.starts_with("## "))
+            .find_map(|l| l.trim().strip_prefix("- Commit: `"))?;
+        let sha: String = line.chars().take_while(|c| *c != '`').collect();
+        (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+    }
+
+    /// True for `melt/vX.Y.Z`: three plain decimal numbers, no leading zero, no suffix.
+    fn is_semver_tag(tag: &str) -> bool {
+        tag.strip_prefix("melt/v").is_some_and(|v| {
+            let parts: Vec<&str> = v.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|p| {
+                    !p.is_empty()
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                        && (*p == "0" || !p.starts_with('0'))
+                })
+        })
+    }
+
+    /// Why `tag` cannot be the default pin: it names no commit, or that commit is not an ancestor of the trunk.
+    /// A tag that exists must sit on the trunk. A tag that does not exist yet passes only as the pending release: a
+    /// `melt/vX.Y.Z` tag whose section is the newest in `changelog` and names a full sha on the trunk.
+    /// A missing git or a checkout without the tag or its section is an error, never a pass.
+    fn tag_on_the_trunk(tag: &str, changelog: &str) -> Result<(), String> {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let git = |args: &[&str]| {
             std::process::Command::new("git")
@@ -783,18 +815,25 @@ mod tests {
         if !git(&["rev-parse", "--git-dir"])?.status.success() {
             return Err(format!("{} is not in a git checkout", here.display()));
         }
-        let commit = git(&[
+        let resolved = git(&[
             "rev-parse",
             "--verify",
             "--quiet",
             &format!("refs/tags/{tag}^{{commit}}"),
         ])?;
-        if !commit.status.success() {
-            return Err(format!(
-                "tag {tag} does not resolve to a commit in this repository"
-            ));
-        }
-        let commit = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+        let commit = if resolved.status.success() {
+            String::from_utf8_lossy(&resolved.stdout).trim().to_string()
+        } else {
+            match pending_release_commit(changelog, tag).filter(|_| is_semver_tag(tag)) {
+                Some(c) => c,
+                None => {
+                    return Err(format!(
+                        "tag {tag} does not resolve to a commit in this repository, and it is not the pending \
+                         melt/vX.Y.Z release of melt/CHANGELOG.md"
+                    ))
+                }
+            }
+        };
         for trunk in ["origin/main", "main"] {
             if git(&["merge-base", "--is-ancestor", &commit, trunk])?
                 .status
@@ -808,18 +847,42 @@ mod tests {
         ))
     }
 
-    /// The default pin must name a release tag that is public: it exists and sits on the trunk.
+    fn melt_changelog() -> String {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md"))
+            .expect("melt/CHANGELOG.md must exist")
+    }
+
+    /// The default pin must name a release tag that is public: it exists and sits on the trunk, or it is the pending
+    /// release whose section names a trunk commit and whose tag the release step pushes next.
     #[test]
     fn default_tag_exists_and_is_on_the_trunk() {
-        if let Err(e) = tag_on_the_trunk(DEFAULT_MELT_TAG) {
+        if let Err(e) = tag_on_the_trunk(DEFAULT_MELT_TAG, &melt_changelog()) {
             panic!("default tag {DEFAULT_MELT_TAG}: {e}");
         }
     }
 
-    /// Defeat: a tag name that does not exist is refused, so the check above cannot pass on an absent tag.
+    /// Defeat: a tag name that does not exist is refused, so the check above cannot pass on an absent tag. The pending
+    /// allowance is narrow: an older section, a date tag, or a commit off the trunk is refused too.
     #[test]
     fn default_tag_check_refuses_an_absent_tag() {
-        assert!(tag_on_the_trunk("melt/v1999.01.01-absent").is_err());
+        let log = melt_changelog();
+        assert!(tag_on_the_trunk("melt/v1999.01.01-absent", &log).is_err());
+        assert!(tag_on_the_trunk("melt/v98.0.0", &log).is_err());
+        let on_trunk = "a234bfc60de3588b7caff486f3f94583b0959935";
+        let section =
+            |tag: &str, sha: &str| format!("# x\n\n## {tag}\n\n- Commit: `{sha}` (merge: x)\n");
+        assert!(tag_on_the_trunk("melt/v98.0.0", &section("melt/v98.0.0", on_trunk)).is_ok());
+        assert!(
+            tag_on_the_trunk("melt/v98.0.0", &section("melt/v98.0.0", &"0".repeat(40))).is_err()
+        );
+        assert!(
+            tag_on_the_trunk("melt/v2098.01.01", &section("melt/v2098.01.01", on_trunk)).is_err()
+        );
+        let older = format!(
+            "{}\n## melt/v98.0.0\n\n- Commit: `{on_trunk}`\n",
+            section("melt/v99.0.0", on_trunk)
+        );
+        assert!(tag_on_the_trunk("melt/v98.0.0", &older).is_err());
     }
 
     /// `--melt-rev` and `--melt-tag` (Pin::Rev, Pin::Tag) write the pin given on every melt dependency line.
@@ -827,10 +890,7 @@ mod tests {
     fn explicit_rev_and_tag_pins_are_written() {
         for (pin, line) in [
             (Pin::Rev("0123abcd".into()), "rev = \"0123abcd\""),
-            (
-                Pin::Tag("melt/v2099.01.01".into()),
-                "tag = \"melt/v2099.01.01\"",
-            ),
+            (Pin::Tag("melt/v99.0.0".into()), "tag = \"melt/v99.0.0\""),
         ] {
             let root = scratch("pin").join("demo");
             let melt = MeltSource {
@@ -1062,7 +1122,7 @@ mod tests {
     }
 
     /// A consumer-ci.md with one recorded image, in the shape the canonical doc and the publish script use.
-    const RECORD: &str = "# x\n\n<!-- consumer-ci-images:begin -->\n| Tag | Image |\n| --- | --- |\n| `melt/v2099.01.01` | `ghcr.io/superfield-ai/melt-ci@sha256:00000000000000000000000000000000000000000000000000000000000000aa` |\n<!-- consumer-ci-images:end -->\n";
+    const RECORD: &str = "# x\n\n<!-- consumer-ci-images:begin -->\n| Tag | Image |\n| --- | --- |\n| `melt/v99.0.0` | `ghcr.io/superfield-ai/melt-ci@sha256:00000000000000000000000000000000000000000000000000000000000000aa` |\n<!-- consumer-ci-images:end -->\n";
     const RECORDED: &str = "ghcr.io/superfield-ai/melt-ci@sha256:00000000000000000000000000000000000000000000000000000000000000aa";
 
     fn tag(t: &str) -> MeltSource {
@@ -1077,21 +1137,18 @@ mod tests {
     #[test]
     fn the_consumer_ci_image_is_the_recorded_one_for_the_pinned_tag() {
         assert_eq!(
-            consumer_ci_image_in(RECORD, &tag("melt/v2099.01.01")).as_deref(),
+            consumer_ci_image_in(RECORD, &tag("melt/v99.0.0")).as_deref(),
             Some(RECORDED)
         );
-        assert_eq!(consumer_ci_image_in(RECORD, &tag("melt/v2099.01.02")), None);
+        assert_eq!(consumer_ci_image_in(RECORD, &tag("melt/v99.0.1")), None);
         let rev = MeltSource {
-            pin: Pin::Rev("melt/v2099.01.01".into()),
+            pin: Pin::Rev("melt/v99.0.0".into()),
             ..MeltSource::default()
         };
         assert_eq!(consumer_ci_image_in(RECORD, &rev), None);
         // A row whose image can move is never written.
-        let unpinned = RECORD.replace(RECORDED, "ghcr.io/superfield-ai/melt-ci:melt-v2099.01.01");
-        assert_eq!(
-            consumer_ci_image_in(&unpinned, &tag("melt/v2099.01.01")),
-            None
-        );
+        let unpinned = RECORD.replace(RECORDED, "ghcr.io/superfield-ai/melt-ci:melt-v99.0.0");
+        assert_eq!(consumer_ci_image_in(&unpinned, &tag("melt/v99.0.0")), None);
         // Rows outside the markers are not records.
         assert_eq!(
             consumer_ci_images(&RECORD.replace("consumer-ci-images:begin", "x")),
@@ -1300,7 +1357,7 @@ mod tests {
         assert_eq!(tags.len(), rows.len(), "a tag is recorded twice");
         assert!(is_digest_pinned(RECORDED));
         assert!(!is_digest_pinned(
-            "ghcr.io/superfield-ai/melt-ci:melt-v2099.01.01"
+            "ghcr.io/superfield-ai/melt-ci:melt-v99.0.0"
         ));
     }
 
@@ -1795,6 +1852,112 @@ mod tests {
             problems.iter().any(|p| p.contains("lacks --seal-service:")),
             "{problems:?}"
         );
+    }
+
+    /// Why `guide` does not ship and verify CCSD's audit records so that its journal compacts (feature
+    /// `ccsd-journal-compacts-on-a-melt-deployed-host`, ccsd ADR 0024), or nothing: every first `ccsd` start names
+    /// `--audit-shipper` and `--receipt-issuer-key`, the guide starts `ccsd-audit-sink` and `ccsd-audit-verifier
+    /// --serve` with `--core-socket`, makes the verifier's key with `ccsd-ctl verifier-key create`, states the 60 s
+    /// deadline, the off-host choice and its trade, and no longer says the journal is never compacted.
+    fn audit_shipping_problems(guide: &str) -> Vec<String> {
+        let commands = guide_commands(guide);
+        let mut problems = Vec::new();
+        let first = commands
+            .iter()
+            .find(|c| c[0] == "ccsd" && c.iter().any(|w| w == "--create-store"));
+        match first {
+            None => problems.push("no first ccsd start".to_string()),
+            Some(c) => {
+                for flag in ["--audit-shipper", "--receipt-issuer-key"] {
+                    if !c.iter().any(|w| w == flag) {
+                        problems.push(format!(
+                            "the first ccsd start lacks {flag}: {}",
+                            c.join(" ")
+                        ));
+                    }
+                }
+            }
+        }
+        let has = |program: &str, flags: &[&str]| {
+            commands
+                .iter()
+                .any(|c| c[0] == program && flags.iter().all(|f| c.iter().any(|w| w == f)))
+        };
+        if !has("ccsd-audit-sink", &["--dir", "--socket"]) {
+            problems.push("no ccsd-audit-sink command".to_string());
+        }
+        if !has(
+            "ccsd-audit-verifier",
+            &[
+                "--serve",
+                "--core-socket",
+                "--core-uid",
+                "--seed-file",
+                "--key-id",
+            ],
+        ) {
+            problems.push("no ccsd-audit-verifier --serve with --core-socket".to_string());
+        }
+        if !guide.contains("ccsd-ctl verifier-key create") {
+            problems.push("no ccsd-ctl verifier-key create".to_string());
+        }
+        for (said, why) in [
+            ("60 seconds", "the 60 s deadline"),
+            ("code 22", "the refusal code of the deadline"),
+            ("on the control host", "the off-host choice"),
+            ("The trade:", "the trade of the off-host choice"),
+            (
+                "no retention guarantee against root",
+                "the limit of the local sink",
+            ),
+        ] {
+            if !guide.contains(said) {
+                problems.push(format!("the guide does not state {why}"));
+            }
+        }
+        for stale in ["never compacted", "No command compacts it"] {
+            if guide.contains(stale) {
+                problems.push(format!("the guide still says {stale:?}"));
+            }
+        }
+        problems
+    }
+
+    /// Criterion 6 of `ccsd-journal-compacts-on-a-melt-deployed-host`: the guide `melt new` writes ships and
+    /// verifies CCSD's audit records, so that its journal compacts.
+    #[test]
+    fn the_deploy_guide_ships_and_verifies_ccsds_audit_so_its_journal_compacts() {
+        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == "docs/deploy.md")
+            .map(|(_, text)| text)
+            .expect("docs/deploy.md is written");
+        assert_eq!(audit_shipping_problems(&guide), Vec::<String>::new());
+    }
+
+    /// Defeat run: the guide with `--receipt-issuer-key` taken out of its ccsd start, and with the old Limits line put
+    /// back, fails the check above.
+    #[test]
+    fn defeat_run_a_guide_without_the_pinned_issuer_key_fails_the_audit_shipping_check() {
+        let guide = DEPLOY_GUIDE.replace("__NAME__", "demo");
+        let cut = guide.replacen(
+            " \\\n     --receipt-issuer-key \"$(cat /var/lib/ccsd/demo/audit/issuer.key)\"",
+            "",
+            1,
+        );
+        assert_ne!(cut, guide, "the guide pins the issuer key");
+        let problems = audit_shipping_problems(&cut);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("lacks --receipt-issuer-key")),
+            "{problems:?}"
+        );
+        let stale = format!("{guide}\nThe journal is never compacted.\n");
+        assert!(audit_shipping_problems(&stale)
+            .iter()
+            .any(|p| p.contains("never compacted")));
     }
 
     /// `melt/docs/design/deploy.md`'s by-hand paragraph names the daemon's broker supervisor (ccsd ADR 0013).

@@ -36,6 +36,13 @@ fn private_dir(tag: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
+/// How long an impostor waits on `ccsd-ctl`. It reads until `ccsd-ctl` closes,
+/// never to a short pause: a pause that short ends the read before a slow
+/// `ccsd-ctl` writes under load, and it would hang up on a silent peer's
+/// behalf before `ccsd-ctl`'s own 5 s wait (`seal_client::IO_TIMEOUT`) runs out.
+/// `ccsd-ctl` closes the connection when it exits, so this bounds only a hang.
+const PEER_READ_LIMIT: Duration = Duration::from_secs(30);
+
 /// Binds `path`, accepts one connection and records what it reads.
 fn impostor(path: &std::path::Path) -> (std::thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>) {
     let l = UnixListener::bind(path).unwrap();
@@ -43,7 +50,7 @@ fn impostor(path: &std::path::Path) -> (std::thread::JoinHandle<()>, Arc<Mutex<V
     let g = got.clone();
     let t = std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_millis(1500))).ok();
+        s.set_read_timeout(Some(PEER_READ_LIMIT)).ok();
         let mut buf = [0u8; 4096];
         while let Ok(n) = s.read(&mut buf) {
             if n == 0 {
@@ -69,7 +76,7 @@ fn wrong_key_impostor(
     let g = got.clone();
     let t = std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_millis(1500))).ok();
+        s.set_read_timeout(Some(PEER_READ_LIMIT)).ok();
         let mut len = [0u8; 4];
         s.read_exact(&mut len).unwrap();
         let mut body = vec![0u8; u32::from_be_bytes(len) as usize];

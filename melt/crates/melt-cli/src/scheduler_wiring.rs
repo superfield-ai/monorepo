@@ -1237,6 +1237,9 @@ fn queue_api(spec: &crate::deploy::Spec) -> Result<&crate::deploy::QueueApiConn,
 /// every replica, 1 when CCSD gave no usable `queue_api` key, a loop could not be wired or a replica could not be
 /// ended, and 2 when the spec was refused before any loop started.
 pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        return crate::native_deploy::accounts::scheduler(spec);
+    }
     if let Some(r) = scheduler_refusal(spec) {
         return Ok(r);
     }

@@ -516,3 +516,249 @@ fn defeat_run_a_new_store_is_not_the_recovery_it_loses_the_vault() {
         assert!(rt.inspect_secret(ADMIN, "/app/key").is_err());
     }
 }
+
+// ---- the renewals of an open session ----------------------------------------
+
+/// The session table a replay of `items` rebuilds: each session's record, its
+/// status and the time of its last extension. A compaction drops the renewals
+/// of a closed session (as it did before the fold), and nothing reads a closed
+/// session's expiry again, so for a closed session only its status counts.
+fn session_table(items: &[Item]) -> BTreeMap<[u8; 16], (SessionRecord, Status, u64)> {
+    let mut r = Replay::new();
+    for (ev, a) in items {
+        r.apply(ev, a.as_ref()).unwrap();
+    }
+    table_of(&r.sessions)
+}
+
+fn table_of(
+    sessions: &HashMap<[u8; 16], Session>,
+) -> BTreeMap<[u8; 16], (SessionRecord, Status, u64)> {
+    sessions
+        .iter()
+        .map(|(id, s)| {
+            let mut rec = s.rec.clone();
+            let mut renewed_at = s.renewed_at;
+            if matches!(s.status, Status::Closed(_)) {
+                (rec.expiry, renewed_at) = (0, 0);
+            }
+            (*id, (rec, s.status, renewed_at))
+        })
+        .collect()
+}
+
+/// One renewal of `id` at core's clock, with its signed audit record, as
+/// `Runtime::renew_session` writes it.
+fn renew(rt: &Runtime, id: [u8; 16]) {
+    let mut g = rt.inner.lock().unwrap();
+    let now = (g.cfg.clock)().max(g.high_water);
+    let meta = Meta::new(APP, AuditAction::SessionRenew, id, 1, OUTCOME_ALLOWED);
+    let expiry = now + 60;
+    g.commit(
+        Event::SessionRenewed {
+            id,
+            expiry,
+            time: now,
+        },
+        Some(meta),
+    )
+    .unwrap();
+    let s = g.sessions.get_mut(&id).unwrap();
+    s.rec.expiry = expiry;
+    s.renewed_at = now;
+}
+
+/// Three bound sessions renewed every 20 s, `n` times each. The third is then
+/// closed. Returns the three.
+fn kept_sessions(e: &Env, rt: &Runtime, n: u32) -> [[u8; 16]; 3] {
+    let ids = [1, 2, 3].map(|i| rt.prepare_session(APP, ids(i), req()).unwrap());
+    {
+        let mut g = rt.inner.lock().unwrap();
+        for id in ids {
+            let now = (g.cfg.clock)().max(g.high_water);
+            g.commit(Event::SessionBound { id, time: now }, None)
+                .unwrap();
+            g.sessions.get_mut(&id).unwrap().status = Status::Bound;
+        }
+    }
+    for _ in 0..n {
+        e.time.fetch_add(20, Ordering::SeqCst);
+        for id in ids {
+            renew(rt, id);
+        }
+    }
+    close(rt, ids[2]);
+    ids
+}
+
+fn renewal_records(items: &[Item], id: [u8; 16]) -> (usize, usize) {
+    let renewed = items
+        .iter()
+        .filter(|(ev, _)| matches!(ev, Event::SessionRenewed { id: i, .. } if *i == id))
+        .count();
+    let folded = items
+        .iter()
+        .filter(|(ev, _)| matches!(ev, Event::SessionRenewalsFolded { id: i, .. } if *i == id))
+        .count();
+    (renewed, folded)
+}
+
+/// Criterion 4: a compaction folds the renewals of a session still open into
+/// one record, and a replay of the compacted journal gives the same session
+/// table as a replay of the original. A second compaction folds the fold and
+/// the renewals after it the same way, and the runtime opens the compacted
+/// store and renews on it.
+#[test]
+fn the_renewals_of_an_open_session_fold_into_one_record_that_replays_to_the_same_sessions() {
+    bounds(1 << 30, 1 << 20);
+    let e = env();
+    let rt = e.store();
+    let [a, b, closed] = kept_sessions(&e, &rt, 20);
+    traffic(&rt, 10).unwrap();
+    let before = items_of_journal(&e);
+    assert_eq!(renewal_records(&before, a), (20, 0));
+    let planned = plan(before.clone(), Cut::Whole).unwrap();
+    assert_eq!(renewal_records(&planned, a), (0, 1));
+    assert_eq!(renewal_records(&planned, b), (0, 1));
+    assert_eq!(renewal_records(&planned, closed), (0, 0));
+    assert_eq!(session_table(&planned), session_table(&before));
+    let table = session_table(&before);
+    assert_eq!(table[&a].1, Status::Bound);
+    assert_eq!(table[&a].2, 1_000 + 20 * 20);
+
+    // Three more renewals after the first fold, and a second compaction.
+    let mut later = Vec::new();
+    for k in 1..=3u64 {
+        let time = 1_000 + (20 + k) * 20;
+        later.push((
+            Event::SessionRenewed {
+                id: a,
+                expiry: time + 60,
+                time,
+            },
+            None,
+        ));
+    }
+    let whole: Vec<Item> = before.iter().cloned().chain(later.clone()).collect();
+    let again: Vec<Item> = planned.iter().cloned().chain(later).collect();
+    assert_eq!(session_table(&again), session_table(&whole));
+    let twice = plan(again, Cut::Whole).unwrap();
+    assert_eq!(renewal_records(&twice, a), (0, 1));
+    assert_eq!(session_table(&twice), session_table(&whole));
+
+    // The runtime opens the compacted store, and a renewal after the fold
+    // replays.
+    rt.shutdown_clean().map_err(|e| e.why).unwrap();
+    let report = journal_compact::compact_store(e.dir.path()).unwrap();
+    assert!(report.new_bytes < report.old_bytes / 2, "{report:?}");
+    let (rt, _) = Runtime::open(e.cfg()).unwrap();
+    {
+        let g = rt.inner.lock().unwrap();
+        assert_eq!(table_of(&g.sessions), table);
+    }
+    e.time.fetch_add(20, Ordering::SeqCst);
+    renew(&rt, a);
+    rt.shutdown_clean().map_err(|e| e.why).unwrap();
+    let (rt, _) = Runtime::open(e.cfg()).unwrap();
+    assert_eq!(
+        rt.inner.lock().unwrap().sessions[&a].renewed_at,
+        1_000 + 21 * 20
+    );
+}
+
+/// Defeat run of the fold: with it turned off every renewal of an open session
+/// stays, so the compacted journal still grows with each one.
+#[test]
+fn defeat_run_with_the_fold_turned_off_every_renewal_of_an_open_session_stays() {
+    bounds(1 << 30, 1 << 20);
+    journal_compact::TEST_NO_FOLD.with(|f| f.set(true));
+    let e = env();
+    let rt = e.store();
+    let [a, b, _] = kept_sessions(&e, &rt, 20);
+    let planned = plan(items_of_journal(&e), Cut::Whole).unwrap();
+    journal_compact::TEST_NO_FOLD.with(|f| f.set(false));
+    assert_eq!(renewal_records(&planned, a), (20, 0));
+    assert_eq!(renewal_records(&planned, b), (20, 0));
+}
+
+/// Replay takes a folded record only where the renewals it stands for were
+/// allowed: on a bound session it knows, extending, no earlier than the last
+/// extension, inside the window and the job deadline.
+#[test]
+fn replay_refuses_a_folded_record_the_renewals_could_not_have_made() {
+    let rec = |deadline: u64| SessionRecord {
+        id: [1; 16],
+        uid: APP,
+        service_id: [2; 16],
+        incarnation_id: [3; 16],
+        nonce: [4; 16],
+        policy_epoch: 1,
+        created: 100,
+        expiry: 160,
+        provider_credential: false,
+        digest: [5; 32],
+        job_deadline: deadline,
+        window_secs: 60,
+    };
+    let start = |deadline: u64, bind: bool| {
+        let mut r = Replay::new();
+        r.apply(
+            &Event::Bootstrap {
+                store_id: STORE,
+                incarnation: 1,
+                time: 100,
+            },
+            None,
+        )
+        .unwrap();
+        r.apply(&Event::SessionPrepared(rec(deadline)), None)
+            .unwrap();
+        if bind {
+            r.apply(
+                &Event::SessionBound {
+                    id: [1; 16],
+                    time: 101,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        r
+    };
+    let folded = |expiry: u64, time: u64| Event::SessionRenewalsFolded {
+        id: [1; 16],
+        expiry,
+        time,
+    };
+    // Days of renewals: the newest at 90 000, which a lone renewal could
+    // never be (it came long after the first expiry).
+    assert!(start(0, true).apply(&folded(90_060, 90_000), None).is_ok());
+    let renewed = Event::SessionRenewed {
+        id: [1; 16],
+        expiry: 90_060,
+        time: 90_000,
+    };
+    assert!(start(0, true).apply(&renewed, None).is_err());
+    // Not bound, unknown, not extending, before the last extension, at or
+    // past its own expiry, past the window, past the job deadline.
+    assert!(start(0, false)
+        .apply(&folded(90_060, 90_000), None)
+        .is_err());
+    assert!(Replay::new().apply(&folded(90_060, 90_000), None).is_err());
+    assert!(start(0, true).apply(&folded(160, 120), None).is_err());
+    assert!(start(0, true).apply(&folded(170, 99), None).is_err());
+    assert!(start(0, true).apply(&folded(170, 170), None).is_err());
+    assert!(start(0, true).apply(&folded(90_061, 90_000), None).is_err());
+    assert!(start(90_030, true)
+        .apply(&folded(90_060, 90_000), None)
+        .is_err());
+    // A renewal after a fold follows the fold's expiry.
+    let mut r = start(0, true);
+    r.apply(&folded(90_060, 90_000), None).unwrap();
+    let next = Event::SessionRenewed {
+        id: [1; 16],
+        expiry: 90_080,
+        time: 90_020,
+    };
+    assert!(r.apply(&next, None).is_ok());
+}
