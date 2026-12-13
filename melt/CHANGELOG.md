@@ -1,13 +1,26 @@
 # Melt changelog
 
-Every melt release tag `melt/vYYYY.MM.DD` has one section here, newest first. A section names the tag, the commit it sits on, its evidence tier, and what changed since the previous tag. `melt new` pins the newest tag by default (`DEFAULT_MELT_TAG` in `crates/melt-cli/src/new.rs`). The test `crates/melt-cli/tests/changelog_tags.rs` fails when a `melt/v*` tag has no section here, or a section names a tag that does not exist.
+Every melt release tag `melt/vX.Y.Z` has one section here, newest first. X.Y.Z equals the melt crate version at the tagged commit (owner decision, 13 December 2026, `docs/decisions.md`). The three date tags `melt/v2026.11.03`, `melt/v2026.11.05` and `melt/v2026.11.06` are legacy tags from before that decision. They keep their sections, and no new date tag is cut. A section names the tag, the commit it sits on, its evidence tier, and what changed since the previous tag. `melt new` pins the newest release by default (`DEFAULT_MELT_TAG` in `crates/melt-cli/src/new.rs`). Never pick the newest melt tag by sorting tag names: a legacy date tag sorts above every `melt/v0.*` tag. The test `crates/melt-cli/tests/changelog_tags.rs` fails when a `melt/v*` tag has no section here, a section names a tag that does not exist, a tag is neither form, a semver tag's X.Y.Z differs from the melt crate version at its commit, or a tag sits on another commit than its section names. The one exception is the pending release: the newest section may name a `melt/vX.Y.Z` tag that is not pushed yet, if its commit is on the trunk.
 
 Evidence tiers:
 
 - **gated**: cut by `ctl/scripts/release-tag.sh` after the sandboxed end-to-end gate passed on the commit.
 - **advisory**: cut by hand with `git tag`, without the sandboxed gate. The tag is usable. Its evidence is advisory only.
 
-To cut a release: tag a trunk commit `melt/vYYYY.MM.DD`, add its section here, and move `DEFAULT_MELT_TAG` to it in the same change.
+To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
+
+## melt/v0.1.0
+
+- Commit: `a234bfc60de3588b7caff486f3f94583b0959935` (merge: melt-host-guide-uses-remote-operator-seal in batch 2026-12-12e), on the trunk. The melt crate version there is 0.1.0.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October and 13 December 2026). It is the first semver melt release and the melt pin of the carbonext 0.1.0 release.
+- Changes since `melt/v2026.11.06`:
+  - Deploy: a deploy host holds no source and its configuration is immutable. `melt deploy` imports digest-pinned upstream images into a loopback node registry (`melt registry serve`), and `melt image extend` adds mount points to them. Deploy, stop, resume, restore and backup share one lock. `melt deploy stop` ends every native job, service and replica, clears dead held replicas, and names why a live replica stayed. Preflight runs fastenv's per-grant relay check. Services restart after a database restore. A refused replace restarts the previous spec before the report says rolled back.
+  - Secrets and CCSD: `melt init-host` stores the KMS master keys in CCSD, keeps every prior key version, and takes a roles file. The scheduler takes its queue API keys, scaled secrets and fastenv deploy token from CCSD and renews its provider session. CCSD brokers and workloads can run under separate accounts. Telemetry reads go through a CCSD broker with a reader role.
+  - Dev and scaffold: `melt dev run`, `up`, `hold` and `stop` bring up a whole native deployment on a private fastenv server with its own CCSD, and `melt dev scan`, `private-keys` and `check-clean` find and prove the leftovers. `melt new` writes a dev deployment runbook, and the scaffold runs each test once.
+  - Web: signed static web bundles (`melt web-bundle sign`, through CCSD with a durable code-signing key) and `melt-web-host`, which serves only a verified bundle, forwards every `/api` path and sets nosniff, the CSP and optional no-transform.
+  - Data, queue and inference: chunked encrypted content storage as an audited stream; melt-pg's pool closes idle and old connections; the master seed retries a deadlock; queue and flow error answers carry no internal text; a prompt step whose key is refused logs no sending record. melt-inference sends PNG images and office files, keeps provider error types, and folds ligatures in grounding. melt-http times out a stalled send and names a session refusal. Passkeys accept a localhost origin.
+  - fastenv (native provider): relay pairs are reused, QUIC reaches a job, the relay window renews for a live service, revokes hold under races and a full disk, job state stays correct after a server death or a stop, output past the spool bound is kept, the host grant installs a prebuilt launcher, and the operator enrolls, grants, lists and stops incarnations. The rootless tier and the subordinate-uid mode are removed.
+  - Tests: many melt and fastenv tests hold under host load, and native fault tests that the CI image cannot run are declared.
 
 ## melt/v2026.11.06
 
