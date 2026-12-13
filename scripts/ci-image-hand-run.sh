@@ -9,15 +9,15 @@
 # Run it from the worktree or checkout under test. Build the image first: docker build -t monorepo-ci -f ci/Dockerfile .
 # The build dir ~/tmp/monorepo-ci-user/<worktree name> is kept between runs of one worktree, so its target/ is
 # compiled once (owner decision, 11 December 2026). Each run ends by removing only its HOME, its melt runtime
-# root and its own compile store. `forgectl adopt-merged` or `forgectl build-output release` frees the whole dir
-# once the feature is merged or abandoned. A run refuses to start under the disk floor (40 GB free, or
+# root and its own compile store. `forgectl merge-feature` (single or `--batch`) or `forgectl build-output release`
+# frees the whole dir once the feature is merged or abandoned. A run refuses to start under the disk floor (40 GB free, or
 # MONOREPO_HAND_RUN_FLOOR_GB) after one `forgectl build-output release`, which frees merged or abandoned
 # features' dirs only. Runs of one worktree take turns on a lock in the build dir.
 # Every compile in the image has CARGO_INCREMENTAL=0: the shared compile store passes an incremental compile
 # through and stores nothing (ctl/docs/technical/rustc-cache.md), so the worktree's own crates would never hit.
 # Each run's logs are copied to
 # ~/tmp/monorepo-hand-run-logs/<worktree name>/<UTC time>-<pid>/, and the script prints that path
-# (build-logs-kept-on-every-cleanup-path). A log is what `forgectl adopt-merged` keeps: a file directly in the
+# (build-logs-kept-on-every-cleanup-path). A log is what forgectl's build-dir release keeps: a file directly in the
 # build dir or in its target/ with the extension log, out, txt, md, json, jsonl, tsv or xml (hidden files
 # excluded), and every file under a logs, ccsd-evidence or nextest directory there. Symlinks are never followed.
 # A copied log is removed from the build dir, so the next run does not copy it again.
