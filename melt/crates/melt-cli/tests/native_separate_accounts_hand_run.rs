@@ -23,6 +23,7 @@
 //!   FASTENV_ACCOUNTS_UIDS=ADMIN,BROKER,WA,WB \
 //!   FASTENV_ACCOUNTS_SOCKETS=<WA's fastenv socket>,<WB's fastenv socket> \
 //!   FASTENV_ACCOUNTS_TOKENS=<WA's token file>,<WB's token file> \
+//!   FASTENV_ACCOUNTS_WIRE_CONFIGS=<WA's fastenv operator file>,<WB's> \
 //!   FASTENV_ACCOUNTS_CGROUPS=<WA's delegated cgroup subtree>,<WB's> \
 //!   FASTENV_ACCOUNTS_WORK=<a writable directory every account can walk> \
 //!   FASTENV_ACCOUNTS_REGISTRY=http://127.0.0.1:<port> \
@@ -32,6 +33,10 @@
 //!   FASTENV_ACCOUNTS_CCSD_JOURNAL=<ccsd's journal.log> \
 //!   <test binary> --ignored --test-threads=1
 //! ```
+//!
+//! `fastenv` must be on `PATH`: `melt deploy` runs each account's client under `fastenv run-enrolled`, as the
+//! account, which enrolls the client as the principal `melt-deploy` of the account's operator file and writes its
+//! token to the account's token file. Each token file's directory must be the account's to write.
 //!
 //! The probe image's entrypoint `/probe` serves three commands: `sleep` runs until stopped, `pg` logs in through the
 //! broker socket its `MELT_DB_*` settings name, with no password, and exits 0 on success, and `connect <host:port>`
@@ -135,10 +140,11 @@ fn work(tag: &str) -> PathBuf {
 /// The two-account spec: `wa_workloads` under WA's server and `wb_workloads` under WB's.
 fn spec(dir: &Path, a: Accounts, sockets: (&str, &str), workloads: &str) -> PathBuf {
     let (ta, tb) = pair("FASTENV_ACCOUNTS_TOKENS");
+    let (wa_cfg, wb_cfg) = pair("FASTENV_ACCOUNTS_WIRE_CONFIGS");
     let (cg, _) = pair("FASTENV_ACCOUNTS_CGROUPS");
     let registry = var("FASTENV_ACCOUNTS_REGISTRY");
     let text = format!(
-        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  registry: '{registry}'\n  accounts:\n    - {{uid: {wa}, socket: {sa}, token_file: {ta}, deployment: wa}}\n    - {{uid: {wb}, socket: {sb}, token_file: {tb}, deployment: wb}}\nruntime:\n  root: {d}/melt\n  cgroup: {cg}\n{workloads}",
+        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  registry: '{registry}'\n  accounts:\n    - {{uid: {wa}, socket: {sa}, token_file: {ta}, deployment: wa, wire_config: {wa_cfg}, principal: melt-deploy}}\n    - {{uid: {wb}, socket: {sb}, token_file: {tb}, deployment: wb, wire_config: {wb_cfg}, principal: melt-deploy}}\nruntime:\n  root: {d}/melt\n  cgroup: {cg}\n{workloads}",
         wa = a.wa,
         wb = a.wb,
         sa = sockets.0,

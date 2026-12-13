@@ -27,6 +27,7 @@ use std::process::{Child, Command, Stdio};
 use super::{deploy_one, plan_one, status as status_one, stop as stop_one, NativeDefeat};
 use crate::deploy::plan::{refused, Reach};
 use crate::deploy::{FastenvAccount, Report, Spec, Step};
+use melt_runtime::fastenv_token::TokenSource;
 
 /// The hidden `melt deploy` subcommand of one account's native client.
 pub(crate) const CHILD: &str = "account-child";
@@ -230,7 +231,22 @@ fn jobs_arg(run_jobs: Option<bool>) -> &'static str {
     }
 }
 
+/// The binary that enrolls each account's client: `fastenv`, found on `PATH`.
+const FASTENV: &str = "fastenv";
+
+/// The first word of the one line `fastenv run-enrolled` prints on its standard output: the token's ID and expiry,
+/// never the token.
+const ENROLLED: &str = "token_id ";
+
 /// Start the client of account `a` as that account, with the spec on its standard input.
+///
+/// A fastenv token is bound to the one process enrolled for it: its pid, start time, UID and cgroup (fastenv
+/// `service-seam.md`, "The native deploy token, as implemented"). The client is a new process, so a token enrolled
+/// for any other process is refused `token-audience-mismatch`. So the client runs under `fastenv run-enrolled
+/// --wire-config <the account's operator file> --principal <principal> --out <token_file> --renew`, itself started
+/// as the account: it holds the client before its first instruction, enrolls that pid through the account's own
+/// operator socket, writes the token to `token_file`, then lets it run. The operator socket serves only the
+/// server's own UID, so only the account can enroll its client.
 fn spawn(
     spec: &Spec,
     a: &FastenvAccount,
@@ -240,8 +256,22 @@ fn spawn(
 ) -> Result<Child, String> {
     let (uid, gid) = runs_as(a);
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the melt binary: {e}"))?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["deploy", CHILD, op, &a.uid.to_string(), jobs_arg(run_jobs)])
+    let TokenSource::File(token) = &a.conn.token else {
+        return Err(format!(
+            "account {}: its token source is not token_file, which fastenv run-enrolled writes",
+            a.uid
+        ));
+    };
+    let mut cmd = Command::new(FASTENV);
+    cmd.arg("run-enrolled")
+        .arg("--wire-config")
+        .arg(&a.wire_config)
+        .args(["--principal", &a.principal])
+        .arg("--out")
+        .arg(token)
+        .args(["--renew", "--"])
+        .arg(exe)
+        .args(["deploy", CHILD, op, &a.uid.to_string(), jobs_arg(run_jobs)])
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(if report {
@@ -255,7 +285,7 @@ fn spawn(
     }
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "the native client of account {} could not start as UID {uid}, GID {gid}: {e}",
+            "the native client of account {} could not start as UID {uid}, GID {gid} under {FASTENV} run-enrolled: {e}",
             a.uid
         )
     })?;
@@ -289,6 +319,7 @@ fn run(spec: &Spec, a: &FastenvAccount, op: &str, run_jobs: Option<bool>) -> Out
     for line in text.lines() {
         match line.strip_prefix(RESULT) {
             Some(json) => result = serde_json::from_str(json).ok(),
+            None if line.starts_with(ENROLLED) => {}
             None => lines.push(line.to_string()),
         }
     }
