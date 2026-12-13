@@ -478,3 +478,125 @@ fn fetch_item_still_fails_a_redirect() {
         assert!(clock.lock().unwrap().is_empty());
     }
 }
+
+// ---- through the relay (feature `melt-http-outside-egress-connects-through-relay-port`) ----------------------------
+
+#[path = "../../melt-http/tests/relay_support/mod.rs"]
+mod relay_support;
+
+const RELAY_CHILD: &str =
+    "a_302_through_the_relay_reaches_a_declared_file_host_and_never_an_undeclared_one";
+
+/// Graph and its file host as outside `.test` hosts behind fastenv's relay, with `MELT_OUTSIDE_EGRESS` naming both.
+/// The fetcher builds its own melt-http client, which reads the variable, so no config field routes it. A 302 to the
+/// declared file host is followed over that host's own listen port with no `Authorization` header. A 302 to a host
+/// the map does not name fails by `host:port` alone, never the `Location`'s path or its query token, and that host,
+/// routed live in the relay's resolver, sees no connection. The child run is this test binary re-run with the
+/// variable set (`relay_support::run_child`).
+#[test]
+fn a_302_through_the_relay_reaches_a_declared_file_host_and_never_an_undeclared_one() {
+    use relay_support::{is_child, run_child, Pki, Relay, Reply as R, Seen, Server as S};
+    if is_child(RELAY_CHILD) {
+        return relay_child();
+    }
+    assert!(std::env::var_os("MELT_OUTSIDE_EGRESS").is_none());
+    let pki = Pki::new("fetch-redirect-test-ca");
+    let files = S::tls(
+        &pki.leaf("files.share.test"),
+        Arc::new(|_: &Seen| R::ok("the file")),
+    );
+    let undeclared = S::tls(
+        &pki.leaf("undeclared.share.test"),
+        Arc::new(|_: &Seen| R::ok("never")),
+    );
+    let to_files = format!(
+        "https://files.share.test:{}/download/sealed?tempauth=abc",
+        files.port()
+    );
+    let to_undeclared = format!(
+        "https://undeclared.share.test:{}/download/SECRET-PATH-5d0?tempauth=SECRET-QUERY-a19",
+        undeclared.port()
+    );
+    let graph = S::tls(
+        &pki.leaf("graph.api.test"),
+        Arc::new(move |s: &Seen| {
+            if s.path.ends_with("/items/declared/content") {
+                R::redirect(302, &to_files)
+            } else {
+                R::redirect(302, &to_undeclared)
+            }
+        }),
+    );
+    let relay = Relay::start(
+        "fetch",
+        &[
+            ("graph.api.test", graph.addr),
+            ("files.share.test", files.addr),
+        ],
+        &[("undeclared.share.test", undeclared.addr)],
+    );
+    run_child(
+        RELAY_CHILD,
+        &[
+            ("MELT_OUTSIDE_EGRESS", relay.map_text()),
+            ("OE_CA", pki.ca_pem.clone()),
+            (
+                "OE_GRAPH",
+                format!("https://graph.api.test:{}/v1.0", graph.port()),
+            ),
+            (
+                "OE_UNDECLARED",
+                format!("undeclared.share.test:{}", undeclared.port()),
+            ),
+        ],
+    );
+    let g = graph.seen();
+    assert_eq!(g.len(), 2, "{g:?}");
+    assert!(
+        g.iter().all(|s| s.auth.as_deref() == Some(BEARER)),
+        "Graph saw the bearer"
+    );
+    assert!(g.iter().all(|s| s.sni.as_deref() == Some("graph.api.test")));
+    let f = files.seen();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].auth, None, "the file host saw no Authorization header");
+    assert_eq!(f[0].sni.as_deref(), Some("files.share.test"));
+    assert_eq!(f[0].path, "/download/sealed?tempauth=abc");
+    assert_eq!(
+        undeclared.accepts(),
+        0,
+        "the undeclared host saw no connection"
+    );
+}
+
+fn relay_child() {
+    use relay_support::{child_var, CHILD_PASSED};
+    let base = child_var("OE_GRAPH");
+    let c = HttpApiConfig {
+        bearer: Some(Redacted::new(TOKEN.into())),
+        trust_pem: Some(child_var("OE_CA").into_bytes()),
+        max_attempts: MAX_ATTEMPTS,
+        backoff_base: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        ..HttpApiConfig::new(
+            "files",
+            &format!("{base}/items"),
+            IdentitySource::Fixed("v1".into()),
+        )
+    };
+    let (f, clock) = fetcher(&c);
+    assert_eq!(
+        f.fetch_content(&format!("{base}/drives/d/items/declared/content"), 1024),
+        ItemBody::Fetched(b"the file"[..].into())
+    );
+    let reason = failed(f.fetch_content(&format!("{base}/drives/d/items/other/content"), 1024));
+    assert!(reason.contains(&child_var("OE_UNDECLARED")), "{reason}");
+    assert!(!reason.contains("SECRET-PATH"), "{reason}");
+    assert!(!reason.contains("SECRET-QUERY"), "{reason}");
+    assert!(!reason.contains(TOKEN), "{reason}");
+    assert!(
+        clock.lock().unwrap().is_empty(),
+        "the refusal is not retried"
+    );
+    println!("{CHILD_PASSED}");
+}

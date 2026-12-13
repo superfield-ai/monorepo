@@ -457,10 +457,13 @@ impl InferenceClient {
             match http.send(req, Some(ctx)).await {
                 Err(ClientError::Timeout) => last = InferenceError::Timeout { attempts: attempt },
                 Err(ClientError::TooLarge) => return Err(InferenceError::TooLarge),
+                // An outside egress refusal (melt/docs/design/http.md, "Client") is the config's, so it is not retried.
                 Err(
                     e @ (ClientError::BadRequest(_)
                     | ClientError::NoTrust
-                    | ClientError::BadTrust(_)),
+                    | ClientError::BadTrust(_)
+                    | ClientError::EgressNotDeclared { .. }
+                    | ClientError::Egress(_)),
                 ) => return Err(InferenceError::InvalidRequest(e.to_string())),
                 Err(e) => {
                     last = InferenceError::Transport {

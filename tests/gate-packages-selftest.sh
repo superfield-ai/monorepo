@@ -17,7 +17,17 @@
 #   tool     — a python3 that is not found, or a failed `cargo metadata`, refuses the job (exit 2) before anything
 #              runs and writes no evidence;
 #   tool defeat — a copy without the parse and empty-name checks runs the fast gate in the tool case, and the case
-#              then fails.
+#              then fails;
+#   no package — a job with no package is refused (exit 2) before anything runs and writes no evidence;
+#   refused ctl — a ctl run the hand run refuses (exit 3, the disk floor) makes the job refused (exit 4), with
+#              not_run= and reason=floor, the stderr line, and no FAILED or PASSED line
+#              (gate-packages-refused-run-is-not-a-result);
+#   fast refused — a refused fast gate makes the job refused with every package in not_run= and no package run;
+#   fail refused — a red package run plus a refused ctl run is refused, not fail, and prints FAILED and NOT RUN;
+#   empty    — a package run that exits 0 with no `test result:` line is refused with reason=empty;
+#   no pass  — no evidence file of a refused or empty job holds a pass line;
+#   refused defeat — a copy that reads hand-run exit 3 as a failure fails the refused ctl case;
+#   empty defeat — a copy without the `test result:` count fails the empty case.
 # Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,12 +46,23 @@ git -C "$W" config user.name t
 git -C "$W" config user.email t@t
 cat >"$W/scripts/ci-image-hand-run.sh" <<'HAND'
 #!/usr/bin/env bash
-# Fake hand run: log the command; fail fast on FAST_RC; fail a cargo run that names a package in FAIL_PKGS;
-# run DURING (a shell command) once, inside the first package run.
+# Fake hand run: log the command; fail fast on FAST_RC; refuse the fast gate on REFUSE_FAST; run DURING (a shell
+# command) once, inside the first package run; refuse a cargo run that names a package in REFUSE_PKGS; fail one that
+# names a package in FAIL_PKGS; print no `test result:` line for one that names a package in EMPTY_PKGS.
 echo "$*" >>"$FAKE_LOG"
-if [ "$1 $2 $3" = "bash scripts/ci-gates.sh fast" ]; then exit "${FAST_RC:-0}"; fi
+refuse() {
+  echo "ci-image-hand-run: refused: 28 GB free is still under the 40 GB floor." >&2
+  exit 3
+}
+if [ "$1 $2 $3" = "bash scripts/ci-gates.sh fast" ]; then
+  [ -n "${REFUSE_FAST:-}" ] && refuse
+  exit "${FAST_RC:-0}"
+fi
 if [ -n "${DURING:-}" ] && [ ! -e "$FAKE_LOG.during" ]; then : >"$FAKE_LOG.during"; eval "$DURING"; fi
-for a in "$@"; do for f in ${FAIL_PKGS:-}; do [ "$a" = "$f" ] && exit 101; done; done
+for a in "$@"; do for f in ${REFUSE_PKGS:-}; do [ "$a" = "$f" ] && refuse; done; done
+for a in "$@"; do for f in ${FAIL_PKGS:-}; do [ "$a" = "$f" ] && echo "test result: FAILED. 0 passed; 1 failed" && exit 101; done; done
+for a in "$@"; do for f in ${EMPTY_PKGS:-}; do [ "$a" = "$f" ] && echo "    Finished test profile" && exit 0; done; done
+echo "test result: ok. 1 passed; 0 failed"
 exit 0
 HAND
 cat >"$W/ci/not-run-in-ci.sh" <<'NR'
@@ -52,7 +73,7 @@ NR
 cat >"$T/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 [ "$1" = metadata ] || exit 2
-echo '{"packages":[{"name":"alpha","manifest_path":"/r/alpha/Cargo.toml"},{"name":"beta","manifest_path":"/r/melt/beta/Cargo.toml"},{"name":"forgectl","manifest_path":"/r/ctl/Cargo.toml"}]}'
+echo '{"packages":[{"name":"alpha","manifest_path":"/r/alpha/Cargo.toml"},{"name":"beta","manifest_path":"/r/melt/beta/Cargo.toml"},{"name":"forgectl","manifest_path":"/r/ctl/Cargo.toml"},{"name":"a","manifest_path":"/r/a/Cargo.toml"},{"name":"ctl-b","manifest_path":"/r/ctl/b/Cargo.toml"}]}'
 CARGO
 # The CI image has no jq: a jq on this PATH answers "not found", so any use of it fails every case.
 printf '#!/bin/sh\necho "jq: command not found" >&2\nexit 127\n' >"$T/bin/jq"
@@ -63,7 +84,8 @@ printf 'scripts/gate-packages.sh\n' >"$W/.gitignore"
 git -C "$W" add -A
 git -C "$W" commit -q -m base
 
-# gp <script> [VAR=value...] -- <args>: one job; output in $T/out, exit code in $rc, hand-run log in $T/log.
+# gp <script> [VAR=value...] -- <args>: one job; stdout in $T/out, stderr in $T/err, exit code in $rc, hand-run log
+# in $T/log.
 gp() {
   local script=$1
   shift
@@ -74,13 +96,13 @@ gp() {
   : >"$T/log"
   cp "$script" "$W/scripts/gate-packages.sh"
   rc=0
-  (cd "$W" && env PATH="${PREPATH:-}$T/bin:$PATH" FAKE_LOG="$T/log" "${envs[@]}" bash scripts/gate-packages.sh "$@" >"$T/out" 2>&1) || rc=$?
+  (cd "$W" && env PATH="${PREPATH:-}$T/bin:$PATH" FAKE_LOG="$T/log" "${envs[@]}" bash scripts/gate-packages.sh "$@" >"$T/out" 2>"$T/err") || rc=$?
 }
 GP="$ROOT/scripts/gate-packages.sh"
 
 # order and pass
 gp "$GP" -- --evidence "$T/ev/pass.txt" alpha forgectl beta
-[ "$rc" = 0 ] || fail "pass: exit $rc: $(cat "$T/out")"
+[ "$rc" = 0 ] || fail "pass: exit $rc: $(cat "$T/out" "$T/err")"
 want="bash scripts/ci-gates.sh fast
 cargo test --no-fail-fast -p alpha -p beta -- --exact --skip some::row
 cargo test --no-fail-fast -p forgectl -- --exact --skip some::row"
@@ -88,7 +110,7 @@ cargo test --no-fail-fast -p forgectl -- --exact --skip some::row"
 $(cat "$T/log")"
 head=$(git -C "$W" rev-parse HEAD)
 tree=$(git -C "$W" rev-parse 'HEAD^{tree}')
-grep -q "^gate-packages pass sha=$head tree=$tree packages=alpha,forgectl,beta time=" "$T/ev/pass.txt" ||
+grep -qE "^gate-packages pass sha=$head tree=$tree packages=alpha,forgectl,beta time=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$" "$T/ev/pass.txt" ||
   fail "pass: evidence line: $(cat "$T/ev/pass.txt")"
 
 # fast
@@ -133,7 +155,7 @@ tool() {
   PREPATH="$T/nopy:" gp "$1" -- --evidence "$T/ev/tool.txt" alpha forgectl
   [ "$rc" = 2 ] && [ ! -s "$T/log" ] && [ ! -e "$T/ev/tool.txt" ]
 }
-tool "$GP" || fail "tool: no python3 gave exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out")"
+tool "$GP" || fail "tool: no python3 gave exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
 mv "$T/bin/cargo" "$T/cargo.real"
 printf '#!/bin/sh\nexit 101\n' >"$T/bin/cargo"
 chmod +x "$T/bin/cargo"
@@ -147,4 +169,68 @@ sed -e 's/) || die "python3 could not parse the cargo metadata output"/)/' \
   -e '/^command -v python3/d' -e '/die "cargo metadata named no ctl package"/d' "$GP" >"$T/defeat-tool.sh"
 cmp -s "$GP" "$T/defeat-tool.sh" && fail "tool defeat: the sed changed nothing"
 if tool "$T/defeat-tool.sh"; then fail "tool defeat: the tool case passed without the checks"; fi
-echo "gate-packages-selftest: ok (order, pass, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat)"
+
+# no package: refused before anything runs, with no evidence.
+gp "$GP" -- --evidence "$T/ev/nopkg.txt"
+[ "$rc" = 2 ] && grep -q "name at least one package" "$T/err" && [ ! -s "$T/log" ] && [ ! -e "$T/ev/nopkg.txt" ] ||
+  fail "no package: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+
+# not_run_line <file> <packages> <not_run> <reason>: the file's last line is the refused line for HEAD.
+not_run_line() {
+  local last
+  last=$(tail -n 1 "$1" 2>/dev/null)
+  [[ "$last" =~ ^gate-packages\ refused\ sha=$head\ tree=$tree\ packages=$2\ not_run=$3\ reason=$4\ time=[0-9T:Z-]+$ ]]
+}
+
+# refused ctl: the hand run refuses the ctl run only.
+refused_ctl() {
+  gp "$1" REFUSE_PKGS=ctl-b -- --evidence "$T/ev/refused-ctl.txt" a ctl-b
+  [ "$rc" = 4 ] || return 1
+  not_run_line "$T/ev/refused-ctl.txt" a ctl-b floor || return 1
+  grep -q "the ctl package tests did not run" "$T/err" || return 1
+  if grep -q "^== FAILED" "$T/out" || grep -q "^== ALL PACKAGES PASSED" "$T/out"; then return 1; fi
+  grep -q "^== NOT RUN" "$T/out"
+}
+refused_ctl "$GP" || fail "refused ctl: exit $rc, evidence: $(cat "$T/ev/refused-ctl.txt" 2>/dev/null), output: $(cat "$T/out" "$T/err")"
+
+# fast refused: no package run starts.
+gp "$GP" REFUSE_FAST=1 -- --evidence "$T/ev/fast-refused.txt" alpha forgectl
+[ "$rc" = 4 ] && not_run_line "$T/ev/fast-refused.txt" "" alpha,forgectl fast-refused &&
+  [ "$(cat "$T/log")" = "bash scripts/ci-gates.sh fast" ] ||
+  fail "fast refused: exit $rc, ran: $(cat "$T/log"), evidence: $(cat "$T/ev/fast-refused.txt" 2>/dev/null)"
+
+# fail refused: a red non-ctl run and a refused ctl run.
+gp "$GP" FAIL_PKGS=alpha REFUSE_PKGS=forgectl -- --evidence "$T/ev/fail-refused.txt" alpha forgectl
+[ "$rc" = 4 ] && not_run_line "$T/ev/fail-refused.txt" alpha forgectl floor &&
+  grep -q "^== FAILED" "$T/out" && grep -q "^== NOT RUN" "$T/out" ||
+  fail "fail refused: exit $rc, evidence: $(cat "$T/ev/fail-refused.txt" 2>/dev/null), output: $(cat "$T/out")"
+
+# empty: the non-ctl run exits 0 with no test result line.
+empty_case() {
+  gp "$1" EMPTY_PKGS=alpha -- --evidence "$T/ev/empty.txt" alpha forgectl
+  [ "$rc" = 4 ] && not_run_line "$T/ev/empty.txt" forgectl alpha empty && grep -q "the package tests did not run" "$T/err"
+}
+empty_case "$GP" || fail "empty: exit $rc, evidence: $(cat "$T/ev/empty.txt" 2>/dev/null), output: $(cat "$T/out" "$T/err")"
+
+# no pass: every evidence file of a refused or empty job, and every file holding a refused line, has no pass line.
+for f in refused-ctl fast-refused fail-refused empty; do
+  grep -q "^gate-packages refused " "$T/ev/$f.txt" || fail "no pass: $f.txt holds no refused line"
+done
+for f in "$T"/ev/*.txt; do
+  if grep -q "^gate-packages refused " "$f" && grep -q "^gate-packages pass" "$f"; then
+    fail "no pass: $f holds a pass line for a refused job: $(cat "$f")"
+  fi
+done
+
+# refused defeat: a copy that reads hand-run exit 3 as a failed run.
+sed 's/if \[ "$rc" = 3 \] && grep/if false \&\& grep/' "$GP" >"$T/defeat-refused.sh"
+cmp -s "$GP" "$T/defeat-refused.sh" && fail "refused defeat: the sed changed nothing"
+rm -f "$T/ev/refused-ctl.txt"
+if refused_ctl "$T/defeat-refused.sh"; then fail "refused defeat: the refused ctl case passed with exit 3 read as a failure"; fi
+
+# empty defeat: a copy without the test result count.
+sed "s/elif \[ \"\$kind\" = packages \] && ! grep -q 'test result:' \"\$run_out\"; then/elif false; then/" "$GP" >"$T/defeat-empty.sh"
+cmp -s "$GP" "$T/defeat-empty.sh" && fail "empty defeat: the sed changed nothing"
+rm -f "$T/ev/empty.txt"
+if empty_case "$T/defeat-empty.sh"; then fail "empty defeat: the empty case passed without the test result count"; fi
+echo "gate-packages-selftest: ok (order, pass, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"

@@ -8,8 +8,8 @@
 #              with --no-ff, and the map holds each feature's merge sha; a conflicting feature is aborted and left
 #              out of the map;
 #   packages — the batch's packages are the union of the features' changes;
-#   refuse   — land refuses evidence for a stale sha, a fail line, and a pass that left out a selected package, and
-#              main does not move;
+#   refuse   — land refuses evidence for a stale sha, a fail line, a refused line (naming its not_run packages) and
+#              a pass that left out a selected package, and main does not move;
 #   land     — a pass for HEAD fast-forwards main to the batch head and prints one adopt-merged line per feature
 #              at its own merge sha; it runs no adopt;
 #   register — create registers the batch build dir for every mapped feature with a fake forgectl that knows
@@ -130,6 +130,9 @@ refuse() {
   echo "gate-packages fail sha=$HEAD_SHA tree=x packages=a,b time=t" >"$T/failed.txt"
   ib "$1" "$B" land --evidence "$T/failed.txt"
   [ "$rc" = 2 ] || return 1
+  echo "gate-packages refused sha=$HEAD_SHA tree=x packages=a not_run=x,y reason=floor time=t" >"$T/refused.txt"
+  ib "$1" "$B" land --evidence "$T/refused.txt"
+  [ "$rc" = 2 ] && grep -q "did not run: x y" "$T/out" || return 1
   echo "gate-packages pass sha=$HEAD_SHA tree=x packages=a time=t" >"$T/narrow.txt"
   ib "$1" "$B" land --evidence "$T/narrow.txt"
   [ "$rc" = 2 ] && grep -q "did not test: b" "$T/out" || return 1
@@ -153,4 +156,4 @@ cmp -s "$IB" "$T/defeat.sh" && fail "defeat: the sed changed nothing, so the def
 git -C "$P" worktree remove --force "$B"
 batch "$T/defeat.sh"
 if refuse "$T/defeat.sh"; then fail "defeat: stale evidence was refused without the sha check"; fi
-echo "integration-batch-selftest: ok (create, register, packages, refuse, land, defeat)"
+echo "integration-batch-selftest: ok (create, register, packages, refuse: stale, fail, refused line, narrow; land, defeat)"
