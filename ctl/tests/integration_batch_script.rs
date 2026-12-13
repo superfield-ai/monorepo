@@ -52,7 +52,11 @@ fn the_batch_script_composes_records_and_lands_through_the_built_forgectl() {
     // Defeat run: real mode with no forgectl build fails by name, never skips.
     let missing = std::env::temp_dir().join("integration-batch-no-such-forgectl");
     let o = run_real(&missing, &socket);
-    assert!(!o.status.success(), "real mode ran with no forgectl: {}", said(&o));
+    assert!(
+        !o.status.success(),
+        "real mode ran with no forgectl: {}",
+        said(&o)
+    );
     assert!(
         said(&o).contains("is not an executable forgectl build"),
         "real mode with no forgectl did not fail by name: {}",
