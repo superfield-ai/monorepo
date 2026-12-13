@@ -62,7 +62,40 @@ pub(super) fn execute(
             }
         },
 
-        Commands::RunCi { id, no_fail_fast } => {
+        Commands::RunCi {
+            id,
+            no_fail_fast,
+            batch: true,
+        } => {
+            // `forgectl-batch-ci-through-flowd`: the batch tip, through flowd.
+            // A refusal comes before the run id: no run starts.
+            if let Some(why) = forge_workflow::batch::batch_run_refusal(db, &id) {
+                eprintln!("{}", why);
+                return CommandOutcome::refused();
+            }
+            let handle = forge_ci::exec::run_handle();
+            println!(
+                "run-ci --batch {id}: run id {handle} (cancel with: forgectl ci cancel {handle})"
+            );
+            let options = forge_workflow::CiOptions { no_fail_fast };
+            match forge_workflow::batch::run_ci_batch(db, &id, options) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    CommandOutcome::changed()
+                }
+                Err(forge_workflow::batch::BatchRunError::Refused(why)) => {
+                    eprintln!("{}", why);
+                    CommandOutcome::refused()
+                }
+                Err(forge_workflow::batch::BatchRunError::Failed(why)) => {
+                    println!("Error: {}", why);
+                    CommandOutcome::failed()
+                }
+            }
+        }
+        Commands::RunCi {
+            id, no_fail_fast, ..
+        } => {
             // `forgectl-ci-cancel-command`: the run id comes first, so a
             // caller can cancel what it started.
             let handle = forge_ci::exec::run_handle();

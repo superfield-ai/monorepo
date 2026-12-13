@@ -311,6 +311,29 @@ pub(super) fn finish_landing(
     }
 }
 
+/// The arguments of a `merge-feature` push request: flowd checks its ledger
+/// for `head_sha` and moves trunk from `expected_trunk_sha`. Shared by the
+/// single and the batch landing.
+pub(super) fn merge_push_args(
+    db: &Database,
+    head_sha: Option<&str>,
+    branch: &str,
+    expected_trunk_sha: &str,
+    trunk: &str,
+) -> serde_json::Value {
+    let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    serde_json::json!({
+        "project": gate_project_name(db.config()),
+        "repo": repo.display().to_string(),
+        "head_sha": head_sha,
+        "branch": branch,
+        "workflow_hash": db.config().ci_cost_workflow_hash(),
+        "workflow_source": db.config().ci_command.layer.describe(db.config()),
+        "expected_trunk_sha": expected_trunk_sha,
+        "trunk": trunk,
+    })
+}
+
 /// `ci-flake-audit-and-recheck-log`: log the admission on every audit whose
 /// skip it ran under, and lift the skip of every audit `id` repairs. Run by
 /// `merge-feature` and `adopt-merged` once `id` carries its merge commit.
@@ -510,27 +533,32 @@ pub(super) fn execute(
             // force-with-lease, now sent to flowd as `expected_trunk_sha`
             // instead of being used for a local push.
             let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
-            let workflow_hash = db.config().ci_cost_workflow_hash();
-            let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let output = match send_gate(
-                db.config(),
-                "merge-feature",
-                &id,
-                serde_json::json!({
-                    "project": gate_project_name(db.config()),
-                    "repo": repo.display().to_string(),
-                    "head_sha": gated_sha,
-                    "branch": branch,
-                    "workflow_hash": workflow_hash,
-                    "workflow_source": db
-                        .config()
-                        .ci_command
-                        .layer
-                        .describe(db.config()),
-                    "expected_trunk_sha": trunk_before,
-                    "trunk": trunk,
-                }),
-            ) {
+            // `forgectl-batch-ci-through-flowd`: a queued feature lands the
+            // commit its queue run tested, composed on the trunk it expected.
+            // flowd finds the queue's ledger run under that commit and pushes
+            // it as it is. Any other feature sends its branch sha.
+            let queued = db.queue_entry(&id).map(|e| {
+                (
+                    e.speculative_commit.clone(),
+                    e.expected_trunk_parent.clone(),
+                )
+            });
+            let args = match &queued {
+                Some((Some(commit), Some(parent))) => {
+                    let mut args = merge_push_args(db, Some(commit), &branch, parent, &trunk);
+                    args["land_commit"] = true.into();
+                    args
+                }
+                Some(_) => {
+                    eprintln!(
+                        "{}: NOT ready — no speculative commit recorded; run CI first",
+                        id
+                    );
+                    return CommandOutcome::refused();
+                }
+                None => merge_push_args(db, gated_sha.as_deref(), &branch, &trunk_before, &trunk),
+            };
+            let output = match send_gate(db.config(), "merge-feature", &id, args) {
                 Ok(out) => out,
                 Err(failure) => {
                     eprintln!("{}", failure.message());
@@ -622,6 +650,9 @@ pub(super) fn execute(
                 f.merge_commit = merge_sha;
                 f.status = FeatureStatus::Merged;
                 forge_core::release_claim(f);
+            }
+            if queued.is_some() {
+                db.queue_remove(&id);
             }
             // See the `--no-push` arm above: a linked worktree, not a
             // stubborn branch, is almost always why this delete would

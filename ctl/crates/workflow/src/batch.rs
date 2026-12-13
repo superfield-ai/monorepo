@@ -10,9 +10,16 @@
 //! The chain is the queue's composition ([`compose_chain`]). The ref move goes
 //! through [`TrunkRef::promote`] and the landed record is an
 //! [`AdmissionRecord`]: this module is the first caller of `forge_core::lanes`.
+//!
+//! `forgectl-batch-ci-through-flowd` adds the flowd half: `run-ci --batch`
+//! ([`run_ci_batch`]) runs the CI command on the tip through flowd, with the
+//! ledger line under the tip sha and the verdict on the batch record, and the
+//! push path of `merge-feature --batch` sends flowd the tip as `head_sha`.
 
 use crate::speculative_queue::{cas_disabled, compose_chain, crash_point, CrashPoint};
-use forge_core::batches::{batch_branch, BatchEvidence, BatchMember, BatchRecord, BatchState};
+use forge_core::batches::{
+    batch_branch, BatchEvidence, BatchMember, BatchRecord, BatchState, FLOWD_SOURCE,
+};
 use forge_core::lanes::{AdmissionRecord, TrunkRef};
 use forge_core::{Database, FeatureStatus};
 
@@ -319,12 +326,10 @@ pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64
             record.tip_tree
         ));
     }
-    if let Some(store) = db.config().store_path.clone() {
-        if let Ok(Some(_)) = forge_core::executor_trust::read_policy(&store) {
-            return refuse(format!(
-                "{name}: this project has an executor trust policy, and a hand-run record carries no execution receipt"
-            ));
-        }
+    if has_trust_policy(db) {
+        return refuse(format!(
+            "{name}: this project has an executor trust policy, and a hand-run record carries no execution receipt"
+        ));
     }
     let evidence = BatchEvidence {
         verdict: line.verdict.clone(),
@@ -334,6 +339,7 @@ pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64
         not_run: line.not_run.clone(),
         source: "hand-run".to_string(),
         recorded_at: now,
+        run_id: None,
     };
     if line.verdict != "pass" {
         let why = match line.verdict.as_str() {
@@ -409,13 +415,22 @@ pub fn batch_refusals(db: &Database, name: &str) -> Vec<String> {
             record.tip_commit
         ));
     }
-    if !record.is_green() {
+    let trust_policy = has_trust_policy(db);
+    if !record.is_green_under(trust_policy) {
         let why = match &record.evidence {
             None => "no evidence is recorded for the tip".to_string(),
+            Some(_) if record.is_green() => {
+                "this project has an executor trust policy, and only a flowd run counts, never a hand-run record".to_string()
+            }
             Some(e) => format!("the recorded run reads {}", e.verdict),
         };
+        let hint = if trust_policy {
+            format!("run `forgectl run-ci {name} --batch`")
+        } else {
+            format!("run `forgectl run-ci {name} --batch`, or run the gate on {branch} and `forgectl batch-record {name} --evidence <file>`")
+        };
         lines.push(format!(
-            "{name}: NOT ready — batch-not-green: {why}; run the gate on {branch} and `forgectl batch-record {name} --evidence <file>`"
+            "{name}: NOT ready — batch-not-green: {why}; {hint}"
         ));
     }
     for member in &record.members {
@@ -470,6 +485,111 @@ pub fn batch_refusals(db: &Database, name: &str) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Whether the project has an executor trust policy. A policy file that
+/// cannot be read counts as one, so the gate fails closed.
+fn has_trust_policy(db: &Database) -> bool {
+    db.config()
+        .store_path
+        .as_ref()
+        .is_some_and(|store| !matches!(forge_core::executor_trust::read_policy(store), Ok(None)))
+}
+
+/// Why `run-ci --batch` refused, or why the run it started answered no verdict.
+#[derive(Debug)]
+pub enum BatchRunError {
+    /// No run started: exit 6.
+    Refused(String),
+    /// The run could not be carried out.
+    Failed(String),
+}
+
+/// The reason `run-ci --batch <name>` starts no run, if any: an unknown or
+/// landed batch, a moved `integration/<name>`, or a trunk that is not the
+/// expected trunk.
+pub fn batch_run_refusal(db: &Database, name: &str) -> Option<String> {
+    let dir = repo_dir(db);
+    let dir = dir.as_deref();
+    let Some(record) = db.batch(name) else {
+        return Some(format!(
+            "{name}: NOT ready — no-such-batch: run `forgectl batch-compose {name}` first"
+        ));
+    };
+    if record.state == BatchState::Landed {
+        return Some(format!("{name}: NOT ready — already-landed"));
+    }
+    let branch = record.branch();
+    let at = resolve(&branch, dir);
+    if at.as_deref() != Some(record.tip_commit.as_str()) {
+        return Some(format!(
+            "{name}: NOT ready — batch-tip-moved: {branch} is at {}, the recorded tip is {}",
+            at.as_deref().unwrap_or("nothing"),
+            record.tip_commit
+        ));
+    }
+    let trunk = db.effective_default_branch().to_string();
+    let current = resolve(&trunk, dir);
+    if current.as_deref() != Some(record.expected_trunk.as_str()) {
+        return Some(format!(
+            "{name}: NOT ready — {}",
+            run_stale(
+                &record.expected_trunk,
+                current.as_deref().unwrap_or("nothing")
+            )
+        ));
+    }
+    None
+}
+
+/// `run-ci --batch <name>`: run the project's CI command on the batch tip
+/// through flowd, as `run-ci <id>` does for a branch. The ledger line is
+/// written under the tip sha, and the verdict goes on the batch record.
+pub fn run_ci_batch(
+    db: &mut Database,
+    name: &str,
+    options: crate::CiOptions,
+) -> Result<String, BatchRunError> {
+    if let Some(why) = batch_run_refusal(db, name) {
+        return Err(BatchRunError::Refused(why));
+    }
+    let record = db.batch(name).expect("batch_run_refusal found it");
+    let subject = crate::BatchSubject {
+        branch: record.branch(),
+        tip: record.tip_commit.clone(),
+        tree: record.tip_tree.clone(),
+    };
+    crate::run_ci_batch_with(db, name, &subject, options).map_err(BatchRunError::Failed)
+}
+
+/// Store a finished run's verdict on batch `name`: `pass` or `fail`, the tip
+/// it ran on and the run id. A lost run is not a verdict, so it leaves the
+/// record as it was. A red run leaves the batch composed: nothing is ejected.
+pub(crate) fn store_run_verdict(
+    db: &mut Database,
+    name: &str,
+    subject: &crate::BatchSubject,
+    ci: &forge_ci::CiResult,
+    run_id: Option<String>,
+    now: u64,
+) {
+    if ci.interrupted {
+        return;
+    }
+    let Some(mut record) = db.batch(name).cloned() else {
+        return;
+    };
+    record.evidence = Some(BatchEvidence {
+        verdict: if ci.green { "pass" } else { "fail" }.to_string(),
+        sha: subject.tip.clone(),
+        tree: subject.tree.clone(),
+        packages: Vec::new(),
+        not_run: Vec::new(),
+        source: FLOWD_SOURCE.to_string(),
+        recorded_at: now,
+        run_id,
+    });
+    db.put_batch(record);
 }
 
 fn run_stale(expected: &str, current: &str) -> String {

@@ -33,6 +33,8 @@ pub mod execution;
 pub mod flow_pin;
 pub mod gate;
 #[cfg(test)]
+mod gate_batch_push_tests;
+#[cfg(test)]
 mod gate_gap_tests;
 #[cfg(test)]
 mod gate_pending_push_tests;

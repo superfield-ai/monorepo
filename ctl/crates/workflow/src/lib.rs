@@ -486,7 +486,32 @@ pub fn run_ci_with(
 ) -> Result<String, String> {
     with_one_infrastructure_rerun(feature_id, |prior| {
         let mut attempt = None;
-        let message = run_ci_attempt(db, feature_id, options, prior, &mut attempt)?;
+        let message = run_ci_attempt(db, feature_id, options, prior, &mut attempt, None)?;
+        Ok((message, attempt))
+    })
+}
+
+/// The batch tip one CI attempt tests in place of a feature's branch
+/// (`forgectl-batch-ci-through-flowd`). The tip is taken from the batch
+/// record, never composed again.
+pub(crate) struct BatchSubject {
+    pub branch: String,
+    pub tip: String,
+    pub tree: String,
+}
+
+/// [`run_ci_with`] for the tip of batch `name`: the same run, the ledger line
+/// under the tip sha, and the verdict on the batch record. No feature is
+/// touched.
+pub(crate) fn run_ci_batch_with(
+    db: &mut Database,
+    name: &str,
+    subject: &BatchSubject,
+    options: CiOptions,
+) -> Result<String, String> {
+    with_one_infrastructure_rerun(name, |prior| {
+        let mut attempt = None;
+        let message = run_ci_attempt(db, name, options, prior, &mut attempt, Some(subject))?;
         Ok((message, attempt))
     })
 }
@@ -572,23 +597,29 @@ pub(crate) fn attempt_of(
 
 /// One CI attempt: everything `run_ci_with` did before the rerun. `prior`
 /// is the attempts before this one; `attempt_out` gets this attempt once it
-/// has an outcome, and stays `None` on a path that decided nothing.
+/// has an outcome, and stays `None` on a path that decided nothing. With a
+/// `batch`, `feature_id` is the batch name and the attempt tests its tip.
 fn run_ci_attempt(
     db: &mut Database,
     feature_id: &str,
     options: CiOptions,
     prior: &[forge_core::plan::results::StepAttempt],
     attempt_out: &mut Option<forge_core::plan::results::StepAttempt>,
+    batch: Option<&BatchSubject>,
 ) -> Result<String, String> {
     // When this submission arrived, taken before anything can make it wait
     // (`ci-loop-measures-queue-wait-cpu-and-token-cost`).
     let submitted_at = now_secs();
-    let f = db
-        .features
-        .get(feature_id)
-        .ok_or_else(|| format!("feature {} not found", feature_id))?;
-    let branch = f.branch_name.clone();
-    let branch_sha = f.branch_sha.clone();
+    let (branch, branch_sha) = match batch {
+        Some(b) => (b.branch.clone(), Some(b.tip.clone())),
+        None => {
+            let f = db
+                .features
+                .get(feature_id)
+                .ok_or_else(|| format!("feature {} not found", feature_id))?;
+            (f.branch_name.clone(), f.branch_sha.clone())
+        }
+    };
     let trunk = db.effective_default_branch().to_string();
 
     // Resolved relative to the feature's own worktree, when one exists — the
@@ -677,7 +708,7 @@ fn run_ci_attempt(
     // a slot, a log, an image or a container, so such a run costs nothing.
     // Any commit ahead, even one with an empty diff, still runs its profile
     // or the full command.
-    if forge_git::git_branch_ahead(&branch, &trunk) == 0 {
+    if batch.is_none() && forge_git::git_branch_ahead(&branch, &trunk) == 0 {
         return Ok(record_no_change(db, feature_id, &branch, &trunk));
     }
 
@@ -1515,27 +1546,48 @@ fn run_ci_attempt(
             }
             // `ci-per-check-evidence-carry-forward`: in shadow mode, the
             // admission record of what reuse would have done. It gates nothing.
-            let reuse_note = evidence_reuse::record_shadow(
-                db,
-                evidence_reuse::ShadowRun {
-                    source: db.features.get(feature_id).and_then(scope::carry_base),
-                    worktree: worktree.as_deref(),
-                    trunk: &trunk,
-                    result: &record,
-                    run_id: run_log.as_ref().map(|log| log.run_id()),
-                    queued: speculative_info.is_some(),
-                    decided: prior.is_empty()
-                        && !ci.interrupted
-                        && ci.infrastructure_class.is_none(),
-                    commands: &commands_to_run,
-                },
-            );
+            // A batch tip is not a candidate reuse carries from.
+            let reuse_note = batch
+                .is_none()
+                .then(|| {
+                    evidence_reuse::record_shadow(
+                        db,
+                        evidence_reuse::ShadowRun {
+                            source: db.features.get(feature_id).and_then(scope::carry_base),
+                            worktree: worktree.as_deref(),
+                            trunk: &trunk,
+                            result: &record,
+                            run_id: run_log.as_ref().map(|log| log.run_id()),
+                            queued: speculative_info.is_some(),
+                            decided: prior.is_empty()
+                                && !ci.interrupted
+                                && ci.infrastructure_class.is_none(),
+                            commands: &commands_to_run,
+                        },
+                    )
+                })
+                .flatten();
             if let Some(note) = reuse_note {
                 log_note.push_str(&format!(" {note}"));
             }
         }
     }
 
+    let run_id = run_log.as_ref().map(|log| log.run_id().to_string());
+    if let Some(subject) = batch {
+        // `forgectl-batch-ci-through-flowd`: the verdict goes on the batch
+        // record. No member's CI fields change.
+        batch::store_run_verdict(db, feature_id, subject, &ci, run_id, ended_at);
+        let label = match (ci.green, ci.interrupted) {
+            (true, _) => "PASS",
+            (false, true) => "INTERRUPTED",
+            (false, false) => "FAIL",
+        };
+        return Ok(format!(
+            "{feature_id}: batch ci={label} tip={}{log_note}",
+            subject.tip
+        ));
+    }
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_run_started_at = None;
     f.ci_run_pid = None;
@@ -1563,7 +1615,7 @@ fn run_ci_attempt(
     // The link from this verdict back to the log that explains it — and the
     // only thing that stops retention deleting the partition it is in while
     // the feature is still in the active set.
-    f.ci_run_id = run_log.as_ref().map(|log| log.run_id().to_string());
+    f.ci_run_id = run_id;
     f.ci_output = if combined.is_empty() {
         None
     } else {
