@@ -341,6 +341,7 @@ fn gate_commands_are_decided_by_flowd_only() {
         Commands::MergeFeature {
             id: "a".into(),
             no_push: false,
+            batch: false,
         },
         Commands::Pr {
             command: PrCommands::Merge {
@@ -454,7 +455,10 @@ fn the_gate_classifier_names_only_real_subcommands() {
         Commands::ShowFeature { id: "a".into() },
         Commands::CheckClean,
         Commands::SyncAll { id: "a".into() },
-        Commands::CheckMergeReady { id: "a".into() },
+        Commands::CheckMergeReady {
+            id: "a".into(),
+            batch: false,
+        },
         Commands::IdleWork,
         Commands::ShowChecklist { id: "a".into() },
     ] {

@@ -279,6 +279,20 @@ fn land_locally(
         f.status = FeatureStatus::Merged;
         forge_core::release_claim(f);
     }
+    finish_landing(db, id, branch, branch_head.as_deref(), trunk);
+    Ok(())
+}
+
+/// The cleanup after `id` landed on the local trunk, shared by the single and
+/// the batch landing: free its worktree, delete its branch, print the
+/// `Merged` line, reclaim its cache and print the release reminders.
+pub(super) fn finish_landing(
+    db: &mut Database,
+    id: &str,
+    branch: &str,
+    branch_head: Option<&str>,
+    trunk: &str,
+) {
     // A worktree still checked out at `branch` (`ensure-worktree`'s,
     // most commonly) is the one thing that makes this delete fail
     // silently — freeing it first is safe, since the commit is
@@ -286,7 +300,7 @@ fn land_locally(
     // database regardless of which worktree, if any, still reflects
     // it. See `git_branch_delete_freeing_worktree`'s own doc.
     let worktree = worktree_of(branch);
-    if let (Some(path), Some(head)) = (worktree.as_deref(), branch_head.as_deref()) {
+    if let (Some(path), Some(head)) = (worktree.as_deref(), branch_head) {
         forge_git::record_merged_worktree(path, head);
     }
     let _ = forge_git::git_branch_delete_freeing_worktree(branch);
@@ -295,7 +309,6 @@ fn land_locally(
     for line in crate::release_reminders_after_merge(db, id, trunk) {
         println!("{line}");
     }
-    Ok(())
 }
 
 /// `ci-flake-audit-and-recheck-log`: log the admission on every audit whose
@@ -352,7 +365,12 @@ pub(super) fn execute(
             tag_version,
             sha,
         } => release_tag(db, &group, &tag_version, sha.as_deref()),
-        Commands::MergeFeature { id, no_push } => {
+        Commands::MergeFeature {
+            id,
+            no_push,
+            batch: true,
+        } => super::batch::merge_batch(db, &id, no_push, now),
+        Commands::MergeFeature { id, no_push, .. } => {
             // Every way out of this arm short of an actual merge goes to
             // stderr and takes a non-zero status with it, for the reason
             // `backup` gives: the only callers of merge-feature that are not a

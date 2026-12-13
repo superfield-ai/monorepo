@@ -20,6 +20,7 @@ pub use scope::{
 };
 mod verdict_trunk;
 pub use verdict_trunk::{trunk_gap, verdict_blocker, TrunkGap, VERDICT_BEHIND_TRUNK};
+pub mod batch;
 pub mod speculative_queue;
 pub use speculative_queue::*;
 

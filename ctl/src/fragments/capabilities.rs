@@ -196,6 +196,7 @@ gate_family! {
         PlanPosition,
         QueueAdd,
         QueueReconcile,
+        Batch,
         StatusSummary,
         Backup,
         ValidateFeature,
