@@ -27,21 +27,15 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "fgt1.nest-token";
 const GIB: u64 = 1 << 30;
-static NEXT: AtomicU32 = AtomicU32::new(0);
 const BARRIER: &str = "while [ ! -e \"$NEST_BARRIER\" ]; do sleep 0.05; done; exec \"$@\"";
 
 fn unique(tag: &str) -> String {
-    format!(
-        "{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    )
+    crate::test_exec::unique(tag)
 }
 
 // ---- /proc, the independent view --------------------------------------------
@@ -786,18 +780,11 @@ fn native_admit_accepts_nested_containers_only_when_the_adapter_and_features_are
 }
 
 fn fake_launcher(dir: &Path, features: &str) -> PathBuf {
-    // One file per feature list, written once. A fork in another test thread can briefly hold the write
-    // descriptor, so the first run retries while the kernel says the text file is busy.
+    // One file per feature list, written once, by a child process so no fork in another test thread can
+    // hold it open for writing (`crate::test_exec`).
     let p = dir.join(format!("fastenv-ns-{}", features.replace(' ', "_")));
     if !p.exists() {
-        std::fs::write(&p, format!("#!/bin/sh\necho {features}\n")).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    }
-    for _ in 0..200 {
-        match Command::new(&p).arg("features").output() {
-            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
-            _ => break,
-        }
+        crate::test_exec::write_executable(&p, &format!("#!/bin/sh\necho {features}\n"));
     }
     p
 }

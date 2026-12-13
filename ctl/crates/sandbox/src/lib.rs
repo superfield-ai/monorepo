@@ -1488,6 +1488,8 @@ pub use volumes::{
 mod identity_tests;
 #[cfg(test)]
 mod images_tests;
+#[cfg(test)]
+mod test_exec;
 
 #[cfg(test)]
 mod confine_tests;
