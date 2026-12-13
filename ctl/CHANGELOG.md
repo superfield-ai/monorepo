@@ -18,7 +18,8 @@ release before any of them runs `adopt-merged` on a feature with open criteria.
 - `run-ci <name> --batch` runs CI on a batch tip through flowd. The ledger line
   is under the tip sha, and the verdict goes on the batch record with the run
   id and the tip tree. No member's CI fields change. Under an executor trust
-  policy only this flowd run clears a batch, never a hand-run record.
+  policy only this flowd run clears a batch, never a hand-run record, and the
+  receipt of that run on the tip answers for every member's own receipt.
   `merge-feature <name> --batch` without `--no-push` now pushes: flowd needs a
   passing ledger run for the tip and moves the remote trunk to the tip commit
   itself. A push that fails leaves a pending push naming the tip.

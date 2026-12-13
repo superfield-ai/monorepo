@@ -16,6 +16,18 @@ pub const CI_REASONS: [&str; 6] = [
     "tests-did-not-execute",
 ];
 
+/// The executor-trust reasons a member's own CI receipt answers. A batch
+/// member is judged without them too: under a policy the batch checks the
+/// receipts of its own run on the tip instead
+/// (`forge_core::executor_trust::sha_blockers`,
+/// `forgectl-batch-ci-through-flowd`). An unreadable policy is not among
+/// them: it still refuses, so the gate fails closed.
+pub const RECEIPT_REASONS: [&str; 3] = [
+    "executor-receipt-missing",
+    "executor-receipt-untrusted",
+    crate::executor_trust::JOB_EVIDENCE_REFUSED,
+];
+
 impl Database {
     /// The batch named `name`, landed or not.
     pub fn batch(&self, name: &str) -> Option<&BatchRecord> {
@@ -40,11 +52,12 @@ impl Database {
     }
 
     /// Why `feature_id` cannot land as a batch member: every reason of
-    /// [`check_merge_ready`](Self::check_merge_ready) except [`CI_REASONS`].
+    /// [`check_merge_ready`](Self::check_merge_ready) except [`CI_REASONS`]
+    /// and [`RECEIPT_REASONS`].
     pub fn check_merge_ready_as_batch_member(&self, feature_id: &str) -> Vec<&'static str> {
         self.check_merge_ready(feature_id)
             .into_iter()
-            .filter(|r| !CI_REASONS.contains(r))
+            .filter(|r| !CI_REASONS.contains(r) && !RECEIPT_REASONS.contains(r))
             .collect()
     }
 }

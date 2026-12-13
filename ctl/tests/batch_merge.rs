@@ -360,6 +360,26 @@ impl Batch {
         );
     }
 
+    /// An executor trust policy that trusts one receipt key, and the key file
+    /// a CI run signs its receipt with (`FORGECTL_RECEIPT_KEY`).
+    fn trusted_key(&self) -> PathBuf {
+        let key_path = self.root.join("keys").join("node.key");
+        let (key, _) =
+            forge_flowd::receipt::ReceiptKey::load_or_generate(&key_path, None, "test").unwrap();
+        forge_core::executor_trust::trust_executor(
+            &self.store,
+            "proj",
+            forge_flowd_protocol::TrustedExecutor {
+                key_id: key.key_id().to_string(),
+                public_key: key.public_key_hex(),
+                allowed_profiles: Vec::new(),
+            },
+            &forge_core::node::Signer::default(),
+        )
+        .unwrap();
+        key_path
+    }
+
     /// The flowd ledger lines for `sha`.
     fn ledger_lines(&self, sha: &str) -> Vec<serde_json::Value> {
         let text = std::fs::read_to_string(self.log_root.join("runs.jsonl")).unwrap_or_default();
@@ -1111,10 +1131,20 @@ fn a_green_run_ci_batch_clears_the_batch_under_an_executor_trust_policy() {
     pull_alpine();
     let b = batch_with_ci("run-ci-trust", "true");
     assert!(b.compose("n", &["a", "b", "c"]).status.success());
-    b.trust_policy();
-    assert!(out(&b.land("n")).contains("batch-not-green"));
-    let o = b.run(&["run-ci", "n", "--batch"]);
+    let key = b.trusted_key();
+    let o = b.land("n");
+    assert!(out(&o).contains("batch-not-green"), "{}", out(&o));
+    // The members never ran CI alone: the receipt of the batch's own run on
+    // the tip answers for them.
+    let o = b
+        .cmd(&["run-ci", "n", "--batch"])
+        .env("FORGECTL_RECEIPT_KEY", &key)
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{}", out(&o));
     let o = b.land("n");
     assert!(o.status.success(), "{}", out(&o));
+    for id in ["a", "b", "c"] {
+        assert_eq!(b.status(id), "merged", "{id}");
+    }
 }

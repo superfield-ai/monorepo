@@ -433,6 +433,14 @@ pub fn batch_refusals(db: &Database, name: &str) -> Vec<String> {
             "{name}: NOT ready — batch-not-green: {why}; {hint}"
         ));
     }
+    // Under a policy the receipts of the batch's own run on the tip stand in
+    // for each member's (`forgectl-batch-ci-through-flowd`).
+    if trust_policy {
+        let blockers = forge_core::executor_trust::sha_blockers(db.config(), &record.tip_commit);
+        if !blockers.is_empty() {
+            lines.push(format!("{name}: NOT ready — {}", blockers.join(", ")));
+        }
+    }
     for member in &record.members {
         let mut reasons: Vec<String> = db
             .check_merge_ready_as_batch_member(&member.id)
