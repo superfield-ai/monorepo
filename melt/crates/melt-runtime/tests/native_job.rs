@@ -679,12 +679,18 @@ fn seed_then_web(
         jobs: vec![DesiredJob {
             name: "seed".into(),
             spec: spec("/seed"),
-            timeout: std::time::Duration::from_secs(10),
+            // The test ends the job itself once it has seen it run. The timeout is not under test here, so it
+            // is long enough that a loaded host never reaches it first.
+            timeout: std::time::Duration::from_secs(120),
         }],
         order: vec![],
     };
-    let dir = std::env::temp_dir().join(format!(
-        "melt-native-seed-{}-{code}-{:?}",
+    // The record goes under $HOME/tmp, as other melt-runtime tests put theirs, never the system temp dir. The
+    // deploy fsyncs the record and its directory around every request. In the CI image the system temp dir is on
+    // the container overlay of the host's root disk, where the two seed tests stalled together for 1 to 7 s a
+    // request on 13 December 2026 while other projects wrote to that disk. $HOME is the build dir the image mounts.
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(format!(
+        "tmp/melt-native-seed-{}-{code}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -703,8 +709,22 @@ fn seed_then_web(
             .map_err(|e| e.to_string())
     });
     // The job runs. Nothing after it has started while it runs.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    //
+    // Before the job's `activate` the deploy sends three requests and saves its record, with an fsync of the file
+    // and its directory, twice around each. On a loaded host that time grows with the load: about 3 s to the
+    // `activate` at load 27, and 28 to 42 s for the whole test at load 75, on 13 December 2026. The 5 s this wait
+    // once allowed lost to it in that day's integration batch (load 30 to 150), failing at `["create:seed"]` with
+    // the deploy still going. The wait is for the event itself: the `activate`, or the deploy ending without one,
+    // whose own result then says why. The bound only stops a hung deploy from hanging the test.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while !d.effects().contains(&"activate:seed".to_string()) {
+        if run.is_finished() {
+            let out = run.join().unwrap();
+            panic!(
+                "the deploy ended before the seed job was activated: {out:?} {:?}",
+                d.effects()
+            );
+        }
         assert!(std::time::Instant::now() < until, "{:?}", d.effects());
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

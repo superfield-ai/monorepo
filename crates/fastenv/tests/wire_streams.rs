@@ -1433,46 +1433,88 @@ fn last_output_survives_the_end(tag: &str, then: &str, stop: bool) {
 /// scanned is a rotation marker in the public stream.
 #[test]
 fn retention_and_rotation_are_explicit_gaps_and_never_other_bytes() {
-    let f = Fixture::new("retention");
-    // A tiny public bound and tiny segments, so publishing prunes behind a
-    // reader that has not kept up.
-    let d = f.daemon(&[
-        ("FASTENV_WS_SEGMENT", "512"),
-        ("FASTENV_WS_MAX_PUBLIC", "1024"),
-        ("FASTENV_WS_MAX_RAW", "65536"),
-    ]);
-    let c = d.client(CALLER);
-    // The workload prints slowly, so publication runs beside it and the
-    // public stream's own bound is reached many times over.
-    let (_s, inc, _pid) = run_service(&d, CALLER, SERVICE, 1, 200, 10);
-
     // One reader opens at the start of the retained stream and keeps the
-    // position it started from.
-    let (logs, _) = c
-        .log_stream(
-            &inc,
-            LogCursor {
-                segment: 0,
-                offset: 0,
-            },
-            None,
-            StreamRequest {
-                buffer: 2,
-                deadline: Duration::from_secs(5),
-            },
-        )
-        .expect("open the log stream");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut behind = None;
-    while Instant::now() < deadline && behind.is_none() {
-        let (first, _) = drain_logs(&logs, Duration::from_millis(500));
-        behind = first.first().map(|c| c.at);
+    // position it was first served from. That position is retained when it is
+    // handed over, which is what makes the refusal below a retention gap and
+    // not a bad request. It is behind retention at the end of the run only
+    // when publication goes on past it by more than the public bound (1024)
+    // plus one segment (512). Under load the reader can be served so late that
+    // its first position is already inside the last retained window: in the
+    // integration batch of 13 December 2026 it was first served at line-173,
+    // which retention rightly kept. That run proves nothing about retention,
+    // so the scenario starts again on a fresh daemon, never with a weaker
+    // check. A product that never prunes, or serves only the tail, fails every
+    // attempt.
+    const ATTEMPTS: usize = 5;
+    let mut early = None;
+    let mut first_lines = Vec::new();
+    for attempt in 1..=ATTEMPTS {
+        let f = Fixture::new(&format!("retention-{attempt}"));
+        // A tiny public bound and tiny segments, so publishing prunes behind a
+        // reader that has not kept up.
+        let d = f.daemon(&[
+            ("FASTENV_WS_SEGMENT", "512"),
+            ("FASTENV_WS_MAX_PUBLIC", "1024"),
+            ("FASTENV_WS_MAX_RAW", "65536"),
+        ]);
+        // The workload prints slowly, so publication runs beside it and the
+        // public stream's own bound is reached many times over.
+        let (_s, inc, _pid) = run_service(&d, CALLER, SERVICE, 1, 200, 10);
+        let (logs, _) = d
+            .client(CALLER)
+            .log_stream(
+                &inc,
+                LogCursor {
+                    segment: 0,
+                    offset: 0,
+                },
+                None,
+                StreamRequest {
+                    buffer: 2,
+                    deadline: Duration::from_secs(5),
+                },
+            )
+            .expect("open the log stream");
+        // The first whole `line-N ` a chunk holds, so a number cut at the
+        // chunk's end is never read short.
+        let line_of = |c: &LogChunk| {
+            c.text
+                .split("line-")
+                .skip(1)
+                .find_map(|rest| rest.split_once(' ')?.0.parse::<usize>().ok())
+        };
+        // Read on until some chunk names a line: every chunk after the first
+        // lies past it, so the first line named bounds the first position from
+        // above, preamble or not.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut first, mut line) = (None, None);
+        while Instant::now() < deadline && line.is_none() {
+            let (got, _) = drain_logs(&logs, Duration::from_millis(500));
+            for c in got {
+                line = line.or_else(|| line_of(&c));
+                first.get_or_insert(c.at);
+            }
+        }
+        drop(logs);
+        // A reader served nothing that names a line in that time (its stream
+        // ends after 5 s) is as inconclusive as one served late.
+        first_lines.push(line);
+        // 80 lines of about 34 bytes each still follow line-120: well past the
+        // 1536 bytes that put its segment behind retention.
+        if let (Some(first), Some(line)) = (first, line) {
+            if line <= 120 {
+                early = Some((f, d, inc, first));
+                break;
+            }
+        }
     }
-    // The position the reader was actually served from: it was retained when
-    // it was handed over, which is what makes the refusal below a retention
-    // gap and not a bad request.
-    let behind = behind.expect("the reader was served at least one chunk");
-    drop(logs);
+    let (_f, d, inc, behind) = early.unwrap_or_else(|| {
+        panic!(
+            "in {ATTEMPTS} runs the first reader was never served a position early enough \
+             for retention to pass it: first line served in each run {first_lines:?}"
+        )
+    });
+    let c = d.client(CALLER);
 
     // Another reader drives publication to the end of the run, which prunes
     // the public segments the first position is in. It reads to the last
