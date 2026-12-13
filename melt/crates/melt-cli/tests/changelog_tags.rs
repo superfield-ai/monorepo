@@ -48,8 +48,12 @@ fn tags() -> Vec<(String, String)> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(|t| {
-            let commit = git_ok(&["rev-parse", "--verify", &format!("refs/tags/{t}^{{commit}}")])
-                .unwrap_or_else(|e| panic!("tag {t}: {e}"));
+            let commit = git_ok(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/tags/{t}^{{commit}}"),
+            ])
+            .unwrap_or_else(|e| panic!("tag {t}: {e}"));
             (t.to_string(), commit.trim().to_string())
         })
         .collect()
@@ -85,7 +89,9 @@ fn sections(changelog: &str) -> Vec<(String, String)> {
 
 /// The full commit sha a section names on its `- Commit:` line.
 fn section_commit(body: &str) -> Option<String> {
-    let line = body.lines().find_map(|l| l.trim().strip_prefix("- Commit: `"))?;
+    let line = body
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("- Commit: `"))?;
     let sha: String = line.chars().take_while(|c| *c != '`').collect();
     (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
 }
@@ -179,7 +185,10 @@ fn manifest_version(manifest: &str, table: &str) -> Option<String> {
 /// The melt crate version at a commit: melt-cli's own `version`, or the workspace version it inherits.
 fn melt_version_at(commit: &str) -> Result<String, String> {
     let crate_toml = git_ok(&["show", &format!("{commit}:melt/crates/melt-cli/Cargo.toml")])?;
-    if crate_toml.lines().any(|l| l.trim() == "version.workspace = true") {
+    if crate_toml
+        .lines()
+        .any(|l| l.trim() == "version.workspace = true")
+    {
         let root = git_ok(&["show", &format!("{commit}:Cargo.toml")])?;
         manifest_version(&root, "[workspace.package]")
             .ok_or_else(|| format!("no [workspace.package] version at {commit}"))
@@ -264,9 +273,13 @@ fn semver_tags_are_three_plain_numbers() {
 
 #[test]
 fn manifest_version_reads_the_named_table_only() {
-    let m = "[package]\nname = \"x\"\nversion = \"0.2.0\"\n[workspace.package]\nversion = \"0.9.0\"\n";
+    let m =
+        "[package]\nname = \"x\"\nversion = \"0.2.0\"\n[workspace.package]\nversion = \"0.9.0\"\n";
     assert_eq!(manifest_version(m, "[package]").as_deref(), Some("0.2.0"));
-    assert_eq!(manifest_version(m, "[workspace.package]").as_deref(), Some("0.9.0"));
+    assert_eq!(
+        manifest_version(m, "[workspace.package]").as_deref(),
+        Some("0.9.0")
+    );
     assert_eq!(manifest_version(m, "[dependencies]"), None);
 }
 
@@ -325,7 +338,11 @@ fn t(name: &str, commit: &str) -> (String, String) {
 /// Both forms pass: the legacy date tags and a semver tag whose X.Y.Z is the crate version at its commit.
 #[test]
 fn legacy_date_tags_and_semver_tags_both_pass() {
-    let log = log_of(&[("melt/v0.1.0", A), ("melt/v2026.11.06", B), ("melt/v2026.11.05", B)]);
+    let log = log_of(&[
+        ("melt/v0.1.0", A),
+        ("melt/v2026.11.06", B),
+        ("melt/v2026.11.05", B),
+    ]);
     let tags = [
         t("melt/v0.1.0", A),
         t("melt/v2026.11.06", B),
@@ -352,7 +369,8 @@ fn a_semver_tag_that_disagrees_with_the_crate_version_fails() {
         let p = drift(&tags, &log, &fake);
         assert!(
             p.iter()
-                .any(|p| p.contains("says 0.3.0, but the melt crate version at") && p.ends_with("is 0.1.0")),
+                .any(|p| p.contains("says 0.3.0, but the melt crate version at")
+                    && p.ends_with("is 0.1.0")),
             "{p:?}"
         );
     }
@@ -362,7 +380,11 @@ fn a_semver_tag_that_disagrees_with_the_crate_version_fails() {
 #[test]
 fn the_pending_allowance_stays_narrow() {
     // A tag that exists must sit on the commit its section names.
-    let p = drift(&[t("melt/v0.1.0", B)], &log_of(&[("melt/v0.1.0", A)]), &fake);
+    let p = drift(
+        &[t("melt/v0.1.0", B)],
+        &log_of(&[("melt/v0.1.0", A)]),
+        &fake,
+    );
     assert!(p.iter().any(|p| p.contains("sits on")), "{p:?}");
     // Only the newest section may wait.
     let p = drift(
@@ -370,16 +392,26 @@ fn the_pending_allowance_stays_narrow() {
         &log_of(&[("melt/v0.2.0", B), ("melt/v0.1.0", A)]),
         &fake,
     );
-    assert!(p.iter().any(|p| p.contains("only the newest section")), "{p:?}");
+    assert!(
+        p.iter().any(|p| p.contains("only the newest section")),
+        "{p:?}"
+    );
     // A pending commit must be on the trunk.
     let p = drift(&[], &log_of(&[("melt/v0.2.0", B)]), &fake);
     assert!(p.iter().any(|p| p.contains("is not on the trunk")), "{p:?}");
     // A date section never waits.
     let p = drift(&[], &log_of(&[("melt/v2026.11.06", A)]), &fake);
-    assert!(p.iter().any(|p| p.contains("names a tag that does not exist")), "{p:?}");
+    assert!(
+        p.iter()
+            .any(|p| p.contains("names a tag that does not exist")),
+        "{p:?}"
+    );
     // A semver section must name a full sha.
     let p = drift(&[], "## melt/v0.1.0\n\n- Commit: `a234bfc60`\n", &fake);
-    assert!(p.iter().any(|p| p.contains("names no full commit sha")), "{p:?}");
+    assert!(
+        p.iter().any(|p| p.contains("names no full commit sha")),
+        "{p:?}"
+    );
 }
 
 /// Defeat: a new date tag, or any other form, is drift.
@@ -387,5 +419,9 @@ fn the_pending_allowance_stays_narrow() {
 fn a_tag_of_another_form_fails() {
     let log = log_of(&[("melt/v2099.01.01", A)]);
     let p = drift(&[t("melt/v2099.01.01", A)], &log, &fake);
-    assert!(p.iter().any(|p| p.contains("neither melt/vX.Y.Z nor a legacy date tag")), "{p:?}");
+    assert!(
+        p.iter()
+            .any(|p| p.contains("neither melt/vX.Y.Z nor a legacy date tag")),
+        "{p:?}"
+    );
 }

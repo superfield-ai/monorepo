@@ -869,11 +869,19 @@ mod tests {
         assert!(tag_on_the_trunk("melt/v1999.01.01-absent", &log).is_err());
         assert!(tag_on_the_trunk("melt/v98.0.0", &log).is_err());
         let on_trunk = "a234bfc60de3588b7caff486f3f94583b0959935";
-        let section = |tag: &str, sha: &str| format!("# x\n\n## {tag}\n\n- Commit: `{sha}` (merge: x)\n");
+        let section =
+            |tag: &str, sha: &str| format!("# x\n\n## {tag}\n\n- Commit: `{sha}` (merge: x)\n");
         assert!(tag_on_the_trunk("melt/v98.0.0", &section("melt/v98.0.0", on_trunk)).is_ok());
-        assert!(tag_on_the_trunk("melt/v98.0.0", &section("melt/v98.0.0", &"0".repeat(40))).is_err());
-        assert!(tag_on_the_trunk("melt/v2098.01.01", &section("melt/v2098.01.01", on_trunk)).is_err());
-        let older = format!("{}\n## melt/v98.0.0\n\n- Commit: `{on_trunk}`\n", section("melt/v99.0.0", on_trunk));
+        assert!(
+            tag_on_the_trunk("melt/v98.0.0", &section("melt/v98.0.0", &"0".repeat(40))).is_err()
+        );
+        assert!(
+            tag_on_the_trunk("melt/v2098.01.01", &section("melt/v2098.01.01", on_trunk)).is_err()
+        );
+        let older = format!(
+            "{}\n## melt/v98.0.0\n\n- Commit: `{on_trunk}`\n",
+            section("melt/v99.0.0", on_trunk)
+        );
         assert!(tag_on_the_trunk("melt/v98.0.0", &older).is_err());
     }
 
@@ -882,10 +890,7 @@ mod tests {
     fn explicit_rev_and_tag_pins_are_written() {
         for (pin, line) in [
             (Pin::Rev("0123abcd".into()), "rev = \"0123abcd\""),
-            (
-                Pin::Tag("melt/v99.0.0".into()),
-                "tag = \"melt/v99.0.0\"",
-            ),
+            (Pin::Tag("melt/v99.0.0".into()), "tag = \"melt/v99.0.0\""),
         ] {
             let root = scratch("pin").join("demo");
             let melt = MeltSource {
@@ -1143,10 +1148,7 @@ mod tests {
         assert_eq!(consumer_ci_image_in(RECORD, &rev), None);
         // A row whose image can move is never written.
         let unpinned = RECORD.replace(RECORDED, "ghcr.io/superfield-ai/melt-ci:melt-v99.0.0");
-        assert_eq!(
-            consumer_ci_image_in(&unpinned, &tag("melt/v99.0.0")),
-            None
-        );
+        assert_eq!(consumer_ci_image_in(&unpinned, &tag("melt/v99.0.0")), None);
         // Rows outside the markers are not records.
         assert_eq!(
             consumer_ci_images(&RECORD.replace("consumer-ci-images:begin", "x")),
