@@ -311,7 +311,8 @@ mod tests {
             ("[2001:db8::1]:443=1", "[2001:db8::1]:443=1", "IP literal"),
             ("[::1]:443=1", "[::1]:443=1", "IP literal"),
             ("api.10:443=1", "api.10:443=1", "numeric"),
-            ("localhost:443=1", "localhost:443=1", "one-label"),
+            // Upper case: the host is folded to lower case before the label count, so loopback's name is refused too.
+            ("LOCALHOST:443=1", "LOCALHOST:443=1", "one-label"),
             ("graph:443=1", "graph:443=1", "one-label"),
             ("graph.api.test=1", "graph.api.test=1", "port is missing"),
             (
