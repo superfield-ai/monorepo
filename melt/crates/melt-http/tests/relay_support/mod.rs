@@ -331,11 +331,30 @@ pub struct Relay {
 impl Relay {
     /// Declare `host:<addr port>` for each `(host, addr)` and route the host to `addr` in the fixture resolver.
     /// `routed_only` names are routed too, but declared nowhere: no endpoint reaches them.
+    ///
+    /// A listen port is a free port picked before the agent binds it, so another socket of the host may take it
+    /// first. The agent then exits, and the relay is set up again with fresh ports, up to `ATTEMPTS` times.
     pub fn start(
         tag: &str,
         hosts: &[(&str, SocketAddr)],
         routed_only: &[(&str, SocketAddr)],
     ) -> Relay {
+        const ATTEMPTS: usize = 5;
+        for _ in 1..ATTEMPTS {
+            if let Some(r) = Relay::try_start(tag, hosts, routed_only) {
+                return r;
+            }
+        }
+        Relay::try_start(tag, hosts, routed_only)
+            .unwrap_or_else(|| panic!("the agent exited before it listened, {ATTEMPTS} times"))
+    }
+
+    /// One setup: `None` when the agent exited before it listened on every port.
+    fn try_start(
+        tag: &str,
+        hosts: &[(&str, SocketAddr)],
+        routed_only: &[(&str, SocketAddr)],
+    ) -> Option<Relay> {
         let resolver = Arc::new(FixedResolver::new());
         let mut decls = Vec::new();
         let mut listen = BTreeMap::new();
@@ -367,14 +386,17 @@ impl Relay {
         let ends = std::mem::take(&mut pairs.job_ends);
         let agent = fork_relay_agent(&ends, &pairs.agent);
         drop(ends);
-        for l in listen.values() {
-            wait_listening(*l);
-        }
-        Relay {
+        let relay = Relay {
             pairs,
             agent,
             listen,
-        }
+        };
+        let ports: Vec<u16> = relay.listen.values().copied().collect();
+        // On a lost port the drop kills nothing alive, reaps the exited agent and closes the relay.
+        ports
+            .into_iter()
+            .all(|l| wait_listening(agent, l))
+            .then_some(relay)
     }
 
     /// The `MELT_OUTSIDE_EGRESS` text for every declared endpoint.
@@ -439,10 +461,12 @@ fn reap(pid: i32) {
     }
 }
 
-/// Wait until `/proc/net/tcp` lists a socket listening (state 0A) on 127.0.0.1:port.
-fn wait_listening(port: u16) {
+/// Wait until `/proc/net/tcp` lists a socket listening (state 0A) on 127.0.0.1:port: true. False once the agent
+/// `pid` has exited without it, which is a lost port (another socket bound it first). The agent is a live process
+/// that has not listened yet only on a loaded host, so that wait is long.
+fn wait_listening(pid: i32, port: u16) -> bool {
     let want = format!("0100007F:{port:04X}");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let found = std::fs::read_to_string("/proc/net/tcp")
             .unwrap_or_default()
@@ -453,14 +477,27 @@ fn wait_listening(port: u16) {
                 f.len() > 3 && f[1] == want && f[3] == "0A"
             });
         if found {
-            return;
+            return true;
+        }
+        if exited(pid) {
+            return false;
         }
         assert!(
             Instant::now() < deadline,
-            "the agent never listened on {port}"
+            "the agent {pid} runs and never listened on {port}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether the forked agent `pid` has exited. It stays a zombie until `reap`, so `kill(pid, 0)` cannot tell; a
+/// zombie's `/proc/<pid>/stat` state is `Z`.
+fn exited(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+        s.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X")
+    })
 }
 
 // ---- child runs ----------------------------------------------------------------

@@ -233,15 +233,65 @@ fn bound(table: &str, port: u16, state: &str) -> bool {
         })
 }
 
-fn wait_bound(table: &str, port: u16, state: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+/// Wait until the agent `pid` has bound 127.0.0.1:port in `/proc/net/<table>`: true. False once the agent has
+/// exited without it, which is a lost port (another socket bound it first). A live agent that has not bound yet is
+/// only a loaded host, so that wait is long.
+fn wait_bound(pid: i32, table: &str, port: u16, state: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !bound(table, port, state) {
+        if exited(pid) {
+            return false;
+        }
         assert!(
             Instant::now() < deadline,
-            "the agent never bound {table} {port}"
+            "the agent {pid} runs and never bound {table} {port}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    true
+}
+
+/// Whether the forked agent `pid` has exited. It stays a zombie until `reap`, so `kill(pid, 0)` cannot tell; a
+/// zombie's `/proc/<pid>/stat` state is `Z`.
+fn exited(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+        s.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X")
+    })
+}
+
+/// Open the relay for `decl(listen)` on a free port `pick` gives, fork its agent and wait until it has bound that
+/// port in `table`. The port is picked before the agent binds it, so another socket of the host may take it first:
+/// the agent then exits, and the relay is opened again on a fresh port, up to 5 times.
+fn start_relay(
+    tag: &str,
+    table: &str,
+    state: &str,
+    pick: fn() -> u16,
+    decl: impl Fn(u16) -> Declared,
+) -> (Pairs, i32, u16) {
+    for _ in 0..5 {
+        let listen = pick();
+        let mut pairs = open_relay(tag, decl(listen));
+        let ends = std::mem::take(&mut pairs.job_ends);
+        let agent = fork_relay_agent(&ends, &pairs.agent);
+        drop(ends);
+        if wait_bound(agent, table, listen, state) {
+            return (pairs, agent, listen);
+        }
+        pairs.relay.close();
+        reap(agent);
+    }
+    panic!("the agent exited before it bound {table}, 5 times");
+}
+
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// The trace of one relayed call: the trace id the server saw, the caller's fingerprint, and the relay's own
@@ -272,12 +322,9 @@ fn trace_digest(trace_id: &str, fingerprint: &str, st: &relay::Stats) -> [u8; 32
 fn a_mutual_tls_quic_call_crosses_the_datagram_class_traced() {
     let pki = pki();
     let (server, seen) = queue_api(&pki);
-    let listen = free_udp_port();
-    let mut pairs = open_relay("call", datagram_decl(server.local_addr(), listen));
-    let ends = std::mem::take(&mut pairs.job_ends);
-    let agent = fork_relay_agent(&ends, &pairs.agent);
-    drop(ends);
-    wait_bound("udp", listen, "");
+    let (pairs, agent, listen) = start_relay("call", "udp", "", free_udp_port, |listen| {
+        datagram_decl(server.local_addr(), listen)
+    });
 
     let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen);
     let client_id = identity(&pki.client);
@@ -397,30 +444,21 @@ fn defeat_run_a_tcp_only_relay_for_the_quic_need_is_refused() {
     let r = Declarations::load(vec![quic_on_queue]).expect_err("quic on a stream class");
     assert_eq!(relay::reason_of(&r), Some(relay::PROTOCOL_UNSUPPORTED));
 
-    let listen = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let tcp = Declared {
-        name: "queue-tcp".to_owned(),
-        class: Class::Queue,
-        protocol: "tcp".to_owned(),
-        listen_port: Some(listen),
-        to: Target::Addr {
-            addr: server.local_addr().ip(),
-            port: server.local_addr().port(),
-        },
-        slots: 4,
-        max_connections: None,
-        max_buffer_bytes: 64 << 10,
-        health_paths: vec![],
-    };
-    let mut pairs = open_relay("tcp-only", tcp);
-    let ends = std::mem::take(&mut pairs.job_ends);
-    let agent = fork_relay_agent(&ends, &pairs.agent);
-    drop(ends);
-    wait_bound("tcp", listen, "0A");
+    let (pairs, agent, listen) =
+        start_relay("tcp-only", "tcp", "0A", free_tcp_port, |listen| Declared {
+            name: "queue-tcp".to_owned(),
+            class: Class::Queue,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(listen),
+            to: Target::Addr {
+                addr: server.local_addr().ip(),
+                port: server.local_addr().port(),
+            },
+            slots: 4,
+            max_connections: None,
+            max_buffer_bytes: 64 << 10,
+            health_paths: vec![],
+        });
 
     let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen);
     let client_id = identity(&pki.client);
