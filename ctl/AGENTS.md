@@ -65,11 +65,14 @@ date tag is cut for melt. Each melt release tag needs a section in `melt/CHANGEL
 `DEFAULT_MELT_TAG` in `melt/crates/melt-cli/src/new.rs` (`melt/docs/design/new.md`, Pinning). The first
 release cut from the monorepo was `v0.11.0` on 23 October 2026.
 
-1. **Bump the workspace version.** Every crate manifest in this workspace
+1. **Bump the ctl version.** Every ctl crate manifest under `ctl/`
    carries the same `version`; move them together, by minor for a group
    that added behaviour and by patch for one that only fixed it
-   (`grep -rl '^version = "' --include=Cargo.toml . | grep -v target`,
-   then `cargo metadata --offline` to refresh `Cargo.lock`). Commit the
+   (from `ctl/`: `grep -rl '^version = "' --include=Cargo.toml . | grep -v target`,
+   then `cargo metadata --offline` to refresh `Cargo.lock`). Never run the
+   grep from the monorepo root: melt's crates carry their own literal
+   `version` line, moved only by a melt release (`melt/docs/design/new.md`,
+   Pinning), so the ctl bump leaves `melt/` out. Commit the
    bump on trunk as its own commit. The plugin manifests are separate:
    bump them only when `plugins/forgectl/` changed (the hazard below), and
    `cargo test --workspace` refuses a plugin change without a bump.

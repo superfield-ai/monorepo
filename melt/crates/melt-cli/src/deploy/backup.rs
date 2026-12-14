@@ -59,6 +59,8 @@ pub(crate) struct Defeat {
     pub skip_verify: bool,
     /// Let the retention count every labeled snapshot as a backup.
     pub ignore_kind: bool,
+    /// Let a worker run a second backup while one is in progress.
+    pub run_concurrently: bool,
 }
 
 /// Take one backup, then apply the retention. The outcome is appended to `backups.jsonl` either way.
@@ -170,10 +172,16 @@ fn now_ms() -> u64 {
 
 /// The worker's handler for [`BACKUP_JOB_TYPE`] on the native provider: `tools` is the provider's tool runner. A
 /// failed backup is a terminal failure, so the task goes `dead` and is alerted on, and the next window runs anew.
+///
+/// It runs one backup at a time. Every backup of the spec starts its tools as the one job the provider knows by the
+/// snapshot's tool name, and checks its dump in the one scratch database `melt_verify`. The worker runs several
+/// tasks at once, so a second window fired while a backup still runs would have its tool job refused
+/// `already-exists`, or drop the first one's scratch database. It waits for the first instead.
 pub(crate) struct BackupHandler<T> {
     spec: Spec,
     tools: T,
     defeat: Defeat,
+    one: std::sync::Mutex<()>,
 }
 
 impl<T: NativeTools + Send + Sync> BackupHandler<T> {
@@ -182,6 +190,7 @@ impl<T: NativeTools + Send + Sync> BackupHandler<T> {
             spec,
             tools,
             defeat: Defeat::default(),
+            one: std::sync::Mutex::new(()),
         }
     }
 }
@@ -194,6 +203,9 @@ impl<T: NativeTools + Send + Sync> Handler for BackupHandler<T> {
                 task.job_type
             ));
         }
+        // A backup that panicked left no state this lock guards: the next one starts its tools anew.
+        let _one = (!self.defeat.run_concurrently)
+            .then(|| self.one.lock().unwrap_or_else(|p| p.into_inner()));
         match run_with(&Tools::Native(&self.tools), &self.spec, self.defeat) {
             Ok(b) => Outcome::Done(b.label.into_bytes()),
             Err(e) => Outcome::Terminal(e),
