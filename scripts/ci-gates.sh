@@ -489,6 +489,10 @@ if step "ci gate order" check; then
   check bash tests/ci-gates-order-selftest.sh
   check bash scripts/check-agents-build-dir.sh
   check bash tests/agents-build-dir-selftest.sh
+  # The landing instructions: no retired adopt-merged, no git merge landing, merge-feature --batch --no-push named
+  # (single-feature-landing-uses-merge-feature-no-push). The self-test runs the defeat runs on fixture copies.
+  check bash scripts/check-landing-instructions.sh
+  check bash scripts/check-landing-instructions.sh --selftest
   check bash tests/ci-image-hand-run-logs-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh

@@ -72,12 +72,15 @@ Give the worker this, with the feature id and worktree path filled in:
 The coordinator merges. Workers never do. Do this for one GREEN worker at a time.
 
 1. In the feature worktree, check the branch holds current `main` (`git merge-base --is-ancestor main <branch>`). If not, merge `main` into the branch there. If that changed any file the feature's packages depend on, rerun steps 2 and 3 of the test loop in that worktree. If it fails, send the worker back with the failure (SendMessage) and stop.
-2. From the main checkout: `git merge --no-ff <branch>` with a message `merge: <id>`. Run `forgectl tree-status` first to confirm the checkout is clean.
-3. `forgectl adopt-merged <id> --commit <merge sha>`. It is retired: the ctl release after 0.24.0 removes it (`forgectl-adopt-merged-removed`).
-4. `git worktree remove <path>`. Delete the branch. `forgectl release-claim <id>` if the claim is still held.
-5. `git push origin main`. If the network refuses, say so and go on.
+2. Compose a batch of one: `bash scripts/integration-batch.sh create <name> <id>`. The name is not a feature id. It adds the batch worktree under `~/tmp/superfield-worktrees/monorepo/`.
+3. In the batch worktree, run one package job: `bash scripts/gate-packages.sh --evidence <file> $(bash scripts/integration-batch.sh packages)`. If it fails, send the worker back with the failure (SendMessage) and stop.
+4. In the batch worktree: `bash scripts/integration-batch.sh land --evidence <file>`. It runs `forgectl batch-record` and `forgectl merge-feature --batch <name> --no-push`, which marks the feature merged. A refusal (exit 2) changed nothing: fix the feature on its branch and go back to step 2. A failure after `main` moved (exit 1) is finished by `forgectl queue-reconcile`. Never clean up the main checkout by hand. Tell the user about a blocked landing.
+5. `git worktree remove <path>` for the feature worktree. `forgectl release-claim <id>` if the claim is still held.
+6. `git push origin main`. If the network refuses, say so and go on.
 
-A worker whose only red tests also fail on main, unchanged, counts as GREEN. Merge it, and say so in the merge message. If no plan feature tracks those tests yet, file one before the merge.
+The rules behind these steps are "Recording a merge" under "Planner only" in `docs/engineering-strategy.md` section 4.
+
+A worker whose only red tests also fail on main, unchanged, counts as GREEN. Land it, and say so in a dated note on the feature. If no plan feature tracks those tests yet, file one before the merge.
 
 A BLOCKED worker: leave the claim and worktree in place. Tell the user the feature, the reason, and the decision needed. Do not retry it until the user answers.
 
