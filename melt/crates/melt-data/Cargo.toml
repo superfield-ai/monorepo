@@ -1,17 +1,17 @@
 [package]
 name = "melt-data"
 description = "Property graph, field encryption, audit-first reads, master seed, data moves, feature flags."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-core = { version = "0.2.0", path = "../melt-core" }
 serde_json = "1"
-melt-cred = { version = "0.1.0", path = "../melt-cred" }
-melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-cred = { version = "0.2.0", path = "../melt-cred" }
+melt-pg = { version = "0.2.0", path = "../melt-pg" }
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
-melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+melt-runtime = { version = "0.2.0", path = "../melt-runtime" }

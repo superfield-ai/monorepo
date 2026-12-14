@@ -4,16 +4,16 @@
 [package]
 name = "melt-worker"
 description = "API-only worker: bounded concurrency, heartbeats, graceful drain, no shell, no database."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-melt-core = { version = "0.1.0", path = "../melt-core" }
-melt-quic = { version = "0.1.0", path = "../melt-quic" }
+melt-core = { version = "0.2.0", path = "../melt-core" }
+melt-quic = { version = "0.2.0", path = "../melt-quic" }
 # The lease socket client only: no store, no keys, no vault (WORKER-P-001). See src/replica_lease.rs.
-melt-lease = { version = "0.1.0", path = "../melt-lease" }
+melt-lease = { version = "0.2.0", path = "../melt-lease" }
 base64 = "0.23.1"
 serde_json = "1"
 sha2 = "0.11.0"
@@ -22,10 +22,10 @@ zeroize = "1.9.0"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-melt-cred = { version = "0.1.0", path = "../melt-cred" }
-melt-data = { version = "0.1.0", path = "../melt-data" }
-melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-cred = { version = "0.2.0", path = "../melt-cred" }
+melt-data = { version = "0.2.0", path = "../melt-data" }
+melt-pg = { version = "0.2.0", path = "../melt-pg" }
 # recorded-audits: the tests read the API server's bounded copy of accepted worker.audit records.
-melt-queue = { version = "0.1.0", path = "../melt-queue", features = ["recorded-audits", "defeat"] }
-melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
-melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
+melt-queue = { version = "0.2.0", path = "../melt-queue", features = ["recorded-audits", "defeat"] }
+melt-runtime = { version = "0.2.0", path = "../melt-runtime" }
+melt-telemetry = { version = "0.2.0", path = "../melt-telemetry" }

@@ -1,17 +1,17 @@
 [package]
 name = "melt-queue"
 description = "Single-table Postgres task queue: atomic claim, idempotency keys, bounded retries, stale-claim sweep."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
-melt-core = { version = "0.1.0", path = "../melt-core" }
-melt-data = { version = "0.1.0", path = "../melt-data" }
-melt-pg = { version = "0.1.0", path = "../melt-pg" }
-melt-quic = { version = "0.1.0", path = "../melt-quic" }
+melt-core = { version = "0.2.0", path = "../melt-core" }
+melt-data = { version = "0.2.0", path = "../melt-data" }
+melt-pg = { version = "0.2.0", path = "../melt-pg" }
+melt-quic = { version = "0.2.0", path = "../melt-quic" }
 base64 = "0.23.1"
 serde_json = "1"
 sha2 = "0.11.0"
@@ -25,7 +25,7 @@ recorded-audits = []
 defeat = []
 
 [dev-dependencies]
-melt-cred = { version = "0.1.0", path = "../melt-cred" }
-melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+melt-cred = { version = "0.2.0", path = "../melt-cred" }
+melt-runtime = { version = "0.2.0", path = "../melt-runtime" }
 # The crate's own tests read the recorded-audits list (tests/worker_audit.rs).
-melt-queue = { version = "0.1.0", path = ".", features = ["recorded-audits", "defeat"] }
+melt-queue = { version = "0.2.0", path = ".", features = ["recorded-audits", "defeat"] }

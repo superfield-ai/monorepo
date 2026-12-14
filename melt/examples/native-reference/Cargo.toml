@@ -1,7 +1,7 @@
 [package]
 name = "native-reference"
 description = "Example: the native reference app. An api (HTTP and the Melt queue API over mutual-TLS QUIC, Postgres through a CCSD broker) and a scheduler-started worker, deployed by melt deploy on the fastenv provider."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -15,18 +15,18 @@ name = "worker"
 path = "src/worker.rs"
 
 [dependencies]
-melt-core = { version = "0.1.0", path = "../../crates/melt-core" }
-melt-cred = { version = "0.1.0", path = "../../crates/melt-cred" }
-melt-data = { version = "0.1.0", path = "../../crates/melt-data" }
-melt-pg = { version = "0.1.0", path = "../../crates/melt-pg" }
-melt-queue = { version = "0.1.0", path = "../../crates/melt-queue" }
-melt-quic = { version = "0.1.0", path = "../../crates/melt-quic" }
-melt-worker = { version = "0.1.0", path = "../../crates/melt-worker" }
+melt-core = { version = "0.2.0", path = "../../crates/melt-core" }
+melt-cred = { version = "0.2.0", path = "../../crates/melt-cred" }
+melt-data = { version = "0.2.0", path = "../../crates/melt-data" }
+melt-pg = { version = "0.2.0", path = "../../crates/melt-pg" }
+melt-queue = { version = "0.2.0", path = "../../crates/melt-queue" }
+melt-quic = { version = "0.2.0", path = "../../crates/melt-quic" }
+melt-worker = { version = "0.2.0", path = "../../crates/melt-worker" }
 base64 = "0.23.1"
 libc = "0.2"
 serde_json = "1"
 sha2 = "0.11.0"
 
 [dev-dependencies]
-melt-runtime = { version = "0.1.0", path = "../../crates/melt-runtime" }
+melt-runtime = { version = "0.2.0", path = "../../crates/melt-runtime" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }

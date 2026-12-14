@@ -1,7 +1,7 @@
 [package]
 name = "melt-seed-includes"
 description = "The layer-two DDL a seed file may include, by name: one table that apps and melt migrate share."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,6 +9,6 @@ repository.workspace = true
 [dependencies]
 # The table names each crate's own DDL constant. melt-data cannot hold it: melt-auth and melt-queue depend on
 # melt-data, so the reverse link is a cycle (docs/decisions.md, 2026-11-07, "seed includes in a library").
-melt-auth = { version = "0.1.0", path = "../melt-auth" }
-melt-data = { version = "0.1.0", path = "../melt-data" }
-melt-queue = { version = "0.1.0", path = "../melt-queue" }
+melt-auth = { version = "0.2.0", path = "../melt-auth" }
+melt-data = { version = "0.2.0", path = "../melt-data" }
+melt-queue = { version = "0.2.0", path = "../melt-queue" }
