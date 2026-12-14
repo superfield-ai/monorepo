@@ -2,7 +2,7 @@
 
 The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
-## Unreleased
+## 0.24.0
 
 - `force-close <id> --merged [--commit <sha>] | --wontfix --reason <text>`
   closes a feature without a gated merge, for plan cleanup only (owner
