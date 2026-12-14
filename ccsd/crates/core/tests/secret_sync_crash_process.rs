@@ -27,7 +27,8 @@
 //! NOT PROVEN: a power cut (a SIGKILL leaves the page cache), a second UID or
 //! host, a real ssh tunnel.
 
-#![cfg(all(feature = "test-software-seal", feature = "test-kill-at-step"))]
+#![cfg(feature = "test-software-seal")]
+#![cfg(feature = "test-kill-at-step")]
 
 mod support;
 

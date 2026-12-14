@@ -16,7 +16,8 @@
 //! The target's clock is moved ahead with the test-only
 //! `CCSD_TEST_CLOCK_SKEW_FILE` (feature `test-sync-knobs`).
 
-#![cfg(all(feature = "test-software-seal", feature = "test-sync-knobs"))]
+#![cfg(feature = "test-software-seal")]
+#![cfg(feature = "test-sync-knobs")]
 
 mod support;
 
