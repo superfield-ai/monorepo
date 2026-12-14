@@ -352,6 +352,11 @@ pub fn decode_approval_payload(bytes: &[u8]) -> Option<SyncApprovalPayload> {
             .to_string();
         let version = r.u64().ok()?;
         r.finish().ok()?;
+        // Valid policy paths only, so `ccsd-approver show` prints no control
+        // character, and no zero version.
+        if !crate::policy::is_valid_path(&path) || version == 0 {
+            return None;
+        }
         rows.push((path, version));
     }
     (approval_payload(&store, incarnation, &rows) == bytes).then_some((store, incarnation, rows))
@@ -419,7 +424,9 @@ fn plan_row(
     target: Option<&SyncRowWire>,
     revive: &BTreeSet<String>,
 ) -> Option<u8> {
-    let pair = (source_incarnation, row.version);
+    // Versions order first: an older backup of the source, restored at a
+    // higher incarnation, never replaces a newer target version (ADR 0041).
+    let pair = (row.version, source_incarnation);
     let same_source =
         target.filter(|t| t.state != SYNC_ROW_LOCAL && t.source_store_id == *source_store);
     if row.state == SYNC_SOURCE_RETIRED {
@@ -434,7 +441,7 @@ fn plan_row(
         // The target decides on the last two.
         return Some(SYNC_ENTRY_VALUE);
     };
-    let held = (t.source_incarnation, t.source_version);
+    let held = (t.source_version, t.source_incarnation);
     match t.state {
         SYNC_ROW_RETIRED if !revive.contains(&row.path) => None,
         SYNC_ROW_ACTIVE if pair <= held => None,
@@ -944,7 +951,9 @@ impl Inner {
             if e.kind == SYNC_ENTRY_RETIRE && !value.is_empty() {
                 return Err(sf(SyncFault::FramesMismatch));
             }
-            let pair = (x.source_incarnation, e.source_version);
+            // The version floor orders by source version, then incarnation:
+            // see `plan_row`.
+            let pair = (e.source_version, x.source_incarnation);
             let prov = vault.provenance.get(&e.path);
             let infos = vault.info(&e.path);
             if infos.iter().any(|i| i.owner_uid != x.owner_uid) {
@@ -962,7 +971,7 @@ impl Inner {
                     return Err(sf(SyncFault::OtherSourceOwnsPath));
                 }
                 Some(p) if p.source_store == x.source_store_id => {
-                    let held = (p.source_incarnation, p.source_version);
+                    let held = (p.source_version, p.source_incarnation);
                     if pair < held {
                         return Err(sf(SyncFault::VersionFloor));
                     }
@@ -990,7 +999,12 @@ impl Inner {
             };
             changes.push((e.path.clone(), e.source_version, e.kind, change));
         }
-        if changes.is_empty() {
+        // An accepted higher source incarnation is recorded on every row this
+        // source holds under the prefix, also when nothing else changes, so
+        // the next sync needs no second acceptance and an export from the old
+        // incarnation (a fenced old writer) is refused from now on.
+        let accepted = held_max.is_some_and(|held| x.source_incarnation > held);
+        if changes.is_empty() && !accepted {
             return Ok(ccsd_protocol::sync_wire::SyncCommittedWire {
                 installed: 0,
                 retired: 0,
@@ -1058,6 +1072,13 @@ impl Inner {
                 digest.update(secret_name_digest(path));
                 digest.update(version.to_be_bytes());
                 digest.update([*kind]);
+            }
+        }
+        if accepted {
+            for (path, row) in next.provenance.iter_mut() {
+                if under(&offer.prefix, path) && row.source_store == x.source_store_id {
+                    row.source_incarnation = row.source_incarnation.max(x.source_incarnation);
+                }
             }
         }
         // One commit: the counter moves by one whatever the set's size.

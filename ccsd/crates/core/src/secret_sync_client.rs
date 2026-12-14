@@ -307,8 +307,9 @@ pub fn check_state(
             "retired-at-source"
         };
     }
-    let pair = (source_incarnation, version);
-    let held = (t.source_incarnation, t.source_version);
+    // The order of the version floor at the target: version, then incarnation.
+    let pair = (version, source_incarnation);
+    let held = (t.source_version, t.source_incarnation);
     match t.state {
         SYNC_ROW_RETIRED => "behind",
         _ if held > pair => "ahead-of-source",
@@ -421,6 +422,7 @@ pub fn sync(
         }
     }
     drop(src);
+    let (source_store, source_incarnation) = (exported.store_id, exported.incarnation);
     let mut dst = Conn::open(&a.to, timeout)?;
     let reply = dst.call(Message::SyncImport {
         import: SyncImportWire {
@@ -452,7 +454,41 @@ pub fn sync(
             ),
             exit: 0,
         }),
-        other => Err(refused(&a.to, other)),
+        other => Err(name_incarnations(
+            refused(&a.to, other),
+            &offer,
+            &source_store,
+            source_incarnation,
+        )),
+    }
+}
+
+/// An incarnation refusal names the source incarnation the target holds for
+/// this source under the prefix and the one the source offers (ADR 0041).
+fn name_incarnations(
+    e: CommandError,
+    offer: &SyncOfferWire,
+    source_store: &[u8; 16],
+    offered: u64,
+) -> CommandError {
+    let incarnation_fault = [
+        SyncFault::SourceIncarnationNotAccepted,
+        SyncFault::SourceIncarnationLower,
+    ];
+    match e {
+        CommandError::Core(m) if incarnation_fault.iter().any(|f| m.ends_with(f.reason())) => {
+            let held = offer
+                .rows
+                .iter()
+                .filter(|r| r.state != SYNC_ROW_LOCAL && r.source_store_id == *source_store)
+                .map(|r| r.source_incarnation)
+                .max()
+                .unwrap_or(0);
+            CommandError::Core(format!(
+                "{m}: the target holds source incarnation {held}, the source offers source incarnation {offered}"
+            ))
+        }
+        other => other,
     }
 }
 

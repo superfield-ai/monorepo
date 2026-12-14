@@ -247,3 +247,86 @@ fn the_approver_command_drives_a_roster_and_a_team_policy() {
     assert_eq!(out.policy_epoch, 2);
     assert_eq!(out.signers, vec!["alice".to_string(), "carol".to_string()]);
 }
+
+/// `show` of a sync Export request (ADR 0041) prints the target store, its
+/// incarnation, the recipient key hash and every path and version. `sign`
+/// refuses a sync Export payload that does not decode, and signs nothing.
+#[test]
+fn show_prints_a_sync_export_and_sign_refuses_a_payload_that_does_not_decode() {
+    use ccsd_core::approval::{hash, ApprovalAction, ApprovalRequest};
+    let mut t = Team {
+        dir: tempfile::tempdir().unwrap(),
+        pubkeys: BTreeMap::new(),
+    };
+    t.keygen("alice");
+    let target_store = [0xab; 16];
+    let rows = vec![
+        ("/x/staging/db-password".to_string(), 3),
+        ("/x/staging/api-key".to_string(), 7),
+    ];
+    let payload = ccsd_core::runtime::sync_approval_payload(&target_store, 5, &rows);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let request = |payload: &[u8]| ApprovalRequest {
+        store_id: STORE,
+        store_incarnation: 1,
+        operation_id: [1; 16],
+        nonce: [2; 32],
+        action: ApprovalAction::Export,
+        target: "/x/staging".into(),
+        target_version: 0,
+        expected_base_hash: hash(payload),
+        payload_hash: hash(payload),
+        requester_id: format!("uid:{ADMIN}"),
+        requester_assurance: 0,
+        policy_epoch: 1,
+        roster_epoch: 1,
+        issued_at: now,
+        expires_at: now + 300,
+        recipient_key_hash: Some([0xcd; 32]),
+    };
+    let (rq, py) = (t.p("sync.request"), t.p("sync.payload"));
+    std::fs::write(&rq, request(&payload).encode()).unwrap();
+    std::fs::write(&py, &payload).unwrap();
+    let mut c = approver();
+    c.arg("show")
+        .arg("--request")
+        .arg(&rq)
+        .arg("--payload")
+        .arg(&py);
+    let shown = ok(c);
+    for line in [
+        format!(
+            "sync export: target store {} incarnation 5 recipient_key_hash {}",
+            "ab".repeat(16),
+            "cd".repeat(32)
+        ),
+        "sync export: 2 paths".to_string(),
+        "  path /x/staging/api-key version 7".to_string(),
+        "  path /x/staging/db-password version 3".to_string(),
+    ] {
+        assert!(shown.contains(&line), "missing {line}\n{shown}");
+    }
+    // The well-formed payload signs.
+    ok(t.sign("alice", &rq, &py, "good.sig"));
+    assert!(t.p("good.sig").exists());
+
+    // A payload that hashes right but is not a sync Export payload: shown as
+    // refused, and never signed.
+    let garbage = b"not a sync export payload".to_vec();
+    let (rq, py) = (t.p("bad.request"), t.p("bad.payload"));
+    std::fs::write(&rq, request(&garbage).encode()).unwrap();
+    std::fs::write(&py, &garbage).unwrap();
+    let mut c = approver();
+    c.arg("show")
+        .arg("--request")
+        .arg(&rq)
+        .arg("--payload")
+        .arg(&py);
+    assert!(ok(c).contains("sync export: refused, the payload does not decode"));
+    let err = fails(t.sign("alice", &rq, &py, "bad.sig"));
+    assert!(err.contains("BadPayload"), "{err}");
+    assert!(!t.p("bad.sig").exists());
+}
