@@ -5,7 +5,7 @@ pub(crate) const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--all
 --seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
-[--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
+[--proxy-bin PATH] [--fastenv FILE ...] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
 [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] \
 [--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file F] [--checkpoint-hardened]] \
 [--mcp-peer UID ...]] [--typed-sign FILE] [--remote-identity FILE]
@@ -80,8 +80,9 @@ pub(crate) struct StoreArgs {
     pub(crate) proxy_workloads: Vec<ProxyWorkload>,
     /// The proxy program, when not the default.
     pub(crate) proxy_bin: Option<PathBuf>,
-    /// The fastenv enrollment file.
-    pub(crate) fastenv: Option<PathBuf>,
+    /// The fastenv enrollment files: one, or one per workload account
+    /// (`fastenv_watch`, "accounts: separate").
+    pub(crate) fastenv: Vec<PathBuf>,
     /// Mandatory sources this daemon runs a monitor for.
     pub(crate) monitors: Vec<MonitorSpec>,
     /// The monitor program, when not the default.
@@ -212,7 +213,7 @@ pub(crate) fn linux_only_flags(args: &Args) -> Vec<&'static str> {
             (!s.workloads.is_empty(), "--pg-workload"),
             (!s.proxy_workloads.is_empty(), "--proxy-workload"),
             (!s.monitors.is_empty(), "--monitor"),
-            (s.fastenv.is_some(), "--fastenv"),
+            (!s.fastenv.is_empty(), "--fastenv"),
         ] {
             if present {
                 v.push(flag);
@@ -542,7 +543,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
     let mut proxy_bin = None;
-    let mut fastenv = None;
+    let mut fastenv: Vec<PathBuf> = Vec::new();
     let mut monitors: Vec<MonitorSpec> = Vec::new();
     let mut monitor_bin = None;
     let mut monitor_restart = RESTART_BACKOFF_MIN;
@@ -850,14 +851,18 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 store_flags.push("--proxy-bin");
             }
             "--fastenv" => {
-                if fastenv.is_some() {
-                    return Err("--fastenv is given twice".into());
-                }
                 let v = value()?;
                 if v.is_empty() {
                     return Err("--fastenv needs a file".into());
                 }
-                fastenv = Some(PathBuf::from(v));
+                let f = PathBuf::from(v);
+                if fastenv.contains(&f) {
+                    return Err(format!(
+                        "--fastenv {:?} is given twice",
+                        f.display().to_string()
+                    ));
+                }
+                fastenv.push(f);
                 store_flags.push("--fastenv");
             }
             "--monitor" => {
@@ -1032,7 +1037,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                     ("--pg-workload", !workloads.is_empty()),
                     ("--proxy-workload", !proxy_workloads.is_empty()),
                     ("--monitor", !monitors.is_empty()),
-                    ("--fastenv", fastenv.is_some()),
+                    ("--fastenv", !fastenv.is_empty()),
                     ("--rotation-schedule", !schedule_files.is_empty()),
                     ("--audit-shipper", audit.program().is_some()),
                     ("--checkpoint-socket", checkpoint_socket.is_some()),
@@ -1049,7 +1054,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 seal_service_key,
             )?;
             audit.check(&allowed_uids, profile)?;
-            if fastenv.is_none() {
+            if fastenv.is_empty() {
                 if let Some(w) = proxy_workloads.iter().find(|w| w.fastenv_service.is_some()) {
                     return Err(format!(
                         "--proxy-workload {:?}: fastenv_service needs --fastenv",

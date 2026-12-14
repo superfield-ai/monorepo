@@ -188,3 +188,36 @@ fn a_receipt_key_file_round_trips_and_signs_as_the_same_issuer() {
     assert!(ReceiptSigner::from_key_text(text.trim_end()).is_some());
     assert!(ReceiptSigner::from_key_text(&format!("{}\n\n", text.trim_end())).is_none());
 }
+
+// ---- one file per workload account (feature `melt-separate-accounts-ccsd-proxy-credentials`)
+
+#[test]
+fn a_set_of_account_enrollments_needs_a_distinct_account_uid_and_socket_each() {
+    let (a, b) = (setup("acct-a"), setup("acct-b"));
+    let with = |s: &Setup, uid: Option<u32>| {
+        let mut body = s.body();
+        if let Some(u) = uid {
+            body["account_uid"] = json!(u);
+        }
+        s.enroll_with(&body).expect("enrolled")
+    };
+    // One file per account, each naming its own.
+    let set = [with(&a, Some(5101)), with(&b, Some(5102))];
+    assert_eq!(set[0].account_uid(), Some(5101));
+    check_set(&set).expect("two accounts");
+    // One file without account_uid is the one-server model.
+    check_set(&[with(&a, None)]).expect("one server");
+    // More than one file: each names its account.
+    let e = check_set(&[with(&a, Some(5101)), with(&b, None)]).unwrap_err();
+    assert!(e.contains("account_uid is required"), "{e}");
+    // Two files for one account.
+    let e = check_set(&[with(&a, Some(5101)), with(&b, Some(5101))]).unwrap_err();
+    assert!(e.contains("account_uid 5101 is also"), "{e}");
+    // Two accounts on one server.
+    let e = check_set(&[with(&a, Some(5101)), with(&a, Some(5102))]).unwrap_err();
+    assert!(e.contains("is also the socket"), "{e}");
+    // Root is no workload account.
+    let mut body = a.body();
+    body["account_uid"] = json!(0);
+    a.refused(&body, &["account_uid", "root"]);
+}

@@ -151,11 +151,18 @@ pub enum BindFault {
     /// `release-env-unsupported`). The session is bound, nothing is held for
     /// the incarnation, and it cannot activate with the variables.
     PresentRefused(String),
+    /// The watcher is enrolled per workload account (`accounts: separate`),
+    /// and no enrollment serves the peer's kernel UID ([`ByAccount`]).
+    NoAccountServer { peer_uid: u32 },
+    /// The fastenv server enrolled for the peer's account does not know the
+    /// incarnation: it is another account's, or no incarnation at all. An
+    /// answer goes only to the account whose server holds the record.
+    NotInAccount { peer_uid: u32 },
 }
 
 impl BindFault {
     /// The refusal code a `RuntimeRefused` reply carries. Core's own refusal
-    /// keeps its code. The watcher's faults take 100 to 107, above every code
+    /// keeps its code. The watcher's faults take 100 to 109, above every code
     /// [`Refusal::code`] uses.
     pub fn code(&self) -> u16 {
         match self {
@@ -167,6 +174,8 @@ impl BindFault {
             Self::Mismatch => WATCHER_BASE + 5,
             Self::IncompleteIdentity => WATCHER_BASE + 6,
             Self::PresentRefused(_) => WATCHER_BASE + 7,
+            Self::NoAccountServer { .. } => WATCHER_BASE + 8,
+            Self::NotInAccount { .. } => WATCHER_BASE + 9,
             Self::Runtime(r) => r.code(),
         }
     }
@@ -435,6 +444,54 @@ impl ReceiptVerifier {
             return Err(ReceiptFault::Replay);
         }
         Ok(())
+    }
+}
+
+// ---- one enrollment per workload account -------------------------------------
+
+/// One enrolled watcher per workload account, keyed by the account's kernel
+/// UID (`accounts: separate`, melt `docs/design/deploy.md`, "Separate accounts
+/// on the fastenv provider"). Each workload account runs a fastenv server of
+/// its own, so a bind is answered only through the server enrolled for the
+/// peer's own UID: the daemon's peer is the kernel's answer for the
+/// connection, never the caller's word. A peer no enrollment serves is refused
+/// [`BindFault::NoAccountServer`]. An incarnation the peer's own server does
+/// not know is refused [`BindFault::NotInAccount`], so a workload account
+/// never binds, and never gets a credential for, another account's
+/// incarnation. Both refusals name the peer UID.
+pub struct ByAccount<T> {
+    by_account: BTreeMap<u32, T>,
+}
+
+impl<T> ByAccount<T> {
+    pub fn new(by_account: BTreeMap<u32, T>) -> Self {
+        Self { by_account }
+    }
+
+    /// The enrollment of the account `peer_uid`.
+    pub fn get(&self, peer_uid: u32) -> Result<&T, BindFault> {
+        self.by_account
+            .get(&peer_uid)
+            .ok_or(BindFault::NoAccountServer { peer_uid })
+    }
+
+    /// Runs `bind` on the enrollment of the account `peer_uid`. An unknown
+    /// incarnation on that account's server becomes
+    /// [`BindFault::NotInAccount`].
+    pub fn bind<R>(
+        &self,
+        peer_uid: u32,
+        bind: impl FnOnce(&T) -> Result<R, BindFault>,
+    ) -> Result<R, BindFault> {
+        bind(self.get(peer_uid)?).map_err(|f| match f {
+            BindFault::UnknownIncarnation => BindFault::NotInAccount { peer_uid },
+            other => other,
+        })
+    }
+
+    /// Every account UID and its enrollment, in UID order.
+    pub fn iter(&self) -> impl Iterator<Item = (&u32, &T)> {
+        self.by_account.iter()
     }
 }
 
@@ -840,3 +897,7 @@ pub(crate) fn uuid_text(b: &[u8; 16]) -> String {
 #[cfg(test)]
 #[path = "binding_tests.rs"]
 mod binding_tests;
+
+#[cfg(test)]
+#[path = "account_watchers_tests.rs"]
+mod account_watchers_tests;
