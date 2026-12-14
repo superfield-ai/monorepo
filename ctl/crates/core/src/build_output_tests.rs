@@ -144,7 +144,7 @@ fn a_batch_dir_is_kept_while_one_member_is_active_and_freed_when_all_are_finishe
         "first" | "second" => FeatureState::Active,
         _ => FeatureState::Unknown,
     };
-    // adopt-merged of the first member: the second is still active.
+    // The release after the first member merges: the second is still active.
     let lines = release(&ledger, &root, Some("first"), &[], &plan, &|_| false, false).unwrap();
     assert!(d.exists(), "a batch dir must stay while a member is active");
     assert_eq!(lines.len(), 1);
@@ -155,7 +155,7 @@ fn a_batch_dir_is_kept_while_one_member_is_active_and_freed_when_all_are_finishe
     let lines = release(&ledger, &root, Some("second"), &[], &plan, &|_| true, false).unwrap();
     assert_eq!(lines[0].outcome, Outcome::KeptInUse);
     assert!(d.exists());
-    // adopt-merged of the last member frees it.
+    // The release after the last member merges frees it.
     let lines = release(&ledger, &root, Some("second"), &[], &plan, &|_| false, false).unwrap();
     assert_eq!(lines[0].outcome, Outcome::Freed);
     assert!(!d.exists(), "every member is merged, so the dir is freed");

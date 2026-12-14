@@ -515,32 +515,3 @@ fn set_status_wontfix_is_refused_and_names_force_close() {
     );
     assert_eq!(fx.snapshot(), before);
 }
-
-/// Criterion 10: `adopt-merged` still records the merge with its old exit
-/// code and stdout, and says on stderr that it is deprecated.
-#[test]
-fn adopt_merged_still_records_and_prints_the_deprecation_line_on_stderr() {
-    let fx = Fixture::new("adopt-deprecated", &["force-close"]);
-    let landed = git(&fx.repo, &["rev-parse", "HEAD"]);
-    let o = fx.run(&["adopt-merged", "base-x", "--commit", &landed]);
-    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    let stdout = String::from_utf8_lossy(&o.stdout);
-    let stderr = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        stdout.contains(&format!("Adopted base-x as merged at {landed} (on main).")),
-        "{stdout}"
-    );
-    assert!(
-        !stdout.contains("deprecated"),
-        "stdout is unchanged: {stdout}"
-    );
-    let line = stderr
-        .lines()
-        .find(|l| l.contains("adopt-merged is deprecated"))
-        .unwrap_or_else(|| panic!("no deprecation line: {stderr}"));
-    assert!(
-        line.contains("merge-feature") && line.contains("force-close"),
-        "{line}"
-    );
-    assert_eq!(fx.feature("base-x")["status"], "Merged");
-}

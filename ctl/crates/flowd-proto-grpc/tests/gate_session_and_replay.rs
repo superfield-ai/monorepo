@@ -57,12 +57,12 @@ impl GateBackend for Counting {
     }
 }
 
-fn adopt(project: Option<&str>, feature: &str) -> GateAction {
-    GateAction::AdoptMerged {
+fn force_close(project: Option<&str>, feature: &str) -> GateAction {
+    GateAction::ForceClose {
         feature_id: feature.to_string(),
         args: match project {
-            Some(p) => serde_json::json!({"project": p, "commit": "abc"}),
-            None => serde_json::json!({"commit": "abc"}),
+            Some(p) => serde_json::json!({"project": p, "kind": "force-wontfix", "reason": "r"}),
+            None => serde_json::json!({"kind": "force-wontfix", "reason": "r"}),
         },
     }
 }
@@ -97,8 +97,12 @@ async fn a_replayed_gate_request_returns_the_first_result_and_runs_nothing() {
     let backend = Counting::ok();
     let svc = service(sessions, backend.clone());
 
-    let first = call(&svc, "tok", adopt(None, "f1"), "key-1").await.unwrap();
-    let second = call(&svc, "tok", adopt(None, "f1"), "key-1").await.unwrap();
+    let first = call(&svc, "tok", force_close(None, "f1"), "key-1")
+        .await
+        .unwrap();
+    let second = call(&svc, "tok", force_close(None, "f1"), "key-1")
+        .await
+        .unwrap();
 
     assert_eq!(backend.run_count(), 1, "the gate ran once");
     assert_eq!(second.output_json, first.output_json);
@@ -109,7 +113,9 @@ async fn a_replayed_gate_request_returns_the_first_result_and_runs_nothing() {
     );
 
     // A different key is a new request and runs.
-    let third = call(&svc, "tok", adopt(None, "f1"), "key-2").await.unwrap();
+    let third = call(&svc, "tok", force_close(None, "f1"), "key-2")
+        .await
+        .unwrap();
     assert_eq!(backend.run_count(), 2);
     assert!(
         third.output_json.contains("\"run\":2"),
@@ -125,10 +131,10 @@ async fn a_replayed_refusal_is_the_first_refusal_and_runs_nothing() {
     let backend = Counting::refusing("no policy entry");
     let svc = service(sessions, backend.clone());
 
-    let first = call(&svc, "tok", adopt(None, "f1"), "key-1")
+    let first = call(&svc, "tok", force_close(None, "f1"), "key-1")
         .await
         .unwrap_err();
-    let second = call(&svc, "tok", adopt(None, "f1"), "key-1")
+    let second = call(&svc, "tok", force_close(None, "f1"), "key-1")
         .await
         .unwrap_err();
 
@@ -146,8 +152,10 @@ async fn the_same_key_with_another_action_is_a_conflict_and_runs_nothing() {
     let backend = Counting::ok();
     let svc = service(sessions, backend.clone());
 
-    call(&svc, "tok", adopt(None, "f1"), "key-1").await.unwrap();
-    let err = call(&svc, "tok", adopt(None, "f2"), "key-1")
+    call(&svc, "tok", force_close(None, "f1"), "key-1")
+        .await
+        .unwrap();
+    let err = call(&svc, "tok", force_close(None, "f2"), "key-1")
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::AlreadyExists);
@@ -167,7 +175,7 @@ async fn the_backend_gets_the_admitted_sessions_id_uid_and_project() {
     let backend = Counting::ok();
     let svc = service(sessions, backend.clone());
 
-    call(&svc, "tok", adopt(Some("proj-a"), "f1"), "key-1")
+    call(&svc, "tok", force_close(Some("proj-a"), "f1"), "key-1")
         .await
         .unwrap();
     let runs = backend.runs.lock().unwrap();
@@ -201,7 +209,7 @@ async fn a_session_for_project_a_asking_for_project_b_is_refused_and_runs_nothin
     let backend = Counting::ok();
     let svc = service(sessions, backend.clone());
 
-    let err = call(&svc, &token, adopt(Some("proj-b"), "f1"), "key-1")
+    let err = call(&svc, &token, force_close(Some("proj-b"), "f1"), "key-1")
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
@@ -210,10 +218,10 @@ async fn a_session_for_project_a_asking_for_project_b_is_refused_and_runs_nothin
     // Its own project goes through. So does an action that names no project:
     // the backend runs it as the session's project, from the session the
     // authority admitted.
-    call(&svc, &token, adopt(Some("proj-a"), "f1"), "key-2")
+    call(&svc, &token, force_close(Some("proj-a"), "f1"), "key-2")
         .await
         .unwrap();
-    call(&svc, &token, adopt(None, "f1"), "key-3")
+    call(&svc, &token, force_close(None, "f1"), "key-3")
         .await
         .unwrap();
     let runs = backend.runs.lock().unwrap();

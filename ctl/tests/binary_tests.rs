@@ -11,8 +11,6 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
-#[path = "adopt_merged_command.rs"]
-mod adopt_merged_command;
 #[path = "auto_loop.rs"]
 mod auto_loop;
 #[path = "backup.rs"]
@@ -79,6 +77,8 @@ mod gh_compat;
 mod git_serve_forced_command;
 #[path = "import_export.rs"]
 mod import_export;
+#[path = "integration_batch_script.rs"]
+mod integration_batch_script;
 #[path = "job_evidence_policy_command.rs"]
 mod job_evidence_policy_command;
 #[path = "lease_batch.rs"]
@@ -127,6 +127,8 @@ mod relative_store_path;
 mod release_hygiene_gate;
 #[path = "release_set.rs"]
 mod release_set;
+#[path = "removed_adopt_merged.rs"]
+mod removed_adopt_merged;
 #[path = "removed_parallel_flags.rs"]
 mod removed_parallel_flags;
 #[path = "revoke_everywhere_wiring.rs"]
@@ -153,6 +155,8 @@ mod show_feature_sandbox;
 mod show_next;
 #[path = "source_layout.rs"]
 mod source_layout;
+#[path = "sync_branch_batch_subject.rs"]
+mod sync_branch_batch_subject;
 #[path = "unclaimed_worktree_hook.rs"]
 mod unclaimed_worktree_hook;
 #[path = "unprivileged_strace.rs"]

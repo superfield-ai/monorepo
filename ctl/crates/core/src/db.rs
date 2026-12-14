@@ -362,8 +362,8 @@ impl Database {
     }
 
     /// Refuse the whole of the next save if `feature` or any flake audit is
-    /// contested. A save normally leaves only a contested entity out; for an
-    /// adoption that would keep the merge record, in the plan or in a sidecar,
+    /// contested. A save normally leaves only a contested entity out; for a
+    /// recorded merge that would keep the merge record, in the plan or in a sidecar,
     /// and lose the audit change, which no rerun repairs
     /// (`adopt-merged-skips-flake-audit-merge-hook`).
     pub fn save_feature_with_flake_audits(&self, feature: &str) {

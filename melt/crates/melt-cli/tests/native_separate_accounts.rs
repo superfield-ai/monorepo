@@ -9,6 +9,11 @@
 //! one process: the debug-only seam `MELT_TEST_ACCOUNTS_AS_SELF` makes each account's client become this test's own
 //! UID and GID through the same `as_account` step a real account takes. That real accounts get their own UID is the
 //! hand run, `tests/native_separate_accounts_hand_run.rs`.
+//!
+//! Each fixture server enforces the binding of a real fastenv token: only the process enrolled for a token may
+//! present it. melt runs each account's client under `fastenv run-enrolled`. Here a stand-in script on `PATH` plays
+//! it: it writes a token bound to the pid it execs the client in. A token file written before the client started is
+//! refused, as the real server refused it on the first real run (`token-audience-mismatch`, 13 December 2026).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -23,6 +28,28 @@ use melt_runtime::native_job_fixture::{serve_checked, FixtureProvider, LineCheck
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const BOUNDS: &str = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+
+/// A stand-in for `fastenv run-enrolled`, found first on `PATH`: it records how it was called and as which UID in
+/// `<wire_config>.calls`, writes a token bound to the pid it then execs in to `--out`, prints the one line the real
+/// command prints, and execs the client. The real command is fastenv's own (`crates/fastenv/tests/enroll_controller.rs`).
+const RUN_ENROLLED: &str = r#"#!/bin/sh
+[ "$1" = run-enrolled ] || { echo "fastenv stand-in: $1 is not run-enrolled" >&2; exit 64; }
+shift
+while [ "$1" != "--" ]; do
+  case "$1" in
+    --wire-config) wc="$2"; shift 2 ;;
+    --principal) pr="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    --renew) shift ;;
+    *) echo "fastenv stand-in: unknown $1" >&2; exit 64 ;;
+  esac
+done
+shift
+echo "$(id -u) $pr $out" >> "$wc.calls"
+printf 'pid-%s\n' "$$" > "$out"
+echo "token_id stand-in expires_ms 0"
+exec "$@"
+"#;
 
 /// One account's server: the fixture, and the peer of every connection made to it, as `SO_PEERCRED` gives it.
 struct Server {
@@ -40,11 +67,24 @@ impl Server {
         let requests: Arc<Mutex<u32>> = Arc::default();
         let (p, r) = (peers.clone(), requests.clone());
         serve_checked(socket, Arc::new(provider.clone()), move |conn| {
+            let (_, pid) = peer(conn);
             p.lock().unwrap().push(peer(conn));
             let r = r.clone();
-            let check: LineCheck = Box::new(move |_line| {
+            // The binding of a real fastenv token: only the process enrolled for it may present it. The stand-in
+            // `fastenv run-enrolled` writes `pid-<the pid it execs in>`, so a token enrolled for any other process,
+            // such as a token file written before the client started, is refused as the real gate refuses it.
+            let check: LineCheck = Box::new(move |line| {
                 *r.lock().unwrap() += 1;
-                None
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                if v.get("hello").is_some() {
+                    return None;
+                }
+                let token = v["token"].as_str().unwrap_or_default();
+                (token != format!("pid-{pid}")).then(|| {
+                    serde_json::json!({"ok": false, "error": {
+                        "kind": "refused", "message": "token-audience-mismatch"}})
+                    .to_string()
+                })
             });
             check
         })
@@ -113,8 +153,13 @@ impl Accounts {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for t in ["a", "b", "c"] {
+            // A token enrolled for no process of this run: the client must be enrolled itself.
             fs::write(dir.join(format!("{t}.token")), "job-token\n").unwrap();
         }
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("fastenv"), RUN_ENROLLED).unwrap();
+        fs::set_permissions(bin.join("fastenv"), fs::Permissions::from_mode(0o755)).unwrap();
         Accounts {
             db: Server::start(&dir.join("a/fastenv.sock")),
             seed: Server::start(&dir.join("b/fastenv.sock")),
@@ -134,7 +179,7 @@ impl Accounts {
     fn spec(&self) -> PathBuf {
         let d = self.dir.display();
         let text = format!(
-            "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: db}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: seed}}\n    - {{uid: 5103, socket: {d}/c/fastenv.sock, token_file: {d}/c.token, deployment: api}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n{BOUNDS}    after: [db]\n    account: 5102\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n    account: 5103\n"
+            "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: db, wire_config: {d}/a/op.json, principal: melt-deploy}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: seed, wire_config: {d}/b/op.json, principal: melt-deploy}}\n    - {{uid: 5103, socket: {d}/c/fastenv.sock, token_file: {d}/c.token, deployment: api, wire_config: {d}/c/op.json, principal: melt-deploy}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n{BOUNDS}    after: [db]\n    account: 5102\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n    account: 5103\n"
         );
         let file = self.dir.join("spec.yaml");
         fs::write(&file, text).unwrap();
@@ -147,6 +192,8 @@ impl Accounts {
         cmd.arg("deploy");
         cmd.args(sub);
         cmd.arg(self.spec());
+        let path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{path}", self.dir.join("bin").display()));
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -241,6 +288,21 @@ fn each_account_client_sends_only_its_own_workloads_to_only_its_own_server() {
         !a.root().join("native/db.json").exists(),
         "a record was written at the one-account path"
     );
+    // Each account's client was enrolled through its own account's operator file, as the account, with its token
+    // written to its own token file, and the enrollment line is not part of the report.
+    for t in ["a", "b", "c"] {
+        let calls = fs::read_to_string(a.dir.join(format!("{t}/op.json.calls"))).unwrap();
+        let want = format!(
+            "{} melt-deploy {}",
+            me(),
+            a.dir.join(format!("{t}.token")).display()
+        );
+        assert!(
+            !calls.is_empty() && calls.lines().all(|l| l == want),
+            "{t}: {calls}"
+        );
+    }
+    assert!(!out.contains("token_id"), "{out}");
 
     // The same release again: every account keeps its workload, so the job does not run.
     let before: Vec<usize> = a
@@ -412,4 +474,287 @@ fn each_account_client_holds_no_capability_and_sets_no_new_privs() {
             "the plan changed {name}"
         );
     }
+}
+
+// ---- snapshot, restore and backup per account (feature melt-separate-accounts-snapshot-restore-backup) ---------
+//
+// Two accounts, each with a fixture server: the guarded job `migrate` on 5101 (`fastenv.accounts[0]`) and the
+// database service `db` on 5102 (`fastenv.accounts[1]`), whose server holds the snapshot volume `snaps` and the
+// broker volume `pgb`. An operator thread per server plays the database tools for each snapshot tool job it is sent,
+// writing what the real tools write into the snapshot volume. The admin role's brokers are sockets this test binds
+// in `pgb`. No fastenv server and no Postgres ran.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const PG_BIN: &str = "/usr/lib/postgresql/16/bin";
+const BROKERS: [u16; 4] = [6571, 6572, 6573, 6574];
+
+/// The operator of one server: it finishes each activated `migrate` with exit 0, and for each activated snapshot
+/// tool job `db-snapshot` records its program and, when `snaps` is the server's snapshot volume, writes what that
+/// tool writes there. Returns what it saw, in order.
+fn tool_operator(
+    provider: FixtureProvider,
+    snaps: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+) -> Arc<Mutex<Vec<String>>> {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut ended: std::collections::HashMap<String, usize> = Default::default();
+        while !stop.load(Ordering::SeqCst) {
+            for svc in provider.live() {
+                let activated = provider
+                    .effects()
+                    .iter()
+                    .filter(|e| **e == format!("activate:{svc}"))
+                    .count();
+                let done = ended.entry(svc.clone()).or_default();
+                if activated <= *done {
+                    continue;
+                }
+                *done = activated;
+                if svc == "migrate" {
+                    provider.finish("migrate", 0);
+                    continue;
+                }
+                if svc != "db-snapshot" {
+                    continue;
+                }
+                let spec = provider.spec_json("db-snapshot").unwrap();
+                let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
+                let after = |flag: &str| {
+                    cmd.iter()
+                        .position(|a| a == flag)
+                        .map(|i| cmd[i + 1].clone())
+                };
+                let program = cmd[0].rsplit('/').next().unwrap().to_string();
+                let listing = program == "pg_restore" && cmd.iter().any(|a| a == "--list");
+                if let Some(snaps) = &snaps {
+                    let host = |p: &str| snaps.join(p.strip_prefix("/run/snapshot/").unwrap());
+                    if program == "pg_dump" {
+                        fs::write(host(&after("-f").unwrap()), b"PGDMP fixture dump").unwrap();
+                    } else if listing {
+                        fs::write(host(&after("-f").unwrap()), "1; 2615 table public t\n").unwrap();
+                    }
+                }
+                log.lock().unwrap().push(if listing {
+                    "pg_restore --list".into()
+                } else {
+                    program
+                });
+                provider.finish("db-snapshot", 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    seen
+}
+
+/// The two accounts of the snapshot cases, and what each server's operator saw.
+struct SnapAccounts {
+    dir: PathBuf,
+    mig: Server,
+    db: Server,
+    mig_tools: Arc<Mutex<Vec<String>>>,
+    db_tools: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    _brokers: Vec<std::os::unix::net::UnixListener>,
+}
+
+impl SnapAccounts {
+    fn new(tag: &str) -> SnapAccounts {
+        let dir =
+            std::env::temp_dir().join(format!("melt-native-snap-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("vols/snaps")).unwrap();
+        fs::create_dir_all(dir.join("vols/pgb")).unwrap();
+        for t in ["a", "b"] {
+            fs::write(dir.join(format!("{t}.token")), "job-token\n").unwrap();
+        }
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("fastenv"), RUN_ENROLLED).unwrap();
+        fs::set_permissions(bin.join("fastenv"), fs::Permissions::from_mode(0o755)).unwrap();
+        let brokers = BROKERS
+            .iter()
+            .map(|s| {
+                std::os::unix::net::UnixListener::bind(
+                    dir.join("vols/pgb").join(format!(".s.PGSQL.{s}")),
+                )
+                .unwrap()
+            })
+            .collect();
+        let mig = Server::start(&dir.join("a/fastenv.sock"));
+        let db = Server::start(&dir.join("b/fastenv.sock"));
+        // Only the database's server holds the snapshot and broker volumes. Each tool job after the first replaces
+        // the scope of the one before, as the real server keeps it.
+        db.provider.set_volume_root(&dir.join("vols"));
+        db.provider.offer_replace(true);
+        mig.provider.offer_replace(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mig_tools = tool_operator(mig.provider.clone(), None, stop.clone());
+        let db_tools = tool_operator(
+            db.provider.clone(),
+            Some(dir.join("vols/snaps")),
+            stop.clone(),
+        );
+        SnapAccounts {
+            dir,
+            mig,
+            db,
+            mig_tools,
+            db_tools,
+            stop,
+            _brokers: brokers,
+        }
+    }
+
+    fn spec(&self) -> PathBuf {
+        let d = self.dir.display();
+        let [m, t, s, v] = BROKERS;
+        let text = format!(
+            "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: mig, wire_config: {d}/a/op.json, principal: melt-deploy}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: db, wire_config: {d}/b/op.json, principal: melt-deploy}}\nsnapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {d}/vols/snaps, user: app_admin, database: app, broker_volume: {{volume: pgb, volume_dir: {d}/vols/pgb, main: {m}, maintenance: {t}, staging: {s}, scratch: {v}}}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n{BOUNDS}    after: [db]\n    account: 5101\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5102\n"
+        );
+        let file = self.dir.join("spec.yaml");
+        fs::write(&file, text).unwrap();
+        file
+    }
+
+    /// `melt deploy <args...>` with the accounts as UIDs of this process, and `env`: its exit code and output.
+    fn melt(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+        let spec = self.spec();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+        cmd.arg("deploy");
+        match args {
+            [] => cmd.arg(&spec),
+            [sub, rest @ ..] => cmd.arg(sub).arg(&spec).args(rest),
+        };
+        let path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{path}", self.dir.join("bin").display()));
+        cmd.env("MELT_TEST_ACCOUNTS_AS_SELF", "1");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code().unwrap_or(-1), text)
+    }
+
+    fn tools(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.db_tools.lock().unwrap().clone(),
+            self.mig_tools.lock().unwrap().clone(),
+        )
+    }
+}
+
+impl Drop for SnapAccounts {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The label of the snapshot a deploy reports it took before job `migrate`.
+fn taken_label(out: &str) -> String {
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("snapshot ") && l.contains(": taken before job migrate"))
+        .unwrap_or_else(|| panic!("no snapshot line in:\n{out}"));
+    line["snapshot ".len()..]
+        .split(':')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn the_snapshot_backup_and_restore_tool_jobs_run_only_under_the_database_accounts_server() {
+    let a = SnapAccounts::new("route");
+
+    // The plan passes, with one block per account, and sends no tool job.
+    let (code, plan) = a.melt(&["plan"], &[]);
+    assert_eq!(code, 0, "{plan}");
+    assert!(
+        plan.contains("account 5102 (fastenv.accounts[1], deployment db):"),
+        "{plan}"
+    );
+    assert_eq!(a.tools(), (vec![], vec![]), "the plan ran a tool: {plan}");
+
+    // The deploy: db's account first, then the snapshot in db's account, then the guarded job's account.
+    let (code, out) = a.melt(&[], &[]);
+    assert_eq!(code, 0, "{out}");
+    let label = taken_label(&out);
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("no {s:?} in {out}"));
+    assert!(
+        at(&format!("snapshot {label}: taken"))
+            < at("account 5101 (fastenv.accounts[0], deployment mig):")
+    );
+    let (db_tools, mig_tools) = a.tools();
+    assert_eq!(
+        db_tools,
+        ["pg_dump", "pg_restore --list"],
+        "the database account's server did not run the snapshot: {out}"
+    );
+    assert!(
+        mig_tools.is_empty(),
+        "the job account's server was sent a snapshot tool job: {mig_tools:?}\n{out}"
+    );
+    let record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(a.dir.join("vols/snaps").join(&label).join("snapshot.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["service"], "db");
+    assert_eq!(record["before_job"], "migrate");
+    assert_eq!(a.mig.touched(), BTreeSet::from(["migrate".to_string()]));
+    assert_eq!(
+        a.db.touched(),
+        BTreeSet::from(["db".to_string(), "db-snapshot".to_string()])
+    );
+
+    // A backup now: its tool jobs run under db's server only.
+    let (code, backup) = a.melt(&["backup"], &[]);
+    assert_eq!(code, 0, "{backup}");
+    assert!(
+        backup.contains("account 5102 (fastenv.accounts[1], deployment db):"),
+        "{backup}"
+    );
+    let (db_tools, mig_tools) = a.tools();
+    assert!(db_tools.len() > 2, "the backup ran no tool: {backup}");
+    assert!(mig_tools.is_empty(), "{mig_tools:?}\n{backup}");
+
+    // The restore of the deploy's snapshot: under db's server only.
+    let before = db_tools.len();
+    let (code, restored) = a.melt(&["restore", &label], &[]);
+    assert_eq!(code, 0, "{restored}");
+    assert!(
+        restored.contains(&format!("database app is back at snapshot {label}")),
+        "{restored}"
+    );
+    let (db_tools, mig_tools) = a.tools();
+    assert!(
+        db_tools[before..].iter().any(|t| t == "pg_restore"),
+        "{db_tools:?}\n{restored}"
+    );
+    assert!(mig_tools.is_empty(), "{mig_tools:?}\n{restored}");
+    assert_eq!(a.mig.touched(), BTreeSet::from(["migrate".to_string()]));
+}
+
+/// The defeat run: the snapshot goes to the first account, the guarded job's, whatever account owns the database.
+/// The database's server then runs no snapshot tool job, so the owning-account case above fails at its first check.
+#[test]
+fn defeat_the_snapshot_on_the_first_account_fails_the_owning_account_case() {
+    let a = SnapAccounts::new("defeat");
+    let (code, out) = a.melt(&[], &[("MELT_DEFEAT_SNAPSHOT_FIRST_ACCOUNT", "1")]);
+    let (db_tools, _) = a.tools();
+    assert!(
+        db_tools.is_empty(),
+        "the defeat still ran the snapshot under the database's server: {out}"
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(!out.contains(": taken before job migrate"), "{out}");
 }

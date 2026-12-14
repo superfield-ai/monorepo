@@ -147,19 +147,14 @@ pub enum Commands {
         #[arg(long, required = true, allow_hyphen_values = true, value_parser = reason_value_parser)]
         reason: String,
     },
-    /// Record a feature merged outside forgectl (a PR elsewhere, say). Refuses
-    /// unless `--commit` is on trunk and contains the feature's local branch
-    /// tip. `--ci-exit` is advisory, never a block. `--replace <old>` swaps the
-    /// recorded commit for `--commit`. Open checklist items hold it incomplete
-    /// until ticked. A new record moves flake audits as `merge-feature` does.
+    /// Removed by owner decision 12 December 2026
+    /// (`forgectl-adopt-merged-removed`): a hidden stub that refuses with exit
+    /// 6 before the plan store loads, reads nothing and writes nothing. Land
+    /// with `merge-feature`, or close plan debris with `force-close`.
+    #[command(name = "adopt-merged", hide = true)]
     AdoptMerged {
-        id: String,
-        #[arg(long)]
-        commit: String,
-        #[arg(long, allow_hyphen_values = true)]
-        ci_exit: Option<i32>,
-        #[arg(long)]
-        replace: Option<String>,
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        args: Vec<String>,
     },
     /// Take a wontfix feature back out of the archive and into the active set.
     ///

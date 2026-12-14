@@ -43,7 +43,7 @@ fn open_runtime(
 ) -> Result<(Runtime, Vec<WorkloadBroker>, Option<PathBuf>), String> {
     let workloads = std::mem::take(&mut s.workloads);
     let bin = s.broker_bin.take();
-    s.fastenv = None;
+    s.fastenv.clear();
     open_store(s).map(|rt| (rt, workloads, bin))
 }
 
@@ -431,25 +431,36 @@ pub(crate) fn run(args: Args) -> ExitCode {
     };
     // fastenv's socket, token and receipt key are checked before the store is
     // touched too. The watcher reads the runtime's clock, the system clock.
-    let enrolled = match args.store.as_ref().and_then(|s| s.fastenv.clone()) {
-        Some(f) => match fastenv_watch::enroll(&f, system_clock()) {
+    let files = args
+        .store
+        .as_ref()
+        .map(|s| s.fastenv.clone())
+        .unwrap_or_default();
+    let mut enrolled = Vec::with_capacity(files.len());
+    for f in &files {
+        match fastenv_watch::enroll(f, system_clock()) {
             Ok(e) => {
                 if !e.has_token() {
                     eprintln!(
-                        "ccsd: --fastenv: token_file holds no fastenv token yet; the watcher \
-                         binds nothing until the operator writes one issued to pid {}",
+                        "ccsd: --fastenv {:?}: token_file holds no fastenv token yet; the watcher \
+                         binds nothing through it until the operator writes one issued to pid {}",
+                        f.display().to_string(),
                         std::process::id()
                     );
                 }
-                Some(e.with_log(Arc::new(|l: &str| eprintln!("ccsd: {l}"))))
+                enrolled.push(e.with_log(Arc::new(|l: &str| eprintln!("ccsd: {l}"))));
             }
             Err(e) => {
                 eprintln!("ccsd: {e}");
                 return ExitCode::from(2);
             }
-        },
-        None => None,
-    };
+        }
+    }
+    // Several servers, one per workload account, each name their account.
+    if let Err(e) = fastenv_watch::check_set(&enrolled) {
+        eprintln!("ccsd: {e}");
+        return ExitCode::from(2);
+    }
     let tick_plan = args
         .store
         .as_ref()
@@ -529,15 +540,17 @@ pub(crate) fn run(args: Args) -> ExitCode {
         return close_store(runtime, true);
     }
     // The renewal thread starts with the runtime, before the first bind.
-    let watch = match (enrolled, &runtime) {
-        (Some(e), Some(rt)) => match e.start(Arc::clone(rt), fastenv_watch::RENEW_PERIOD) {
-            Ok(w) => Some(Arc::new(w)),
-            Err(e) => {
-                eprintln!("ccsd: --fastenv: cannot start the renewal thread: {e}");
-                let _ = std::fs::remove_file(&socket_path);
-                return ExitCode::FAILURE;
+    let watch = match (enrolled.is_empty(), &runtime) {
+        (false, Some(rt)) => {
+            match fastenv_watch::start_all(enrolled, Arc::clone(rt), fastenv_watch::RENEW_PERIOD) {
+                Ok(w) => Some(Arc::new(w)),
+                Err(e) => {
+                    eprintln!("ccsd: --fastenv: cannot start the renewal thread: {e}");
+                    let _ = std::fs::remove_file(&socket_path);
+                    return ExitCode::FAILURE;
+                }
             }
-        },
+        }
         _ => None,
     };
     let daemon = match &watch {

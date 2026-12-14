@@ -895,7 +895,7 @@ pub(crate) mod code_map {
     /// The store holds records of a newer format. In the fixed range 24 to 29.
     pub const STORE_FORMAT_UNSUPPORTED: u16 = 28;
     pub const UNAVAILABLE: u16 = 99;
-    /// `BindFault` codes, 100 to 107.
+    /// `BindFault` codes, 100 to 109.
     pub const WATCHER_BASE: u16 = 100;
 
     const _: () = {
@@ -910,7 +910,7 @@ pub(crate) mod code_map {
         assert!(OVERLAP_SHORT < ROTATION_BASE);
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
-        assert!(WATCHER_BASE + 8 <= crate::typed_sign::TYPED_SIGN_CODE_BASE);
+        assert!(WATCHER_BASE + 10 <= crate::typed_sign::TYPED_SIGN_CODE_BASE);
         assert!(crate::typed_sign::TYPED_SIGN_CODE_BASE + 16 <= SIGNING_KEY);
         assert!(SIGNING_KEY < FENCE_BASE);
         assert!(FENCE_BASE + FENCE_COUNT <= SCHEDULE_BASE);

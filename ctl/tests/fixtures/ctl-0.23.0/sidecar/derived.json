@@ -1,0 +1,29 @@
+{
+  "features": {
+    "ext": {
+      "adopted_ci_evidence": {
+        "exit_code": 1,
+        "sha": "8eb8dbe52e4e8b56a70ad82e49ff0d06f12ed3d8"
+      },
+      "branch_behind": false,
+      "branch_sha": null,
+      "ci_checks_green": false,
+      "ci_head_sha": null,
+      "ci_interrupted": false,
+      "ci_output": null,
+      "ci_run_id": null,
+      "ci_tests_collected": 0,
+      "ci_tests_executed": 0,
+      "ci_tests_skipped": 0,
+      "claim_override": null,
+      "claimed_at": null,
+      "claimed_by": null,
+      "draft": true,
+      "merge_commit": "8eb8dbe52e4e8b56a70ad82e49ff0d06f12ed3d8",
+      "mergeable": false,
+      "superseded_merge_commits": [
+        "1bfd820120aa3973b0f8a6a0895c114b95e333a7"
+      ]
+    }
+  }
+}

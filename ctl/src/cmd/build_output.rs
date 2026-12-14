@@ -146,7 +146,8 @@ fn adopted_logs_root(db: &Database) -> PathBuf {
         .join("adopted")
 }
 
-/// Release one feature's dirs and print the result. Used by `adopt-merged`.
+/// Release one feature's dirs and print the result. Used when a feature
+/// completes: a batch landing, or the last tick on a recorded pending merge.
 /// A missing ledger is not an error: nothing was registered.
 ///
 /// Each dir's logs move to the feature's log directory first
@@ -201,7 +202,7 @@ fn record_logs(db: &mut Database, feature: &str, logs_root: &Path, now: u64) -> 
     };
     let (year, month, day) = forge_core::plan::schema::utc_year_month_day(now);
     let note = format!(
-        "[{year:04}-{month:02}-{day:02} adopt-merged] Build logs of this node are kept in {path}"
+        "[{year:04}-{month:02}-{day:02} build-output] Build logs of this node are kept in {path}"
     );
     let new = !f.agent_handoff.lines().any(|l| l.ends_with(&path));
     if new {

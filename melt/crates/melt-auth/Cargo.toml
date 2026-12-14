@@ -1,7 +1,7 @@
 [package]
 name = "melt-auth"
 description = "ES256 tokens, revocation, agent and delegated tokens, and recovery."
-version = "0.1.1"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,10 +12,10 @@ argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "pa
 base64 = "0.23.1"
 bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = "0.4.3"
-melt-core = { version = "0.1.0", path = "../melt-core" }
-melt-cred = { version = "0.1.0", path = "../melt-cred" }
-melt-data = { version = "0.1.0", path = "../melt-data" }
-melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-core = { version = "0.3.0", path = "../melt-core" }
+melt-cred = { version = "0.3.0", path = "../melt-cred" }
+melt-data = { version = "0.3.0", path = "../melt-data" }
+melt-pg = { version = "0.3.0", path = "../melt-pg" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 serde_json = "1"
 # The first-enrollment grant: its verifier is the SHA-256 of the secret, compared in constant time.
@@ -36,5 +36,5 @@ libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # The software passkey authenticator tests/passkey.rs drives (`melt_test::webauthn`), and the rotated administrator
 # tests/password.rs stores with no CCSD for the keyless last-administrator check (`password-admin`, tests only).
-melt-test = { version = "0.1.0", path = "../melt-test", features = ["password-admin"] }
-melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+melt-test = { version = "0.3.0", path = "../melt-test", features = ["password-admin"] }
+melt-runtime = { version = "0.3.0", path = "../melt-runtime" }

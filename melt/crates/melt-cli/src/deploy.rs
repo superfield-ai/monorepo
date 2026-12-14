@@ -658,8 +658,14 @@ pub struct FastenvAccount {
     /// The account's group. A bare `uid` is its own group, as `melt deploy` reads a numeric user.
     pub gid: u32,
     /// The account's server: its socket, its deployment and its token source. The section's `registry` and
-    /// import caps are copied into it.
+    /// import caps are copied into it. Its token source is always `token_file`: the file `fastenv run-enrolled`
+    /// writes for the account's client.
     pub conn: FastenvConn,
+    /// `wire_config`: the account's fastenv operator file, the one its `fastenv serve --wire-config` reads.
+    /// `fastenv run-enrolled` reads it to reach that server's operator socket.
+    pub wire_config: PathBuf,
+    /// `principal`: the controller principal of that operator file the account's client is enrolled as.
+    pub principal: String,
 }
 
 impl FastenvConn {
@@ -1657,7 +1663,32 @@ fn parse_fastenv_section(v: &Value) -> Result<(Option<FastenvConn>, Vec<FastenvA
         };
         let uid = id(&mut ef, "uid")?.ok_or_else(|| format!("{what}.uid is required"))?;
         let gid = id(&mut ef, "gid")?.unwrap_or(uid);
+        // A token is bound to the one process enrolled for it (fastenv `service-seam.md`, "The native deploy
+        // token, as implemented"), and each account's client is a process of its own. So `melt deploy` enrolls
+        // each client through `fastenv run-enrolled`, as the account, and the token is the file it writes. A CCSD
+        // token would be stored by a workload account, which is no CCSD administrator.
+        if ef.get("token_ccsd").is_some() || ef.get("ccsd_socket").is_some() {
+            return Err(format!(
+                "{what}.token_ccsd: under fastenv.accounts each account's client is enrolled by melt deploy through fastenv run-enrolled, which writes its token to token_file. A token is bound to the process enrolled for it, so name token_file"
+            ));
+        }
         let conn = server(&mut ef, &what)?;
+        let wire_config = PathBuf::from(ef.string("wire_config")?.ok_or_else(|| {
+            format!(
+                "{what}.wire_config is required: the account's fastenv operator file, which fastenv run-enrolled reads to enroll the account's client"
+            )
+        })?);
+        if !wire_config.is_absolute() {
+            return Err(format!("{what}.wire_config must be an absolute path"));
+        }
+        let principal = ef.string("principal")?.ok_or_else(|| {
+            format!(
+                "{what}.principal is required: the controller principal of the account's operator file that its client is enrolled as"
+            )
+        })?;
+        if principal.is_empty() {
+            return Err(format!("{what}.principal must not be empty"));
+        }
         ef.done()?;
         if uid == 0 || gid == 0 {
             return Err(format!(
@@ -1680,7 +1711,13 @@ fn parse_fastenv_section(v: &Value) -> Result<(Option<FastenvConn>, Vec<FastenvA
                 return clash("uid", uid.to_string());
             }
         }
-        out.push(FastenvAccount { uid, gid, conn });
+        out.push(FastenvAccount {
+            uid,
+            gid,
+            conn,
+            wire_config,
+            principal,
+        });
     }
     Ok((None, out))
 }
@@ -1695,7 +1732,7 @@ fn check_fastenv_accounts(
     accounts: &[FastenvAccount],
     jobs: &[Workload],
     services: &[Workload],
-    snapshot: bool,
+    snapshot: Option<&SnapshotSpec>,
 ) -> Result<(), String> {
     if native && separate && accounts.is_empty() {
         return Err("deploy spec: accounts: separate with provider: fastenv needs fastenv.accounts, one fastenv server per workload account, each running as that account. One fastenv server runs every job as its own UID, and a workload's user is a user of its image, not a host account, so the single-server fastenv section is refused".into());
@@ -1709,11 +1746,6 @@ fn check_fastenv_accounts(
         .chain(services.iter().map(|w| ("services", w)));
     for (section, w) in workloads {
         let at = format!("{section}.{}", w.name);
-        if separate && w.native.credentials.as_deref() == Some("ccsd-proxy") {
-            return Err(format!(
-                "{at}.credentials: ccsd-proxy is refused under accounts: separate. CCSD's fastenv watcher is enrolled with one fastenv server, and under accounts: separate each workload account runs a server of its own"
-            ));
-        }
         let Some(uid) = w.account else {
             continue;
         };
@@ -1732,16 +1764,39 @@ fn check_fastenv_accounts(
                 "{at}.account: {uid} is no fastenv.accounts entry's uid. Each workload account runs a fastenv server of its own, named in fastenv.accounts"
             ));
         }
-        if w.volumes_of.is_some() {
-            return Err(format!(
-                "{at}.volumes_of: under fastenv.accounts each workload runs under a fastenv server of its own, and one server's volumes are not another's"
-            ));
+        // A job writes a volume for its service under the server that holds the volume, so the service runs under
+        // the job's own account. A service that is not in the spec is refused by the parse after this one.
+        if let Some(owner) = &w.volumes_of {
+            if let Some(o) = services.iter().find(|s| &s.name == owner) {
+                if o.account != Some(uid) {
+                    return Err(format!(
+                        "{at}.volumes_of: {owner} runs under account {}, and {} runs under account {uid}. Under fastenv.accounts each workload account runs a fastenv server of its own, and one server's volumes are not another's, so a job names in volumes_of only a service of its own account",
+                        account_name(o.account),
+                        w.name
+                    ));
+                }
+            }
         }
     }
-    if !accounts.is_empty() && snapshot {
-        return Err("snapshot: its tool jobs run under one fastenv server, and fastenv.accounts runs one server per workload account. A snapshot under fastenv.accounts is not built yet, so it is refused".into());
+    // The snapshot's tool jobs run under the server of the account that owns the database service, whose server
+    // holds the snapshot volume and the broker volume. A guarded job of another account is preceded by the snapshot
+    // the administrator asks of the database's account.
+    if let (false, Some(s)) = (accounts.is_empty(), snapshot) {
+        if let Some(db) = services.iter().find(|w| w.name == s.service) {
+            if db.account.is_none() {
+                return Err(format!(
+                    "snapshot: service {} names no account. Under fastenv.accounts the snapshot's tool jobs run under the fastenv server of the account that owns the database service",
+                    s.service
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// A workload's account as a refusal names it.
+fn account_name(account: Option<u32>) -> String {
+    account.map_or_else(|| "none".to_string(), |u| u.to_string())
 }
 
 /// The token source of the `fastenv` section: exactly one of `token_file`, a host file, and `token_ccsd`, the CCSD
@@ -2334,7 +2389,7 @@ impl Spec {
             &fastenv_accounts,
             &jobs,
             &services,
-            snapshot.is_some(),
+            snapshot.as_ref(),
         )?;
         let pg_rotation = match f.get("pg_rotation") {
             None => Vec::new(),
@@ -2570,7 +2625,8 @@ impl Spec {
     /// The spec one account's native client runs: the account's own server as `fastenv`, only the workloads that
     /// name the account, and no broker, because brokers are the administrator's and stay outside fastenv. Each
     /// workload of the account keeps only the `after` names of its own account: the order across accounts is the
-    /// administrator's, which runs one account's client at a time in the run order. `None` for a UID that is no
+    /// administrator's, which runs one account's client at a time in the run order. The `snapshot:` section stays
+    /// only in the spec of the account that owns its database service. `None` for a UID that is no
     /// `fastenv.accounts` entry's.
     pub fn for_account(&self, uid: u32) -> Option<Spec> {
         let a = self.fastenv_accounts.iter().find(|a| a.uid == uid)?;
@@ -2587,9 +2643,16 @@ impl Spec {
         for w in jobs.iter_mut().chain(services.iter_mut()) {
             w.after.retain(|n| names.contains(n));
         }
+        // The snapshot belongs to the account of its database service: only that account's client runs its tool
+        // jobs, and a guarded job of another account asks for it through the administrator.
+        let snapshot = self
+            .snapshot
+            .clone()
+            .filter(|_| crate::native_deploy::accounts::snapshot_account(self) == Some(uid));
         Some(Spec {
             jobs,
             services,
+            snapshot,
             fastenv: Some(a.conn.clone()),
             fastenv_accounts: Vec::new(),
             native_account: Some(uid),

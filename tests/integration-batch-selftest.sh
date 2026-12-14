@@ -1,41 +1,86 @@
 #!/usr/bin/env bash
-# tests/integration-batch-selftest.sh — the batch script scripts/integration-batch.sh (gate-batches-and-helper-in-repo,
-# docs/engineering-strategy.md section 4, "Batch gate runs, recorded 12 December 2026").
+# tests/integration-batch-selftest.sh — the batch script scripts/integration-batch.sh, which composes, records and
+# lands through forgectl's batch commands (integration-batch-script-uses-forgectl-batch; docs/engineering-strategy.md
+# section 4, "Batch gate runs, recorded 12 December 2026").
 #
-# The real script runs on a temp repository with three feature branches and a fake ci/select-packages.sh that prints
-# the top directory of each file changed against main. The rules:
-#   create   — the batch worktree is made under the worktree root on integration/<name>, each feature is merged
-#              with --no-ff, and the map holds each feature's merge sha; a conflicting feature is aborted and left
-#              out of the map;
-#   packages — the batch's packages are the union of the features' changes;
-#   refuse   — land refuses evidence for a stale sha, a fail line, a refused line (naming its not_run packages) and
-#              a pass that left out a selected package, and main does not move;
-#   land     — a pass for HEAD fast-forwards main to the batch head and prints one adopt-merged line per feature
-#              at its own merge sha; it runs no adopt;
-#   register — create registers the batch build dir for every mapped feature with a fake forgectl that knows
-#              --batch, and land then prints no rm of it; a forgectl without --batch registers nothing and create
-#              says to remove the dir by hand (forgectl-build-output-owns-batch-dirs);
-#   defeat   — a copy of the script without the evidence sha check lands the stale evidence, and the refuse case
-#              then fails.
-# Wired into scripts/ci-gates.sh fast. Needs git and flock; no network, no Docker.
+# Two modes. In both, a `forgectl` first on PATH fails the test when it is called with `force-close` or
+# `adopt-merged`, and the script itself holds none of the old merging (grep).
+#
+# Stub mode (the default; scripts/ci-gates.sh fast runs it, in the CI image, with no forgectl and no flowd). The
+# `forgectl` on PATH is a stub that logs every call and answers from fixtures. It checks the script's own work:
+#   create  — exactly one `batch-compose <name> --feature <id>...` with the ids in order, the worktree on
+#             integration/<name>, the batch build dir registered for every member; the <feature>=<branch> form is
+#             refused;
+#   land    — `batch-record` then `merge-feature --batch <name> --no-push`, in that order, the second under the
+#             merge lock; the batch worktree is removed and the output names no adopt-merged;
+#   codes   — a stub exit 6 makes land exit 2 and leaves the worktree on its branch; an exit 1 makes it exit 1;
+#   old     — a forgectl whose help lacks batch-compose makes create exit 2 with `has no batch-compose`, and no ref
+#             and no worktree changes;
+#   packages — the union of the members' changes;
+#   defeat  — a copy of the script that skips batch-record fails the order check, and one that prints an
+#             adopt-merged line fails the output check and the grep.
+#
+# Real mode (INTEGRATION_SELFTEST_REAL=1, INTEGRATION_FORGECTL names a forgectl build with the batch commands and
+# FLOWD_SOCKET a flowd that allows merge-feature; ctl/tests/integration_batch_script.rs runs it). A wrapper first on
+# PATH passes every call but the forbidden two to that build. On a scratch repo and plan store it checks:
+#   conflict — create with a conflicting feature exits non-zero, names the feature and a path, and leaves no
+#              integration/<name> branch and no worktree;
+#   refuse   — land with evidence for a stale sha, a fail line, or a missing package exits 2 with forgectl's reason;
+#              a refused line exits 2 naming its not_run packages; a member with an open criterion exits 2 naming
+#              it; trunk and both features stay unchanged each time;
+#   land     — a pass for the tip lands: trunk is at the tip, both features read merged, both feature branches and
+#              integration/<name> are gone, the output names no adopt-merged, and the plan export holds no
+#              force-close;
+#   defeat   — a copy of the script that skips batch-record does not print forgectl's stale-sha reason.
+# Needs git, flock and python3; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-mkdir -p "$HOME/tmp"
-T="$(mktemp -d "$HOME/tmp/integration-batch-selftest.XXXXXX")"
-trap 'rm -rf "$T"' EXIT
+IB="$ROOT/scripts/integration-batch.sh"
 fail() {
   echo "integration-batch-selftest: FAIL: $*" >&2
   exit 1
 }
+REAL=${INTEGRATION_SELFTEST_REAL:-}
+if [ -n "$REAL" ]; then
+  REAL_FCTL=${INTEGRATION_FORGECTL:-}
+  [ -n "$REAL_FCTL" ] && [ -x "$REAL_FCTL" ] && [ -f "$REAL_FCTL" ] ||
+    fail "real mode: INTEGRATION_FORGECTL (${REAL_FCTL:-unset}) is not an executable forgectl build"
+  [ -n "${FLOWD_SOCKET:-}" ] || fail "real mode: FLOWD_SOCKET is unset: name a flowd that allows merge-feature"
+  REAL_FCTL=$(readlink -f "$REAL_FCTL")
+fi
+mkdir -p "$HOME/tmp"
+T="$(mktemp -d "$HOME/tmp/integration-batch-selftest.XXXXXX")"
+trap 'rm -rf "$T"' EXIT
+unset INTEGRATION_FORGECTL INTEGRATION_FORGECTL_GUARD CI_TRUNK
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 
-# repo: main with a fake selector, then feature/a (a/), feature/b (b/), feature/c (conflicts with b on b/x).
-make_repo() {
-  rm -rf "$T/repo" "$T/wts"
+# The script holds none of the old merging (criterion: grep prints nothing).
+grep_old() { ! grep -n 'adopt-merged\|integration-map\|merge --no-ff\|merge -q --ff-only' "$1"; }
+grep_old "$IB" >/dev/null || fail "grep: the script still holds the old merging: $(grep_old "$IB")"
+
+# ib <script> <dir> <args...>: one call with the `forgectl` of $T/bin first on PATH; output in $T/out, exit in $rc.
+ib() {
+  local script=$1 dir=$2
+  shift 2
+  rc=0
+  (cd "$dir" && env PATH="$T/bin:$PATH" INTEGRATION_WORKTREE_ROOT="$T/wts" INTEGRATION_MERGE_LOCK="$T/merge.lock" \
+    INTEGRATION_BUILD_ROOT="$T/build" bash "$script" "$@" >"$T/out" 2>&1) || rc=$?
+}
+forbidden_check() {
+  [ ! -e "$T/forbidden" ] || fail "forgectl was called with a forbidden command: $(cat "$T/forbidden")"
+}
+no_adopt() { ! grep -q adopt-merged "$T/out"; }
+
+# The forbidden-command guard both `forgectl`s start with.
+GUARD_CASE='case " $* " in *" force-close "* | *" adopt-merged "*) echo "$*" >>"'"$T"'/forbidden"; exit 99 ;; esac'
+mkdir -p "$T/bin"
+
+if [ -z "$REAL" ]; then
+  # ---------------------------------------------------------------- stub mode
+  # repo: main with a fake selector, then feature/a (a/) and feature/b (b/).
   P="$T/repo"
   mkdir -p "$P/ci"
   git -C "$P" init -q -b main
-  git -C "$P" config user.name t
-  git -C "$P" config user.email t@t
   cat >"$P/ci/select-packages.sh" <<'SEL'
 #!/usr/bin/env bash
 cd "$(dirname "$0")/.."
@@ -44,116 +89,285 @@ SEL
   echo base >"$P/README"
   git -C "$P" add -A
   git -C "$P" commit -q -m base
-  local f
-  for f in a b c; do
+  for f in a b; do
     git -C "$P" checkout -q -b "feature/$f" main
-    mkdir -p "$P/${f/c/b}"
-    echo "$f" >"$P/${f/c/b}/x"
+    mkdir -p "$P/$f"
+    echo "$f" >"$P/$f/x"
     git -C "$P" add -A
     git -C "$P" commit -q -m "$f"
   done
   git -C "$P" checkout -q main
-}
 
-# ib <script> <dir> <args...>: one call; output in $T/out, exit code in $rc.
-ib() {
-  local script=$1 dir=$2
-  shift 2
-  rc=0
-  (cd "$dir" && env INTEGRATION_WORKTREE_ROOT="$T/wts" INTEGRATION_MERGE_LOCK="$T/merge.lock" \
-    INTEGRATION_BUILD_ROOT="$T/build" INTEGRATION_FORGECTL="$FCTL" \
-    bash "$script" "$@" >"$T/out" 2>&1) || rc=$?
-}
-IB="$ROOT/scripts/integration-batch.sh"
-
-# A fake forgectl that knows `register --batch`: it logs each register to $T/fctl.log and lists what it logged.
-FCTL="$T/fake-forgectl"
-cat >"$FCTL" <<FAKE
+  # The stub: logs `<cwd> <locked|free> <args>` to calls.log. Fixtures: $T/no-batch (help lacks batch-compose),
+  # $T/exit-<command> (that command's exit code).
+  cat >"$T/bin/forgectl" <<STUB
 #!/usr/bin/env bash
-case "\$*" in
-  "build-output register --help") echo "      --batch <BATCH>" ;;
-  "build-output register "*) echo "\$*" >>"$T/fctl.log"; echo "Registered" ;;
-  "build-output list") [ -s "$T/fctl.log" ] && awk '{print \$4 "\t" \$(NF-2) "\tci-user:t\t1"}' "$T/fctl.log" ;;
-  *) exit 2 ;;
+$GUARD_CASE
+lock=free
+flock -n "$T/merge.lock" true 2>/dev/null || lock=locked
+echo "\$PWD \$lock \$*" >>"$T/calls.log"
+code() { [ -f "$T/exit-\$1" ] && exit "\$(cat "$T/exit-\$1")"; return 0; }
+case "\$1" in
+  --help) [ -e "$T/no-batch" ] && echo "  merge-feature" || printf '  batch-compose\n  show-batch\n  batch-record\n' ;;
+  batch-compose)
+    code batch-compose
+    name=\$2; shift 2
+    : >"$T/members"
+    while [ \$# -gt 0 ]; do [ "\$1" = --feature ] && echo "\$2" >>"$T/members"; shift; done
+    tip=\$(git rev-parse main)
+    while read -r id; do
+      tree=\$(git merge-tree --write-tree "\$tip" "feature/\$id") || exit 6
+      tip=\$(git commit-tree -p "\$tip" -p "feature/\$id" -m "merge: \$id" "\$tree")
+    done <"$T/members"
+    git update-ref "refs/heads/integration/\$name" "\$tip" ;;
+  show-batch)
+    printf '{"members": ['
+    sep=
+    while read -r id; do printf '%s{"id": "%s", "branch": "feature/%s"}' "\$sep" "\$id" "\$id"; sep=", "; done <"$T/members"
+    printf ']}\n' ;;
+  batch-record) code batch-record; echo "recorded" ;;
+  merge-feature)
+    code merge-feature
+    git update-ref refs/heads/main "integration/\$3" && git branch -q -D "integration/\$3" ;;
+  *) code "\$1"; echo ok ;;
 esac
-FAKE
-chmod +x "$FCTL"
+STUB
+  chmod +x "$T/bin/forgectl"
+  calls() { cut -d' ' -f2- "$T/calls.log" 2>/dev/null | grep -v -- ' --help$' || true; }
 
-# A batch of a, b and the conflicting c. Sets B (worktree), MAP, HEAD_SHA, MAIN0.
-batch() {
-  make_repo
-  MAIN0=$(git -C "$P" rev-parse main)
-  ib "$1" "$P" create t1 a b c
-  B="$T/wts/integration-t1"
-  MAP=$(git -C "$B" rev-parse --path-format=absolute --git-path integration-map)
-  HEAD_SHA=$(git -C "$B" rev-parse HEAD)
+  # stub_cases <script>: the create and land checks of the script's own work. Returns 1 at the first one missing.
+  stub_cases() {
+    rm -f "$T/calls.log" "$T"/exit-*
+    ib "$1" "$P" create t1 a b
+    [ "$rc" = 0 ] || { why="create exit $rc: $(cat "$T/out")"; return 1; }
+    [ "$(calls | grep -c ' batch-compose ')" = 1 ] && calls | grep -qx 'free batch-compose t1 --feature a --feature b' ||
+      { why="create: wanted one 'batch-compose t1 --feature a --feature b', got: $(calls)"; return 1; }
+    [ "$(git -C "$T/wts/integration-t1" symbolic-ref --short HEAD)" = integration/t1 ] ||
+      { why="create: the worktree is not on integration/t1"; return 1; }
+    calls | grep -qF "free build-output register --batch integration-t1 --feature a --feature b $T/build/integration-t1 --owner ci-user:" ||
+      { why="create: no batch build dir register: $(calls)"; return 1; }
+    tip=$(git -C "$P" rev-parse integration/t1)
+    echo "gate-packages pass sha=$tip tree=x packages=a,b time=t" >"$T/pass.txt"
+    : >"$T/calls.log"
+    ib "$1" "$T/wts/integration-t1" land --evidence "$T/pass.txt"
+    [ "$rc" = 0 ] || { why="land exit $rc: $(cat "$T/out")"; return 1; }
+    [ "$(calls | tr '\n' '|')" = "free batch-record t1 --evidence $T/pass.txt|locked merge-feature --batch t1 --no-push|" ] ||
+      { why="land: wanted batch-record then merge-feature --batch t1 --no-push under the lock, got: $(calls)"; return 1; }
+    no_adopt || { why="land: the output names adopt-merged: $(cat "$T/out")"; return 1; }
+    grep -qx "landed: main is at $tip" "$T/out" || { why="land: no landed line: $(cat "$T/out")"; return 1; }
+    [ ! -e "$T/wts/integration-t1" ] || { why="land: the batch worktree is still there"; return 1; }
+    ! git -C "$P" rev-parse -q --verify integration/t1 >/dev/null || { why="land: integration/t1 is still there"; return 1; }
+  }
+  stub_cases "$IB" || fail "$why"
+  forbidden_check
+  # Every forgectl call ran in the principal checkout.
+  [ -z "$(cut -d' ' -f1 "$T/calls.log" | grep -vx "$P")" ] || fail "a forgectl call ran outside the principal: $(cat "$T/calls.log")"
+
+  # create: the <feature>=<branch> form is gone.
+  ib "$IB" "$P" create t9 a=feature/a
+  [ "$rc" = 2 ] && grep -q "form is gone" "$T/out" || fail "create: the <feature>=<branch> form was not refused (exit $rc): $(cat "$T/out")"
+
+  # codes: a forgectl refusal (6) is 2 and leaves the worktree on its branch; a failure (1) is 1.
+  git -C "$P" reset -q --hard "$(git -C "$P" rev-list --max-parents=0 HEAD)"
+  ib "$IB" "$P" create t2 a b
+  [ "$rc" = 0 ] || fail "codes: create exit $rc: $(cat "$T/out")"
+  main0=$(git -C "$P" rev-parse main)
+  tip=$(git -C "$P" rev-parse integration/t2)
+  echo "gate-packages pass sha=$tip tree=x packages=a,b time=t" >"$T/pass.txt"
+  echo 6 >"$T/exit-merge-feature"
+  ib "$IB" "$T/wts/integration-t2" land --evidence "$T/pass.txt"
+  [ "$rc" = 2 ] || fail "codes: a merge-feature exit 6 made land exit $rc: $(cat "$T/out")"
+  [ "$(git -C "$T/wts/integration-t2" symbolic-ref --short -q HEAD)" = integration/t2 ] ||
+    fail "codes: a refused landing left the worktree off integration/t2"
+  [ "$(git -C "$P" rev-parse main)" = "$main0" ] || fail "codes: a refused landing moved main"
+  echo 1 >"$T/exit-merge-feature"
+  ib "$IB" "$T/wts/integration-t2" land --evidence "$T/pass.txt"
+  [ "$rc" = 1 ] || fail "codes: a merge-feature exit 1 made land exit $rc: $(cat "$T/out")"
+  rm -f "$T/exit-merge-feature"
+  echo 6 >"$T/exit-batch-record"
+  : >"$T/calls.log"
+  ib "$IB" "$T/wts/integration-t2" land --evidence "$T/pass.txt"
+  [ "$rc" = 2 ] || fail "codes: a batch-record exit 6 made land exit $rc: $(cat "$T/out")"
+  calls | grep -q merge-feature && fail "codes: land ran merge-feature after batch-record refused: $(calls)"
+  rm -f "$T/exit-batch-record"
+
+  # packages: the union of the members' changes, only from a batch worktree.
+  ib "$IB" "$T/wts/integration-t2" packages
+  [ "$rc" = 0 ] && [ "$(tr '\n' ' ' <"$T/out")" = "a b " ] || fail "packages: wanted a b, got (exit $rc): $(cat "$T/out")"
+  ib "$IB" "$P" packages
+  [ "$rc" = 2 ] || fail "packages: ran outside a batch worktree"
+  git -C "$P" worktree remove --force "$T/wts/integration-t2"
+
+  # old: a forgectl with no batch-compose is refused by name, and nothing is written.
+  touch "$T/no-batch"
+  before="$(git -C "$P" for-each-ref)|$(git -C "$P" worktree list --porcelain)"
+  : >"$T/calls.log"
+  ib "$IB" "$P" create t3 a b
+  [ "$rc" = 2 ] && grep -q "has no batch-compose" "$T/out" || fail "old: create did not refuse by name (exit $rc): $(cat "$T/out")"
+  [ "$before" = "$(git -C "$P" for-each-ref)|$(git -C "$P" worktree list --porcelain)" ] ||
+    fail "old: a ref or a worktree changed"
+  [ -z "$(calls)" ] || fail "old: forgectl got calls beyond --help: $(calls)"
+  [ ! -e "$T/wts/integration-t3" ] || fail "old: the worktree was made"
+  rm -f "$T/no-batch"
+
+  # defeat: without batch-record the order check fails; with an adopt-merged line the output check and grep fail.
+  sed '/fc batch-record/,/^  }$/d' "$IB" >"$T/defeat-record.sh"
+  cmp -s "$IB" "$T/defeat-record.sh" && fail "defeat: the batch-record sed changed nothing"
+  if stub_cases "$T/defeat-record.sh"; then fail "defeat: a script with no batch-record passed the order check"; fi
+  [[ "$why" == *"wanted batch-record then merge-feature"* ]] || fail "defeat: the no-batch-record run failed elsewhere: $why"
+  git -C "$P" worktree remove --force "$T/wts/integration-t1" 2>/dev/null || true
+  git -C "$P" branch -q -D integration/t1 2>/dev/null || true
+  sed 's|^  echo "  git push origin $trunk"$|&\n  echo "  forgectl adopt-merged x --commit $head"|' "$IB" >"$T/defeat-adopt.sh"
+  cmp -s "$IB" "$T/defeat-adopt.sh" && fail "defeat: the adopt-merged sed changed nothing"
+  if stub_cases "$T/defeat-adopt.sh"; then fail "defeat: a script that prints adopt-merged passed the output check"; fi
+  [[ "$why" == *"names adopt-merged"* ]] || fail "defeat: the adopt-merged run failed elsewhere: $why"
+  grep_old "$T/defeat-adopt.sh" >/dev/null && fail "defeat: the grep missed an adopt-merged line"
+  forbidden_check
+  echo "integration-batch-selftest: ok (stub: create, land order under the lock, exit codes, refused form, packages, no batch-compose; defeat: no batch-record, adopt-merged line)"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- real mode
+export HOME="$T/home" XDG_STATE_HOME="$T/state" XDG_CONFIG_HOME="$T/xdg" FORGECTL_DB="$T/repo.plan"
+export FORGECTL_AGENT=integration-batch-selftest
+mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
+cat >"$T/bin/forgectl" <<WRAP
+#!/usr/bin/env bash
+$GUARD_CASE
+exec "$REAL_FCTL" "\$@"
+WRAP
+chmod +x "$T/bin/forgectl"
+F="$T/bin/forgectl"
+P="$T/repo"
+fok() { (cd "$P" && "$F" "$@") >"$T/fout" 2>&1 || fail "forgectl $*: $(cat "$T/fout")"; }
+put() {
+  mkdir -p "$(dirname "$P/$1")"
+  printf '%b' "$2" >"$P/$1"
 }
 
-# create
-batch "$IB"
-[ "$rc" = 1 ] || fail "create: the conflicting feature c did not stop create (exit $rc): $(cat "$T/out")"
-[ "$(git -C "$B" symbolic-ref --short HEAD)" = integration/t1 ] || fail "create: the worktree is not on integration/t1"
-[ "$(cut -d' ' -f1 "$MAP" | tr '\n' ' ')" = "a b " ] || fail "create: the map is not a then b: $(cat "$MAP")"
-sha_a=$(awk '$1=="a"{print $2}' "$MAP")
-sha_b=$(awk '$1=="b"{print $2}' "$MAP")
-[ "$sha_b" = "$HEAD_SHA" ] || fail "create: b's merge sha is not the batch head"
-for s in "$sha_a" "$sha_b"; do
-  [ "$(git -C "$B" rev-list --parents -n 1 "$s" | wc -w)" = 3 ] || fail "create: $s is not a --no-ff merge commit"
+# repo: main holds trunk's selector, so batch-record checks the packages; feature/a writes alpha, feature/b and
+# feature/c both write beta/src/b.rs.
+mkdir -p "$P"
+git -C "$P" init -q -b main
+put base.txt 'base\n'
+put ci/affected-packages.py 'import sys
+a = sys.argv
+changed = [l.strip() for l in open(a[a.index("--changed") + 1]) if l.strip()]
+names = []
+for c in changed:
+    top = c.split("/")[0]
+    if top in ("alpha", "beta"):
+        if top not in names:
+            names.append(top)
+    else:
+        print("ALL")
+        sys.exit(0)
+print("\\n".join(names))
+'
+put ci/select-packages.sh "list_ci_packages() { printf 'alpha\\\\nbeta\\\\n'; }\n"
+put .forgectl.yaml 'ci:\n  command: true\n'
+put Cargo.toml '[workspace]\nmembers = ["alpha", "beta"]\nresolver = "2"\n'
+for pkg in alpha beta; do
+  put "$pkg/Cargo.toml" "[package]\nname = \"$pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+  put "$pkg/src/lib.rs" ''
 done
-[ -z "$(git -C "$B" status --porcelain)" ] || fail "create: the aborted merge of c left the worktree dirty"
-ib "$IB" "$P" create t1 a
-grep -q "already in the batch: a" "$T/out" || fail "create: a second create merged a again: $(cat "$T/out")"
-
-# register: the batch dir is owned by both mapped features.
-want="build-output register --batch integration-t1 --feature a --feature b $T/build/integration-t1 --owner ci-user:"
-[ "$(grep -c . "$T/fctl.log")" = 1 ] && grep -qF "$want" "$T/fctl.log" ||
-  fail "register: wanted one '$want', got: $(cat "$T/fctl.log" 2>/dev/null)"
-[ -d "$T/build/integration-t1" ] || fail "register: create did not make the batch build dir"
-grep -q "registered $T/build/integration-t1 for batch integration-t1" "$T/out" || fail "register: no report: $(cat "$T/out")"
-FCTL=false ib "$IB" "$P" create t1 a
-grep -q "cannot register a batch, so remove $T/build/integration-t1 by hand" "$T/out" ||
-  fail "register: a forgectl without --batch did not fall back to removal by hand: $(cat "$T/out")"
-
-# packages
-ib "$IB" "$B" packages
-[ "$rc" = 0 ] && [ "$(tr '\n' ' ' <"$T/out")" = "a b " ] || fail "packages: wanted a b, got (exit $rc): $(cat "$T/out")"
-ib "$IB" "$P" packages
-[ "$rc" = 2 ] || fail "packages: ran outside a batch worktree"
-
-# refuse: stale sha, fail line, a selected package left out. Returns 1 when any refusal is missing.
-refuse() {
-  local stale
-  stale=$(git -C "$B" rev-parse HEAD^)
-  echo "gate-packages pass sha=$stale tree=x packages=a,b time=t" >"$T/stale.txt"
-  ib "$1" "$B" land --evidence "$T/stale.txt"
-  [ "$rc" = 2 ] || return 1
-  echo "gate-packages fail sha=$HEAD_SHA tree=x packages=a,b time=t" >"$T/failed.txt"
-  ib "$1" "$B" land --evidence "$T/failed.txt"
-  [ "$rc" = 2 ] || return 1
-  echo "gate-packages refused sha=$HEAD_SHA tree=x packages=a not_run=x,y reason=floor time=t" >"$T/refused.txt"
-  ib "$1" "$B" land --evidence "$T/refused.txt"
-  [ "$rc" = 2 ] && grep -q "did not run: x y" "$T/out" || return 1
-  echo "gate-packages pass sha=$HEAD_SHA tree=x packages=a time=t" >"$T/narrow.txt"
-  ib "$1" "$B" land --evidence "$T/narrow.txt"
-  [ "$rc" = 2 ] && grep -q "did not test: b" "$T/out" || return 1
-  [ "$(git -C "$P" rev-parse main)" = "$MAIN0" ] || return 1
+git -C "$P" add -A
+git -C "$P" commit -q -m base
+for spec in a:alpha/src/a.rs b:beta/src/b.rs c:beta/src/b.rs; do
+  id=${spec%%:*}
+  file=${spec#*:}
+  git -C "$P" checkout -q -b "feature/$id" main
+  put "$file" "// $id\n"
+  git -C "$P" add -A
+  git -C "$P" commit -q -m "work $id"
+  git -C "$P" checkout -q main
+  fok add-feature "$id" work "feature/$id" --acceptance-criteria "it works"
+  fok complete-checklist-item "$id" legacy-acceptance-criteria legacy-1 --evidence tested
+  fok sync-branch "$id"
+done
+status() {
+  (cd "$P" && "$F" show-feature "$1" 2>&1) | sed -n 's/^ *Status: *//p' | head -n 1
 }
-refuse "$IB" || fail "refuse: a bad evidence file landed or main moved (exit $rc): $(cat "$T/out")"
+# unchanged <main sha>: trunk is there, and a and b are open with their branches.
+unchanged() {
+  [ "$(git -C "$P" rev-parse main)" = "$1" ] || { why="trunk moved"; return 1; }
+  local id
+  for id in a b; do
+    [ "$(status "$id")" != merged ] || { why="$id reads merged"; return 1; }
+    git -C "$P" rev-parse -q --verify "feature/$id" >/dev/null || { why="feature/$id is gone"; return 1; }
+  done
+}
+main0=$(git -C "$P" rev-parse main)
 
-# land
-echo "gate-packages pass sha=$HEAD_SHA tree=x packages=a,b time=t" >"$T/pass.txt"
-ib "$IB" "$B" land --evidence "$T/pass.txt"
+# conflict: c conflicts with b.
+ib "$IB" "$P" create t0 b c
+[ "$rc" != 0 ] || fail "conflict: create of a conflicting batch exited 0: $(cat "$T/out")"
+grep -q "c: merge conflicts" "$T/out" && grep -q "beta/src/b.rs" "$T/out" ||
+  fail "conflict: the output names neither c nor beta/src/b.rs: $(cat "$T/out")"
+! git -C "$P" rev-parse -q --verify integration/t0 >/dev/null || fail "conflict: integration/t0 was left"
+[ ! -e "$T/wts/integration-t0" ] || fail "conflict: the worktree was left"
+[ "$(git -C "$P" worktree list | wc -l)" = 1 ] || fail "conflict: a worktree was added: $(git -C "$P" worktree list)"
+
+ib "$IB" "$P" create t1 a b
+[ "$rc" = 0 ] || fail "create: exit $rc: $(cat "$T/out")"
+B="$T/wts/integration-t1"
+tip=$(git -C "$P" rev-parse integration/t1)
+tree=$(git -C "$P" rev-parse "integration/t1^{tree}")
+[ "$(git -C "$B" rev-parse HEAD)" = "$tip" ] || fail "create: the worktree is not at the batch tip"
+ev() {
+  echo "gate-packages $1 sha=$2 tree=$3 packages=$4 time=2026-12-13T00:00:00Z" >"$T/ev-$5.txt"
+  echo "$T/ev-$5.txt"
+}
+
+# stale_case <script>: stale evidence is refused with forgectl's reason and nothing lands.
+stale_case() {
+  ib "$1" "$B" land --evidence "$(ev pass "$main0" "$tree" alpha,beta stale)"
+  [ "$rc" = 2 ] || { why="stale: exit $rc: $(cat "$T/out")"; return 1; }
+  grep -q "sha mismatch" "$T/out" || { why="stale: no forgectl reason (sha mismatch): $(cat "$T/out")"; return 1; }
+  unchanged "$main0" || { why="stale: $why"; return 1; }
+}
+# defeat first: without batch-record, the stale case does not get forgectl's reason (merge-feature refuses instead).
+sed '/fc batch-record/,/^  }$/d' "$IB" >"$T/defeat-record.sh"
+cmp -s "$IB" "$T/defeat-record.sh" && fail "defeat: the batch-record sed changed nothing"
+if stale_case "$T/defeat-record.sh"; then fail "defeat: the stale case passed with no batch-record"; fi
+[[ "$why" == *"sha mismatch"* ]] || fail "defeat: the stale case failed elsewhere: $why"
+[ "$(git -C "$B" symbolic-ref --short -q HEAD)" = integration/t1 ] || fail "defeat: the worktree was left off integration/t1"
+
+stale_case "$IB" || fail "$why"
+ib "$IB" "$B" land --evidence "$(ev fail "$tip" "$tree" alpha,beta fail)"
+[ "$rc" = 2 ] && grep -q "reads fail" "$T/out" || fail "fail line: exit $rc, no forgectl reason: $(cat "$T/out")"
+unchanged "$main0" || fail "fail line: $why"
+ib "$IB" "$B" land --evidence "$(ev pass "$tip" "$tree" alpha narrow)"
+[ "$rc" = 2 ] && grep -q "package selection mismatch" "$T/out" && grep -q beta "$T/out" ||
+  fail "missing package: exit $rc, no forgectl reason naming beta: $(cat "$T/out")"
+unchanged "$main0" || fail "missing package: $why"
+echo "gate-packages refused sha=$tip tree=$tree packages=alpha not_run=x,y reason=floor time=t" >"$T/ev-refused.txt"
+ib "$IB" "$B" land --evidence "$T/ev-refused.txt"
+[ "$rc" = 2 ] && grep -q "not run: x, y" "$T/out" || fail "refused line: exit $rc, x and y not named: $(cat "$T/out")"
+unchanged "$main0" || fail "refused line: $why"
+
+# open criterion: b has one, so nothing lands and b is named.
+fok reopen-checklist-item b legacy-acceptance-criteria legacy-1
+ib "$IB" "$B" land --evidence "$(ev pass "$tip" "$tree" alpha,beta pass)"
+[ "$rc" = 2 ] && grep -q "b: NOT ready — open-criteria" "$T/out" || fail "open criterion: exit $rc, b not named: $(cat "$T/out")"
+grep -q "a: NOT ready" "$T/out" && fail "open criterion: a was named too: $(cat "$T/out")"
+unchanged "$main0" || fail "open criterion: $why"
+fok complete-checklist-item b legacy-acceptance-criteria legacy-1 --evidence tested
+
+# land.
+ib "$IB" "$B" land --evidence "$(ev pass "$tip" "$tree" alpha,beta pass)"
 [ "$rc" = 0 ] || fail "land: exit $rc: $(cat "$T/out")"
-[ "$(git -C "$P" rev-parse main)" = "$HEAD_SHA" ] || fail "land: main is not at the batch head"
-grep -qx "  forgectl adopt-merged a --commit $sha_a" "$T/out" || fail "land: no adopt line for a at $sha_a: $(cat "$T/out")"
-grep -qx "  forgectl adopt-merged b --commit $sha_b" "$T/out" || fail "land: no adopt line for b at $sha_b: $(cat "$T/out")"
-grep -q "rm -rf" "$T/out" && fail "land: printed an rm of a registered batch dir: $(cat "$T/out")"
-grep -q "the last adopt-merged frees $T/build/integration-t1" "$T/out" || fail "land: no note of the registered dir: $(cat "$T/out")"
-
-# defeat: without the sha check, stale evidence lands.
-sed 's/\[ "$ev_sha" = "$head" \] || die/true || die/' "$IB" >"$T/defeat.sh"
-cmp -s "$IB" "$T/defeat.sh" && fail "defeat: the sed changed nothing, so the defeat run proves nothing"
-git -C "$P" worktree remove --force "$B"
-batch "$T/defeat.sh"
-if refuse "$T/defeat.sh"; then fail "defeat: stale evidence was refused without the sha check"; fi
-echo "integration-batch-selftest: ok (create, register, packages, refuse: stale, fail, refused line, narrow; land, defeat)"
+forbidden_check
+no_adopt || fail "land: the output names adopt-merged: $(cat "$T/out")"
+[ "$(git -C "$P" rev-parse main)" = "$tip" ] || fail "land: trunk is not at the batch tip $tip"
+grep -qx "landed: main is at $tip" "$T/out" || fail "land: no landed line: $(cat "$T/out")"
+for id in a b; do
+  [ "$(status "$id")" = merged ] || fail "land: $id reads $(status "$id"), not merged"
+  ! git -C "$P" rev-parse -q --verify "feature/$id" >/dev/null || fail "land: feature/$id is still there"
+done
+! git -C "$P" rev-parse -q --verify integration/t1 >/dev/null || fail "land: integration/t1 is still there"
+[ ! -e "$B" ] || fail "land: the batch worktree is still there: $(cat "$T/out")"
+(cd "$P" && "$F" export) >"$T/export.json" 2>"$T/export.err" || fail "export: $(cat "$T/export.err")"
+grep -qi 'force.close\|force_close\|forceclose' "$T/export.json" && fail "export: a feature carries a force-close outcome"
+forbidden_check
+echo "integration-batch-selftest: ok (real: conflict, stale sha, fail line, missing package, refused line, open criterion, land; defeat: no batch-record)"

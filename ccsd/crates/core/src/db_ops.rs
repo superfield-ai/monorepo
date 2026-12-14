@@ -136,7 +136,10 @@ impl Runtime {
             #[cfg(not(test))]
             let defeat = false;
             if !defeat && c.client_uid != a.owner {
-                return g.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
+                // Audited under the refused workload's kernel UID, on the
+                // owner's session: ADR 0013 step 3. Decided from canon,
+                // 14 December 2026, feature melt-fastenv-separate-accounts.
+                return g.refuse(c.client_uid, action, session_id, Refusal::Unauthorized);
             }
             let request = policy::Request {
                 action: policy::Action::Authorize,

@@ -370,20 +370,39 @@ pub fn git_commit_with_subject(base: &str, subject: &str) -> Option<String> {
     })
 }
 
-/// Whether a commit subject is `subject`, or `subject` followed by one
-/// space and a parenthesised note (`merge-marker-accepts-operator-note`):
-/// an operator who merges by hand annotates the marker — `merge: <id>
-/// (operator override: ...)` — and the landing is no less real for it.
-/// Anything else after the subject is a different subject: `merge: <id>-2`
-/// and `merge: <id> extra` must never be read as `<id>`'s merge.
+/// Whether a commit subject is `subject` in one of three accepted forms:
+///
+/// 1. exactly `subject`, as `merge-feature` writes it;
+/// 2. `subject` followed by one space and a parenthesised note
+///    (`merge-marker-accepts-operator-note`): an operator who merges by hand
+///    annotates the marker — `merge: <id> (operator override: ...)` — and
+///    the landing is no less real for it;
+/// 3. `subject` followed by ` in batch <name> (<note>)`, where `<name>` is
+///    one word with no spaces (`merge-marker-accepts-batch-subject`):
+///    `scripts/integration-batch.sh` lands each member as
+///    `merge: <id> in batch <name> (<id>)`.
+///
+/// Anything else after the subject is a different subject: `merge: <id>-2`,
+/// `merge: <id> extra (<id>)` and `merge: <id> in batch <name>` with no note
+/// must never be read as `<id>`'s merge.
 pub fn subject_matches(found: &str, subject: &str) -> bool {
     if found == subject {
         return true;
     }
-    match found.strip_prefix(subject) {
-        Some(rest) => rest.starts_with(" (") && rest.ends_with(')'),
-        None => false,
-    }
+    let Some(rest) = found.strip_prefix(subject) else {
+        return false;
+    };
+    let rest = match rest.strip_prefix(" in batch ") {
+        Some(batch) => match batch.split_once(' ') {
+            Some((name, note)) if !name.is_empty() => note,
+            _ => return false,
+        },
+        None => match rest.strip_prefix(' ') {
+            Some(note) => note,
+            None => return false,
+        },
+    };
+    rest.starts_with('(') && rest.ends_with(')')
 }
 
 pub fn git_branch_ahead(branch: &str, base: &str) -> u32 {
@@ -1299,106 +1318,8 @@ mod tests {
         root
     }
 
-    /// The backfill path for a branch `merge-feature` already deleted: trunk
-    /// still carries the commit it wrote, and its subject is the marker.
-    #[test]
-    fn git_commit_with_subject_finds_the_merge_commit_by_exact_subject() {
-        let _guard = lock_cwd();
-        let root = {
-            sweep_dead_scratch_dirs_1e26de7f();
-            std::env::temp_dir()
-        }
-        .join(scratch_name("fg-subject-find"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        sh(
-            &root,
-            "git init -qb main && git config user.email t@t.t && git config user.name t",
-        );
-        sh(&root, "git commit -q --allow-empty -m init");
-        sh(&root, "git commit -q --allow-empty -m 'merge: show-plan'");
-        sh(&root, "git commit -q --allow-empty -m 'later work'");
-        in_repo(&root, || {
-            let found = git_commit_with_subject("main", "merge: show-plan");
-            assert!(found.is_some(), "did not find the merge commit");
-
-            // A prefix must not match: 'merge: show' is not 'merge: show-plan',
-            // and treating it as one would attribute another feature's merge.
-            assert!(git_commit_with_subject("main", "merge: show").is_none());
-            assert!(git_commit_with_subject("main", "merge: never-merged").is_none());
-        });
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// `merge-marker-accepts-operator-note`: an operator's annotated marker
-    /// is the feature's merge; a longer id or trailing words are not.
-    #[test]
-    fn git_commit_with_subject_accepts_a_parenthesised_operator_note_and_nothing_else() {
-        assert!(subject_matches("merge: cf", "merge: cf"));
-        assert!(subject_matches(
-            "merge: cf (operator override: CI red from stale-path cache bug, see x)",
-            "merge: cf"
-        ));
-        assert!(!subject_matches("merge: cf-2", "merge: cf"));
-        assert!(!subject_matches("merge: cf extra words", "merge: cf"));
-        assert!(!subject_matches("merge: cf (unterminated", "merge: cf"));
-        assert!(!subject_matches("merge: cf(note)", "merge: cf"));
-        assert!(!subject_matches("merge: c", "merge: cf"));
-
-        let _guard = lock_cwd();
-        let root = {
-            sweep_dead_scratch_dirs_1e26de7f();
-            std::env::temp_dir()
-        }
-        .join(scratch_name("fg-subject-note"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        sh(
-            &root,
-            "git init -qb main && git config user.email t@t.t && git config user.name t",
-        );
-        sh(&root, "git commit -q --allow-empty -m init");
-        sh(
-            &root,
-            "git commit -q --allow-empty -m 'merge: cf-2' && git commit -q --allow-empty -m 'merge: cf (operator override: by hand)'",
-        );
-        in_repo(&root, || {
-            let found = git_commit_with_subject("main", "merge: cf").expect("the annotated marker");
-            let subject = run("git", &["log", "-1", "--format=%s", &found]).stdout;
-            assert!(
-                subject.trim().ends_with("(operator override: by hand)"),
-                "{subject}"
-            );
-        });
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Feature ids are not sanitised, so a subject must be compared literally
-    /// rather than handed to `--grep`, where metacharacters would change the
-    /// match.
-    #[test]
-    fn git_commit_with_subject_treats_regex_metacharacters_literally() {
-        let _guard = lock_cwd();
-        let root = {
-            sweep_dead_scratch_dirs_1e26de7f();
-            std::env::temp_dir()
-        }
-        .join(scratch_name("fg-subject-regex"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        sh(
-            &root,
-            "git init -qb main && git config user.email t@t.t && git config user.name t",
-        );
-        sh(&root, "git commit -q --allow-empty -m init");
-        sh(&root, "git commit -q --allow-empty -m 'merge: a.b'");
-        in_repo(&root, || {
-            assert!(git_commit_with_subject("main", "merge: a.b").is_some());
-            // '.' as a regex would match 'a.b'; as a literal it must not.
-            assert!(git_commit_with_subject("main", "merge: axb").is_none());
-        });
-        let _ = std::fs::remove_dir_all(&root);
-    }
+    // The merge-marker subject tests: `git_commit_with_subject` and `subject_matches`.
+    include!("lib_tests/subject.rs");
 
     fn in_repo<T>(repo: &Path, f: impl FnOnce() -> T) -> T {
         let previous = std::env::current_dir().unwrap();
@@ -1887,112 +1808,5 @@ mod conditional_push_tests {
 
 #[cfg(test)]
 mod trunk_reach_tests {
-    use super::*;
-    use std::path::{Path, PathBuf};
-
-    fn git(dir: &Path, args: &[&str]) {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .unwrap();
-        assert!(st.status.success(), "git {args:?}: {st:?}");
-    }
-
-    fn commit(dir: &Path, file: &str) {
-        std::fs::write(dir.join(file), file).unwrap();
-        git(dir, &["add", file]);
-        git(dir, &["commit", "-q", "-m", file]);
-    }
-
-    /// `build-cleanup-scope-own-repo-only`: `worktree_dirty` sees an edit
-    /// and an untracked file, and the ledger records a worktree path.
-    #[test]
-    fn worktree_dirty_and_the_worktree_ledger() {
-        let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-scratch")
-            .join(format!("wt-dirty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let repo = std::fs::canonicalize(&base).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        commit(&repo, "a");
-        assert!(!worktree_dirty(&repo));
-        std::fs::write(repo.join("a"), "edited").unwrap();
-        assert!(worktree_dirty(&repo), "an edit is dirty");
-        git(&repo, &["checkout", "-q", "--", "a"]);
-        std::fs::write(repo.join("new"), "x").unwrap();
-        assert!(worktree_dirty(&repo), "an untracked file is dirty");
-        assert!(
-            worktree_dirty(&repo.join("missing")),
-            "unanswerable is dirty"
-        );
-        let common = repo.join(".git");
-        record_worktree_in(&common, &repo);
-        let ledger = std::fs::read_to_string(common.join(WORKTREE_LEDGER)).unwrap();
-        assert_eq!(ledger, format!("{}\n", repo.display()));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// `superfield-build-cleanup`: the real git queries against real
-    /// worktrees — a merge-commit-merged branch, a live branch, a fresh
-    /// branch on trunk's first-parent line, and trunk itself.
-    #[test]
-    fn trunk_reach_tells_merged_live_and_first_parent_branches_apart() {
-        // Under this crate's build tree in $HOME, not the system temp dir.
-        let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-scratch")
-            .join(format!("trunk-reach-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = base.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let repo = std::fs::canonicalize(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        commit(&repo, "a");
-        let add = |name: &str| {
-            let p = repo.parent().unwrap().join(name);
-            git(
-                &repo,
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "-b",
-                    name,
-                    p.to_str().unwrap(),
-                    "main",
-                ],
-            );
-            p
-        };
-        let merged = add("merged");
-        commit(&merged, "m");
-        let live = add("live");
-        commit(&live, "l");
-        let fresh = add("fresh");
-        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "merged"]);
-        commit(&repo, "b");
-
-        assert_eq!(trunk_reach(&merged), TrunkReach::MergeCommit);
-        assert!(merged_into_trunk(&merged));
-        assert_eq!(trunk_reach(&live), TrunkReach::NotReached);
-        assert!(!merged_into_trunk(&live));
-        assert_eq!(
-            trunk_reach(&fresh),
-            TrunkReach::FirstParent {
-                branch: "fresh".into()
-            }
-        );
-        assert!(!merged_into_trunk(&fresh));
-        assert_eq!(trunk_reach(&repo), TrunkReach::NotReached, "trunk itself");
-        let _ = std::fs::remove_dir_all(&base);
-    }
+    include!("lib_tests/trunk_reach.rs");
 }

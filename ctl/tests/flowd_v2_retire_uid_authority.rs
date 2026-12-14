@@ -337,8 +337,11 @@ fn test_legacy_listener_modes() {
                     !reason.contains("missing or invalid session token"),
                     "should have accepted valid token: {reason}"
                 );
+                // Command resolution refuses an unknown gate command by name
+                // (`forgectl-adopt-merged-removed`), after the session check passed.
                 assert!(
-                    reason.contains("policy.yaml entry allows") || reason.contains("policy"),
+                    reason.starts_with("unknown-command:")
+                        && reason.contains("'unknown-subcommand'"),
                     "expected gate resolution refusal, got: {reason}"
                 );
             }

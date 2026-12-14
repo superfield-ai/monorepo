@@ -777,7 +777,12 @@ slot is free only after both.
 
 ### 7.1 Sequence
 
-1. Peer check as above.
+1. Peer check as above. A command this daemon does not know is refused
+   before policy is read, with the reason `unknown-command: flowd <version>
+   has no gate command '<name>'` and an audit line. `adopt-merged` is such
+   a command since its removal (`forgectl-adopt-merged-removed`, owner
+   decision of 12 December 2026). Over v2 its wire value 7 is reserved and
+   refused as an unknown gate action.
 2. Policy match against `policy.yaml` (§5.2). No match or expired →
    `refused` with the entry to add. Audit line written **either way**.
 3. Perform:
@@ -1270,7 +1275,7 @@ constraint that recovery needs root and revokes the old tree.
   for it are removed — grants live in `~/.config/flowd/config.yaml` only, and
   `~/.config/forgectl/config.yaml` no longer has a place to put one (a
   leftover entry is a load-time error naming the new location).
-- The gate family keeps `merge-feature`, `release-tag` and `pr merge` (`set-ci`, `adopt-merged`, `set-default-branch` and `import` left it on 14 November 2026, because flowd only answered `done`). It is advisory on a developer host: the caller picks the socket. The check for that family becomes:
+- The gate family keeps `merge-feature`, `release-tag` and `pr merge` (`set-ci`, `adopt-merged`, `set-default-branch` and `import` left it on 14 November 2026, because flowd only answered `done`; `adopt-merged` was removed on 12 December 2026's owner decision). It is advisory on a developer host: the caller picks the socket. The check for that family becomes:
   connect, send `gate`, act on the answer. The capability variable stopped
   recognising `gate` as a token (exit 2, naming the change) so that no
   script kept "working" by accident. Since 4 November 2026 nothing parses

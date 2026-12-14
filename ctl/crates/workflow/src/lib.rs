@@ -113,6 +113,16 @@ pub(crate) fn ci_step_record(
     }
 }
 
+/// Drop the claim on a feature this sync found merged
+/// (`merge-marker-accepts-batch-subject`): the work is on trunk, so a holder
+/// left on it would read live until its lease ran out, and the agent that
+/// held it may be gone.
+fn release_claim_if_merged(f: &mut forge_core::Feature) {
+    if f.status == forge_core::FeatureStatus::Merged {
+        forge_core::release_claim(f);
+    }
+}
+
 pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
         .features
@@ -142,6 +152,7 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
             let old_status = f.status;
             let changed = recompute_status(f, now_secs());
             let status = f.status;
+            release_claim_if_merged(f);
             return Ok(format!(
                 "{}: branch '{}' gone; found '{}' in {} at {}{}",
                 feature_id,
@@ -261,6 +272,7 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     } else {
         String::new()
     };
+    release_claim_if_merged(f);
 
     Ok(format!(
         "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}{}",
@@ -1889,7 +1901,6 @@ mod tests {
     include!("tests/package_scope.rs");
     include!("tests/verdict_trunk.rs");
     include!("tests/receipt.rs");
-    include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");
     include!("tests/rustc_cache.rs");
     include!("tests/prefetch.rs");

@@ -312,9 +312,23 @@ fn fastenv_needs_a_store_and_a_fastenv_workload_needs_fastenv() {
         "--fastenv",
         "a",
         "--fastenv",
-        "b"
+        "a"
     ])
-    .contains("--fastenv is given twice"));
+    .contains("--fastenv \"a\" is given twice"));
+    // One file per workload account (accounts: separate).
+    let s = with(&[
+        "--store",
+        "d",
+        "--create-store",
+        "--fastenv",
+        "a",
+        "--fastenv",
+        "b",
+    ])
+    .unwrap()
+    .store
+    .unwrap();
+    assert_eq!(s.fastenv, [PathBuf::from("a"), PathBuf::from("b")]);
     let mut b = app(1000);
     b["fastenv_service"] = "render".into();
     let f = workload_json(d.path(), "fe.json", b);
@@ -331,7 +345,7 @@ fn fastenv_needs_a_store_and_a_fastenv_workload_needs_fastenv() {
     let mut a: Vec<&str> = base.to_vec();
     a.extend(["--fastenv", "fastenv.json"]);
     let s = with(&a).unwrap().store.unwrap();
-    assert_eq!(s.fastenv, Some(PathBuf::from("fastenv.json")));
+    assert_eq!(s.fastenv, [PathBuf::from("fastenv.json")]);
     assert_eq!(
         s.workloads[0].service_id(),
         ccsd_core::broker_supervisor::fastenv_service_id("render")

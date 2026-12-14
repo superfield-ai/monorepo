@@ -3,7 +3,7 @@
 [package]
 name = "melt-example-wham-demo"
 description = "Example: one server-built page rendered in HTML and in wham from the same wire message, with a toggle."
-version = "0.1.1"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 publish = false

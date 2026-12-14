@@ -12,7 +12,7 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-forgectl is the planner only. Do not run `workctl` or `flowd`. The one exception is the read-only `workctl queue`, which builds the dev queue. See "Owner decision 12 November 2026" under "Planner only" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4. Do not use `forgectl run-ci`, `sync-all`, `check-merge-ready`, or `merge-feature`. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+forgectl is the planner only. Do not run `workctl` or `flowd`. The one exception is the read-only `workctl queue`, which builds the dev queue. See "Owner decision 12 November 2026" under "Planner only" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4. Do not use `forgectl run-ci`, `sync-all`, a bare `check-merge-ready <id>`, or `merge-feature` with a push. Use `merge-feature` only as `--batch <name> --no-push`, through `scripts/integration-batch.sh land`. See "Owner decision 12 December 2026" under "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 
 Run every command from the repository root. Build a feature in a git worktree under `~/tmp/superfield-worktrees/monorepo/<name>`, never in the main checkout.
 
@@ -28,9 +28,10 @@ bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 ```
 
 - Implement only what the acceptance criteria require. Write the tests the test plan names, including the defeat run.
-- Run `bash ci/select-packages.sh`, then run the selected packages' tests and the mode that fits the change (`ci`, `ctl`, `platform`, `blueprint`) in the CI image, as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
-- Run the selected packages' tests as one `cargo test` invocation, never one per package. Run one gate job per host at a time. Merge main into the branch right before it. See "Running gate jobs fast and right" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
-- Run a gate job with `scripts/gate-packages.sh`, and batch several finished features with `scripts/integration-batch.sh`. See "Batch gate runs, recorded 12 December 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+- Run the fast gate before every commit. Finish the code for every criterion before you write or run its tests. Merge a feature to `main` once its code is complete and the fast gate passes. Run no full gate before an ordinary merge. The landing still needs one package job on the batch tip, as "Recording a merge" says. Run the full gates only at a release. See "Code complete first, CI on releases, decided 14 December 2026 (provisional)" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+- At a release, run `bash ci/select-packages.sh`, then run the selected packages' tests and the mode that fits the change (`ci`, `ctl`, `platform`, `blueprint`) in the CI image, as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
+- At a release, run the selected packages' tests as one `cargo test` invocation, never one per package. Run one gate job per host at a time. Merge main into the branch right before it. See "Running gate jobs fast and right" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+- At a release, run a gate job with `scripts/gate-packages.sh`. Batch several finished features with `scripts/integration-batch.sh`. See "Batch gate runs, recorded 12 December 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
@@ -40,12 +41,14 @@ bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh <mode>
 
 - A gate after `fast` on the same tree reuses fast's steps when both run through `scripts/ci-image-hand-run.sh`. A changed file, a new image or `CI_FULL=1` runs every step again. See "Result reuse on an identical tree is on" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 - Use `scripts/ci-image-hand-run.sh` for every run in the image, such as `bash scripts/ci-image-hand-run.sh cargo test -p ccsd-core --test rotation_pg_process`. See "Running the gates in the CI image by hand" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
-- Register the build dir before your first run: `d="$HOME/tmp/monorepo-ci-user/$(basename "$PWD")"; mkdir -p "$d"; forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. For a feature with open criteria `adopt-merged` keeps the dir until the last item is ticked, so do not release it before that. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
-- Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
+- Register the build dir before your first run: `d="$HOME/tmp/monorepo-ci-user/$(basename "$PWD")"; mkdir -p "$d"; forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. The landing frees it, with the batch dir. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
+- Land a feature on `main` as a batch of one or more: `bash scripts/integration-batch.sh create <name> <id>...`, one package job on the batch tip with `bash scripts/gate-packages.sh --evidence <file> $(bash scripts/integration-batch.sh packages)`, then `bash scripts/integration-batch.sh land --evidence <file>`. `land` runs `forgectl batch-record` and `forgectl merge-feature --batch <name> --no-push`. Never land a feature with `git merge` in the main checkout. See "Recording a merge" under "Planner only" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4, which also says when the package job runs under "Code complete first, CI on releases, decided 14 December 2026 (provisional)".
+- On a refused or failed landing, follow "Recording a merge" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4. Never clean up the main checkout by hand. Report a blocked landing to the owner.
+- Never run `forgectl force-close`. See the `force-close` rule in "Rules that keep the loop honest" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 - After each merge to `main`, warm the shared compile store from the main checkout: `bash scripts/warm-compile-store.sh`. See "Standing setup for hand runs" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.
-- Keep disk above 40 GB. Every worker builds in `$HOME/tmp/monorepo-ci-user/<worktree name>`, the one root, derived from its worktree path. Never invent another dir name. The script keeps the dir between runs and removes only one run's parts. `forgectl adopt-merged` or `forgectl build-output release` frees it. A run under the disk floor refuses to start. The shared compile store setup is `loop-shared-compile-store-for-hand-runs` in the plan.
+- Keep disk above 40 GB. Every worker builds in `$HOME/tmp/monorepo-ci-user/<worktree name>`, the one root, derived from its worktree path. Never invent another dir name. The script keeps the dir between runs and removes only one run's parts. The landing or `forgectl build-output release` frees it. A run under the disk floor refuses to start. The shared compile store setup is `loop-shared-compile-store-for-hand-runs` in the plan.
 
 ## Harness defects
 

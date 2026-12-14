@@ -4,6 +4,22 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-14: `melt/v0.3.0` is cut for the melt changes since `melt/v0.2.0`
+
+Status: owner decision of 14 December 2026: tag a new melt version.
+Choice:
+- Every melt crate moves to 0.3.0, by minor for added behaviour (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
+- `melt/v0.3.0` names `774d83bf570edcfc55f4df2d1d58c2f76c9a49bb`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section, as for `melt/v0.2.0`.
+Alternatives: 0.2.1 (not taken: the release adds behaviour, and a patch is for fixes only).
+
+## 2026-12-14: `melt/v0.2.0` is cut for the melt changes since `melt/v0.1.1`
+
+Status: owner decision of 14 December 2026: tag a new melt version.
+Choice:
+- Every melt crate moves to 0.2.0, by minor for added behaviour (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it, since a 0.x caret does not cross a minor. `MELT_VERSION` moves in the same commit.
+- `melt/v0.2.0` names `898fac27615e722e1a5d2eabf2ecbfd6e43799bd`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section, as for `melt/v0.1.1`.
+Alternatives: 0.1.2 (not taken: the release adds behaviour, and a patch is for fixes only).
+
 ## 2026-12-14: the Graph delta source sends `Prefer: deltashowsharingchanges, hierarchicalsharing` by default
 
 Status: engineering choice inside the strategy, for feature `melt-etl-graph-delta-sends-sharing-prefer`, owner approved 14 December 2026. It changes no direction. Source: carbonext finding `2026-12-14-graph-delta-prefer-header.md` (carbonext issue 187, diagnostics PR 204, `ontology/docs/infra/sharepoint-diagnostics.md`).
@@ -67,6 +83,7 @@ Choice:
 - Each workload account runs a `fastenv serve` of its own, as that account, named in `fastenv.accounts`. Each native job and service names `account: <uid>`. `user` stays a user of the image.
 - `melt deploy`, `plan`, `status`, `stop` and `scheduler` run as CCSD's administrator and start the native client of each account as that account (`melt deploy account-child`, through `melt_runtime::as_account`), so a controller's UID always equals its server's.
 - Each account's record lives in `<root>/native/accounts/<uid>/`. A one-account spec keeps its path.
+- Each account's client runs under `fastenv run-enrolled`, started as the account, with the entry's `wire_config` and `principal`, and writes its token to the entry's `token_file` (13 December 2026). A fastenv token is bound to the one process enrolled for it, and the client is a new process each time. The first run against a real `fastenv serve` refused a token enrolled for another process as `token-audience-mismatch`. `token_ccsd` in an entry is refused: a workload account is no CCSD administrator, so it cannot store one.
 - A spec with `accounts: separate`, `provider: fastenv` and the single-server section is refused at parse time, so the image user never stands in for an account. `credentials: ccsd-proxy` under `accounts: separate` is refused by name until CCSD's fastenv watcher spans several servers.
 Alternatives: one server that maps many UIDs (refused: the grant tier maps one id, RL-6 at `crates/fastenv/docs/prd.md`, and the socket grant refuses every host-account key, `crates/fastenv/docs/service-seam.md`); reusing `user` as the host account (refused: on the native provider it already names the image's user, and the native reference example relies on it); a forked child that runs the client without exec (refused: forking a process that may hold other threads' locks is not safe for arbitrary code, and a fresh exec starts the account's client with nothing of the administrator's memory).
 Reason: several servers, each under its own account, give each job its own kernel UID with no change to fastenv. CCSD and the brokers already tell workloads apart by that UID.

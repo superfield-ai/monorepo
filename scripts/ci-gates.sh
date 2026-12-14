@@ -489,12 +489,19 @@ if step "ci gate order" check; then
   check bash tests/ci-gates-order-selftest.sh
   check bash scripts/check-agents-build-dir.sh
   check bash tests/agents-build-dir-selftest.sh
+  # The landing instructions: no retired adopt-merged, no git merge landing, merge-feature --batch --no-push named
+  # (single-feature-landing-uses-merge-feature-no-push). The self-test runs the defeat runs on fixture copies.
+  check bash scripts/check-landing-instructions.sh
+  check bash scripts/check-landing-instructions.sh --selftest
   check bash tests/ci-image-hand-run-logs-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh
-  # The gate helper and the batch script, each with a defeat run (gate-batches-and-helper-in-repo).
+  # The gate helper and the batch script, each with a defeat run (gate-batches-and-helper-in-repo). The batch script's
+  # self-test runs in stub mode here; ctl/tests/integration_batch_script.rs runs its real mode against the built
+  # forgectl (integration-batch-script-uses-forgectl-batch). The legacy script serves a forgectl with no batch commands.
   check bash tests/gate-packages-selftest.sh
   check bash tests/integration-batch-selftest.sh
+  check bash tests/integration-batch-legacy-selftest.sh
   check bash scripts/check-cargo-config.sh
   check bash tests/cargo-config-selftest.sh
   check bash scripts/check-node-disk-ledger.sh
