@@ -9,6 +9,14 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.2.0
+
+- Commit: `898fac27615e722e1a5d2eabf2ecbfd6e43799bd` (chore(melt): melt crates move to 0.2.0), on the trunk. The melt crate version there is 0.2.0.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October, 13 December and 14 December 2026). The version moves by minor: it adds behaviour.
+- Changes since `melt/v0.1.1`:
+  - Separate accounts on fastenv: `melt deploy` starts each account's native client under `fastenv run-enrolled`, as the account, so each client holds a token bound to its own process. Each `fastenv.accounts` entry names `wire_config` and `principal`, and `token_ccsd` in an entry is refused by name. Each account's record directory gets its mode before it is given to the account, so a multi-account deploy no longer fails on chmod. CCSD audits a broker refusal of another workload's UID under that UID.
+  - Graph delta: `GraphDeltaConfig::prefer` defaults to `GRAPH_DELTA_PREFER` (`deltashowsharingchanges, hierarchicalsharing`) and is sent on every delta GET. `None` sends no Prefer, and `check()` refuses an empty or illegal value. `GraphDeltaSource::root_item_id` reads the drive root the feed leaves out.
+
 ## melt/v0.1.1
 
 - Commit: `9e8da9ed2ecd07e6e1283941f17d8c3b45ed0b6d` (chore(melt): melt crates get their own version line, 0.1.1), on the trunk. The melt crate version there is 0.1.1.

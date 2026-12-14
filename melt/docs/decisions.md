@@ -4,6 +4,14 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-14: `melt/v0.2.0` is cut for the melt changes since `melt/v0.1.1`
+
+Status: owner decision of 14 December 2026: tag a new melt version.
+Choice:
+- Every melt crate moves to 0.2.0, by minor for added behaviour (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it, since a 0.x caret does not cross a minor. `MELT_VERSION` moves in the same commit.
+- `melt/v0.2.0` names `898fac27615e722e1a5d2eabf2ecbfd6e43799bd`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section, as for `melt/v0.1.1`.
+Alternatives: 0.1.2 (not taken: the release adds behaviour, and a patch is for fixes only).
+
 ## 2026-12-14: the Graph delta source sends `Prefer: deltashowsharingchanges, hierarchicalsharing` by default
 
 Status: engineering choice inside the strategy, for feature `melt-etl-graph-delta-sends-sharing-prefer`, owner approved 14 December 2026. It changes no direction. Source: carbonext finding `2026-12-14-graph-delta-prefer-header.md` (carbonext issue 187, diagnostics PR 204, `ontology/docs/infra/sharepoint-diagnostics.md`).
