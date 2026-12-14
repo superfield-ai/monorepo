@@ -38,7 +38,7 @@ Containment applies to the configured permissions and trust boundaries. Neither 
 | Hardened deployment | Operator sealing backend, immutable off-host audit, remote identity if enabled, independently provisioned vault shards, isolated services, release verification | Production gates in CI policy and all applicable P1–P10 checks pass |
 | Later extensions | DB/SSH and typed transaction-signing adapters, shard migration, automated provider rotation, additional log adapters, macOS convenience support, MCP guard | Separate adapter-specific acceptance evidence; no implied support from this list |
 
-High availability with shared writable state, cross-zone replication, threshold signing, and arbitrary dynamic plugins require future designs and are excluded from these stages. One authoritative core owns each store.
+High availability with shared writable state, cross-zone replication, threshold signing, and arbitrary dynamic plugins require future designs and are excluded from these stages. One authoritative core owns each store. An operator-run copy of named Tier 0 static secrets from one store to another (`ccsd-ctl secret sync`, [ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)) is in scope: it runs only when an operator runs it, and it is not replication.
 
 ## 4. Secret tiers
 
@@ -52,7 +52,7 @@ Tier is custody; **issuance capability** (`derivative` or `static`) is a separat
 
 ## 5. Workflows
 
-- **Import:** an administrator supplies a local flat key/value file through the CLI's protected local channel. Validate paths and metadata, encrypt before commit, and audit names/versions without values. Do not delete the input implicitly or ingest values through command-line arguments. External secret-store synchronization is out of scope.
+- **Import:** an administrator supplies a local flat key/value file through the CLI's protected local channel. Validate paths and metadata, encrypt before commit, and audit names/versions without values. Do not delete the input implicitly or ingest values through command-line arguments. Synchronization with an external secret store is out of scope. Between two CCSD stores an administrator copies a named set of Tier 0 static secrets with one command run by hand or by a runbook ([ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)); automatic or daemon-driven sync stays out of scope.
 - **Execution:** resolve identity, authorize path/action/scope, mint a provider derivative, persist grant and audit, then hand a lease to the isolated proxy. Inject only toward approved destinations. Unsupported TLS clients fail or use an explicitly authorized process fallback; do not silently downgrade.
 - **Approval:** the CLI displays canonical request fields, exact proposed policy and semantic diff, requester identity assurance, and recent audit context. It collects signatures from enrolled independent devices. Notifications carry no approval authority. [ADR 0001](adr/0001-approval-protocol.md) defines expiry, enrollment, and retries.
 - **Monitoring:** scan registered plaintext sources asynchronously; persist cursor and incident before acknowledging input. Local denial, remote revocation, and a rotation work item are distinct outcomes. No silent output rewriting or general host traffic interception.
@@ -69,7 +69,7 @@ The core is networkless. Trusted provider and identity services have explicitly 
 
 ## 7. Out of scope and limits
 
-- General agent orchestration, centralized fleet secret distribution, and managed hosting.
+- General agent orchestration, centralized fleet secret distribution, and managed hosting. The operator-run copy of named Tier 0 entries between two stores ([ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)) is not fleet distribution: no daemon, schedule, listener or standing subscription runs it.
 - General-purpose host TLS interception, inline leak scanning, model-vendor payload filtering, spend caps, and silent redaction. The opt-in credential injection proxy is explicitly in scope.
 - Guaranteed immediate upstream revocation, universal minute-scale provider TTLs, complete attribution of direct upstream use, or guaranteed detection of paraphrased/unknown secrets.
 - Automatic coverage of clipboard, history, editor, container, Kubernetes, and CI logs without an installed and tested source adapter.
@@ -77,7 +77,7 @@ The core is networkless. Trusted provider and identity services have explicitly 
 
 ## 8. Decisions and remaining validation
 
-Build test harnesses before the daemon, as specified in [testing-design.md](testing-design.md): applications requiring database/API/signing credentials; protected CI jobs using paid services; developer SSH/provisioning; independently keyed host/container vault shards; and isolated agents running bash without receiving keys. The first draft defines scenario contracts and explicit weaker fallback paths. Detailed DB/SSH/signing, CI OIDC and shard-enrollment adapters need protocol review before support. Independent shard provisioning does not introduce automatic fleet secret synchronization.
+Build test harnesses before the daemon, as specified in [testing-design.md](testing-design.md): applications requiring database/API/signing credentials; protected CI jobs using paid services; developer SSH/provisioning; independently keyed host/container vault shards; and isolated agents running bash without receiving keys. The first draft defines scenario contracts and explicit weaker fallback paths. Detailed DB/SSH/signing, CI OIDC and shard-enrollment adapters need protocol review before support. Independent shard provisioning does not introduce automatic fleet secret synchronization. The one copy between stores is the operator-run `ccsd-ctl secret sync` of ADR 0041; automatic sync stays excluded.
 
 The initial approver UI is CLI-based; notification transports are optional later work. The concrete proposed decisions live in the [ADR index](adr/README.md). Hardware suitability, provider integration behavior, crash consistency, and isolation require the evidence in [CI.md](CI.md). Unvalidated stages remain unavailable rather than bypassing a control.
 
