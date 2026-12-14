@@ -9,6 +9,7 @@ mod cmd;
 pub use cmd::batch::BatchCommands;
 pub use cmd::build_output::BuildOutputCommands;
 pub use cmd::flake_audit::FlakeAuditCommands;
+pub use cmd::DashboardView;
 
 pub use forge_core::claim_state;
 pub use forge_core::config;
@@ -868,6 +869,11 @@ pub enum Commands {
         path: String,
     },
     Export,
+    /// Read the dashboard overview, archived rows, CI evidence, or one feature as compact JSON.
+    DashboardView {
+        view: DashboardView,
+        id: Option<String>,
+    },
     /// Import a database previously produced by `export`, restoring it from JSON.
     ///
     /// Handled before the normal database load in `run()`, so it works even

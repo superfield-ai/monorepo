@@ -20,129 +20,37 @@ a dashboard for the paths that did resolve.
 
 The dashboard is not the point. What it costs is the point.
 
-This is ~250 lines of TypeScript with **no npm dependencies and no forgectl
-dependency**. It does not link the Rust crates. It does not open a database
-connection or speak a wire protocol. It does not authenticate against an API,
-negotiate a schema version, or pin a client library that has to be upgraded in
-lockstep with the tool. It runs three commands and reads what comes back:
-
-```
-forgectl export        → JSON on stdout: every feature and group, fully specced
-forgectl show --json   → readiness, what is unblocked but claimed, what is blocked
-workctl queue --json   → the dev queue: what to work on next, in order
-```
-
-forgectl reports scores and lists ready work in plan-data order (bump, then
-rank, then id): a listing, not a recommendation. workctl builds the dev queue
-from those scores (owner decision, 12 November 2026, `ctl/docs/decisions.md`).
-"Up next" and the next pick follow `workctl queue --json` when it runs; with no
-`workctl` on `PATH`, or one older than `queue`, they show forgectl's order and
-say it is a listing.
-
-That is the whole integration surface. It works because forgectl keeps its
-state as ordinary files in an ordinary git repository and prints ordinary text
-— so *any* program that can spawn a process or read a directory is already a
-forgectl client. A shell script, a Bun server, a spreadsheet importer, a
-different agent entirely. None of them need permission, a plugin API, or a
-release of forgectl that adds a hook for them.
-
-The corollary is the useful part: **forgectl does not need to ship a web UI or
-an HTTP API.** That is a large category of surface area it gets to not have —
-no auth, no CORS, no OpenAPI document, no versioned REST contract to keep
-compatible, no frontend build in the release pipeline, no server to operate.
-Every one of those would be permanent maintenance on the critical path of a
-tool whose actual job is scheduling work.
-
-And the thing it would buy is cheap enough to be disposable. This dashboard was
-produced from a single prompt to a coding agent, in one pass, by an agent that
-had never seen the codebase — it only had to read `--help` and the output of
-two commands. Anyone who wants a different view (a burndown, a Slack digest, a
-TUI, a CI badge) writes their own prompt and gets their own thing, shaped how
-they want it, without a feature request or a merged PR. A tool you can
-trivially rebuild a client for does not need to ship the client.
-
-This is what the root README means by composing "through shared data formats
-rather than compiled dependencies". The example is the evidence.
-
-### The prompt
-
-Roughly what produced this directory, if you want to reproduce or fork it:
-
-> Build a live web dashboard for my forgectl plan, as a Bun script in
-> `examples/dashboard` with no npm dependencies. Every five seconds run
-> `forgectl export` (structured JSON of every feature and group) and
-> `forgectl show --json` (the readiness verdict and pick order — note its version
-> banner goes to stderr, and the trunk line has both a `(clean)` and an
-> `— <what is dirty>` form), merge them into one snapshot, and push it to the
-> browser over SSE only when the plan actually changed, so an idle dashboard is
-> free. Resolve the binary as `$FORGECTL_BIN`, then `target/release/forgectl`, then
-> `PATH` — never `target/debug`. The page must render everything from that
-> payload with nothing baked into the markup: headline counts, one tick per
-> feature clustered by group, the next feature to pick up with its acceptance
-> criteria, a hand-laid-out SVG of the group dependency DAG coloured by state,
-> and a features list, defaulting to whatever is in progress, where any task
-> opens a detail modal carrying its criteria, test plan, CI result and handoff. Keep expanded rows and the active filter across
-> re-renders, flash any feature whose status changed, and show whether the
-> stream is connected.
+The Bun server reads the CLI's JSON and shares a single live snapshot per
+project across browsers. It needs a forgectl build that supports
+`dashboard-view` and optionally reads `workctl queue --json` for “Up next”.
+When the queue is unavailable, the dashboard displays forgectl's listing
+order and labels it as such.
 
 ## How it works
 
-`export` carries the structured plan. `show --json` carries the readiness
-verdict — forgectl's own judgement about what may be worked on — and
-`workctl queue --json` carries the order to work it in. The dashboard reports
-both rather than re-deriving either from the export and risking a second,
-disagreeing answer.
+The initial HTML carries only the compact Overview. It includes the active
+feature rows and groups, claim state, recent completions from the last 24
+hours, and archive counts. Criteria, full problem statements, test plans,
+handoffs, and raw CI output stay out of the live payload.
 
-Claim state is also a forgectl verdict, not client-side lease arithmetic.
-Every exported feature carries `claim_state`, `claim_reclaimable`, and the
-applicable elapsed or remaining seconds; the envelope carries `taken_at` and
-`lease_length`. Its `active` discriminator separates the records forgectl
-currently reads from the archived history the backup intentionally retains.
+- Overview renders progress, readiness, recent completions, and dependencies.
+- Features uses the live rows. Enabling Completed groups fetches the archive
+  month index and one month. Picking another month fetches its rows.
+- CI fetches the summary, distinct failures, and one page of recorded runs
+  when selected. Paging requests ten rows. The server shares the parsed CI
+  report across requests and caches it for 30 seconds.
+- Selecting a feature fetches its full specification and CI totals. An open
+  detail refreshes when its specification changes.
 
-Every `POLL_MS` (default 5s) the server re-runs both, hashes the result with the
-timestamp excluded, and pushes only when the plan actually changed.
+The server polls `forgectl dashboard-view overview`, `forgectl show --json`,
+and the workctl queue at the configured interval. It compares stable state
+before publishing SSE patches. The browser derives display-only claim
+countdowns from timestamps. Forgectl still determines when a claim expires.
+The server uses the browser's version to send a patch, a synced event, or
+the compact overview on connection. If a proxy buffers SSE, the browser polls
+conditionally and receives an empty 304 when the overview is unchanged.
 
-**The first load lands hydrated.** `GET /` returns the shell with the current
-snapshot already embedded as a JSON island, so the first paint is the real plan
-— no spinner, no empty shell, no fetch waterfall. The client renders from the
-island synchronously, then opens the stream.
-
-**The stream carries changes, not snapshots.** The full plan is ~114 KB. So
-after the first payload the server sends a `patch` —
-`meta`, `readyOrder` and `next` (a few hundred bytes between them) plus only the
-feature entries whose contents actually differ, and the `groups` array only if
-it moved. The client merges that onto what it has. Every connected client is
-brought to the current version on connect and receives every patch after, so one
-patch off the previous version is correct for all of them.
-
-The connect handshake sends the smallest thing that makes a client current. The
-page passes the island's version as `?since=`, and a reconnecting `EventSource`
-names its last one in `Last-Event-ID`; the server keeps the last 20 snapshots so
-either can usually be answered with a patch. A page that is already current gets
-a 64-byte `synced` and nothing else. A cold client with no version gets one full
-`plan` event.
-
-Measured on this plan: a hydrated reload costs **64 bytes** on the wire, and a
-single-field edit costs **1.4–6 KB** — the changed feature is sent whole, so the
-cost tracks the size of that feature's spec rather than the size of the edit.
-Against 114 KB for resending the plan, that is a 19–80× reduction. Diffing
-inside a feature would shrink it further and is not worth the complexity: the
-whole point is that a plan edit is already cheap to describe.
-
-**Re-rendering is idempotent at the DOM level.** Every write compares the new
-markup against what is already there and does nothing when they match, so a
-patch that does not touch a region leaves its live nodes alone. This matters
-because the plan moves constantly with several workers on it, and replacing
-`innerHTML` under the pointer drops `:hover` and restarts CSS transitions —
-which showed up as rows flickering on mouseover. An identical re-render now
-performs zero DOM writes; a single risk edit touches one region instead of
-seventeen.
-
-Some proxies buffer `text/event-stream` and never flush the body — Cloudflare
-quick tunnels do exactly this. If no frame arrives within ten seconds the client
-closes the stream and falls back to polling `/api/plan` on the same interval,
-and the status pill says `polling` rather than `live` so the transport in use is
-never a guess. Served directly, SSE works and the fallback never fires.
+Use `forgectl export` when backing up or moving the full plan.
 
 ## Recently done
 
@@ -151,7 +59,7 @@ window. The window auto-selects the tightest one with anything in it, so a quiet
 stretch widens the view instead of showing an empty box; clicking one pins it.
 Labels refresh every second, so "3 min ago" stays true between patches.
 
-Completion comes directly from `forgectl export`: `completed_at` is the instant
+Completion comes directly from `forgectl dashboard-view overview`: `completed_at` is the instant
 work finished, `completion_outcome` says whether it merged or was closed as
 wontfix, and `completion_source` distinguishes an established value from a
 resolver fallback marked `guessed`. An unthawed archive slot reports an
@@ -162,7 +70,7 @@ labelled as such, and month-resolution values are never rendered as precise
 relative times.
 
 The dashboard does not inspect either git repository for completion dates.
-forgectl's resolver owns that derivation and the export is the client contract.
+forgectl's resolver owns that derivation and the dashboard reads the resolver's result.
 
 ## The state code
 
@@ -237,14 +145,11 @@ colour would make the code ambiguous.
 ## CI
 
 forgectl records one CI result per feature branch — verdict, head sha, and the
-raw command output — and keeps **no run history**: `flow_executions` and
-`remediation_attempts` are empty in the export. So this section is a snapshot of
+raw command output — and keeps **no run history**. So this section is a snapshot of
 the last recorded run per branch, not a timeline, and it says so on the page
 rather than implying a history it does not have.
 
-Parsing happens on the server. The stored logs are ~70 KB in total and the
-browser only needs totals and distinct problems, so none of the raw output
-crosses the wire.
+The server parses stored logs on demand and sends totals and distinct problems.
 
 **Deduplicated failures.** One row per distinct problem, not one per
 occurrence. The same compile error on six branches is one row listing six
@@ -300,7 +205,10 @@ human (failed, or stale), no colour for a branch never run.
 |---|---|
 | `/` | the dashboard |
 | `/events` | SSE stream. Accepts `?since=<version>`, honours `Last-Event-ID`. Emits `plan` (full), `patch` (delta), `synced` (already current), `planerror`, `planok`, and `: ping` every 15s |
-| `/api/plan` | the current snapshot as JSON |
+| `/api/plan` | compact overview JSON, with conditional requests via ETag |
+| `/api/section?view=ci&page=0` | CI summary, distinct errors, and one page of recorded runs |
+| `/api/section?view=history` | available archive months, or rows for `&month=YYYY-MM` |
+| `/api/feature?id=<feature>` | one feature's full details |
 | `/healthz` | poll health and connected client count |
 
 ## Configuration

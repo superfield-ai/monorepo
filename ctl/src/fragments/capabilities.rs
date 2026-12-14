@@ -180,6 +180,7 @@ gate_family! {
         GitServe,
         PlanMergeDriver,
         Export,
+        DashboardView,
         Shell,
         SyncBranch,
         RunCi,

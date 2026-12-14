@@ -171,6 +171,7 @@ h1,h2,h3{font-family:Archivo,"IBM Plex Sans",system-ui,sans-serif; text-wrap:bal
     transparent calc(50% + .7px))}
 
 /* ---------- sections ---------- */
+.dashboard-tabs{margin:24px 0}
 section{margin-top:56px}
 .shead{display:flex; align-items:baseline; justify-content:space-between; gap:20px;
   border-bottom:1.5px solid var(--ink); padding-bottom:9px; margin-bottom:22px; flex-wrap:wrap}
@@ -384,6 +385,13 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   <div class="errbar" id="errbar"></div>
 </header>
 
+<nav class="filters dashboard-tabs" id="dashboard-tabs" aria-label="Dashboard views">
+  <button data-tab="overview" aria-pressed="true">Overview</button>
+  <button data-tab="features" aria-pressed="false">Features</button>
+  <button data-tab="ci" aria-pressed="false">CI</button>
+</nav>
+
+<div data-dashboard-panel="overview">
 <div class="stats" id="stats"></div>
 
 <div class="ledger">
@@ -396,10 +404,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <span><i class="sw" style="background:var(--s-wait-fill);border-color:var(--s-wait-line)"></i>ready for an agent</span>
     <span><i class="sw" style="background:transparent;border-color:var(--s-queue-line)"></i>queued behind the DAG</span>
     <span><i class="sw" style="background:var(--s-block);border-color:var(--s-block)"></i>needs a human — unspecced</span>
-    </div>
-    <div class="filters" id="ledger-toggles" style="margin-left:auto;">
-      <button id="show-completed-btn" aria-pressed="false">completed groups</button>
-      <button id="waterfall-btn" aria-pressed="false">waterfall view</button>
     </div>
   </div>
 </div>
@@ -445,12 +449,13 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <figcaption id="dag-caption"></figcaption>
   </figure>
 </section>
+</div>
 
-
-<section>
+<section data-dashboard-panel="ci" hidden>
   <div class="shead">
     <h2>CI</h2>
-    <span class="note" id="ci-note"></span>
+    <span class="note" id="ci-note" role="status"></span>
+    <button id="ci-retry" hidden>Retry</button>
   </div>
   <div class="banner" id="ci-stats"></div>
 
@@ -471,7 +476,7 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   </div>
 </section>
 
-<section>
+<section data-dashboard-panel="features" hidden>
   <div class="shead">
     <h2>Features</h2>
     <div class="filters" id="filters"></div>
@@ -481,6 +486,12 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     position in <code>forgectl</code>'s pick order. Click any feature for its dependencies, branch, touchpoints,
     acceptance criteria and test plan.
   </p>
+  <div class="filters" id="ledger-toggles">
+    <button id="show-completed-btn" aria-pressed="false">Completed groups</button>
+    <button id="waterfall-btn" aria-pressed="false">Waterfall view</button>
+    <label id="history-month-label" hidden>Month <select id="history-month"></select></label>
+    <span class="note" id="history-status" role="status"></span>
+  </div>
   <div id="groups"></div>
 </section>
 

@@ -10,6 +10,8 @@ mod barrier;
 pub(crate) mod batch;
 pub(crate) mod build_output;
 mod completion;
+pub use dashboard_view::DashboardView;
+mod dashboard_view;
 mod feature;
 pub(crate) mod flake_audit;
 mod migrate;

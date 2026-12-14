@@ -341,6 +341,16 @@ describe("completionFromExport", () => {
     expect(recent).toEqual(["merged", "wontfix"]);
   });
 
+  test("keeps force-closed completions distinct", () => {
+    const fact = completionFromExport({
+      completed_at: 1788048001,
+      completion_outcome: "force-wontfix",
+      completion_source: "established",
+      completion_resolution: "exact",
+    });
+    expect(fact?.outcome).toBe("force-wontfix");
+  });
+
   test("refuses a partial completion fact instead of inventing missing metadata", () => {
     expect(() => completionFromExport({ completed_at: 1788048001 })).toThrow(
       "missing a valid completion_outcome",
@@ -351,7 +361,8 @@ describe("completionFromExport", () => {
     const server = await Bun.file(new URL("./server.ts", import.meta.url)).text();
     expect(server).not.toContain("PLAN_REPO");
     expect(server).not.toContain("refreshCompletionTimes");
-    expect(server).not.toContain('Bun.spawn(["git"');
+    expect(server).not.toContain('Bun.spawn(["git", "log"');
+    expect(server).toContain('completionFromExport(f)');
   });
 });
 
