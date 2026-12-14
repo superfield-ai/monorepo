@@ -332,6 +332,8 @@ fn bind_faults() -> Vec<BindFault> {
         BindFault::Mismatch,
         BindFault::IncompleteIdentity,
         BindFault::PresentRefused(String::new()),
+        BindFault::NoAccountServer { peer_uid: 0 },
+        BindFault::NotInAccount { peer_uid: 0 },
     ];
     for f in &all {
         match f {
@@ -343,6 +345,8 @@ fn bind_faults() -> Vec<BindFault> {
             | BindFault::Mismatch
             | BindFault::IncompleteIdentity
             | BindFault::PresentRefused(_)
+            | BindFault::NoAccountServer { .. }
+            | BindFault::NotInAccount { .. }
             | BindFault::Runtime(_) => {}
         }
     }

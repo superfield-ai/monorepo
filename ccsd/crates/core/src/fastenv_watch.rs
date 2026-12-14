@@ -19,6 +19,18 @@
 //! }
 //! ```
 //!
+//! Under `accounts: separate` each workload account runs a fastenv server of
+//! its own (melt `docs/design/deploy.md`, "Separate accounts on the fastenv
+//! provider"). The operator then gives one `--fastenv FILE` per account whose
+//! workloads use `ccsd-proxy`, and each FILE adds `"account_uid": <uid>`, the
+//! kernel UID of the account whose binds that server answers. [`Watches`]
+//! routes each bind by the peer's kernel UID to the server of its account
+//! only ([`ByAccount`]): a peer no enrollment names is refused
+//! `NoAccountServer`, and an incarnation its own server does not know is
+//! refused `NotInAccount`, each naming the peer UID. Several files must each
+//! name a distinct `account_uid` and a distinct socket. One file without
+//! `account_uid` keeps the one-server model: it serves every peer.
+//!
 //! [`enroll`] checks every piece before the store opens and refuses a missing
 //! or foreign one by name:
 //!
@@ -74,8 +86,8 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::binding::{
-    ActivationReceipt, BindFault, BindingIntent, Enrollment, LifecycleSource, ReceiptSigner,
-    UseFault, Watcher,
+    ActivationReceipt, BindFault, BindingIntent, ByAccount, Enrollment, LifecycleSource,
+    ReceiptSigner, UseFault, Watcher,
 };
 use crate::fastenv_source::{FastenvSource, PresentFault};
 use crate::fastenv_token::{read_claims, ClaimsFault, TokenFile};
@@ -107,6 +119,10 @@ struct EnrollmentFile {
     audience: String,
     issuer_id: String,
     key_epoch: u64,
+    /// The workload account whose binds this server answers, under
+    /// `accounts: separate`. Absent: the one server answers every peer.
+    #[serde(default)]
+    account_uid: Option<u32>,
 }
 
 /// Where the watcher's token events go: one line each.
@@ -118,6 +134,10 @@ pub struct Enrolled {
     clock: Clock,
     token_file: TokenFile,
     log: TokenLog,
+    /// The enrollment file, for errors that name it.
+    file: PathBuf,
+    socket: PathBuf,
+    account_uid: Option<u32>,
 }
 
 /// This process's effective UID.
@@ -293,6 +313,12 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
         Some(token),
         start_token.as_ref().map(|(_, exp)| *exp),
     );
+    if f.account_uid == Some(0) {
+        return Err(bad(
+            "account_uid is root (0). A workload account is an account of its own, never root"
+                .into(),
+        ));
+    }
     let enrollment = Enrollment {
         domain: f.domain,
         audience: f.audience,
@@ -311,10 +337,143 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
         clock,
         token_file,
         log: Arc::new(|_: &str| {}),
+        file: file.to_path_buf(),
+        socket: f.socket,
+        account_uid: f.account_uid,
     })
 }
 
+/// Checks a set of enrollments as one watcher, before anything starts. One
+/// file without `account_uid` is the one-server model. Otherwise every file
+/// names an `account_uid`, and no two share it or their socket.
+pub fn check_set(enrolled: &[Enrolled]) -> Result<(), String> {
+    if enrolled.len() < 2 {
+        return Ok(());
+    }
+    for (i, e) in enrolled.iter().enumerate() {
+        let shown = e.file.display().to_string();
+        let Some(uid) = e.account_uid else {
+            return Err(format!(
+                "--fastenv {shown:?}: account_uid is required when --fastenv is given more than once: \
+                 each file enrolls the fastenv server of one workload account (accounts: separate)"
+            ));
+        };
+        for o in &enrolled[..i] {
+            let other = o.file.display().to_string();
+            if o.account_uid == Some(uid) {
+                return Err(format!(
+                    "--fastenv {shown:?}: account_uid {uid} is also the account_uid of --fastenv {other:?}. \
+                     Each workload account runs one fastenv server"
+                ));
+            }
+            if o.socket == e.socket {
+                return Err(format!(
+                    "--fastenv {shown:?}: socket {} is also the socket of --fastenv {other:?}. \
+                     Each workload account runs a fastenv server of its own",
+                    e.socket.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Starts every enrollment of a set [`check_set`] passed: one renewal thread
+/// and one token thread per server. One file without `account_uid` is
+/// [`Watches::One`]; otherwise [`Watches::Accounts`], keyed by `account_uid`.
+pub fn start_all(
+    enrolled: Vec<Enrolled>,
+    rt: Arc<Runtime>,
+    period: Duration,
+) -> std::io::Result<Watches> {
+    check_set(&enrolled).map_err(std::io::Error::other)?;
+    let one = enrolled.len() == 1 && enrolled[0].account_uid.is_none();
+    let mut by_account = std::collections::BTreeMap::new();
+    for e in enrolled {
+        let uid = e.account_uid;
+        let w = e.start(Arc::clone(&rt), period)?;
+        if one {
+            return Ok(Watches::One(w));
+        }
+        by_account.insert(uid.expect("check_set: every file names account_uid"), w);
+    }
+    Ok(Watches::Accounts(ByAccount::new(by_account)))
+}
+
+/// The daemon's watcher: one fastenv server for every peer, or one per
+/// workload account, routed by the peer's kernel UID (module header).
+pub enum Watches {
+    One(FastenvWatch),
+    Accounts(ByAccount<FastenvWatch>),
+}
+
+impl Watches {
+    fn route<R>(
+        &self,
+        intent: &BindingIntent,
+        bind: impl FnOnce(&FastenvWatch) -> Result<R, BindFault>,
+    ) -> Result<R, BindFault> {
+        match self {
+            Self::One(w) => bind(w),
+            Self::Accounts(by) => by.bind(intent.uid, bind),
+        }
+    }
+
+    /// [`FastenvWatch::bind`] through the server of the peer's account.
+    pub fn bind(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+    ) -> Result<ActivationReceipt, BindFault> {
+        self.route(intent, |w| w.bind(rt, intent))
+    }
+
+    /// [`FastenvWatch::bind_with_env`] through the server of the peer's
+    /// account, which is also the server the release is presented to.
+    pub fn bind_with_env(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+        env: &[(String, String)],
+    ) -> Result<ActivationReceipt, BindFault> {
+        self.route(intent, |w| w.bind_with_env(rt, intent, env))
+    }
+
+    /// [`FastenvWatch::bind_with_verifier`] through the server of the peer's
+    /// account, which is also the server the verifier is presented to.
+    pub fn bind_with_verifier(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+        variable: &str,
+        path: &str,
+    ) -> Result<ActivationReceipt, BindFault> {
+        self.route(intent, |w| w.bind_with_verifier(rt, intent, variable, path))
+    }
+
+    /// How many fastenv servers the watcher is enrolled with.
+    pub fn servers(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Accounts(by) => by.iter().count(),
+        }
+    }
+
+    /// [`FastenvWatch::stop_renewal`] on every server.
+    pub fn stop_renewal(&self) {
+        match self {
+            Self::One(w) => w.stop_renewal(),
+            Self::Accounts(by) => by.iter().for_each(|(_, w)| w.stop_renewal()),
+        }
+    }
+}
+
 impl Enrolled {
+    /// The workload account this server answers for, if the file names one.
+    pub fn account_uid(&self) -> Option<u32> {
+        self.account_uid
+    }
+
     /// The watcher the enrollment built.
     pub fn watcher(&self) -> &Watcher<FastenvSource> {
         &self.watcher

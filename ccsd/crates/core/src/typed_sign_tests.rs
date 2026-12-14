@@ -445,7 +445,7 @@ fn refusal_codes_are_distinct_and_clear_of_the_other_families() {
     ];
     let codes: BTreeSet<u16> = all.iter().map(|f| f.code()).collect();
     assert_eq!(codes.len(), all.len());
-    assert!(*codes.first().unwrap() > code_map::WATCHER_BASE + 7);
+    assert!(*codes.first().unwrap() > code_map::WATCHER_BASE + 9);
 }
 
 // ---- secp256k1 keys (ADR 0020) ----

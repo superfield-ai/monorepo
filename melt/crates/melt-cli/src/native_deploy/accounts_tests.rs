@@ -242,18 +242,39 @@ fn fastenv_accounts_without_accounts_separate_is_refused() {
     );
 }
 
+/// `credentials: ccsd-proxy` under `accounts: separate` (feature `melt-separate-accounts-ccsd-proxy-credentials`):
+/// CCSD's watcher is enrolled with each account's fastenv server, so a ccsd-proxy workload in each account parses,
+/// and `melt deploy plan` refuses nothing about its credentials. Its only refusals are the account sockets this test
+/// does not serve.
 #[test]
-fn ccsd_proxy_credentials_under_accounts_separate_are_refused() {
+fn ccsd_proxy_credentials_in_each_account_pass_the_parse_and_the_plan() {
     let dir = Dir::new("ccsd-proxy");
-    let text = accounts_text(&dir.0).replace(
-        "    account: 5102\n",
-        "    account: 5102\n    credentials: {mode: ccsd-proxy}\n",
+    let text = accounts_text(&dir.0)
+        .replace(
+            "    account: 5101\n",
+            "    account: 5101\n    credentials: {mode: ccsd-proxy}\n",
+        )
+        .replace(
+            "    account: 5102\n",
+            "    account: 5102\n    credentials: {mode: ccsd-proxy}\n",
+        );
+    let spec = Spec::parse(&text).expect("ccsd-proxy under accounts: separate parses");
+    for (w, uid) in spec.services.iter().zip([5101, 5102]) {
+        assert_eq!(w.native.credentials.as_deref(), Some("ccsd-proxy"));
+        assert_eq!(w.account, Some(uid));
+    }
+    let file = dir.0.join("spec.yaml");
+    fs::write(&file, &text).unwrap();
+    let (_, out) = crate::deploy::cli(&["plan".to_string(), file.display().to_string()]).unwrap();
+    assert!(!out.contains("credentials"), "{out}");
+    let refusals: Vec<&str> = out.lines().filter(|l| l.contains("refused")).collect();
+    assert!(
+        refusals
+            .iter()
+            .all(|l| l.contains("fastenv.accounts[") && l.contains(".socket")),
+        "{out}"
     );
-    assert_refused(
-        &dir,
-        &text,
-        "services.api.credentials: ccsd-proxy is refused under accounts: separate",
-    );
+    assert!(!dir.root().exists(), "{out}");
 }
 
 /// A token is bound to the process enrolled for it, and each account's client is a process of its own, so melt
@@ -391,6 +412,7 @@ fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
     for gone in [
         "so a spec with `accounts: separate` and that provider is refused at the mapping, as any `user` is",
         "Separate accounts run on melt's own launcher.",
+        "A watcher across several servers is a follow-up.",
     ] {
         assert!(!doc.contains(gone), "deploy.md still says: {gone}");
     }
@@ -398,6 +420,8 @@ fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
         "### Separate accounts on the fastenv provider",
         "one fastenv server per workload account",
         "`<root>/native/accounts/<uid>/`",
+        "CCSD credentials under separate accounts.",
+        "one `--fastenv FILE` per such account, and each FILE names `account_uid`",
     ] {
         assert!(doc.contains(kept), "deploy.md lacks: {kept}");
     }

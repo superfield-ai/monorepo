@@ -1746,11 +1746,6 @@ fn check_fastenv_accounts(
         .chain(services.iter().map(|w| ("services", w)));
     for (section, w) in workloads {
         let at = format!("{section}.{}", w.name);
-        if separate && w.native.credentials.as_deref() == Some("ccsd-proxy") {
-            return Err(format!(
-                "{at}.credentials: ccsd-proxy is refused under accounts: separate. CCSD's fastenv watcher is enrolled with one fastenv server, and under accounts: separate each workload account runs a server of its own"
-            ));
-        }
         let Some(uid) = w.account else {
             continue;
         };

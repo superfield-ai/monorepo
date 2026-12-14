@@ -56,7 +56,7 @@ pub const FORMAT_MELT_RELEASE_MANIFEST: u8 = 2;
 
 /// First refusal code of this family, in the `RuntimeRefused` number space.
 /// The range runs to `TYPED_SIGN_CODE_BASE + 15`, above the watcher codes
-/// (100 to 107).
+/// (100 to 109).
 pub const TYPED_SIGN_CODE_BASE: u16 = 110;
 
 /// Most bytes of one transaction payload. A release manifest's limit is
