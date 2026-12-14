@@ -9,6 +9,11 @@
 //! one process: the debug-only seam `MELT_TEST_ACCOUNTS_AS_SELF` makes each account's client become this test's own
 //! UID and GID through the same `as_account` step a real account takes. That real accounts get their own UID is the
 //! hand run, `tests/native_separate_accounts_hand_run.rs`.
+//!
+//! Each fixture server enforces the binding of a real fastenv token: only the process enrolled for a token may
+//! present it. melt runs each account's client under `fastenv run-enrolled`. Here a stand-in script on `PATH` plays
+//! it: it writes a token bound to the pid it execs the client in. A token file written before the client started is
+//! refused, as the real server refused it on the first real run (`token-audience-mismatch`, 13 December 2026).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -23,6 +28,28 @@ use melt_runtime::native_job_fixture::{serve_checked, FixtureProvider, LineCheck
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const BOUNDS: &str = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+
+/// A stand-in for `fastenv run-enrolled`, found first on `PATH`: it records how it was called and as which UID in
+/// `<wire_config>.calls`, writes a token bound to the pid it then execs in to `--out`, prints the one line the real
+/// command prints, and execs the client. The real command is fastenv's own (`crates/fastenv/tests/enroll_controller.rs`).
+const RUN_ENROLLED: &str = r#"#!/bin/sh
+[ "$1" = run-enrolled ] || { echo "fastenv stand-in: $1 is not run-enrolled" >&2; exit 64; }
+shift
+while [ "$1" != "--" ]; do
+  case "$1" in
+    --wire-config) wc="$2"; shift 2 ;;
+    --principal) pr="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    --renew) shift ;;
+    *) echo "fastenv stand-in: unknown $1" >&2; exit 64 ;;
+  esac
+done
+shift
+echo "$(id -u) $pr $out" >> "$wc.calls"
+printf 'pid-%s\n' "$$" > "$out"
+echo "token_id stand-in expires_ms 0"
+exec "$@"
+"#;
 
 /// One account's server: the fixture, and the peer of every connection made to it, as `SO_PEERCRED` gives it.
 struct Server {
@@ -40,11 +67,24 @@ impl Server {
         let requests: Arc<Mutex<u32>> = Arc::default();
         let (p, r) = (peers.clone(), requests.clone());
         serve_checked(socket, Arc::new(provider.clone()), move |conn| {
+            let (_, pid) = peer(conn);
             p.lock().unwrap().push(peer(conn));
             let r = r.clone();
-            let check: LineCheck = Box::new(move |_line| {
+            // The binding of a real fastenv token: only the process enrolled for it may present it. The stand-in
+            // `fastenv run-enrolled` writes `pid-<the pid it execs in>`, so a token enrolled for any other process,
+            // such as a token file written before the client started, is refused as the real gate refuses it.
+            let check: LineCheck = Box::new(move |line| {
                 *r.lock().unwrap() += 1;
-                None
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                if v.get("hello").is_some() {
+                    return None;
+                }
+                let token = v["token"].as_str().unwrap_or_default();
+                (token != format!("pid-{pid}")).then(|| {
+                    serde_json::json!({"ok": false, "error": {
+                        "kind": "refused", "message": "token-audience-mismatch"}})
+                    .to_string()
+                })
             });
             check
         })
@@ -113,8 +153,13 @@ impl Accounts {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for t in ["a", "b", "c"] {
+            // A token enrolled for no process of this run: the client must be enrolled itself.
             fs::write(dir.join(format!("{t}.token")), "job-token\n").unwrap();
         }
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("fastenv"), RUN_ENROLLED).unwrap();
+        fs::set_permissions(bin.join("fastenv"), fs::Permissions::from_mode(0o755)).unwrap();
         Accounts {
             db: Server::start(&dir.join("a/fastenv.sock")),
             seed: Server::start(&dir.join("b/fastenv.sock")),
@@ -134,7 +179,7 @@ impl Accounts {
     fn spec(&self) -> PathBuf {
         let d = self.dir.display();
         let text = format!(
-            "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: db}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: seed}}\n    - {{uid: 5103, socket: {d}/c/fastenv.sock, token_file: {d}/c.token, deployment: api}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n{BOUNDS}    after: [db]\n    account: 5102\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n    account: 5103\n"
+            "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: db, wire_config: {d}/a/op.json, principal: melt-deploy}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: seed, wire_config: {d}/b/op.json, principal: melt-deploy}}\n    - {{uid: 5103, socket: {d}/c/fastenv.sock, token_file: {d}/c.token, deployment: api, wire_config: {d}/c/op.json, principal: melt-deploy}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n{BOUNDS}    after: [db]\n    account: 5102\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n    account: 5103\n"
         );
         let file = self.dir.join("spec.yaml");
         fs::write(&file, text).unwrap();
@@ -147,6 +192,8 @@ impl Accounts {
         cmd.arg("deploy");
         cmd.args(sub);
         cmd.arg(self.spec());
+        let path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{path}", self.dir.join("bin").display()));
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -241,6 +288,21 @@ fn each_account_client_sends_only_its_own_workloads_to_only_its_own_server() {
         !a.root().join("native/db.json").exists(),
         "a record was written at the one-account path"
     );
+    // Each account's client was enrolled through its own account's operator file, as the account, with its token
+    // written to its own token file, and the enrollment line is not part of the report.
+    for t in ["a", "b", "c"] {
+        let calls = fs::read_to_string(a.dir.join(format!("{t}/op.json.calls"))).unwrap();
+        let want = format!(
+            "{} melt-deploy {}",
+            me(),
+            a.dir.join(format!("{t}.token")).display()
+        );
+        assert!(
+            !calls.is_empty() && calls.lines().all(|l| l == want),
+            "{t}: {calls}"
+        );
+    }
+    assert!(!out.contains("token_id"), "{out}");
 
     // The same release again: every account keeps its workload, so the job does not run.
     let before: Vec<usize> = a

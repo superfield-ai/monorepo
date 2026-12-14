@@ -658,8 +658,14 @@ pub struct FastenvAccount {
     /// The account's group. A bare `uid` is its own group, as `melt deploy` reads a numeric user.
     pub gid: u32,
     /// The account's server: its socket, its deployment and its token source. The section's `registry` and
-    /// import caps are copied into it.
+    /// import caps are copied into it. Its token source is always `token_file`: the file `fastenv run-enrolled`
+    /// writes for the account's client.
     pub conn: FastenvConn,
+    /// `wire_config`: the account's fastenv operator file, the one its `fastenv serve --wire-config` reads.
+    /// `fastenv run-enrolled` reads it to reach that server's operator socket.
+    pub wire_config: PathBuf,
+    /// `principal`: the controller principal of that operator file the account's client is enrolled as.
+    pub principal: String,
 }
 
 impl FastenvConn {
@@ -1657,7 +1663,32 @@ fn parse_fastenv_section(v: &Value) -> Result<(Option<FastenvConn>, Vec<FastenvA
         };
         let uid = id(&mut ef, "uid")?.ok_or_else(|| format!("{what}.uid is required"))?;
         let gid = id(&mut ef, "gid")?.unwrap_or(uid);
+        // A token is bound to the one process enrolled for it (fastenv `service-seam.md`, "The native deploy
+        // token, as implemented"), and each account's client is a process of its own. So `melt deploy` enrolls
+        // each client through `fastenv run-enrolled`, as the account, and the token is the file it writes. A CCSD
+        // token would be stored by a workload account, which is no CCSD administrator.
+        if ef.get("token_ccsd").is_some() || ef.get("ccsd_socket").is_some() {
+            return Err(format!(
+                "{what}.token_ccsd: under fastenv.accounts each account's client is enrolled by melt deploy through fastenv run-enrolled, which writes its token to token_file. A token is bound to the process enrolled for it, so name token_file"
+            ));
+        }
         let conn = server(&mut ef, &what)?;
+        let wire_config = PathBuf::from(ef.string("wire_config")?.ok_or_else(|| {
+            format!(
+                "{what}.wire_config is required: the account's fastenv operator file, which fastenv run-enrolled reads to enroll the account's client"
+            )
+        })?);
+        if !wire_config.is_absolute() {
+            return Err(format!("{what}.wire_config must be an absolute path"));
+        }
+        let principal = ef.string("principal")?.ok_or_else(|| {
+            format!(
+                "{what}.principal is required: the controller principal of the account's operator file that its client is enrolled as"
+            )
+        })?;
+        if principal.is_empty() {
+            return Err(format!("{what}.principal must not be empty"));
+        }
         ef.done()?;
         if uid == 0 || gid == 0 {
             return Err(format!(
@@ -1680,7 +1711,13 @@ fn parse_fastenv_section(v: &Value) -> Result<(Option<FastenvConn>, Vec<FastenvA
                 return clash("uid", uid.to_string());
             }
         }
-        out.push(FastenvAccount { uid, gid, conn });
+        out.push(FastenvAccount {
+            uid,
+            gid,
+            conn,
+            wire_config,
+            principal,
+        });
     }
     Ok((None, out))
 }

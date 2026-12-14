@@ -56,7 +56,7 @@ fn deploy_cli(dir: &Path, text: &str) -> (i32, String) {
 fn accounts_text(dir: &Path) -> String {
     let d = dir.display();
     format!(
-        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: web}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: api}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/web]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/api]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5102\n"
+        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: web, wire_config: {d}/a/op.json, principal: melt-deploy}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: api, wire_config: {d}/b/op.json, principal: melt-deploy}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/web]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/api]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5102\n"
     )
 }
 
@@ -256,6 +256,43 @@ fn ccsd_proxy_credentials_under_accounts_separate_are_refused() {
     );
 }
 
+/// A token is bound to the process enrolled for it, and each account's client is a process of its own, so melt
+/// deploy enrolls each client through `fastenv run-enrolled` with the entry's operator file and principal. An entry
+/// without them, or with a CCSD token a workload account could not store, is refused by name with nothing changed.
+#[test]
+fn an_account_entry_without_its_enrollment_or_with_a_ccsd_token_is_refused() {
+    let dir = Dir::new("enroll");
+    let d = dir.0.display();
+    let entry_b = format!(", wire_config: {d}/b/op.json, principal: melt-deploy");
+    let cases = [
+        (
+            accounts_text(&dir.0).replace(&format!(", wire_config: {d}/b/op.json"), ""),
+            "fastenv.accounts[1].wire_config is required".to_string(),
+        ),
+        (
+            accounts_text(&dir.0).replace(
+                &format!("wire_config: {d}/b/op.json"),
+                "wire_config: b/op.json",
+            ),
+            "fastenv.accounts[1].wire_config must be an absolute path".to_string(),
+        ),
+        (
+            accounts_text(&dir.0).replace(&entry_b, &format!(", wire_config: {d}/b/op.json")),
+            "fastenv.accounts[1].principal is required".to_string(),
+        ),
+        (
+            accounts_text(&dir.0).replace(
+                &format!("token_file: {d}/b.token"),
+                &format!("token_ccsd: /melt/fastenv/api, ccsd_socket: {d}/ccsd.sock"),
+            ),
+            "fastenv.accounts[1].token_ccsd: under fastenv.accounts each account's client is enrolled by melt deploy through fastenv run-enrolled".to_string(),
+        ),
+    ];
+    for (text, line) in cases {
+        assert_refused(&dir, &text, &line);
+    }
+}
+
 // ---- the parse ------------------------------------------------------------------------------------------------
 
 #[test]
@@ -269,6 +306,10 @@ fn fastenv_accounts_parse_into_one_server_per_account_and_one_spec_per_account()
         .map(|a| (a.uid, a.gid, a.conn.deployment.as_str()))
         .collect();
     assert_eq!(uids, [(5101, 5101, "web"), (5102, 5102, "api")]);
+    // Each account's client is enrolled through the account's own operator file, as its principal.
+    let a = &spec.fastenv_accounts[0];
+    assert_eq!(a.wire_config, dir.0.join("a/op.json"));
+    assert_eq!(a.principal, "melt-deploy");
     // `user` stays the image's user; `account` is the host UID.
     assert_eq!(spec.services[0].account, Some(5101));
     let web = spec.for_account(5101).unwrap();
