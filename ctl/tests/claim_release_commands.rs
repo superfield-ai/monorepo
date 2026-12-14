@@ -54,6 +54,7 @@ fn forgectl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> 
     if let Some(agent) = agent {
         cmd.env("FORGECTL_AGENT", agent);
     }
+    support::lib_helpers::allow_force_close(&mut cmd, args);
     cmd.output().expect("the forgectl binary must be runnable")
 }
 
@@ -89,6 +90,39 @@ fn store_with_two_loose_features(name: &str) -> (PathBuf, PathBuf) {
 /// The node-local sidecar the operator was hand-editing before this command
 /// existed. Claims are derived state and never reach a plan file, so this is
 /// the only place a claim can be read back off disk.
+/// Leave `holder`'s claim on `id` in the derived sidecar, as a build before
+/// `release_claim` on close left one behind on finished work. `force-close`
+/// releases the claim it closes (`forgectl-force-close-unattested`), so a test
+/// about such a leftover claim plants it after the close.
+fn plant_dead_claim(store: &Path, id: &str, holder: &str) {
+    let path = store
+        .with_file_name(format!(
+            "{}.git",
+            store.file_name().unwrap().to_string_lossy()
+        ))
+        .join("forgectl/derived.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
+    let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let features = state
+        .as_object_mut()
+        .unwrap()
+        .entry("features")
+        .or_insert_with(|| serde_json::json!({}));
+    let entry = features
+        .as_object_mut()
+        .unwrap()
+        .entry(id)
+        .or_insert_with(|| serde_json::json!({}));
+    let entry = entry.as_object_mut().unwrap();
+    entry.insert("claimed_by".to_string(), serde_json::json!(holder));
+    entry.insert("claimed_at".to_string(), serde_json::json!(now));
+    std::fs::write(&path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+}
+
 fn derived_json(store: &Path) -> String {
     let path = store
         .with_file_name(format!(
@@ -453,7 +487,7 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
         &repo,
         &store,
         Some("agent-1"),
-        &["set-status", "aa", "wontfix"],
+        &["force-close", "aa", "--wontfix", "--reason", "test"],
     );
     assert!(done.status.success(), "{}", stdout(&done));
 
@@ -507,7 +541,12 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
 fn claim_names_the_status_it_read_not_the_archive_stubs_placeholder() {
     let (root, store) = store_with_two_loose_features("claim-archived-status");
 
-    let done = forgectl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
+    let done = forgectl_as(
+        &root,
+        &store,
+        None,
+        &["force-close", "aa", "--wontfix", "--reason", "test"],
+    );
     assert!(done.status.success(), "{}", stdout(&done));
     assert!(
         stdout(&forgectl_as(&root, &store, None, &["show-feature", "aa"])).contains("Completed:"),
@@ -535,8 +574,14 @@ fn release_claim_does_not_promise_finished_work_is_selectable() {
 
     let claimed = forgectl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
     assert!(claimed.status.success(), "{}", stdout(&claimed));
-    let done = forgectl_as(&root, &store, None, &["set-status", "bb", "wontfix"]);
+    let done = forgectl_as(
+        &root,
+        &store,
+        None,
+        &["force-close", "bb", "--wontfix", "--reason", "test"],
+    );
     assert!(done.status.success(), "{}", stdout(&done));
+    plant_dead_claim(&store, "bb", "agent-1");
 
     let out = forgectl_as(&root, &store, Some("agent-1"), &["release-claim", "bb"]);
     assert!(out.status.success(), "{}", stdout(&out));
@@ -573,8 +618,14 @@ fn release_claim_refuses_a_damaged_archived_record_instead_of_panicking() {
 
     let claimed = forgectl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
     assert!(claimed.status.success(), "{}", stdout(&claimed));
-    let done = forgectl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
+    let done = forgectl_as(
+        &root,
+        &store,
+        None,
+        &["force-close", "aa", "--wontfix", "--reason", "test"],
+    );
     assert!(done.status.success(), "{}", stdout(&done));
+    plant_dead_claim(&store, "aa", "agent-1");
 
     // The claim survives archiving in the sidecar, which is what puts this
     // command past its early "nothing to release" exit and onto the write

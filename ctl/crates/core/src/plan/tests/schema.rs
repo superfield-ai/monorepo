@@ -118,6 +118,7 @@
             ci_output: Some("test result: ok. 149 passed".to_string()),
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
+            force_closes: Vec::new(),
         }
     }
 
@@ -1458,6 +1459,38 @@
         );
     }
 
+    /// `forgectl-force-close-unattested`: a feature file that carries a
+    /// force-close is written at version 8 as a marker a 0.23.0 build refuses,
+    /// so no older build loads it and saves it again without the fact. This
+    /// build reads it back as current, the fact included.
+    #[test]
+    fn a_force_closed_feature_file_is_written_as_the_version_8_marker() {
+        let read = |text: &str| match read_feature_file(text).unwrap() {
+            FileRead::Current(file) => file,
+            other => panic!("this build reads it as current, not {other:?}"),
+        };
+        let mut feature = read(OLDER_FEATURE).into_feature("other").unwrap();
+        feature.force_closes.push(crate::types::ForceClose {
+            kind: crate::types::ForceCloseKind::Wontfix,
+            by: "owner".to_string(),
+            at: 1_765_000_000,
+            reason: "plan cleanup".to_string(),
+            commit: None,
+            reopened_at: None,
+        });
+        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
+        let text = crate::plan::yaml::emit(&file).unwrap();
+        let first = text.lines().next().unwrap();
+        assert_eq!(first, format!("format_version: '{FORCE_CLOSE_FORMAT_MARKER}'"));
+        assert!(first.len() <= 80, "the older diagnostic cuts it: {first}");
+        let refusal = forgectl_0_23_0::read(&text).expect_err(&text);
+        assert!(refusal.contains("force-closed, not damaged"), "{refusal}");
+        let back = read(&text);
+        assert_eq!(back.format_version, FORCE_CLOSE_FORMAT_VERSION);
+        assert_eq!(back.force_closes, feature.force_closes);
+        assert_eq!(back.into_feature("other").unwrap().force_closes, feature.force_closes);
+    }
+
     /// A later build's marker reads as a newer file. Any other text in the
     /// version key is damage, as it was.
     #[test]
@@ -1465,11 +1498,11 @@
         let with = |version: &str| {
             OLDER_FEATURE.replacen("format_version: 6", &format!("format_version: {version}"), 1)
         };
-        let later = with("'8 upgrade forgectl for something later'");
+        let later = with("'9 upgrade forgectl for something later'");
         assert!(matches!(
             read_feature_file(&later),
             Ok(FileRead::Newer {
-                format_version: 8,
+                format_version: 9,
                 ..
             })
         ));

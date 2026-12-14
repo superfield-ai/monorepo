@@ -21,6 +21,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use crate::support;
+
 /// The exit codes this file asserts on, from `forge_core::exit`. Spelled out
 /// rather than imported because these tests drive the binary as an external
 /// program and read only what a shell would read.
@@ -57,6 +59,7 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
         .arg(store)
         .args(args)
         .env_remove("FORGECTL_AGENT");
+    support::lib_helpers::allow_force_close(&mut cmd, args);
     cmd.output().expect("the forgectl binary must be runnable")
 }
 
@@ -364,8 +367,11 @@ fn an_unknown_id_is_refused_by_name_and_writes_nothing() {
 fn an_archived_feature_can_be_removed() {
     let (root, store) = store_with_three_features("archived");
 
-    let dropped = forgectl(&store, &["set-status", "aa", "wontfix"]);
-    assert!(dropped.status.success(), "set-status: {}", out(&dropped));
+    let dropped = forgectl(
+        &store,
+        &["force-close", "aa", "--wontfix", "--reason", "test"],
+    );
+    assert!(dropped.status.success(), "force-close: {}", out(&dropped));
 
     let archived: Vec<String> = yaml_paths(&store)
         .into_iter()
@@ -427,8 +433,11 @@ fn a_dependent_that_is_already_archived_still_blocks_the_removal() {
     let (root, store) = store_with_three_features("archived-dependent");
     let wired = replan(&store, &["add-dependency", "bb", "--depends-on", "aa"]);
     assert!(wired.status.success(), "add-dependency: {}", out(&wired));
-    let dropped = forgectl(&store, &["set-status", "bb", "wontfix"]);
-    assert!(dropped.status.success(), "set-status: {}", out(&dropped));
+    let dropped = forgectl(
+        &store,
+        &["force-close", "bb", "--wontfix", "--reason", "test"],
+    );
+    assert!(dropped.status.success(), "force-close: {}", out(&dropped));
     assert!(
         yaml_paths(&store)
             .iter()
@@ -479,8 +488,8 @@ fn archived_group_holding(store: &Path, group: &str, id: &str) -> String {
         "group-add-feature: {}",
         out(&placed)
     );
-    let dropped = forgectl(store, &["set-status", id, "wontfix"]);
-    assert!(dropped.status.success(), "set-status: {}", out(&dropped));
+    let dropped = forgectl(store, &["force-close", id, "--wontfix", "--reason", "test"]);
+    assert!(dropped.status.success(), "force-close: {}", out(&dropped));
 
     let group_file = format!("/groups/{}.yaml", group);
     let archived: Vec<String> = yaml_paths(store)
@@ -631,38 +640,49 @@ fn an_unreadable_archived_group_refuses_the_removal_rather_than_skipping_it() {
 ///
 /// `set-status` is the command somebody reaches for when they want a record
 /// gone, so its refusal is the one place a wrong choice is caught in the act.
-/// Two-phase: a non-`wontfix` status is refused *and* points at
-/// `remove-feature`, and `wontfix` itself still goes through — a `set-status`
-/// that refused everything would satisfy the first half alone.
+/// Since 12 December 2026 it refuses every value, `wontfix` included, and
+/// names both `force-close` and `remove-feature`
+/// (`forgectl-force-close-unattested`); the close itself still goes through
+/// `force-close`.
 #[test]
 fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
     let (root, store) = store_with_three_features("set-status-pointer");
     let before = ledger(&store);
 
-    let refused = forgectl(&store, &["set-status", "aa", "specced"]);
-    assert_eq!(
-        code(&refused),
-        EXIT_REFUSED,
-        "a derived status is not hand-settable: {}",
-        out(&refused)
-    );
-    assert!(
-        out(&refused).contains("remove-feature aa"),
-        "the refusal must name the delete verb, with the id filled in: {}",
-        out(&refused)
-    );
-    assert!(
-        out(&refused).contains("wontfix is a verdict, not a delete"),
-        "and must say why the two are not interchangeable: {}",
-        out(&refused)
-    );
-    assert_eq!(ledger(&store), before, "a refusal writes nothing");
+    for status in ["specced", "wontfix"] {
+        let refused = forgectl(&store, &["set-status", "aa", status]);
+        assert_eq!(
+            code(&refused),
+            EXIT_REFUSED,
+            "set-status {status} is refused: {}",
+            out(&refused)
+        );
+        assert!(
+            out(&refused).contains("remove-feature aa"),
+            "the refusal must name the delete verb, with the id filled in: {}",
+            out(&refused)
+        );
+        assert!(
+            out(&refused).contains("force-close aa --wontfix --reason"),
+            "and the close verb: {}",
+            out(&refused)
+        );
+        assert!(
+            out(&refused).contains("a close is a verdict, not a delete"),
+            "and must say why the two are not interchangeable: {}",
+            out(&refused)
+        );
+        assert_eq!(ledger(&store), before, "a refusal writes nothing");
+    }
 
-    let accepted = forgectl(&store, &["set-status", "aa", "wontfix"]);
+    let accepted = forgectl(
+        &store,
+        &["force-close", "aa", "--wontfix", "--reason", "test"],
+    );
     assert_eq!(
         code(&accepted),
         0,
-        "wontfix is still the status this command takes: {}",
+        "force-close --wontfix is the verb that closes: {}",
         out(&accepted)
     );
 

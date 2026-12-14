@@ -27,21 +27,15 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "fgt1.nest-token";
 const GIB: u64 = 1 << 30;
-static NEXT: AtomicU32 = AtomicU32::new(0);
 const BARRIER: &str = "while [ ! -e \"$NEST_BARRIER\" ]; do sleep 0.05; done; exec \"$@\"";
 
 fn unique(tag: &str) -> String {
-    format!(
-        "{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    )
+    crate::test_exec::unique(tag)
 }
 
 // ---- /proc, the independent view --------------------------------------------
@@ -103,6 +97,17 @@ fn sleeping_leaves(server: &str, scope: &str) -> usize {
                     .is_ok_and(|c| c.trim() == "sleep")
         })
         .count()
+}
+
+/// Wait until [`level`]'s command really runs in `scope`: both of its `sleep 300` leaves, the main one and the
+/// detached one, are alive. A wait on the marker in a command line is not enough: the scope's barrier shell carries
+/// the whole command in its arguments, and so does every `sleep 0.05` it forks until that fork execs, so the marker
+/// shows up twice before the command has started. The barrier runs one `sleep` at a time, so two live leaves mean
+/// the barrier is done and the command forked both.
+fn wait_both_leaves(server: &str, scope: &str) {
+    wait_for(&format!("both sleep leaves of {scope}"), || {
+        sleeping_leaves(server, scope) >= 2
+    });
 }
 
 fn kill9(pid: i32) {
@@ -786,18 +791,11 @@ fn native_admit_accepts_nested_containers_only_when_the_adapter_and_features_are
 }
 
 fn fake_launcher(dir: &Path, features: &str) -> PathBuf {
-    // One file per feature list, written once. A fork in another test thread can briefly hold the write
-    // descriptor, so the first run retries while the kernel says the text file is busy.
+    // One file per feature list, written once, by a child process so no fork in another test thread can
+    // hold it open for writing (`crate::test_exec`).
     let p = dir.join(format!("fastenv-ns-{}", features.replace(' ', "_")));
     if !p.exists() {
-        std::fs::write(&p, format!("#!/bin/sh\necho {features}\n")).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    }
-    for _ in 0..200 {
-        match Command::new(&p).arg("features").output() {
-            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
-            _ => break,
-        }
+        crate::test_exec::write_executable(&p, &format!("#!/bin/sh\necho {features}\n"));
     }
     p
 }
@@ -1014,11 +1012,10 @@ fn a_three_level_hostile_launch_runs_real_processes_and_is_ended_with_its_whole_
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", job_policy(4), None);
     let lv = launch_three(&mut ctl, &marker);
-    wait_for("detached children of all three levels", || {
-        [marker.clone(), format!("{marker}2"), format!("{marker}3")]
-            .iter()
-            .all(|m| process_inventory(&format!("{m}-detached")).len() >= 2)
-    });
+    let server = s.dir.to_string_lossy().to_string();
+    for scope in [&lv.l1, &lv.l2, &lv.l3] {
+        wait_both_leaves(&server, scope);
+    }
     // The kernel view: l1's inventory holds its own process and every descendant's, l3's holds only its own.
     // Wait until the process tree stops changing, so three reads describe one moment.
     let read = || {
@@ -1199,9 +1196,7 @@ fn defeat_run_acknowledging_an_empty_immediate_scope_is_rejected_by_the_subtree_
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", job_policy(4), None);
     let lv = launch_three(&mut ctl, &marker);
-    wait_for("the detached child of the third level", || {
-        process_inventory(&format!("{marker}3-detached")).len() >= 2
-    });
+    wait_both_leaves(&s.dir.to_string_lossy(), &lv.l3);
     s.state.lock().unwrap().stop_leaves_descendants = true;
     // Honest: the stop reaches only the immediate process. The inventory lists the rest, so cleanup is not done.
     let honest = ctl.close(&lv.l3);

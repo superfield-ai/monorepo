@@ -57,7 +57,8 @@ use crate::model::{ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureSt
 use crate::plan::yaml;
 use crate::plan::{git, Dormancy, StoreState};
 use crate::types::{
-    ChecklistGroup, ChecklistItem, CompletionRule, ExternalDependency, Feature, Group, GroupChild,
+    ChecklistGroup, ChecklistItem, CompletionRule, ExternalDependency, Feature, ForceClose, Group,
+    GroupChild,
 };
 
 fn is_false(value: &bool) -> bool {
@@ -108,6 +109,19 @@ pub const PENDING_MERGE_FORMAT_VERSION: u32 = 7;
 pub const PENDING_MERGE_FORMAT_MARKER: &str =
     "7 upgrade forgectl past 0.23.0: open criteria, not damaged";
 
+/// The version of a feature file that carries `force_closes`
+/// (`forgectl-force-close-unattested`), whether or not it also carries
+/// `pending_merge`. A build that reads only up to version 7 must not load such
+/// a file and save it again without the key: that would turn an unattested
+/// close into what reads as a plain merge or wontfix.
+pub const FORCE_CLOSE_FORMAT_VERSION: u32 = 8;
+
+/// What a version 8 feature file writes as its `format_version`. A build up to
+/// 0.23.0 takes the text for a damaged file and refuses the load by the file's
+/// name, as it does for [`PENDING_MERGE_FORMAT_MARKER`].
+pub const FORCE_CLOSE_FORMAT_MARKER: &str =
+    "8 upgrade forgectl past 0.23.0: force-closed, not damaged";
+
 /// What every textual `format_version` carries after its number.
 const FORMAT_MARKER_PHRASE: &str = " upgrade forgectl ";
 
@@ -119,6 +133,8 @@ mod format_version {
     pub(super) fn serialize<S: Serializer>(version: &u32, out: S) -> Result<S::Ok, S::Error> {
         if *version == super::PENDING_MERGE_FORMAT_VERSION {
             out.serialize_str(super::PENDING_MERGE_FORMAT_MARKER)
+        } else if *version == super::FORCE_CLOSE_FORMAT_VERSION {
+            out.serialize_str(super::FORCE_CLOSE_FORMAT_MARKER)
         } else {
             out.serialize_u32(*version)
         }
@@ -153,11 +169,13 @@ mod format_version {
     }
 }
 
-/// The version a feature file is written at.
-pub(super) fn feature_format_version(pending_merge: Option<&str>) -> u32 {
-    match pending_merge {
-        Some(_) => PENDING_MERGE_FORMAT_VERSION,
-        None => PLAN_FORMAT_VERSION,
+/// The version a feature file is written at: the lowest that reads every key
+/// it carries.
+pub(super) fn feature_format_version(pending_merge: Option<&str>, force_closed: bool) -> u32 {
+    match (pending_merge, force_closed) {
+        (_, true) => FORCE_CLOSE_FORMAT_VERSION,
+        (Some(_), false) => PENDING_MERGE_FORMAT_VERSION,
+        (None, false) => PLAN_FORMAT_VERSION,
     }
 }
 
@@ -234,7 +252,8 @@ impl PlanFile {
 /// orphan every `dependencies` entry pointing at the old one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureFileV1 {
-    /// Written as [`PENDING_MERGE_FORMAT_MARKER`] at version 7.
+    /// Written as [`PENDING_MERGE_FORMAT_MARKER`] at version 7 and as
+    /// [`FORCE_CLOSE_FORMAT_MARKER`] at version 8.
     #[serde(with = "format_version")]
     pub format_version: u32,
     pub id: String,
@@ -295,6 +314,10 @@ pub struct FeatureFileV1 {
     /// Absent otherwise. See [`PENDING_MERGE_FORMAT_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_merge: Option<String>,
+    /// Every `force-close` of this feature, oldest first. Absent when there
+    /// was none. See [`FORCE_CLOSE_FORMAT_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_closes: Vec<ForceClose>,
     /// Unix seconds, and the source of the `<YYYY>/<MM>` in the path, so the
     /// two can never disagree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,6 +417,8 @@ impl FeatureFileV0 {
             completion_guessed: self.completion_guessed,
             // No file older than version 7 holds one.
             pending_merge: None,
+            // No file older than version 8 holds one.
+            force_closes: Vec::new(),
         }
     }
 }
@@ -437,8 +462,12 @@ impl FeatureFileV1 {
             })?),
         };
         Ok(FeatureFileV1 {
-            format_version: feature_format_version(feature.pending_merge.as_deref()),
+            format_version: feature_format_version(
+                feature.pending_merge.as_deref(),
+                !feature.force_closes.is_empty(),
+            ),
             pending_merge: feature.pending_merge.clone(),
+            force_closes: feature.force_closes.clone(),
             id: feature.id.clone(),
             problem: feature.problem.clone(),
             branch_name: feature.branch_name.clone(),
@@ -569,6 +598,7 @@ impl FeatureFileV1 {
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
+            force_closes: self.force_closes,
         })
     }
 
@@ -1369,7 +1399,7 @@ pub fn read_plan_file(text: &str) -> Result<FileRead<PlanFile>, String> {
 }
 
 pub fn read_feature_file(text: &str) -> Result<FileRead<FeatureFileV1>, String> {
-    read_versioned_up_to::<FeatureFileV1, FeatureFileV0>(text, PENDING_MERGE_FORMAT_VERSION)
+    read_versioned_up_to::<FeatureFileV1, FeatureFileV0>(text, FORCE_CLOSE_FORMAT_VERSION)
 }
 
 pub fn read_group_file(text: &str) -> Result<FileRead<GroupFileV1>, String> {
