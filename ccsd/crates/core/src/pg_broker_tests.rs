@@ -2273,6 +2273,52 @@ fn grant_then_lose_power(defeat_durable_ack: bool) -> bool {
     })
 }
 
+/// A broker that asks for a connection whose kernel UID is not the session
+/// owner's is refused `Unauthorized`. Core audits that refusal under the
+/// refused workload's UID, on the owner's session, so an operator sees who
+/// tried. ADR 0013 step 3. Decided from canon, 14 December 2026, feature
+/// melt-fastenv-separate-accounts. The defeat run is to audit it under the
+/// broker's UID in `authorize_db_connection`: this test then fails.
+#[test]
+fn a_connection_of_another_uid_is_refused_and_audited_under_that_uid() {
+    let e = env();
+    let (rt, session) = granting(&e, false);
+    let other = me() + 1;
+    let before = e.audit().len();
+    let got = rt.authorize_db_connection(
+        BROKER,
+        session,
+        DbConnect {
+            path: PATH,
+            destination: "127.0.0.1:6549",
+            database: DATABASE,
+            role: ROLE,
+            scopes: set(&["connect"]),
+            client_uid: other,
+            connection_id: [78; 16],
+        },
+        Liveness {
+            incarnation_id: [101; 16],
+            observed_at: e.now(),
+        },
+    );
+    assert_eq!(got.err(), Some(crate::runtime::Refusal::Unauthorized));
+    let seen: Vec<(u32, [u8; 16], u16)> = e.audit()[before..]
+        .iter()
+        .filter(|a| a.action == AuditAction::DbConnect as u8)
+        .map(|a| (a.principal_uid, a.session_id, a.outcome))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![(
+            other,
+            session,
+            crate::runtime::refusal_code(&crate::runtime::Refusal::Unauthorized)
+        )],
+        "the refusal is audited under the refused workload's UID on the owner's session"
+    );
+}
+
 /// Crash consistency: a grant core answered is in the journal after a crash
 /// that loses every byte not fsynced, so group commit never answers before
 /// the record is durable.

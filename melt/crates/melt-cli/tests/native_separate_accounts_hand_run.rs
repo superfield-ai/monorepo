@@ -795,14 +795,13 @@ fn a_job_logs_in_through_its_own_broker_and_another_accounts_job_is_refused() {
         "CCSD audited no refused connection for job B's attempt: {}",
         broker.keep.log()
     );
-    // Core audits the refusal under the UID of the process that asked it, BROKER, on WA's session. The record holds
-    // no field for the workload's UID: job B's UID reaches core only as the connection's client UID, which core
-    // compared with the session's owner, WA, and refused.
+    // Core audits the workload-UID refusal under the refused workload's UID, WB's, on WA's session: ccsd ADR 0013
+    // step 3, decided from canon, 14 December 2026, feature melt-fastenv-separate-accounts.
     let new = &after[before.len()..];
     assert!(
         new.iter()
-            .any(|(uid, s, _)| *s == broker.session && *uid == a.broker),
-        "no refusal on WA's session under BROKER's UID: {new:?}"
+            .any(|(uid, s, _)| *s == broker.session && *uid == a.wb),
+        "no refusal on WA's session under WB's UID: {new:?}"
     );
 }
 
