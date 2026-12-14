@@ -9,6 +9,19 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.1.1
+
+- Commit: `9e8da9ed2ecd07e6e1283941f17d8c3b45ed0b6d` (chore(melt): melt crates get their own version line, 0.1.1), on the trunk. The melt crate version there is 0.1.1.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October and 13 December 2026). It is the melt pin of the carbonext 0.2.0 release.
+- Changes since `melt/v0.1.0`:
+  - Version: melt crates carry their own literal `version` line, 0.1.1, in place of the shared workspace version, and `melt new` writes `version = "0.1.1"` on every melt dependency line. ctl's release bump leaves `melt/` out (`docs/design/new.md`, "How the melt version moves").
+  - Release tags: melt release tags are semver, `melt/vX.Y.Z`, equal to the melt crate version at the tagged commit. The date tags stay as legacy history, and `changelog_tags` checks every tag against its section.
+  - Outside egress: `melt_http::OutsideEgress` sends each declared outside `host:port` through the workload's relay agent on its loopback listen port. `ClientBuilder::outside_egress` sets it, and a client with no map reads `MELT_OUTSIDE_EGRESS`, so oauth, melt-etl's fetcher and `InferenceClient` take it with no config change. An undeclared host is refused as `ClientError::EgressNotDeclared` before DNS. `melt deploy` refuses a key outside the workload's own `egress` list, and `melt deploy plan` prints each mapping.
+  - Separate accounts on fastenv: `accounts: separate` with `provider: fastenv` runs one `fastenv serve` per workload account, and each native job and service names `account: <uid>`. `melt deploy`, `plan`, `status`, `stop` and `scheduler` start each account's native client as that account.
+  - Snapshots: one snapshot label covers every database `snapshot: databases:` names. A restore checks every dump first and builds every database before it swaps any in.
+  - Backups: a backup worker runs one backup at a time, so a window fired during a backup waits for it instead of failing on the snapshot tool's job.
+  - CCSD on a deploy host: the scaffold's deploy guide ships and verifies CCSD's audit, so core's journal compacts on a melt-deployed host. No software seal is left: `melt dev` and the test fixtures start `ccsd` with a local `ccsd-seal-service`.
+
 ## melt/v0.1.0
 
 - Commit: `a234bfc60de3588b7caff486f3f94583b0959935` (merge: melt-host-guide-uses-remote-operator-seal in batch 2026-12-12e), on the trunk. The melt crate version there is 0.1.0.

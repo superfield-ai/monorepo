@@ -1,7 +1,7 @@
 [package]
 name = "melt-pg"
 description = "Blocking Postgres layer over the bought postgres-protocol codec. Parameterized queries only. Pools per role, TLS from a caller-supplied authority."
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -1,7 +1,7 @@
 [package]
 name = "native-reference"
 description = "Example: the native reference app. An api (HTTP and the Melt queue API over mutual-TLS QUIC, Postgres through a CCSD broker) and a scheduler-started worker, deployed by melt deploy on the fastenv provider."
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 publish = false

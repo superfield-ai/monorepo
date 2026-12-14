@@ -22,6 +22,7 @@ mod blocking;
 mod body;
 mod client;
 mod cookie;
+mod egress;
 mod middleware;
 mod multipart;
 mod proxy;
@@ -52,6 +53,7 @@ pub use client::{
 #[cfg(feature = "auth")]
 pub use cookie::{clear_session_cookie, set_session_cookie};
 pub use cookie::{parse_cookies, SetCookie};
+pub use egress::{EgressError, OutsideEgress, OUTSIDE_EGRESS_VAR};
 #[cfg(feature = "auth")]
 pub use middleware::{
     bearer_auth, rate_limit, rate_limit_paths, session_auth, session_auth_with, session_logout,
