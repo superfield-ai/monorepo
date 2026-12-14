@@ -981,6 +981,9 @@ pub enum Commands {
         /// A run stops at the first failure without it.
         #[arg(long)]
         no_fail_fast: bool,
+        /// ID names a batch (`batch-compose`): run CI on its tip through flowd.
+        #[arg(long)]
+        batch: bool,
     },
     /// Full sync: branch + CI
     SyncAll {

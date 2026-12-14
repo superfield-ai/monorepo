@@ -60,6 +60,12 @@ pub struct MergeArgs<'a> {
     /// run immediately before the push (`conditional-candidate-push`).
     pub receipt_check: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     pub now: Option<u64>,
+    /// `head_sha` is the commit to land, already composed on
+    /// `expected_trunk_sha` (a batch tip or a queued feature's speculative
+    /// commit). Trunk moves to it as it is: no merge commit is made, so the
+    /// commit pushed is the commit that was tested
+    /// (`forgectl-batch-ci-through-flowd`).
+    pub land_commit: bool,
 }
 
 impl<'a> MergeArgs<'a> {
@@ -93,6 +99,7 @@ impl<'a> MergeArgs<'a> {
             policy_check: None,
             receipt_check: None,
             now: None,
+            land_commit: false,
         }
     }
 }
@@ -357,51 +364,62 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
     // Always start clean: a leftover temp branch from a previous, failed
     // attempt at this same feature must not carry stale state forward.
     let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
-    if let Err(e) = git(
-        &repo_dir,
-        &["checkout", "-B", &merge_branch, args.expected_trunk_sha],
-        None,
-    ) {
-        return MergeOutcome::Error(format!(
-            "could not start the merge at {}: {e} (the private clone may not have this \
+    let new_trunk_sha = if args.land_commit {
+        // The tested commit itself becomes trunk. The ancestry rule below
+        // still requires it to contain the expected trunk.
+        match git(&repo_dir, &["rev-parse", &incoming_ref], None) {
+            Ok(sha) => sha,
+            Err(e) => {
+                return MergeOutcome::Error(format!("could not resolve the tested commit: {e}"))
+            }
+        }
+    } else {
+        if let Err(e) = git(
+            &repo_dir,
+            &["checkout", "-B", &merge_branch, args.expected_trunk_sha],
+            None,
+        ) {
+            return MergeOutcome::Error(format!(
+                "could not start the merge at {}: {e} (the private clone may not have this \
              commit yet — try `forgectl sync-all {}` and retry)",
-            args.expected_trunk_sha, args.feature_id
-        ));
-    }
+                args.expected_trunk_sha, args.feature_id
+            ));
+        }
 
-    let (author_name, author_email) = split_identity(&args.push.git_identity);
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(&repo_dir)
-        .args([
-            "merge",
-            "--no-ff",
-            "-m",
-            &format!("merge: {}", args.feature_id),
-            &incoming_ref,
-        ])
-        .env("GIT_AUTHOR_NAME", &author_name)
-        .env("GIT_AUTHOR_EMAIL", &author_email)
-        .env("GIT_COMMITTER_NAME", &author_name)
-        .env("GIT_COMMITTER_EMAIL", &author_email);
-    let merge_output = cmd.output();
-    let merge_ok = matches!(&merge_output, Ok(o) if o.status.success());
-    if !merge_ok {
-        let msg = match merge_output {
-            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-            Err(e) => e.to_string(),
-        };
-        let _ = git(&repo_dir, &["merge", "--abort"], None);
-        return MergeOutcome::Refused(format!(
+        let (author_name, author_email) = split_identity(&args.push.git_identity);
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&repo_dir)
+            .args([
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("merge: {}", args.feature_id),
+                &incoming_ref,
+            ])
+            .env("GIT_AUTHOR_NAME", &author_name)
+            .env("GIT_AUTHOR_EMAIL", &author_email)
+            .env("GIT_COMMITTER_NAME", &author_name)
+            .env("GIT_COMMITTER_EMAIL", &author_email);
+        let merge_output = cmd.output();
+        let merge_ok = matches!(&merge_output, Ok(o) if o.status.success());
+        if !merge_ok {
+            let msg = match merge_output {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            let _ = git(&repo_dir, &["merge", "--abort"], None);
+            return MergeOutcome::Refused(format!(
             "{}: branch '{}' (sha {}) does not merge cleanly onto {} in flowd's own clone: {}. Run \
              `forgectl sync-all {}` and re-check.",
             args.feature_id, args.branch, args.head_sha, args.expected_trunk_sha, msg, args.feature_id
         ));
-    }
+        }
 
-    let new_trunk_sha = match git(&repo_dir, &["rev-parse", "HEAD"], None) {
-        Ok(sha) => sha,
-        Err(e) => return MergeOutcome::Error(format!("could not read the merge commit: {e}")),
+        match git(&repo_dir, &["rev-parse", "HEAD"], None) {
+            Ok(sha) => sha,
+            Err(e) => return MergeOutcome::Error(format!("could not read the merge commit: {e}")),
+        }
     };
 
     let rule = args
