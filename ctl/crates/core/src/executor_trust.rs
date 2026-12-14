@@ -638,6 +638,17 @@ pub fn feature_job_evidence_refusals(
     }
 }
 
+/// [`merge_blockers`] for a commit that is no feature's branch tip, such as a
+/// batch tip (`forgectl-batch-ci-through-flowd`): the receipts a run on `sha`
+/// recorded, checked as [`feature_blockers`] checks a branch. Nothing when the
+/// project has no store.
+pub fn sha_blockers(config: &crate::config::Config, sha: &str) -> Vec<&'static str> {
+    match sha_target(config, sha.to_string()) {
+        Some((store, key, steps)) => merge_blockers(&store, &key, &steps),
+        None => Vec::new(),
+    }
+}
+
 fn feature_target(
     config: &crate::config::Config,
     feature: Option<&crate::types::Feature>,
@@ -646,10 +657,20 @@ fn feature_target(
     crate::plan::results::ResultKey,
     Vec<String>,
 )> {
-    let (Some(f), Some(store)) = (feature, config.store_path.as_ref()) else {
-        return None;
-    };
+    let f = feature?;
     let sha = f.branch_sha.clone().filter(|_| !f.status.is_done())?;
+    sha_target(config, sha)
+}
+
+fn sha_target(
+    config: &crate::config::Config,
+    sha: String,
+) -> Option<(
+    std::path::PathBuf,
+    crate::plan::results::ResultKey,
+    Vec<String>,
+)> {
+    let store = config.store_path.as_ref()?;
     let key = crate::plan::results::ResultKey {
         sha,
         workflow: crate::plan::results::WORKFLOW_NAME.to_string(),

@@ -341,10 +341,11 @@ fn show_plan_json_carries_the_completion_fact_for_done_records_it_reports() {
     );
     assert!(added.status.success(), "{}", stderr(&added));
 
-    let out = session(
+    let out = session_with_flowd_grant(
         &repo,
         &store,
-        "set-status done wontfix\nshow-plan --json\nexit\n",
+        &["force-close"],
+        "force-close done --wontfix --reason test\nshow-plan --json\nexit\n",
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let said = stdout(&out);
@@ -360,7 +361,7 @@ fn show_plan_json_carries_the_completion_fact_for_done_records_it_reports() {
         "show-plan drifted from the stored completion time:\n{said}"
     );
     for expected in [
-        "\"completion_outcome\": \"wontfix\"",
+        "\"completion_outcome\": \"force-wontfix\"",
         "\"completion_source\": \"established\"",
         "\"completion_resolution\": \"exact\"",
     ] {
@@ -794,7 +795,7 @@ fn every_command_the_shell_lists_returns_to_the_prompt() {
 /// placeholder, and the `[opts]` marker dropped — it stands for the arguments
 /// the command can do without.
 ///
-/// `auto-loop` is the one command that needs more than that. Its default is
+/// `auto-loop` and `force-close` are the commands that need more than that. Its default is
 /// `--max 0`, which means "until something stops you" and is verbatim what
 /// `forge-supervisor` spawns; typed bare into the sweep it would sleep and
 /// tick for as long as the test harness let it. Bounding it is not an
@@ -814,6 +815,12 @@ fn typed_line(listed: &str) -> String {
     let line = words.join(" ");
     if line == "auto-loop" {
         return format!("{} --max 1", line);
+    }
+    // `force-close` needs exactly one of `--merged` and `--wontfix`, a
+    // required group the help cannot show as a slot. Naming one is what lets
+    // the line reach its arm rather than die in argument parsing.
+    if line.starts_with("force-close ") {
+        return format!("{} --wontfix", line);
     }
     line
 }

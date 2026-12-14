@@ -68,7 +68,9 @@ pub struct BatchMember {
     pub merge_commit: String,
 }
 
-/// One `gate-packages` line recorded for a batch tip by `batch-record`.
+/// The verdict recorded for a batch tip: one `gate-packages` line from
+/// `batch-record`, or the result of a flowd run from `run-ci --batch`
+/// (`forgectl-batch-ci-through-flowd`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BatchEvidence {
     /// `pass`, `fail`, `void` or `refused`.
@@ -78,10 +80,16 @@ pub struct BatchEvidence {
     pub packages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_run: Vec<String>,
-    /// Always `hand-run` for now: no flowd run stands behind the line.
+    /// `hand-run` for a `batch-record` line, `flowd` for a `run-ci --batch` run.
     pub source: String,
     pub recorded_at: u64,
+    /// The run log id of a `flowd` run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
+
+/// [`BatchEvidence::source`] of a `run-ci --batch` run.
+pub const FLOWD_SOURCE: &str = "flowd";
 
 /// A composed batch: the tested tip, the trunk it expects, and its members.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -111,6 +119,17 @@ impl BatchRecord {
         self.evidence.as_ref().is_some_and(|e| {
             e.verdict == "pass" && e.sha == self.tip_commit && e.tree == self.tip_tree
         })
+    }
+
+    /// [`Self::is_green`] for a project with or without an executor trust
+    /// policy. Under a policy only a flowd run counts, never a hand-run line.
+    pub fn is_green_under(&self, trust_policy: bool) -> bool {
+        self.is_green()
+            && (!trust_policy
+                || self
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|e| e.source == FLOWD_SOURCE))
     }
 
     /// `green`, `red` (a recorded non-pass line) or `untested`.

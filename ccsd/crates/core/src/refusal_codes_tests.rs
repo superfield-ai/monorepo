@@ -14,7 +14,7 @@ use crate::policy::{Denial, PolicyError};
 use crate::runtime::code_map;
 use crate::runtime::{
     AppJwtFault, FenceFault, MonitorFault, OverlapShortfall, ProviderFault, ProxyFault, Refusal,
-    RotationFault, ScheduleFault, State,
+    RotationFault, ScheduleFault, State, SyncFault,
 };
 use crate::vault::VaultFault;
 
@@ -272,6 +272,7 @@ fn every_refusal() -> Vec<Refusal> {
     v.extend(approval_faults().into_iter().map(Refusal::Approval));
     v.extend(schedule_faults().into_iter().map(Refusal::Schedule));
     v.extend(fence_faults().into_iter().map(Refusal::Fence));
+    v.extend(SyncFault::ALL.into_iter().map(Refusal::Sync));
     // Exhaustive: a new variant is a compile error here until it is listed.
     for r in &v {
         match r {
@@ -306,6 +307,7 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::OverlapShort(_)
             | Refusal::Approval(_)
             | Refusal::Fence(_)
+            | Refusal::Sync(_)
             | Refusal::DevelopmentOnly
             | Refusal::AuditDeadline
             | Refusal::Receipt(_)
@@ -455,7 +457,7 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 35] = [
+    let pins: [(Refusal, u16); 38] = [
         (
             Refusal::SigningKey(crate::signing_keys::SigningKeyFault::NoSuchKey),
             126,
@@ -497,6 +499,9 @@ fn the_published_codes_are_pinned() {
         (Refusal::StoreFormatUnsupported, 28),
         (Refusal::Schedule(ScheduleFault::UnsupportedAdapter), 140),
         (Refusal::Schedule(ScheduleFault::NoSuchSecret), 144),
+        (Refusal::Sync(SyncFault::OfferExpired), 150),
+        (Refusal::Sync(SyncFault::NoActiveStatic), 168),
+        (Refusal::Sync(SyncFault::FramesMismatch), 169),
     ];
     for (r, c) in pins {
         assert_eq!(r.code(), c, "{r:?}");
@@ -526,4 +531,22 @@ fn the_signing_audit_codes_127_and_128_are_pinned_and_unused_by_any_refusal() {
         let c = Refusal::SigningKey(f).code();
         assert!(c != 127 && c != 128);
     }
+}
+
+/// Each sync refusal (ADR 0041) has its own code in 150 to 169 and its own
+/// reason text, and the text is fixed: it can name no path and no value.
+#[test]
+fn each_sync_refusal_has_its_own_code_and_reason() {
+    let mut codes = std::collections::BTreeSet::new();
+    let mut reasons = std::collections::BTreeSet::new();
+    assert_eq!(SyncFault::ALL.len(), usize::from(SyncFault::COUNT));
+    for (i, f) in SyncFault::ALL.into_iter().enumerate() {
+        assert_eq!(f as usize, i);
+        let code = Refusal::Sync(f).code();
+        assert!((150..170).contains(&code), "{f:?}");
+        assert!(codes.insert(code), "{f:?}");
+        assert!(reasons.insert(f.reason()), "{f:?}");
+        assert!(!f.reason().contains('/'), "{f:?}");
+    }
+    assert_eq!(SyncFault::OfferExpired.reason(), "sync offer expired");
 }

@@ -56,7 +56,7 @@ pub fn warn_if_stale_caps() {
 macro_rules! gate_family {
     (gate: [$($gate:ident),* $(,)?], ungated: [$($other:ident),* $(,)?] $(,)?) => {
         /// Whether flowd's policy decides `command` (`merge-feature`,
-        /// `release-tag`, and `pr merge`).
+        /// `release-tag`, `force-close`, and `pr merge`).
         #[allow(clippy::unneeded_struct_pattern)]
         pub fn is_gate_command(command: &Commands) -> bool {
             match command {
@@ -84,7 +84,9 @@ macro_rules! gate_family {
 gate_family! {
     // The gate family is the commands whose effect flowd performs itself:
     // `merge-feature` (flowd pushes trunk) and `release-tag` (flowd cuts the
-    // tag). `set-ci`, `adopt-merged`, `set-default-branch` and `import` write
+    // tag), plus `force-close`, which closes a feature with no gated merge:
+    // flowd's policy decides who may, and its audit log names the caller, the
+    // kind and the reason (`forgectl-force-close-unattested`). `set-ci`, `adopt-merged`, `set-default-branch` and `import` write
     // the plan or the config in this process and flowd only ever answered
     // `done`, so they left the family (`forgectl-gate-authority-not-caller-chosen`).
     // Even for the two that remain the gate is advisory on a developer host:
@@ -92,6 +94,7 @@ gate_family! {
     gate: [
         MergeFeature,
         ReleaseTag,
+        ForceClose,
     ],
     ungated: [
         SetCi,

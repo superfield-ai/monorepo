@@ -16,7 +16,7 @@ const TOKEN: &str = "unknown-token";
 
 #[test]
 fn an_unknown_action_value_is_refused_not_mapped_to_import() {
-    for value in [0, 8, 99, -1] {
+    for value in [0, 9, 99, -1] {
         let wire = pb::GateAction {
             r#type: value,
             data_json: "{\"features\":[]}".to_string(),

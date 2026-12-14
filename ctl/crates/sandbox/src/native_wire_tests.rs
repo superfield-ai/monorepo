@@ -11,16 +11,14 @@ use crate::native_ci::{
 };
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const TOKEN: &str = "fgt1.test-token";
-static NEXT: AtomicU32 = AtomicU32::new(0);
 
 // ---- the fixture server -----------------------------------------------------
 
@@ -74,11 +72,7 @@ impl Drop for Server {
 }
 
 fn unique(tag: &str) -> String {
-    format!(
-        "{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    )
+    crate::test_exec::unique(tag)
 }
 
 fn scratch(tag: &str) -> PathBuf {
@@ -842,8 +836,7 @@ fn a_server_without_volume_proof_refuses_a_job_with_mounts_by_field() {
 fn launcher(features: &str) -> (PathBuf, PathBuf) {
     let dir = scratch("launcher");
     let p = dir.join("fastenv-ns");
-    std::fs::write(&p, format!("#!/bin/sh\necho '{features}'\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_executable(&p, &format!("#!/bin/sh\necho '{features}'\n"));
     (dir, p)
 }
 

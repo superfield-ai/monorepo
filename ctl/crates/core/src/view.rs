@@ -93,6 +93,10 @@ pub struct FeatureRow {
     /// On a [`ReadyState::PendingCriteria`] row, the open checklist items as
     /// `<group>/<item>`. Empty otherwise.
     pub open_items: Vec<String>,
+    /// The kind of a standing force-close (`force-merged`, `force-wontfix`):
+    /// the row is closed but unattested. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattested: Option<String>,
 }
 
 /// `show`'s filters. Every set filter must hold for a row to be kept (they
@@ -283,6 +287,7 @@ pub fn all_rows(
         } else {
             Vec::new()
         },
+        unattested: f.active_force_close().map(|c| c.kind.to_string()),
     };
 
     let mut rows: Vec<FeatureRow> = Vec::new();

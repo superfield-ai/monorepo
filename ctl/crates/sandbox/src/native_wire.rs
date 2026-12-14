@@ -704,8 +704,10 @@ pub fn launcher_features(launcher: &Path) -> Result<Vec<String>, String> {
         })?;
     if !out.status.success() {
         return Err(format!(
-            "the fastenv launcher at {} failed `features`",
-            launcher.display()
+            "the fastenv launcher at {} failed `features` ({}): {}",
+            launcher.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout)

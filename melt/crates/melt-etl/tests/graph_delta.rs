@@ -3,17 +3,21 @@
 //!
 //! The fake models one drive: items with a version each, a change log, full rounds paged by `@odata.nextLink`, and
 //! delta rounds from an `@odata.deltaLink` that return the latest state of each item changed since the link. It can
-//! answer 410 Gone to a token, run a failure script, and demand one bearer token. Every request is logged.
+//! answer 410 Gone to a token, run a failure script, and demand one bearer token. Every request is logged, with its
+//! `Prefer` header. In sharing-gated mode it acts like a SharePoint library granted by list or by item: a delta request
+//! whose `Prefer` does not name both `deltashowsharingchanges` and `hierarchicalsharing` gets the drive root element
+//! alone on each page. It also answers the drive root item and an item's `/content`.
 
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::init::{default_roles_for, run, InitPlan};
-use melt_etl::graph::{item_id, GraphDeltaConfig, GraphDeltaSource};
+use melt_etl::graph::{item_id, GraphDeltaConfig, GraphDeltaSource, GRAPH_DELTA_PREFER};
 use melt_etl::reconcile::{check_run, read_payload};
 use melt_etl::runner::{advance_token, token_epoch};
 use melt_etl::store::apply;
 use melt_etl::{
-    Budget, Config, EtlError, Hooks, NoHooks, PoisonPolicy, SourceError, Status, TokenReport,
+    Budget, Config, EtlError, Hooks, ItemBody, NoHooks, PoisonPolicy, SourceError, Status,
+    TokenReport,
 };
 use melt_http::{AccessToken, StaticToken, TokenFuture, TokenProvider};
 use melt_pg::{ConnectOptions, Connection};
@@ -28,6 +32,7 @@ use std::time::Duration;
 const KEY_ID: &str = "etl-raw";
 const BEARER: &str = "tok-GRAPH-SECRET-51d";
 const DRIVE: &str = "b!drv";
+const ROOT: &str = "ROOT01";
 
 // ---------------------------------------------------------------------------------------------------------------
 // The fake Graph drive.
@@ -37,6 +42,7 @@ struct Req {
     method: String,
     target: String,
     auth: Option<String>,
+    prefer: Option<String>,
 }
 
 #[derive(Default)]
@@ -54,6 +60,8 @@ struct Drive {
     script: VecDeque<(u16, Option<&'static str>)>,
     /// The one `Authorization` value accepted. `None` accepts any.
     valid: Option<String>,
+    /// Without a `Prefer` naming both sharing preferences, each delta page holds only the drive root element.
+    sharing_gated: bool,
     reqs: Vec<Req>,
 }
 
@@ -73,6 +81,13 @@ impl Drive {
     /// A change Graph reports again with the same tags.
     fn touch(&mut self, id: &str) {
         self.log.push(id.into());
+    }
+
+    /// The drive root item, as `GET /drives/{id}/root` and a gated delta page answer it.
+    fn root_element(&self) -> String {
+        format!(
+            r#"{{"id":"{ROOT}","name":"root","root":{{}},"folder":{{}},"cTag":"c{ROOT}","eTag":"e{ROOT}"}}"#
+        )
     }
 
     fn element(&self, id: &str) -> String {
@@ -142,7 +157,8 @@ impl Graph {
     }
 }
 
-/// A page of `ids` from `offset`, with a nextLink token from `more(next offset)` or the deltaLink `end`.
+/// A page of `ids` from `offset`, with a nextLink token from `more(next offset)` or the deltaLink `end`. A `gated`
+/// page keeps the links but holds only the drive root element.
 fn page_of(
     d: &Drive,
     base: &str,
@@ -150,13 +166,17 @@ fn page_of(
     offset: usize,
     more: impl Fn(usize) -> String,
     end: String,
+    gated: bool,
 ) -> String {
-    let chunk: Vec<String> = ids
-        .iter()
-        .skip(offset)
-        .take(d.page)
-        .map(|id| d.element(id))
-        .collect();
+    let chunk: Vec<String> = if gated {
+        vec![d.root_element()]
+    } else {
+        ids.iter()
+            .skip(offset)
+            .take(d.page)
+            .map(|id| d.element(id))
+            .collect()
+    };
     let next = offset + d.page;
     let (name, token) = if next < ids.len() {
         ("@odata.nextLink", more(next))
@@ -169,10 +189,33 @@ fn page_of(
     )
 }
 
-fn respond(d: &mut Drive, base: &str, token: Option<&str>) -> (u16, Option<&'static str>, String) {
+/// Whether a `Prefer` header names both sharing preferences, the way Graph reads it.
+fn names_sharing(prefer: Option<&str>) -> bool {
+    let p = prefer.unwrap_or("").to_ascii_lowercase();
+    let names = |want: &str| p.split([',', ';']).any(|t| t.trim() == want);
+    names("deltashowsharingchanges") && names("hierarchicalsharing")
+}
+
+fn respond(
+    d: &mut Drive,
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    prefer: Option<&str>,
+) -> (u16, Option<&'static str>, String) {
     if let Some((code, ra)) = d.script.pop_front() {
         return (code, ra, r#"{"error":{"code":"throttled"}}"#.into());
     }
+    if path == format!("/v1.0/drives/{DRIVE}/root") {
+        return (200, None, d.root_element());
+    }
+    if let Some(item) = path
+        .strip_prefix(&format!("/v1.0/drives/{DRIVE}/items/"))
+        .and_then(|r| r.strip_suffix("/content"))
+    {
+        return (200, None, format!("the bytes of {item}"));
+    }
+    let gated = d.sharing_gated && !names_sharing(prefer);
     if let Some(t) = token {
         if d.gone.contains(t) {
             return (410, None, r#"{"error":{"code":"resyncRequired"}}"#.into());
@@ -202,6 +245,7 @@ fn respond(d: &mut Drive, base: &str, token: Option<&str>) -> (u16, Option<&'sta
                 off.parse().unwrap(),
                 |n| format!("F{n}.{len}"),
                 format!("L{len}"),
+                gated,
             );
             (200, None, body)
         }
@@ -218,7 +262,7 @@ fn respond(d: &mut Drive, base: &str, token: Option<&str>) -> (u16, Option<&'sta
                 .into_iter()
                 .collect();
             let end = format!("L{}", d.log.len());
-            let body = page_of(d, base, &ids, off, |n| format!("C{from}.{n}"), end);
+            let body = page_of(d, base, &ids, off, |n| format!("C{from}.{n}"), end, gated);
             (200, None, body)
         }
         _ => (400, None, "{}".into()),
@@ -241,9 +285,13 @@ fn serve(mut stream: TcpStream, st: &Mutex<Drive>) {
     let target = first.next().unwrap_or("").to_string();
     let mut host = String::new();
     let mut auth = None;
+    let mut prefer = None;
     for (k, v) in lines.filter_map(|l| l.split_once(':')) {
         if k.eq_ignore_ascii_case("authorization") {
             auth = Some(v.trim().to_string());
+        }
+        if k.eq_ignore_ascii_case("prefer") {
+            prefer = Some(v.trim().to_string());
         }
         if k.eq_ignore_ascii_case("host") {
             host = v.trim().to_string();
@@ -251,16 +299,18 @@ fn serve(mut stream: TcpStream, st: &Mutex<Drive>) {
     }
     let base = format!("http://{host}/v1.0");
     let token = target.split_once("token=").map(|(_, t)| t.to_string());
+    let path = target.split('?').next().unwrap_or("").to_string();
     let mut d = st.lock().unwrap();
     d.reqs.push(Req {
         method,
         target: target.clone(),
         auth: auth.clone(),
+        prefer: prefer.clone(),
     });
     let (status, ra, body) = if d.valid.is_some() && d.valid != auth {
         (401, None, "{}".to_string())
     } else {
-        respond(&mut d, &base, token.as_deref())
+        respond(&mut d, &base, &path, token.as_deref(), prefer.as_deref())
     };
     drop(d);
     let mut out = format!(
@@ -888,4 +938,185 @@ fn retry_a_link_to_another_origin_is_never_followed() {
         other.reqs().is_empty(),
         "the bearer token never went to the other origin"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The sharing Prefer header.
+
+/// A drive that answers like a SharePoint library granted by list or by item.
+fn gated(ids: &[&str], page: usize) -> Graph {
+    let g = Graph::new(ids, page);
+    g.with(|d| d.sharing_gated = true);
+    g
+}
+
+#[test]
+fn prefer_a_drive_granted_by_item_lists_every_item_with_the_sharing_header() {
+    let env = Env::new();
+    let g = gated(&["A", "B", "C", "D", "E"], 2);
+    let mut src = source(&g, "shared");
+    let k = key("shared");
+    let r = env.run(&mut src);
+    assert_eq!(r.run.status, Status::Completed);
+    assert!(r.round_ended, "the round ends with the deltaLink");
+    assert_eq!(
+        (r.run.batches, r.run.persisted, r.run.duplicates),
+        (3, 5, 0),
+        "every item lands exactly once"
+    );
+    let want: Vec<String> = ["A", "B", "C", "D", "E"]
+        .iter()
+        .map(|i| id(i, &format!("c{i}1")))
+        .collect();
+    assert_eq!(env.ids(&k, &epoch(0)), want, "the root is left out");
+    assert_eq!(
+        env.rows(
+            "select round_end::text from etl_token_journal where source_key = $1 order by seq desc limit 1",
+            &[&k]
+        ),
+        vec![vec![Some("true".into())]],
+        "the deltaLink is committed"
+    );
+    let reqs = g.reqs();
+    assert_eq!(reqs.len(), 3);
+    for q in &reqs {
+        assert_eq!(
+            q.prefer.as_deref(),
+            Some(GRAPH_DELTA_PREFER),
+            "{} carries the default Prefer",
+            q.target
+        );
+    }
+}
+
+#[test]
+fn prefer_none_sends_no_header_and_a_gated_drive_lists_only_the_root() {
+    let env = Env::new();
+    let g = gated(&["A", "B", "C", "D", "E"], 2);
+    let mut src = GraphDeltaSource::new(GraphDeltaConfig {
+        prefer: None,
+        ..conf(&g, "bare", Arc::new(StaticToken::new(BEARER.to_string())))
+    })
+    .unwrap();
+    let k = key("bare");
+    let r = env.run(&mut src);
+    assert!(r.round_ended, "the gated round still ends with a deltaLink");
+    assert_eq!(
+        (r.run.batches, r.run.persisted, r.run.duplicates),
+        (3, 1, 2),
+        "each page holds the root alone, so only it lands"
+    );
+    assert_eq!(
+        env.ids(&k, &epoch(0)),
+        [id(ROOT, &format!("c{ROOT}"))],
+        "only the root item lands"
+    );
+    let reqs = g.reqs();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs.iter().all(|q| q.prefer.is_none()),
+        "no request carries a Prefer header: {reqs:?}"
+    );
+}
+
+#[test]
+fn prefer_a_custom_value_rides_every_delta_request() {
+    let env = Env::new();
+    let custom = "hierarchicalsharing; deltashowsharingchanges, odata.track-changes";
+    let g = gated(&["A", "B", "C"], 2);
+    let mut src = GraphDeltaSource::new(GraphDeltaConfig {
+        prefer: Some(custom.to_string()),
+        ..conf(&g, "custom", Arc::new(StaticToken::new(BEARER.to_string())))
+    })
+    .unwrap();
+    let r = env.run(&mut src);
+    g.with(|d| d.change("A"));
+    let r2 = env.run(&mut src);
+    let reqs = g.reqs();
+    assert_eq!(
+        g.tokens(),
+        [None, Some("F2.3".into()), Some("L3".into())],
+        "the start URL, the followed nextLink and the next run's deltaLink"
+    );
+    for (q, what) in reqs.iter().zip([
+        "the start URL",
+        "the followed nextLink",
+        "the next run's deltaLink",
+    ]) {
+        assert_eq!(
+            q.prefer.as_deref(),
+            Some(custom),
+            "{what} carries the custom Prefer verbatim"
+        );
+    }
+    assert!(r.round_ended && r2.round_ended);
+    assert_eq!(
+        (r.run.persisted, r2.run.persisted),
+        (3, 1),
+        "the gated drive lists every item under the custom value"
+    );
+
+    // fetch_content sends no Prefer header.
+    g.with(|d| d.reqs.clear());
+    match src.fetch_content("A", 1024) {
+        ItemBody::Fetched(b) => assert_eq!(&b[..], b"the bytes of A"),
+        other => panic!("{other:?}"),
+    }
+    let reqs = g.reqs();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].target.ends_with("/items/A/content"));
+    assert_eq!(reqs[0].prefer, None, "fetch_content sends no Prefer");
+}
+
+#[test]
+fn prefer_root_item_id_reads_the_root_the_feed_leaves_out() {
+    let g = gated(&["A", "B"], 10);
+
+    // One 503 then a 200 recovers within one call, and the wait comes from the attempt loop.
+    g.with(|d| d.script.push_back((503, Some("9"))));
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let w = waits.clone();
+    let src = source(&g, "root").with_sleep(move |d| w.lock().unwrap().push(d));
+    assert_eq!(src.root_item_id().unwrap(), ROOT);
+    assert_eq!(
+        waits.lock().unwrap().clone(),
+        [Duration::from_millis(20)],
+        "Retry-After is capped by backoff_cap"
+    );
+    let reqs = g.reqs();
+    assert_eq!(reqs.len(), 2);
+    for q in &reqs {
+        assert_eq!(q.method, "GET");
+        assert_eq!(q.target, format!("/v1.0/drives/{DRIVE}/root"));
+        assert_eq!(q.auth.as_deref(), Some(&*format!("Bearer {BEARER}")));
+        assert_eq!(q.prefer, None, "root_item_id sends no Prefer");
+    }
+
+    // A 401 then a fresh token recovers within one call.
+    g.with(|d| {
+        d.reqs.clear();
+        d.valid = Some(format!("Bearer {BEARER}-2"));
+    });
+    let provider = Arc::new(Rotating::default());
+    let fresh = GraphDeltaSource::new(conf(&g, "root2", provider.clone())).unwrap();
+    assert_eq!(fresh.root_item_id().unwrap(), ROOT);
+    assert_eq!(provider.invalidated.load(Ordering::SeqCst), 1);
+    assert_eq!(g.reqs().len(), 2);
+
+    // A refusal fails with no URL in the error, and the retry bound fails the same way.
+    g.with(|d| d.script.push_back((404, None)));
+    let e = fresh.root_item_id().unwrap_err().to_string();
+    assert!(e.contains("404") && e.contains("root"), "{e}");
+    for _ in 0..3 {
+        g.with(|d| d.script.push_back((503, None)));
+    }
+    let e2 = fresh.root_item_id().unwrap_err().to_string();
+    assert!(e2.contains("3 times"), "{e2}");
+    for e in [&e, &e2] {
+        assert!(
+            !e.contains("/drives") && !e.contains("127.0.0.1") && !e.contains(DRIVE),
+            "the error carries the URL: {e}"
+        );
+        assert_no_link(e);
+    }
 }

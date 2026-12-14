@@ -45,6 +45,7 @@ pub mod flake_audit;
 pub mod flow_run;
 pub mod flowd_layout;
 pub mod flowd_unit;
+pub mod force_close;
 pub mod job_evidence_gate;
 mod lease_batch;
 pub mod measures;

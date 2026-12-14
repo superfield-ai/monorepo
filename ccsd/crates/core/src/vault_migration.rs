@@ -43,6 +43,10 @@ impl Vault {
     /// and not to this store. A candidate or retiring version belongs to an open
     /// rotation job. Both are refused rather than half moved.
     pub(crate) fn migratable(&self) -> Result<(), VaultFault> {
+        // A migration bundle does not carry sync provenance (ADR 0041).
+        if !self.provenance.is_empty() {
+            return Err(VaultFault::Unsupported);
+        }
         for e in &self.entries {
             if e.tier >= 2 {
                 return Err(VaultFault::UnsupportedTier);
@@ -181,6 +185,7 @@ impl Vault {
             kek_epoch: seal.epoch(),
             entries: Vec::new(),
             team,
+            provenance: Default::default(),
         };
         // The digest is over the entries as the source held them: the copied
         // ciphertext does not change, so the target computes the same value.

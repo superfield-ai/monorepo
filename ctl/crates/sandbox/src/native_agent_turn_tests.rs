@@ -476,8 +476,7 @@ fn switched() -> SandboxConfig {
 /// worktree, and prints a JSON reply. It never prints the login.
 fn write_stand_in(dir: &Path, body: &str) -> PathBuf {
     let p = dir.join("fake-vendor");
-    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 

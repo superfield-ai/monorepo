@@ -68,6 +68,7 @@ fn run(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
     if let Some(a) = agent {
         cmd.env("FORGECTL_AGENT", a);
     }
+    crate::support::lib_helpers::allow_force_close(&mut cmd, args);
     cmd.output().expect("the forgectl binary must be runnable")
 }
 
@@ -137,7 +138,11 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     add(&repo, &store, "g2", "clash", "src/lib.rs", &[]);
     add(&repo, &store, "g3", "docs", "docs/b.md", &[]);
     add(&repo, &store, "g4", "held", "web/x.ts", &[]);
-    ok(&repo, &store, &["set-status", "base", "wontfix"]);
+    ok(
+        &repo,
+        &store,
+        &["force-close", "base", "--wontfix", "--reason", "test"],
+    );
     // `workctl-dev-queue-from-forgectl-scores`: groups order nothing, so the
     // ranks write down the order the group layout used to give.
     for (id, rank) in [("lead", "-3"), ("clash", "-2"), ("docs", "-1")] {

@@ -145,19 +145,20 @@ pub(super) fn check_batch(db: &Database, name: &str) -> CommandOutcome {
     CommandOutcome::ok()
 }
 
-/// `merge-feature --batch <NAME> --no-push`: land the batch whole.
+/// The words flowd's refusal starts with when its ledger has no passing run
+/// for the sha it was sent (`forge_flowd::gate::workflow_mismatch_reason`).
+const NO_PASSING_RUN: &str = "passing run for";
+
+/// `merge-feature --batch <NAME> [--no-push]`: land the batch whole. With a
+/// push, flowd checks its ledger for the tip sha and moves the remote trunk
+/// from the expected trunk to the tip commit first
+/// (`forgectl-batch-ci-through-flowd`); then the local trunk follows.
 pub(super) fn merge_batch(
     db: &mut Database,
     name: &str,
     no_push: bool,
     now: u64,
 ) -> CommandOutcome {
-    if !no_push {
-        eprintln!(
-            "{name}: NOT ready — batch-push-not-built: a batch lands on the local trunk only; pass --no-push"
-        );
-        return CommandOutcome::refused();
-    }
     let refusals = rules::batch_refusals(db, name);
     if !refusals.is_empty() {
         for line in refusals {
@@ -167,15 +168,38 @@ pub(super) fn merge_batch(
     }
     let record = db.batch(name).cloned().expect("batch_refusals found it");
     let members = record.member_ids();
-    if let Err(failure) = send_gate(
-        db.config(),
-        "merge-feature",
-        name,
-        serde_json::json!({"no_push": true, "batch": name, "members": members}),
-    ) {
-        eprintln!("{}", failure.message());
-        return CommandOutcome::with_code(failure.exit_code());
-    }
+    let trunk = db.effective_default_branch().to_string();
+    let args = if no_push {
+        serde_json::json!({"no_push": true, "batch": name, "members": members})
+    } else {
+        let mut args = super::completion::merge_push_args(
+            db,
+            Some(&record.tip_commit),
+            &record.branch(),
+            &record.expected_trunk,
+            &trunk,
+        );
+        args["batch"] = name.into();
+        args["members"] = members.clone().into();
+        args["land_commit"] = true.into();
+        args
+    };
+    let pushed = match send_gate(db.config(), "merge-feature", name, args) {
+        Ok(output) => (!no_push).then_some(output),
+        Err(failure) => {
+            eprintln!("{}", failure.message());
+            // flowd holds no passing run for the tip: the batch is not ready,
+            // which is exit 6 like every other `NOT ready`, not a permission
+            // refusal.
+            if !no_push && failure.message().contains(NO_PASSING_RUN) {
+                eprintln!(
+                    "{name}: NOT ready — no passing flowd run for the tip; run `forgectl run-ci {name} --batch`"
+                );
+                return CommandOutcome::refused();
+            }
+            return CommandOutcome::with_code(failure.exit_code());
+        }
+    };
     let admissions: Vec<_> = members
         .iter()
         .map(|id| (id.clone(), super::flake_audit::Admission::of(db, id)))
@@ -184,10 +208,14 @@ pub(super) fn merge_batch(
         Ok(tip) => tip,
         Err(LandError::Refused(why)) => {
             eprintln!("{why}");
+            if let Some(output) = &pushed {
+                eprintln!(
+                    "{name}: flowd already answered: {output}. The local trunk did not follow; run `git fetch` and fast-forward {trunk} by hand."
+                );
+            }
             return CommandOutcome::refused();
         }
     };
-    let trunk = db.effective_default_branch().to_string();
     let landed = rules::complete_batch(db, name, &new_trunk);
     for (member, (id, branch)) in record.members.iter().zip(&landed) {
         super::completion::finish_landing(db, id, branch, Some(&member.branch_sha), &trunk);
@@ -205,5 +233,15 @@ pub(super) fn merge_batch(
         members.join(", "),
         members.len()
     );
+    if let Some(output) = pushed {
+        // flowd did not push: the landing stands on the local trunk, and
+        // `forgectl backup` retries the push (`merge-lands-without-push-credential`).
+        if output.starts_with(forge_core::bound::wire::PUSH_PENDING_MARKER) {
+            if let Err(e) = forge_git::record_pending_push(&trunk, &new_trunk, &output) {
+                eprintln!("could not record the pending push: {e}");
+            }
+        }
+        println!("{output}");
+    }
     CommandOutcome::changed()
 }

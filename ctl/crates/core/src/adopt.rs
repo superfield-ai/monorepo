@@ -33,14 +33,9 @@ pub fn evidence_line(f: &Feature) -> Option<String> {
 /// The prefix of the advisory CI line adoption leaves in `ci_output`.
 pub const ADOPTED_CI_PREFIX: &str = "adopted: external CI exit ";
 
-/// A feature's local branch, as the caller resolved it. `sha_contains_tip`
-/// is the caller's answer to `git merge-base --is-ancestor <tip> <sha>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BranchTip {
-    pub branch: String,
-    pub tip: String,
-    pub sha_contains_tip: bool,
-}
+/// The branch tip the caller resolved. It lives beside the check that
+/// `force-close --merged` shares ([`crate::force_close::check_landed`]).
+pub use crate::force_close::BranchTip;
 
 /// One adoption request: the commit to record and what the caller found about
 /// it. `replaces` names the merge commit an operator is correcting, and is
@@ -141,16 +136,13 @@ pub fn adopt_merged(
             merge_commit: f.landed_commit().unwrap_or_default().to_string(),
         });
     }
-    if !adoption.on_trunk {
-        return Err(AdoptRefusal::NotOnTrunk);
-    }
-    if let Some(b) = adoption.branch.filter(|b| !b.sha_contains_tip) {
-        return Err(AdoptRefusal::BranchNotContained {
-            branch: b.branch.clone(),
-            tip: b.tip.clone(),
-            sha: sha.to_string(),
-        });
-    }
+    use crate::force_close::{check_landed, NotLanded};
+    check_landed(sha, adoption.on_trunk, adoption.branch).map_err(|why| match why {
+        NotLanded::NotOnTrunk => AdoptRefusal::NotOnTrunk,
+        NotLanded::BranchNotContained { branch, tip, sha } => {
+            AdoptRefusal::BranchNotContained { branch, tip, sha }
+        }
+    })?;
     let f = db.features.get_mut(id).expect("checked above");
     // A complete feature stays complete when its commit is corrected. Any
     // other one is held open by an open checklist item.
