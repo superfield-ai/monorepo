@@ -559,3 +559,209 @@ fn the_adr_finding_table_names_existing_tests() {
     }
     assert!(named >= 41, "the table lost rows: {named}");
 }
+
+/// A fenced source refuses an export by name and sends nothing (ADR 0027,
+/// ADR 0041). In a unit test because a fenced daemon needs the fencing roster
+/// and seal service of `tests/ctl_restore_fencing_process.rs`; the process
+/// test `secret_sync_process::store_state_refuses_an_export_and_an_import_by_name`
+/// covers the other states.
+#[test]
+fn a_fenced_source_refuses_an_export() {
+    use crate::fencing::{FenceConfig, FenceSigner, FencingMode, LocalItem1, Roster};
+    use std::os::unix::fs::PermissionsExt;
+    let (s, src) = stocked_source();
+    let backup = s.dir.path().join("backup.vault");
+    let info = src.backup_vault(ADMIN, &backup).unwrap();
+    src.shutdown_clean().unwrap();
+    let signer = |n: u8| FenceSigner::from_seed(&[n; 32], [n; 16]).unwrap();
+    let fencing = FencingSetup {
+        config: FenceConfig::new(
+            Profile::Hardened,
+            FencingMode::Infrastructure,
+            vec![signer(11).pinned()],
+            Roster {
+                keys: (20..23).map(|n| signer(n).pinned()).collect(),
+                threshold: 2,
+            },
+            900,
+        ),
+        item1: LocalItem1 {
+            seal_peer: crate::operator_seal::SealPeer::own(),
+            seal_socket: "/nonexistent/seal.sock".into(),
+            provider_dir: "/nonexistent".into(),
+            gateway_dir: "/nonexistent".into(),
+        },
+        old_instance: [0xaa; 16],
+        new_instance: [0xbb; 16],
+    };
+    let t = store(SRC);
+    let kek = t.dir.path().join("kek");
+    std::fs::create_dir(&kek).unwrap();
+    std::fs::set_permissions(&kek, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::copy(
+        s.dir.path().join("kek/software.kek"),
+        kek.join("software.kek"),
+    )
+    .unwrap();
+    let mut cfg = t.cfg();
+    cfg.responders = BTreeSet::from([ADMIN]);
+    cfg.fencing = Some(fencing);
+    let (rt, _) = Runtime::restore(
+        cfg,
+        &backup,
+        RestoreRequest {
+            uid: ADMIN,
+            evidence: FencingEvidence::TrustedInfrastructure,
+            freshness: Freshness::Checkpoint {
+                incarnation: info.incarnation,
+                counter: info.counter,
+                manifest_hash: info.manifest_hash,
+            },
+            prior_latch: PriorLatch::Path(s.dir.path().join("denial.latch")),
+            prior_seal_instance: None,
+        },
+    )
+    .unwrap();
+    rt.confirm_reconcile(ADMIN).unwrap();
+    let d = store(DST);
+    let dst = d.rt();
+    let o = offer(&dst);
+    let fenced = Refusal::Fence(FenceFault::Fenced);
+    assert_eq!(export_as(&rt, ADMIN, &o).err(), Some(fenced.clone()));
+    // The names-and-versions read of `--check` is refused too.
+    let list = SyncExportWire {
+        offer: o.clone(),
+        prefix: PREFIX.into(),
+        revive: Vec::new(),
+        mode: ccsd_protocol::sync_wire::SYNC_EXPORT_LIST,
+        bundle: Vec::new(),
+    };
+    assert_eq!(rt.sync_export(ADMIN, &list).err(), Some(fenced));
+    assert_eq!(value(&dst, A), None);
+}
+
+/// An accepted higher source incarnation that installs nothing is still
+/// recorded: the next sync from it needs no second acceptance, and an export
+/// from the old incarnation (a fenced old writer) is refused from then on.
+#[test]
+fn an_accepted_source_incarnation_is_recorded_when_nothing_changes() {
+    let (_s, src) = stocked_source();
+    let d = store(DST);
+    let dst = d.rt();
+    sync(&src, &dst).unwrap();
+    let import = |accept: u64, incarnation: u64| {
+        let o = offer(&dst);
+        // The restored source holds the same versions: nothing to install.
+        let (h, e) = forge(&o, SRC, incarnation, &[]);
+        let key_hash = sync_key_hash(&o.public_key);
+        dst.sync_import_begin(
+            ADMIN,
+            SyncImportWire {
+                key_hash,
+                source_store_id: h.store_id,
+                source_incarnation: h.incarnation,
+                sender_public: h.sender_public.clone(),
+                owner_uid: APP,
+                adopt: false,
+                accept_source_incarnation: accept,
+                revive: Vec::new(),
+                count: e.len() as u64,
+            },
+        )?;
+        dst.sync_commit(ADMIN, &key_hash)
+    };
+    assert_eq!(
+        import(0, 2),
+        Err(Refusal::Sync(SyncFault::SourceIncarnationNotAccepted))
+    );
+    let before = counter(&dst);
+    let done = import(2, 2).unwrap();
+    assert_eq!((done.installed, done.retired), (0, 0));
+    // The acceptance is one commit, with no value changed.
+    assert_eq!(counter(&dst), before + 1);
+    assert_eq!(value(&dst, A).as_deref(), Some(VA));
+    // The next sync at incarnation 2 needs no acceptance and writes nothing.
+    assert!(import(0, 2).is_ok());
+    assert_eq!(counter(&dst), before + 1);
+    // The old incarnation is refused, with and without naming it.
+    for accept in [0, 1] {
+        assert_eq!(
+            import(accept, 1),
+            Err(Refusal::Sync(SyncFault::SourceIncarnationLower))
+        );
+    }
+    let g = dst.inner.lock().unwrap();
+    let v = g.vault.as_ref().unwrap();
+    assert!(v.provenance.values().all(|p| p.source_incarnation == 2));
+}
+
+/// The restore hold and its defeat run. A synced entry whose last sync was
+/// at another incarnation of this store is not released, and the test-only
+/// `defeat_sync_restore_hold` releases it. The stamp is moved in memory here; `secret_sync_process::a_restored_target_holds_synced_entries_until_one_sync`
+/// shows the same hold after a real `ccsd-ctl restore`.
+#[test]
+fn a_synced_entry_is_held_at_a_new_incarnation_and_the_defeat_releases_it() {
+    use crate::policy::{Constraints, DeliveryMode, Rule, RuleKind, Selectors};
+    let (_s, src) = stocked_source();
+    let d = store(DST);
+    let dst = Runtime::bootstrap(d.cfg()).unwrap();
+    let mut p = policy(vec![Rule {
+        id: "app".into(),
+        kind: RuleKind::Allow,
+        selectors: Selectors {
+            actions: BTreeSet::from([crate::policy::Action::Release]),
+            uids: BTreeSet::from([APP]),
+            paths: BTreeSet::from([A.to_string()]),
+            tiers: BTreeSet::from([0]),
+        },
+        constraints: Constraints {
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::SocketRelease])),
+            ..Default::default()
+        },
+    }]);
+    p.store_id = DST;
+    dst.apply_policy(ADMIN, &p.encode()).unwrap();
+    dst.init_vault(ADMIN).unwrap();
+    sync(&src, &dst).unwrap();
+    let released = |rt: &Runtime| rt.release_static_secret(APP, A).map(|_| ());
+    assert_eq!(released(&dst), Ok(()));
+    // As after a restore: the path's last sync was at another incarnation
+    // of this store. (The vault's own incarnation binds every sealed entry,
+    // so the test moves the provenance stamp instead.)
+    dst.inner
+        .lock()
+        .unwrap()
+        .vault
+        .as_mut()
+        .unwrap()
+        .provenance
+        .get_mut(A)
+        .unwrap()
+        .synced_incarnation += 1;
+    assert_eq!(
+        dst.release_static_secret(APP, A).err(),
+        Some(Refusal::Vault(VaultFault::NoSuchSecret))
+    );
+    // Defeat run: without the hold the value is served at the new
+    // incarnation before any sync confirmed it.
+    dst.inner.lock().unwrap().cfg.defeat_sync_restore_hold = true;
+    assert_eq!(released(&dst), Ok(()));
+}
+
+/// Whole segments and their defeat run: a plain string prefix would take
+/// `/x/stagingk` and `/x/staging-old/k` into the set.
+#[test]
+fn the_prefix_matches_whole_segments_and_a_string_prefix_would_not() {
+    for (path, inside) in [
+        ("/x/staging/k", true),
+        ("/x/staging/a/b", true),
+        ("/x/staging", false),
+        ("/x/stagingk", false),
+        ("/x/staging-old/k", false),
+    ] {
+        assert_eq!(under(PREFIX, path), inside, "{path}");
+    }
+    // Defeat: the string test this replaces.
+    assert!("/x/stagingk".starts_with(PREFIX));
+    assert!("/x/staging-old/k".starts_with(PREFIX));
+}

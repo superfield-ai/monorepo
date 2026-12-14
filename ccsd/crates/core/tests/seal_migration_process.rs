@@ -287,3 +287,241 @@ fn walk(dir: &Path, f: &mut dyn FnMut(&Path)) {
         }
     }
 }
+
+// ---- a store that imported a secret sync (ADR 0041) ------------------------
+
+/// Copies every static secret under `prefix` from `src` to `dst` through the
+/// runtime calls the daemon serves for `ccsd-ctl secret sync`: the target's
+/// offer, the source's sealed export, and the target's import and commit.
+/// Returns the committed (installed, retired).
+fn sync_stores(src: &Runtime, dst: &Runtime, admin: u32, prefix: &str, owner: u32) -> (u64, u64) {
+    use ccsd_core::runtime::{sync_key_hash, SyncExportReply};
+    use ccsd_protocol::sync_wire::{
+        SyncExportWire, SyncImportWire, SyncOfferRequestWire, SYNC_EXPORT_RUN, SYNC_OFFER_NEW,
+    };
+    let offer = dst
+        .sync_offer(
+            admin,
+            &SyncOfferRequestWire {
+                prefix: prefix.into(),
+                mode: SYNC_OFFER_NEW,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap();
+    let key_hash = sync_key_hash(&offer.public_key);
+    let reply = src
+        .sync_export(
+            admin,
+            &SyncExportWire {
+                offer,
+                prefix: prefix.into(),
+                revive: Vec::new(),
+                mode: SYNC_EXPORT_RUN,
+                bundle: Vec::new(),
+            },
+        )
+        .unwrap();
+    let SyncExportReply::Exported(exported, entries) = reply else {
+        panic!("no export");
+    };
+    dst.sync_import_begin(
+        admin,
+        SyncImportWire {
+            key_hash,
+            source_store_id: exported.store_id,
+            source_incarnation: exported.incarnation,
+            sender_public: exported.sender_public,
+            owner_uid: owner,
+            adopt: false,
+            accept_source_incarnation: 0,
+            revive: Vec::new(),
+            count: entries.len() as u64,
+        },
+    )
+    .unwrap();
+    for e in entries {
+        dst.sync_import_entry(admin, &key_hash, e).unwrap();
+    }
+    let c = dst.sync_commit(admin, &key_hash).unwrap();
+    (c.installed, c.retired)
+}
+
+/// What `ccsd-ctl secret sync --check` prints for `prefix`, from the same
+/// two reads it makes and its own state function.
+fn sync_check(src: &Runtime, dst: &Runtime, admin: u32, prefix: &str) -> Vec<(String, String)> {
+    use ccsd_core::runtime::SyncExportReply;
+    use ccsd_protocol::sync_wire::{
+        SyncExportWire, SyncOfferRequestWire, SyncOfferWire, SYNC_EXPORT_LIST, SYNC_OFFER_CHECK,
+        SYNC_SOURCE_ACTIVE,
+    };
+    let empty = SyncOfferWire {
+        store_id: [0; 16],
+        incarnation: 0,
+        public_key: Vec::new(),
+        expires_at: 0,
+        rows: Vec::new(),
+    };
+    let SyncExportReply::List(list) = src
+        .sync_export(
+            admin,
+            &SyncExportWire {
+                offer: empty,
+                prefix: prefix.into(),
+                revive: Vec::new(),
+                mode: SYNC_EXPORT_LIST,
+                bundle: Vec::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("no list");
+    };
+    let rows = dst
+        .sync_offer(
+            admin,
+            &SyncOfferRequestWire {
+                prefix: prefix.into(),
+                mode: SYNC_OFFER_CHECK,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap()
+        .rows;
+    list.rows
+        .iter()
+        .map(|s| {
+            let t = rows.iter().find(|r| r.path == s.path);
+            let state = ccsd_core::secret_sync_client::check_state(
+                &list.store_id,
+                list.incarnation,
+                Some((s.version, s.state == SYNC_SOURCE_ACTIVE)),
+                t,
+            );
+            (s.path.clone(), state.to_string())
+        })
+        .collect()
+}
+
+const SYNC_SOURCE: [u8; 16] = [8; 16];
+const SYNC_PREFIX: &str = "/env/staging";
+const SYNC_PATH: &str = "/env/staging/a";
+const SYNCED: &[u8] = b"SYNTHETIC-MIGRATION-SYNCED-VALUE-4e61";
+
+fn release_policy() -> Vec<u8> {
+    Policy {
+        store_id: STORE,
+        policy_epoch: 1,
+        roster_epoch: 1,
+        mode: Mode::Development,
+        rules: vec![Rule {
+            id: "synced".into(),
+            kind: RuleKind::Allow,
+            selectors: Selectors {
+                actions: BTreeSet::from([Action::Release]),
+                uids: BTreeSet::from([APP]),
+                paths: BTreeSet::from([SYNC_PATH.to_string()]),
+                tiers: BTreeSet::from([0]),
+            },
+            constraints: Constraints {
+                delivery_modes: Some(BTreeSet::from([DeliveryMode::SocketRelease])),
+                ..Default::default()
+            },
+        }],
+        sources: BTreeMap::new(),
+    }
+    .encode()
+}
+
+/// The synced path is released, its provenance rows are `rows`, and the
+/// check prints `same`.
+fn assert_synced(
+    src: &Runtime,
+    dst: &Runtime,
+    rows: &[ccsd_protocol::sync_wire::SyncRowWire],
+    step: &str,
+) {
+    let got = dst.release_static_secret(APP, SYNC_PATH).expect(step);
+    assert!(got.expose() == SYNCED, "{step}: the bytes differ");
+    let now = dst
+        .sync_offer(
+            me(),
+            &ccsd_protocol::sync_wire::SyncOfferRequestWire {
+                prefix: SYNC_PREFIX.into(),
+                mode: ccsd_protocol::sync_wire::SYNC_OFFER_CHECK,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(now, rows, "{step}: the provenance changed");
+    assert_eq!(
+        sync_check(src, dst, me(), SYNC_PREFIX),
+        vec![(SYNC_PATH.to_string(), "same".to_string())],
+        "{step}"
+    );
+}
+
+#[test]
+fn seal_migration_and_kek_rotation_keep_the_provenance_of_a_synced_store() {
+    let src_dir = private_dir("sync-src");
+    let mut scfg = Config::new(src_dir.path(), SYNC_SOURCE);
+    scfg.admins = BTreeSet::from([me()]);
+    let src = Runtime::bootstrap(scfg).unwrap();
+    src.init_vault(me()).unwrap();
+    src.store_static_secret(me(), APP, SYNC_PATH, Zeroizing::new(SYNCED.to_vec()))
+        .unwrap();
+
+    let svc_dir = private_dir("sync-svc");
+    let store_root = private_dir("sync-dst");
+    let store = store_root.path().join("s");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = svc_dir.path().join("s.sock");
+    let _svc = Service::start(&svc_dir.path().join("data"), &socket);
+
+    let dst = Runtime::bootstrap(cfg(&store, None)).unwrap();
+    dst.apply_policy(me(), &release_policy()).unwrap();
+    dst.init_vault(me()).unwrap();
+    assert_eq!(sync_stores(&src, &dst, me(), SYNC_PREFIX, APP), (1, 0));
+    let rows = dst
+        .sync_offer(
+            me(),
+            &ccsd_protocol::sync_wire::SyncOfferRequestWire {
+                prefix: SYNC_PREFIX.into(),
+                mode: ccsd_protocol::sync_wire::SYNC_OFFER_CHECK,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_store_id, SYNC_SOURCE);
+    assert_synced(&src, &dst, &rows, "after the import");
+
+    dst.seal_migrate(me(), &SealTarget::RotateKek).unwrap();
+    assert_synced(&src, &dst, &rows, "after the KEK rotation");
+    drop(dst);
+    let dst = open(cfg(&store, None)).unwrap();
+    assert_synced(&src, &dst, &rows, "after a restart on the new KEK");
+    // The restore drill erases the old KEK before the next seal change.
+    dst.erase_retired_seal(me()).unwrap();
+    assert_synced(&src, &dst, &rows, "after the old KEK is erased");
+
+    let report = dst
+        .seal_migrate(
+            me(),
+            &SealTarget::Operator {
+                socket: socket.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(report.entries_rewrapped, 1);
+    assert_synced(&src, &dst, &rows, "after the seal migration");
+    drop(dst);
+    let dst = open(cfg(&store, Some(&socket))).unwrap();
+    assert_synced(&src, &dst, &rows, "after a restart on the seal service");
+    // A second sync finds nothing to do.
+    assert_eq!(sync_stores(&src, &dst, me(), SYNC_PREFIX, APP), (0, 0));
+    assert_synced(&src, &dst, &rows, "after a second sync");
+}
