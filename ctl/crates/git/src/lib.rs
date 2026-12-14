@@ -370,20 +370,39 @@ pub fn git_commit_with_subject(base: &str, subject: &str) -> Option<String> {
     })
 }
 
-/// Whether a commit subject is `subject`, or `subject` followed by one
-/// space and a parenthesised note (`merge-marker-accepts-operator-note`):
-/// an operator who merges by hand annotates the marker — `merge: <id>
-/// (operator override: ...)` — and the landing is no less real for it.
-/// Anything else after the subject is a different subject: `merge: <id>-2`
-/// and `merge: <id> extra` must never be read as `<id>`'s merge.
+/// Whether a commit subject is `subject` in one of three accepted forms:
+///
+/// 1. exactly `subject`, as `merge-feature` writes it;
+/// 2. `subject` followed by one space and a parenthesised note
+///    (`merge-marker-accepts-operator-note`): an operator who merges by hand
+///    annotates the marker — `merge: <id> (operator override: ...)` — and
+///    the landing is no less real for it;
+/// 3. `subject` followed by ` in batch <name> (<note>)`, where `<name>` is
+///    one word with no spaces (`merge-marker-accepts-batch-subject`):
+///    `scripts/integration-batch.sh` lands each member as
+///    `merge: <id> in batch <name> (<id>)`.
+///
+/// Anything else after the subject is a different subject: `merge: <id>-2`,
+/// `merge: <id> extra (<id>)` and `merge: <id> in batch <name>` with no note
+/// must never be read as `<id>`'s merge.
 pub fn subject_matches(found: &str, subject: &str) -> bool {
     if found == subject {
         return true;
     }
-    match found.strip_prefix(subject) {
-        Some(rest) => rest.starts_with(" (") && rest.ends_with(')'),
-        None => false,
-    }
+    let Some(rest) = found.strip_prefix(subject) else {
+        return false;
+    };
+    let rest = match rest.strip_prefix(" in batch ") {
+        Some(batch) => match batch.split_once(' ') {
+            Some((name, note)) if !name.is_empty() => note,
+            _ => return false,
+        },
+        None => match rest.strip_prefix(' ') {
+            Some(note) => note,
+            None => return false,
+        },
+    };
+    rest.starts_with('(') && rest.ends_with(')')
 }
 
 pub fn git_branch_ahead(branch: &str, base: &str) -> u32 {
@@ -1328,6 +1347,50 @@ mod tests {
             assert!(git_commit_with_subject("main", "merge: never-merged").is_none());
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `merge-marker-accepts-batch-subject`: the subject
+    /// `scripts/integration-batch.sh` writes for each member is that
+    /// member's merge.
+    #[test]
+    fn subject_matches_accepts_a_batch_landing_subject() {
+        assert!(subject_matches(
+            "merge: x in batch 2026-12-14b (x)",
+            "merge: x"
+        ));
+        assert!(subject_matches(
+            "merge: ccsd-secret-sync-between-stores in batch 2026-12-14b (ccsd-secret-sync-between-stores)",
+            "merge: ccsd-secret-sync-between-stores"
+        ));
+    }
+
+    /// A longer id in a batch subject is another feature's merge.
+    #[test]
+    fn subject_matches_refuses_a_longer_id_in_a_batch_subject() {
+        assert!(!subject_matches("merge: x-2 in batch b (x-2)", "merge: x"));
+    }
+
+    /// A batch subject with no parenthesised note is not the marker.
+    #[test]
+    fn subject_matches_refuses_a_batch_subject_with_no_note() {
+        assert!(!subject_matches("merge: x in batch b", "merge: x"));
+        assert!(!subject_matches("merge: x in batch  (x)", "merge: x"));
+        assert!(!subject_matches("merge: x in batch b c (x)", "merge: x"));
+    }
+
+    /// Words other than `in batch <name>` before the note are not the marker.
+    #[test]
+    fn subject_matches_refuses_extra_words_before_a_note() {
+        assert!(!subject_matches("merge: x extra (x)", "merge: x"));
+    }
+
+    /// The operator-note form still matches beside the batch form.
+    #[test]
+    fn subject_matches_still_accepts_an_operator_note() {
+        assert!(subject_matches(
+            "merge: x (operator override: y)",
+            "merge: x"
+        ));
     }
 
     /// `merge-marker-accepts-operator-note`: an operator's annotated marker

@@ -153,6 +153,8 @@ mod show_feature_sandbox;
 mod show_next;
 #[path = "source_layout.rs"]
 mod source_layout;
+#[path = "sync_branch_batch_subject.rs"]
+mod sync_branch_batch_subject;
 #[path = "unclaimed_worktree_hook.rs"]
 mod unclaimed_worktree_hook;
 #[path = "unprivileged_strace.rs"]
