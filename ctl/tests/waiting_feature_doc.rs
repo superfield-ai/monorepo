@@ -16,10 +16,12 @@ fn the_root_agents_file_states_that_the_build_dir_waits_for_the_last_tick() {
         .lines()
         .find(|line| line.contains("build-output register"))
         .expect("the build dir step");
+    // Since `single-feature-landing-uses-merge-feature-no-push` the landing frees the dir, and
+    // release frees only a dir that nothing has open: a feature with an open criterion keeps it.
     assert!(
         rule.contains(
-            "For a feature with open criteria `adopt-merged` keeps the dir until the last \
-             item is ticked, so do not release it before that."
+            "`forgectl build-output release` frees only merged or abandoned features' dirs \
+             that nothing has open, never by age."
         ),
         "{rule}"
     );
