@@ -114,6 +114,7 @@
 //! | 218, 219 | `IncidentBlocksClear` (an administrator clears the saved blocks of refused `TooManyIncidents` reports; the body is the quorum bundle, empty outside team mode; ADR 0010), `IncidentBlocksCleared` (array `[leases, sources]`: the 16-byte lease IDs and the source IDs lifted; or `RuntimeRefused`) | administrator → daemon, daemon → administrator |
 //! | 222 | `OperatorSessionRenew` (an administrator renews a session whose principal is another UID, as `OperatorSessionBind` binds one; body `[owner_uid, session_id, incarnation_id, service_id, digest, observed_at]`; answered by `SessionRenewed`; ADR 0035 item 14) | administrator → daemon |
 //! | 220, 221 | `IncidentClearRequest` (array `[validity_secs]`), `IncidentClearReply` (array `[request, payload]`: what the approvers sign for a team-mode clear; ADR 0010) | administrator → daemon, daemon → administrator |
+//! | 230 to 240 | `SyncOfferRequest`, `SyncOffer`, `SyncExport`, `SyncExported`, `SyncEntry`, `SyncSourceList`, `SyncImport`, `SyncCommit`, `SyncCommitted`, `SecretRetire`, `SyncApprovalRequest`: the operator-run copy of named static secrets between two stores and the static secret retire (bodies in [`sync_wire`]; ciphertext, paths and versions only; ADR 0041) | administrator → daemon, daemon → administrator |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -517,6 +518,20 @@ pub mod message_type {
     pub const SEAL_RESULT: u64 = 181;
     pub const SEAL_QUORUM_REQUEST: u64 = 182;
     pub const SEAL_QUORUM_REPLY: u64 = 183;
+    // 230 to 240: the operator-run copy of named static secrets between two
+    // stores and the static secret retire (`sync_wire`, ADR 0041). 223 to 229
+    // stay free.
+    pub const SYNC_OFFER_REQUEST: u64 = 230;
+    pub const SYNC_OFFER: u64 = 231;
+    pub const SYNC_EXPORT: u64 = 232;
+    pub const SYNC_EXPORTED: u64 = 233;
+    pub const SYNC_ENTRY: u64 = 234;
+    pub const SYNC_SOURCE_LIST: u64 = 235;
+    pub const SYNC_IMPORT: u64 = 236;
+    pub const SYNC_COMMIT: u64 = 237;
+    pub const SYNC_COMMITTED: u64 = 238;
+    pub const SECRET_RETIRE: u64 = 239;
+    pub const SYNC_APPROVAL_REQUEST: u64 = 240;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -1342,6 +1357,49 @@ pub enum Message {
     /// barrier release, after it consumed the receipt. Never a request to the
     /// daemon.
     ActivationReceiptEnv(ActivationReceiptEnv),
+    /// An administrator asks a target store for a sync offer (ADR 0041);
+    /// answered by `SyncOffer`.
+    SyncOfferRequest {
+        request: sync_wire::SyncOfferRequestWire,
+    },
+    SyncOffer {
+        offer: sync_wire::SyncOfferWire,
+    },
+    /// An administrator asks a source store for the export sealed to an offer;
+    /// answered by `SyncExported` and its entries, `SyncSourceList` or
+    /// `SyncApprovalRequest`.
+    SyncExport {
+        export: sync_wire::SyncExportWire,
+    },
+    SyncExported {
+        exported: sync_wire::SyncExportedWire,
+    },
+    /// One sealed value or retire row: ciphertext, path and version only.
+    SyncEntry {
+        entry: sync_wire::SyncEntryWire,
+    },
+    SyncSourceList {
+        list: sync_wire::SyncSourceListWire,
+    },
+    /// Starts an import at the target; answered by `ControlOk`.
+    SyncImport {
+        import: sync_wire::SyncImportWire,
+    },
+    /// Commits the staged import; answered by `SyncCommitted`.
+    SyncCommit {
+        key_hash: [u8; 32],
+    },
+    SyncCommitted {
+        committed: sync_wire::SyncCommittedWire,
+    },
+    /// An administrator retires the active version of a static secret;
+    /// answered by `VaultVersion`.
+    SecretRetire {
+        path: String,
+    },
+    SyncApprovalRequest {
+        approval: sync_wire::SyncApprovalRequestWire,
+    },
     /// The runtime refused a control request; carries its refusal code and reason.
     RuntimeRefused {
         code: u16,
@@ -1475,6 +1533,17 @@ impl Message {
             Self::TeamPendingRequest => message_type::TEAM_PENDING_REQUEST,
             Self::KeySignTyped { .. } => message_type::KEY_SIGN_TYPED,
             Self::TeamPending { .. } => message_type::TEAM_PENDING,
+            Self::SyncOfferRequest { .. } => message_type::SYNC_OFFER_REQUEST,
+            Self::SyncOffer { .. } => message_type::SYNC_OFFER,
+            Self::SyncExport { .. } => message_type::SYNC_EXPORT,
+            Self::SyncExported { .. } => message_type::SYNC_EXPORTED,
+            Self::SyncEntry { .. } => message_type::SYNC_ENTRY,
+            Self::SyncSourceList { .. } => message_type::SYNC_SOURCE_LIST,
+            Self::SyncImport { .. } => message_type::SYNC_IMPORT,
+            Self::SyncCommit { .. } => message_type::SYNC_COMMIT,
+            Self::SyncCommitted { .. } => message_type::SYNC_COMMITTED,
+            Self::SecretRetire { .. } => message_type::SECRET_RETIRE,
+            Self::SyncApprovalRequest { .. } => message_type::SYNC_APPROVAL_REQUEST,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::SubscribeDbRevokes { .. } => message_type::SUBSCRIBE_DB_REVOKES,
@@ -2272,6 +2341,19 @@ impl Frame {
             }
             Message::IncidentClearReply { request, payload } => {
                 seal_wire::quorum_reply_value(request, payload)
+            }
+            Message::SyncOfferRequest { request } => sync_wire::offer_request_value(request),
+            Message::SyncOffer { offer } => sync_wire::offer_value(offer),
+            Message::SyncExport { export } => sync_wire::export_value(export),
+            Message::SyncExported { exported } => sync_wire::exported_value(exported),
+            Message::SyncEntry { entry } => sync_wire::entry_value(entry),
+            Message::SyncSourceList { list } => sync_wire::source_list_value(list),
+            Message::SyncImport { import } => sync_wire::import_value(import),
+            Message::SyncCommit { key_hash } => sync_wire::key_hash_value(key_hash),
+            Message::SyncCommitted { committed } => sync_wire::committed_value(committed),
+            Message::SecretRetire { path } => sync_wire::path_value(path),
+            Message::SyncApprovalRequest { approval } => {
+                sync_wire::approval_request_value(approval)
             }
             Message::IncidentBlocksCleared { leases, sources } => Value::Array(vec![
                 Value::Array(leases.iter().map(|l| Value::Bytes(l.to_vec())).collect()),
@@ -3327,6 +3409,39 @@ impl Frame {
                 let (request, payload) = seal_wire::quorum_reply_of(body)?;
                 Message::IncidentClearReply { request, payload }
             }
+            message_type::SYNC_OFFER_REQUEST => Message::SyncOfferRequest {
+                request: sync_wire::offer_request_of(body)?,
+            },
+            message_type::SYNC_OFFER => Message::SyncOffer {
+                offer: sync_wire::offer_of(body)?,
+            },
+            message_type::SYNC_EXPORT => Message::SyncExport {
+                export: sync_wire::export_of(body)?,
+            },
+            message_type::SYNC_EXPORTED => Message::SyncExported {
+                exported: sync_wire::exported_of(body)?,
+            },
+            message_type::SYNC_ENTRY => Message::SyncEntry {
+                entry: sync_wire::entry_of(body)?,
+            },
+            message_type::SYNC_SOURCE_LIST => Message::SyncSourceList {
+                list: sync_wire::source_list_of(body)?,
+            },
+            message_type::SYNC_IMPORT => Message::SyncImport {
+                import: sync_wire::import_of(body)?,
+            },
+            message_type::SYNC_COMMIT => Message::SyncCommit {
+                key_hash: sync_wire::key_hash_of(body)?,
+            },
+            message_type::SYNC_COMMITTED => Message::SyncCommitted {
+                committed: sync_wire::committed_of(body)?,
+            },
+            message_type::SECRET_RETIRE => Message::SecretRetire {
+                path: sync_wire::path_body_of(body)?,
+            },
+            message_type::SYNC_APPROVAL_REQUEST => Message::SyncApprovalRequest {
+                approval: sync_wire::approval_request_of(body)?,
+            },
             message_type::INCIDENT_BLOCKS_CLEARED => {
                 let [leases, sources] = array_n(body)?;
                 let Value::Array(leases) = leases else {
@@ -5096,4 +5211,5 @@ pub mod log_monitor;
 pub mod monitor_wire;
 pub mod rotation_wire;
 pub mod seal_wire;
+pub mod sync_wire;
 pub mod team_wire;

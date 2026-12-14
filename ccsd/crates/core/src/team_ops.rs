@@ -411,7 +411,11 @@ impl Inner {
         self.team.pending.retain(|_, p| !p.expired(now));
     }
 
-    fn team_request(&mut self, uid: u32, spec: &TeamRequestSpec) -> Result<Vec<u8>, Refusal> {
+    pub(super) fn team_request(
+        &mut self,
+        uid: u32,
+        spec: &TeamRequestSpec,
+    ) -> Result<Vec<u8>, Refusal> {
         use Refusal::Approval as A;
         if !self.cfg.admins.contains(&uid) {
             return Err(Refusal::Unauthorized);
@@ -433,7 +437,14 @@ impl Inner {
         if (spec.action == ApprovalAction::Export) != spec.recipient_key_hash.is_some() {
             return Err(A(ApprovalFault::BadPayload));
         }
-        if spec.action == ApprovalAction::Export && !spec.payload.is_empty() {
+        // An Export with a payload is a sync export (ADR 0041): the payload is
+        // the target store, its incarnation and the exact (path, version)
+        // list, and the target is the prefix.
+        let sync_export = spec.action == ApprovalAction::Export && !spec.payload.is_empty();
+        if sync_export
+            && (super::secret_sync::decode_approval_payload(&spec.payload).is_none()
+                || super::secret_sync::check_prefix(&spec.target).is_err())
+        {
             return Err(A(ApprovalFault::BadPayload));
         }
         if spec.action == ApprovalAction::PolicyApply && Policy::decode(&spec.payload).is_err() {
@@ -445,9 +456,12 @@ impl Inner {
         if spec.action != ApprovalAction::RosterChange && self.team.roster.is_none() {
             return Err(A(ApprovalFault::NoRoster));
         }
-        let (target_version, expected_base_hash) = self
-            .team_base(spec.action, &target)
-            .ok_or(A(ApprovalFault::BadPayload))?;
+        let (target_version, expected_base_hash) = if sync_export {
+            (0, approval::hash(&spec.payload))
+        } else {
+            self.team_base(spec.action, &target)
+                .ok_or(A(ApprovalFault::BadPayload))?
+        };
         self.drop_expired_pending(now);
         if self.team.pending.len() >= MAX_PENDING_APPROVALS {
             return Err(Refusal::Unavailable);
@@ -522,7 +536,11 @@ impl Inner {
         false
     }
 
-    fn team_execute(&mut self, uid: u32, bundle_bytes: &[u8]) -> Result<ApprovalOutcome, Refusal> {
+    pub(super) fn team_execute(
+        &mut self,
+        uid: u32,
+        bundle_bytes: &[u8],
+    ) -> Result<ApprovalOutcome, Refusal> {
         use Refusal::Approval as A;
         if !self.cfg.admins.contains(&uid) {
             return Err(Refusal::Unauthorized);
@@ -614,7 +632,14 @@ impl Inner {
             {
                 return Err(A(ApprovalFault::StalePrecondition));
             }
-            match self.team_base(req.action, &req.target) {
+            // A sync export binds its exact versions in the payload, which the
+            // source checks against what it would export (ADR 0041).
+            let base = if req.action == ApprovalAction::Export && !bundle.payload.is_empty() {
+                Some((0, approval::hash(&bundle.payload)))
+            } else {
+                self.team_base(req.action, &req.target)
+            };
+            match base {
                 Some((v, h)) if v == req.target_version && h == req.expected_base_hash => {}
                 _ => return Err(A(ApprovalFault::StalePrecondition)),
             }
@@ -662,7 +687,9 @@ impl Inner {
                 new_roster = Some(new);
             }
             ApprovalAction::Export => {
-                if !bundle.payload.is_empty() {
+                if !bundle.payload.is_empty()
+                    && super::secret_sync::decode_approval_payload(&bundle.payload).is_none()
+                {
                     return Err(A(ApprovalFault::BadPayload));
                 }
                 let recipient = req.recipient_key_hash.ok_or(A(ApprovalFault::BadPayload))?;

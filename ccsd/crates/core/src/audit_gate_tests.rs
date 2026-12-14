@@ -51,6 +51,8 @@ const GATED: &[(&str, &str, &str)] = &[
         "audit_gate",
     ),
     ("app_jwt.rs", "sign_app_jwt", "audit_gate"),
+    // A sync export opens values to seal them to the target (ADR 0041).
+    ("secret_sync.rs", "sync_export", "audit_gate"),
     // Release manifest signing (ADR 0040): the signer asks before it spends a
     // version and again as it records the signature.
     ("signing_key_ops.rs", "admit", "release_admit"),
@@ -86,6 +88,11 @@ const EXEMPT: &[(&str, &str)] = &[
     ("import_secret", "store"),
     ("import_new_secret", "store"),
     ("retire_secret", "defense"),
+    ("retire_static_secret", "defense"),
+    ("sync_offer", "view"),
+    ("sync_import_begin", "store"),
+    ("sync_import_entry", "store"),
+    ("sync_commit", "store"),
     ("inspect_secret", "view"),
     ("backup_vault", "admin"),
     ("restore", "admin"),

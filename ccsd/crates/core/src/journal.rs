@@ -525,6 +525,9 @@ pub const VAULT_TEAM: u8 = 8;
 /// A seal migration or KEK rotation rewrapped every key under a new backend or
 /// KEK in one commit (ADR 0026). This is a vault commit kind, not a record type.
 pub const VAULT_SEAL_MIGRATE: u8 = 9;
+/// A sync import installed or retired a set of synced static secrets in one
+/// commit (ADR 0041). An older build cannot replay a journal that holds it.
+pub const VAULT_SYNC_IMPORT: u8 = 10;
 
 impl Event {
     pub fn time(&self) -> u64 {

@@ -235,3 +235,235 @@ fn a_running_store_is_refused_and_a_missing_store_is_named() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot compact"));
 }
+
+// ---- after a secret sync import (ADR 0041) ---------------------------------
+
+/// Copies every static secret under `prefix` from `src` to `dst` through the
+/// runtime calls the daemon serves for `ccsd-ctl secret sync`: the target's
+/// offer, the source's sealed export, and the target's import and commit.
+/// Returns the committed (installed, retired).
+fn sync_stores(src: &Runtime, dst: &Runtime, admin: u32, prefix: &str, owner: u32) -> (u64, u64) {
+    use ccsd_core::runtime::{sync_key_hash, SyncExportReply};
+    use ccsd_protocol::sync_wire::{
+        SyncExportWire, SyncImportWire, SyncOfferRequestWire, SYNC_EXPORT_RUN, SYNC_OFFER_NEW,
+    };
+    let offer = dst
+        .sync_offer(
+            admin,
+            &SyncOfferRequestWire {
+                prefix: prefix.into(),
+                mode: SYNC_OFFER_NEW,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap();
+    let key_hash = sync_key_hash(&offer.public_key);
+    let reply = src
+        .sync_export(
+            admin,
+            &SyncExportWire {
+                offer,
+                prefix: prefix.into(),
+                revive: Vec::new(),
+                mode: SYNC_EXPORT_RUN,
+                bundle: Vec::new(),
+            },
+        )
+        .unwrap();
+    let SyncExportReply::Exported(exported, entries) = reply else {
+        panic!("no export");
+    };
+    dst.sync_import_begin(
+        admin,
+        SyncImportWire {
+            key_hash,
+            source_store_id: exported.store_id,
+            source_incarnation: exported.incarnation,
+            sender_public: exported.sender_public,
+            owner_uid: owner,
+            adopt: false,
+            accept_source_incarnation: 0,
+            revive: Vec::new(),
+            count: entries.len() as u64,
+        },
+    )
+    .unwrap();
+    for e in entries {
+        dst.sync_import_entry(admin, &key_hash, e).unwrap();
+    }
+    let c = dst.sync_commit(admin, &key_hash).unwrap();
+    (c.installed, c.retired)
+}
+
+/// What `ccsd-ctl secret sync --check` prints for `prefix`, from the same
+/// two reads it makes and its own state function.
+fn sync_check(src: &Runtime, dst: &Runtime, admin: u32, prefix: &str) -> Vec<(String, String)> {
+    use ccsd_core::runtime::SyncExportReply;
+    use ccsd_protocol::sync_wire::{
+        SyncExportWire, SyncOfferRequestWire, SyncOfferWire, SYNC_EXPORT_LIST, SYNC_OFFER_CHECK,
+        SYNC_SOURCE_ACTIVE,
+    };
+    let empty = SyncOfferWire {
+        store_id: [0; 16],
+        incarnation: 0,
+        public_key: Vec::new(),
+        expires_at: 0,
+        rows: Vec::new(),
+    };
+    let SyncExportReply::List(list) = src
+        .sync_export(
+            admin,
+            &SyncExportWire {
+                offer: empty,
+                prefix: prefix.into(),
+                revive: Vec::new(),
+                mode: SYNC_EXPORT_LIST,
+                bundle: Vec::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("no list");
+    };
+    let rows = dst
+        .sync_offer(
+            admin,
+            &SyncOfferRequestWire {
+                prefix: prefix.into(),
+                mode: SYNC_OFFER_CHECK,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap()
+        .rows;
+    list.rows
+        .iter()
+        .map(|s| {
+            let t = rows.iter().find(|r| r.path == s.path);
+            let state = ccsd_core::secret_sync_client::check_state(
+                &list.store_id,
+                list.incarnation,
+                Some((s.version, s.state == SYNC_SOURCE_ACTIVE)),
+                t,
+            );
+            (s.path.clone(), state.to_string())
+        })
+        .collect()
+}
+
+const SYNC_SOURCE: [u8; 16] = [8; 16];
+
+/// A private directory under `$HOME/tmp`.
+fn home_tmp(tag: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let d = tempfile::Builder::new()
+        .prefix(&format!("{tag}-"))
+        .tempdir_in(&base)
+        .unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+const SYNC_PREFIX: &str = "/env/staging";
+const SYNC_PATHS: [&str; 2] = ["/env/staging/a", "/env/staging/b"];
+
+fn synced_value(path: &str) -> Vec<u8> {
+    format!("SYNTHETIC-SYNCED-{path}-5d2a").into_bytes()
+}
+
+/// A target policy that lets `APP` release each synced path.
+fn release_policy(store: [u8; 16]) -> Policy {
+    Policy {
+        store_id: store,
+        policy_epoch: 1,
+        roster_epoch: 1,
+        mode: Mode::Development,
+        rules: vec![Rule {
+            id: "synced".into(),
+            kind: RuleKind::Allow,
+            selectors: Selectors {
+                actions: BTreeSet::from([Action::Release]),
+                uids: BTreeSet::from([APP]),
+                paths: SYNC_PATHS.iter().map(|p| p.to_string()).collect(),
+                tiers: BTreeSet::from([0]),
+            },
+            constraints: Constraints {
+                delivery_modes: Some(BTreeSet::from([DeliveryMode::SocketRelease])),
+                ..Default::default()
+            },
+        }],
+        sources: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn a_compaction_after_a_sync_import_keeps_the_synced_values_and_their_provenance() {
+    let s = home_tmp("jcs-src");
+    let t = home_tmp("jcs-dst");
+    let mut scfg = Config::new(s.path(), SYNC_SOURCE);
+    scfg.admins = BTreeSet::from([ADMIN]);
+    let src = Runtime::bootstrap(scfg).unwrap();
+    src.init_vault(ADMIN).unwrap();
+    for p in SYNC_PATHS {
+        src.store_static_secret(ADMIN, APP, p, zeroize::Zeroizing::new(synced_value(p)))
+            .unwrap();
+    }
+    let dst = Runtime::bootstrap(cfg(t.path())).unwrap();
+    dst.apply_policy(ADMIN, &release_policy(STORE).encode())
+        .unwrap();
+    dst.init_vault(ADMIN).unwrap();
+    assert_eq!(sync_stores(&src, &dst, ADMIN, SYNC_PREFIX, APP), (2, 0));
+    let same: Vec<(String, String)> = SYNC_PATHS
+        .iter()
+        .map(|p| (p.to_string(), "same".to_string()))
+        .collect();
+    assert_eq!(sync_check(&src, &dst, ADMIN, SYNC_PREFIX), same);
+    let rows_before = dst
+        .sync_offer(
+            ADMIN,
+            &ccsd_protocol::sync_wire::SyncOfferRequestWire {
+                prefix: SYNC_PREFIX.into(),
+                mode: ccsd_protocol::sync_wire::SYNC_OFFER_CHECK,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap()
+        .rows;
+    let vault_before = std::fs::read(t.path().join("vault.db")).unwrap();
+    dst.shutdown_clean().map_err(|_| "clean stop").unwrap();
+
+    let out = ctl(t.path());
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(t.path().join("journal.log.old").exists(), "{text}");
+    assert_eq!(
+        std::fs::read(t.path().join("vault.db")).unwrap(),
+        vault_before,
+        "the compaction changed the vault file"
+    );
+
+    let (dst, _) = Runtime::open(cfg(t.path())).expect("the store starts");
+    let _ = dst.confirm_reconcile(RESPONDER);
+    assert!(dst.verify_audit().is_ok());
+    for p in SYNC_PATHS {
+        let got = dst.release_static_secret(APP, p).expect("released");
+        assert!(got.expose() == synced_value(p), "{p}: the bytes differ");
+    }
+    let rows_after = dst
+        .sync_offer(
+            ADMIN,
+            &ccsd_protocol::sync_wire::SyncOfferRequestWire {
+                prefix: SYNC_PREFIX.into(),
+                mode: ccsd_protocol::sync_wire::SYNC_OFFER_CHECK,
+                key_hash: [0; 32],
+            },
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows_after, rows_before, "the provenance changed");
+    assert_eq!(sync_check(&src, &dst, ADMIN, SYNC_PREFIX), same);
+    // A second sync finds nothing to do.
+    assert_eq!(sync_stores(&src, &dst, ADMIN, SYNC_PREFIX, APP), (0, 0));
+}

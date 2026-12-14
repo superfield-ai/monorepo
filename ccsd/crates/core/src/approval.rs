@@ -847,3 +847,66 @@ pub fn render_request(request: &ApprovalRequest, payload: &[u8]) -> Result<Strin
     );
     Ok(s)
 }
+
+#[cfg(test)]
+mod export_golden_tests {
+    use super::*;
+
+    fn export_request(payload: &[u8], target: &str, version: u64) -> ApprovalRequest {
+        ApprovalRequest {
+            store_id: [1; 16],
+            store_incarnation: 2,
+            operation_id: [3; 16],
+            nonce: [4; 32],
+            action: ApprovalAction::Export,
+            target: target.into(),
+            target_version: version,
+            expected_base_hash: [5; 32],
+            payload_hash: hash(payload),
+            requester_id: "uid:1000".into(),
+            requester_assurance: 0,
+            policy_epoch: 6,
+            roster_epoch: 7,
+            issued_at: 8,
+            expires_at: 9,
+            recipient_key_hash: Some([10; 32]),
+        }
+    }
+
+    /// The single-path Export with an empty payload keeps the bytes it had
+    /// before the sync export existed (ADR 0041). The golden is the encoding
+    /// at the base commit of that feature.
+    #[test]
+    fn the_single_path_export_with_an_empty_payload_keeps_its_bytes() {
+        let r = export_request(&[], "/app/db/password", 3);
+        assert_eq!(hex::encode(r.encode()), SINGLE_PATH_GOLDEN);
+        assert_eq!(ApprovalRequest::decode(&r.encode()).unwrap(), r);
+    }
+
+    /// A sync Export: the prefix as target, version 0, and the hash of the
+    /// canonical (target store, incarnation, path and version list) payload.
+    #[test]
+    fn the_sync_export_request_and_payload_have_golden_encodings() {
+        let payload = crate::runtime::sync_approval_payload(
+            &[11; 16],
+            4,
+            &[("/x/staging/a".into(), 1), ("/x/staging/b".into(), 2)],
+        );
+        assert_eq!(hex::encode(&payload), SYNC_PAYLOAD_GOLDEN);
+        let r = export_request(&payload, "/x/staging", 0);
+        assert_eq!(hex::encode(r.encode()), SYNC_REQUEST_GOLDEN);
+        let (store, inc, rows) = crate::runtime::decode_sync_approval_payload(&payload).unwrap();
+        assert_eq!((store, inc, rows.len()), ([11; 16], 4, 2));
+        // A payload that is not canonical, or names an invalid path, does not
+        // decode.
+        let mut bad = payload.clone();
+        bad.push(0);
+        assert!(crate::runtime::decode_sync_approval_payload(&bad).is_none());
+        let bad = crate::runtime::sync_approval_payload(&[11; 16], 4, &[("x y".into(), 1)]);
+        assert!(crate::runtime::decode_sync_approval_payload(&bad).is_none());
+    }
+
+    const SINGLE_PATH_GOLDEN: &str = "910150010101010101010101010101010101010250030303030303030303030303030303035820040404040404040404040404040404040404040404040404040404040404040403702f6170702f64622f70617373776f726403582005050505050505050505050505050505050505050505050505050505050505055820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855687569643a31303030000607080958200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    const SYNC_PAYLOAD_GOLDEN: &str = "83500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0482826c2f782f73746167696e672f6101826c2f782f73746167696e672f6202";
+    const SYNC_REQUEST_GOLDEN: &str = "9101500101010101010101010101010101010102500303030303030303030303030303030358200404040404040404040404040404040404040404040404040404040404040404036a2f782f73746167696e670058200505050505050505050505050505050505050505050505050505050505050505582027a27b54f97339aec74497c2e065fa285efbaec4f5ba6cfcfbcc52bd2c7b6174687569643a31303030000607080958200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+}
