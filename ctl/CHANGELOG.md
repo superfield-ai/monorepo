@@ -2,8 +2,17 @@
 
 The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
-## Unreleased
+## 0.25.0
 
+- `sync-branch` records a batch landing as merged. The merge marker now accepts
+  the subject `scripts/integration-batch.sh` writes for each member,
+  `merge: <id> in batch <name> (<note>)`. `sync-branch` also releases the claim
+  on a feature it finds merged (`merge-marker-accepts-batch-subject`).
+- `scripts/integration-batch.sh` composes, records and lands a batch through
+  `batch-compose`, `batch-record` and `merge-feature --batch --no-push`. It
+  refuses a forgectl without `batch-compose` by name. The old flow stays as
+  `scripts/integration-batch-legacy.sh`
+  (`integration-batch-script-uses-forgectl-batch`).
 - `adopt-merged` is removed (owner decision, 12 December 2026), one release
   after 0.24.0 printed its deprecation line. With any arguments it exits 6 and
   prints `adopt-merged was removed: land with merge-feature, or close plan
