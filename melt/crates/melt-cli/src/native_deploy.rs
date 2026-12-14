@@ -2208,6 +2208,11 @@ pub fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
 
 #[doc(hidden)]
 pub fn restore_with(spec: &Spec, label: &str, defeat: NativeDefeat) -> Result<Report, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        // The restore runs in the client of the account that owns the database service, and every other account's
+        // client restarts its own services.
+        return accounts::restore(spec, label);
+    }
     let tools = ProviderTools::new(spec)?;
     let mut report = snapshot::restore_native(spec, label, &tools)?;
     if report.code != 0 {
@@ -2256,6 +2261,56 @@ fn restart_after_restore(
     }
 }
 
+/// Under `fastenv.accounts`, after the account that owns the database restored it: restart every running service
+/// of another account's spec `sub`, or mark it stale when its restart is refused. `full` is the whole spec, which
+/// names the snapshot. The lines go in the report.
+pub(crate) fn restart_after_restore_elsewhere(
+    sub: &Spec,
+    full: &Spec,
+    label: &str,
+) -> Result<Report, String> {
+    let want = desired(sub).map_err(|rs| rs.join("; "))?;
+    if want.services.is_empty() {
+        return Ok(Report {
+            code: 0,
+            lines: Vec::new(),
+        });
+    }
+    let (_, databases) = snapshot::database_of(full)?;
+    let cause = restore_cause(&databases, label);
+    let backend = connect(sub)?;
+    let path = record_path(sub, &want.deployment);
+    let binds = ActivationBinds::of(sub);
+    let step = |name: &str, inc: &IncarnationId| before_activate(&backend, &binds, name, inc);
+    let d = Deployer::new(&backend, path, options(sub)).with_before_activate(&step);
+    Ok(match d.restart_running(&want, &[], label, &cause) {
+        Ok(lines) => Report { code: 0, lines },
+        Err(e) => Report {
+            code: 1,
+            lines: vec![format!(
+                "error: the services were not all restarted after the restore: {e}. Run melt deploy <spec.yaml> again"
+            )],
+        },
+    })
+}
+
+/// Under `fastenv.accounts`, in the client of the account that owns the database service: take the labeled snapshot
+/// before guarded job `job` of another account, with this account's provider jobs as the tools. The administrator
+/// asks for it right before it deploys the job's account.
+pub(crate) fn snapshot_before(spec: &Spec, job: &str) -> Result<(Report, String), String> {
+    let tools = ProviderTools::new(spec)?;
+    let label = snapshot::take(&Tools::Native(&tools), spec, job)?;
+    Ok((
+        Report {
+            code: 0,
+            lines: vec![format!(
+                "snapshot {label}: taken before job {job}. Restore it with: melt deploy restore <spec.yaml> {label}"
+            )],
+        },
+        label,
+    ))
+}
+
 /// Why the services restart after a restore: every database it restored, the snapshot's own first.
 fn restore_cause(databases: &[String], label: &str) -> String {
     match databases {
@@ -2270,6 +2325,10 @@ fn restore_cause(databases: &[String], label: &str) -> String {
 /// `melt deploy backup <spec>` on a native spec: one scheduled-backup run now, the code the backup task runs, with
 /// provider jobs as its tools. The database service must be running and healthy as the provider observes it.
 pub fn backup(spec: &Spec) -> Result<Report, String> {
+    if !spec.fastenv_accounts.is_empty() {
+        // The backup's tool jobs run under the server of the account that owns the database service.
+        return accounts::backup(spec);
+    }
     let tools = ProviderTools::new(spec)?;
     let db = &spec
         .snapshot

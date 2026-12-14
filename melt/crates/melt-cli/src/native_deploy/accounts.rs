@@ -18,6 +18,15 @@
 //! run only when some service changes is applied across all accounts: the administrator reads it from the
 //! preflights and tells each job's account ([`melt_runtime::native::Options::run_jobs`]). One account failing fails
 //! the run with its account named. The accounts before it keep what they did, as one workload failing does now.
+//!
+//! The snapshot (feature `melt-separate-accounts-snapshot-restore-backup`). The `snapshot:` section belongs to the
+//! account of its database service ([`snapshot_account`]): that account's server holds the snapshot volume and the
+//! broker volume, so only its client runs the snapshot's tool jobs. A guarded job of the same account is preceded by
+//! the snapshot inside that client's deploy, as on one server. A guarded job of another account is preceded by the
+//! snapshot the administrator asks of the database's account right before it deploys the job's account, when that
+//! account's preflight says the job runs. When the job's account then fails, the administrator has the database's
+//! account restore the snapshot and every other account restart its running services. `melt deploy restore` and
+//! `backup` run in the database's account's client the same way.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -50,6 +59,9 @@ const CREDENTIALS: &str = "MELT_TEST_ACCOUNT_CREDENTIALS";
 const DEFEAT_SKIP_OWNER: &str = "MELT_DEFEAT_SKIP_SOCKET_OWNER";
 /// DEFEAT HOOK (debug builds only, hand run): run each account's client as the administrator.
 const DEFEAT_CLIENT_IN_ADMIN: &str = "MELT_DEFEAT_ACCOUNT_CLIENT_IN_ADMIN";
+/// DEFEAT HOOK (debug builds only): give the snapshot to the first `fastenv.accounts` entry, whatever account owns
+/// the database service, so its tool jobs go to that account's server.
+const DEFEAT_SNAPSHOT_FIRST_ACCOUNT: &str = "MELT_DEFEAT_SNAPSHOT_FIRST_ACCOUNT";
 
 #[cfg(debug_assertions)]
 fn seam(name: &str) -> Option<String> {
@@ -67,11 +79,35 @@ pub(crate) fn not_built(spec: &Spec, sub: &str) -> Option<Report> {
         return None;
     }
     match sub {
-        "restore" | "forget-job" | "backup" | "backup-worker" => Some(refused(vec![format!(
+        "forget-job" | "backup-worker" => Some(refused(vec![format!(
             "melt deploy {sub} is not built for fastenv.accounts, where each workload account runs a fastenv server of its own"
         )])),
         _ => None,
     }
+}
+
+/// The account whose client runs the snapshot's tool jobs: the account of the snapshot's database service. `None`
+/// for a spec with no snapshot, or one whose database service names no account, which the parse refuses.
+pub(crate) fn snapshot_account(spec: &Spec) -> Option<u32> {
+    let snap = spec.snapshot.as_ref()?;
+    if seam(DEFEAT_SNAPSHOT_FIRST_ACCOUNT).is_some() {
+        return spec.fastenv_accounts.first().map(|a| a.uid);
+    }
+    spec.services
+        .iter()
+        .find(|w| w.name == snap.service)?
+        .account
+}
+
+/// The `fastenv.accounts` entry of the snapshot's account, with its index.
+fn snapshot_owner(spec: &Spec) -> Result<(usize, &FastenvAccount), String> {
+    let uid = snapshot_account(spec)
+        .ok_or("this spec has no snapshot section, so it names no database to snapshot, back up or restore")?;
+    spec.fastenv_accounts
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.uid == uid)
+        .ok_or_else(|| format!("the snapshot's account {uid} is no fastenv.accounts entry's uid"))
 }
 
 /// The UID and GID an account's client runs as.
@@ -222,6 +258,8 @@ struct Out {
     lines: Vec<String>,
     /// `check` only: a service of the account changes.
     changes: bool,
+    /// `snapshot` only: the label of the snapshot taken.
+    label: Option<String>,
 }
 
 impl Out {
@@ -230,6 +268,7 @@ impl Out {
             code: 1,
             lines: vec![format!("error: {line}")],
             changes: false,
+            label: None,
         }
     }
 }
@@ -264,6 +303,7 @@ fn spawn(
     a: &FastenvAccount,
     op: &str,
     run_jobs: Option<bool>,
+    arg: Option<&str>,
     report: bool,
 ) -> Result<Child, String> {
     let (uid, gid) = runs_as(a);
@@ -284,6 +324,7 @@ fn spawn(
         .args(["--renew", "--"])
         .arg(exe)
         .args(["deploy", CHILD, op, &a.uid.to_string(), jobs_arg(run_jobs)])
+        .args(arg)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(if report {
@@ -312,7 +353,18 @@ fn spawn(
 
 /// Run the client of account `a` for `op` and read its report.
 fn run(spec: &Spec, a: &FastenvAccount, op: &str, run_jobs: Option<bool>) -> Out {
-    let child = match spawn(spec, a, op, run_jobs, true) {
+    run_arg(spec, a, op, run_jobs, None)
+}
+
+/// [`run`] with the op's one argument: a job name or a snapshot label.
+fn run_arg(
+    spec: &Spec,
+    a: &FastenvAccount,
+    op: &str,
+    run_jobs: Option<bool>,
+    arg: Option<&str>,
+) -> Out {
+    let child = match spawn(spec, a, op, run_jobs, arg, true) {
         Ok(c) => c,
         Err(e) => return Out::error(e),
     };
@@ -344,6 +396,7 @@ fn run(spec: &Spec, a: &FastenvAccount, op: &str, run_jobs: Option<bool>) -> Out
             code: output.status.code().filter(|c| *c != 0).unwrap_or(1),
             lines,
             changes: false,
+            label: None,
         };
     };
     let code = r["code"].as_i64().unwrap_or(1) as i32;
@@ -358,6 +411,7 @@ fn run(spec: &Spec, a: &FastenvAccount, op: &str, run_jobs: Option<bool>) -> Out
         code,
         lines,
         changes: r["changes"].as_bool().unwrap_or(false),
+        label: r["label"].as_str().map(str::to_string),
     }
 }
 
@@ -424,7 +478,27 @@ pub(crate) fn deploy(spec: &Spec) -> Result<Report, String> {
         lines.push("nothing was changed".into());
         return Ok(Report { code, lines });
     }
-    for (i, a) in &order {
+    let mut taken: Option<String> = None;
+    for ((i, a), check) in order.iter().zip(&checks) {
+        if taken.is_none() {
+            if let Some(job) = guarded_job_that_runs(spec, a, check) {
+                let (k, owner) = snapshot_owner(spec)?;
+                let out = run_arg(spec, owner, "snapshot", None, Some(job));
+                lines.push(header(k, owner));
+                lines.extend(out.lines);
+                if out.code != 0 || out.label.is_none() {
+                    lines.push(format!(
+                        "account {}: the deploy stopped here, before job {job}, because the snapshot before it was not taken. The accounts before it keep what they did, and the accounts from it on were not deployed",
+                        a.uid
+                    ));
+                    return Ok(Report {
+                        code: out.code.max(1),
+                        lines,
+                    });
+                }
+                taken = out.label;
+            }
+        }
         let out = run(spec, a, "deploy", run_jobs_for(spec, a, any));
         lines.push(header(*i, a));
         lines.extend(out.lines);
@@ -433,6 +507,12 @@ pub(crate) fn deploy(spec: &Spec) -> Result<Report, String> {
                 "account {}: the deploy stopped here. The accounts before it keep what they did, and the accounts after it were not deployed",
                 a.uid
             ));
+            // A failed run, not a refused one, after the administrator's snapshot: the database comes back to it,
+            // as a failed guarded job's run does on one server.
+            if let (1, Some(label)) = (out.code, &taken) {
+                let (_, restored) = restore_everywhere(spec, label, &order);
+                lines.extend(restored);
+            }
             return Ok(Report {
                 code: out.code,
                 lines,
@@ -440,6 +520,100 @@ pub(crate) fn deploy(spec: &Spec) -> Result<Report, String> {
         }
     }
     Ok(Report { code: 0, lines })
+}
+
+/// The guarded job of account `a` that runs in this deploy and whose snapshot the administrator takes first: a job
+/// the snapshot's `before` names, of an account other than the snapshot's own (whose client takes it itself), that
+/// the account's preflight plans to run.
+fn guarded_job_that_runs<'s>(spec: &'s Spec, a: &FastenvAccount, check: &Out) -> Option<&'s str> {
+    let snap = spec.snapshot.as_ref()?;
+    if snapshot_account(spec) == Some(a.uid) {
+        return None;
+    }
+    snap.before
+        .iter()
+        .filter(|job| {
+            spec.jobs
+                .iter()
+                .any(|w| &w.name == *job && w.account == Some(a.uid))
+        })
+        .find(|job| {
+            check.lines.iter().any(|l| {
+                l.starts_with(&format!("job {job}: create "))
+                    || l.starts_with(&format!("job {job}: replace "))
+            })
+        })
+        .map(String::as_str)
+}
+
+/// Restore snapshot `label` in the client of the snapshot's account, which restarts that account's other services,
+/// then have every other account's client restart its running services. The highest exit code and the lines.
+fn restore_everywhere(
+    spec: &Spec,
+    label: &str,
+    order: &[(usize, &FastenvAccount)],
+) -> (i32, Vec<String>) {
+    let (k, owner) = match snapshot_owner(spec) {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                2,
+                vec![format!("refused: {e}"), "nothing was changed".into()],
+            )
+        }
+    };
+    let out = run_arg(spec, owner, "restore", None, Some(label));
+    let mut code = out.code;
+    let mut lines = vec![header(k, owner)];
+    lines.extend(out.lines);
+    if code != 0 {
+        return (code, lines);
+    }
+    for (i, a) in order.iter().filter(|(_, a)| a.uid != owner.uid) {
+        let out = run_arg(spec, a, "restarted", None, Some(label));
+        code = code.max(out.code);
+        if !out.lines.is_empty() {
+            lines.push(header(*i, a));
+            lines.extend(out.lines);
+        }
+    }
+    (code, lines)
+}
+
+/// `melt deploy restore <spec> <label>` under `fastenv.accounts`: the restore runs in the client of the account that
+/// owns the database service, and every other account's client restarts its running services. The caller holds the
+/// deploy lock, shared.
+pub(crate) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
+    let order = match in_order(spec) {
+        Ok(o) => o,
+        Err(e) => return Ok(refused(vec![e])),
+    };
+    snapshot_owner(spec)?;
+    let sockets = socket_refusals(spec);
+    if !sockets.is_empty() {
+        return Ok(refused(sockets));
+    }
+    record_dirs(spec)?;
+    let (code, lines) = restore_everywhere(spec, label, &order);
+    Ok(Report { code, lines })
+}
+
+/// `melt deploy backup <spec>` under `fastenv.accounts`: one backup now, in the client of the account that owns the
+/// database service, whose server runs its tool jobs.
+pub(crate) fn backup(spec: &Spec) -> Result<Report, String> {
+    let (k, owner) = snapshot_owner(spec)?;
+    let sockets = socket_refusals(spec);
+    if !sockets.is_empty() {
+        return Ok(refused(sockets));
+    }
+    record_dirs(spec)?;
+    let out = run(spec, owner, "backup", None);
+    let mut lines = vec![header(k, owner)];
+    lines.extend(out.lines);
+    Ok(Report {
+        code: out.code,
+        lines,
+    })
 }
 
 /// `melt deploy plan` under `fastenv.accounts`: every account's preflight, one block per account. It sends no
@@ -562,7 +736,7 @@ pub(crate) fn scheduler(spec: &Spec) -> Result<Report, String> {
     let mut lines = Vec::new();
     let mut code = 0;
     for (i, a) in scaled {
-        match spawn(spec, a, "scheduler", None, false) {
+        match spawn(spec, a, "scheduler", None, None, false) {
             Ok(c) => running.push((*i, *a, c)),
             Err(e) => {
                 code = 1;
@@ -608,10 +782,12 @@ fn credentials() -> Report {
 /// account by [`spawn`]. It reads the spec on its standard input and prints its report as one line.
 pub(crate) fn child(args: &[String]) -> Result<(i32, String), String> {
     let usage = || {
-        format!("usage: melt deploy {CHILD} <check|deploy|status|stop|scheduler|credentials> <uid> <auto|yes|no>, with the spec on standard input. melt deploy starts it for each fastenv.accounts entry")
+        format!("usage: melt deploy {CHILD} <check|deploy|status|stop|scheduler|credentials|backup> <uid> <auto|yes|no>, or <snapshot <job>|restore <label>|restarted <label>> <uid> <auto|yes|no> <arg>, with the spec on standard input. melt deploy starts it for each fastenv.accounts entry")
     };
-    let [op, uid, jobs] = args else {
-        return Err(usage());
+    let (op, uid, jobs, arg) = match args {
+        [op, uid, jobs] => (op, uid, jobs, None),
+        [op, uid, jobs, arg] => (op, uid, jobs, Some(arg.as_str())),
+        _ => return Err(usage()),
     };
     let uid: u32 = uid.parse().map_err(|_| usage())?;
     let run_jobs = match jobs.as_str() {
@@ -628,19 +804,45 @@ pub(crate) fn child(args: &[String]) -> Result<(i32, String), String> {
     let sub = spec
         .for_account(uid)
         .ok_or_else(|| format!("fastenv.accounts names no account {uid}"))?;
-    let result: Result<(Report, bool), String> = match op.as_str() {
-        "check" => plan_one(&sub, Reach::ReadOnly, NativeDefeat::None, run_jobs),
-        "deploy" => deploy_one(&sub, run_jobs).map(|r| (r, false)),
-        "status" => status_one(&sub).map(|lines| (Report { code: 0, lines }, false)),
-        // The account's spec names one server, so this is the one-server stop.
-        "stop" => stop_one(&sub).map(|r| (r, false)),
-        "credentials" => Ok((credentials(), false)),
-        "scheduler" => {
-            // Its loop events go to the standard output the administrator's process shares.
-            let r = crate::scheduler_wiring::scheduler(&sub)?;
-            return Ok((r.code, r.lines.join("\n") + "\n"));
+    // A refusal before anything is touched is an `Err` of a restore or a backup, which the command reports as exit 2.
+    let refusal = |e: String| {
+        Ok((
+            Report {
+                code: 2,
+                lines: vec![format!("refused: {e}"), "nothing was changed".into()],
+            },
+            false,
+        ))
+    };
+    let mut label: Option<String> = None;
+    let result: Result<(Report, bool), String> = match (op.as_str(), arg) {
+        ("snapshot", Some(job)) => match super::snapshot_before(&sub, job) {
+            Ok((r, l)) => {
+                label = Some(l);
+                Ok((r, false))
+            }
+            Err(e) => Err(format!("the snapshot before job {job} was not taken: {e}")),
+        },
+        ("restore", Some(l)) => super::restore(&sub, l).map(|r| (r, false)).or_else(refusal),
+        ("restarted", Some(l)) => {
+            super::restart_after_restore_elsewhere(&sub, &spec, l).map(|r| (r, false))
         }
-        _ => return Err(usage()),
+        ("backup", None) => super::backup(&sub).map(|r| (r, false)).or_else(refusal),
+        (_, Some(_)) => return Err(usage()),
+        (op, None) => match op {
+            "check" => plan_one(&sub, Reach::ReadOnly, NativeDefeat::None, run_jobs),
+            "deploy" => deploy_one(&sub, run_jobs).map(|r| (r, false)),
+            "status" => status_one(&sub).map(|lines| (Report { code: 0, lines }, false)),
+            // The account's spec names one server, so this is the one-server stop.
+            "stop" => stop_one(&sub).map(|r| (r, false)),
+            "credentials" => Ok((credentials(), false)),
+            "scheduler" => {
+                // Its loop events go to the standard output the administrator's process shares.
+                let r = crate::scheduler_wiring::scheduler(&sub)?;
+                return Ok((r.code, r.lines.join("\n") + "\n"));
+            }
+            _ => return Err(usage()),
+        },
     };
     let (report, changes) = result.unwrap_or_else(|e| {
         (
@@ -655,6 +857,7 @@ pub(crate) fn child(args: &[String]) -> Result<(i32, String), String> {
         "code": report.code,
         "lines": report.lines,
         "changes": changes,
+        "label": label,
     });
     Ok((report.code, format!("{RESULT}{json}\n")))
 }
