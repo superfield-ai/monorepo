@@ -370,7 +370,7 @@ fn the_commands_not_built_for_fastenv_accounts_are_refused_by_name() {
     fs::write(&file, accounts_text(&dir.0)).unwrap();
     let f = file.display().to_string();
     for args in [
-        vec!["backup".to_string(), f.clone()],
+        vec!["backup-worker".to_string(), f.clone()],
         vec!["forget-job".to_string(), f.clone(), "seed".to_string()],
     ] {
         let (code, out) = crate::deploy::cli(&args).unwrap();
@@ -378,6 +378,96 @@ fn the_commands_not_built_for_fastenv_accounts_are_refused_by_name() {
         assert!(out.contains("is not built for fastenv.accounts"), "{out}");
     }
     assert!(!dir.root().exists());
+}
+
+// ---- snapshot, restore, backup and volumes_of per account (feature melt-separate-accounts-snapshot-restore-backup)
+
+/// Two accounts: the database service `db` on 5101 and the guarded job `migrate` on 5102, after it, with a native
+/// `snapshot:` section whose volumes are volumes of 5101's server.
+fn snapshot_text(dir: &Path) -> String {
+    let d = dir.display();
+    format!(
+        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: db, wire_config: {d}/a/op.json, principal: melt-deploy}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: mig, wire_config: {d}/b/op.json, principal: melt-deploy}}\nsnapshot: {{service: db, before: migrate, pg_bin: /usr/lib/postgresql/16/bin, timeout_secs: 5, volume: snaps, volume_dir: {d}/vols/snaps, user: app_admin, database: app, broker_volume: {{volume: pgb, volume_dir: {d}/vols/pgb, main: 6571, maintenance: 6572, staging: 6573, scratch: 6574}}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n{BOUNDS}    after: [db]\n    account: 5102\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    account: 5101\n"
+    )
+}
+
+/// The snapshot parses under `fastenv.accounts`, and only the spec of the database's account keeps it, so only that
+/// account's client runs its tool jobs.
+#[test]
+fn a_snapshot_under_fastenv_accounts_parses_and_belongs_to_the_database_account() {
+    let dir = Dir::new("snapshot-parse");
+    let spec =
+        Spec::parse(&snapshot_text(&dir.0)).expect("a snapshot under fastenv.accounts parses");
+    assert_eq!(super::accounts::snapshot_account(&spec), Some(5101));
+    let db = spec.for_account(5101).unwrap();
+    assert_eq!(db.snapshot.as_ref().map(|s| s.service.as_str()), Some("db"));
+    let mig = spec.for_account(5102).unwrap();
+    assert!(
+        mig.snapshot.is_none(),
+        "the job's account was given the snapshot"
+    );
+    assert_eq!(mig.jobs[0].name, "migrate");
+}
+
+#[test]
+fn a_snapshot_whose_database_names_no_account_is_refused_by_name() {
+    let dir = Dir::new("snapshot-no-account");
+    let text = snapshot_text(&dir.0).replace(
+        "    health: {kind: http, port: 9100, path: /healthz}\n    account: 5101\n",
+        "    health: {kind: http, port: 9100, path: /healthz}\n",
+    );
+    assert_refused(&dir, &text, "snapshot: service db names no account");
+}
+
+/// `melt deploy restore` and `backup` are no longer refused as not built: they reach the per-account path, whose
+/// first check here is the account sockets this test never made. Nothing is written under the runtime root.
+#[test]
+fn restore_and_backup_under_fastenv_accounts_reach_the_account_path() {
+    let dir = Dir::new("snapshot-commands");
+    let file = dir.0.join("spec.yaml");
+    fs::write(&file, snapshot_text(&dir.0)).unwrap();
+    let f = file.display().to_string();
+    for args in [
+        vec!["backup".to_string(), f.clone()],
+        vec!["restore".to_string(), f.clone(), "l1".to_string()],
+    ] {
+        let (code, out) = crate::deploy::cli(&args).unwrap();
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(!out.contains("is not built"), "{args:?}: {out}");
+        assert!(
+            out.contains("refused: fastenv.accounts[0].socket: no socket at"),
+            "{args:?}: {out}"
+        );
+    }
+    assert!(!dir.root().join("native").exists());
+}
+
+/// A job with `volumes_of` and the service it names, on the accounts `job` and `service`.
+fn volumes_of_text(dir: &Path, job: u32, service: u32) -> String {
+    let d = dir.display();
+    format!(
+        "release: r1\nprovider: fastenv\ntier: grant\naccounts: separate\nfastenv:\n  accounts:\n    - {{uid: 5101, socket: {d}/a/fastenv.sock, token_file: {d}/a.token, deployment: db, wire_config: {d}/a/op.json, principal: melt-deploy}}\n    - {{uid: 5102, socket: {d}/b/fastenv.sock, token_file: {d}/b.token, deployment: init, wire_config: {d}/b/op.json, principal: melt-deploy}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/initdb]\n    profile: native-service\n{BOUNDS}    volumes_of: db\n    volumes: {{pgdata: /data}}\n    account: {job}\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    after: [initdb]\n    volumes: {{pgdata: /data}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n    account: {service}\n"
+    )
+}
+
+/// `volumes_of` that names a service of the job's own account parses. One that names a service of another account
+/// is still refused at parse, and the refusal names both accounts.
+#[test]
+fn volumes_of_is_accepted_within_one_account_and_refused_across_accounts_naming_both() {
+    let dir = Dir::new("volumes-of");
+    let same = Spec::parse(&volumes_of_text(&dir.0, 5101, 5101))
+        .expect("volumes_of within one account parses");
+    assert_eq!(same.jobs[0].volumes_of.as_deref(), Some("db"));
+    let err = Spec::parse(&volumes_of_text(&dir.0, 5102, 5101)).unwrap_err();
+    assert!(
+        err.starts_with("jobs.initdb.volumes_of: db runs under account 5101, and initdb runs under account 5102."),
+        "{err}"
+    );
+    assert_refused(
+        &dir,
+        &volumes_of_text(&dir.0, 5102, 5101),
+        "jobs.initdb.volumes_of: db runs under account 5101, and initdb runs under account 5102",
+    );
 }
 
 // ---- the canonical document --------------------------------------------------------------------------------------
@@ -391,6 +481,7 @@ fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
     for gone in [
         "so a spec with `accounts: separate` and that provider is refused at the mapping, as any `user` is",
         "Separate accounts run on melt's own launcher.",
+        "A `snapshot:`, `volumes_of`, `melt deploy restore`, `backup`, `backup-worker` and `forget-job` under `fastenv.accounts`. Each is refused by name",
     ] {
         assert!(!doc.contains(gone), "deploy.md still says: {gone}");
     }
@@ -398,6 +489,10 @@ fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
         "### Separate accounts on the fastenv provider",
         "one fastenv server per workload account",
         "`<root>/native/accounts/<uid>/`",
+        // Where `accounts: separate` is introduced, the per-account rule of snapshot, restore, backup and volumes_of.
+        "The per-account rule for data.",
+        "run their tool jobs under the fastenv server of the account that owns the snapshot's database service",
+        "Snapshot, restore and backup per account.",
     ] {
         assert!(doc.contains(kept), "deploy.md lacks: {kept}");
     }
