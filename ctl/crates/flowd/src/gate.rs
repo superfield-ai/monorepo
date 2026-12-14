@@ -176,7 +176,7 @@ pub fn resolve_gate(
                 request.command,
                 members.join(", ")
             ),
-            None => format!("{} permitted for uid {uid}", request.command),
+            None => done_detail(&request, uid),
         };
         audit(
             log_root,
@@ -189,6 +189,31 @@ pub fn resolve_gate(
         );
         forge_core::bound::wire::GateResponse::Done { output: detail }
     }
+}
+
+/// The `detail` of a policy-plus-audit `done` line. A `force-close` closes a
+/// feature with no gated merge, so its line names the kind, the caller and the
+/// reason beside the id the line already carries
+/// (`forgectl-force-close-unattested`).
+fn done_detail(request: &GateRequest, uid: u32) -> String {
+    let plain = format!("{} permitted for uid {uid}", request.command);
+    if request.command != "force-close" {
+        return plain;
+    }
+    let field = |key: &str| {
+        request
+            .args
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    format!(
+        "{plain}: kind={} caller={} reason={}",
+        field("kind"),
+        field("caller"),
+        field("reason")
+    )
 }
 
 /// The batch name and member ids a `merge-feature --batch` request carries.
@@ -424,6 +449,18 @@ fn resolve_merge_feature(
         .args
         .get("expected_trunk_sha")
         .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    // `forgectl-batch-ci-through-flowd`: a batch or a queued feature sends the
+    // tested commit itself, composed on the expected trunk. Trunk moves to
+    // that commit, not to a merge of it, so the commit pushed is the commit
+    // the ledger run tested.
+    let land_commit = request
+        .args
+        .get("land_commit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let batch_note = batch_of(request)
+        .map(|(name, members)| format!(" (batch {name}, members {})", members.join(", ")))
         .unwrap_or_default();
 
     let reg_project = ctx.registered_projects.get(&request.project);
@@ -787,7 +824,7 @@ fn resolve_merge_feature(
             pid,
             request,
             "done",
-            &output,
+            &format!("{output}{batch_note}"),
             Some(policy_entry),
         );
         GateResponse::Done { output }
@@ -824,6 +861,7 @@ fn resolve_merge_feature(
         policy_check: Some(live_policy_check.clone()),
         receipt_check: receipt_check.clone(),
         now: Some(_now),
+        land_commit,
     });
 
     match outcome {
@@ -835,7 +873,7 @@ fn resolve_merge_feature(
                 pid,
                 request,
                 "done",
-                &detail,
+                &format!("{detail}{batch_note}"),
                 Some(policy_entry),
             );
             GateResponse::Done { output: detail }
@@ -1051,6 +1089,17 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "adopt-merged".to_string(),
+                project,
+                feature_id: feature_id.clone(),
+                repo: "".to_string(),
+                args: args.clone(),
+                admitted_session_id: Some(session.session_id.clone()),
+                session_token: None,
+            },
+            GateAction::ForceClose { feature_id, args } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "force-close".to_string(),
                 project,
                 feature_id: feature_id.clone(),
                 repo: "".to_string(),

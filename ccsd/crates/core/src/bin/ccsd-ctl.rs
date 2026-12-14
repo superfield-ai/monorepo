@@ -11,6 +11,8 @@
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
 //! ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
+//! ccsd-ctl --socket PATH secret retire --path SECRET_PATH
+//! ccsd-ctl secret sync --from-socket SRC --to-socket DST --prefix PREFIX --owner-uid UID [...]
 //! ccsd-ctl --socket PATH signing-key create --name NAME --owner-uid UID [--tier 1]
 //! ccsd-ctl --socket PATH signing-key import --name NAME --owner-uid UID [--tier 1] < KEY.der
 //! ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
@@ -318,6 +320,10 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
   ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
+  ccsd-ctl --socket PATH secret retire --path SECRET_PATH
+  ccsd-ctl secret sync --from-socket SRC --to-socket DST --prefix PREFIX --owner-uid UID
+           [--check] [--adopt] [--accept-source-incarnation N] [--revive PATH]...
+           [--request-out DIR | --bundle FILE]
       (the value is read once, up to 65536 bytes: standard input to its end, or at a terminal everything
        typed up to Ctrl-D, never an argument; a second store of the same path makes a new version and core
        crypto-erases the old one)
@@ -748,6 +754,8 @@ fn random16() -> Result<[u8; 16], Failure> {
 enum Failure {
     Usage(String),
     Core(String),
+    /// `secret sync --check` found drift: its lines are printed, exit 1.
+    Drift,
 }
 
 /// This process's real UID, which core reads from the socket.
@@ -1051,6 +1059,7 @@ fn store_refused(socket: &Path, reply: Message) -> Failure {
     };
     match refused(socket, reply) {
         Failure::Core(m) | Failure::Usage(m) => Failure::Core(format!("{m}; {after}")),
+        Failure::Drift => Failure::Drift,
     }
 }
 
@@ -1718,6 +1727,31 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let a = parse_store_args(it).map_err(Failure::Usage)?;
             secret_store(&socket, a)
         }
+        (Some("secret"), Some(verb @ ("sync" | "retire"))) => {
+            use ccsd_core::secret_sync_client::{retire, sync, CommandError};
+            let done = if verb == "sync" {
+                if socket.is_some() {
+                    return Err(Failure::Usage(
+                        "secret sync takes --from-socket and --to-socket, not --socket".into(),
+                    ));
+                }
+                sync(it, CTL_CORE_TIMEOUT)
+            } else {
+                retire(&need_socket(socket)?, it, CTL_CORE_TIMEOUT)
+            };
+            match done {
+                Ok(o) => {
+                    print!("{}", o.text);
+                    if o.exit == 0 {
+                        Ok(())
+                    } else {
+                        Err(Failure::Drift)
+                    }
+                }
+                Err(CommandError::Usage(e)) => Err(Failure::Usage(e)),
+                Err(CommandError::Core(e)) => Err(Failure::Core(e)),
+            }
+        }
         (Some("signing-key"), Some(verb)) => {
             use ccsd_core::signing_key_client::{command, CommandError};
             let socket = need_socket(socket)?;
@@ -1875,6 +1909,7 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "ccsd-ctl: {e}");
             ExitCode::FAILURE
         }
+        Err(Failure::Drift) => ExitCode::FAILURE,
     };
     let _ = std::io::stdout().flush();
     code

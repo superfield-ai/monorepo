@@ -159,7 +159,19 @@ impl Runtime {
         if other_kind {
             return Err(Refusal::Vault(VaultFault::BadName));
         }
-        let (next, version) = {
+        // A synced path takes its value from its source (ADR 0041). Once it is
+        // retired here, a local store takes it over and its provenance goes.
+        let synced = g
+            .vault
+            .as_ref()
+            .expect("checked")
+            .provenance
+            .get(path)
+            .cloned();
+        if synced.as_ref().is_some_and(|p| !p.retired) {
+            return Err(Refusal::Sync(SyncFault::SyncedPathLocalStore));
+        }
+        let (mut next, version) = {
             let seal = g.seal.as_ref().expect("checked");
             g.vault
                 .as_ref()
@@ -175,6 +187,9 @@ impl Runtime {
                 )
                 .map_err(Refusal::Vault)?
         };
+        if synced.is_some() {
+            next.provenance.remove(path);
+        }
         g.commit_vault_detail(
             next,
             VAULT_IMPORT,
@@ -217,11 +232,21 @@ impl Runtime {
         if g.is_denied(&Scope::Principal(peer_uid)) || g.is_denied(&Scope::Store) {
             return g.refuse_release(peer_uid, digest, Refusal::Denied);
         }
-        let found = g
-            .vault
-            .as_ref()
-            .expect("checked")
+        let v = g.vault.as_ref().expect("checked");
+        // After a restore a synced entry is held until one sync confirms it at
+        // this incarnation, so a value retired at its source after the backup
+        // is not served (ADR 0041).
+        #[cfg(test)]
+        let defeat_hold = g.cfg.defeat_sync_restore_hold;
+        #[cfg(not(test))]
+        let defeat_hold = false;
+        let held = !defeat_hold
+            && v.provenance
+                .get(path)
+                .is_some_and(|p| p.synced_incarnation != v.incarnation);
+        let found = v
             .latest_active(path)
+            .filter(|_| !held)
             .map(|e| (e.owner_uid, e.tier, e.version, e.provider.clone()));
         // A missing secret, a broker's root and another owner's secret look
         // the same to the peer.

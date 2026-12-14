@@ -182,6 +182,28 @@ fn view(
             }
             Err(e) => s.push_str(&format!("roster: refused {e:?}\n")),
         },
+        // A sync export (ADR 0041): the target store, its incarnation, the
+        // recipient key hash and every path and version it lets leave.
+        ccsd_core::approval::ApprovalAction::Export if !payload.is_empty() => {
+            match ccsd_core::runtime::decode_sync_approval_payload(payload) {
+                Some((store, incarnation, rows)) => {
+                    s.push_str(&format!(
+                        "sync export: target store {} incarnation {} recipient_key_hash {}\n",
+                        hex::encode(store),
+                        incarnation,
+                        request
+                            .recipient_key_hash
+                            .map(hex::encode)
+                            .unwrap_or_default()
+                    ));
+                    s.push_str(&format!("sync export: {} paths\n", rows.len()));
+                    for (path, version) in &rows {
+                        s.push_str(&format!("  path {path} version {version}\n"));
+                    }
+                }
+                None => s.push_str("sync export: refused, the payload does not decode\n"),
+            }
+        }
         ccsd_core::approval::ApprovalAction::IncidentClear => {
             match ccsd_core::runtime::describe_incident_clear_payload(payload) {
                 Ok(text) => s.push_str(&text),
@@ -231,8 +253,12 @@ fn payload_signable(
             Ok(())
         }
         A::RosterChange => fault(Roster::decode(payload).map(|_| ())),
+        // A single-path Export has no payload. A sync export (ADR 0041) has
+        // the canonical (target store, incarnation, path and version list).
         A::Export => {
-            if payload.is_empty() {
+            if payload.is_empty()
+                || ccsd_core::runtime::decode_sync_approval_payload(payload).is_some()
+            {
                 Ok(())
             } else {
                 fault(Err(ccsd_core::approval::ApprovalFault::BadPayload))

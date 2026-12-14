@@ -357,6 +357,10 @@ pub fn send_gate_v2(
                 feature_id: feature_id.to_string(),
                 args: args.clone(),
             },
+            "force-close" => GateAction::ForceClose {
+                feature_id: feature_id.to_string(),
+                args: args.clone(),
+            },
             other => {
                 return Err(GateFailure {
                     message: format!("unknown gate command: {other}"),

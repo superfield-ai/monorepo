@@ -179,3 +179,98 @@ fn test_queue_add_of_a_batch_member_is_refused() {
     });
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// `forgectl-batch-ci-through-flowd`: on the push path a queued feature sends
+/// its speculative commit as `head_sha` and the queue's expected trunk parent
+/// as the expected trunk. flowd finds the queue's ledger run under that
+/// commit, and the remote trunk becomes that commit.
+#[test]
+fn test_push_path_of_a_queued_feature_lands_its_speculative_commit() {
+    let _guard = lock_cwd();
+    let (repo, mut db) = repo_with_ready_feature("forgectl-spec-queue-push", "feat-a");
+    let origin = repo.parent().unwrap().join(format!(
+        "{}-origin.git",
+        repo.file_name().unwrap().to_string_lossy()
+    ));
+    let _ = std::fs::remove_dir_all(&origin);
+    sh(&repo, &format!("git init -q --bare {}", origin.display()));
+    sh(&origin, "git symbolic-ref HEAD refs/heads/main");
+    sh(
+        &repo,
+        &format!("git remote add origin {}", origin.display()),
+    );
+    sh(&repo, "git push -q origin main");
+
+    let added = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::QueueAdd {
+                id: "feat-a".to_string(),
+            },
+            None,
+            1,
+        )
+    });
+    assert!(added.is_dirty());
+    let comp = forge_workflow::speculative_queue::compose_speculative_tree(
+        &db,
+        "feat-a",
+        Some(repo.to_str().unwrap()),
+    )
+    .expect("compose feat-a succeeds");
+    let branch_sha = db.features["feat-a"].branch_sha.clone().unwrap();
+    assert_ne!(
+        comp.commit_sha, branch_sha,
+        "the queue tests a composed commit"
+    );
+    if let Some(entry) = db.queue_entry_mut("feat-a") {
+        entry.speculative_tree = Some(comp.tree_sha.clone());
+        entry.speculative_commit = Some(comp.commit_sha.clone());
+        entry.speculative_entries = comp.entries_included.clone();
+        entry.expected_trunk_parent = Some(comp.expected_trunk_parent.clone());
+    }
+
+    let push = forge_flowd::config::PushConfig {
+        remote: "origin".to_string(),
+        key: PathBuf::from("/nonexistent/unused-for-local-remotes"),
+        git_identity: "flowd <flowd@test-node>".to_string(),
+    };
+    let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push));
+    set_flowd_socket(&mut db, &socket, "spec-queue-push");
+    // The queue's ledger run is under the speculative commit only.
+    let hash = db.config().ci_cost_workflow_hash();
+    seed_passing_run(&log_root, "spec-queue-push", &comp.commit_sha, &hash);
+
+    let outcome = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "feat-a".to_string(),
+                no_push: false,
+                batch: false,
+            },
+            None,
+            0,
+        )
+    });
+    assert_eq!(outcome.exit_code(), 0);
+    let remote = forge_git::run_in(
+        "git",
+        &["rev-parse", "main"],
+        Some(origin.to_str().unwrap()),
+    );
+    assert_eq!(
+        remote.stdout.trim(),
+        comp.commit_sha,
+        "the remote trunk is the speculative commit"
+    );
+    assert_eq!(
+        in_dir(&repo, || forge_git::git_head_sha("main")).unwrap(),
+        comp.commit_sha
+    );
+    assert_eq!(db.features["feat-a"].status, FeatureStatus::Merged);
+    assert_eq!(db.queue_position("feat-a"), None);
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&origin);
+}

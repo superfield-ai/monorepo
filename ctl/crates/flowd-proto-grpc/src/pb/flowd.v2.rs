@@ -966,6 +966,10 @@ pub enum GateActionType {
     /// adopt-merged-external-evidence: policy plus audit only; carries
     /// feature_id and data_json. The caller performs the local write.
     AdoptMerged = 7,
+    /// forgectl-force-close-unattested: policy plus audit only; carries
+    /// feature_id and data_json (kind, caller, reason, commit). The caller
+    /// performs the local write.
+    ForceClose = 8,
 }
 impl GateActionType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -981,6 +985,7 @@ impl GateActionType {
             Self::Import => "IMPORT",
             Self::ReleaseTag => "RELEASE_TAG",
             Self::AdoptMerged => "ADOPT_MERGED",
+            Self::ForceClose => "FORCE_CLOSE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -993,6 +998,7 @@ impl GateActionType {
             "IMPORT" => Some(Self::Import),
             "RELEASE_TAG" => Some(Self::ReleaseTag),
             "ADOPT_MERGED" => Some(Self::AdoptMerged),
+            "FORCE_CLOSE" => Some(Self::ForceClose),
             _ => None,
         }
     }

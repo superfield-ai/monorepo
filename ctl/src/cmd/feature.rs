@@ -19,6 +19,7 @@ pub(super) fn supports(command: &Commands) -> bool {
         Commands::AddFeature { .. }
             | Commands::SetStatus { .. }
             | Commands::AdoptMerged { .. }
+            | Commands::ForceClose { .. }
             | Commands::Reopen { .. }
             | Commands::RemoveFeature { .. }
             | Commands::SetBranch { .. }
@@ -152,43 +153,27 @@ pub(super) fn execute(
                 ci_output: None,
                 adopted_ci_evidence: None,
                 superseded_merge_commits: Vec::new(),
+                force_closes: Vec::new(),
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
             CommandOutcome::changed()
         }
 
-        Commands::SetStatus { id, status } => {
-            if status != FeatureStatus::Wontfix {
-                println!(
-                    "set-status now only accepts wontfix — every other status is derived \
-                     automatically by sync-branch/sync-all, or set by merge-feature. To mark \
-                     this out of scope: forgectl set-status {} wontfix. If the record is junk \
-                     rather than work you decided against, delete it instead: forgectl \
-                     remove-feature {} — wontfix is a verdict, not a delete.",
-                    id, id
-                );
-                return CommandOutcome::refused();
-            }
-            match db.get_feature_mut(&id) {
-                Some(f) => {
-                    if !Database::status_transition_valid(f.status, status) {
-                        println!(
-                            "Invalid transition: {} -> {} (status can only move forward)",
-                            f.status, status
-                        );
-                        return CommandOutcome::refused();
-                    }
-                    f.status = status;
-                    println!("Updated {} status to {}", id, f.status);
-                    CommandOutcome::changed()
-                }
-                None => {
-                    println!("Feature {} not found", id);
-                    CommandOutcome::refused()
-                }
-            }
+        Commands::SetStatus { id, status: _ } => {
+            // Owner decision, 12 December 2026: a close without a gated merge
+            // is `force-close`, marked unattested. Nothing is set by hand.
+            println!("{}", set_status_refusal(&id));
+            CommandOutcome::refused()
         }
+
+        Commands::ForceClose {
+            id,
+            merged,
+            wontfix: _,
+            commit,
+            reason,
+        } => force_close_command(db, &id, merged, commit.as_deref(), &reason, agent, now),
 
         Commands::AdoptMerged {
             id,
@@ -196,6 +181,9 @@ pub(super) fn execute(
             ci_exit,
             replace,
         } => {
+            // Every call, before anything else: its exit code and stdout stay
+            // as they were until `forgectl-adopt-merged-removed`.
+            eprintln!("{ADOPT_MERGED_DEPRECATED}");
             let trunk = db.effective_default_branch().to_string();
             let Some(sha) = resolve_commit(&commit) else {
                 println!(
@@ -777,6 +765,21 @@ pub(super) fn execute(
                     println!("  Problem: {}", f.problem);
                     println!("  Branch: {}", f.branch_name);
                     println!("  Status: {}", f.status);
+                    if let Some(line) = f.unattested_line() {
+                        println!("  {}", line);
+                    }
+                    for close in f.force_closes.iter().filter(|c| c.reopened_at.is_some()) {
+                        println!(
+                            "  Force-close history: {} by {} at {}: {} (reopened at {})",
+                            close.kind,
+                            close.by,
+                            forge_core::plan::schema::instant_label(close.at),
+                            close.reason,
+                            forge_core::plan::schema::instant_label(
+                                close.reopened_at.unwrap_or_default()
+                            )
+                        );
+                    }
                     if let Some(completion) = completion {
                         let when = match completion.resolution {
                             forge_core::plan::schema::CompletionResolution::Exact => {
@@ -1207,6 +1210,142 @@ fn announce_completion(db: &mut Database, id: &str, now: u64) {
 }
 
 /// The full sha a commit-ish names in this repository, if it names one.
+/// What `adopt-merged` prints on stderr on every call (owner decision,
+/// 12 December 2026).
+pub(crate) const ADOPT_MERGED_DEPRECATED: &str = "adopt-merged is deprecated and will be removed: \
+     land with merge-feature, or close plan debris with force-close";
+
+/// What `set-status` prints for every value it is given.
+pub(crate) fn set_status_refusal(id: &str) -> String {
+    format!(
+        "set-status is removed (owner decision, 12 December 2026): every status is derived by \
+         sync-branch/sync-all, or set by merge-feature. To close {id} without a gated merge, for \
+         plan cleanup only: forgectl force-close {id} --wontfix --reason <text> (it is marked \
+         UNATTESTED). If the record is junk rather than work, delete it instead: forgectl \
+         remove-feature {id} (a close is a verdict, not a delete). Nothing changed."
+    )
+}
+
+/// `force-close`: refuse what the plan says cannot be closed, ask flowd's
+/// policy, then write the close (`forgectl-force-close-unattested`).
+fn force_close_command(
+    db: &mut Database,
+    id: &str,
+    merged: bool,
+    commit: Option<&str>,
+    reason: &str,
+    agent: Option<&str>,
+    now: u64,
+) -> CommandOutcome {
+    use forge_core::force_close::{NotLanded, Refusal, Request};
+    let kind = if merged {
+        forge_core::ForceCloseKind::Merged
+    } else {
+        forge_core::ForceCloseKind::Wontfix
+    };
+    let caller = crate::caller_of(agent).to_string();
+    let trunk = db.effective_default_branch().to_string();
+    let branch_name = db
+        .features
+        .get(id)
+        .map(|f| f.branch_name.clone())
+        .unwrap_or_default();
+    // `--merged` without `--commit` records the branch tip itself.
+    let sha = match (merged, commit) {
+        (false, _) => None,
+        (true, Some(given)) => match resolve_commit(given) {
+            Some(sha) => Some(sha),
+            None => {
+                println!(
+                    "force-close refused (unknown-commit): {given} does not name a commit in \
+                     this repository. Fetch it first, then rerun. Nothing changed."
+                );
+                return CommandOutcome::refused();
+            }
+        },
+        (true, None) => forge_git::git_branch_exists(&branch_name)
+            .then(|| forge_git::git_head_sha(&branch_name))
+            .flatten(),
+    };
+    let branch = sha
+        .as_deref()
+        .and_then(|sha| local_branch_tip(&branch_name, sha));
+    let landed = sha.as_deref().map(|sha| forge_core::force_close::Landed {
+        sha,
+        on_trunk: forge_git::git_is_ancestor(sha, &trunk),
+        branch: branch.as_ref(),
+    });
+    let request = Request {
+        kind,
+        by: &caller,
+        reason,
+        landed,
+    };
+    let refuse = |why: Refusal| {
+        let detail = match &why {
+            Refusal::UnknownFeature => format!("feature {id} not found"),
+            Refusal::BlankReason => "the reason must not be empty or blank".to_string(),
+            Refusal::AlreadyDone { status } => format!("{id} is already {status}"),
+            Refusal::NoCommit => format!(
+                "{id} has no local branch '{branch_name}' to take a tip from; name the trunk \
+                 commit with --commit"
+            ),
+            Refusal::NotLanded(NotLanded::NotOnTrunk) => format!(
+                "{} is not reachable from trunk '{trunk}'",
+                sha.as_deref().unwrap_or("the commit")
+            ),
+            Refusal::NotLanded(NotLanded::BranchNotContained { branch, tip, sha }) => format!(
+                "branch {branch} tip {tip} is not contained in {sha}; the commit did not land \
+                 the branch"
+            ),
+        };
+        println!(
+            "force-close refused ({}): {detail}. Nothing changed.",
+            why.reason()
+        );
+        CommandOutcome::refused()
+    };
+    let recorded = match forge_core::force_close::check(db, id, &request) {
+        Ok(recorded) => recorded,
+        Err(why) => return refuse(why),
+    };
+    // flowd's policy decides who may close without a gated merge, and its
+    // audit line names the caller, the kind and the reason. The plan write
+    // stays here, as for `merge-feature --no-push`.
+    if let Err(failure) = crate::send_gate(
+        db.config(),
+        "force-close",
+        id,
+        serde_json::json!({
+            "kind": kind.as_str(),
+            "caller": caller,
+            "reason": reason,
+            "commit": recorded,
+        }),
+    ) {
+        eprintln!("{}", failure.message());
+        return CommandOutcome::with_code(failure.exit_code());
+    }
+    if let Err(why) = forge_core::force_close::force_close(db, id, &request, now) {
+        return refuse(why);
+    }
+    let at = match &recorded {
+        Some(sha) => format!(" at {sha} (on {trunk})"),
+        None => String::new(),
+    };
+    println!("Force-closed {id} as {kind}{at}. UNATTESTED: no gated merge; reason: {reason}");
+    if let Some(f) = db.features.get(id) {
+        let open = f.open_checklist_items();
+        if !open.is_empty() {
+            println!(
+                "  {} acceptance item(s) stay open; nothing ticked them.",
+                open.len()
+            );
+        }
+    }
+    CommandOutcome::changed()
+}
+
 fn resolve_commit(commit: &str) -> Option<String> {
     resolve_object(&format!("{}^{{commit}}", commit))
 }

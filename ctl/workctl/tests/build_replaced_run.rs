@@ -243,6 +243,7 @@ impl Fixture {
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
+            force_closes: Vec::new(),
         });
         db.save(&self.db).expect("seed the ready feature");
     }

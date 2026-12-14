@@ -74,6 +74,7 @@ impl Plan {
         if let Caps::Set(value) = caps {
             cmd.env(CAPS, value);
         }
+        support::lib_helpers::allow_force_close(&mut cmd, args);
         cmd
     }
 
@@ -157,7 +158,10 @@ fn plan_edit_commands_run_under_every_caps_value() {
             (true, vec!["set-criteria", "a", "--criterion", "it works"]),
             (true, vec!["add-dependency", "a", "--depends-on", "b"]),
             (true, vec!["bump-now", "a"]),
-            (false, vec!["set-status", "b", "wontfix"]),
+            (
+                false,
+                vec!["force-close", "b", "--wontfix", "--reason", "test"],
+            ),
             (true, vec!["reopen", "b"]),
             (
                 false,

@@ -27,10 +27,18 @@
 //!   `Retry-After` capped by `backoff_cap`, and one fresh-token retry on a 401 under a provider that refreshes.
 //!   A nextLink or deltaLink must keep the base URL's scheme, host and port, so a page cannot send the bearer token
 //!   elsewhere. No error, log or ledger row carries a link: only `source::token_digest`.
+//! - Every delta GET (the start URL, each nextLink and each deltaLink) carries `Prefer: <GraphDeltaConfig.prefer>`,
+//!   by default [`GRAPH_DELTA_PREFER`], `deltashowsharingchanges, hierarchicalsharing`. A SharePoint library the app
+//!   reads through a grant by list or by item (`Sites.Selected` with `Lists.SelectedOperations.Selected` or
+//!   `ListItems.SelectedOperations.Selected`) answers a delta round without it with the drive root alone, which looks
+//!   like an empty library. With it the round lists every item the app may read. `prefer: None` sends no `Prefer`.
+//!   With the header the feed leaves the drive root item out. The source does not invent one: a caller that rebuilds
+//!   paths reads the root id from [`GraphDeltaSource::root_item_id`] (carbonext finding of 2026-12-14,
+//!   `docs/decisions.md`).
 //! - Reconciliation level 3 (`TokenSource::enumerate_round`) is refused with a clear error. Levels 1 and 2 hold.
 //! - `fetch_content` downloads one item's file through `/drives/{id}/items/{item}/content`. Graph answers 302 to a
 //!   short-lived pre-authenticated URL on another host. It is followed once, with no bearer token
-//!   (`ItemFetcher::fetch_content`), and no error carries it, only its digest.
+//!   (`ItemFetcher::fetch_content`), and no error carries it, only its digest. Neither GET carries `Prefer`.
 //!
 //! It is blocking, like `HttpApiSource`: call it from a blocking thread, never from inside an async task.
 
@@ -52,6 +60,10 @@ use std::time::Duration;
 /// The version of a deleted item that carries no tag.
 pub const DELETED_VERSION: &str = "deleted";
 
+/// The `Prefer` value every delta GET sends by default. Without it, a library granted by list or by item lists only
+/// the drive root (`docs/decisions.md`, 2026-12-14).
+pub const GRAPH_DELTA_PREFER: &str = "deltashowsharingchanges, hierarchicalsharing";
+
 pub struct GraphDeltaConfig {
     /// A label for the stream, used in the stream key.
     pub name: String,
@@ -70,6 +82,9 @@ pub struct GraphDeltaConfig {
     pub trust_public_roots: bool,
     /// Sent as `$top` on the first request of a full round. `None` leaves the page size to Graph.
     pub page_size: Option<usize>,
+    /// Sent as the `Prefer` header on every delta GET: the start URL, each nextLink and each deltaLink. `new()` sets
+    /// [`GRAPH_DELTA_PREFER`]. `None` sends no `Prefer`. `fetch_content` and `root_item_id` never send it.
+    pub prefer: Option<String>,
     pub timeout: Duration,
     pub max_attempts: u32,
     pub backoff_base: Duration,
@@ -93,6 +108,7 @@ impl GraphDeltaConfig {
             trust_pem: None,
             trust_public_roots: false,
             page_size: None,
+            prefer: Some(GRAPH_DELTA_PREFER.to_string()),
             timeout: Duration::from_secs(30),
             max_attempts: 5,
             backoff_base: Duration::from_millis(200),
@@ -141,6 +157,17 @@ impl GraphDeltaConfig {
                 crate::http::MAX_PAGE_SIZE
             ));
         }
+        if let Some(p) = &self.prefer {
+            if p.trim().is_empty() {
+                return Err("prefer must not be empty: set None to send no Prefer header".into());
+            }
+            // An HTTP header value: visible ASCII, space and tab. CR, LF and every other control byte are refused.
+            if !p.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b)) {
+                return Err(
+                    "prefer holds a byte that is not legal in an HTTP header value, such as CR or LF".into(),
+                );
+            }
+        }
         self.http().check()
     }
 }
@@ -155,6 +182,7 @@ impl fmt::Debug for GraphDeltaConfig {
             .field("trusted", &self.trust_pem.is_some())
             .field("trust_public_roots", &self.trust_public_roots)
             .field("page_size", &self.page_size)
+            .field("prefer", &self.prefer)
             .finish_non_exhaustive()
     }
 }
@@ -365,6 +393,40 @@ impl GraphDeltaSource {
         )
     }
 
+    /// The drive root: `{base_url}/drives/{drive_id}/root`, the drive id escaped as one path segment.
+    pub fn root_url(&self) -> String {
+        format!(
+            "{}/drives/{}/root",
+            self.cfg.base_url,
+            segment(&self.cfg.drive_id)
+        )
+    }
+
+    /// The drive root item's id. The delta feed leaves the root out when it is asked for sharing changes (the default
+    /// [`GraphDeltaConfig::prefer`]), so a caller that rebuilds paths reads it here. It GETs
+    /// [`GraphDeltaSource::root_url`] through the same attempt loop and trust rule as the delta GETs: bounded retries,
+    /// `Retry-After` capped by `backoff_cap`, one fresh-token retry on a 401, and the body capped at
+    /// `max_response_bytes`. It sends no `Prefer`. No error carries the URL.
+    pub fn root_item_id(&self) -> Result<String, SourceError> {
+        let what = "the drive root request";
+        let body = match self.http.get_or_gone(&self.root_url(), what, &[])? {
+            Gone::Body(b) => b,
+            Gone::Resync(_) => {
+                return Err(SourceError::Unavailable(format!(
+                    "{what}: the provider refused it"
+                )))
+            }
+        };
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(o)) => text(&o, "id").ok_or_else(|| {
+                SourceError::Contract(format!("{what}: the root item has no usable \"id\""))
+            }),
+            _ => Err(SourceError::Unavailable(format!(
+                "{what}: the response is not a JSON object"
+            ))),
+        }
+    }
+
     /// Download a drive item's file. `item_id` is the Graph item id, the element's `id`, not the melt item id. It
     /// GETs [`GraphDeltaSource::content_url`] with the provider's token, and follows Graph's 302 to the
     /// pre-authenticated download URL once, with no bearer (`ItemFetcher::fetch_content`). A body over `cap` is
@@ -406,7 +468,14 @@ impl TokenSource for GraphDeltaSource {
                 t.to_string()
             }
         };
-        let body = match self.http.get_or_gone(&url, "the delta request")? {
+        let prefer: Vec<(&'static str, &str)> = self
+            .cfg
+            .prefer
+            .as_deref()
+            .map(|p| ("prefer", p))
+            .into_iter()
+            .collect();
+        let body = match self.http.get_or_gone(&url, "the delta request", &prefer)? {
             Gone::Body(b) => b,
             Gone::Resync(reason) => return Err(TokenError::Resync(reason)),
         };
@@ -481,6 +550,37 @@ mod tests {
             },
             "page_size",
         );
+    }
+
+    #[test]
+    fn config_prefer_defaults_to_sharing_and_refuses_a_bad_header_value() {
+        assert_eq!(
+            GRAPH_DELTA_PREFER,
+            "deltashowsharingchanges, hierarchicalsharing"
+        );
+        let c = cfg("http://127.0.0.1:9/v1.0");
+        assert_eq!(c.prefer.as_deref(), Some(GRAPH_DELTA_PREFER));
+        assert!(c.check().is_ok());
+        let with = |p: Option<&str>| GraphDeltaConfig {
+            prefer: p.map(str::to_string),
+            ..cfg("http://127.0.0.1:9/v1.0")
+        };
+        assert!(with(None).check().is_ok(), "None sends no Prefer");
+        assert!(with(Some("deltashowsharingchanges")).check().is_ok());
+        assert!(with(Some("a,\tb")).check().is_ok(), "a tab is legal");
+        for bad in [
+            "",
+            "  ",
+            "a\r\nX-Evil: 1",
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\x7fb",
+            "caf\u{e9}",
+        ] {
+            let e = with(Some(bad)).check().expect_err(bad);
+            assert!(e.contains("prefer"), "{e:?} should name prefer");
+        }
     }
 
     #[test]

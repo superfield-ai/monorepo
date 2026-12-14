@@ -56,15 +56,15 @@ fn scratch(name: &str) -> PathBuf {
 /// under the system temp directory — no checkout this suite can dirty — so the
 /// question no longer has an answer that varies.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    crate::support::forgectl()
-        .current_dir(beside(store))
+    let mut cmd = crate::support::forgectl();
+    cmd.current_dir(beside(store))
         .arg("--db")
         .arg(store)
         .args(args)
         .env_remove("FORGECTL_AGENT")
-        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
-        .output()
-        .expect("the forgectl binary must be runnable")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key());
+    support::lib_helpers::allow_force_close(&mut cmd, args);
+    cmd.output().expect("the forgectl binary must be runnable")
 }
 
 /// The scratch directory a store lives in — every store in this file is a
@@ -256,7 +256,10 @@ fn store_with_an_archive(name: &str) -> (PathBuf, PathBuf) {
     );
     ok(&store, &["group-add-feature", "e1", "open"]);
     ok(&store, &["group-add-feature", "e1", "dropped"]);
-    ok(&store, &["set-status", "dropped", "wontfix"]);
+    ok(
+        &store,
+        &["force-close", "dropped", "--wontfix", "--reason", "test"],
+    );
 
     (root, store)
 }
@@ -368,7 +371,8 @@ fn an_archived_id_answers_show_feature_and_export_like_an_active_one() {
         dropped
     );
     assert_eq!(dropped["completed_at"], completed_at);
-    assert_eq!(dropped["completion_outcome"], "wontfix");
+    // Dropped with `force-close --wontfix`, so the export says so.
+    assert_eq!(dropped["completion_outcome"], "force-wontfix");
     assert_eq!(dropped["completion_source"], "established");
     assert_eq!(dropped["completion_resolution"], "exact");
     assert_eq!(
@@ -514,16 +518,35 @@ fn reopening_a_wontfix_feature_puts_it_back_in_the_active_set() {
         store.join("features/dropped.yaml").is_file(),
         "and the active copy has to actually be there"
     );
+    // The archive adds exactly two keys, and the reopen stamps the
+    // force-close that dropped it `reopened_at` (`forgectl-force-close-unattested`).
+    // Apart from those, the file that comes back is the file that went in.
+    let after = std::fs::read_to_string(store.join("features/dropped.yaml")).unwrap();
+    let strip = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("reopened_at:"))
+            .map(str::to_string)
+            .collect()
+    };
+    let archived_keys: Vec<&str> = before
+        .lines()
+        .filter(|l| l.starts_with("outcome:") || l.starts_with("completed_at:"))
+        .collect();
     assert_eq!(
-        std::fs::read_to_string(store.join("features/dropped.yaml")).unwrap(),
-        before
-            .strip_suffix(&format!(
-                "outcome: 'wontfix'\ncompleted_at: {}\n",
-                before.rsplit_once("completed_at: ").unwrap().1.trim_end()
-            ))
-            .expect("the archive adds exactly two keys, last"),
+        archived_keys.len(),
+        2,
+        "the archive adds exactly two keys: {before}"
+    );
+    let went_in: Vec<String> = strip(&before)
+        .into_iter()
+        .filter(|l| !l.starts_with("outcome:") && !l.starts_with("completed_at:"))
+        .collect();
+    assert_eq!(
+        strip(&after),
+        went_in,
         "and the file that comes back is the file that went in"
     );
+    assert!(after.contains("reopened_at:"), "{after}");
 
     let ready = ok(&store, &["show-ready"]);
     assert!(
@@ -624,7 +647,10 @@ fn no_command_describes_an_archived_record_from_its_stub() {
     let month = filed_month(&store);
     // Finish the second feature too, so the group follows both of them in and
     // an archived *group* is in the picture as well as an archived feature.
-    ok(&store, &["set-status", "open", "wontfix"]);
+    ok(
+        &store,
+        &["force-close", "open", "--wontfix", "--reason", "test"],
+    );
 
     let shown = ok(&store, &["show-group", "e1"]);
     assert!(
@@ -716,7 +742,10 @@ fn store_with_an_archived_phase(name: &str) -> (PathBuf, PathBuf) {
     ok(&store, &["group-add-feature", "e0", "done1"]);
     ok(&store, &["group-add-feature", "e1", "open1"]);
     ok_replan(&store, &["set-group-depends", "e1", "--depends-on", "e0"]);
-    ok(&store, &["set-status", "done1", "wontfix"]);
+    ok(
+        &store,
+        &["force-close", "done1", "--wontfix", "--reason", "test"],
+    );
 
     (root, store)
 }
@@ -863,7 +892,10 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
             "feature/dropped",
         ],
     );
-    ok(&store, &["set-status", "dropped", "wontfix"]);
+    ok(
+        &store,
+        &["force-close", "dropped", "--wontfix", "--reason", "test"],
+    );
     assert!(archived_feature(&store).is_file());
 
     let out = crate::support::forgectl()
@@ -935,7 +967,10 @@ fn an_archived_id_reports_its_derived_state_like_an_active_one() {
     ok_gate(&store, &["set-ci", "dropped", "--green", "true"]);
 
     let active = ok(&store, &["show-feature", "dropped"]);
-    ok(&store, &["set-status", "dropped", "wontfix"]);
+    ok(
+        &store,
+        &["force-close", "dropped", "--wontfix", "--reason", "test"],
+    );
     assert!(
         archived_feature(&store).is_file(),
         "the fixture must archive"

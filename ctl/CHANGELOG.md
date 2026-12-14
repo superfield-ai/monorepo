@@ -2,7 +2,23 @@
 
 The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
-## Unreleased
+## 0.24.0
+
+- `force-close <id> --merged [--commit <sha>] | --wontfix --reason <text>`
+  closes a feature without a gated merge, for plan cleanup only (owner
+  decision, 12 December 2026). It runs no CI and ticks nothing. Every reader
+  marks the feature `UNATTESTED`: `show-feature`, `show --completed`,
+  `archive-status --month`, and the export's `completion_outcome`
+  (`force-merged`, `force-wontfix`). `archive-status` counts it on its own
+  line, never as merged. It is in flowd's gate family: a policy that does not
+  list `force-close` refuses it with exit 3. A feature file that carries the
+  close is written at format version 8, which forgectl 0.23.0 and older refuse
+  to load, as for an open-criteria merge.
+- `set-status` is removed: every value, `wontfix` included, is refused with
+  exit 6, naming `force-close` and `remove-feature`. Scripts that ran
+  `set-status <id> wontfix` move to `force-close <id> --wontfix --reason <text>`.
+- `adopt-merged` prints a deprecation line on stderr on every call. Its exit
+  codes and stdout are unchanged. It is removed in a later release.
 
 **All hosts must upgrade together.** Every host that writes a plan installs this
 release before any of them runs `adopt-merged` on a feature with open criteria.
@@ -13,9 +29,20 @@ release before any of them runs `adopt-merged` on a feature with open criteria.
   that tip, and trunk moves once, by compare-and-swap, to the tested commit.
   Every member is marked merged in the same save. `queue-reconcile` finishes a
   batch that crashed after trunk moved. `queue-add` refuses a batch member.
-  `merge-feature --batch` without `--no-push` refuses `batch-push-not-built`.
   Batch records live in `local.json`; forgectl 0.23.0 and older keep them and
   do not read them.
+- `run-ci <name> --batch` runs CI on a batch tip through flowd. The ledger line
+  is under the tip sha, and the verdict goes on the batch record with the run
+  id and the tip tree. No member's CI fields change. Under an executor trust
+  policy only this flowd run clears a batch, never a hand-run record, and the
+  receipt of that run on the tip answers for every member's own receipt.
+  `merge-feature <name> --batch` without `--no-push` now pushes: flowd needs a
+  passing ledger run for the tip and moves the remote trunk to the tip commit
+  itself. A push that fails leaves a pending push naming the tip.
+- `merge-feature <id>` on the push path for a queued feature sends its
+  speculative commit, so the queue's ledger run counts and the remote trunk
+  is that commit. flowd reads a new optional `land_commit` request field, so
+  upgrade flowd together with forgectl.
 - `adopt-merged` on a feature with an open checklist item records the merge and
   leaves the feature `merged-pending-criteria`. Ticking the last item completes
   it, dated by that tick.

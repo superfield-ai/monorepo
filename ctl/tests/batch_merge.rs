@@ -8,9 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::support;
-use support::lib_helpers::{plan_commit_count, start_scratch_flowd_granting, xdg_config_home_for};
+use support::lib_helpers::{
+    plan_commit_count, seed_passing_run, start_scratch_flowd_granting, xdg_config_home_for,
+};
 
 const EXIT_REFUSED: i32 = 6;
+
+/// Pinned, like the other run_ci end-to-end tests.
+const ALPINE: &str =
+    "alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6";
 
 struct Batch {
     root: PathBuf,
@@ -288,6 +294,104 @@ impl Batch {
             );
         }
     }
+}
+
+impl Batch {
+    /// A bare `origin` holding `main`, and a fresh flowd whose `push:` section
+    /// names it. With `reject`, the remote refuses every update.
+    fn with_push(&mut self, reject: bool) -> PathBuf {
+        let origin = self.root.join("origin.git");
+        git(
+            &self.root,
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(
+            &self.repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&self.repo, &["push", "-q", "origin", "main"]);
+        if reject {
+            let hook = origin.join("hooks/pre-receive");
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            assert!(Command::new("chmod")
+                .arg("+x")
+                .arg(&hook)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let push = forge_flowd::config::PushConfig {
+            remote: "origin".to_string(),
+            key: PathBuf::from("/nonexistent/unused-for-local-remotes"),
+            git_identity: "flowd <flowd@test-node>".to_string(),
+        };
+        let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push));
+        self.xdg = xdg_config_home_for(&socket);
+        self.log_root = log_root;
+        origin
+    }
+
+    /// A passing flowd ledger run for `sha` under the hash of a trunk with no
+    /// `.forgectl.yaml`.
+    fn seed(&self, sha: &str) {
+        let hash = forge_core::config::ci_cost_workflow_hash_of(None).unwrap();
+        seed_passing_run(&self.log_root, "proj", sha, &hash);
+    }
+
+    fn land_with_push(&self, name: &str) -> Output {
+        self.run(&["merge-feature", name, "--batch"])
+    }
+
+    fn last_audit(&self) -> String {
+        let audit = std::fs::read_to_string(self.log_root.join("gate-audit.jsonl")).unwrap();
+        audit.lines().last().unwrap().to_string()
+    }
+
+    /// Write an executor trust policy into the plan store.
+    fn trust_policy(&self) {
+        let dir = self.store.join(forge_core::executor_trust::TRUST_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("policy.yaml"), "project_id: proj\ngeneration: 1\n").unwrap();
+        git(&self.store, &["add", "-A"]);
+        git(
+            &self.store,
+            &["commit", "-q", "-m", "executor-trust: policy"],
+        );
+    }
+
+    /// An executor trust policy that trusts one receipt key, and the key file
+    /// a CI run signs its receipt with (`FORGECTL_RECEIPT_KEY`).
+    fn trusted_key(&self) -> PathBuf {
+        let key_path = self.root.join("keys").join("node.key");
+        let (key, _) =
+            forge_flowd::receipt::ReceiptKey::load_or_generate(&key_path, None, "test").unwrap();
+        forge_core::executor_trust::trust_executor(
+            &self.store,
+            "proj",
+            forge_flowd_protocol::TrustedExecutor {
+                key_id: key.key_id().to_string(),
+                public_key: key.public_key_hex(),
+                allowed_profiles: Vec::new(),
+            },
+            &forge_core::node::Signer::default(),
+        )
+        .unwrap();
+        key_path
+    }
+
+    /// The flowd ledger lines for `sha`.
+    fn ledger_lines(&self, sha: &str) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(self.log_root.join("runs.jsonl")).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["sha"] == sha)
+            .collect()
+    }
+}
+
+fn remote_main(origin: &Path) -> String {
+    git(origin, &["rev-parse", "main"])
 }
 
 fn three(name: &str) -> Batch {
@@ -793,13 +897,254 @@ fn a_flowd_that_denies_the_caller_refuses_the_landing_and_an_allowing_one_audits
     );
 }
 
+// --- `forgectl-batch-ci-through-flowd`: the push path and `run-ci --batch` ---
+
+/// The push request carries the tip as `head_sha`: flowd's refusal names the
+/// tip. A hand-run record is not a flowd run, so with no ledger line flowd
+/// refuses, exit 6, and nothing lands locally or on the remote.
 #[test]
-fn a_batch_landing_with_a_push_is_not_built() {
-    let b = three("push");
+fn a_batch_push_with_only_a_hand_run_record_is_refused_by_flowd_and_lands_nothing() {
+    let mut b = three("push-refused");
+    let origin = b.with_push(false);
     assert!(b.compose("n", &["a", "b", "c"]).status.success());
     b.record_pass("n");
     let trunk = b.rev("main");
-    let said = b.refused(&["merge-feature", "n", "--batch"]);
-    assert!(said.contains("batch-push-not-built"), "{said}");
+    let tip = b.rev("integration/n");
+    let o = b.land_with_push("n");
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+    assert!(
+        out(&o).contains(&format!("flowd has no passing run for {tip}")),
+        "{}",
+        out(&o)
+    );
     b.assert_nothing_landed(&trunk, &["a", "b", "c"]);
+    assert_eq!(remote_main(&origin), trunk, "nothing pushed");
+    assert_eq!(b.show("n")["state"], "composed");
+    assert!(b.last_audit().contains("\"refused\""), "{}", b.last_audit());
+}
+
+/// With a passing ledger run for the tip, the remote trunk becomes the tip
+/// commit, every member reads Merged, and flowd's one audit line names the
+/// batch and every member.
+#[test]
+fn a_batch_push_with_a_passing_ledger_run_moves_the_remote_trunk_to_the_tip() {
+    let mut b = three("push-lands");
+    let origin = b.with_push(false);
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    b.record_pass("n");
+    let tip = b.rev("integration/n");
+    b.seed(&tip);
+    let o = b.land_with_push("n");
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(
+        remote_main(&origin),
+        tip,
+        "the remote trunk is the tip commit"
+    );
+    assert_eq!(b.rev("main"), tip, "the local trunk followed");
+    for id in ["a", "b", "c"] {
+        assert_eq!(b.status(id), "merged", "{id}");
+    }
+    assert_eq!(b.show("n")["state"], "landed");
+    let line = b.last_audit();
+    assert!(
+        line.contains("\"done\"") && line.contains("batch n") && line.contains("members a, b, c"),
+        "{line}"
+    );
+    assert!(!b.repo.join(".git/forgectl-push-pending").exists());
+}
+
+/// A push that cannot complete leaves a pending push naming the tip. The
+/// local trunk is at the tip and every member reads Merged.
+#[test]
+fn a_batch_push_that_fails_leaves_a_pending_push_naming_the_tip() {
+    let mut b = three("push-pending");
+    let origin = b.with_push(true);
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    b.record_pass("n");
+    let trunk = b.rev("main");
+    let tip = b.rev("integration/n");
+    b.seed(&tip);
+    let o = b.land_with_push("n");
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(b.rev("main"), tip);
+    assert_eq!(remote_main(&origin), trunk, "the remote refused the push");
+    for id in ["a", "b", "c"] {
+        assert_eq!(b.status(id), "merged", "{id}");
+    }
+    let pending = std::fs::read_to_string(b.repo.join(".git/forgectl-push-pending")).unwrap();
+    let fields: Vec<&str> = pending.trim_end().splitn(3, '\t').collect();
+    assert_eq!(fields[..2], ["main", tip.as_str()], "{pending}");
+}
+
+/// Under an executor trust policy a hand-run record does not clear the batch,
+/// even one recorded before the policy existed, and a new one is refused.
+#[test]
+fn a_hand_run_record_under_an_executor_trust_policy_leaves_the_batch_not_green() {
+    let b = three("trust-hand-run");
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    b.record_pass("n");
+    b.trust_policy();
+    let trunk = b.rev("main");
+    let o = b.land("n");
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+    assert!(out(&o).contains("batch-not-green"), "{}", out(&o));
+    assert!(out(&o).contains("only a flowd run counts"), "{}", out(&o));
+    b.assert_same_reasons("n", &o);
+    b.assert_nothing_landed(&trunk, &["a", "b", "c"]);
+    let tip = b.rev("integration/n");
+    let tree = b.rev("integration/n^{tree}");
+    let file = b.evidence("n", "pass", &tip, &tree, "");
+    let said = b.refused(&["batch-record", "n", "--evidence", file.to_str().unwrap()]);
+    assert!(said.contains("executor trust policy"), "{said}");
+}
+
+/// `run-ci --batch` refuses before any run starts, exit 6: after a trunk
+/// commit (`run-stale`), after a commit on the batch branch, and for an
+/// unknown batch. No ledger line and no run id appear.
+#[test]
+fn run_ci_batch_refuses_a_stale_trunk_a_moved_tip_and_an_unknown_batch() {
+    let b = three("run-ci-refusals");
+    assert!(b.compose("n", &["a", "b"]).status.success());
+    let tip = b.rev("integration/n");
+    git(
+        &b.repo,
+        &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+    );
+    let said = b.refused(&["run-ci", "n", "--batch"]);
+    assert!(said.contains("run-stale"), "{said}");
+    assert!(!said.contains("run id"), "no run started: {said}");
+    assert!(b.ledger_lines(&tip).is_empty());
+    assert_eq!(b.show("n")["verdict"], "untested");
+
+    assert!(b.compose("m", &["c"]).status.success());
+    git(&b.repo, &["checkout", "-q", "integration/m"]);
+    git(
+        &b.repo,
+        &["commit", "-q", "--allow-empty", "-m", "fix here"],
+    );
+    git(&b.repo, &["checkout", "-q", "main"]);
+    let said = b.refused(&["run-ci", "m", "--batch"]);
+    assert!(said.contains("batch-tip-moved"), "{said}");
+
+    let said = b.refused(&["run-ci", "ghost", "--batch"]);
+    assert!(said.contains("no-such-batch"), "{said}");
+}
+
+/// A batch whose trunk names a CI command and a pinned image, so `run-ci
+/// --batch` has something to run in a container.
+fn batch_with_ci(name: &str, command: &str) -> Batch {
+    let b = Batch::new(name, &[], false);
+    std::fs::write(
+        b.repo.join(".forgectl.yaml"),
+        format!("ci:\n  command: '{command}'\n  image: '{ALPINE}'\n"),
+    )
+    .unwrap();
+    git(&b.repo, &["add", "-A"]);
+    git(&b.repo, &["commit", "-q", "-m", "ci"]);
+    for (id, file) in [("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")] {
+        b.add_member(id, file);
+    }
+    b
+}
+
+/// The pinned image the end-to-end runs use, pulled once.
+fn pull_alpine() {
+    forge_ci::prefetch::ensure_pinned_image(ALPINE).unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// A green `run-ci --batch` stores a green flowd verdict with the run id and
+/// the tip tree, writes one passing ledger line under the tip sha, changes no
+/// member's CI fields, and the batch then lands with `--no-push`.
+#[test]
+fn a_green_run_ci_batch_records_the_verdict_on_the_batch_and_the_batch_lands() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: run-ci --batch runs a real CI container"
+    );
+    pull_alpine();
+    let b = batch_with_ci("run-ci-green", "true");
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    let tip = b.rev("integration/n");
+    let before: Vec<serde_json::Value> = ["a", "b", "c"]
+        .iter()
+        .map(|id| b.derived()["features"][id]["ci_checks_green"].clone())
+        .collect();
+    let o = b.run(&["run-ci", "n", "--batch"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let shown = b.show("n");
+    assert_eq!(shown["verdict"], "green", "{shown}");
+    assert_eq!(shown["evidence"]["source"], "flowd");
+    assert_eq!(shown["evidence"]["sha"], tip.as_str());
+    assert_eq!(
+        shown["evidence"]["tree"],
+        b.rev("integration/n^{tree}").as_str()
+    );
+    assert!(shown["evidence"]["run_id"].is_string(), "{shown}");
+    let lines = b.ledger_lines(&tip);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["exit_code"], 0);
+    let after: Vec<serde_json::Value> = ["a", "b", "c"]
+        .iter()
+        .map(|id| b.derived()["features"][id]["ci_checks_green"].clone())
+        .collect();
+    assert_eq!(before, after, "no member's ci_checks_green changed");
+
+    let o = b.land("n");
+    assert!(o.status.success(), "{}", out(&o));
+    for id in ["a", "b", "c"] {
+        assert_eq!(b.status(id), "merged", "{id}");
+    }
+}
+
+/// A red `run-ci --batch` stores a red verdict, leaves the batch composed and
+/// every member as it was, and the landing refuses `batch-not-green`.
+#[test]
+fn a_red_run_ci_batch_reads_red_and_the_landing_refuses() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: run-ci --batch runs a real CI container"
+    );
+    pull_alpine();
+    let b = batch_with_ci("run-ci-red", "false");
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    let trunk = b.rev("main");
+    let o = b.run(&["run-ci", "n", "--batch"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let shown = b.show("n");
+    assert_eq!(shown["verdict"], "red", "{shown}");
+    assert_eq!(shown["state"], "composed");
+    assert_eq!(shown["members"].as_array().unwrap().len(), 3);
+    let o = b.land("n");
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+    assert!(out(&o).contains("batch-not-green"), "{}", out(&o));
+    b.assert_nothing_landed(&trunk, &["a", "b", "c"]);
+}
+
+/// Under an executor trust policy a green flowd run clears the batch.
+#[test]
+fn a_green_run_ci_batch_clears_the_batch_under_an_executor_trust_policy() {
+    forge_test_skip::not_run_without!(
+        forge_sandbox::docker_available(),
+        "a Docker daemon: run-ci --batch runs a real CI container"
+    );
+    pull_alpine();
+    let b = batch_with_ci("run-ci-trust", "true");
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    let key = b.trusted_key();
+    let o = b.land("n");
+    assert!(out(&o).contains("batch-not-green"), "{}", out(&o));
+    // The members never ran CI alone: the receipt of the batch's own run on
+    // the tip answers for them.
+    let o = b
+        .cmd(&["run-ci", "n", "--batch"])
+        .env("FORGECTL_RECEIPT_KEY", &key)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", out(&o));
+    let o = b.land("n");
+    assert!(o.status.success(), "{}", out(&o));
+    for id in ["a", "b", "c"] {
+        assert_eq!(b.status(id), "merged", "{id}");
+    }
 }

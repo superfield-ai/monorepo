@@ -410,6 +410,9 @@ impl Inner {
         vault::write_new(&newp, &bytes).map_err(vf)?;
         #[cfg(any(test, feature = "test-kill-at-step"))]
         seal_migration::crash("before_activation")?;
+        if kind == crate::journal::VAULT_SYNC_IMPORT {
+            secret_sync::kill_point(secret_sync::KILL_TARGET_BEFORE_COMMIT_RECORD);
+        }
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, action, id, epoch, outcome).with_detail(detail);
         let committed = self.commit(
@@ -424,6 +427,9 @@ impl Inner {
         if let Err(e) = committed {
             let _ = fs::remove_file(&newp);
             return Err(e);
+        }
+        if kind == crate::journal::VAULT_SYNC_IMPORT {
+            secret_sync::kill_point(secret_sync::KILL_TARGET_AFTER_COMMIT_RECORD);
         }
         #[cfg(any(test, feature = "test-kill-at-step"))]
         if let Err(e) = seal_migration::crash("after_activation") {
