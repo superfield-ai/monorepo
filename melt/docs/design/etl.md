@@ -98,7 +98,15 @@ Other rules:
 - No error, report or ledger row carries a link, only a short digest.
 - Reconciliation level 3 is refused (`TokenSource::enumerate_round`). Levels 1 and 2 hold.
 
-Proof: `tests/graph_delta.rs` runs against a fake Graph drive on 127.0.0.1 and real Postgres. The defeat runs are in `docs/decisions.md`, 2026-11-13.
+The sharing `Prefer` header (feature `melt-etl-graph-delta-sends-sharing-prefer`, `docs/decisions.md`, 2026-12-14):
+
+- Every delta `GET` carries `Prefer: deltashowsharingchanges, hierarchicalsharing` by default. That covers the start URL, each `@odata.nextLink` and each `@odata.deltaLink`. The value is the public const `melt_etl::graph::GRAPH_DELTA_PREFER`.
+- Why: a SharePoint library the app reads through a grant by list or by item (`Sites.Selected` with `Lists.SelectedOperations.Selected` or `ListItems.SelectedOperations.Selected`) answers a delta round without it with the drive root alone, once per page. That looks like an empty library. With the header the round lists every item the app may read.
+- `GraphDeltaConfig::prefer` holds the value. Set another value to send it verbatim, or `None` to send no `Prefer`. `check()` refuses an empty value and any byte that is not legal in an HTTP header value, such as CR or LF.
+- With the header the feed leaves the drive root item out. The source does not invent one. A caller that rebuilds paths reads the root id from `GraphDeltaSource::root_item_id`, which GETs `{base_url}/drives/{drive_id}/root` through the same attempt loop and trust rule. No error carries its URL.
+- `fetch_content`, its redirect hop and `root_item_id` send no `Prefer`. `HttpApiSource` and `fetch_item` send none either.
+
+Proof: `tests/graph_delta.rs` runs against a fake Graph drive on 127.0.0.1 and real Postgres. Its sharing-gated mode lists only the root without the header. The defeat runs are in `docs/decisions.md`, 2026-11-13 and 2026-12-14.
 
 ## Downloading a file through a redirect
 

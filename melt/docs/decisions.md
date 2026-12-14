@@ -4,6 +4,41 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-14: the Graph delta source sends `Prefer: deltashowsharingchanges, hierarchicalsharing` by default
+
+Status: engineering choice inside the strategy, for feature `melt-etl-graph-delta-sends-sharing-prefer`, owner approved 14 December 2026. It changes no direction. Source: carbonext finding `2026-12-14-graph-delta-prefer-header.md` (carbonext issue 187, diagnostics PR 204, `ontology/docs/infra/sharepoint-diagnostics.md`).
+Choice:
+- `GraphDeltaConfig` has `prefer: Option<String>`. `GraphDeltaConfig::new` sets it to the public const `GRAPH_DELTA_PREFER`, `deltashowsharingchanges, hierarchicalsharing`. Every delta `GET` sends it as `Prefer`: the start URL, each `@odata.nextLink` and each `@odata.deltaLink`. `None` sends no `Prefer`. `check()` refuses an empty value and any byte not legal in an HTTP header value, such as CR or LF.
+- `fetch_content`, its redirect hop and the new `root_item_id` send no `Prefer`. `HttpApiSource` and `fetch_item` are unchanged.
+- `GraphDeltaSource::root_item_id()` GETs `{base_url}/drives/{drive_id}/root` through the delta attempt loop and trust rule, and returns the root id. No error carries the URL. The feed is not changed: the source does not invent a root element.
+- Reason: on a SharePoint library an Entra app reads through `Sites.Selected` with `Lists.SelectedOperations.Selected` or `ListItems.SelectedOperations.Selected`, a delta round with no `Prefer` returns the drive root alone on each page and ends with a deltaLink. The caller cannot tell that from an empty library. With the header the same round listed every item (carbonext production tenant, 14 December 2026: 98 pages, 57,567 unique items with the header, the root only without it).
+- With the header Graph leaves the drive root out of the feed, so a caller that rebuilds paths needs the root id from another call. `root_item_id` is that call, under the same retry and token rules as the feed.
+- On by default: without it the narrow grant fails silently, as an empty library. A caller that wants the old request sets `prefer: None`.
+Alternatives: no header and a carbonext workaround (refused: the owner ruled that carbonext must not work around it locally, and every Graph consumer would write it again); a hard-coded header with no option (not taken: a caller may need another value or none); having the source inject a root element into the feed (not taken: it would invent an item Graph did not send, with a tag the source cannot know).
+Not proven: no live Microsoft endpoint. The tests run a fake Graph drive on 127.0.0.1 whose sharing-gated mode answers the drive root alone to a delta request whose `Prefer` lacks either preference.
+Tests: `crates/melt-etl/tests/graph_delta.rs` (`prefer_` tests) and `graph::tests::config_prefer_defaults_to_sharing_and_refuses_a_bad_header_value`. Defeat runs, 14 December 2026:
+- With `GraphDeltaConfig::new` setting `prefer` to `None`, `prefer_a_drive_granted_by_item_lists_every_item_with_the_sharing_header` fails because only the root lands:
+
+```text
+test prefer_a_drive_granted_by_item_lists_every_item_with_the_sharing_header ... FAILED
+thread 'prefer_a_drive_granted_by_item_lists_every_item_with_the_sharing_header' (85) panicked at melt/crates/melt-etl/tests/graph_delta.rs:962:5:
+assertion `left == right` failed: every item lands exactly once
+  left: (3, 1, 2)
+ right: (3, 5, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 10.46s
+```
+
+- With `Prefer` sent only on the start URL, `prefer_a_custom_value_rides_every_delta_request` fails on the nextLink request:
+
+```text
+test prefer_a_custom_value_rides_every_delta_request ... FAILED
+thread 'prefer_a_custom_value_rides_every_delta_request' (53) panicked at melt/crates/melt-etl/tests/graph_delta.rs:1046:9:
+assertion `left == right` failed: the followed nextLink carries the custom Prefer verbatim
+  left: None
+ right: Some("hierarchicalsharing; deltashowsharingchanges, odata.track-changes")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 9.33s
+```
+
 ## 2026-12-13: `melt/v0.1.1` is the melt pin of carbonext 0.2.0, and melt crates have their own version line
 
 Status: owner decision of 13 December 2026, relayed by the carbonext release planning session: cut `melt/v0.1.1` for carbonext 0.2.0 and leave `melt/v0.1.0` where it is. The rules are in [design/new.md](design/new.md), "Pinning" and "How the melt version moves", and in `melt/CHANGELOG.md`.
