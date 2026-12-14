@@ -136,6 +136,33 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     {
         cfg.defeat_rotation_policy = s.defeat_rotation_policy;
     }
+    // Test-only: the clock runs ahead by the seconds the named file holds,
+    // read on every call, so a process test can move a daemon past a window
+    // (the sync offer of ADR 0041) without waiting.
+    #[cfg(feature = "test-sync-knobs")]
+    if let Some(file) = std::env::var_os("CCSD_TEST_CLOCK_SKEW_FILE") {
+        let base = system_clock();
+        cfg.clock = std::sync::Arc::new(move || {
+            let skew = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            base().saturating_add(skew)
+        });
+    }
+    #[cfg(feature = "test-sync-knobs")]
+    {
+        let cap = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        };
+        cfg.sync_caps = ccsd_core::runtime::SyncCaps {
+            vault_entries: cap("CCSD_TEST_SYNC_VAULT_CAP"),
+            set_entries: cap("CCSD_TEST_SYNC_MAX_ENTRIES"),
+            set_bytes: cap("CCSD_TEST_SYNC_MAX_BYTES"),
+        };
+    }
     #[cfg(feature = "test-unopenable-signing-key")]
     {
         cfg.unopenable_signing_key = std::env::var_os("CCSD_TEST_UNOPENABLE_SIGNING_KEY").is_some();

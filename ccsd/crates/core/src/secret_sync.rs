@@ -62,6 +62,15 @@ pub const MAX_SYNC_BYTES: usize = 32 * 1024 * 1024;
 /// one wire byte string with the request and the signatures beside it.
 pub const MAX_SYNC_APPROVAL_PAYLOAD: usize = 48 * 1024;
 
+/// Lower caps a process test sets (feature `test-sync-knobs`). Each `None`
+/// keeps the shipped cap.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncCaps {
+    pub vault_entries: Option<usize>,
+    pub set_entries: Option<usize>,
+    pub set_bytes: Option<usize>,
+}
+
 const KEY_HASH_DOMAIN: &[u8] = b"ccsd-secret-sync-key-v1\0";
 const SALT: &[u8] = b"ccsd-secret-sync-v1";
 const ENTRY_DOMAIN: &str = "ccsd-secret-sync-entry-v1";
@@ -175,7 +184,7 @@ impl SyncFault {
     }
 }
 
-fn sf(f: SyncFault) -> Refusal {
+pub(super) fn sf(f: SyncFault) -> Refusal {
     Refusal::Sync(f)
 }
 
@@ -437,6 +446,15 @@ fn plan_row(
 }
 
 impl Inner {
+    #[cfg(any(test, feature = "test-sync-knobs"))]
+    fn sync_caps(&self) -> SyncCaps {
+        self.cfg.sync_caps
+    }
+    #[cfg(not(any(test, feature = "test-sync-knobs")))]
+    fn sync_caps(&self) -> SyncCaps {
+        SyncCaps::default()
+    }
+
     /// The administrator check of an export and an import. The defeat run of
     /// `secret_sync_tests.rs` turns it off.
     fn require_sync_admin(&self, uid: u32) -> Result<(), Refusal> {
@@ -632,8 +650,9 @@ impl Runtime {
             .collect();
         let listed: Vec<(String, u64)> = plan.iter().map(|p| (p.0.clone(), p.1)).collect();
         let payload = approval_payload(&offer.store_id, offer.incarnation, &listed);
-        let over =
-            plan.len() > MAX_SYNC_ENTRIES || (team && payload.len() > MAX_SYNC_APPROVAL_PAYLOAD);
+        let caps = g.sync_caps();
+        let over = plan.len() > caps.set_entries.unwrap_or(MAX_SYNC_ENTRIES)
+            || (team && payload.len() > MAX_SYNC_APPROVAL_PAYLOAD);
         if over {
             return g.refuse_sync(uid, act, sf(SyncFault::SetOverCap));
         }
@@ -642,8 +661,10 @@ impl Runtime {
             (false, SYNC_EXPORT_RUN) if x.bundle.is_empty() => {}
             (false, _) => return g.refuse_sync(uid, act, sf(SyncFault::ExportApprovalMismatch)),
             (true, SYNC_EXPORT_REQUEST) => {
-                let req = g.sync_approval_request(uid, &x.prefix, hash, &payload)?;
-                return Ok(SyncExportReply::Request(req));
+                return match g.sync_approval_request(uid, &x.prefix, hash, &payload) {
+                    Ok(req) => Ok(SyncExportReply::Request(req)),
+                    Err(r) => g.refuse_sync(uid, act, r),
+                };
             }
             (true, SYNC_EXPORT_RUN) => {
                 if x.bundle.is_empty() {
@@ -717,7 +738,7 @@ impl Runtime {
                 Zeroizing::new(Vec::new())
             };
             total += value.len();
-            if total > MAX_SYNC_BYTES {
+            if total > caps.set_bytes.unwrap_or(MAX_SYNC_BYTES) {
                 return Err(sf(SyncFault::SetOverCap));
             }
             entries.push(seal_entry(&key, path, *version, *kind, &value)?);
@@ -980,7 +1001,7 @@ impl Inner {
             .iter()
             .filter(|c| matches!(c.3, Change::Install(_)))
             .count();
-        if vault.len() + installs > MAX_ENTRIES {
+        if vault.len() + installs > self.sync_caps().vault_entries.unwrap_or(MAX_ENTRIES) {
             return Err(sf(SyncFault::VaultFull));
         }
         let base_counter = vault.counter;
@@ -1121,29 +1142,6 @@ impl Inner {
             self.audit_sync_entry(o.uid, &path, version, kind, now)?;
         }
         Ok(())
-    }
-
-    /// Team mode: the approval request of a sync export (ADR 0001 `Export`).
-    fn sync_approval_request(
-        &mut self,
-        _uid: u32,
-        _prefix: &str,
-        _key_hash: [u8; 32],
-        _payload: &[u8],
-    ) -> Result<SyncApprovalRequestWire, Refusal> {
-        Err(sf(SyncFault::ExportApprovalMissing))
-    }
-
-    /// Team mode: verifies and consumes the Export bundle of this exact run.
-    fn sync_consume_approval(
-        &mut self,
-        _uid: u32,
-        _prefix: &str,
-        _key_hash: [u8; 32],
-        _payload: &[u8],
-        _bundle: &[u8],
-    ) -> Result<(), Refusal> {
-        Err(sf(SyncFault::ExportApprovalMismatch))
     }
 }
 

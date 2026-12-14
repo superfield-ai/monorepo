@@ -111,9 +111,11 @@ mod rotation_ops;
 mod scram_verifier;
 #[path = "secret_sync.rs"]
 mod secret_sync;
+#[path = "secret_sync_team.rs"]
+mod secret_sync_team;
 pub use secret_sync::{
     approval_payload as sync_approval_payload, check_prefix as secret_sync_check_prefix,
-    decode_approval_payload as decode_sync_approval_payload, key_hash as sync_key_hash,
+    decode_approval_payload as decode_sync_approval_payload, key_hash as sync_key_hash, SyncCaps,
     SyncExportReply, SyncFault, SYNC_KILL_POINTS,
 };
 #[path = "signing_key_ops.rs"]
@@ -342,6 +344,12 @@ pub struct Config {
     /// `CCSD_TEST_UNOPENABLE_SIGNING_KEY`).
     #[cfg(any(test, feature = "test-unopenable-signing-key"))]
     pub unopenable_signing_key: bool,
+    /// Test-only (feature `test-sync-knobs`, the `ccsd` environment variables
+    /// `CCSD_TEST_SYNC_VAULT_CAP`, `CCSD_TEST_SYNC_MAX_ENTRIES` and
+    /// `CCSD_TEST_SYNC_MAX_BYTES`): lower caps for the secret sync process
+    /// tests (ADR 0041), so a cap is reached without thousands of writes.
+    #[cfg(any(test, feature = "test-sync-knobs"))]
+    pub sync_caps: SyncCaps,
     /// Test-only: a Tier 2 rotation start and its later steps need only one
     /// administrator, not a quorum bundle.
     #[cfg(test)]
@@ -608,6 +616,8 @@ impl Config {
             defeat_first_unreadable_stops: false,
             #[cfg(any(test, feature = "test-unopenable-signing-key"))]
             unopenable_signing_key: false,
+            #[cfg(any(test, feature = "test-sync-knobs"))]
+            sync_caps: SyncCaps::default(),
             #[cfg(test)]
             defeat_approval_quorum: false,
             #[cfg(test)]
