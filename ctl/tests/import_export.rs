@@ -406,3 +406,85 @@ fn import_rejects_invalid_json() {
 
     assert!(err.contains("not valid JSON"), "{}", err);
 }
+
+#[test]
+fn dashboard_views_keep_specs_out_of_the_overview_and_read_one_archive_month() {
+    let path = import_test_path("dashboard-view");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ancient = 1_700_000_000;
+    let mut db = Database::new();
+    let mut active = make_feature("open");
+    active.problem = "summary\nlong spec body".into();
+    active.acceptance_criteria = vec!["full criterion".into()];
+    active.test_plan = vec!["full test plan".into()];
+    active.claimed_at = Some(now.saturating_sub(60));
+    active.claimed_by = Some("tester".into());
+    db.add_feature(active);
+    for (id, at) in [("old", ancient), ("recent", now.saturating_sub(120))] {
+        let mut closed = make_feature(id);
+        closed.status = FeatureStatus::Wontfix;
+        closed.archived_at = Some(at);
+        db.add_feature(closed);
+        db.seed_completion_fact(id, at, plan::schema::CompletionSource::Established);
+    }
+    db.save(&path).unwrap();
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let out = crate::support::forgectl()
+            .args(["--db", path.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let overview = run(&["dashboard-view", "overview"]);
+    let rows = overview["features"].as_object().unwrap();
+    assert!(rows.get("old").is_none());
+    assert!(rows.contains_key("recent"));
+    assert_eq!(overview["archived_features"], 2);
+    let open = &rows["open"];
+    assert_eq!(open["problem"], "summary");
+    assert_eq!(open["claim_state"], "held");
+    assert_eq!(open["specced"], true);
+    for key in [
+        "acceptance_criteria",
+        "test_plan",
+        "ci_output",
+        "lease_elapsed",
+        "lease_remaining",
+    ] {
+        assert!(open.get(key).is_none(), "unexpected overview field {key}");
+    }
+
+    let months = run(&["dashboard-view", "history"]);
+    assert!(months["months"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("2023-11")));
+    let archive = run(&["dashboard-view", "history", "2023-11"]);
+    assert_eq!(archive["features"].as_object().unwrap().len(), 1);
+    assert_eq!(archive["features"]["old"]["status"], "Wontfix");
+
+    let detail = run(&["dashboard-view", "feature", "open"]);
+    assert_eq!(detail["problem"], "summary\nlong spec body");
+    assert_eq!(detail["acceptance_criteria"][0], "full criterion");
+    assert_eq!(detail["test_plan"][0], "full test plan");
+
+    let backup = run(&["export"]);
+    assert_eq!(backup["db"]["features"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        backup["db"]["features"]["open"]["test_plan"][0],
+        "full test plan"
+    );
+
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

@@ -840,6 +840,7 @@ fn typed_line(listed: &str) -> String {
 fn slot_value(slot: &str) -> &'static str {
     match slot {
         "<STATUS>" => "proposed",
+        "<VIEW>" => "overview",
         "<KIND>" => "feature",
         "<VERDICT>" => "none",
         "<RISK>" => "5",

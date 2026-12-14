@@ -94,7 +94,7 @@ export interface ClaimStateResult {
   secsAgo?: number;       // only when expired
 }
 
-export type CompletionOutcome = "merged" | "wontfix";
+export type CompletionOutcome = "merged" | "wontfix" | "force-merged" | "force-wontfix";
 export type CompletionSource = "established" | "guessed" | "unknown";
 export type CompletionResolution = "exact" | "month";
 
@@ -125,7 +125,7 @@ export function completionFromExport(f: ExportedCompletionInput): CompletionFact
   if (!Number.isFinite(at) || at <= 0) {
     throw new Error("forgectl export completion is missing a valid completed_at");
   }
-  if (!f.completion_outcome || !["merged", "wontfix"].includes(f.completion_outcome)) {
+  if (!f.completion_outcome || !["merged", "wontfix", "force-merged", "force-wontfix"].includes(f.completion_outcome)) {
     throw new Error("forgectl export completion is missing a valid completion_outcome");
   }
   if (!f.completion_source || !["established", "guessed", "unknown"].includes(f.completion_source)) {
