@@ -2,7 +2,7 @@
 //
 // `flowd-gate-authority`: the gate-family commands (`merge-feature`,
 // `release-tag`) send a `gate` request to flowd over its unix socket
-// (`docs/technical/daemon.md` §4, §7). `set-ci`, `adopt-merged`,
+// (`docs/technical/daemon.md` §4, §7). `set-ci`,
 // `set-default-branch` and `import` left the family
 // (`forgectl-gate-authority-not-caller-chosen`): this process writes the plan
 // and flowd only answered `done`. The gate is advisory on a developer host,
@@ -350,10 +350,6 @@ pub fn send_gate_v2(
             }
             "import" => GateAction::Import { data: args.clone() },
             "release-tag" => GateAction::ReleaseTag {
-                feature_id: feature_id.to_string(),
-                args: args.clone(),
-            },
-            "adopt-merged" => GateAction::AdoptMerged {
                 feature_id: feature_id.to_string(),
                 args: args.clone(),
             },

@@ -1,0 +1,23 @@
+{
+  "features": {
+    "ext": {
+      "adopted_ci_evidence": null,
+      "branch_behind": false,
+      "branch_sha": null,
+      "ci_checks_green": false,
+      "ci_head_sha": null,
+      "ci_interrupted": false,
+      "ci_output": null,
+      "ci_run_id": null,
+      "ci_tests_collected": 0,
+      "ci_tests_executed": 0,
+      "ci_tests_skipped": 0,
+      "claim_override": null,
+      "claimed_at": null,
+      "claimed_by": null,
+      "draft": true,
+      "merge_commit": null,
+      "mergeable": false
+    }
+  }
+}

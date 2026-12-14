@@ -1,0 +1,27 @@
+format_version: '7 upgrade forgectl past 0.23.0: open criteria, not damaged'
+id: 'ext'
+problem: 'merged with a criterion still open'
+branch_name: 'feature/ext'
+kind: 'feature'
+risk: 5
+priority_rank: 0
+barriers: []
+spec_quality: null
+adhoc: false
+bumped_now: false
+dependencies: []
+acceptance_criteria:
+- 'three passes on main'
+checklist:
+- id: 'legacy-acceptance-criteria'
+  title: 'Acceptance Criteria (legacy)'
+  ordering: 'unordered'
+  items:
+  - id: 'legacy-1'
+    text: 'three passes on main'
+    state: 'pending'
+test_plan: []
+agent_handoff: ''
+expected_touchpoints: []
+test_surfaces: []
+pending_merge: '8eb8dbe52e4e8b56a70ad82e49ff0d06f12ed3d8'

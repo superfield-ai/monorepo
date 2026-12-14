@@ -77,3 +77,25 @@ async fn the_service_hands_a_release_tag_action_to_the_gate_backend() {
     .await;
     assert_eq!(recorder.0.lock().unwrap()[0], action);
 }
+
+/// `forgectl-force-close-unattested`: `force-close` has its own wire value
+/// too, so a v2 daemon's policy decides it by its own name. Moved here when
+/// `gate_action_adopt_merged.rs` went with `adopt-merged`
+/// (`forgectl-adopt-merged-removed`).
+#[test]
+fn force_close_round_trips_through_the_proto_with_its_own_enum_value() {
+    let action = GateAction::ForceClose {
+        feature_id: "x".to_string(),
+        args: serde_json::json!({
+            "project": "ctl",
+            "kind": "force-wontfix",
+            "caller": "owner",
+            "reason": "plan cleanup",
+        }),
+    };
+    let wire: pb::GateAction = action.clone().into();
+    assert_eq!(wire.r#type, pb::GateActionType::ForceClose as i32);
+    assert_eq!(pb::GateActionType::ForceClose as i32, 8);
+    let back: GateAction = wire.try_into().unwrap();
+    assert_eq!(back, action);
+}

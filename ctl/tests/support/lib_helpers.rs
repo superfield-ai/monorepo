@@ -488,12 +488,7 @@ pub fn every_gated_command() -> Vec<Commands> {
             no_push: false,
             batch: false,
         },
-        Commands::AdoptMerged {
-            id: "a".into(),
-            commit: "c28b560".into(),
-            ci_exit: None,
-            replace: None,
-        },
+        Commands::AdoptMerged { args: vec![] },
         Commands::ReleaseTag {
             group: "web".into(),
             tag_version: "1.0.0".into(),

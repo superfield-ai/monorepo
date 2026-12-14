@@ -1,0 +1,19 @@
+{
+  "composition_conflicts": {},
+  "flow_executions": {},
+  "flows": {},
+  "merge_queue": [],
+  "remediation_attempts": {},
+  "sandbox": {
+    "cpus": "",
+    "docker_args": [],
+    "env": [],
+    "image": "",
+    "memory": "",
+    "nested_containers": false,
+    "network": "",
+    "pids": ""
+  },
+  "select_history": [],
+  "vendors": {}
+}

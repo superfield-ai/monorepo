@@ -1901,7 +1901,6 @@ mod tests {
     include!("tests/package_scope.rs");
     include!("tests/verdict_trunk.rs");
     include!("tests/receipt.rs");
-    include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");
     include!("tests/rustc_cache.rs");
     include!("tests/prefetch.rs");

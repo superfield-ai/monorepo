@@ -61,6 +61,27 @@ impl GateContext {
     }
 }
 
+/// The gate commands this daemon answers. Any other name is refused as an
+/// unknown command before policy is read, so a removed command such as
+/// `adopt-merged` (`forgectl-adopt-merged-removed`) can never come back as a
+/// policy-plus-audit `done`.
+pub const GATE_COMMANDS: &[&str] = &[
+    "merge-feature",
+    "release-tag",
+    "force-close",
+    "set-ci",
+    "set-default-branch",
+    "import",
+];
+
+/// The refusal reason for a gate command this daemon does not know.
+pub fn unknown_command_reason(command: &str) -> String {
+    format!(
+        "unknown-command: flowd {} has no gate command '{command}'",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
 /// picking up after the peer check the caller (`server::handle_connection`)
 /// already performed. `uid`/`pid` are `SO_PEERCRED`'s, for the audit line;
@@ -75,6 +96,19 @@ pub fn resolve_gate(
     now: u64,
 ) -> forge_core::bound::wire::GateResponse {
     use forge_core::bound::wire::GateResponse;
+
+    if !GATE_COMMANDS.contains(&request.command.as_str()) {
+        let reason = unknown_command_reason(&request.command);
+        audit(log_root, uid, pid, &request, "refused", &reason, None);
+        return GateResponse::Refused {
+            reason,
+            fix: Some(format!(
+                "send one of: {}. adopt-merged was removed: land with merge-feature, \
+                 or close plan debris with force-close (owner only)",
+                GATE_COMMANDS.join(", ")
+            )),
+        };
+    }
 
     let outcome = match_policy_at(
         &ctx.policy,
@@ -164,8 +198,9 @@ pub fn resolve_gate(
         resolve_merge_feature(&request, ctx, log_root, uid, pid, policy_entry, now)
     } else {
         // `merge-feature --no-push` is the one arm left whose whole answer is `done`: the caller writes the plan, so a
-        // stub socket answering `done` is indistinguishable (CTL-N-5). set-ci, set-default-branch, import and
-        // adopt-merged no longer reach flowd (`forgectl-gate-authority-not-caller-chosen`).
+        // stub socket answering `done` is indistinguishable (CTL-N-5). set-ci, set-default-branch and import
+        // no longer reach flowd (`forgectl-gate-authority-not-caller-chosen`). adopt-merged is removed and
+        // refused above as an unknown command (`forgectl-adopt-merged-removed`).
         // §7.1's table, second row: "Policy + audit only; returns `done`.
         // The caller performs the local write." — nothing else for flowd
         // to do for `set-ci`/`set-default-branch`/`import`,
@@ -1081,17 +1116,6 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 project,
                 feature_id: feature_id.clone(),
                 repo: args_repo(args),
-                args: args.clone(),
-                admitted_session_id: Some(session.session_id.clone()),
-                session_token: None,
-            },
-            GateAction::AdoptMerged { feature_id, args } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "adopt-merged".to_string(),
-                project,
-                feature_id: feature_id.clone(),
-                repo: "".to_string(),
                 args: args.clone(),
                 admitted_session_id: Some(session.session_id.clone()),
                 session_token: None,

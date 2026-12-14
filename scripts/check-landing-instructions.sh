@@ -39,7 +39,7 @@ check() {
   # Each loop reads "<file>:<line>\t<text>": the file and line are one field, $n.
   local n text
   while IFS=$'\t' read -r n text; do
-    [[ "$text" == *adopt-merged* ]] || continue
+    [[ "$text" == *adopt-merged* ]] || continue  # the retired command
     grep -Eq "$dated" <<<"$text" && continue
     [[ "$text" == *retired* ]] && continue
     fail "$n tells a reader to run the retired adopt-merged: ${text:0:120}"
@@ -125,14 +125,14 @@ selftest() {
   }
   local agents="$T/r/AGENTS.md" strategy="$T/r/docs/engineering-strategy.md" skill="$T/r/.claude/skills/cheap-loop/SKILL.md"
   # Defeat run: the old AGENTS.md:44 sentence back.
-  echo '- Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.' >>"$agents"
+  echo '- Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.' >>"$agents"  # the retired command
   expect_fail "old AGENTS merge line" "$agents" "AGENTS.md:$(wc -l <"$agents") tells"
-  # adopt-merged in the cheap-loop skill.
-  sed -i 's/^5\. `git worktree remove/5. `forgectl adopt-merged <id> --commit <sha>`. `git worktree remove/' "$skill"
-  expect_fail "adopt-merged in cheap-loop" "$skill" "SKILL.md:[0-9]+ tells"
+  # The retired adopt-merged in the cheap-loop skill.
+  sed -i 's/^5\. `git worktree remove/5. `forgectl adopt-merged <id> --commit <sha>`. `git worktree remove/' "$skill"  # the retired command
+  expect_fail "adopt-merged in cheap-loop" "$skill" "SKILL.md:[0-9]+ tells"  # the retired command
   # adopt-merged in the Planner only list, on a line with no date and no `retired`.
-  sed -i 's/^- Isolation\. /- Isolation. Then run `forgectl adopt-merged <id>`. /' "$strategy"
-  expect_fail "adopt-merged in Planner only" "$strategy" "engineering-strategy.md:[0-9]+ tells"
+  sed -i 's/^- Isolation\. /- Isolation. Then run `forgectl adopt-merged <id>`. /' "$strategy"  # the retired command
+  expect_fail "adopt-merged in Planner only" "$strategy" "engineering-strategy.md:[0-9]+ tells"  # the retired command
   # A dated line and a retired line may name it; outside "Planner only" the strategy is not checked.
   echo 'Owner decision 1 January 2027: `adopt-merged` was used once.' >>"$agents"
   check "$T/r" || { echo "check-landing-instructions selftest: FAIL: a dated line failed" >&2; exit 1; }

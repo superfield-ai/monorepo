@@ -86,7 +86,7 @@ gate_family! {
     // `merge-feature` (flowd pushes trunk) and `release-tag` (flowd cuts the
     // tag), plus `force-close`, which closes a feature with no gated merge:
     // flowd's policy decides who may, and its audit log names the caller, the
-    // kind and the reason (`forgectl-force-close-unattested`). `set-ci`, `adopt-merged`, `set-default-branch` and `import` write
+    // kind and the reason (`forgectl-force-close-unattested`). `set-ci`, `set-default-branch` and `import` write
     // the plan or the config in this process and flowd only ever answered
     // `done`, so they left the family (`forgectl-gate-authority-not-caller-chosen`).
     // Even for the two that remain the gate is advisory on a developer host:

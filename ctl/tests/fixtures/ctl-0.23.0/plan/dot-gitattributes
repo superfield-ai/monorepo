@@ -1,0 +1,2 @@
+features/*.yaml merge=forgectl-plan
+peers/*.yaml merge=forgectl-plan

@@ -365,12 +365,7 @@ fn gate_commands_are_decided_by_flowd_only() {
             collected: None,
             executed: None,
         },
-        Commands::AdoptMerged {
-            id: "a".into(),
-            commit: "c28b560".into(),
-            ci_exit: None,
-            replace: None,
-        },
+        Commands::AdoptMerged { args: vec![] },
         Commands::SetDefaultBranch {
             branch: "trunkish".into(),
         },

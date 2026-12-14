@@ -336,7 +336,7 @@ pub(super) fn merge_push_args(
 
 /// `ci-flake-audit-and-recheck-log`: log the admission on every audit whose
 /// skip it ran under, and lift the skip of every audit `id` repairs. Run by
-/// `merge-feature` and `adopt-merged` once `id` carries its merge commit.
+/// `merge-feature` once `id` carries its merge commit.
 pub(super) fn flake_audits_after_merge(
     db: &mut Database,
     id: &str,

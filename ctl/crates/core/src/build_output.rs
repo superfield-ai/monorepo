@@ -10,8 +10,8 @@
 //! the dir is freed only once every member is merged or abandoned. A dir with no record is never touched: it is reported
 //! as unowned. A feature missing from the plan is not "merged", so it is kept.
 //!
-//! `forgectl adopt-merged` passes [`release_keeping`] a keeper that moves the
-//! dir's logs out first (`build_logs`).
+//! A completing feature's release passes [`release_keeping`] a keeper that
+//! moves the dir's logs out first (`build_logs`).
 //!
 //! Every path is guarded by [`checked_dir`] (CTL-N-9): it must canonicalise to
 //! an existing directory, not a symlink, strictly under the one build root the
