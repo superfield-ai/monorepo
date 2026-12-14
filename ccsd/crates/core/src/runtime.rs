@@ -109,6 +109,13 @@ mod receipt_ops;
 mod rotation_ops;
 #[path = "scram_verifier.rs"]
 mod scram_verifier;
+#[path = "secret_sync.rs"]
+mod secret_sync;
+pub use secret_sync::{
+    approval_payload as sync_approval_payload, check_prefix as secret_sync_check_prefix,
+    decode_approval_payload as decode_sync_approval_payload, key_hash as sync_key_hash,
+    SyncExportReply, SyncFault, SYNC_KILL_POINTS,
+};
 #[path = "signing_key_ops.rs"]
 mod signing_key_ops;
 #[path = "static_secret.rs"]
@@ -462,6 +469,10 @@ pub struct Config {
     /// Test-only: release a static secret without the typed policy check.
     #[cfg(test)]
     pub(crate) defeat_release_policy: bool,
+    /// Test-only: release a synced entry after a restore before a sync
+    /// confirmed it (the defeat run of the restore hold, ADR 0041).
+    #[cfg(test)]
+    pub(crate) defeat_sync_restore_hold: bool,
     /// Test-only: let a `Team` policy release a static secret over the socket
     /// without an `Allow` rule that names `socket-release`.
     #[cfg(test)]
@@ -656,6 +667,8 @@ impl Config {
             #[cfg(test)]
             defeat_release_policy: false,
             #[cfg(test)]
+            defeat_sync_restore_hold: false,
+            #[cfg(test)]
             defeat_release_explicit_mode: false,
             #[cfg(test)]
             defeat_verifier_policy: false,
@@ -794,6 +807,9 @@ pub enum Refusal {
     /// A code-signing key call was refused. See
     /// [`crate::signing_keys::SigningKeyFault`].
     SigningKey(crate::signing_keys::SigningKeyFault),
+    /// A sync between two stores or a static secret retire was refused (ADR
+    /// 0041). See [`SyncFault`].
+    Sync(SyncFault),
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
     /// A journal write or fsync failed and no durable record of that failure
@@ -851,6 +867,10 @@ pub(crate) mod code_map {
     /// was free (typed signing owns 110 to 125, code-signing keys 126).
     pub const FENCE_BASE: u16 = 130;
     pub const FENCE_COUNT: u16 = crate::runtime::FenceFault::COUNT;
+    /// `SyncFault` as `SYNC_BASE + index` (ADR 0041). The range 150 to 199 was
+    /// free.
+    pub const SYNC_BASE: u16 = 150;
+    pub const SYNC_COUNT: u16 = crate::runtime::SyncFault::COUNT;
     /// The seal service behind the socket is not the configured one (ADR 0038).
     /// The fixed range 24 to 29 was free.
     pub const SEAL_SERVICE_NOT_AUTHENTICATED: u16 = 24;
@@ -884,7 +904,8 @@ pub(crate) mod code_map {
         assert!(crate::typed_sign::TYPED_SIGN_CODE_BASE + 16 <= SIGNING_KEY);
         assert!(SIGNING_KEY < FENCE_BASE);
         assert!(FENCE_BASE + FENCE_COUNT <= SCHEDULE_BASE);
-        assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= 200);
+        assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= SYNC_BASE);
+        assert!(SYNC_BASE + SYNC_COUNT <= 200);
         // The fixed codes 1 to 21 stay below the proxy range.
         assert!(21 < PROXY_BASE);
         assert!(SEAL_SERVICE_NOT_AUTHENTICATED < PROXY_BASE && SEAL_SERVICE_NOT_AUTHENTICATED > 23);
@@ -940,6 +961,7 @@ impl Refusal {
             Self::Approval(f) => code_map::APPROVAL_BASE + (*f as u16),
             Self::Fence(f) => code_map::FENCE_BASE + f.index(),
             Self::SigningKey(_) => code_map::SIGNING_KEY,
+            Self::Sync(f) => code_map::SYNC_BASE + (*f as u16),
             Self::Unavailable => code_map::UNAVAILABLE,
             Self::JournalFault => code_map::JOURNAL_FAULT,
             Self::NoIncidentBlock => code_map::NO_INCIDENT_BLOCK,
@@ -1172,6 +1194,8 @@ struct Inner {
     fence: Option<crate::fencing::Fence>,
     /// Refusal bounds and unreadable-key notes of code-signing (ADR 0040).
     signing_audit: signing_key_ops::SigningAudit,
+    /// The sync offers this store holds as a target (ADR 0041). Memory only.
+    sync: secret_sync::SyncState,
 }
 
 pub struct Runtime {
@@ -1297,6 +1321,8 @@ struct Replay {
     team: team_ops::TeamState,
     /// The shard migration this store is part of (ADR 0019), from the journal.
     migration: migration::MigState,
+    /// The per-path records the last sync commit is owed (ADR 0041).
+    sync_owed: Option<secret_sync::SyncOwed>,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -1332,6 +1358,7 @@ impl Replay {
             rotations: BTreeMap::new(),
             team: team_ops::TeamState::default(),
             migration: migration::MigState::None,
+            sync_owed: None,
         }
     }
 
@@ -1342,6 +1369,13 @@ impl Replay {
         self.seen_any = true;
         self.clean = matches!(event, Event::CleanShutdown { .. });
         self.high_water = self.high_water.max(event.time());
+        secret_sync::SyncOwed::track(
+            &mut self.sync_owed,
+            event,
+            audit
+                .and_then(|a| AuditRecord::decode(&a.bytes).ok())
+                .as_ref(),
+        );
         if let Some(a) = audit {
             AuditRecord::decode(&a.bytes).map_err(|_| corrupt("undecodable audit"))?;
             self.audit_head = a.hash();
@@ -1456,7 +1490,8 @@ impl Replay {
                         journal::VAULT_IMPORT
                         | journal::VAULT_RETIRE
                         | journal::VAULT_TEAM
-                        | journal::VAULT_SEAL_MIGRATE,
+                        | journal::VAULT_SEAL_MIGRATE
+                        | journal::VAULT_SYNC_IMPORT,
                         Some((prev, _)),
                     ) => *counter == prev + 1,
                     _ => false,
@@ -1727,6 +1762,7 @@ impl Runtime {
             fence: None,
             signing_audit: Default::default(),
             receipts,
+            sync: Default::default(),
         };
         #[cfg(test)]
         inner.fail_appends_if_asked();
@@ -1902,6 +1938,7 @@ impl Runtime {
             receipts,
             fence,
             signing_audit: Default::default(),
+            sync: Default::default(),
         };
         #[cfg(test)]
         inner.fail_appends_if_asked();
@@ -1926,6 +1963,8 @@ impl Runtime {
         // The earlier life may have ended before it recorded a step that
         // `fence.log` holds. Recorded before anything is answered.
         inner.record_logged_fence_steps(std::mem::take(&mut replay.fence_records))?;
+        // A sync commit whose per-path records a crash cut off gets them now.
+        inner.write_owed_sync_entries(replay.sync_owed.take())?;
         let mut invalidated = Vec::new();
         if reconcile {
             let ids: Vec<[u8; 16]> = inner
@@ -2833,6 +2872,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::JournalFault => code_map::JOURNAL_FAULT,
             Refusal::NoIncidentBlock => code_map::NO_INCIDENT_BLOCK,
             Refusal::SigningKey(_) => 150,
+            Refusal::Sync(f) => 180 + *f as u16,
             _ => 0,
         }
 }

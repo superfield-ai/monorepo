@@ -106,6 +106,7 @@ pub mod seal;
 pub mod seal_client;
 pub mod seal_qualification;
 pub mod seal_wire;
+pub mod secret_sync_client;
 pub mod session_keep;
 pub mod shipper;
 pub mod signing_key_client;

@@ -320,6 +320,20 @@ impl TargetSession {
     pub fn public(&self) -> &[u8] {
         &self.public
     }
+
+    /// Consumes the private half in one X25519 agreement with `peer` and
+    /// hands the shared secret to `f`. A low-order `peer` (an all-zero shared
+    /// secret) is refused. Used by the sync transport (ADR 0041).
+    pub(super) fn agree<R>(self, peer: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, Refusal> {
+        agreement::agree_ephemeral(
+            self.private,
+            &agreement::UnparsedPublicKey::new(&agreement::X25519, peer),
+            |s| (s.iter().any(|b| *b != 0)).then(|| f(s)),
+        )
+        .ok()
+        .flatten()
+        .ok_or(Refusal::Unavailable)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

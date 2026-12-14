@@ -195,6 +195,20 @@ pub enum Action {
     /// `detail` holds the bytes and the records before (the first 16 bytes)
     /// and after (the next 16 bytes) the switch, each 8 bytes big endian.
     JournalCompacted = 119,
+    /// A sync export (ADR 0041), written before the first sealed frame
+    /// leaves, or its refusal. `session_id` is the target store ID and
+    /// `detail` binds the target incarnation, the recipient key hash and each
+    /// path's name digest, source version and row kind. A list for `--check`
+    /// has zeros for `session_id` and the digest of the prefix. Never a value.
+    SyncExport = 120,
+    /// A sync import committed (ADR 0041), or its refusal. The first 8 bytes
+    /// of `session_id` count the per-path records that follow; `detail` binds
+    /// each installed or retired path's name digest, source version and kind.
+    SyncImport = 121,
+    /// One path a sync import installed or retired. `detail` is the name
+    /// digest; `session_id` holds the source version (8 bytes big endian) and
+    /// the row kind.
+    SyncEntry = 122,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

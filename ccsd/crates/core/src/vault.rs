@@ -254,6 +254,28 @@ pub struct TeamAnchor {
 /// Longest roster or policy the anchor holds.
 const MAX_ANCHOR_PART: usize = 1024 * 1024;
 
+/// Where a synced path came from (ADR 0041). It rides in the sealed manifest,
+/// so a backup, a restore, a seal migration and a KEK rotation keep it, and the
+/// manifest tag covers it. Names and versions only, never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    pub source_store: [u8; 16],
+    pub source_incarnation: u64,
+    pub source_version: u64,
+    /// The source retired the path, or this store retired it locally.
+    pub retired: bool,
+    /// The incarnation of this store at the last sync that confirmed the
+    /// path. A restore raises the incarnation, so a synced entry is held
+    /// until a sync confirms it again.
+    pub synced_incarnation: u64,
+    /// The vault counter of the commit that last installed or retired it.
+    pub changed_at: u64,
+}
+
+/// Provenance state on disk.
+const PROVENANCE_ACTIVE: u64 = 1;
+const PROVENANCE_RETIRED: u64 = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub store_id: [u8; 16],
@@ -265,6 +287,10 @@ pub struct Vault {
     /// The team roster and policy the store held at the last team change or
     /// vault creation. `None` for a store that never had a roster.
     pub team: Option<TeamAnchor>,
+    /// Provenance of each synced path (ADR 0041), empty for a store that never
+    /// imported a sync. An empty table encodes as nothing, so such a vault's
+    /// bytes are as before.
+    pub provenance: std::collections::BTreeMap<String, Provenance>,
 }
 
 pub(crate) fn valid_provider(s: &str) -> bool {
@@ -378,6 +404,51 @@ impl Vault {
             kek_epoch,
             entries: Vec::new(),
             team: None,
+            provenance: Default::default(),
+        }
+    }
+
+    /// Test-only: appends `n` active static secrets under `prefix` with no
+    /// sealed value, to reach a sync cap without `n` commits.
+    #[cfg(test)]
+    pub(crate) fn pad_static(&mut self, prefix: &str, n: usize, owner_uid: u32) {
+        for i in 0..n {
+            self.entries.push(Entry {
+                id: [(i % 251) as u8; 16],
+                path: format!("{prefix}/k{i}"),
+                version: 1,
+                tier: 0,
+                owner_uid,
+                provider: "ccsd-static-release".into(),
+                state: EntryState::Active,
+                created: 0,
+                approver_tier: 0,
+                wrapped_dek: Vec::new(),
+                nonce: [0; AEAD_NONCE_LEN],
+                ciphertext: Vec::new(),
+            });
+        }
+    }
+
+    /// Test-only: appends `n` retired tombstones, to reach the entry cap
+    /// without `n` commits.
+    #[cfg(test)]
+    pub(crate) fn pad_retired(&mut self, n: usize) {
+        for i in 0..n {
+            self.entries.push(Entry {
+                id: [(i % 251) as u8; 16],
+                path: format!("/pad/p{i}"),
+                version: 1,
+                tier: 1,
+                owner_uid: 1,
+                provider: "p".into(),
+                state: EntryState::Retired,
+                created: 0,
+                approver_tier: 0,
+                wrapped_dek: Vec::new(),
+                nonce: [0; AEAD_NONCE_LEN],
+                ciphertext: Vec::new(),
+            });
         }
     }
 
@@ -718,6 +789,31 @@ impl Vault {
                 codec::bytes(&t.roster),
                 codec::bytes(t.policy.as_deref().unwrap_or(&[])),
             ]));
+        } else if !self.provenance.is_empty() {
+            // No team anchor: an empty array holds its place.
+            fields.push(codec::array(Vec::new()));
+        }
+        if !self.provenance.is_empty() {
+            fields.push(codec::array(
+                self.provenance
+                    .iter()
+                    .map(|(path, p)| {
+                        codec::array(vec![
+                            codec::text(path),
+                            codec::bytes(&p.source_store),
+                            codec::uint(p.source_incarnation),
+                            codec::uint(p.source_version),
+                            codec::uint(if p.retired {
+                                PROVENANCE_RETIRED
+                            } else {
+                                PROVENANCE_ACTIVE
+                            }),
+                            codec::uint(p.synced_incarnation),
+                            codec::uint(p.changed_at),
+                        ])
+                    })
+                    .collect(),
+            ));
         }
         let body = codec::encode(&codec::array(fields));
         let hash = manifest_hash(&body);
@@ -764,20 +860,36 @@ impl Vault {
         let mut list = f.array(MAX_ENTRIES)?;
         let team = if f.peek().is_some() {
             let mut a = f.array(2)?;
-            let roster = a.blob(MAX_ANCHOR_PART)?.to_vec();
-            let policy = a.blob(MAX_ANCHOR_PART)?;
-            a.finish()?;
-            if roster.is_empty() {
-                return Err(VaultFault::Corrupt);
+            if a.remaining() == 0 {
+                // The place holder of a vault with provenance and no anchor.
+                None
+            } else {
+                let roster = a.blob(MAX_ANCHOR_PART)?.to_vec();
+                let policy = a.blob(MAX_ANCHOR_PART)?;
+                a.finish()?;
+                if roster.is_empty() {
+                    return Err(VaultFault::Corrupt);
+                }
+                Some(TeamAnchor {
+                    roster,
+                    policy: (!policy.is_empty()).then(|| policy.to_vec()),
+                })
             }
-            Some(TeamAnchor {
-                roster,
-                policy: (!policy.is_empty()).then(|| policy.to_vec()),
-            })
         } else {
             None
         };
+        let had_anchor_slot = team.is_some() || value_has_slot(&value, 6);
+        let provenance = if f.peek().is_some() {
+            decode_provenance(f.array(MAX_ENTRIES)?)?
+        } else {
+            Default::default()
+        };
         f.finish()?;
+        // One encoding only: a place holder with no table after it is not
+        // canonical.
+        if team.is_none() && had_anchor_slot && provenance.is_empty() {
+            return Err(VaultFault::Corrupt);
+        }
         let mut vault = Vault {
             store_id,
             incarnation,
@@ -785,6 +897,7 @@ impl Vault {
             kek_epoch,
             entries: Vec::new(),
             team,
+            provenance,
         };
         // The tag binds store, incarnation and epoch, taken from the body: a
         // body edited to name another life of the store fails here.
@@ -877,6 +990,48 @@ pub use migration::MigrationHeader;
 #[path = "vault_quorum.rs"]
 mod quorum;
 pub use quorum::QuorumKey;
+
+/// Whether the manifest array `value` has an item at `index`.
+fn value_has_slot(value: &ciborium::Value, index: usize) -> bool {
+    matches!(value, ciborium::Value::Array(a) if a.len() > index)
+}
+
+fn decode_provenance(
+    mut list: Fields<'_>,
+) -> Result<std::collections::BTreeMap<String, Provenance>, VaultFault> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut last: Option<String> = None;
+    if list.remaining() == 0 {
+        return Err(VaultFault::Corrupt);
+    }
+    while list.remaining() > 0 {
+        let mut r = Fields::new(list.next_value()?)?;
+        let path = r.text(MAX_NAME * 17)?.to_string();
+        let p = Provenance {
+            source_store: r.fixed()?,
+            source_incarnation: r.u64()?,
+            source_version: r.u64()?,
+            retired: match r.u64()? {
+                PROVENANCE_ACTIVE => false,
+                PROVENANCE_RETIRED => true,
+                _ => return Err(VaultFault::Corrupt),
+            },
+            synced_incarnation: r.u64()?,
+            changed_at: r.u64()?,
+        };
+        r.finish()?;
+        // Sorted and unique, as the map encodes it.
+        if !crate::policy::is_valid_path(&path)
+            || p.source_version == 0
+            || last.as_ref().is_some_and(|l| *l >= path)
+        {
+            return Err(VaultFault::Corrupt);
+        }
+        last = Some(path.clone());
+        out.insert(path, p);
+    }
+    Ok(out)
+}
 
 fn info_of(e: &Entry) -> SecretInfo {
     SecretInfo {
@@ -1024,6 +1179,116 @@ mod tests {
         forged.extend_from_slice(&sb[..12 + sbody_len]);
         forged.extend_from_slice(&b3[12 + body_len..]);
         assert!(Vault::decode(&forged, &s).is_err());
+    }
+
+    fn body(bytes: &[u8]) -> &[u8] {
+        let blen = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        &bytes[12..12 + blen]
+    }
+
+    /// The manifest body as the encoder wrote it before provenance existed:
+    /// six fields, and the team anchor as a seventh when there is one.
+    fn body_before_provenance(v: &Vault) -> Vec<u8> {
+        let mut fields = vec![
+            codec::uint(FORMAT),
+            codec::bytes(&v.store_id),
+            codec::uint(v.incarnation),
+            codec::uint(v.counter),
+            codec::uint(v.kek_epoch),
+            codec::array(v.entries.iter().map(Entry::encode).collect()),
+        ];
+        if let Some(t) = &v.team {
+            fields.push(codec::array(vec![
+                codec::bytes(&t.roster),
+                codec::bytes(t.policy.as_deref().unwrap_or(&[])),
+            ]));
+        }
+        codec::encode(&codec::array(fields))
+    }
+
+    fn provenance() -> std::collections::BTreeMap<String, Provenance> {
+        [(
+            "/app/a".to_string(),
+            Provenance {
+                source_store: [5; 16],
+                source_incarnation: 2,
+                source_version: 7,
+                retired: false,
+                synced_incarnation: 1,
+                changed_at: 3,
+            },
+        )]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn a_vault_with_no_provenance_encodes_as_before_with_and_without_a_team_anchor() {
+        let (_d, s) = seal();
+        let plain = two(&s);
+        let (bytes, _) = plain.encode(&s).unwrap();
+        assert_eq!(body(&bytes), &body_before_provenance(&plain)[..]);
+        let mut team = plain.clone();
+        team.team = Some(TeamAnchor {
+            roster: vec![1, 2, 3],
+            policy: None,
+        });
+        let (bytes, _) = team.encode(&s).unwrap();
+        assert_eq!(body(&bytes), &body_before_provenance(&team)[..]);
+        // The empty vault too, whose body is fixed.
+        let empty = Vault::empty(STORE, 1, 1);
+        let (bytes, _) = empty.encode(&s).unwrap();
+        assert_eq!(
+            body(&bytes),
+            &[
+                0x86, 0x01, 0x50, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0x01, 0x00, 0x01,
+                0x80
+            ][..]
+        );
+    }
+
+    #[test]
+    fn provenance_round_trips_with_and_without_a_team_anchor_and_the_tag_covers_it() {
+        let (_d, s) = seal();
+        for anchor in [
+            None,
+            Some(TeamAnchor {
+                roster: vec![1],
+                policy: Some(vec![2]),
+            }),
+        ] {
+            let mut v = two(&s);
+            v.team = anchor.clone();
+            let (before, _) = v.encode(&s).unwrap();
+            v.provenance = provenance();
+            let (bytes, hash) = v.encode(&s).unwrap();
+            assert_ne!(body(&bytes), body(&before));
+            let (back, h2) = Vault::decode(&bytes, &s).unwrap();
+            assert_eq!((back.clone(), h2), (v.clone(), hash));
+            assert_eq!(back.team, anchor);
+            // The same body with the table taken off fails the sealed tag.
+            let mut stripped = v.clone();
+            stripped.provenance.clear();
+            let (sb, _) = stripped.encode(&s).unwrap();
+            let mut forged = Vec::new();
+            forged.extend_from_slice(&sb[..12 + body(&sb).len()]);
+            forged.extend_from_slice(&bytes[12 + body(&bytes).len()..]);
+            assert!(Vault::decode(&forged, &s).is_err());
+        }
+    }
+
+    #[test]
+    fn a_reincarnated_vault_keeps_its_provenance() {
+        let (_d, s) = seal();
+        let mut v = two(&s);
+        v.provenance = provenance();
+        let n = v.rewrapped_for(&s, 2).unwrap();
+        assert_eq!(n.provenance, v.provenance);
+        let (bytes, _) = n.encode(&s).unwrap();
+        assert_eq!(
+            Vault::decode(&bytes, &s).unwrap().0.provenance,
+            v.provenance
+        );
     }
 
     #[test]

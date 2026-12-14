@@ -476,6 +476,9 @@ async fn serve_connection(
         .await;
         return;
     }
+    // The offer this connection began a sync import on (ADR 0041): its
+    // `SyncEntry` frames are staged there.
+    let mut sync_import: Option<[u8; 32]> = None;
     loop {
         let frame = match read_frame(&mut stream, config.frame_deadline).await {
             Ok(Some(frame)) => frame,
@@ -1710,6 +1713,100 @@ async fn serve_connection(
                     .map(|version| Message::VaultVersion { version })
                     .map_err(DaemonOutcomeError::Refusal)
             }
+            Message::SyncOfferRequest { .. }
+            | Message::SyncExport { .. }
+            | Message::SyncImport { .. }
+            | Message::SyncEntry { .. }
+            | Message::SyncCommit { .. }
+            | Message::SecretRetire { .. }
+                if runtime.is_none() =>
+            {
+                let _ = send_error(
+                    &mut stream,
+                    &config,
+                    frame.request_id,
+                    ErrorCode::Unavailable,
+                )
+                .await;
+                return;
+            }
+            Message::SyncOfferRequest { request } => runtime
+                .as_ref()
+                .expect("checked")
+                .sync_offer(peer.uid, &request)
+                .map(|offer| Message::SyncOffer { offer })
+                .map_err(DaemonOutcomeError::Refusal),
+            Message::SyncExport { export } => {
+                let rt = runtime.as_ref().expect("checked");
+                match rt.sync_export(peer.uid, &export) {
+                    Ok(crate::runtime::SyncExportReply::Exported(exported, entries)) => {
+                        // The header, then each sealed entry on the same
+                        // request ID. Only ciphertext is written.
+                        let mut frames = vec![Message::SyncExported { exported }];
+                        frames.extend(
+                            entries
+                                .into_iter()
+                                .map(|entry| Message::SyncEntry { entry }),
+                        );
+                        for message in frames {
+                            let f = Frame {
+                                request_id: frame.request_id,
+                                message,
+                            };
+                            if write_frame(&mut stream, &config, &f).await.is_err() {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(crate::runtime::SyncExportReply::List(list)) => {
+                        Ok(Message::SyncSourceList { list })
+                    }
+                    Ok(crate::runtime::SyncExportReply::Request(approval)) => {
+                        Ok(Message::SyncApprovalRequest { approval })
+                    }
+                    Err(r) => Err(DaemonOutcomeError::Refusal(r)),
+                }
+            }
+            Message::SyncImport { import } => {
+                let key = import.key_hash;
+                sync_import = None;
+                let r = runtime
+                    .as_ref()
+                    .expect("checked")
+                    .sync_import_begin(peer.uid, import);
+                if r.is_ok() {
+                    sync_import = Some(key);
+                }
+                r.map(|()| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SyncEntry { entry } => match sync_import {
+                Some(key) => runtime
+                    .as_ref()
+                    .expect("checked")
+                    .sync_import_entry(peer.uid, &key, entry)
+                    .map(|()| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal),
+                None => Err(DaemonOutcomeError::Refusal(crate::runtime::Refusal::Sync(
+                    crate::runtime::SyncFault::FramesMismatch,
+                ))),
+            },
+            Message::SyncCommit { key_hash } => {
+                sync_import = None;
+                runtime
+                    .as_ref()
+                    .expect("checked")
+                    .sync_commit(peer.uid, &key_hash)
+                    .map(|committed| Message::SyncCommitted { committed })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SecretRetire { path } => runtime
+                .as_ref()
+                .expect("checked")
+                .retire_static_secret(peer.uid, &path)
+                .map(|version| Message::VaultVersion { version })
+                .map_err(DaemonOutcomeError::Refusal),
             Message::SecretRelease { path } => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
@@ -1997,6 +2094,11 @@ async fn serve_connection(
             | Message::FrozenSources { .. }
             | Message::IncidentBlocksCleared { .. }
             | Message::IncidentClearReply { .. }
+            | Message::SyncOffer { .. }
+            | Message::SyncExported { .. }
+            | Message::SyncSourceList { .. }
+            | Message::SyncCommitted { .. }
+            | Message::SyncApprovalRequest { .. }
             | Message::MonitorCursor { .. }
             | Message::MonitorIncidentsRecorded { .. }
             | Message::AuditBatch { .. }
@@ -2039,9 +2141,14 @@ async fn serve_connection(
                     "refused request from {}: {r:?}",
                     describe(&peer)
                 ));
+                // A sync refusal names its fault in words (ADR 0041).
+                let reason = match &r {
+                    crate::runtime::Refusal::Sync(f) => f.reason().to_string(),
+                    other => format!("{other:?}"),
+                };
                 Message::RuntimeRefused {
                     code: r.code(),
-                    reason: format!("{r:?}"),
+                    reason,
                 }
             }
             Err(DaemonOutcomeError::Bind(f)) => {
