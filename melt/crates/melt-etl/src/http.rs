@@ -53,8 +53,9 @@
 use crate::config::{escape_component, Config};
 use crate::source::{token_digest, Cursor, Fetched, Item, Source, SourceError};
 use melt_core::Redacted;
+use melt_http::header::HeaderValue;
 pub use melt_http::{backoff, parse_retry_after, retry_delay};
-use melt_http::{check_url, Bytes, Client, ClientError, StaticToken, TokenProvider};
+use melt_http::{check_url, Bytes, Client, ClientError, Method, StaticToken, TokenProvider};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::fmt;
@@ -646,12 +647,20 @@ impl ItemFetcher {
     /// One GET of an OData delta page with the retry bound and the 401 fresh-token retry, its body capped at
     /// `max_response_bytes`. A 410 Gone, or a 4xx whose body names `resyncRequired`, is `Gone::Resync`: the token is
     /// refused for good, so it is never retried. Only GET is ever sent, and no error carries the URL.
-    pub(crate) fn get_or_gone(&self, url: &str, what: &str) -> Result<Gone, SourceError> {
+    ///
+    /// `headers` are sent on every try as given, such as Graph's `Prefer`. The client layer sets `traceparent`,
+    /// `x-request-id` and `authorization` itself, replacing any of those named here.
+    pub(crate) fn get_or_gone(
+        &self,
+        url: &str,
+        what: &str,
+        headers: &[(&'static str, &str)],
+    ) -> Result<Gone, SourceError> {
         if let Err(e) = check_url(what, url, self.trusted) {
             return Err(SourceError::Contract(e));
         }
         let (client, token, max) = (&self.client, self.token.as_deref(), self.max_response_bytes);
-        self.with_retry(what, || once_or_gone(client, token, url, max))
+        self.with_retry(what, || once_or_gone(client, token, url, headers, max))
     }
 
     /// Whether this transport trusts `https`.
@@ -1027,10 +1036,20 @@ async fn once_or_gone(
     client: &Client,
     token: Option<&dyn TokenProvider>,
     url: &str,
+    headers: &[(&'static str, &str)],
     max_bytes: usize,
 ) -> Result<Gone, Try> {
     let client = authed(client, token).await?;
-    let resp = client.get(url, None).await.map_err(send_error)?;
+    let mut req = melt_http::request(Method::GET, url, melt_http::empty()).map_err(send_error)?;
+    for (name, value) in headers {
+        let value = HeaderValue::from_str(value).map_err(|_| {
+            Try::Fatal(SourceError::Contract(format!(
+                "the {name} header value is not a legal HTTP header value"
+            )))
+        })?;
+        req.headers_mut().insert(*name, value);
+    }
+    let resp = client.send(req, None).await.map_err(send_error)?;
     let status = resp.status().as_u16();
     if status == 401 {
         return Err(Try::Unauthorized);
