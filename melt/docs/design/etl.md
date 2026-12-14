@@ -138,7 +138,7 @@ Proof: `tests/fetch_redirect.rs` runs two in-process servers on 127.0.0.1 that r
 A database-free worker depends on melt-etl like this:
 
 ```toml
-melt-etl = { version = "0.2.0", default-features = false }
+melt-etl = { version = "0.3.0", default-features = false }
 ```
 
 That turns `imap` off too. A worker that reads mail writes `default-features = false, features = ["imap"]`. It lists a source and checks a runner `Config` against it. It hands what it read to a service that holds the database, which runs the runner. The worker never links the runner.
