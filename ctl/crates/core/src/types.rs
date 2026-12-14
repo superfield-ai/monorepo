@@ -149,7 +149,8 @@ pub struct Feature {
     #[serde(default)]
     pub merge_commit: Option<String>,
     /// `adopt-merged-respects-open-criteria`: the trunk commit this feature
-    /// merged at, recorded while checklist items were still open. While it is
+    /// merged at, recorded while checklist items were still open. Only the
+    /// retired `adopt-merged` wrote it; old records still load with it. While it is
     /// set `merge_commit` is empty and the feature is not done. Authored
     /// state: it is written to the plan file, so it survives losing every
     /// cache. `dag::recompute_status` moves it to `merge_commit` once no item
@@ -260,12 +261,12 @@ pub struct Feature {
     /// text: the agent never learns that its last attempt failed, or why.
     #[serde(default)]
     pub ci_output: Option<String>,
-    /// The advisory CI exit `adopt-merged --ci-exit` recorded, with the sha it
+    /// The advisory CI exit the retired `adopt-merged --ci-exit` recorded, with the sha it
     /// was recorded for. Its own field so a later sync, which rewrites the
     /// `ci_*` facts, cannot clear it.
     #[serde(default)]
     pub adopted_ci_evidence: Option<AdoptedCiEvidence>,
-    /// Merge commits `adopt-merged --replace` swapped out, oldest first. An
+    /// Merge commits the retired `adopt-merged --replace` swapped out, oldest first. An
     /// operator correction keeps the sha it replaced here, so the record shows
     /// what the feature once read as merged at. `#[serde(default)]` so an
     /// export taken before this key existed still imports.
@@ -409,11 +410,23 @@ impl ExternalDependency {
     }
 }
 
-/// Advisory CI evidence for a feature merged outside forgectl.
+/// Advisory CI evidence for a feature merged outside forgectl. Only the
+/// retired `adopt-merged` wrote it (removed by `forgectl-adopt-merged-removed`);
+/// old records still carry it and still print it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptedCiEvidence {
     pub exit_code: i32,
     pub sha: String,
+}
+
+/// The prefix of the advisory CI line an old adoption record prints.
+pub const ADOPTED_CI_PREFIX: &str = "adopted: external CI exit ";
+
+/// The `show-feature` line for a feature's adopted CI evidence, if any.
+pub fn evidence_line(f: &Feature) -> Option<String> {
+    f.adopted_ci_evidence
+        .as_ref()
+        .map(|e| format!("{ADOPTED_CI_PREFIX}{} (advisory) at {}", e.exit_code, e.sha))
 }
 
 /// A child of a `Group`: either a leaf `Feature` or a nested `Group`.
@@ -629,7 +642,7 @@ impl Feature {
     }
 
     /// Every pending item of the checklist, with its group id, in list order.
-    /// What `adopt-merged` holds a feature open on. An acceptance criterion
+    /// What a pending merge waits on. An acceptance criterion
     /// with no item of its own counts as pending too
     /// ([`with_criteria_covered`]).
     pub fn open_checklist_items(&self) -> Vec<(String, ChecklistItem)> {

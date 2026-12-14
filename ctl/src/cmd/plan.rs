@@ -1698,10 +1698,7 @@ pub(super) fn execute(
                     groups,
                     index.len()
                 );
-                println!(
-                    "  merged          {:>4}   merge-feature or adopt-merged",
-                    outcomes.merged
-                );
+                println!("  merged          {:>4}   merge-feature", outcomes.merged);
                 println!("  wontfix         {:>4}", outcomes.wontfix);
                 println!(
                     "  force-closed    {:>4}   UNATTESTED: {} force-merged, {} force-wontfix; never counted as merged",

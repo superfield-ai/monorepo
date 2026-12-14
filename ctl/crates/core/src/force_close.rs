@@ -7,7 +7,7 @@
 //! reader shows as unattested, so a force-closed feature is never counted as a
 //! gated merge.
 //!
-//! `--merged` keeps one factual check, shared with `adopt-merged`: the commit
+//! `--merged` keeps one factual check: the commit
 //! is on trunk and contains the feature's local branch tip when there is one.
 //! Both are git questions the caller answers ([`Landed`]), so this module
 //! stays free of git and every refusal is testable on its own. The commit is
@@ -40,7 +40,7 @@ pub enum NotLanded {
     },
 }
 
-/// The one check `adopt-merged` and `force-close --merged` share: `sha` is
+/// The one check `force-close --merged` makes: `sha` is
 /// reachable from trunk, and it contains the feature's local branch tip when
 /// one exists. A sha on trunk that does not contain the tip is a failed
 /// merge, not a merged feature.

@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 
 const TOKEN: &str = "unknown-token";
 
+/// Value 7 was `ADOPT_MERGED` until `forgectl-adopt-merged-removed`: it is
+/// reserved in `flowd.proto`, so it is refused like any value never assigned.
 #[test]
 fn an_unknown_action_value_is_refused_not_mapped_to_import() {
-    for value in [0, 9, 99, -1] {
+    for value in [0, 7, 9, 99, -1] {
         let wire = pb::GateAction {
             r#type: value,
             data_json: "{\"features\":[]}".to_string(),

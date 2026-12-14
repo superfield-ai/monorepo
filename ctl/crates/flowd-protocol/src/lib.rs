@@ -1489,13 +1489,6 @@ pub enum GateAction {
         feature_id: String,
         args: serde_json::Value,
     },
-    /// `adopt-merged-external-evidence`: record `feature_id` as merged at a
-    /// commit already on trunk. Policy plus audit only; `args` carries
-    /// `project`, `commit` and `ci_exit`.
-    AdoptMerged {
-        feature_id: String,
-        args: serde_json::Value,
-    },
     /// `forgectl-force-close-unattested`: close `feature_id` without a gated
     /// merge. Policy plus audit only; `args` carries `project`, `kind`,
     /// `caller`, `reason` and `commit`. The caller performs the local write.
@@ -1533,7 +1526,6 @@ impl GateAction {
         match self {
             GateAction::MergeFeature { args, .. }
             | GateAction::ReleaseTag { args, .. }
-            | GateAction::AdoptMerged { args, .. }
             | GateAction::ForceClose { args, .. } => args.get("project").and_then(|v| v.as_str()),
             GateAction::SetCi { .. }
             | GateAction::SetDefaultBranch { .. }

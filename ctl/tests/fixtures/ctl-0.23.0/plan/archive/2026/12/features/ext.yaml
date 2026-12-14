@@ -1,0 +1,20 @@
+format_version: 6
+id: 'ext'
+problem: 'adopted outside forgectl'
+branch_name: 'feature/ext'
+kind: 'feature'
+risk: 5
+priority_rank: 0
+barriers: []
+spec_quality: null
+adhoc: false
+bumped_now: false
+dependencies: []
+acceptance_criteria: []
+checklist: []
+test_plan: []
+agent_handoff: ''
+expected_touchpoints: []
+test_surfaces: []
+outcome: 'merged'
+completed_at: 1797249600

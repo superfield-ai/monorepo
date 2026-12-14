@@ -2,6 +2,19 @@
 
 The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
+## Unreleased
+
+- `adopt-merged` is removed (owner decision, 12 December 2026), one release
+  after 0.24.0 printed its deprecation line. With any arguments it exits 6 and
+  prints `adopt-merged was removed: land with merge-feature, or close plan
+  debris with force-close (owner only)` on stderr. It reads no plan and writes
+  nothing, and `--help` no longer lists it. Old records still load: a feature
+  with `adopted_ci_evidence`, `superseded_merge_commits` or `pending_merge`
+  reads as before, and a `merged-pending-criteria` feature completes when its
+  last item is ticked. No command writes those fields any more. flowd refuses a
+  gate request named `adopt-merged` as an unknown command, and the wire value
+  `ADOPT_MERGED = 7` stays reserved in `flowd.proto`.
+
 ## 0.24.0
 
 - `force-close <id> --merged [--commit <sha>] | --wontfix --reason <text>`

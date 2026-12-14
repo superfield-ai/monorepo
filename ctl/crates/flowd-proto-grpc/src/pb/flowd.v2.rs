@@ -963,9 +963,6 @@ pub enum GateActionType {
     /// A peer that predates it maps an unknown value to a harmless no-op, so a
     /// client must check the answer is a tag receipt before trusting it.
     ReleaseTag = 6,
-    /// adopt-merged-external-evidence: policy plus audit only; carries
-    /// feature_id and data_json. The caller performs the local write.
-    AdoptMerged = 7,
     /// forgectl-force-close-unattested: policy plus audit only; carries
     /// feature_id and data_json (kind, caller, reason, commit). The caller
     /// performs the local write.
@@ -984,7 +981,6 @@ impl GateActionType {
             Self::SetDefaultBranch => "SET_DEFAULT_BRANCH",
             Self::Import => "IMPORT",
             Self::ReleaseTag => "RELEASE_TAG",
-            Self::AdoptMerged => "ADOPT_MERGED",
             Self::ForceClose => "FORCE_CLOSE",
         }
     }
@@ -997,7 +993,6 @@ impl GateActionType {
             "SET_DEFAULT_BRANCH" => Some(Self::SetDefaultBranch),
             "IMPORT" => Some(Self::Import),
             "RELEASE_TAG" => Some(Self::ReleaseTag),
-            "ADOPT_MERGED" => Some(Self::AdoptMerged),
             "FORCE_CLOSE" => Some(Self::ForceClose),
             _ => None,
         }

@@ -131,6 +131,49 @@ fn no_policy_at_all_refuses_every_gate_command() {
     std::fs::remove_dir_all(&log_root).ok();
 }
 
+/// `forgectl-adopt-merged-removed`: a gate request for `adopt-merged` is
+/// refused as an unknown command, even under a policy entry that names it, and
+/// the refusal is audited. Every command flowd still answers is not refused
+/// that way.
+#[test]
+fn adopt_merged_is_refused_as_an_unknown_command_even_when_policy_names_it() {
+    let log_root = scratch_dir("adopt-merged-unknown");
+    let ctx = GateContext {
+        policy: vec![entry(1000, &["adopt-merged", "set-ci"])],
+        ..Default::default()
+    };
+    match resolve_gate(base_request("adopt-merged"), &ctx, &log_root, 1000, 1, 0) {
+        forge_core::bound::wire::GateResponse::Refused { reason, fix } => {
+            assert!(reason.starts_with("unknown-command: flowd "), "{reason}");
+            assert!(reason.contains("'adopt-merged'"), "{reason}");
+            let fix = fix.expect("an unknown command names the known ones");
+            assert!(
+                fix.contains("merge-feature") && fix.contains("force-close"),
+                "{fix}"
+            );
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    let audit = std::fs::read_to_string(log_root.join("gate-audit.jsonl")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
+    assert_eq!(line["outcome"], "refused");
+    assert_eq!(line["command"], "adopt-merged");
+    for known in GATE_COMMANDS {
+        let r = resolve_gate(
+            base_request(known),
+            &GateContext::default(),
+            &log_root,
+            1000,
+            1,
+            0,
+        );
+        if let forge_core::bound::wire::GateResponse::Refused { reason, .. } = r {
+            assert!(!reason.starts_with("unknown-command"), "{known}: {reason}");
+        }
+    }
+    std::fs::remove_dir_all(&log_root).ok();
+}
+
 #[test]
 fn a_policy_only_command_is_done_once_policy_matches() {
     let log_root = scratch_dir("policy-only-done");

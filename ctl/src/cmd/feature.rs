@@ -175,134 +175,11 @@ pub(super) fn execute(
             reason,
         } => force_close_command(db, &id, merged, commit.as_deref(), &reason, agent, now),
 
-        Commands::AdoptMerged {
-            id,
-            commit,
-            ci_exit,
-            replace,
-        } => {
-            // Every call, before anything else: its exit code and stdout stay
-            // as they were until `forgectl-adopt-merged-removed`.
-            eprintln!("{ADOPT_MERGED_DEPRECATED}");
-            let trunk = db.effective_default_branch().to_string();
-            let Some(sha) = resolve_commit(&commit) else {
-                println!(
-                    "adopt-merged refused (unknown-commit): {} does not name a commit in this \
-                     repository. Fetch it first, then rerun. Nothing changed.",
-                    commit
-                );
-                return CommandOutcome::refused();
-            };
-            let replaces = match replace.as_deref().map(resolve_commit) {
-                Some(None) => {
-                    println!(
-                        "adopt-merged refused (unknown-commit): --replace {} does not name a \
-                         commit in this repository. Nothing changed.",
-                        replace.unwrap_or_default()
-                    );
-                    return CommandOutcome::refused();
-                }
-                Some(Some(old)) => Some(old),
-                None => None,
-            };
-            // Plan-only: no flowd round trip. flowd only answered `done` and
-            // this process writes the plan, so asking proved nothing and
-            // started the daemon under planner only
-            // (`forgectl-gate-authority-not-caller-chosen`).
-            let on_trunk = forge_git::git_is_ancestor(&sha, &trunk);
-            let branch = db
-                .features
-                .get(&id)
-                .and_then(|f| local_branch_tip(&f.branch_name, &sha));
-            // Read before the adoption, as merge-feature reads it before the merge.
-            // The branch's recorded CI result describes the admission only when
-            // the adopted tree is the tip's tree.
-            let tested = branch
-                .as_ref()
-                .map(|b| b.tip.as_str())
-                .filter(|tip| same_tree(tip, &sha));
-            let admission = super::flake_audit::Admission::adopted(db, &id, tested);
-            let adoption = forge_core::adopt::Adoption {
-                sha: &sha,
-                on_trunk,
-                branch: branch.as_ref(),
-                ci_exit,
-                replaces: replaces.as_deref(),
-            };
-            match forge_core::adopt::adopt_merged(db, &id, &adoption, now) {
-                Ok(forge_core::adopt::Adopted::Recorded) => {
-                    match &replaces {
-                        Some(old) => println!(
-                            "Adopted {} as merged at {} (on {}), replacing {}.",
-                            id, sha, trunk, old
-                        ),
-                        None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
-                    }
-                    // Build dirs go only with a complete feature.
-                    if !report_open_items(db, &id) {
-                        super::build_output::release_feature(db, &id, now);
-                    }
-                    // Only a new record is an admission: a repeat is
-                    // `Unchanged` below and touches no audit. A contested
-                    // feature or audit refuses the whole save, and the merge
-                    // commit is cached only after the plan commit lands, so a
-                    // rerun records both.
-                    super::completion::flake_audits_after_merge(db, &id, &admission, now);
-                    db.save_feature_with_flake_audits(&id);
-                    if let Some(code) = ci_exit.filter(|c| *c != 0) {
-                        println!(
-                            "  advisory: external CI exited {}; recorded as evidence, not a block.",
-                            code
-                        );
-                    }
-                    CommandOutcome::changed()
-                }
-                Ok(forge_core::adopt::Adopted::Unchanged) => {
-                    println!("{} is already adopted at {}. Nothing changed.", id, sha);
-                    report_open_items(db, &id);
-                    CommandOutcome::ok()
-                }
-                Err(why) => {
-                    use forge_core::adopt::AdoptRefusal;
-                    let detail = match &why {
-                        AdoptRefusal::UnknownFeature => format!("feature {} not found", id),
-                        AdoptRefusal::Wontfix => {
-                            format!("{} is wontfix; reopen it first if the work did land", id)
-                        }
-                        AdoptRefusal::AlreadyDone { merge_commit } => format!(
-                            "{} is already done (merge commit {})",
-                            id,
-                            merge_commit.as_deref().unwrap_or("none recorded")
-                        ),
-                        AdoptRefusal::AlreadyRecorded { merge_commit } => format!(
-                            "{} already has the merge {} recorded and is waiting on its open \
-                             checklist items; use --replace {} to correct the commit",
-                            id, merge_commit, merge_commit
-                        ),
-                        AdoptRefusal::NotOnTrunk => format!(
-                            "{} is not reachable from trunk '{}'; merge it there first",
-                            sha, trunk
-                        ),
-                        AdoptRefusal::BranchNotContained { branch, tip, sha } => format!(
-                            "branch {} tip {} is not contained in {}; the merge did not land \
-                             the branch. Merge the branch into trunk, then adopt that commit",
-                            branch, tip, sha
-                        ),
-                        AdoptRefusal::ReplaceMismatch { replaces, recorded } => format!(
-                            "{} is not the recorded merge commit ({}); --replace must name \
-                             the sha recorded now",
-                            replaces,
-                            recorded.as_deref().unwrap_or("none recorded")
-                        ),
-                    };
-                    println!(
-                        "adopt-merged refused ({}): {}. Nothing changed.",
-                        why.reason(),
-                        detail
-                    );
-                    CommandOutcome::refused()
-                }
-            }
+        // `run` refuses it before the store loads. A `shell` line reaches
+        // here and gets the same refusal, having written nothing.
+        Commands::AdoptMerged { .. } => {
+            eprintln!("{}", crate::ADOPT_MERGED_REMOVED);
+            CommandOutcome::refused()
         }
 
         Commands::Reopen { id } => match db.reopen_feature(&id) {
@@ -913,7 +790,7 @@ pub(super) fn execute(
                     if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
                         println!("  CI coverage: {}", line);
                     }
-                    if let Some(out) = forge_core::adopt::evidence_line(f) {
+                    if let Some(out) = forge_core::evidence_line(f) {
                         println!("  CI evidence: {}", out);
                     }
                     if let Some(sha) = &f.pending_merge {
@@ -1209,12 +1086,6 @@ fn announce_completion(db: &mut Database, id: &str, now: u64) {
     db.save_feature_with_flake_audits(id);
 }
 
-/// The full sha a commit-ish names in this repository, if it names one.
-/// What `adopt-merged` prints on stderr on every call (owner decision,
-/// 12 December 2026).
-pub(crate) const ADOPT_MERGED_DEPRECATED: &str = "adopt-merged is deprecated and will be removed: \
-     land with merge-feature, or close plan debris with force-close";
-
 /// What `set-status` prints for every value it is given.
 pub(crate) fn set_status_refusal(id: &str) -> String {
     format!(
@@ -1346,6 +1217,7 @@ fn force_close_command(
     CommandOutcome::changed()
 }
 
+/// The full sha a commit-ish names in this repository, if it names one.
 fn resolve_commit(commit: &str) -> Option<String> {
     resolve_object(&format!("{}^{{commit}}", commit))
 }
@@ -1355,21 +1227,15 @@ fn resolve_object(spec: &str) -> Option<String> {
     resolved.exit_ok.then(|| resolved.stdout.trim().to_string())
 }
 
-/// Whether two commits hold the same tree. `false` when either will not resolve.
-fn same_tree(a: &str, b: &str) -> bool {
-    let tree = |commit: &str| resolve_object(&format!("{commit}^{{tree}}"));
-    tree(a).is_some_and(|t| tree(b) == Some(t))
-}
-
 /// The feature's local branch, if it resolves here, with its tip and whether
 /// `sha` contains that tip. A feature with no local branch (its work landed in
 /// another repository, or its branch was deleted) has nothing to check.
-fn local_branch_tip(branch: &str, sha: &str) -> Option<forge_core::adopt::BranchTip> {
+fn local_branch_tip(branch: &str, sha: &str) -> Option<forge_core::force_close::BranchTip> {
     if !forge_git::git_branch_exists(branch) {
         return None;
     }
     let tip = forge_git::git_head_sha(branch)?;
-    Some(forge_core::adopt::BranchTip {
+    Some(forge_core::force_close::BranchTip {
         branch: branch.to_string(),
         sha_contains_tip: forge_git::git_is_ancestor(&tip, sha),
         tip,

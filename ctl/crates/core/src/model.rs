@@ -8,7 +8,9 @@ pub enum FeatureStatus {
     Coded,
     Qa,
     /// Merged on trunk with checklist items still open
-    /// (`adopt-merged-respects-open-criteria`). Not done.
+    /// (`adopt-merged-respects-open-criteria`). Not done. Only the retired
+    /// `adopt-merged` recorded it; old records keep it and complete when
+    /// their last item is ticked.
     MergedPendingCriteria,
     Wontfix,
     Merged,

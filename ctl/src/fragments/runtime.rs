@@ -419,6 +419,12 @@ fn recorded_command(command: &Commands) -> Option<&'static str> {
     }
 }
 
+/// What the removed `adopt-merged` prints on stderr, with exit 6, before the
+/// plan store loads (owner decision, 12 December 2026;
+/// `forgectl-adopt-merged-removed`).
+pub const ADOPT_MERGED_REMOVED: &str = "adopt-merged was removed: land with merge-feature, \
+     or close plan debris with force-close (owner only)";
+
 pub fn run() {
     // Before anything else, and on stderr: several consumers parse this
     // binary's stdout (the plugin's Stop hook, `export` redirected to a file,
@@ -466,6 +472,13 @@ pub fn run() {
             marker_size,
             path,
         ));
+    }
+    // `adopt-merged` is removed (owner decision, 12 December 2026;
+    // `forgectl-adopt-merged-removed`). Its hidden stub refuses here, before
+    // any config or plan store is read, so it can write nothing.
+    if let Commands::AdoptMerged { .. } = &cli.command {
+        eprintln!("{}", ADOPT_MERGED_REMOVED);
+        std::process::exit(forge_core::exit::EXIT_REFUSED);
     }
     // The retired capability variable decides nothing. A stale script that
     // still sets it is told so once, and the command carries on.

@@ -251,9 +251,12 @@ enum GateActionType {
   // A peer that predates it maps an unknown value to a harmless no-op, so a
   // client must check the answer is a tag receipt before trusting it.
   RELEASE_TAG = 6;
-  // adopt-merged-external-evidence: policy plus audit only; carries
-  // feature_id and data_json. The caller performs the local write.
-  ADOPT_MERGED = 7;
+  // Value 7 was ADOPT_MERGED. adopt-merged is removed
+  // (forgectl-adopt-merged-removed, 12 December 2026); the number stays
+  // reserved so it is never reused, and a peer that sends it is refused as an
+  // unknown action.
+  reserved 7;
+  reserved "ADOPT_MERGED";
   // forgectl-force-close-unattested: policy plus audit only; carries
   // feature_id and data_json (kind, caller, reason, commit). The caller
   // performs the local write.

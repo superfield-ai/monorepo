@@ -73,7 +73,7 @@ The coordinator merges. Workers never do. Do this for one GREEN worker at a time
 
 1. In the feature worktree, check the branch holds current `main` (`git merge-base --is-ancestor main <branch>`). If not, merge `main` into the branch there. If that changed any file the feature's packages depend on, rerun steps 2 and 3 of the test loop in that worktree. If it fails, send the worker back with the failure (SendMessage) and stop.
 2. From the main checkout: `git merge --no-ff <branch>` with a message `merge: <id>`. Run `forgectl tree-status` first to confirm the checkout is clean.
-3. `forgectl adopt-merged <id> --commit <merge sha>`.
+3. `forgectl adopt-merged <id> --commit <merge sha>`. It is retired: the ctl release after 0.24.0 removes it (`forgectl-adopt-merged-removed`).
 4. `git worktree remove <path>`. Delete the branch. `forgectl release-claim <id>` if the claim is still held.
 5. `git push origin main`. If the network refuses, say so and go on.
 

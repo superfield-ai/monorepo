@@ -2,7 +2,8 @@
 # scripts/integration-batch-legacy.sh — the batch flow for a forgectl with no batch commands (0.23.0 and older).
 # scripts/integration-batch.sh is the batch script: it composes, records and lands through forgectl's batch commands.
 # This copy keeps the old flow working until a ctl release with `batch-compose` is on PATH on every host, then it is
-# removed (integration-batch-script-uses-forgectl-batch). docs/engineering-strategy.md section 4, "Batch gate runs,
+# removed (integration-batch-script-uses-forgectl-batch). The `adopt-merged` it names exists only in those old builds:
+# ctl removed it after 0.24.0 (forgectl-adopt-merged-removed). docs/engineering-strategy.md section 4, "Batch gate runs,
 # recorded 12 December 2026", names when to use it.
 #
 #   bash scripts/integration-batch-legacy.sh create <name> <feature>[=<branch>]...   from any checkout of the repo
@@ -16,7 +17,7 @@
 #          conflict aborts that merge and stops. It then lists the feature build dirs the batch makes removable.
 #          It makes the batch build dir <build root>/integration-<name> and registers it for every feature in the
 #          map with `forgectl build-output register --batch integration-<name> --feature <id>...`, so the last
-#          member's `forgectl adopt-merged` frees it. A forgectl whose register has no --batch registers nothing:
+#          member's `forgectl adopt-merged` (0.23.0 and older; removed after 0.24.0) frees it. A forgectl whose register has no --batch registers nothing:
 #          create then says to remove the dir by hand. INTEGRATION_FORGECTL names the forgectl (default forgectl),
 #          INTEGRATION_BUILD_ROOT the build root (default ~/tmp/monorepo-ci-user).
 # packages prints the packages the batch's gate job tests: ci/select-packages.sh on the batch head against trunk.
@@ -26,7 +27,8 @@
 #          with the names of its not_run packages: free the cause and run the whole job again. It then fast-forwards trunk in the
 #          principal checkout to that sha under `flock -o -w 900 <lock>`. The lock defaults to
 #          <git common dir>/superfield-merge.lock (INTEGRATION_MERGE_LOCK or --lock overrides it). It prints the push,
-#          the `forgectl adopt-merged <id> --commit <sha>` line of each feature, and the cleanup. It runs none of them.
+#          the `forgectl adopt-merged <id> --commit <sha>` line of each feature (removed after 0.24.0), and the cleanup.
+#          It runs none of them.
 # CI_TRUNK names trunk (default main). Exit codes: 0 done, 1 failed, 2 usage or refused.
 # Its self-test is tests/integration-batch-legacy-selftest.sh.
 set -euo pipefail
@@ -102,7 +104,7 @@ cmd_create() {
 }
 
 # register_batch_dir <batch> <map>: own <build root>/<batch> for every feature in the map, so the last member's
-# adopt-merged frees it (forgectl-build-output-owns-batch-dirs). A forgectl without --batch registers nothing.
+# adopt-merged (removed after 0.24.0) frees it (forgectl-build-output-owns-batch-dirs). A forgectl without --batch registers nothing.
 register_batch_dir() {
   local batch=$1 map=$2 dir=$build_root/$1 id sha help args=()
   help=$("$fctl" build-output register --help 2>/dev/null || true)
@@ -113,7 +115,7 @@ register_batch_dir() {
   while read -r id sha; do args+=(--feature "$id"); done <"$map"
   mkdir -p "$dir"
   if "$fctl" build-output register --batch "$batch" "${args[@]}" "$dir" --owner "ci-user:${USER:-$(id -un)}"; then
-    echo "registered $dir for batch $batch: the last member's forgectl adopt-merged frees it"
+    echo "registered $dir for batch $batch: the last member's forgectl adopt-merged frees it" # removed after ctl 0.24.0
   else
     echo "integration-batch: forgectl build-output register refused $dir, so remove it by hand when its job ends" >&2
   fi
@@ -171,7 +173,7 @@ Free the cause and run the whole gate job again: ${line}" ;;
   local id sha
   while read -r id sha; do
     git -C "$principal" merge-base --is-ancestor "$sha" "$head" || die "map sha $sha of $id is not on $trunk" 1
-    echo "  forgectl adopt-merged $id --commit $sha"
+    echo "  forgectl adopt-merged $id --commit $sha" # ctl 0.23.0 only: removed after 0.24.0
   done <"$map"
   echo "  git worktree remove $root"
   local dir
@@ -179,7 +181,7 @@ Free the cause and run the whole gate job again: ${line}" ;;
   # The ledger stores the canonical path.
   dir=$(readlink -f "$dir" 2>/dev/null || echo "$dir")
   if "$fctl" build-output list 2>/dev/null | awk -F'\t' -v d="$dir" '$2==d{f=1} END{exit !f}'; then
-    echo "  (the last adopt-merged frees $dir: it is registered for the batch)"
+    echo "  (the last adopt-merged frees $dir: it is registered for the batch)" # removed after ctl 0.24.0
   else
     echo "  rm -rf $dir"
   fi

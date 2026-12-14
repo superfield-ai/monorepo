@@ -1,5 +1,4 @@
 pub mod access;
-pub mod adopt;
 pub mod barrier;
 // Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod batches;
