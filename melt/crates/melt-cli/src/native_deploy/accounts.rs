@@ -159,14 +159,26 @@ fn record_dirs(spec: &Spec) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
         }
-        std::os::unix::fs::chown(&dir, Some(uid), Some(gid)).map_err(|e| {
-            format!(
-                "cannot give {} to UID {uid}, the account's: {e}",
-                dir.display()
-            )
-        })?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
+        // The mode first, while the directory is still the administrator's: it holds CAP_CHOWN but not CAP_FOWNER,
+        // so once the directory is the account's only the account may change its mode. A directory a run before
+        // already gave to the account, mode 0700, is left as it is.
+        let m = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        if !m.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
+        if m.permissions().mode() & 0o7777 != 0o700 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
+        }
+        if m.uid() != uid || m.gid() != gid {
+            std::os::unix::fs::chown(&dir, Some(uid), Some(gid)).map_err(|e| {
+                format!(
+                    "cannot give {} to UID {uid}, the account's: {e}",
+                    dir.display()
+                )
+            })?;
+        }
     }
     Ok(())
 }

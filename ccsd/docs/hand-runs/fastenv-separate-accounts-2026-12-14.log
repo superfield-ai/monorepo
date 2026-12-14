@@ -1,0 +1,500 @@
+Hand run, 14 December 2026: feature melt-fastenv-separate-accounts, criteria 4, 6, 7, 8 and 9 (legacy-4, legacy-6 to
+legacy-9) and defeat runs 2 and 3: melt/crates/melt-cli/tests/native_separate_accounts_hand_run.rs, all six tests.
+Advisory, never run in CI (ci/not-run-in-ci.tsv). Tier: hand run, real Unix accounts in a throwaway container.
+Built from feature/melt-fastenv-separate-accounts at bee09926a plus the uncommitted fix (record directory mode before chown) and test changes in the monorepo-ci image (debug melt, fastenv, ccsd,
+ccsd-ctl, ccsd-pg-broker, ccsd-seal-service, the test binary, the static probe).
+Command: bash melt/crates/melt-cli/tests/native_separate_accounts_hand_run.sh run (after ... build).
+Host: a throwaway monorepo-ci container (Debian 13), --network none, --user 0 (the container's root, not the host's),
+--security-opt writable-cgroups=true, seccomp=unconfined, apparmor=unconfined, systempaths=unconfined,
+--cgroupns=private, a tmpfs at /w; NOT --privileged, no added capability. The host's installed fastenv-ns is mounted
+read-only. The container's root plays the operator: accounts fadmin 52001 (CCSD's administrator, runs melt deploy),
+fbroker 52002, fwa 52003 and fwb 52004; a delegated cgroup subtree user@<uid>.service per account; for WA and WB a
+recorded native-service profile run (fastenv record-profile, verdict Supported 23/23), an operator file, one
+fastenv serve and fastenv watchdog as that account, and the provider volume pgb (WA's is BROKER's broker endpoint
+directory; WB's is a link to it). Also melt registry serve, a TLS server for egress.test:8443 (undeclared.test
+resolves too, to loopback), and the probe image from melt image build. The tests run as 52001 with CAP_SETUID,
+CAP_SETGID, CAP_CHOWN and CAP_KILL ambient; the broker test starts ccsd, ccsd-seal-service, Postgres (testpg) and
+ccsd-ctl session keep --uid 52003 --run-as 52002 running ccsd-pg-broker.
+Lines of the fastenv servers' INFO and WARN JSON logs are left out of this copy. The full log is kept at
+/drive2/home/lucas/tmp/superfield-auto-s3/fastenv-accounts-try12.log.
+----
+Hand run of melt/crates/melt-cli/tests/native_separate_accounts_hand_run.rs, 2026-12-14T04:56:40Z
+worktree /drive2/home/lucas/tmp/superfield-worktrees/monorepo/wt-melt-fastenv-separate-accounts at bee09926a8ce2b37d420fa30b1093f29781d1594 (4 changed files)
+host kernel 6.8.0-147-generic; launcher /usr/local/libexec/fastenv/fastenv-ns sha256 b79584168b4972ff
+container fastenv-accounts-handrun-2221229: docker run --rm --network none --user 0 --security-opt writable-cgroups=true --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --cgroupns=private (not --privileged)
+uid=52001(fadmin) gid=52001(fadmin) groups=52001(fadmin)
+uid=52002(fbroker) gid=52002(fbroker) groups=52002(fbroker)
+uid=52003(fwa) gid=52003(fwa) groups=52003(fwa)
+uid=52004(fwb) gid=52004(fwb) groups=52004(fwb)
+image: Debian GNU/Linux 13 (trixie); kernel 6.8.0-147-generic
+registry: http://127.0.0.1:33001
+digest: sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+evidence: /w/wa/evidence/fastenv-native-throwaway-native-service.native.json
+evidence: /w/wb/evidence/fastenv-native-throwaway-native-service.native.json
+  verdict=Supported executed=23/23 assertions=558 refused_unsupported=0 skipped=0 not_covered=0 unknown=0 failed=0
+  verdict=Supported executed=23/23 assertions=558 refused_unsupported=0 skipped=0 not_covered=0 unknown=0 failed=0
+--- the tests, as ADMIN 52001 with CAP_SETUID, CAP_SETGID, CAP_CHOWN and CAP_KILL (ambient)
+
+running 6 tests
+test a_job_logs_in_through_its_own_broker_and_another_accounts_job_is_refused ... [ccsd-seal-service] ccsd-seal-service: public key 4907b644bf90142dd2a49acd1753edc8acb8ba32dc59c126129e9f342519e437
+[ccsd-seal-service] ccsd-seal-service: listening on /w/work/fastenv-accounts-1870-broker/seal/seal.sock
+[ccsd-create] ccsd: remote identity: disabled, no gateway and no trust policy configured
+[ccsd-create] ccsd: seal: operator-seal-local
+[ccsd-create] ccsd: created store /w/work/fastenv-accounts-1870-broker/store/s with store id e7d63f43bc7d241e4f2663ea2fd00920
+[ccsd-create] ccsd: listening on /w/work/fastenv-accounts-1870-broker/sock/core.sock with a runtime
+[ccsd-create] ccsd: refused request from peer uid=52001 gid=52001 pid=1938 (pid advisory): Vault(NotInitialized)
+[ccsd-create] ccsd: store closed cleanly
+[ccsd] ccsd: remote identity: disabled, no gateway and no trust policy configured
+[ccsd] ccsd: seal: operator-seal-local
+[ccsd] ccsd: opened store /w/work/fastenv-accounts-1870-broker/store/s with store id e7d63f43bc7d241e4f2663ea2fd00920
+[ccsd] ccsd: listening on /w/work/fastenv-accounts-1870-broker/sock/core.sock with a runtime
+[session-keep] ccsd-ctl: session keep: bound a 60-second session 5b44832ac2e590830a308b8fcb2fe067 on /melt/db/wa_1870 for UID 52003
+[session-keep] ccsd-ctl: session keep: started /target/debug/ccsd-pg-broker (pid 1969) on session 5b44832ac2e590830a308b8fcb2fe067
+[session-keep] ccsd-pg-broker: listening on /w/wa/volumes/data/pgb/.s.PGSQL.6573
+broker: pid 1969 Uid 52002	52002	52002	52002 Groups [] CapEff 0000000000000000
+spec /w/work/fastenv-accounts-1870-broker/pg-a.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+jobs:
+  - name: pg-a
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, pg]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    account: 52003
+    database: {role: postgres, name: fa_1870, endpoint: /w/wa/volumes/data/pgb, socket: 6573, volume: pgb}
+services:
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-broker/pg-a.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+pg-a: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+job pg-a: ran to exit 0
+release r1 is reconciled
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+wb: healthy
+wb: created at generation 1
+release r1 is reconciled
+
+$ melt deploy ["stop"] /w/work/fastenv-accounts-1870-broker/pg-a.yaml -> 0
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: stopped 1b7140b7-e1ed-496e-b8ed-7ddcefd4d156
+no process of the spec runs. Volumes, secrets and records stay
+account 52003 (fastenv.accounts[0], deployment wa):
+no process of the spec runs. Volumes, secrets and records stay
+
+spec /w/work/fastenv-accounts-1870-broker/pg-b.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+jobs:
+  - name: pg-b
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, pg]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    account: 52004
+    database: {role: postgres, name: fa_1870, endpoint: /w/wa/volumes/data/pgb, socket: 6573, volume: pgb}
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+
+[ccsd] ccsd: refused request from peer uid=52002 gid=52002 pid=1969 (pid advisory): Unauthorized
+$ melt deploy [] /w/work/fastenv-accounts-1870-broker/pg-b.yaml -> 1
+account 52004 (fastenv.accounts[1], deployment wb):
+pg-b: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+error: job pg-b: exited with code 3
+rollback restores the previous spec only; volume data was not rolled back
+error: job pg-b: exited with code 3
+account 52004: the deploy stopped here. The accounts before it keep what they did, and the accounts after it were not deployed
+
+$ melt deploy ["stop"] /w/work/fastenv-accounts-1870-broker/pg-b.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+no process of the spec runs. Volumes, secrets and records stay
+account 52004 (fastenv.accounts[1], deployment wb):
+no process of the spec runs. Volumes, secrets and records stay
+
+core's refused database connections before job B: []; after: [(52002, "5b44832ac2e590830a308b8fcb2fe067", 141)] (WA's session 5b44832ac2e590830a308b8fcb2fe067)
+[ccsd] ccsd: store closed cleanly
+ok
+test a_socket_directory_another_real_account_owns_is_refused ... spec /w/work/fastenv-accounts-1870-dir-owner/dir-owner.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/work/fastenv-accounts-1870-dir-owner/foreign/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-dir-owner/dir-owner.yaml -> 2
+refused: fastenv.accounts[0].socket: /w/work/fastenv-accounts-1870-dir-owner/foreign/fastenv.sock is owned by UID 52001, not by UID 52003, the account's. Only the account's own fastenv server may answer for it
+refused: fastenv.accounts[0].socket: its directory /w/work/fastenv-accounts-1870-dir-owner/foreign is owned by UID 52002, not by UID 52003, the account's. Another account could put its own server's socket there
+nothing was changed
+
+ok
+test defeat_run_a_client_in_the_administrators_process_is_refused_by_the_accounts_server ... spec /w/work/fastenv-accounts-1870-defeat-admin/defeat-admin.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-defeat-admin/defeat-admin.yaml -> 1
+account 52003 (fastenv.accounts[0], deployment wa):
+error: the native client of account 52003 ended (exit status: 1) with no report
+account 52004 (fastenv.accounts[1], deployment wb):
+error: the native client of account 52004 ended (exit status: 1) with no report
+nothing was changed
+fastenv: run-enrolled: /w/wa/op/operator/operator.sock: Permission denied (os error 13)
+fastenv: run-enrolled: /w/wb/op/operator/operator.sock: Permission denied (os error 13)
+
+ok
+test defeat_run_wb_on_was_server_runs_both_jobs_as_wa ... spec /w/work/fastenv-accounts-1870-defeat-server/defeat-server.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/work/fastenv-accounts-1870-defeat-server/wb-link.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-defeat-server/defeat-server.yaml -> 1
+account 52004 (fastenv.accounts[1], deployment wb):
+error: cannot reach the fastenv service at /w/work/fastenv-accounts-1870-defeat-server/wb-link.sock: Permission denied (os error 13)
+nothing was changed
+
+defeat deploy exit 1; UIDs under WA's server: []
+$ melt deploy ["stop"] /w/work/fastenv-accounts-1870-defeat-server/defeat-server.yaml -> 1
+account 52004 (fastenv.accounts[1], deployment wb):
+could not stop: every job, service and replica of the spec: cannot reach the fastenv service at /w/work/fastenv-accounts-1870-defeat-server/wb-link.sock: Permission denied (os error 13)
+account 52003 (fastenv.accounts[0], deployment wa):
+no process of the spec runs. Volumes, secrets and records stay
+
+ok
+test each_account_client_runs_with_only_its_account_credentials ... spec /w/work/fastenv-accounts-1870-creds/plan.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy ["plan"] /w/work/fastenv-accounts-1870-creds/plan.yaml -> 0
+plan for release r1 on the native provider fastenv, one fastenv server per workload account. Nothing was changed.
+account 52003 credentials: Uid: 52003 52003 52003 52003
+account 52003 credentials: Gid: 52003 52003 52003 52003
+account 52003 credentials: Groups:  
+account 52003 credentials: CapPrm: 0000000000000000
+account 52003 credentials: CapEff: 0000000000000000
+account 52003 credentials: CapAmb: 0000000000000000
+account 52003 credentials: NoNewPrivs: 1
+account 52004 credentials: Uid: 52004 52004 52004 52004
+account 52004 credentials: Gid: 52004 52004 52004 52004
+account 52004 credentials: Groups:  
+account 52004 credentials: CapPrm: 0000000000000000
+account 52004 credentials: CapEff: 0000000000000000
+account 52004 credentials: CapAmb: 0000000000000000
+account 52004 credentials: NoNewPrivs: 1
+account 52003 (fastenv.accounts[0], deployment wa):
+wa: create (the provider does not know it)
+pg-a: keep (the spec no longer names it; melt deploy leaves it running)
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: replace (the same spec needs a new process)
+pg-b: keep (the spec no longer names it; melt deploy leaves it running)
+
+ok
+test each_job_runs_as_its_own_account_reaches_egress_and_stops ... spec /w/work/fastenv-accounts-1870-jobs/services.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-jobs/services.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+wa: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+wa: healthy
+wa: created at generation 1
+release r1 is reconciled
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+wb: healthy
+wb: replaced the process on generation 1
+release r1 is reconciled
+
+job process under /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa: pid 2150 Uid [52003, 52003, 52003, 52003] Groups [] CapEff 0000000000000000 NoNewPrivs 1: /app/probe sleep 
+job process under /sys/fs/cgroup/user.slice/user-52004.slice/user@52004.service/fe-wb: pid 2169 Uid [52004, 52004, 52004, 52004] Groups [] CapEff 0000000000000000 NoNewPrivs 1: /app/probe sleep 
+$ melt deploy ["status"] /w/work/fastenv-accounts-1870-jobs/services.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+wa: desired 8e2c86cc1707 recorded gen 1 8e2c86cc1707 observed Running/Healthy incarnation 45f0d4ab-3b6b-490a-afbd-ea20087203c8
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: desired 8e2c86cc1707 recorded gen 1 8e2c86cc1707 observed Running/Healthy incarnation 88243362-32c9-42a1-acd5-6aeec54724b0
+
+$ melt deploy ["stop"] /w/work/fastenv-accounts-1870-jobs/services.yaml -> 0
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: stopped 88243362-32c9-42a1-acd5-6aeec54724b0
+no process of the spec runs. Volumes, secrets and records stay
+account 52003 (fastenv.accounts[0], deployment wa):
+wa: stopped 45f0d4ab-3b6b-490a-afbd-ea20087203c8
+no process of the spec runs. Volumes, secrets and records stay
+
+$ melt deploy ["status"] /w/work/fastenv-accounts-1870-jobs/services.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+wa: desired 8e2c86cc1707 recorded gen 1 8e2c86cc1707 observed Exited/Unobserved incarnation 45f0d4ab-3b6b-490a-afbd-ea20087203c8
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: desired 8e2c86cc1707 recorded gen 1 8e2c86cc1707 observed Exited/Unobserved incarnation 88243362-32c9-42a1-acd5-6aeec54724b0
+
+spec /w/work/fastenv-accounts-1870-jobs/egress-a.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+jobs:
+  - name: egress-a
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, connect, 'egress.test:8443']
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    account: 52003
+    egress: ['egress.test:8443']
+    env: {MELT_OUTSIDE_EGRESS: 'egress.test:8443=18443'}
+services:
+  - name: wb
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52004
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-jobs/egress-a.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+egress-a: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+job egress-a: ran to exit 0
+release r1 is reconciled
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: imported layout /w/layout/probe into the node registry as 127.0.0.1:33001/accounts/probe@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4
+wb: healthy
+wb: replaced the process on generation 1
+release r1 is reconciled
+
+$ melt deploy ["stop"] /w/work/fastenv-accounts-1870-jobs/egress-a.yaml -> 0
+account 52004 (fastenv.accounts[1], deployment wb):
+wb: stopped dc05d750-99e7-4f6e-9187-202670e4287b
+no process of the spec runs. Volumes, secrets and records stay
+account 52003 (fastenv.accounts[0], deployment wa):
+no process of the spec runs. Volumes, secrets and records stay
+
+spec /w/work/fastenv-accounts-1870-jobs/egress-b.yaml:
+release: r1
+provider: fastenv
+tier: grant
+accounts: separate
+fastenv:
+  registry: 'http://127.0.0.1:33001'
+  accounts:
+    - {uid: 52003, socket: /w/wa/fastenv.sock, token_file: /w/wa/token, deployment: wa, wire_config: /w/wa/op.json, principal: melt-deploy}
+    - {uid: 52004, socket: /w/wb/fastenv.sock, token_file: /w/wb/token, deployment: wb, wire_config: /w/wb/op.json, principal: melt-deploy}
+runtime:
+  root: /w/work/melt
+  cgroup: /sys/fs/cgroup/user.slice/user-52003.slice/user@52003.service/fe-wa
+jobs:
+  - name: egress-b
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, connect, 'undeclared.test:8443']
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    account: 52004
+    egress: ['undeclared.test:8443']
+    env: {MELT_OUTSIDE_EGRESS: 'undeclared.test:8443=18444'}
+services:
+  - name: wa
+    image: 'registry.example/accounts/probe:1@sha256:dceb23c036c50860e87a2abf0a2a4446b8ee847be9eaa0e6df40bd8d8ba9b6d4'
+    layout: /w/layout/probe
+    entrypoint: [/app/probe, sleep]
+    profile: native-service
+    limits: {memory_mb: 64, pids: 64, cpu_millis: 500, disk_mb: 64}
+    health: {kind: tcp, port: 9100}
+    account: 52003
+
+$ melt deploy [] /w/work/fastenv-accounts-1870-jobs/egress-b.yaml -> 2
+account 52004 (fastenv.accounts[1], deployment wb):
+refused: refused jobs.egress-b.network.egress: endpoint "undeclared.test:8443" is not declared; egress is never automatic (missing capability egress:undeclared.test:8443)
+nothing was changed
+
+$ melt deploy ["stop"] /w/work/fastenv-accounts-1870-jobs/egress-b.yaml -> 0
+account 52003 (fastenv.accounts[0], deployment wa):
+no process of the spec runs. Volumes, secrets and records stay
+account 52004 (fastenv.accounts[1], deployment wb):
+no process of the spec runs. Volumes, secrets and records stay
+
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.76s
+
+test exit 0
+---- the TLS server's log
+tls: listening on 8443
+tls: connection from ('127.0.0.1', 34064)
+tls: handshake ended: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1029)
