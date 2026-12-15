@@ -306,9 +306,6 @@ pub(super) fn finish_landing(
     let _ = forge_git::git_branch_delete_freeing_worktree(branch);
     println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
     reclaim_cache_after_merge(db, worktree.as_deref());
-    for line in crate::release_reminders_after_merge(db, id, trunk) {
-        println!("{line}");
-    }
 }
 
 /// The arguments of a `merge-feature` push request: flowd checks its ledger
@@ -665,11 +662,6 @@ pub(super) fn execute(
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
             reclaim_cache_after_merge(db, worktree.as_deref());
             println!("{}", output);
-            // `release-tag-cadence`: the moment a group completes is the
-            // moment its tag is due, and nothing downstream says so.
-            for line in crate::release_reminders_after_merge(db, &id, &trunk) {
-                println!("{line}");
-            }
             flake_audits_after_merge(db, &id, &admission, now);
             db.save_feature_with_flake_audits(&id);
             CommandOutcome::changed()
