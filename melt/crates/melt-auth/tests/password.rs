@@ -89,9 +89,11 @@ impl Drop for Dir {
 }
 
 /// CCSD core behind its daemon socket. This UID is the administrator, and policy releases exactly the Argon2id hash
-/// of `ADMIN_PATH` to it over the socket (`argon2id-hash`, Tier 1), never the plaintext.
+/// of `ADMIN_PATH`, or the path given to [`TestCcsd::start_for`], to it over the socket (`argon2id-hash`, Tier 1),
+/// never the plaintext.
 struct TestCcsd {
     socket: PathBuf,
+    path: String,
     _rt: Arc<Runtime>,
     _store: Dir,
     _sock: Dir,
@@ -100,6 +102,10 @@ struct TestCcsd {
 
 impl TestCcsd {
     fn start() -> TestCcsd {
+        TestCcsd::start_for(ADMIN_PATH)
+    }
+
+    fn start_for(path: &str) -> TestCcsd {
         let store = Dir::new("store");
         let sock = Dir::new("sock");
         let mut cfg = RuntimeConfig::new(&store.0, STORE_ID);
@@ -116,7 +122,7 @@ impl TestCcsd {
                 selectors: Selectors {
                     actions: BTreeSet::from([Action::Release]),
                     uids: BTreeSet::from([me()]),
-                    paths: BTreeSet::from([ADMIN_PATH.to_string()]),
+                    paths: BTreeSet::from([path.to_string()]),
                     tiers: BTreeSet::from([ADMIN_TIER]),
                 },
                 constraints: Constraints {
@@ -147,6 +153,7 @@ impl TestCcsd {
         }
         TestCcsd {
             socket,
+            path: path.to_string(),
             _rt: rt,
             _store: store,
             _sock: sock,
@@ -170,7 +177,7 @@ impl TestCcsd {
         self.client()
             .vault_import(
                 me(),
-                ADMIN_PATH,
+                &self.path,
                 ADMIN_TIER,
                 PASSWORD_HASH_PROVIDER,
                 password.as_bytes(),
@@ -977,6 +984,11 @@ fn a_released_hash_below_the_cost_floor_or_not_argon2id_is_refused_by_name_and_s
         Algorithm::Argon2id
     )));
 }
+
+// ---- seeded people from a hash release, in `password/released_hash.rs` ----
+
+#[path = "password/released_hash.rs"]
+mod released_hash;
 
 // ---- refusals, the rate limiter, and the pre-issue hook ----
 
