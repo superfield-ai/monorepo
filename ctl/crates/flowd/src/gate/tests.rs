@@ -984,12 +984,12 @@ fn v2_engine(log_root: &Path, policy: Vec<PolicyEntry>) -> GateEngine {
     )
 }
 
-fn release_tag_for(project: &str) -> GateAction {
-    GateAction::ReleaseTag {
+fn force_close_for(project: &str) -> GateAction {
+    GateAction::ForceClose {
         feature_id: "web".to_string(),
         args: serde_json::json!({
-            "project": project, "group": "web", "version": "1.0.0",
-            "head_sha": "a".repeat(40), "workflow_hash": "h", "trunk": "main",
+            "project": project, "kind": "merged", "caller": "owner",
+            "reason": "landed by hand", "commit": "a".repeat(40),
         }),
     }
 }
@@ -1007,11 +1007,11 @@ fn last_audit_line(log_root: &Path) -> serde_json::Value {
 fn a_v2_gate_from_a_session_bound_to_project_a_is_refused_for_project_b() {
     use forge_flowd_protocol::GateBackend;
     let log_root = scratch_dir("v2-cross-project");
-    let engine = v2_engine(&log_root, vec![entry(4242, &["release-tag"])]);
+    let engine = v2_engine(&log_root, vec![entry(4242, &["force-close"])]);
     let err = engine
         .perform_gate(
             &v2_session(4242, Some("proj-a")),
-            &release_tag_for("proj-b"),
+            &force_close_for("proj-b"),
         )
         .unwrap_err();
     match err {
@@ -1037,9 +1037,9 @@ fn a_v2_gate_matches_policy_with_the_sessions_uid() {
     let log_root = scratch_dir("v2-session-uid");
     let session = v2_session(4242, None);
 
-    let root_only = v2_engine(&log_root, vec![entry(0, &["release-tag"])]);
+    let root_only = v2_engine(&log_root, vec![entry(0, &["force-close"])]);
     let err = root_only
-        .perform_gate(&session, &release_tag_for("ctl"))
+        .perform_gate(&session, &force_close_for("ctl"))
         .unwrap_err();
     assert!(
         matches!(
@@ -1054,16 +1054,10 @@ fn a_v2_gate_matches_policy_with_the_sessions_uid() {
     assert_eq!(line["outcome"], "refused", "{line}");
     assert!(line.get("policy_entry").is_none(), "{line}");
 
-    let own_uid = v2_engine(&log_root, vec![entry(4242, &["release-tag"])]);
-    let err = own_uid
-        .perform_gate(&session, &release_tag_for("ctl"))
-        .unwrap_err();
-    match err {
-        ProtocolError::PolicyDenied(reason) => {
-            assert!(reason.contains("passing run of group web"), "{reason}")
-        }
-        other => panic!("expected the group-gate refusal, got {other:?}"),
-    }
+    let own_uid = v2_engine(&log_root, vec![entry(4242, &["force-close"])]);
+    own_uid
+        .perform_gate(&session, &force_close_for("ctl"))
+        .expect("an entry for the session's own uid admits it");
     assert_eq!(last_audit_line(&log_root)["policy_entry"], 0);
     std::fs::remove_dir_all(&log_root).ok();
 }
@@ -1090,33 +1084,23 @@ fn a_v2_gate_without_a_named_project_runs_as_the_sessions_project() {
     std::fs::remove_dir_all(&log_root).ok();
 }
 
-/// `product-release-tags-sender`: the v2 `GateAction::ReleaseTag` becomes
-/// the `release-tag` `GateRequest`. Proven by what flowd then says: the
-/// policy matches on the command, and the refusal names the group's gate.
+/// `forgectl-groups-are-not-releases`: a plan group names no tag, so flowd
+/// answers no `release-tag`. A request for it is refused as an unknown
+/// command, even under a policy entry that names it.
 #[test]
-fn a_release_tag_action_maps_to_the_release_tag_gate_request() {
-    use forge_flowd_protocol::GateBackend;
-    let log_root = scratch_dir("v2-release-tag");
-    let engine = v2_engine(&log_root, vec![entry(1234, &["release-tag"])]);
-    let err = engine
-        .perform_gate(
-            &v2_session(1234, None),
-            &GateAction::ReleaseTag {
-                feature_id: "web".to_string(),
-                args: serde_json::json!({
-                    "project": "ctl", "group": "web", "version": "1.0.0",
-                    "head_sha": "a".repeat(40), "workflow_hash": "h", "trunk": "main",
-                }),
-            },
-        )
-        .unwrap_err();
-    match err {
-        ProtocolError::PolicyDenied(reason) => {
-            assert!(reason.contains("passing run of group web"), "{reason}")
+fn release_tag_is_refused_as_an_unknown_command_even_when_policy_names_it() {
+    let log_root = scratch_dir("release-tag-unknown");
+    let ctx = GateContext {
+        policy: vec![entry(1000, &["release-tag"])],
+        ..Default::default()
+    };
+    assert!(!GATE_COMMANDS.contains(&"release-tag"));
+    match resolve_gate(base_request("release-tag"), &ctx, &log_root, 1000, 1, 0) {
+        forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
+            assert!(reason.starts_with("unknown-command: flowd "), "{reason}");
+            assert!(reason.contains("'release-tag'"), "{reason}");
         }
-        other => panic!("expected the group-gate refusal, got {other:?}"),
+        other => panic!("expected Refused, got {other:?}"),
     }
-    let audit = std::fs::read_to_string(log_root.join("gate-audit.jsonl")).unwrap();
-    assert!(audit.contains("\"command\":\"release-tag\""), "{audit}");
     std::fs::remove_dir_all(&log_root).ok();
 }

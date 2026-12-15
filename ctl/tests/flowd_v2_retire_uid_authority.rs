@@ -577,22 +577,32 @@ impl Drop for CountingSocket {
     }
 }
 
-/// Run `forgectl release-tag g 1.0.0 --sha <sha>` (a gate-family command that
-/// reaches flowd) under a scratch operator config.
+/// Run `forgectl force-close g --wontfix --reason test` (a gate-family
+/// command that reaches flowd) under a scratch operator config. The feature
+/// is added first, with no operator config, because force-close checks the
+/// plan before it asks flowd.
 fn run_gate(dir: &Path, global_yaml: &str) -> Output {
     let xdg = dir.join("xdg");
+    let added = crate::support::forgectl()
+        .arg("--db")
+        .arg(dir.join("p.plan"))
+        .args(["add-feature", "g", "a problem", "feature/g"])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("FORGECTL_DB")
+        .env_remove("FLOWD_SOCKET")
+        .env_remove("FLOWD_ENDPOINT")
+        .output()
+        .expect("forgectl must run");
+    assert!(added.status.success(), "{}", text(&added));
     std::fs::create_dir_all(xdg.join("forgectl")).unwrap();
     std::fs::write(xdg.join("forgectl/config.yaml"), global_yaml).unwrap();
     crate::support::forgectl()
         .arg("--db")
         .arg(dir.join("p.plan"))
-        .args([
-            "release-tag",
-            "g",
-            "1.0.0",
-            "--sha",
-            "0123456789abcdef0123456789abcdef01234567",
-        ])
+        .args(["force-close", "g", "--wontfix", "--reason", "test"])
         .current_dir(dir)
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", &xdg)

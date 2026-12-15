@@ -103,7 +103,7 @@ committed.
 by name and with the command that would clear it: a commit with no receipt, a
 tag that already exists, and a tag name of neither documented shape
 (`<group>/vYYYY.MM.DD[.N]`, `v<version>`). It never pushes — `forgectl backup`
-sends trunk and its `<group>/v*` tags, and the script prints that command
+sends trunk and the tags `release_tag_patterns` in `.forgectl.yaml` names, and the script prints that command
 rather than running it. `ctl/tests/sandbox_gate_release.rs` is the test of
 all of it, and needs no docker: it copies the two scripts into a scratch
 repository and drives them there.

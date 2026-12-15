@@ -25,7 +25,5 @@ mod flowd_v2_migration;
 mod plugin_command_surface;
 #[path = "release_cadence.rs"]
 mod release_cadence;
-#[path = "release_tag_sender.rs"]
-mod release_tag_sender;
 #[path = "repository_flows_parse.rs"]
 mod repository_flows_parse;

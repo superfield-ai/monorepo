@@ -216,7 +216,7 @@ pub(crate) const ENV_LOG_RETENTION_DAYS: &str = "FORGECTL_LOG_RETENTION_DAYS";
 pub(crate) const ENV_LOG_GREP_HORIZON_DAYS: &str = "FORGECTL_LOG_GREP_HORIZON_DAYS";
 pub(crate) const ENV_LOG_COMPRESS_BEYOND_HORIZON: &str = "FORGECTL_LOG_COMPRESS_BEYOND_HORIZON";
 // The caller sets this variable and so chooses the daemon that answers gate requests: the gate is advisory on a
-// developer host (CTL-N-5, `forgectl-gate-authority-not-caller-chosen`). Only `merge-feature` and `release-tag` still ask flowd.
+// developer host (CTL-N-5, `forgectl-gate-authority-not-caller-chosen`). Only `merge-feature` and `force-close` still ask flowd.
 pub(crate) const ENV_FLOWD_SOCKET: &str = "FLOWD_SOCKET";
 pub(crate) const ENV_FLOWD_ENDPOINT: &str = "FLOWD_ENDPOINT";
 pub(crate) const ENV_FLOWD_INSTALLATION: &str = "FLOWD_INSTALLATION";
@@ -346,6 +346,20 @@ impl ProjectConfig {
             validate_branch(&self.trunk, file)?;
         }
         no_empty_entries(&self.peers, "peers", file)?;
+        no_empty_entries(&self.release_tag_patterns, "release_tag_patterns", file)?;
+        // A pattern reaches `git tag --list` as an argument: one that starts
+        // with '-' would be read as an option, never as a tag glob.
+        if let Some(bad) = self
+            .release_tag_patterns
+            .iter()
+            .find(|p| p.starts_with('-') || p.chars().any(char::is_whitespace))
+        {
+            return Err(format!(
+                "{} has '{}' in 'release_tag_patterns'. A tag glob may not start with '-' \
+                 or hold whitespace.",
+                file, bad
+            ));
+        }
         no_empty_entries(&self.ci.required_checks, "ci.required_checks", file)?;
         for profile in &self.ci.profiles {
             crate::ci_profile::validate_triggers(profile, file)?;
@@ -675,6 +689,8 @@ pub struct Config {
     pub ci_pessimistic_memory_bytes: Resolved<u64>,
     pub ci_pessimistic_disk_bytes: Resolved<u64>,
     pub peers: Resolved<Vec<String>>,
+    /// See [`ProjectConfig::release_tag_patterns`].
+    pub release_tag_patterns: Resolved<Vec<String>>,
     pub arbiter: Resolved<String>,
     pub forge_protocol_version: Resolved<u32>,
     pub plan_path: Resolved<Option<PathBuf>>,
@@ -771,6 +787,7 @@ impl Default for Config {
             ci_pessimistic_memory_bytes: Resolved::default_of(2 * 1024 * 1024 * 1024),
             ci_pessimistic_disk_bytes: Resolved::default_of(1024 * 1024 * 1024),
             peers: Resolved::default_of(Vec::new()),
+            release_tag_patterns: Resolved::default_of(Vec::new()),
             arbiter: Resolved::default_of(String::new()),
             forge_protocol_version: Resolved::default_of(crate::protocol::PROTOCOL_VERSION),
             plan_path: Resolved::default_of(None),

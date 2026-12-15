@@ -48,8 +48,10 @@ installed binaries on `PATH`, never by a build out of this checkout.
 
 ### The release cycle: bump, build, install, restart, tag, push
 
-A merge that completes a plan group is a release. A release is also the only
-way to put a newer build on `PATH`. Every release does these steps in order.
+Plan groups organize work only: a merge that completes one is not a release
+(`forgectl-groups-are-not-releases`). Each repo names and cuts its own
+releases, and ctl cuts one when the tree is good enough for every project on
+the node. A release is also the only way to put a newer build on `PATH`. Every release does these steps in order.
 
 Run them from `ctl/`. ctl is a member of the monorepo's one Cargo workspace, so
 the build lands in the workspace's target directory (`target/cli` per the
@@ -57,8 +59,8 @@ workspace `.cargo/config.toml`), and `scripts/check-release.sh` and
 `scripts/install-release.sh` find it there. They ask `cargo metadata` for it,
 so `CARGO_TARGET_DIR` wins when set, as it does for cargo. Tags in the monorepo: a bare `v<version>` is
 ctl's release tag, and no other product cuts one. A product that starts
-versioned releases names its tags `<product>/v<version>`. Plan-group tags,
-`<group>/vYYYY.MM.DD`, are shared by every product's groups. Melt's release tags are semver,
+versioned releases names its tags `<product>/v<version>`. No tag is cut for a
+plan group. Melt's release tags are semver,
 `melt/vX.Y.Z`, where X.Y.Z equals the melt crate version at the tagged commit (owner decision, 13 December
 2026). The first is `melt/v0.1.0`. `melt/v2026.11.03`, `.05` and `.06` are legacy date tags, and no new
 date tag is cut for melt. Each melt release tag needs a section in `melt/CHANGELOG.md` and moves
@@ -66,7 +68,7 @@ date tag is cut for melt. Each melt release tag needs a section in `melt/CHANGEL
 release cut from the monorepo was `v0.11.0` on 23 October 2026.
 
 1. **Bump the ctl version.** Every ctl crate manifest under `ctl/`
-   carries the same `version`; move them together, by minor for a group
+   carries the same `version`; move them together, by minor for a release
    that added behaviour and by patch for one that only fixed it
    (from `ctl/`: `grep -rl '^version = "' --include=Cargo.toml . | grep -v target`,
    then `cargo metadata --offline` to refresh `Cargo.lock`). Never run the
@@ -114,14 +116,13 @@ release cut from the monorepo was `v0.11.0` on 23 October 2026.
    on a recorded receipt for the commit and not on a green test run.
    `docs/technical/sandboxed-run-gate.md` is the contract: what it proves,
    where it runs, and what `release-tag.sh` refuses.
-6. **Push.** `forgectl backup` pushes trunk and the `<group>/v*` tags; the
-   trunk tag goes with `git push origin v<version>` until `backup` learns to
-   send it.
+6. **Push.** `forgectl backup` pushes trunk and the tags that match
+   `release_tag_patterns` in `.forgectl.yaml` (`v*` and `melt/v*` here), so
+   the trunk tag `v<version>` goes with it.
 
 What refuses: a plugin edit without a manifest bump (`cargo test`), a tag
 for a commit the sandboxed end-to-end gate has not passed on
-(`scripts/release-tag.sh`), a tag for a commit with no green run
-(`release-tag`), a CI run against a flowd
+(`scripts/release-tag.sh`), a CI run against a flowd
 older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
 start of the next feature. `claim`, `next --claim`, `select-next --claim` and
@@ -138,52 +139,26 @@ running flowd is unaffected.
 
 The first release under this cycle was `v0.2.0` on 2026-10-10.
 
-### Cutting a release tag
+### Release tags
 
-- **A completed plan group needs no release tag** (owner decision, 15
-  December 2026, in `docs/engineering-strategy.md`). Do not cut one because
-  a group completed. The rest of this
-  section describes the optional mechanism, for a group tag someone asks
-  for by name.
-- History: the cadence was one tag per plan group, cut when the merge that
-  completed the group landed. That rule is withdrawn.
-- The tag is `<group>/v<version>`. The version is the date the tag is cut,
-  `YYYY.MM.DD`; a second tag of the same group on one day appends `.1`,
-  then `.2`. Nothing semantic: a plan group is a unit of delivered work, and
-  the day it landed is what anyone comparing two tags wants to know.
-- The tag points at the branch head of the group's last merged feature — the
-  exact commit its recorded CI run tested, on trunk through the merge. When
-  no branch head was recorded, the feature's merge commit stands in.
-- The command, with its preconditions:
-  ```sh
-  scripts/release-tag.sh <group>/v<version> <commit>   # gate first, then tag
-  forgectl release-tag <group> <version> --sha <commit>
-  ```
-  `scripts/release-tag.sh` refuses unless `scripts/sandbox-gate.sh` recorded
-  a pass on that exact commit on this host, and then cuts the tag locally
-  without pushing (`docs/technical/sandboxed-run-gate.md`). It is the whole
-  of the fallback below, with the gate added.
-  flowd pushes the tag only when a run of that group's gate is recorded
-  green for that commit and hash (`sync-all` records the group with every
-  run), the commit is reachable from trunk, the node has a `push:`
-  credential, and `policy.yaml` grants `release-tag` to the caller. It
-  refuses otherwise, by name, and tags nothing. Install the release before
-  cutting, so the tag names a state the installed build has run.
-- Nothing tells you a group tag is due, because none is. Since
-  `forgectl-no-release-due-for-groups`, `merge-feature` prints no `release:`
-  line, and `show`, `show-plan` and their `--json` carry no `RELEASE DUE`
-  line or `release_due` list.
-- **On this node** flowd withholds the push credential from its `legacy_uid`
-  listener (see `ctl-flowd-legacy-uid-no-push` in the plan), so
-  `release-tag` here fails before pushing. The documented fallback is the
-  same tag cut by hand and pushed by `forgectl backup`, which sends trunk's
-  `<group>/v*` tags with trunk:
-  ```sh
-  scripts/release-tag.sh <group>/v<version> <commit>
-  forgectl backup
-  ```
-  The first tags for the groups completed before this cadence existed were
-  cut this way on 2026-10-09.
+- **Plan groups organize work only.** A completed group is not a release
+  and names no tag. No forgectl command derives a tag name from a group,
+  and `forgectl release-tag` is removed, with its flowd request and its
+  `release-tag` grant (`forgectl-groups-are-not-releases`, owner concern of
+  15 December 2026). Do not cut a tag because a group completed.
+- **Each repo names and cuts its own releases.** This repo cuts
+  `v<version>` for ctl and `melt/v<version>` for melt, through
+  `scripts/release-tag.sh`. The script refuses a commit the sandboxed gate
+  has not passed on, and it never pushes
+  (`docs/technical/sandboxed-run-gate.md`).
+- **`forgectl backup` pushes the repo's own tags.** It pushes trunk and the
+  tags reachable from trunk that match `release_tag_patterns` in
+  `.forgectl.yaml`. No pattern set means no tag is pushed. This repo sets
+  `['v*', 'melt/v*']`. A `<group>/v*` tag is not pushed unless a pattern
+  names it.
+- History: the cadence was one `<group>/vYYYY.MM.DD` tag per completed
+  plan group, cut with `forgectl release-tag`. It was withdrawn on 15
+  December 2026.
 
 ### Release notes
 

@@ -489,11 +489,6 @@ pub fn every_gated_command() -> Vec<Commands> {
             batch: false,
         },
         Commands::AdoptMerged { args: vec![] },
-        Commands::ReleaseTag {
-            group: "web".into(),
-            tag_version: "1.0.0".into(),
-            sha: None,
-        },
         Commands::SetDefaultBranch {
             branch: "trunkish".into(),
         },

@@ -46,6 +46,12 @@ pub struct ProjectConfig {
     /// refused like an unknown `known_hosts` entry (§7).
     #[serde(default)]
     pub peers: Vec<String>,
+    /// The tag globs `forgectl backup` pushes with trunk, such as `v*` or
+    /// `melt/v*`. Empty, the default, pushes no tags. A plan group names no
+    /// tag: each repo names and cuts its own releases
+    /// (`forgectl-groups-are-not-releases`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_tag_patterns: Vec<String>,
     #[serde(default)]
     pub ci: CiSection,
     #[serde(default)]
@@ -84,6 +90,7 @@ impl Default for ProjectConfig {
             plan_path: String::new(),
             arbiter: String::new(),
             peers: Vec::new(),
+            release_tag_patterns: Vec::new(),
             ci: CiSection::default(),
             sandbox: SandboxSection::default(),
             sparse: SparseSection::default(),

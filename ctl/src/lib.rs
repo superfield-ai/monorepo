@@ -1106,20 +1106,6 @@ pub enum Commands {
     },
     #[command(flatten)]
     Batch(BatchCommands),
-    /// Ask flowd to push the release tag `<group>/v<version>` for a commit
-    /// that is already green for that group and already on trunk
-    ReleaseTag {
-        /// The plan group being released.
-        group: String,
-        /// The version: the tag becomes `<group>/v<version>`. Not named
-        /// `version`, which is clap's own argument id for `--version`.
-        #[arg(value_name = "VERSION")]
-        tag_version: String,
-        /// The commit to tag. Defaults to this checkout's HEAD, which must
-        /// already be on trunk.
-        #[arg(long)]
-        sha: Option<String>,
-    },
     /// Push a branch to origin — the configured trunk unless one is named
     Backup {
         /// The branch to push. Defaults to the configured trunk, which this
