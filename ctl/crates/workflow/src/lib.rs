@@ -1146,8 +1146,9 @@ fn run_ci_attempt(
         profile.as_ref().map(|p| p.name.as_str()),
     );
     // The plan group this feature sits directly in (the lowest id when more
-    // than one holds it), so flowd's run ledger can tell a release-tag which
-    // group's gate a green line belongs to. Empty when it sits in none.
+    // than one holds it), recorded on flowd's run ledger line. Nothing gates
+    // on it: a plan group names no tag (`forgectl-groups-are-not-releases`).
+    // Empty when it sits in none.
     let group = {
         let child = forge_core::GroupChild::Feature(feature_id.to_string());
         db.groups

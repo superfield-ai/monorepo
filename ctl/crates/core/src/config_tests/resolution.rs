@@ -47,6 +47,7 @@
                 "forge@bob:/srv/forge/ctl".to_string(),
                 "forge@carol:/srv/forge/ctl".to_string(),
             ],
+            release_tag_patterns: vec!["v*".to_string()],
             ci: CiSection {
                 command: String::new(),
                 workflow: ".forgectl/gate.yaml".to_string(),
@@ -1090,6 +1091,7 @@
         let back = ProjectConfig::load(&root).unwrap().expect("a file");
         assert_eq!(back.trunk, "renamed");
         assert_eq!(back.peers, populated_project().peers);
+        assert_eq!(back.release_tag_patterns, vec!["v*".to_string()]);
         assert_eq!(back.arbiter, "vm-b");
         assert_eq!(back.forge_protocol_version, 4);
         assert_eq!(back.ci.workflow, populated_project().ci.workflow);

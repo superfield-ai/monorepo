@@ -1614,8 +1614,6 @@ mod grants_inventory_tests;
 #[cfg(test)]
 mod oci_registry_tests;
 #[cfg(test)]
-mod release_tests;
-#[cfg(test)]
 mod revocation_tests;
 #[cfg(test)]
 mod scratch_proxy_tests;

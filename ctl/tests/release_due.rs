@@ -3,14 +3,12 @@
 //! The real `forgectl` binary on a scratch plan whose one group a
 //! `merge-feature --no-push` completes, with no `<group>/v*` tag anywhere:
 //! neither the merge nor `show`/`show-plan` (text or `--json`) names a due
-//! tag. `release-tag` still asks flowd for a tag when called by name.
+//! tag. `release-tag` is gone (`forgectl-groups-are-not-releases`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::mpsc;
 
 use crate::support;
-use forge_core::bound::wire;
 use support::lib_helpers::{start_scratch_flowd_granting, xdg_config_home_for};
 
 fn scratch(name: &str) -> PathBuf {
@@ -181,55 +179,5 @@ fn show_json_and_show_plan_json_carry_no_release_due_list() {
             "{args:?} must carry no release-tag command:\n{text}"
         );
     }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A fake flowd that answers one gate request with a tag receipt and hands
-/// the request back: nothing is tagged or pushed.
-fn fake_flowd(dir: &Path) -> (PathBuf, mpsc::Receiver<serde_json::Value>) {
-    let socket = dir.join("f.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let frame = wire::read_frame(&mut conn).unwrap();
-        tx.send(serde_json::from_slice(&frame).unwrap()).unwrap();
-        let response = wire::GateResponse::Done {
-            output: serde_json::json!({
-                "tag": "web/v2026.12.15",
-                "commit": "a".repeat(40),
-                "pushed": true,
-                "receipt": {"payload": {"tag": "web/v2026.12.15"}, "signature": "00"},
-            })
-            .to_string(),
-        };
-        wire::write_frame(&mut conn, &serde_json::to_vec(&response).unwrap()).unwrap();
-    });
-    (socket, rx)
-}
-
-#[test]
-fn release_tag_called_by_name_still_asks_flowd_for_the_tag() {
-    let root = scratch("tag");
-    let store = root.join("proj.plan");
-    let (socket, rx) = fake_flowd(&root);
-    let xdg = xdg_config_home_for(&socket);
-    let sha = "a".repeat(40);
-    let out = forgectl(
-        &root,
-        &store,
-        Some(&xdg),
-        &["release-tag", "web", "2026.12.15", "--sha", &sha],
-    );
-    let sent = rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("release-tag must reach flowd");
-    assert!(out.status.success(), "{}", said(&out));
-    assert_eq!(sent["command"], "release-tag");
-    assert_eq!(sent["args"]["group"], "web");
-    assert_eq!(sent["args"]["version"], "2026.12.15");
-    assert_eq!(sent["args"]["head_sha"], sha.as_str());
-    let printed = String::from_utf8_lossy(&out.stdout);
-    assert!(printed.contains("tag: web/v2026.12.15"), "{}", said(&out));
     let _ = std::fs::remove_dir_all(&root);
 }

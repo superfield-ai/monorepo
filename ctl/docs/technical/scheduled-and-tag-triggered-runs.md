@@ -69,11 +69,14 @@ Each tick reads `.forgectl.yaml` at the trunk head of every watched project.
 
 ## The tag trigger
 
-When `release-tag` pushes a new tag, flowd queues it. The next tick reads
-`.forgectl.yaml` at the tagged commit and runs every `on_tag` profile whose
-glob matches the tag, once. A tag that already existed starts nothing. A tag
-cut by hand and pushed by `forgectl backup` is not a flowd push and starts
-nothing.
+flowd queues a tag it pushed itself. The next tick reads `.forgectl.yaml`
+at the tagged commit and runs every `on_tag` profile whose glob matches the
+tag, once. A tag that already existed starts nothing. A tag cut by hand and
+pushed by `forgectl backup` is not a flowd push and starts nothing.
+
+`release-tag` was the one command that had flowd push a tag. It is removed
+(`forgectl-groups-are-not-releases`, 15 December 2026), so flowd pushes no
+tag today and no `on_tag` profile fires until a new tag source queues one.
 
 ## How a fired run runs and is recorded
 

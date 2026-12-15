@@ -533,12 +533,11 @@ git commit -am "Bump every workspace crate to <version>"
 cargo release-all && cargo release-rustc-cache && scripts/check-release.sh
 scripts/install-release.sh
 systemctl --user restart flowd
-# 5. tag: trunk on the bump commit (a group tag only when asked for by name:
-#    forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>)
+# 5. tag: trunk on the bump commit. A plan group organizes work only and
+#    gets no tag (forgectl-groups-are-not-releases).
 git tag -a v<version> -m "forgectl, workctl, flowd <version>"
-# 6. push
+# 6. push: trunk and the tags `release_tag_patterns` in .forgectl.yaml names
 forgectl backup
-git push origin v<version>
 ```
 
 The next claim refuses while the running flowd is older than the client

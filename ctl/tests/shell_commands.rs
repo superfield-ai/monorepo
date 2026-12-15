@@ -517,7 +517,7 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
 }
 
 /// **`flowd-gate-authority`.** A gate-family line in the shell reaches flowd
-/// exactly as it does on the command line. `release-tag` stands for the family
+/// exactly as it does on the command line. `force-close` stands for the family
 /// since `set-ci`, `import` and the other plan-only commands left it
 /// (`forgectl-gate-authority-not-caller-chosen`). With no flowd
 /// running (this test starts none), the refusal is the fixed "flowd is not
@@ -540,7 +540,7 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
     let out = session_without_flowd(
         &repo,
         &store,
-        "release-tag g 1.0.0 --sha 0123456789abcdef0123456789abcdef01234567\n\
+        "force-close auth --wontfix --reason test\n\
          add-feature after \"a later problem\" feature/after\n\
          exit\n",
     );
@@ -552,7 +552,7 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
         said
     );
     assert!(
-        said.contains("forgectl release-tag"),
+        said.contains("forgectl force-close"),
         "and name the command that needed it:\n{}",
         said
     );
@@ -571,8 +571,8 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
 
     let after = stdout(&forgectl(&repo, &store, &["show-feature", "auth"]));
     assert!(
-        !after.contains("green=true") && after.contains("green=false"),
-        "the refused release-tag must not have touched the feature:\n{}",
+        !after.contains("wontfix") && after.contains("green=false"),
+        "the refused force-close must not have touched the feature:\n{}",
         after
     );
 

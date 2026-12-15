@@ -42,9 +42,7 @@ pub struct GateContext {
     /// protected node's `merge-feature` is a protected gate, which requires
     /// a verified receipt from a protected issuer. Absent means `developer`.
     pub install_profile: forge_flowd_protocol::InstallProfile,
-    /// The dedicated receipt key (`signed-receipts`), which also signs the
-    /// `release-tag` receipt. Absent means `release-tag` is refused: a tag
-    /// push without a signed receipt is not offered.
+    /// The dedicated receipt key (`signed-receipts`).
     pub receipt_key: Option<std::sync::Arc<crate::receipt::ReceiptKey>>,
     /// The node's `trust:` block: retired receipt keys are refused unless admitted.
     pub trust: crate::config::TrustConfig,
@@ -67,7 +65,6 @@ impl GateContext {
 /// policy-plus-audit `done`.
 pub const GATE_COMMANDS: &[&str] = &[
     "merge-feature",
-    "release-tag",
     "force-close",
     "set-ci",
     "set-default-branch",
@@ -181,18 +178,6 @@ pub fn resolve_gate(
             .get("no_push")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-
-    if request.command == "release-tag" {
-        return crate::release_gate::resolve_release_tag(
-            &request,
-            ctx,
-            log_root,
-            uid,
-            pid,
-            policy_entry,
-            now,
-        );
-    }
 
     if request.command == "merge-feature" && !is_no_push_merge {
         resolve_merge_feature(&request, ctx, log_root, uid, pid, policy_entry, now)
@@ -1106,17 +1091,6 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 feature_id: "".to_string(),
                 repo: "".to_string(),
                 args: serde_json::json!({ "branch": branch }),
-                admitted_session_id: Some(session.session_id.clone()),
-                session_token: None,
-            },
-            GateAction::ReleaseTag { feature_id, args } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "release-tag".to_string(),
-                project,
-                feature_id: feature_id.clone(),
-                repo: args_repo(args),
-                args: args.clone(),
                 admitted_session_id: Some(session.session_id.clone()),
                 session_token: None,
             },
