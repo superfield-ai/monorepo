@@ -629,6 +629,18 @@ impl State {
             .unwrap_or(self.next_cursor + 1)
     }
 
+    /// A scope with a record and no incarnation that is not `Removed`: nothing runs in it and
+    /// nothing is owed to it. The key names the owner, so a same-name scope of another owner is
+    /// a different key. A `create` adopts such a scope instead of refusing `already-exists`.
+    fn scope_is_empty(&self, key: &str) -> bool {
+        self.services.contains_key(key)
+            && self
+                .incarnations
+                .values()
+                .filter(|i| i.scope_key == key)
+                .all(|i| i.lifecycle == Lifecycle::Removed)
+    }
+
     fn apply_move(&mut self, max: usize, mv: &LifecycleMove) -> Result<(), String> {
         let (principal, scope, key) = {
             let inc = self
@@ -1567,6 +1579,8 @@ impl Journal {
         let current = g.state.services.get(&key).map(|s| s.current);
         let next = match (ticket.op.as_str(), current) {
             ("create", None) => 1,
+            // An empty scope of the same owner is adopted: the next generation continues it.
+            ("create", Some(c)) if g.state.scope_is_empty(&key) => c + 1,
             ("create", Some(_)) => return Err(JournalError::AlreadyExists),
             ("replace", None) => return Err(JournalError::UnknownScope),
             ("replace", Some(c)) => {
@@ -2576,7 +2590,7 @@ impl Inner {
         match &env.body {
             Mutation::Pull { .. } => Ok(()),
             Mutation::Create { .. } => {
-                if svc.is_some() {
+                if svc.is_some() && !self.state.scope_is_empty(&key) {
                     return Err(JournalError::AlreadyExists);
                 }
                 if exp.is_some() {

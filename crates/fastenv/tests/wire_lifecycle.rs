@@ -841,10 +841,16 @@ fn one_real_service_runs_through_the_whole_version_one_lifecycle() {
         ))
         .expect("create");
     assert_eq!(succeeded(&created)["generation"], json!(1));
-    // A second create over the same service is refused: it already exists.
+    // prepare: a fresh incarnation, held at the barrier with no image code run.
+    let prepared = c
+        .submit(&envelope(&session, 12, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    assert_eq!(f.reserved_cgroups(), vec![format!("inc-{inc}")]);
+    // A second create over a service with a live incarnation is refused: it already exists.
     let again = c.submit(&envelope(
         &session,
-        11,
+        99,
         None,
         None,
         Mutation::Create {
@@ -856,12 +862,6 @@ fn one_real_service_runs_through_the_whole_version_one_lifecycle() {
         "{again:?}"
     );
 
-    // prepare: a fresh incarnation, held at the barrier with no image code run.
-    let prepared = c
-        .submit(&envelope(&session, 12, Some(1), None, Mutation::Prepare))
-        .expect("prepare");
-    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
-    assert_eq!(f.reserved_cgroups(), vec![format!("inc-{inc}")]);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         f.ran_lines("happy"),
