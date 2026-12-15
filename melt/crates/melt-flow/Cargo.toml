@@ -4,7 +4,7 @@
 [package]
 name = "melt-flow"
 description = "The product worker host: runs a versioned flow as one queue task on the shared flow driver, with model calls through melt-inference and the event log in the product's Postgres."
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -17,8 +17,8 @@ forge-flow = { version = "0.21.0", path = "../../../crates/flow" }
 forge-flow-model = { version = "0.21.0", path = "../../../crates/flow-model" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker or melt-inference delete forces
 # these two dependency lines to change (melt-flow is melt-inference's only dependent).
-melt-worker = { version = "0.3.0", path = "../melt-worker" }
-melt-inference = { version = "=0.3.0", path = "../melt-inference" }
+melt-worker = { version = "0.4.0", path = "../melt-worker" }
+melt-inference = { version = "=0.4.0", path = "../melt-inference" }
 # The typed done payload (`host::DonePayload`) and pending handle (`prompt_port::PendingHandle`).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,12 +26,12 @@ sha2 = "0.10"
 # One small runtime drives the async InferenceClient from the worker's handler threads.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
 # The API server half: the flow.log.append and flow.log.replay app ops over the product's Postgres.
-melt-pg = { version = "0.3.0", path = "../melt-pg", optional = true }
-melt-queue = { version = "0.3.0", path = "../melt-queue", optional = true }
+melt-pg = { version = "0.4.0", path = "../melt-pg", optional = true }
+melt-queue = { version = "0.4.0", path = "../melt-queue", optional = true }
 # The request id of an op's error answer, chosen as the queue API chooses its own.
-melt-quic = { version = "0.3.0", path = "../melt-quic", optional = true }
+melt-quic = { version = "0.4.0", path = "../melt-quic", optional = true }
 # The API server seals step replies with melt-data's key service (`reply_protection`). A worker never links it.
-melt-cred = { version = "0.3.0", path = "../melt-cred", optional = true }
+melt-cred = { version = "0.4.0", path = "../melt-cred", optional = true }
 
 [features]
 # Off by default. The API server (never a worker) turns it on to register the log app ops.
@@ -44,22 +44,22 @@ defeat = []
 [dev-dependencies]
 # The crate's own tests build the API server half too, so plain `cargo test -p melt-flow`, which CI runs, runs
 # `tests/error_answers.rs` and `tests/host_flow.rs`.
-melt-flow = { version = "0.3.0", path = ".", features = ["api-server", "defeat"] }
+melt-flow = { version = "0.4.0", path = ".", features = ["api-server", "defeat"] }
 # `tests/contextctl_link.rs`: a Melt crate links contextctl's library without the `harness` feature (no clap, no
 # libc, no ctl crate, no process) and assembles a bundle from an app-supplied store (owner decision, 10 November 2026,
 # melt/docs/decisions.md; feature contextctl-library-for-products).
 # `store-contract`: `tests/contextctl_store_contract.rs` runs contextctl's exported `ContextStore` contract against
 # a product-side store (feature contextctl-store-contract-export). It adds no dependency.
 contextctl = { version = "0.21.0", path = "../../../crates/contextctl", default-features = false, features = ["store-contract"] }
-melt-core = { version = "0.3.0", path = "../melt-core" }
+melt-core = { version = "0.4.0", path = "../melt-core" }
 # `tests/reply_protection.rs` seals replies with the real key service in the plain build CI runs.
-melt-cred = { version = "0.3.0", path = "../melt-cred" }
-melt-data = { version = "0.3.0", path = "../melt-data" }
-melt-pg = { version = "0.3.0", path = "../melt-pg" }
-melt-queue = { version = "0.3.0", path = "../melt-queue" }
+melt-cred = { version = "0.4.0", path = "../melt-cred" }
+melt-data = { version = "0.4.0", path = "../melt-data" }
+melt-pg = { version = "0.4.0", path = "../melt-pg" }
+melt-queue = { version = "0.4.0", path = "../melt-queue" }
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
-melt-http = { version = "0.3.0", path = "../melt-http", default-features = false }
-melt-quic = { version = "0.3.0", path = "../melt-quic" }
-melt-runtime = { version = "0.3.0", path = "../melt-runtime" }
-melt-test = { version = "=0.3.0", path = "../melt-test" }
+melt-http = { version = "0.4.0", path = "../melt-http", default-features = false }
+melt-quic = { version = "0.4.0", path = "../melt-quic" }
+melt-runtime = { version = "0.4.0", path = "../melt-runtime" }
+melt-test = { version = "=0.4.0", path = "../melt-test" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }

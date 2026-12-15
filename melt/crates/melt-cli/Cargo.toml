@@ -1,7 +1,7 @@
 [package]
 name = "melt-cli"
 description = "The melt command: new, doctor, check, conformance."
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -39,35 +39,35 @@ unused-ok = ["p256", "tempfile"]
 [dependencies]
 base64 = "0.23.1"
 hkdf = "0.13.0"
-melt-auth = { version = "0.3.0", path = "../melt-auth" }
-melt-data = { version = "0.3.0", path = "../melt-data" }
+melt-auth = { version = "0.4.0", path = "../melt-auth" }
+melt-data = { version = "0.4.0", path = "../melt-data" }
 # `melt migrate` resolves a seed's `include` through the table apps link too (`melt_seed_includes`).
-melt-seed-includes = { version = "0.3.0", path = "../melt-seed-includes" }
-melt-pg = { version = "0.3.0", path = "../melt-pg" }
+melt-seed-includes = { version = "0.4.0", path = "../melt-seed-includes" }
+melt-pg = { version = "0.4.0", path = "../melt-pg" }
 sha2 = "0.11.0"
 zeroize = "1.9.0"
-melt-core = { version = "0.3.0", path = "../melt-core" }
-melt-runbook = { version = "0.3.0", path = "../melt-runbook" }
-melt-cred = { version = "0.3.0", path = "../melt-cred" }
-melt-test = { version = "0.3.0", path = "../melt-test" }
-melt-telemetry = { version = "0.3.0", path = "../melt-telemetry" }
+melt-core = { version = "0.4.0", path = "../melt-core" }
+melt-runbook = { version = "0.4.0", path = "../melt-runbook" }
+melt-cred = { version = "0.4.0", path = "../melt-cred" }
+melt-test = { version = "0.4.0", path = "../melt-test" }
+melt-telemetry = { version = "0.4.0", path = "../melt-telemetry" }
 # `melt web-bundle sign|verify`. The library holds no private key and makes no CCSD call: `sign`'s CCSD signer is
 # `src/web_bundle_ccsd.rs`, on melt-cred.
-melt-web-bundle = { version = "0.3.0", path = "../melt-web-bundle" }
+melt-web-bundle = { version = "0.4.0", path = "../melt-web-bundle" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this dependency
 # and its uses (src/deploy/backup.rs, new.rs, runbook_run.rs, scheduler_wiring.rs, scheduler_real_recovery.rs,
 # replica_credentials.rs, native_deploy.rs and others) to change.
-melt-worker = { version = "0.3.0", path = "../melt-worker" }
+melt-worker = { version = "0.4.0", path = "../melt-worker" }
 # The in-process API server the initial-task source pre-claims through (`scheduler_wiring::InProcessInitialTasks`).
-melt-queue = { version = "0.3.0", path = "../melt-queue" }
-melt-runtime = { version = "0.3.0", path = "../melt-runtime" }
+melt-queue = { version = "0.4.0", path = "../melt-queue" }
+melt-runtime = { version = "0.4.0", path = "../melt-runtime" }
 # `melt registry serve` (`src/registry_serve.rs`): melt-http's server, and the body traits to stream a blob in and
 # out of it. No auth layer: the registry binds loopback only and asks for no credential.
-melt-http = { version = "0.3.0", path = "../melt-http", default-features = false }
+melt-http = { version = "0.4.0", path = "../melt-http", default-features = false }
 http-body = "1"
 http-body-util = "0.1"
 tokio = { workspace = true }
-melt-quic = { version = "0.3.0", path = "../melt-quic" }
+melt-quic = { version = "0.4.0", path = "../melt-quic" }
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
 tar = "0.4"
@@ -95,7 +95,7 @@ regex = "1"
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 # The tests that run the real queue registry (`scheduler_real_recovery`, `tests/migrate.rs`). `melt migrate` reaches
 # `QUEUE_DDL` through `melt-seed-includes`, so the binary needs no direct link.
-melt-queue = { version = "0.3.0", path = "../melt-queue" }
+melt-queue = { version = "0.4.0", path = "../melt-queue" }
 # The deploy tests build OCI image layouts the way melt-runtime's launcher tests do.
 libc = "0.2"
 # Tests only (feature melt-deploy-db-password-via-lease): `melt init-host` stores role passwords in a real CCSD core
@@ -103,7 +103,7 @@ libc = "0.2"
 # (tests/support_ccsd), from melt-test's shared helper behind its test-only `ccsd-broker` feature. The feature is on
 # here, in the dev-dependency, never in the normal one above, so the binary links no ccsd crate: it talks to CCSD
 # through melt-cred's client.
-melt-test = { version = "0.3.0", path = "../melt-test", features = ["ccsd-broker"] }
+melt-test = { version = "0.4.0", path = "../melt-test", features = ["ccsd-broker"] }
 # `tests/deploy_admin_verifier.rs` imports the admin password with the code of the shipped `ccsd-ctl vault import`
 # (`ccsd_core::operator_import`) itself. Tests only.
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
