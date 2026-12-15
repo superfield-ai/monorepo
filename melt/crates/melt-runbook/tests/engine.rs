@@ -1602,3 +1602,85 @@ fn concurrent_writers_of_one_record_never_share_a_temporary_file_and_leave_none_
         .unwrap();
     assert!(got.who.unwrap().starts_with("writer-"));
 }
+
+/// Write an executable `/bin/sh` script into the lab and return its path.
+fn script(lab: &Lab, name: &str, body: &str) -> String {
+    let path = lab.dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.display().to_string()
+}
+
+/// The `FAILED` step:end event's detail.
+fn failed_detail(lab: &Lab) -> String {
+    lab.events()
+        .iter()
+        .rev()
+        .find(|e| e["event"] == "step:end")
+        .and_then(|e| e["detail"].as_str())
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_failed_step_keeps_the_last_forty_stderr_lines_in_order() {
+    let lab = Lab::new("stderr-tail");
+    let cmd = script(
+        &lab,
+        "noisy.sh",
+        "i=1\nwhile [ $i -le 100 ]; do echo \"line $i\" >&2; i=$((i+1)); done\nexit 1\n",
+    );
+    let mut flow = flow_of_trues();
+    set_cmd(&mut flow, "ci:code-readiness", &cmd);
+    let out = lab
+        .engine(&flow, Env::Ci, DIGEST)
+        .run_step("ci:code-readiness");
+    let Outcome::Failed(message) = &out else {
+        panic!("{out:?}")
+    };
+    let want: Vec<String> = (61..=100).map(|i| format!("line {i}")).collect();
+    let detail = failed_detail(&lab);
+    for (what, text) in [("printed message", message.as_str()), ("event", &detail)] {
+        let got: Vec<&str> = text.lines().filter(|l| l.starts_with("line ")).collect();
+        assert_eq!(
+            got, want,
+            "the {what} holds lines 61 to 100 in order: {text}"
+        );
+        assert!(text.contains("exit Some(1)"), "{what}: {text}");
+    }
+}
+
+#[test]
+fn a_declared_secret_echoed_to_stderr_is_redacted_in_the_failed_tail() {
+    let lab = Lab::new("stderr-secret");
+    let cmd = script(
+        &lab,
+        "leak.sh",
+        "echo \"connecting with $PROBE_TOKEN\" >&2\necho \"refused\" >&2\nexit 1\n",
+    );
+    let mut flow = flow_of_trues();
+    set_cmd(&mut flow, "ci:code-readiness", &cmd);
+    flow.steps
+        .iter_mut()
+        .find(|s| s.id == "ci:code-readiness")
+        .unwrap()
+        .secrets = vec!["probe-token".into()];
+    lab.set_var("PROBE_TOKEN", Some("probe-secret-value"));
+    let out = lab
+        .engine(&flow, Env::Ci, DIGEST)
+        .run_step("ci:code-readiness");
+    let Outcome::Failed(message) = &out else {
+        panic!("{out:?}")
+    };
+    let log = fs::read_to_string(lab.dir.join("events.jsonl")).unwrap();
+    for (what, text) in [("printed message", message.as_str()), ("event log", &log)] {
+        assert!(!text.contains("probe-secret-value"), "{what}: {text}");
+        assert!(
+            text.contains("connecting with [redacted]") && text.contains("refused"),
+            "{what}: {text}"
+        );
+    }
+}
