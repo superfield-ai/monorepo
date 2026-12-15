@@ -16,6 +16,10 @@
 //!   sign-up. An administrator makes another subject an administrator with [`Passwords::grant_admin`] and takes it
 //!   back with [`Passwords::revoke_admin`], which refuses to demote the last administrator who can act
 //!   ([`Refusal::LastAdmin`]). An app checks [`Passwords::refuse_if_last_admin`] before it disables an account.
+//! - A deploy seed job, with no session, creates a non-administrator subject from a CCSD hash release with
+//!   [`Passwords::create_user_from_released_hash_in`], as [`Passwords::bootstrap_admin`] does for the first
+//!   administrator: it never receives the password, it checks [`released_hash_admissible`], and an existing credential
+//!   is kept (`docs/decisions.md`, 2026-12-15, seeded people from a hash release).
 //! - Every created password, the administrator's first one included, is flagged must-rotate. Signing in with it
 //!   ([`Passwords::sign_in`]) issues a restricted session ([`Sessions::issue_restricted`]) that every ordinary route
 //!   refuses. It can only rotate the password ([`Passwords::rotate`]) and register a passkey on its own subject
@@ -386,7 +390,26 @@ struct Stored {
 pub const RELEASED_HASH_REFUSED: &str =
     "the administrator hash from CCSD is not an Argon2id PHC string at or above the cost floor";
 
-/// Whether `phc`, as CCSD released it, is one [`Passwords::bootstrap_admin`] may store: a well-formed Argon2id version
+/// Why [`Passwords::create_user_from_released_hash_in`] refuses a PHC string CCSD released. It names the rule, never
+/// the string.
+pub const RELEASED_SEED_HASH_REFUSED: &str =
+    "the seeded person's hash from CCSD is not an Argon2id PHC string at or above the cost floor";
+
+/// Why [`Passwords::create_user_from_released_hash_in`] refuses its system actor: empty, too long, padded, or holding a
+/// control character, the rules a subject follows.
+pub const SEED_ACTOR_REFUSED: &str = "the seed's system actor is empty or malformed";
+
+/// What [`Passwords::create_user_from_released_hash_in`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seeded {
+    /// The subject was created, not an administrator, with a must-rotate credential: the Argon2id hash CCSD released.
+    Created,
+    /// The subject has a credential already. CCSD was not asked, and nothing changed.
+    AlreadyExists,
+}
+
+/// Whether `phc`, as CCSD released it, is one [`Passwords::bootstrap_admin`] or
+/// [`Passwords::create_user_from_released_hash_in`] may store: a well-formed Argon2id version
 /// 19 PHC string with a salt and a hash, at or above the cost floor ([`KdfParams::FLOOR`]). A stored hash below the
 /// floor would never verify, so it is refused before it is stored.
 pub fn released_hash_admissible(phc: &str) -> bool {
@@ -853,6 +876,112 @@ impl Passwords {
                 None,
             )
             .map_err(PasswordError::AuditUnavailable)
+    }
+
+    /// Create the non-administrator `subject` on the caller's open transaction `tx` on the app database, with no
+    /// session, from the Argon2id PHC string CCSD derives from the password entry `path` and releases to this process
+    /// over `ccsd` (wire type 73, ccsd ADR 0012, "The administrator's hash release"). It is for a deploy seed job that
+    /// creates the first people from a seed file (`docs/decisions.md`, 2026-12-15, seeded people from a hash release).
+    /// This process never receives the password. The string is stored as it came, after [`released_hash_admissible`]
+    /// accepts it, and flagged must-rotate, as [`Passwords::bootstrap_admin`] stores the first administrator's.
+    ///
+    /// `actor` is the caller's named system actor, such as `seed:release`. The audit entry names it with
+    /// [`ActorKind::System`] and is staged on `tx` ([`AuditLog::stage`], so the app database needs melt-data's
+    /// `audit_outbox`). It holds the path and the entry version, never the hash. The credential and its audit entry
+    /// commit or roll back with `tx`.
+    ///
+    /// It is idempotent: when `subject` has a credential already, CCSD is not asked, nothing changes, nothing is
+    /// audited, and it returns [`Seeded::AlreadyExists`]. A refusal (a malformed subject or actor, a CCSD refusal, or
+    /// a released string that is not admissible, [`RELEASED_SEED_HASH_REFUSED`]) stores nothing and is audited
+    /// directly as denied, since nothing was granted. On a refusal `tx` is still usable; on a store error the caller
+    /// rolls it back. The policy's length and breach checks need the plaintext, so they run at the first rotation.
+    pub fn create_user_from_released_hash_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        actor: &str,
+        subject: &str,
+        ccsd: &mut CcsdClient,
+        path: &str,
+    ) -> Result<Seeded, PasswordError> {
+        let out = self.seed_in(tx, actor, subject, ccsd, path);
+        if let Err(e) = &out {
+            if valid_subject(actor) {
+                // Nothing was granted, so a lost audit row refuses nothing more.
+                let _ = self.audit.record(&self.system_entry(
+                    actor,
+                    subject,
+                    AuditResult::Denied,
+                    describe(e),
+                ));
+            }
+        }
+        out
+    }
+
+    fn seed_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        actor: &str,
+        subject: &str,
+        ccsd: &mut CcsdClient,
+        path: &str,
+    ) -> Result<Seeded, PasswordError> {
+        if !valid_subject(actor) {
+            return Err(PasswordError::Config(SEED_ACTOR_REFUSED));
+        }
+        if !valid_subject(subject) {
+            return Err(refused(Refusal::BadSubject));
+        }
+        let exists = tx.query(
+            "select 1 from password_credentials where subject = $1",
+            &[Some(subject)],
+        )?;
+        if !exists.rows.is_empty() {
+            return Ok(Seeded::AlreadyExists);
+        }
+        let (phc, version) = ccsd
+            .password_hash_release(path)
+            .map_err(PasswordError::Ccsd)?;
+        if !released_hash_admissible(&phc) {
+            return Err(PasswordError::Config(RELEASED_SEED_HASH_REFUSED));
+        }
+        let phc: &str = &phc;
+        let now = (self.clock)().to_string();
+        let r = tx.query(
+            "insert into password_credentials (subject, phc, must_rotate, admin, created_by, created_at) \
+             values ($1, $2, true, false, $3, $4::bigint) on conflict (subject) do nothing",
+            &[Some(subject), Some(phc), Some(actor), Some(&now)],
+        )?;
+        if r.affected() != Some(1) {
+            return Ok(Seeded::AlreadyExists);
+        }
+        self.audit
+            .stage(
+                tx,
+                &self.system_entry(
+                    actor,
+                    subject,
+                    AuditResult::Allowed,
+                    format!("seeded person, must rotate, Argon2id hash from ccsd {path} version {version}"),
+                ),
+                None,
+            )
+            .map_err(PasswordError::AuditUnavailable)?;
+        Ok(Seeded::Created)
+    }
+
+    /// The `password.seed` audit entry of [`Passwords::create_user_from_released_hash_in`], by the system `actor`.
+    fn system_entry(
+        &self,
+        actor: &str,
+        subject: &str,
+        result: AuditResult,
+        note: String,
+    ) -> AuditEntry {
+        AuditEntry {
+            actor_kind: ActorKind::System,
+            ..self.entry("password.seed", actor, subject, result, note)
+        }
     }
 
     /// Make the existing subject `subject` an administrator. `admin` are the request's session claims: a full
