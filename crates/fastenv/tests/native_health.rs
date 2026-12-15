@@ -301,7 +301,10 @@ fn never_ready(h: &NativeHarness) -> Observed {
     let sp = spec(
         h,
         vec!["/bin/sleep".into(), "300".into()],
-        Some(ReadinessProbe::Tcp { port }),
+        Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port,
+        }),
     );
     run(h, "never-ready", sp)
 }
@@ -312,7 +315,14 @@ fn a_job_that_answers_its_tcp_probe_reads_healthy() {
         return;
     };
     let port = job_port(&h);
-    let sp = spec(&h, server_argv(&h), Some(ReadinessProbe::Tcp { port }));
+    let sp = spec(
+        &h,
+        server_argv(&h),
+        Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port,
+        }),
+    );
     let o = run(&h, "tcp-ready", sp);
     reads(&o, HealthState::Healthy).unwrap();
 }
@@ -327,6 +337,7 @@ fn a_job_that_answers_its_http_probe_reads_healthy() {
         &h,
         server_argv(&h),
         Some(ReadinessProbe::Http {
+            deadline_secs: None,
             port,
             path: HEALTH_PATH.to_owned(),
         }),
@@ -406,11 +417,64 @@ fn slow_start(h: &NativeHarness) -> Observed {
         "sh".to_owned(),
     ];
     argv.extend(server_argv(h));
-    let sp = spec(h, argv, Some(ReadinessProbe::Tcp { port }));
+    let sp = spec(
+        h,
+        argv,
+        Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port,
+        }),
+    );
     let started = std::time::Instant::now();
     let o = run(h, "slow-start", sp);
     println!("slow-start: activate and read in {:?}", started.elapsed());
     o
+}
+
+/// A job that starts listening after `delay` seconds, probed with `deadline_secs`.
+fn delayed_start(h: &NativeHarness, delay: u32, deadline_secs: Option<u64>) -> Observed {
+    let port = job_port(h);
+    let mut argv = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("sleep {delay}; exec \"$@\""),
+        "sh".to_owned(),
+    ];
+    argv.extend(server_argv(h));
+    let sp = spec(
+        h,
+        argv,
+        Some(ReadinessProbe::Tcp {
+            deadline_secs,
+            port,
+        }),
+    );
+    run(h, "delayed-start", sp)
+}
+
+/// A service that declares a 40 s deadline is given it, per service: it listens after 13 s, past the
+/// daemon's 10 s default, and still reads healthy (`melt-deploy-carries-health-deadline-to-fastenv`).
+#[test]
+fn a_per_service_deadline_beyond_the_daemon_default_lets_a_slow_service_read_healthy() {
+    let Some(h) = start(None) else {
+        return;
+    };
+    let o = delayed_start(&h, 13, Some(40));
+    reads(&o, HealthState::Healthy).unwrap();
+}
+
+/// The defeat run: the same service with no deadline gets the daemon's 10 s and reads unhealthy.
+#[test]
+fn defeat_a_service_with_no_deadline_gets_the_daemon_default_and_reads_unhealthy() {
+    let Some(h) = start(None) else {
+        return;
+    };
+    let o = delayed_start(&h, 13, None);
+    let got = reads(&o, HealthState::Healthy);
+    assert!(
+        matches!(&got, Err(e) if e.contains("Unhealthy")),
+        "no deadline keeps the 10 s default: {got:?}"
+    );
 }
 
 /// A probe that found nothing accepting spends no relay pair, so a slow start probed more than 64

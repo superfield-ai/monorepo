@@ -134,6 +134,7 @@ fn spec(h: &NativeHarness, command: Vec<String>) -> ServiceSpec {
         volumes: vec![],
         files: vec![],
         readiness: Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
             port: IngressControl::job_port(h),
         }),
         incarnation_env: None,

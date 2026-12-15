@@ -1545,7 +1545,10 @@ fn typical_desired(seed_args: &[&str]) -> Desired {
     let mut pg = wire_spec('c', true);
     pg.command = vec!["/usr/local/bin/postgres".into()];
     pg.volumes[0].name = "pgdata".into();
-    pg.readiness = Some(ReadinessProbe::Tcp { port: 6543 });
+    pg.readiness = Some(ReadinessProbe::Tcp {
+        deadline_secs: None,
+        port: 6543,
+    });
     pg.files = vec![secret("/secrets/db_admin_password")];
     let mut seed = wire_spec('a', false);
     seed.command = ["/app", "seed"]
@@ -1561,6 +1564,7 @@ fn typical_desired(seed_args: &[&str]) -> Desired {
     api.network.egress = vec!["postgres".into()];
     api.network.ingress = vec!["api".into()];
     api.readiness = Some(ReadinessProbe::Http {
+        deadline_secs: None,
         port: 8080,
         path: "/healthz".into(),
     });

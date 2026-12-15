@@ -3476,9 +3476,16 @@ impl Server {
     /// reported as ready.
     fn readiness(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Option<Readiness> {
         let probe = spec.readiness.as_ref()?;
-        let (port, path) = match probe {
-            crate::backend::ReadinessProbe::Tcp { port } => (*port, None),
-            crate::backend::ReadinessProbe::Http { port, path } => (*port, Some(path.clone())),
+        let (port, path, deadline) = match probe {
+            crate::backend::ReadinessProbe::Tcp {
+                port,
+                deadline_secs,
+            } => (*port, None, *deadline_secs),
+            crate::backend::ReadinessProbe::Http {
+                port,
+                path,
+                deadline_secs,
+            } => (*port, Some(path.clone()), *deadline_secs),
             // Refused by `Capabilities::admit`, so it cannot reach here.
             crate::backend::ReadinessProbe::Exec { .. } => return None,
         };
@@ -3494,7 +3501,10 @@ impl Server {
         // runs on an endpoint that scopes none. An `http` probe asks for its
         // own path, which the relay refuses unless the endpoint scopes it
         // (`fastenv-daemon-tcp-probe-is-tcp`).
-        let within = Duration::from_millis(self.cfg.readiness_wait_ms);
+        let within = match deadline {
+            Some(secs) => Duration::from_secs(secs),
+            None => Duration::from_millis(self.cfg.readiness_wait_ms),
+        };
         let measured = match &path {
             None => relay.wait_ready_tcp(&h.name, within),
             Some(want) => relay.wait_ready(&h.name, want, within),
