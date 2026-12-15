@@ -432,6 +432,34 @@ impl Volumes {
         self.root.join(id)
     }
 
+    /// Make the data directory of a volume no record names yet. Returns whether this call made it.
+    /// A directory already there is a leftover of an earlier run (a crash between the mkdir and the
+    /// commit, a teardown that dropped the registry file only). An empty one holds nothing and is
+    /// adopted. A non-empty one may hold another volume's data and is refused by name.
+    fn make_data_dir(&self, id: &str) -> Result<bool, VolumeError> {
+        let dir = self.data_dir(id);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let empty = fs::symlink_metadata(&dir)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                    && fs::read_dir(&dir)
+                        .map(|mut r| r.next().is_none())
+                        .unwrap_or(false);
+                if empty {
+                    Ok(false)
+                } else {
+                    Err(VolumeError::PersistenceFailed(format!(
+                        "the data directory of {id} exists and is not empty: {}",
+                        dir.display()
+                    )))
+                }
+            }
+            Err(e) => Err(VolumeError::PersistenceFailed(e.to_string())),
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<VolumeRecord> {
         self.lock().volumes.get(id).cloned()
     }
@@ -499,13 +527,16 @@ impl Volumes {
         };
         let mut next = g.clone();
         next.volumes.insert(rec.id.clone(), rec.clone());
-        let made = fs::DirBuilder::new()
-            .mode(0o700)
-            .create(self.data_dir(&rec.id))
-            .map_err(|e| VolumeError::PersistenceFailed(e.to_string()))
+        let mut made_dir = false;
+        let made = self
+            .make_data_dir(&rec.id)
+            .map(|fresh| made_dir = fresh)
             .and_then(|()| self.commit(&mut g, next));
         if let Err(e) = made {
-            let _ = fs::remove_dir(self.data_dir(&rec.id));
+            // Only a directory this call made is removed: a leftover it adopted is not its to delete.
+            if made_dir {
+                let _ = fs::remove_dir(self.data_dir(&rec.id));
+            }
             // If the release cannot be stored either, the reservation stays charged,
             // which is the safe side; `reconcile` frees it.
             let _ = ledger.release_uncgrouped(&holder);
@@ -542,11 +573,8 @@ impl Volumes {
         };
         let mut next = g.clone();
         next.volumes.insert(rec.id.clone(), rec.clone());
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(self.data_dir(&rec.id))
-            .map_err(|e| VolumeError::PersistenceFailed(e.to_string()))
-            .and_then(|()| self.commit(&mut g, next))?;
+        self.make_data_dir(&rec.id)
+            .and_then(|_| self.commit(&mut g, next))?;
         Ok(rec)
     }
 
