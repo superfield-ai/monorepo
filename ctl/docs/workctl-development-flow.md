@@ -518,11 +518,9 @@ FORGECTL_AGENT=<name> forgectl merge-feature <feature-id>
 ```
 
 A merge does not change the installed binaries. They move only with a
-release. If that merge completed a plan group, `merge-feature` prints a `release:`
-line naming the group and the tag command; `show-plan` counts it in its
-one `RELEASE DUE` line until the tag exists on trunk, and
-`show-plan --json` lists each due group with its command. That merge is a release,
-and a release is six steps in this order (`AGENTS.md`, "The release
+release. A merge that completes a plan group needs no tag, and forgectl
+prints no reminder for one (owner decision, 15 December 2026,
+`forgectl-no-release-due-for-groups`). A release is six steps in this order (`AGENTS.md`, "The release
 cycle"): bump every crate manifest's `version` and commit it on trunk,
 build, install, restart flowd, tag, push.
 
@@ -535,10 +533,8 @@ git commit -am "Bump every workspace crate to <version>"
 cargo release-all && cargo release-rustc-cache && scripts/check-release.sh
 scripts/install-release.sh
 systemctl --user restart flowd
-# 5. tag: the group on its last branch head, trunk on the bump commit
-forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>
-# or, on a node whose flowd withholds the push credential:
-git tag -a <group>/v<YYYY.MM.DD> <commit> -m "<group>: <YYYY.MM.DD>"
+# 5. tag: trunk on the bump commit (a group tag only when asked for by name:
+#    forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>)
 git tag -a v<version> -m "forgectl, workctl, flowd <version>"
 # 6. push
 forgectl backup

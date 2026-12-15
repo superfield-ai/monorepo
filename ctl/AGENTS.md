@@ -128,8 +128,8 @@ start of the next feature. `claim`, `next --claim`, `select-next --claim` and
 `select-batch --claim` refuse by name, with the command to run, while the
 running flowd is older than the client. A due release tag does not refuse
 a claim (`ctl-release-due-not-a-claim-gate`, owner decision 23 October
-2026): `show-plan` names due tags in one line and `merge-feature` prints
-a `release:` line. They never compare an installed or built binary with
+2026), and since 15 December 2026 no command names a due group tag
+(`forgectl-no-release-due-for-groups`). The claim checks never compare an installed or built binary with
 trunk: the install need not match trunk between releases
 (`path-binaries-only-code`). `--allow-stale-release` is the one override;
 it is recorded on the claim and `show-feature` prints it, so an emergency
@@ -142,7 +142,7 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 
 - **A completed plan group needs no release tag** (owner decision, 15
   December 2026, in `docs/engineering-strategy.md`). Do not cut one because
-  a group completed, and do not act on `RELEASE DUE`. The rest of this
+  a group completed. The rest of this
   section describes the optional mechanism, for a group tag someone asks
   for by name.
 - History: the cadence was one tag per plan group, cut when the merge that
@@ -169,11 +169,10 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   credential, and `policy.yaml` grants `release-tag` to the caller. It
   refuses otherwise, by name, and tags nothing. Install the release before
   cutting, so the tag names a state the installed build has run.
-- The loop tells you when: `merge-feature` prints a `release:` line for each
-  group the merge completed that has no `<group>/v*` tag on trunk, and
-  `show-plan` lists every such group under `RELEASE DUE`, each with the
-  command. Neither cuts the tag. Both are listings only: no tag is due
-  (owner decision, 15 December 2026).
+- Nothing tells you a group tag is due, because none is. Since
+  `forgectl-no-release-due-for-groups`, `merge-feature` prints no `release:`
+  line, and `show`, `show-plan` and their `--json` carry no `RELEASE DUE`
+  line or `release_due` list.
 - **On this node** flowd withholds the push credential from its `legacy_uid`
   listener (see `ctl-flowd-legacy-uid-no-push` in the plan), so
   `release-tag` here fails before pushing. The documented fallback is the
