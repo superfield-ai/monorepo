@@ -1,7 +1,7 @@
 [package]
 name = "melt-web-bundle"
 description = "A signed static web bundle: the canonical release manifest, a ManifestSigner seam, and verification with a pinned ES256 public key."
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

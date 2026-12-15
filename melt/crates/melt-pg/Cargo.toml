@@ -1,7 +1,7 @@
 [package]
 name = "melt-pg"
 description = "Blocking Postgres layer over the bought postgres-protocol codec. Parameterized queries only. Pools per role, TLS from a caller-supplied authority."
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 bytes = "1"
 fallible-iterator = "0.2"
-melt-core = { version = "0.4.0", path = "../melt-core" }
+melt-core = { version = "0.4.1", path = "../melt-core" }
 postgres-protocol = "0.6.12"
 # `scram_verifier_matches` checks a stored verifier with the codec's SCRAM client. These are the versions the codec
 # itself uses, for the one HMAC that plays the server's closing signature.
@@ -22,10 +22,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
-melt-runtime = { version = "0.4.0", path = "../melt-runtime" }
+melt-runtime = { version = "0.4.1", path = "../melt-runtime" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 # Tests only: the default credential mode connects through the real CCSD Postgres broker, with core in the test
 # process (tests/ccsd_broker.rs), from melt-test's shared helper behind its test-only `ccsd-broker` feature. The
 # library talks to the broker's socket and links no ccsd crate. `getrandom` makes the opt-in role's random password.
-melt-test = { version = "0.4.0", path = "../melt-test", features = ["ccsd-broker"] }
+melt-test = { version = "0.4.1", path = "../melt-test", features = ["ccsd-broker"] }
 getrandom = "0.4.3"

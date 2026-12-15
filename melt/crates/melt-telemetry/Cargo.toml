@@ -1,7 +1,7 @@
 [package]
 name = "melt-telemetry"
 description = "Thin adapter that wires the anomaly telemetry crate to Melt's Postgres driver and config."
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,11 +16,11 @@ unused-ok = ["flate2", "tar"]
 
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
-melt-auth = { version = "0.4.0", path = "../melt-auth" }
-melt-core = { version = "0.4.0", path = "../melt-core" }
-melt-http = { version = "0.4.0", path = "../melt-http" }
+melt-auth = { version = "0.4.1", path = "../melt-auth" }
+melt-core = { version = "0.4.1", path = "../melt-core" }
+melt-http = { version = "0.4.1", path = "../melt-http" }
 http = "1"
-melt-pg = { version = "0.4.0", path = "../melt-pg" }
+melt-pg = { version = "0.4.1", path = "../melt-pg" }
 libc = "0.2"
 # Never `preserve_order`: Cargo turns it on for every crate in a consumer's build. LogLine::build writes its keys in
 # an explicit order instead (scripts/check-melt-preserve-order.sh).
@@ -33,7 +33,7 @@ cdp-runner = { version = "0.1.0", path = "../../../crates/cdp-runner" }
 # The image builder shared with the melt-runtime tests (tests/runtime_spans.rs) writes OCI layers.
 flate2 = "1"
 tar = "0.4"
-melt-data = { version = "0.4.0", path = "../melt-data" }
-melt-runtime = { version = "0.4.0", path = "../melt-runtime" }
+melt-data = { version = "0.4.1", path = "../melt-data" }
+melt-runtime = { version = "0.4.1", path = "../melt-runtime" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

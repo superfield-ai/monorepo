@@ -1,7 +1,7 @@
 [package]
 name = "melt-quic"
 description = "Internal service-to-service transport: QUIC with mutual TLS and trace context on every stream."
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

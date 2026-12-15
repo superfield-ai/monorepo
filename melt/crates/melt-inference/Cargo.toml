@@ -4,7 +4,7 @@
 [package]
 name = "melt-inference"
 description = "Provider-neutral model client on melt-http: single calls, batches, a reserve-then-settle spend cap, integer micro-unit accounting, quote grounding, and one span per call."
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,10 +13,10 @@ repository.workspace = true
 # crate is in melt/docs/deps.md.
 [dependencies]
 anomaly = { version = "=0.1.0", path = "../../../anomaly/crates/anomaly" }
-melt-cred = { version = "=0.4.0", path = "../melt-cred" }
+melt-cred = { version = "=0.4.1", path = "../melt-cred" }
 # Default features off: melt-http's default `auth` links melt-auth and through it Postgres. melt-inference uses the
 # client only, so it stays database-free (melt/docs/design/inference.md). scripts/check-melt-inference-deps.sh holds it.
-melt-http = { version = "=0.4.0", path = "../melt-http", default-features = false }
+melt-http = { version = "=0.4.1", path = "../melt-http", default-features = false }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 tokio = { version = "=1.54.1", features = ["time"] }
@@ -36,4 +36,4 @@ bought-adapter = ["dep:rig-core"]
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 # The model-service double these tests run against, the same copy apps use (melt_test::model).
-melt-test = { version = "=0.4.0", path = "../melt-test" }
+melt-test = { version = "=0.4.1", path = "../melt-test" }
