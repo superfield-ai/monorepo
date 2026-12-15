@@ -25,6 +25,16 @@ use std::time::{Duration, Instant};
 
 pub const EXIT_PARKED: i32 = 75;
 
+/// How many of its last stderr lines a failed command's event and message keep. The cause of a failure is usually near
+/// the end, and one line was often only a build tool's summary.
+pub const STDERR_TAIL_LINES: usize = 40;
+
+/// The most characters kept from one stderr line, so a failed step's event stays bounded.
+pub const STDERR_LINE_CHARS: usize = 200;
+
+/// What a declared secret's value becomes in a failed command's stderr tail. The same marker `melt_core::Redacted` prints.
+pub const REDACTED: &str = "[redacted]";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Passed,
@@ -396,26 +406,30 @@ impl<'a> Engine<'a> {
         o.status == Some(0) && !o.timed_out
     }
 
-    fn describe(o: &spawn::Output) -> String {
-        if o.timed_out {
-            "timed out".into()
+    /// Why a command failed: its exit status, then the last [`STDERR_TAIL_LINES`] lines of its stderr, in order, each
+    /// cut to [`STDERR_LINE_CHARS`] characters so the event stays bounded. Every declared secret's value is replaced by
+    /// [`REDACTED`] before the tail is cut, so neither the event log nor the printed message ever holds one.
+    fn describe(&self, step: &Step, o: &spawn::Output) -> String {
+        let mut stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        for name in secret_names(step) {
+            if let Some(value) = (self.process_env)(&name).filter(|v| !v.is_empty()) {
+                stderr = stderr.replace(&value, REDACTED);
+            }
+        }
+        let lines: Vec<&str> = stderr.lines().collect();
+        let tail: Vec<String> = lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..]
+            .iter()
+            .map(|l| l.chars().take(STDERR_LINE_CHARS).collect())
+            .collect();
+        let head = if o.timed_out {
+            "timed out".to_string()
         } else {
-            let tail = String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .last()
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect::<String>();
-            format!(
-                "exit {:?}{}",
-                o.status,
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {tail}")
-                }
-            )
+            format!("exit {:?}", o.status)
+        };
+        if tail.iter().all(|l| l.trim().is_empty()) {
+            head
+        } else {
+            format!("{head}, last stderr lines:\n{}", tail.join("\n"))
         }
     }
 
@@ -557,11 +571,14 @@ impl<'a> Engine<'a> {
                 let _ = self.event_with(
                     "rollback:end",
                     rb,
-                    Some(&format!("FAILED {}", Self::describe(&o))),
+                    Some(&format!("FAILED {}", self.describe(rb, &o))),
                     None,
                     Some("failed"),
                 );
-                Outcome::Blocked(format!("the rollback failed too: {}", Self::describe(&o)))
+                Outcome::Blocked(format!(
+                    "the rollback failed too: {}",
+                    self.describe(rb, &o)
+                ))
             }
             Err(e) => Outcome::Blocked(format!("the rollback could not start: {e}")),
         }
@@ -733,7 +750,7 @@ impl<'a> Engine<'a> {
                     );
                     return Outcome::Passed;
                 }
-                Ok(o) => last = Self::describe(&o),
+                Ok(o) => last = self.describe(step, &o),
                 Err(e) => last = e,
             }
             if attempt < attempts {

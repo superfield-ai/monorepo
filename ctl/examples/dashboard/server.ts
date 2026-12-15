@@ -2,13 +2,8 @@
 /**
  * forgectl plan dashboard — a live view of the plan DAG.
  *
- * Polls `forgectl export`, `forgectl show --json` and `workctl queue --json` on
- * an interval, and pushes a new snapshot to every connected browser over SSE
- * whenever the plan actually changed. `export` carries the structured plan;
- * `show` carries forgectl's readiness verdict; `workctl queue` carries the dev
- * queue, the order "up next" follows (owner decision, 12 November 2026). With
- * no `workctl queue` to run, forgectl's own order is shown, labelled a
- * listing, not a recommendation. None of it is re-derived here.
+ * Polls the compact dashboard overview, readiness and dev queue, then streams
+ * only changed rows. History, recorded CI, and full specs load on demand.
  *
  * Multi-repo: pass repo paths as positional CLI args, or set DASHBOARD_REPOS
  * (colon-separated). Falls back to a single repo at REPO_ROOT (the old default).
@@ -23,7 +18,6 @@ import {
   claimFromExport,
   completionFromExport,
   completionAtForRecent,
-  checklistFromExport,
 } from "./ci.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
@@ -49,9 +43,11 @@ interface Project {
   clients: Set<ReadableStreamDefaultController>;
   current: any;
   currentJson: string;
+  currentIsland: string;
   currentHash: string;
   lastError: string | null;
   history: any[];
+  sections: Map<string, { expires: number; result: Promise<any> }>;
 }
 
 function makeProject(root: string): Project {
@@ -64,9 +60,11 @@ function makeProject(root: string): Project {
     clients: new Set(),
     current: null,
     currentJson: "{}",
+    currentIsland: "",
     currentHash: "",
     lastError: null,
     history: [],
+    sections: new Map(),
   };
 }
 
@@ -109,7 +107,7 @@ Environment:
   WORKCTL_BIN    the workctl binary whose queue --json orders "up next"
   DASHBOARD_REPOS  colon-separated repo paths, used when none are given
 
-Endpoints: / (dashboard), /events (SSE), /api/plan, /healthz
+Endpoints: / (dashboard), /events (SSE), /api/plan, /api/section, /api/feature, /healthz
 
 Examples:
   bun examples/dashboard/server.ts                     # this repo
@@ -230,35 +228,45 @@ async function readQueue(project: Project): Promise<QueueRead | null> {
   }
 }
 
-async function snapshot(project: Project) {
-  const [exported, listed, queue, gitRefsText] = await Promise.all([
-    forgectlFor(project, "export"),
-    readPlan(project),
-    readQueue(project),
-    (async () => {
-      const proc = Bun.spawn(["git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], { cwd: project.root, stdout: "pipe" });
-      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-      return code === 0 ? out : "";
-    })(),
-  ]);
-  const gitRefs = new Map(gitRefsText.split("\n").filter(Boolean).map(l => {
-    const parts = l.trim().split(" ");
-    return [parts[0], Number(parts[1])];
+async function readGitRefs(project: Project) {
+  const proc = Bun.spawn(["git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], {
+    cwd: project.root, stdout: "pipe", stderr: "ignore",
+  });
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  return new Map((code === 0 ? out : "").split("\n").filter(Boolean).map((line) => {
+    const [name, time] = line.split(" ");
+    return [name, Number(time)] as const;
   }));
-  const parsed = JSON.parse(exported.out);
-  // Envelope is {schema_version, db}; older exports were just {db:…}.
-  const db = parsed.db ?? parsed;
-  const plan = applyQueue(listed, queue);
+}
 
-  const readyRank = new Map(plan.ready.map((r, i) => [r.id, i]));
+function ciFor(f: any, totals = { suites: 0, passed: 0, failed: 0, ignored: 0 }) {
+  const headSha = f.ci_head_sha ?? null;
+  const branchSha = f.branch_sha ?? null;
+  return {
+    ran: Boolean(headSha), green: f.ci_checks_green ?? false, headSha, branchSha,
+    stale: Boolean(headSha && branchSha && headSha !== branchSha),
+    behind: f.branch_behind ?? false, mergeable: f.mergeable ?? false, draft: f.draft ?? false,
+    ...totals,
+  };
+}
+
+async function snapshot(project: Project, month?: string) {
+  const [result, listed, queue, gitRefs] = await Promise.all([
+    month ? forgectlFor(project, "dashboard-view", "history", month) : forgectlFor(project, "dashboard-view", "overview"),
+    month ? null : readPlan(project),
+    month ? null : readQueue(project),
+    month ? new Map<string, number>() : readGitRefs(project),
+  ]);
+  const db = JSON.parse(result.out);
+  const plan = listed && applyQueue(listed, queue);
+
+  const readyRank = new Map((plan?.ready ?? []).map((r, i) => [r.id, i]));
   // Unblocked and barrier-complete, but another caller holds the claim.
-  const claimedUnblocked = new Map(plan.claimedUnblocked.map((r) => [r.id, r]));
-  const bumped = new Set(plan.ready.filter((r) => r.bumped).map((r) => r.id));
-  const takenAt = parsed.taken_at ?? null;
-  const leaseLength = parsed.lease_length ?? null;
+  const claimedUnblocked = new Map((plan?.claimedUnblocked ?? []).map((r) => [r.id, r]));
+  const bumped = new Set((plan?.ready ?? []).filter((r) => r.bumped).map((r) => r.id));
 
-  const groupOf: Record<string, string> = {};
-  const parentOf: Record<string, string> = {};
+
+  const groupOf: Record<string, string> = Object.create(null);
   const groups = Object.entries(db.groups).map(([id, g]: [string, any]) => {
     // Export today: [{Feature: "id"}]. File shape: [{kind:"feature",id:"…"}].
     // Accept both so a future export switch doesn't silently empty every group.
@@ -274,78 +282,37 @@ async function snapshot(project: Project) {
       })
       .filter((x: any): x is string => Boolean(x));
     kids.forEach((k) => (groupOf[k] = id));
-    // A group's children can themselves be groups — a "phase" group whose
-    // kids are whole groups (phase-flowd today). Expose that nesting, in the
-    // same three shapes the feature mapping accepts, so the dashboard can
-    // draw a phase as a box around its children instead of a 0/0 node.
-    // Group progress above stays feature-only; this list is parentage, not
-    // progress.
-    const groupKids: string[] = g.children
-      .map((c: any) => {
-        if (c && typeof c === "object") {
-          if ("Group" in c) return c.Group;
-          if (c.kind === "group" && typeof c.id === "string") return c.id;
-          if (typeof c.id === "string" && !c.kind) return c.id;
-        }
-        return null;
-      })
-      .filter((x: any): x is string => Boolean(x));
-    groupKids.forEach((k) => (parentOf[k] = id));
-    const done = kids.filter((k) => DONE.has(db.features[k]?.status)).length;
+    const done = g.completed_children;
     return {
       id,
       name: g.name,
       goal: g.goal,
       deps: g.depends_on ?? g.dependsOn ?? [],
       kids,
-      groupKids,
       done,
-      n: kids.length,
+      n: g.feature_count,
       archived: g.active === false,
-      archivedAt: g.archived_at ?? g.completed_at ?? null,
     };
   });
 
   const byId = new Map(groups.map((g) => [g.id, g]));
   for (const g of groups as any[]) {
-    g.parent = parentOf[g.id] ?? null;
     g.blockedBy = g.deps.filter((d: string) => {
       const dep = byId.get(d);
       return dep && dep.done < dep.n;
     });
-    g.state = g.done === g.n ? "done" : g.blockedBy.length ? "blocked" : "open";
   }
 
-  const ciRuns: Array<{ id: string; output: string }> = [];
-  const features: Record<string, any> = {};
+  const features: Record<string, any> = Object.create(null);
   for (const [id, f] of Object.entries(db.features) as [string, any][]) {
-    const out: string = f.ci_output ?? f.ciOutput ?? "";
-    if (out) ciRuns.push({ id, output: out });
-    const totals = out ? parseTestTotals(out) : { suites: 0, passed: 0, failed: 0, ignored: 0 };
-    const ciHead = f.ci_head_sha ?? f.ciHeadSha ?? null;
-    const branchName = f.branch_name ?? f.branchName ?? id;
+    const ci = ciFor(f);
+    const branchName = f.branch_name ?? id;
     const branchTime = gitRefs.get(branchName) ?? null;
-    const branchSha = f.branch_sha ?? f.branchSha ?? null;
-    const ci = {
-      ran: Boolean(ciHead),
-      green: f.ci_checks_green ?? f.ciChecksGreen ?? false,
-      headSha: ciHead,
-      branchSha,
-      // A verdict recorded against a commit that is no longer the branch head
-      // is not evidence about the branch — see the gate-sha-binding feature.
-      stale: Boolean(ciHead && branchSha && ciHead !== branchSha),
-      behind: f.branch_behind ?? f.branchBehind ?? false,
-      mergeable: f.mergeable ?? false,
-      draft: f.draft ?? false,
-      // What forgectl recorded, versus what the stored log actually shows.
-      collected: f.ci_tests_collected ?? f.ciTestsCollected ?? 0,
-      executed: f.ci_tests_executed ?? f.ciTestsExecuted ?? 0,
-      ...totals,
+    const claim = {
+      ...claimFromExport(f),
+      startedAt: f.claimed_at,
+      expiresAt: f.claimed_at == null ? null : f.claimed_at + db.lease_length,
     };
-    // forgectl owns claim interpretation. A missing claim_state is an
-    // incompatible export, not permission for this client to invent a second
-    // lease implementation and silently disagree again.
-    const claim = claimFromExport(f);
     const completion = completionFromExport(f);
     features[id] = {
       ci,
@@ -358,20 +325,15 @@ async function snapshot(project: Project) {
       problem: f.problem,
       branch: branchName,
       branchTime,
-      claimed: f.claimed_by ?? f.claimedBy ?? null,
-      claimedAt: f.claimed_at ?? f.claimedAt ?? null,
       claim,
       completion,
       archived: f.active === false,
       archivedAt: f.archived_at ?? f.completed_at ?? null,
       doneAt: completionAtForRecent(completion),
       mergeCommit: f.merge_commit ?? f.mergeCommit ?? null,
-      criteria: f.acceptance_criteria ?? f.criteria ?? [],
-      checklist: checklistFromExport(f),
-      testPlan: f.test_plan ?? f.testPlan ?? [],
-      handoff: f.agent_handoff ?? f.handoff ?? null,
-      spec: f.spec_quality ?? f.specQuality ?? null,
-      touch: f.expected_touchpoints ?? f.touchpoints ?? f.touch ?? [],
+      hasCriteria: f.has_criteria,
+      specced: f.specced,
+      detailRevision: f.detail_revision,
       ready: readyRank.has(id),
       // Distinct from `ready`: nothing blocks it, somebody already has it.
       unblockedClaimed: claimedUnblocked.has(id),
@@ -382,41 +344,13 @@ async function snapshot(project: Project) {
     };
   }
 
-  let unknownDone = 0;
-  let guessedDone = 0;
-  for (const f of Object.values(features) as any[]) {
-    if (!DONE.has(f.status)) continue;
-    if (f.doneAt === null) unknownDone++;
-    if (f.completion?.source === "guessed") guessedDone++;
-  }
+  if (!plan) return { groups, features };
+  const guessedDone = Object.values(features).filter((f) => f.doneAt && f.completion?.source === "guessed").length;
 
   const all = Object.values(features);
   const activeFeatures = all.filter((f: any) => !f.archived);
-  const archivedFeatures = all.filter((f: any) => f.archived);
   const activeDoneCount = activeFeatures.filter((f: any) => DONE.has(f.status)).length;
-  const totalDone = all.filter((f: any) => DONE.has(f.status)).length;
-  const totalMerged = all.filter((f: any) => f.status === "Merged").length;
-  const totalWontfix = all.filter((f: any) => f.status === "Wontfix").length;
   const activeGroups = groups.filter((g: any) => !g.archived);
-  const totalGroups = groups.length;
-
-  const ran = all.filter((f: any) => f.ci.ran);
-  const ciFailures = dedupeCiFailures(ciRuns);
-  const ciSummary = {
-    command: db.ci_command,
-    branches: all.length,
-    runs: ran.length,
-    green: ran.filter((f: any) => f.ci.green).length,
-    red: ran.filter((f: any) => !f.ci.green).length,
-    neverRun: all.length - ran.length,
-    stale: ran.filter((f: any) => f.ci.stale).length,
-    suites: ran.reduce((a: number, f: any) => a + f.ci.suites, 0),
-    passed: ran.reduce((a: number, f: any) => a + f.ci.passed, 0),
-    failed: ran.reduce((a: number, f: any) => a + f.ci.failed, 0),
-    ignored: ran.reduce((a: number, f: any) => a + f.ci.ignored, 0),
-    distinctFailures: ciFailures.length,
-  };
-
   return {
     generatedAt: Date.now(),
     meta: {
@@ -429,39 +363,96 @@ async function snapshot(project: Project) {
       pollMs: POLL_MS,
       featuresTotal: activeFeatures.length,
       featuresDone: activeDoneCount,
-      featuresArchived: archivedFeatures.length,
-      allFeaturesTotal: all.length,
-      totalDone,
-      totalMerged,
-      totalWontfix,
-      totalGroups,
-      groupsArchived: groups.filter((g: any) => g.archived).length,
+      featuresArchived: db.archived_features,
+      allFeaturesTotal: activeFeatures.length + db.archived_features,
+      totalDone: activeDoneCount + db.archived_features,
       merged: activeFeatures.filter((f: any) => f.status === "Merged").length,
       wontfix: activeFeatures.filter((f: any) => f.status === "Wontfix").length,
       groupsTotal: activeGroups.length,
-      groupsComplete: activeGroups.filter((g: any) => g.state === "done").length,
-      groupsOpen: activeGroups.filter((g: any) => g.state === "open").length,
-      groupsBlocked: activeGroups.filter((g: any) => g.state === "blocked").length,
     },
     groups,
     features,
-    readyOrder: plan.ready.map((r) => r.id),
+    readyOrder: (plan?.ready ?? []).map((r) => r.id),
     orderSource: plan.orderSource,
-    claimedUnblockedOrder: plan.claimedUnblocked.map((r) => r.id),
+    claimedUnblockedOrder: (plan?.claimedUnblocked ?? []).map((r) => r.id),
     next: plan.next,
-    ciSummary,
-    ciFailures,
-    doneUnknownTime: unknownDone,
     doneGuessedTime: guessedDone,
-    takenAt,
-    leaseLength,
   };
+}
+
+async function ciSection(project: Project) {
+  const [result, gitRefs] = await Promise.all([
+    forgectlFor(project, "dashboard-view", "ci"),
+    readGitRefs(project),
+  ]);
+  const db = JSON.parse(result.out);
+  const features = Object.entries(db.features).map(([id, f]: [string, any]) => ({
+    id, branchTime: gitRefs.get(f.branch_name) ?? null,
+    ci: ciFor(f, parseTestTotals(f.ci_output ?? "")),
+  }));
+  const ran = features.filter((f) => f.ci.ran);
+  ran.sort((a, b) => (b.branchTime ?? 0) - (a.branchTime ?? 0) || a.id.localeCompare(b.id));
+  const ciFailures = dedupeCiFailures(Object.entries(db.features)
+    .map(([id, f]: [string, any]) => ({ id, output: f.ci_output ?? "" })));
+  return {
+    runs: ran, ciFailures,
+    ciSummary: {
+      command: db.ci_command,
+      branches: db.branches,
+      runs: ran.length,
+      green: ran.filter((f) => f.ci.green).length,
+      red: ran.filter((f) => !f.ci.green).length,
+      neverRun: db.branches - ran.length,
+      stale: ran.filter((f) => f.ci.stale).length,
+      suites: ran.reduce((n, f) => n + f.ci.suites, 0),
+      passed: ran.reduce((n, f) => n + f.ci.passed, 0),
+      failed: ran.reduce((n, f) => n + f.ci.failed, 0),
+    },
+  };
+}
+
+async function featureDetail(project: Project, id: string) {
+  const result = await forgectlFor(project, "dashboard-view", "feature", "--", id);
+  const f = JSON.parse(result.out);
+  return {
+    status: f.status, risk: f.risk, kind: f.kind, deps: f.dependencies, branch: f.branch_name,
+    claim: claimFromExport(f), archived: f.active === false, archivedAt: f.archived_at,
+    completion: completionFromExport(f), specced: f.specced,
+    problem: f.problem, criteria: f.acceptance_criteria, testPlan: f.test_plan,
+    handoff: f.agent_handoff, touch: f.expected_touchpoints,
+    ci: ciFor(f, parseTestTotals(f.ci_output ?? "")),
+  };
+}
+
+async function sectionFor(project: Project, section: string, month: string | null) {
+  const key = month ? "history:" + month : section;
+  const cached = project.sections.get(key);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  const result = section === "ci" ? ciSection(project) : month
+    ? snapshot(project, month)
+    : forgectlFor(project, "dashboard-view", "history").then(({ out }) => JSON.parse(out));
+  // Keep one month per project, plus the archive index and CI report.
+  if (month) {
+    for (const previous of project.sections.keys()) {
+      if (previous.startsWith("history:")) project.sections.delete(previous);
+    }
+  }
+  const entry = { expires: Infinity, result };
+  project.sections.set(key, entry);
+  try {
+    const payload = await result;
+    entry.expires = Date.now() + 30_000;
+    return payload;
+  } catch (error) {
+    if (project.sections.get(key)?.result === result) project.sections.delete(key);
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------- broadcast helpers
 
 const encoder = new TextEncoder();
-const HISTORY_MAX = 20;
+const HISTORY_MAX = 10;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -481,12 +472,9 @@ function makePatch(from: any, to: any) {
     orderSource: to.orderSource,
     claimedUnblockedOrder: to.claimedUnblockedOrder,
     next: to.next,
-    ciSummary: to.ciSummary,
-    doneUnknownTime: to.doneUnknownTime,
     doneGuessedTime: to.doneGuessedTime,
     features,
   };
-  if (!same(from.ciFailures, to.ciFailures)) patch.ciFailures = to.ciFailures;
   if (!same(from.groups, to.groups)) patch.groups = to.groups;
   if (removed.length) patch.removedFeatures = removed;
   return patch;
@@ -497,6 +485,11 @@ function pushToProject(project: Project, event: string, data: string, id?: numbe
   const frame = encoder.encode(`${head}event: ${event}\ndata: ${data}\n\n`);
   for (const c of project.clients) {
     try {
+      if ((c.desiredSize ?? 0) <= 0) {
+        c.close();
+        project.clients.delete(c);
+        continue;
+      }
       c.enqueue(frame);
     } catch {
       project.clients.delete(c);
@@ -522,6 +515,7 @@ async function pollProject(project: Project) {
     const previous = project.current;
     project.current = snap;
     project.currentJson = JSON.stringify(snap);
+    project.currentIsland = makeIsland(project, snap);
     project.currentHash = hash;
     project.history.push(snap);
     if (project.history.length > HISTORY_MAX) project.history.shift();
@@ -553,6 +547,11 @@ async function pollProject(project: Project) {
 
 // ---------------------------------------------------------------- startup
 
+const projectChoices = projects.map((p) => ({ id: p.id, label: p.label }));
+function makeIsland(project: Project, payload: object) {
+  return JSON.stringify({ ...payload, projects: projectChoices, activeProject: project.id }).replaceAll("<", "\\u003c");
+}
+
 // Initial poll per project; warn on failure but continue if at least one succeeds.
 for (const project of projects) {
   await pollProject(project).catch((err) => {
@@ -568,7 +567,11 @@ if (allFailed) {
 
 // One poll interval per project.
 for (const project of projects) {
-  setInterval(() => pollProject(project), POLL_MS);
+  const tick = async () => {
+    await pollProject(project);
+    setTimeout(tick, POLL_MS);
+  };
+  setTimeout(tick, POLL_MS);
 }
 
 // Shared heartbeat: ping all clients across all projects.
@@ -577,7 +580,7 @@ setInterval(() => {
   for (const project of projects) {
     for (const c of project.clients) {
       try {
-        c.enqueue(ping);
+        if ((c.desiredSize ?? 0) > 0) c.enqueue(ping);
       } catch {
         project.clients.delete(c);
       }
@@ -613,12 +616,12 @@ const server = Bun.serve({
       // A page served hydrated already holds a version; a reconnecting
       // EventSource names its last one in Last-Event-ID. Either way, send the
       // smallest thing that makes the client current.
-      const since = Number(url.searchParams.get("since") ?? req.headers.get("last-event-id") ?? 0);
+      const since = Number(req.headers.get("last-event-id") ?? url.searchParams.get("since") ?? 0);
       const base = since ? project.history.find((h) => h.generatedAt === since) : null;
 
       let opening: string;
       if (base && project.current && base.generatedAt === project.current.generatedAt) {
-        opening = `event: synced\ndata: ${JSON.stringify({ generatedAt: project.current.generatedAt })}\n\n`;
+        opening = `id: ${project.current.generatedAt}\nevent: synced\ndata: ${JSON.stringify({ generatedAt: project.current.generatedAt })}\n\n`;
       } else if (base && project.current) {
         opening = `id: ${project.current.generatedAt}\nevent: patch\ndata: ${JSON.stringify(makePatch(base, project.current))}\n\n`;
       } else {
@@ -636,7 +639,7 @@ const server = Bun.serve({
         cancel() {
           project.clients.delete(self);
         },
-      });
+      }, { highWaterMark: 4 });
       return new Response(stream, {
         headers: {
           "content-type": "text/event-stream; charset=utf-8",
@@ -648,6 +651,35 @@ const server = Bun.serve({
       });
     }
 
+    if (pathname === "/api/section" || pathname === "/api/feature") {
+      const project = getProject(projectId);
+      if (!project) return new Response("Unknown project", { status: 404 });
+      const section = url.searchParams.get("view");
+      const id = url.searchParams.get("id");
+      const month = section === "history" ? url.searchParams.get("month") : null;
+      if (pathname === "/api/section" && section !== "ci" && section !== "history") {
+        return new Response("Unknown section", { status: 404 });
+      }
+      if (month && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return new Response("Invalid archive month", { status: 400 });
+      if (pathname === "/api/feature" && !id) return new Response("Missing feature id", { status: 400 });
+      try {
+        let payload = pathname === "/api/section"
+          ? await sectionFor(project, section!, month)
+          : await featureDetail(project, id!);
+        if (section === "ci" && pathname === "/api/section") {
+          const pageSize = 10;
+          const pages = Math.max(1, Math.ceil(payload.runs.length / pageSize));
+          const requested = Number(url.searchParams.get("page"));
+          const page = Number.isSafeInteger(requested) ? Math.min(Math.max(0, requested), pages - 1) : 0;
+          payload = { ...payload, page, pages, pageSize, runs: payload.runs.slice(page * pageSize, (page + 1) * pageSize) };
+        }
+        return Response.json(payload, { headers: { "cache-control": "no-store" } });
+      } catch (error) {
+        const message = String((error as Error).message);
+        return Response.json({ error: message }, { status: message.includes("unknown feature:") || message.includes("unknown archive month:") ? 404 : 503 });
+      }
+    }
+
     if (pathname === "/api/plan") {
       const project = getProject(projectId);
       if (!project) return new Response("Unknown project", { status: 404 });
@@ -657,9 +689,11 @@ const server = Bun.serve({
           { status: 503, headers: { "cache-control": "no-store" } }
         );
       }
-      return new Response(project.currentJson, {
-        headers: { "content-type": "application/json", "cache-control": "no-store" },
-      });
+      const etag = `"${project.currentHash}"`;
+      const headers = { "content-type": "application/json", "cache-control": "no-cache", etag };
+      if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+      return new Response(project.currentJson, { headers });
+
     }
 
     if (pathname === "/healthz") {
@@ -680,20 +714,8 @@ const server = Bun.serve({
       // is client-side, so we just default to the first project here.
       const activeProject = getProject(projectId) ?? projects[0];
       const shell = await Bun.file(join(PUBLIC_DIR, "index.html")).text();
-      // `</script>` inside a JSON island would close the tag early.
-      const island = (activeProject.current
-        ? JSON.stringify({
-            ...JSON.parse(activeProject.currentJson),
-            projects: projects.map((p) => ({ id: p.id, label: p.label })),
-            activeProject: activeProject.id,
-          })
-        : JSON.stringify({
-            error: activeProject.lastError ?? "poll failed",
-            projects: projects.map((p) => ({ id: p.id, label: p.label })),
-            activeProject: activeProject.id,
-          })
-      ).replace(/</g, "\\u003c");
-      return new Response(shell.replace("__PLAN_BOOTSTRAP__", island), {
+      const island = activeProject.currentIsland || makeIsland(activeProject, { error: activeProject.lastError ?? "poll failed" });
+      return new Response(shell.replace("__PLAN_BOOTSTRAP__", () => island), {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
     }

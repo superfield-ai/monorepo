@@ -91,6 +91,7 @@ describe("dashboard browser", () => {
     const page = await browser.newPage();
     pageErrors = [];
     page.on("pageerror", (err: any) => pageErrors.push(String(err?.message ?? err)));
+    await page.route("https://fonts.googleapis.com/**", (route: any) => route.fulfill({ contentType: "text/css", body: "" }));
     const errors: string[] = [];
     const warnings: string[] = [];
     page.on("console", (msg: any) => {
@@ -175,6 +176,7 @@ describe("dashboard browser", () => {
         (window as any).render(snap);
 
         const tick = document.querySelector<HTMLElement>(`#rail button.tick[title^="${id}"]`);
+        (window as any).showTab("features");
         const row = document.querySelector<HTMLElement>(`#groups .frow[data-id="${id}"]`);
         return {
           id,
@@ -307,38 +309,100 @@ describe("dashboard browser", () => {
     await page.close();
   });
 
-  test("recorded runs: ten per page, newest first", async () => {
-    const res = await fetch(`${BASE}/api/plan`);
-    const base = await res.json();
-    const page = await openPage();
-    const out = await page.evaluate((baseSnap: any) => {
-      const snap = JSON.parse(JSON.stringify(baseSnap));
-      const template = snap.features[Object.keys(snap.features)[0]];
-      snap.features = {};
-      for (let i = 0; i < 25; i++) {
-        const id = `run${String(i).padStart(2, "0")}`;
-        snap.features[id] = { ...template, id, branchTime: 1000 + i, ci: { ...template.ci, ran: true, green: true, stale: false, behind: false, headSha: "abcdef0", passed: 1, failed: 0, suites: 1 } };
-      }
-      snap.generatedAt = Date.now();
-      (window as any).render(snap);
-      const rows = () => [...document.querySelectorAll("#ci-jobs tr")].map((r) => r.querySelector(".fid")?.textContent);
-      const next = document.getElementById("ci-next") as HTMLButtonElement;
-      const first = rows();
-      next.click();
-      const second = rows();
-      next.click();
-      const third = rows();
-      return { first, second, third, nextDisabled: next.disabled, info: document.getElementById("ci-page-info")!.textContent };
-    }, base);
-    expect(out.first.length).toBe(10);
-    expect(out.first[0]).toBe("run24");
-    expect(out.second.length).toBe(10);
-    expect(out.third).toEqual(["run04", "run03", "run02", "run01", "run00"]);
-    expect(out.nextDisabled).toBe(true);
-    expect(out.info).toContain("21–25 of 25");
-    expect(pageErrors).toEqual([]);
+  test("CI is fetched only when selected and pages on demand", async () => {
+    const page = await browser.newPage();
+    const pages: string[] = [];
+    await page.route("**/api/section?*", async (route: any) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.get("view")).toBe("ci");
+      const requested = params.get("page") ?? "0";
+      pages.push(requested);
+      const index = Number(requested);
+      const ids = Array.from({ length: 25 }, (_, i) => "run" + String(24 - i).padStart(2, "0"));
+      await route.fulfill({ json: {
+        page: index, pages: 3, pageSize: 10, ciFailures: [],
+        ciSummary: { command: "checks", branches: 25, runs: 25, green: 25, red: 0, stale: 0, neverRun: 0, passed: 25, failed: 0, suites: 25 },
+        runs: ids.slice(index * 10, (index + 1) * 10).map((id) => ({
+          id, ci: { ran: true, green: true, stale: false, headSha: "abcdef0", passed: 1, failed: 0, suites: 1 },
+        })),
+      } });
+    });
+    await page.goto(BASE, { waitUntil: "domcontentloaded" });
+    expect(pages).toEqual([]);
+    await page.getByRole("button", { name: "CI", exact: true }).click();
+    await page.getByText("run24", { exact: true }).waitFor();
+    expect(await page.locator("#ci-jobs .fid").count()).toBe(10);
+    await page.locator("#ci-next").click();
+    await page.getByText("run14", { exact: true }).waitFor();
+    expect(await page.locator("#ci-jobs .fid").count()).toBe(10);
+    await page.locator("#ci-next").click();
+    await page.getByText("run04", { exact: true }).waitFor();
+    expect(await page.locator("#ci-jobs .fid").allTextContents()).toEqual(["run04", "run03", "run02", "run01", "run00"]);
+    expect(await page.locator("#ci-next").isDisabled()).toBe(true);
+    expect(await page.locator("#ci-page-info").textContent()).toContain("21–25 of 25");
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+    expect(await page.locator("#stats").isVisible()).toBe(true);
+    await page.getByRole("button", { name: "CI", exact: true }).click();
+    await page.getByText("run04", { exact: true }).waitFor();
+    expect(pages).toEqual(["0", "1", "2"]);
     await page.close();
   });
+
+  test("the overview omits specs and details load on click", async () => {
+    const plan = await fetch(BASE + "/api/plan").then((response) => response.json());
+    const feature = Object.values(plan.features).find((f: any) => !f.archived) as any;
+    expect(feature).toBeDefined();
+    expect(feature).not.toHaveProperty("criteria");
+    expect(feature).not.toHaveProperty("testPlan");
+    expect(feature).not.toHaveProperty("handoff");
+    expect(plan).not.toHaveProperty("ciFailures");
+    const page = await browser.newPage();
+    const calls: string[] = [];
+    page.on("request", (req: any) => {
+      const url = new URL(req.url());
+      if (url.pathname === "/api/feature") calls.push(url.searchParams.get("id") ?? "");
+    });
+    await page.goto(BASE, { waitUntil: "domcontentloaded" });
+    expect(calls).toEqual([]);
+    await page.evaluate((id: string) => (window as any).openDetail(id), feature.id);
+    await page.locator("#detail-body .problem").waitFor();
+    await page.waitForTimeout(5500);
+    expect(calls).toEqual([feature.id]);
+    await page.close();
+  }, 15_000);
+
+  test("completed groups load the archive index and selected month on demand", async () => {
+    const page = await browser.newPage();
+    const requests: (string | null)[] = [];
+    await page.route("**/api/section?*", async (route: any) => {
+      const params = new URL(route.request().url()).searchParams;
+      const month = params.get("month");
+      expect(params.get("view")).toBe("history");
+      requests.push(month);
+      await route.fulfill({ json: month ? { groups: [], features: {} } : { months: ["2026-12", "2026-11"] } });
+    });
+    await page.goto(BASE, { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "Features", exact: true }).click();
+    expect(requests).toEqual([]);
+    await page.getByRole("button", { name: "Completed groups", exact: true }).click();
+    const month = page.locator("#history-month");
+    await month.waitFor();
+    expect(await month.inputValue()).toBe("2026-12");
+    await month.selectOption("2026-11");
+    await page.waitForFunction(() => document.getElementById("history-status")?.textContent === "");
+    expect(requests).toEqual([null, "2026-12", "2026-11"]);
+    await page.close();
+  });
+
+  test("an unchanged overview returns a bodyless 304", async () => {
+    const response = await fetch(BASE + "/api/plan");
+    const etag = response.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const unchanged = await fetch(BASE + "/api/plan", { headers: { "if-none-match": etag! } });
+    expect(unchanged.status).toBe(304);
+    expect(await unchanged.text()).toBe("");
+  });
+
 });
 
 /**

@@ -9,6 +9,14 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.3.0
+
+- Commit: `774d83bf570edcfc55f4df2d1d58c2f76c9a49bb` (chore(melt): melt crates move to 0.3.0), on the trunk. The melt crate version there is 0.3.0.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October, 13 December and 14 December 2026). The version moves by minor: it adds behaviour.
+- Changes since `melt/v0.2.0`:
+  - Snapshots, restore and backup under `fastenv.accounts`: a snapshot belongs to the account of its database service, and only that account's client runs its tool jobs. A guarded job of another account is preceded by the snapshot the administrator asks of the database's account, and a failed job's account restores it there. `melt deploy restore` and `backup` run in the database's account. `volumes_of` within one account parses; across accounts it is refused naming both accounts.
+  - ccsd-proxy credentials under `accounts: separate`: `ccsd --fastenv` is repeatable, each file names `account_uid`, and a bind is answered only through the server of the peer's account. A peer no file names is refused `NoAccountServer` (108), and an incarnation its own server does not hold is refused `NotInAccount` (109), each naming the peer UID. `melt deploy` no longer refuses `credentials: ccsd-proxy` under `accounts: separate`.
+
 ## melt/v0.2.0
 
 - Commit: `898fac27615e722e1a5d2eabf2ecbfd6e43799bd` (chore(melt): melt crates move to 0.2.0), on the trunk. The melt crate version there is 0.2.0.

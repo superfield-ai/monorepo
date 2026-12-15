@@ -213,6 +213,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::CiWorker { .. }
             | Commands::CiExec { .. }
             | Commands::Export
+            | Commands::DashboardView { .. }
             | Commands::Import { .. }
             | Commands::GhMap
             | Commands::Shell
@@ -358,6 +359,7 @@ pub(super) fn execute(
             now,
         ),
 
+        Commands::DashboardView { view, id } => super::dashboard_view::run(db, view, id, now),
         Commands::Export => {
             // Everything, history included. An export that quietly dropped
             // what shipped would make `export | import` a way to lose the

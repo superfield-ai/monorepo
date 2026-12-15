@@ -1,4 +1,4 @@
-/* forgectl plan dashboard — renders entirely from the SSE payload. */
+/* Live overview with on-demand history, CI and feature details. */
 
 const $ = (id) => document.getElementById(id);
 const setHTML = (el, html) => { if (el.innerHTML !== html) el.innerHTML = html; };
@@ -10,7 +10,10 @@ const LABEL = { MergedPendingCriteria: "merged, criteria open", Merged: "merged"
 
 function getClaimState(f) {
   if (!f) return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
-  return f.claim ?? { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
+  const claim = f.claim ?? { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
+  if (claim.startedAt == null || claim.expiresAt == null) return claim;
+  const now = Date.now() / 1000;
+  return { ...claim, secsHeld: now - claim.startedAt, secsRemaining: claim.expiresAt - now, secsAgo: now - claim.expiresAt };
 }
 
 function formatDuration(secs) {
@@ -33,7 +36,7 @@ function shortAgentId(id) {
 }
 
 /* State code: done green, prog blue, wait filled, queue no colour, block orange */
-const SPECCED = (f) => (f.criteria?.length ?? 0) > 0 && (f.testPlan?.length ?? 0) > 0;
+const SPECCED = (f) => f.specced ?? ((f.criteria?.length ?? 0) > 0 && (f.testPlan?.length ?? 0) > 0);
 
 function stateOf(f, nowSecs = Date.now() / 1000) {
   if (!f) return "queue";
@@ -82,7 +85,13 @@ let data = null, prev = null;
 let filter = "all";
 let filterExplicit = false;
 let ciPage = 0;        // zero-based page of the recorded runs table
-const CI_PAGE_SIZE = 10;
+let activeTab = "overview";
+let sectionRequest = null;
+let historyRequest = null;
+let historyData = null;
+let loadedHistoryMonth = null;
+let cachedCiPage = null;
+let planEtag = null;
 let groupFocus = "";   // group id picked in the dependency graph dropdown; "" is none
 
 /* Default filter: prog if something in progress, wait if ready, all otherwise */
@@ -98,6 +107,111 @@ let lastPush = 0;
 let activeProjectId = null;    // set from bootstrap island
 let projectsList = [];         // [{id, label}, …] from bootstrap island
 const PROJECT_KEY = "forgectl-project";
+
+function apiUrl(path, params = {}) {
+  const query = new URLSearchParams(params);
+  if (activeProjectId) query.set("project", activeProjectId);
+  return path + "?" + query;
+}
+
+async function readJson(url, signal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw new Error("Request failed (" + response.status + ")");
+  return response.json();
+}
+
+function showTab(tab) {
+  activeTab = tab;
+  for (const button of $("dashboard-tabs").querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.tab === tab));
+  }
+  for (const panel of document.querySelectorAll("[data-dashboard-panel]")) {
+    panel.hidden = panel.dataset.dashboardPanel !== tab;
+  }
+  if (tab === "ci") {
+    loadCi();
+  } else {
+    sectionRequest?.abort();
+    sectionRequest = null;
+    if (data && tab === "features") renderFeatureSection();
+    if (data && tab === "overview") renderOverview(data);
+  }
+}
+
+async function loadCi() {
+  sectionRequest?.abort();
+  sectionRequest = null;
+  if (cachedCiPage && cachedCiPage.result.page === ciPage && cachedCiPage.expires > Date.now()) {
+    renderCi(cachedCiPage.result);
+    return;
+  }
+  const request = new AbortController();
+  sectionRequest = request;
+  setText($("ci-note"), "Loading recorded CI runs…");
+  try {
+    const result = await readJson(apiUrl("/api/section", { view: "ci", page: ciPage }), request.signal);
+    if (sectionRequest !== request) return;
+    ciPage = result.page;
+    cachedCiPage = { result, expires: Date.now() + 30_000 };
+    renderCi(result);
+  } catch {
+    if (sectionRequest !== request) return;
+    setText($("ci-note"), "Could not load CI runs.");
+    $("ci-retry").hidden = false;
+  } finally {
+    if (sectionRequest === request) sectionRequest = null;
+  }
+}
+
+function withHistory(current) {
+  if ($("show-completed-btn").getAttribute("aria-pressed") !== "true" || !historyData) return current;
+  const archived = Object.fromEntries(Object.entries(historyData.features).filter(([, feature]) => feature.archived));
+  const groups = new Map(current.groups.map((g) => [g.id, g]));
+  for (const old of historyData.groups) {
+    const live = groups.get(old.id);
+    if (!live) groups.set(old.id, old);
+    else groups.set(old.id, { ...live, kids: [...new Set([...live.kids, ...old.kids.filter((id) => Object.hasOwn(archived, id))])] });
+  }
+  return { ...current, features: { ...archived, ...current.features }, groups: [...groups.values()] };
+}
+
+async function loadHistory(month) {
+  historyRequest?.abort();
+  historyRequest = null;
+  if (historyData && month === loadedHistoryMonth) {
+    $("history-month-label").hidden = false;
+    setText($("history-status"), "");
+    if (data && activeTab === "features") renderFeatureSection();
+    return;
+  }
+  const request = new AbortController();
+  historyRequest = request;
+  setText($("history-status"), "Loading completed groups…");
+  try {
+    const months = $("history-month");
+    if (!month) {
+      const index = await readJson(apiUrl("/api/section", { view: "history" }), request.signal);
+      if (historyRequest !== request) return;
+      months.replaceChildren(...index.months.map((value) => new Option(value, value)));
+      month = months.value;
+    }
+    if (!month) {
+      setText($("history-status"), "No completed groups.");
+      return;
+    }
+    const result = await readJson(apiUrl("/api/section", { view: "history", month }), request.signal);
+    if (historyRequest !== request) return;
+    historyData = result;
+    loadedHistoryMonth = month;
+    $("history-month-label").hidden = false;
+    setText($("history-status"), "");
+    if (data && activeTab === "features") renderFeatureSection();
+  } catch {
+    if (historyRequest === request) setText($("history-status"), "Could not load completed groups. Toggle them to retry.");
+  } finally {
+    if (historyRequest === request) historyRequest = null;
+  }
+}
 
 
 /* ------------------------------------------------------------------ pieces */
@@ -127,11 +241,11 @@ function renderStats(d) {
   const n = (st) => active.filter((f) => stateOf(f) === st).length;
   const totalDone = m.totalDone ?? (m.featuresDone + (m.featuresArchived ?? 0));
   const totalAll = m.allFeaturesTotal ?? m.featuresTotal;
-  const totalMerged = m.totalMerged ?? m.merged;
-  const totalWontfix = m.totalWontfix ?? m.wontfix;
-  const archivedNote = m.featuresArchived ? ` · ${m.featuresArchived} archived` : "";
+  const completedNote = m.featuresArchived
+    ? m.featuresArchived + " archived"
+    : m.merged + " merged · " + m.wontfix + " won't fix";
   const cards = [
-    ["done", `${totalDone}<small>/${totalAll}</small>`, "complete", `${totalMerged} merged · ${totalWontfix} won't fix${archivedNote}`],
+    ["done", `${totalDone}<small>/${totalAll}</small>`, "complete", completedNote],
     ["prog", `${n("prog")}`, "in progress", "claimed and being worked"],
     ["wait", `${n("wait")}`, "ready for an agent", "unblocked and fully specced"],
     ["queue", `${n("queue")}`, "queued", "waiting their turn in the DAG"],
@@ -144,12 +258,7 @@ function renderStats(d) {
 
 /* ---------- rail (groups) ---------- */
 function renderRail(d) {
-  const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
-  const waterfallView = document.getElementById("waterfall-btn")?.getAttribute("aria-pressed") === "true";
-  let groups = d.groups;
-  if (!showCompleted) {
-    groups = groups.filter((g) => !g.archived);
-  }
+  let groups = d.groups.filter((g) => !g.archived);
 
   // Features with no group live nowhere in the placed clusters; give them an
   // overflow cluster of their own so claimed work is visible in the ledger.
@@ -180,7 +289,7 @@ function renderRail(d) {
     if (st === "prog") {
       let total = 4;
       let satisfied = 0;
-      if (f.criteria && f.criteria.length > 0) satisfied++;
+      if (f.hasCriteria ?? Boolean(f.criteria?.length)) satisfied++;
       if (f.ci.branchSha && !f.ci.draft) satisfied++;
       if (!f.ci.behind && f.ci.mergeable) satisfied++;
       if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
@@ -211,27 +320,65 @@ function renderRail(d) {
 
 /* ---------- detail view ---------- */
 let detailId = null;
+let detailRequest = null;
+let detailData = null;
+let detailRevision = null;
 const dlg = () => $("detail");
 
-function openDetail(id) {
-  if (!data?.features[id]) return;
-  detailId = id;
-  paintDetail();
-  if (!dlg().open) dlg().showModal();
+function detailSummary() {
+  return data?.features[detailId] ?? historyData?.features[detailId];
 }
+
+function openDetail(id) {
+  closeDetail();
+  detailId = id;
+  if (!dlg().open) dlg().showModal();
+  paintDetail();
+}
+
 function closeDetail() {
+  detailRequest?.abort();
+  detailRequest = null;
   detailId = null;
+  detailData = null;
+  detailRevision = null;
   if (dlg().open) dlg().close();
 }
 
+async function loadDetail(revision) {
+  detailRequest?.abort();
+  const request = new AbortController();
+  detailRequest = request;
+  detailRevision = revision;
+  try {
+    const result = await readJson(apiUrl("/api/feature", { id: detailId }), request.signal);
+    if (detailRequest !== request) return;
+    detailData = result;
+    paintDetail();
+  } catch {
+    if (detailRequest === request) setText($("detail-body"), "Could not load feature details. Close and reopen to retry.");
+  } finally {
+    if (detailRequest === request) detailRequest = null;
+  }
+}
+
 function paintDetail() {
-  const f = data?.features[detailId];
-  if (!f) return closeDetail();
+  const summary = detailSummary();
+  const revision = summary?.detailRevision ?? null;
+  setText($("detail-title"), detailId);
+  if (!detailData && !detailRequest) {
+    setText($("detail-body"), "Loading feature details…");
+    setText($("detail-pills"), "");
+  }
+  if (!detailRequest && (!detailData || detailRevision !== revision)) loadDetail(revision);
+  if (!detailData) return;
+  const { ci, ...spec } = detailData;
+  const f = { ...spec, ...summary, id: detailId, problem: spec.problem, ci: { ...ci, ...summary?.ci, suites: ci.suites, passed: ci.passed, failed: ci.failed } };
   const claim = getClaimState(f);
   const st = stateOf(f);
-  const g = data.groups.find((x) => x.id === f.group);
+  const g = data?.groups.find((x) => x.id === f.group) ?? historyData?.groups.find((x) => x.id === f.group);
   const isNext = data.next?.id === f.id && st !== "prog";
-  const ci = f.ci;
+  const verdict = f.ci;
 
   const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
 
@@ -256,11 +403,11 @@ function paintDetail() {
   const codes = (xs) => (xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join("") : "—");
   const list = (xs) => (xs.length ? `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : null);
 
-  const ciCell = !ci.ran
+  const ciCell = !verdict.ran
     ? '<span style="color:var(--s-queue-ink)">never run</span>'
-    : `<span style="color:var(--s-${ciState(ci) === "done" ? "done" : "block"})">${
-        ciState(ci) === "done" ? "passed" : ci.stale ? "stale" : "failed"
-      }</span> · ${ci.passed} passed${ci.failed ? ` / ${ci.failed} failed` : ""} · ${esc((ci.headSha ?? "").slice(0, 7))}`;
+    : `<span style="color:var(--s-${ciState(verdict) === "done" ? "done" : "block"})">${
+        ciState(verdict) === "done" ? "passed" : verdict.stale ? "stale" : "failed"
+      }</span> · ${verdict.passed} passed${verdict.failed ? ` / ${verdict.failed} failed` : ""} · ${esc((verdict.headSha ?? "").slice(0, 7))}`;
 
   let claimCell = "unclaimed";
   if (claim.held) {
@@ -279,7 +426,7 @@ function paintDetail() {
       ${cell("Branch", esc(f.branch))}
       ${cell("Depends on", codes(f.deps))}
       ${cell("CI", ciCell)}
-      ${cell("Mergeable", ci.mergeable ? "yes" : "no")}
+      ${cell("Mergeable", verdict.mergeable ? "yes" : "no")}
       ${cell("Claim", claimCell)}
       ${f.completion ? cell("Completed", completionAge(f)) : ""}
       ${f.archivedAt ? cell("Archived", sinceText(f.archivedAt)) : ""}
@@ -376,13 +523,13 @@ function renderUpNext(d) {
   const pickRows = picks.map((f) => {
     const claim = getClaimState(f);
     const right = claim.held
-      ? `claimed by ${shortAgentId(claim.holder || f.claimed || "claimed")} · risk ${f.risk} — open detail`
+      ? `claimed by ${shortAgentId(claim.holder || "claimed")} · risk ${f.risk} — open detail`
       : `risk ${f.risk} — open detail`;
     return taskRow(f, `pick #${f.rank + 1}`, right);
   });
   const heldRows = held.map((f) => {
     const claim = getClaimState(f);
-    const who = shortAgentId(claim.holder || f.claimed || "claimed");
+    const who = shortAgentId(claim.holder || "claimed");
     return taskRow(f, "claimed", `unblocked, held by ${who} · risk ${f.risk} — open detail`);
   });
   setHTML($("upnext-list"), pickRows.concat(heldRows).join(""));
@@ -406,7 +553,7 @@ function renderActivity(d) {
         : "");
     setHTML($("act-list"), running.map((f) => {
       const claim = getClaimState(f);
-      const worker = shortAgentId(claim.holder || f.claimed || "claimed");
+      const worker = shortAgentId(claim.holder || "claimed");
       const timeInfo = claim.secsRemaining !== undefined
         ? `${formatDuration(claim.secsHeld)} elapsed · ${formatDuration(claim.secsRemaining)} left`
         : `${formatDuration(claim.secsHeld)} elapsed`;
@@ -464,7 +611,8 @@ function completionAge(f) {
     return `${new Date(at * 1000).toISOString().slice(0, 7)} (month precision)`;
   }
   const age = sinceText(at);
-  return f.completion?.source === "guessed" ? `about ${age} (guessed)` : age;
+  const label = f.completion?.source === "guessed" ? `about ${age} (guessed)` : age;
+  return f.completion?.outcome?.startsWith("force-") ? label + " · unattested" : label;
 }
 
 function renderRecent(d) {
@@ -478,17 +626,14 @@ function renderRecent(d) {
     b.setAttribute("aria-pressed", String(Number(b.dataset.w) === recentWindow)),
   );
 
-  const gap = d.doneUnknownTime
-    ? ` ${d.doneUnknownTime} completion${d.doneUnknownTime === 1 ? " has" : "s have"} no exact completion instant.`
-    : "";
   const guesses = d.doneGuessedTime
     ? ` ${d.doneGuessedTime} completion time${d.doneGuessedTime === 1 ? " is" : "s are"} explicitly marked guessed.`
     : "";
   setHTML(
     $("recent-note"),
     rows.length
-      ? `${rows.length} completed in the last ${win.label}.${gap}${guesses}`
-      : `Nothing completed in the last ${win.label}.${gap}${guesses}`,
+      ? `${rows.length} completed in the last ${win.label}.${guesses}`
+      : `Nothing completed in the last ${win.label}.${guesses}`,
   );
 
   setHTML(
@@ -640,15 +785,11 @@ function renderCi(d) {
       </tr>`).join("")}</tbody></table></div>`);
   }
 
-  // forgectl records no run time, so "latest" is the newest commit on the
-  // branch the run was recorded against. Branches git no longer has sort last.
-  const all = Object.values(d.features).filter((x) => x.ci.ran)
-    .sort((a, b) => (b.branchTime ?? 0) - (a.branchTime ?? 0) || a.id.localeCompare(b.id));
-  const pages = Math.max(1, Math.ceil(all.length / CI_PAGE_SIZE));
-  ciPage = Math.min(ciPage, pages - 1);
-  const jobs = all.slice(ciPage * CI_PAGE_SIZE, (ciPage + 1) * CI_PAGE_SIZE);
-  const first = all.length ? ciPage * CI_PAGE_SIZE + 1 : 0;
-  setText($("ci-page-info"), all.length ? `${first}–${first + jobs.length - 1} of ${all.length} · newest first` : "");
+  const jobs = d.runs;
+  const pages = d.pages;
+  const first = jobs.length ? ciPage * d.pageSize + 1 : 0;
+  setText($("ci-page-info"), jobs.length ? first + "–" + (first + jobs.length - 1) + " of " + c.runs + " · newest first" : "");
+  $("ci-retry").hidden = true;
   $("ci-prev").disabled = ciPage === 0;
   $("ci-next").disabled = ciPage >= pages - 1;
   $("ci-pager").hidden = pages === 1;
@@ -742,7 +883,7 @@ function renderGroups(d) {
   // Same overflow card as the rail cluster: features with no group get their
   // own card so they show up in the groups view (and survive applyFilter).
   const ungrouped = Object.values(d.features)
-    .filter((f) => !f.group && !f.archived)
+    .filter((f) => !f.group && (!f.archived || showCompleted))
     .sort((a, b) => a.id.localeCompare(b.id));
   if (ungrouped.length) {
     groups = [...groups, {
@@ -808,10 +949,10 @@ const TESTS = {
 };
 
 function renderFilters(d) {
-  const active = Object.values(d.features).filter((f) => !f.archived);
-  const n = (st) => active.filter((f) => stateOf(f) === st).length;
+  const visible = Object.values(d.features).filter((f) => !f.archived || $("show-completed-btn").getAttribute("aria-pressed") === "true");
+  const n = (st) => visible.filter((f) => stateOf(f) === st).length;
   const counts = {
-    all: active.length,
+    all: visible.length,
     done: n("done"),
     prog: n("prog"),
     wait: n("wait"),
@@ -838,25 +979,33 @@ function applyFilter() {
 }
 
 /* ---------- rendering ---------- */
+function renderOverview(current) {
+  renderStats(current);
+  renderRail(current);
+  renderUpNext(current);
+  renderActivity(current);
+  renderRecent(current);
+  renderDag(current);
+}
+
+function renderFeatureSection() {
+  const current = withHistory(data);
+  if (!filterExplicit) filter = defaultFilter(current);
+  renderFilters(current);
+  renderGroups(current);
+  applyFilter();
+}
+
 function render(next) {
   prev = data;
   data = next;
   renderBanner(data.meta);
-  renderStats(data);
-  renderRail(data);
-  renderUpNext(data);
-  renderActivity(data);
-  renderRecent(data);
+  if (activeTab === "overview") renderOverview(data);
+  if (activeTab === "features") renderFeatureSection();
   if (detailId) paintDetail();
-  renderDag(data);
-  renderCi(data);
-  if (!filterExplicit) filter = defaultFilter(data);
-  renderFilters(data);
-  renderGroups(data);
-  applyFilter();
   const archivedFoot = data.meta.featuresArchived ? ` (${data.meta.featuresArchived} archived)` : "";
   setText($("foot-left"), `${data.meta.featuresTotal} features${archivedFoot} · ${data.meta.groupsTotal} groups`);
-  setText($("foot-right"), `live from forgectl export · forgectl ${data.meta.version} (${data.meta.commit})`);
+  setText($("foot-right"), `live from forgectl · forgectl ${data.meta.version} (${data.meta.commit})`);
 }
 
 /* ---------- interaction ---------- */
@@ -881,14 +1030,14 @@ $("ci-pager").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b || b.disabled) return;
   ciPage += b.id === "ci-next" ? 1 : -1;
-  if (data) renderCi(data);
+  loadCi();
 });
 wireOpeners($("act-list"));
 wireOpeners($("upnext-list"));
 wireOpeners($("recent-list"));
 
 $("detail-close").addEventListener("click", closeDetail);
-dlg().addEventListener("close", () => { detailId = null; });
+dlg().addEventListener("close", () => { if (!dlg().open) closeDetail(); });
 dlg().addEventListener("click", (e) => { if (e.target === dlg()) closeDetail(); });
 
 $("recent-toggle").addEventListener("click", (e) => {
@@ -907,9 +1056,28 @@ document.getElementById("ledger-toggles")?.addEventListener("click", (e) => {
   if (!b) return;
   const current = b.getAttribute("aria-pressed") === "true";
   b.setAttribute("aria-pressed", String(!current));
-  if (data) { renderGroups(data); renderRail(data); }
-  applyFilter();
+  if (b.id === "show-completed-btn") {
+    if (current) {
+      historyRequest?.abort();
+      historyRequest = null;
+      $("history-month-label").hidden = true;
+      setText($("history-status"), "");
+      filterExplicit = false;
+    } else {
+      filter = "done";
+      filterExplicit = true;
+      loadHistory($("history-month").value);
+    }
+  }
+  if (data) renderFeatureSection();
 });
+
+$("dashboard-tabs").addEventListener("click", (event) => {
+  const tab = event.target.closest("button")?.dataset.tab;
+  if (tab && tab !== activeTab) showTab(tab);
+});
+$("ci-retry").addEventListener("click", loadCi);
+$("history-month").addEventListener("change", (event) => loadHistory(event.target.value));
 
 $("filters").addEventListener("click", (e) => {
   const b = e.target.closest("button");
@@ -936,7 +1104,7 @@ function ago() {
 }
 setInterval(() => {
   ago();
-  if (data) renderRecent(data);
+  if (data && activeTab === "overview") renderRecent(data);
 }, 1000);
 
 const SSE_DEADLINE_MS = 10_000;
@@ -952,21 +1120,33 @@ function startPolling(why) {
   console.warn(`SSE delivered nothing (${why}) — falling back to polling /api/plan`);
   const tick = async () => {
     try {
-      const qs = activeProjectId ? `?project=${encodeURIComponent(activeProjectId)}` : "";
-      const res = await fetch(`/api/plan${qs}`, { cache: "no-store" });
-      const snap = await res.json();
-      if (!data || (snap.generatedAt !== data.generatedAt && snap.generatedAt !== bootstrapAt)) {
-        lastPush = Date.now();
-        render(snap);
+      const project = activeProjectId;
+      const res = await fetch(apiUrl("/api/plan"), {
+        headers: planEtag ? { "if-none-match": planEtag } : {},
+      });
+      if (project !== activeProjectId || mode !== "poll") return;
+      if (res.status !== 304) {
+        if (!res.ok) throw new Error("Plan fetch failed");
+        const snap = await res.json();
+        if (project !== activeProjectId || mode !== "poll") return;
+        planEtag = res.headers.get("etag");
+        if (snap.generatedAt !== data?.generatedAt) render(snap);
       }
+      lastPush = Date.now();
       setLive("up", "polling · just now");
       $("errbar").classList.remove("on");
     } catch {
       setLive("down", "reconnecting…");
     }
   };
-  tick();
-  pollTimer = setInterval(tick, data?.meta?.pollMs ?? 5000);
+  const project = activeProjectId;
+  const schedule = async () => {
+    await tick();
+    if (mode === "poll" && project === activeProjectId) {
+      pollTimer = setTimeout(schedule, data?.meta?.pollMs ?? 5000);
+    }
+  };
+  schedule();
 }
 
 /* Hydrate from the island the server embedded */
@@ -1001,10 +1181,12 @@ try {
       }
     }
 
-    bootstrapAt = snap.generatedAt;
-    lastPush = Date.now();
-    render(snap);
-    setLive("up", "live · just now");
+    if (snap.activeProject === activeProjectId && snap.features) {
+      bootstrapAt = snap.generatedAt;
+      lastPush = Date.now();
+      render(snap);
+      setLive("up", "live · just now");
+    }
     if (activeProjectId) document.title = `forgectl/plan — ${activeProjectId}`;
   }
 } catch (err) {
@@ -1021,8 +1203,7 @@ function applyPatch(p) {
     claimedUnblockedOrder: p.claimedUnblockedOrder ?? data.claimedUnblockedOrder,
     next: p.next,
     groups: p.groups ?? data.groups,
-    ciSummary: p.ciSummary ?? data.ciSummary,
-    ciFailures: p.ciFailures ?? data.ciFailures,
+    doneGuessedTime: p.doneGuessedTime,
     features: { ...data.features, ...p.features },
   };
   for (const id of p.removedFeatures ?? []) delete merged.features[id];
@@ -1047,7 +1228,7 @@ function openStream(projectId, since) {
     const snap = JSON.parse(e.data);
     $("errbar").classList.remove("on");
     setLive("up", "live · just now");
-    if (snap.generatedAt === data?.generatedAt) return;
+    if (snap.generatedAt === data?.generatedAt || !snap.features) return;
     lastPush = Date.now();
     render(snap);
   });
@@ -1056,7 +1237,11 @@ function openStream(projectId, since) {
     const p = JSON.parse(e.data);
     $("errbar").classList.remove("on");
     setLive("up", "live · just now");
-    if (!data) return; // nothing to merge onto; the stream will resend in full
+    if (p.from !== data?.generatedAt) {
+      source.close();
+      es = openStream(projectId, 0);
+      return;
+    }
     lastPush = Date.now();
     render(applyPatch(p));
   });
@@ -1099,9 +1284,29 @@ function switchProject(newId) {
 
   // Close the current stream and reset streaming state.
   es.close();
+  data = null;
+  prev = null;
   mode = "sse";
   gotFrame = false;
-  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+  if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+  sectionRequest?.abort();
+  sectionRequest = null;
+  historyRequest?.abort();
+  historyRequest = null;
+  historyData = null;
+  loadedHistoryMonth = null;
+  cachedCiPage = null;
+  ciPage = 0;
+  planEtag = null;
+  closeDetail();
+  $("show-completed-btn").setAttribute("aria-pressed", "false");
+  $("history-month-label").hidden = true;
+  $("history-month").replaceChildren();
+  setText($("history-status"), "");
+  setHTML($("ci-jobs"), "");
+  setHTML($("ci-stats"), "");
+  setHTML($("ci-failures"), "");
+  if (activeTab === "ci") loadCi();
 
   // Update URL without reload.
   history.replaceState(null, "", `?project=${encodeURIComponent(newId)}`);

@@ -4,6 +4,14 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-14: `melt/v0.3.0` is cut for the melt changes since `melt/v0.2.0`
+
+Status: owner decision of 14 December 2026: tag a new melt version.
+Choice:
+- Every melt crate moves to 0.3.0, by minor for added behaviour (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
+- `melt/v0.3.0` names `774d83bf570edcfc55f4df2d1d58c2f76c9a49bb`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section, as for `melt/v0.2.0`.
+Alternatives: 0.2.1 (not taken: the release adds behaviour, and a patch is for fixes only).
+
 ## 2026-12-14: `melt/v0.2.0` is cut for the melt changes since `melt/v0.1.1`
 
 Status: owner decision of 14 December 2026: tag a new melt version.
