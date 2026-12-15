@@ -225,7 +225,7 @@ rules:
       uid inside the backend. Privileged containers and nested containers are forbidden. Any
       other root or admin path is allowed only as an explicit opt-in that names why it is
       needed. The one-time bootstrap of a production host (DEPLOY-P-019) is also a named opt-
-      in: it needs root to install the orchestrator and create dedicated non-root service
+      in: it needs root to install the orchestrator and create the non-root service
       accounts, and DEPLOY-P-019 and DEPLOY-C-038 keep every long-running service off root
       after it. A rule that mandates a system path (/etc, /var), a system-wide service, root,
       or an admin setup step outside these opt-ins conflicts with this principle.

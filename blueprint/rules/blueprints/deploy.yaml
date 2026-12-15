@@ -555,16 +555,19 @@ rules:
     type: principle
     description: >
       The one permitted bootstrap step is remote, scripted, idempotent, and
-      security-hardening by default. It creates dedicated non-root service
-      accounts for every bootstrap-installed long-running service, locks
+      security-hardening by default. It creates the non-root service
+      accounts that run the bootstrap-installed long-running services, locks
       password login, installs only the minimum required admin keys, applies
       CIS Level 1 host hardening, and disables routine root login when
       initialization is complete. Post-init operations are API-driven;
       bootstrap access is not the day-two operating path. A platform that
       requires any long-running service to run as root is rejected for that
-      topology.
+      topology. One non-root account may run several services: the container
+      runtime's sandbox, not a Unix account per service, is the main isolation
+      between workloads. A dedicated account for one service is an opt-in for a
+      case that justifies it, not a default.
       Named root opt-in under ARCH-P-006: this production-host bootstrap step may use root,
-      and the reason is that it installs the orchestrator and creates the dedicated non-root
+      and the reason is that it installs the orchestrator and creates the non-root
       service accounts.
     links:
       - {target: e5f6a1b2c3d4, rel: refines}
@@ -1537,8 +1540,9 @@ rules:
     type: checklist
     description: >
       Every bootstrap-installed long-running platform service, including the
-      orchestrator and its supporting daemons, runs under a dedicated non-root
-      OS account. Root is not the routine owner of day-two cluster state, and
+      orchestrator and its supporting daemons, runs under a non-root OS
+      account. One account may run several of them. A dedicated account per
+      service is an opt-in for a case that justifies it, not a default. Root is not the routine owner of day-two cluster state, and
       password login remains locked. If the chosen platform cannot satisfy this
       invariant in the target topology, that platform choice fails review.
     links:
