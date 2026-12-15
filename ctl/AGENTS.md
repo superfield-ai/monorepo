@@ -99,12 +99,12 @@ release cut from the monorepo was `v0.11.0` on 23 October 2026.
 4. **Restart flowd** onto the installed binary, once no CI run is in flight
    (see "Restarting flowd").
 5. **Tag.** Through `scripts/release-tag.sh`, which refuses a commit the
-   sandboxed end-to-end gate has not passed on. The group tag
-   `<group>/vYYYY.MM.DD` on the group's last branch head (next section), and
-   the trunk tag `v<version>` on the bump commit:
+   sandboxed end-to-end gate has not passed on. Tag the trunk tag
+   `v<version>` on the bump commit. No plan-group tag is cut: a completed
+   group needs none (owner decision, 15 December 2026, in
+   `docs/engineering-strategy.md`).
    ```sh
    scripts/sandbox-gate.sh run                      # on the commit being tagged
-   scripts/release-tag.sh <group>/v<date> <commit>
    scripts/release-tag.sh v<version>                # the bump commit, HEAD
    ```
    The gate (`workctl/tests/e2e_sandbox_run.rs`) is the only automated test
@@ -140,10 +140,13 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 
 ### Cutting a release tag
 
-- The cadence is one tag per plan group, cut when the merge that completes
-  the group lands and the release is installed. ctl had
-  `forgectl release-tag` for a week and no tags, because nothing said when;
-  this is when.
+- **A completed plan group needs no release tag** (owner decision, 15
+  December 2026, in `docs/engineering-strategy.md`). Do not cut one because
+  a group completed, and do not act on `RELEASE DUE`. The rest of this
+  section describes the optional mechanism, for a group tag someone asks
+  for by name.
+- History: the cadence was one tag per plan group, cut when the merge that
+  completed the group landed. That rule is withdrawn.
 - The tag is `<group>/v<version>`. The version is the date the tag is cut,
   `YYYY.MM.DD`; a second tag of the same group on one day appends `.1`,
   then `.2`. Nothing semantic: a plan group is a unit of delivered work, and
@@ -169,7 +172,8 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 - The loop tells you when: `merge-feature` prints a `release:` line for each
   group the merge completed that has no `<group>/v*` tag on trunk, and
   `show-plan` lists every such group under `RELEASE DUE`, each with the
-  command. Neither cuts the tag.
+  command. Neither cuts the tag. Both are listings only: no tag is due
+  (owner decision, 15 December 2026).
 - **On this node** flowd withholds the push credential from its `legacy_uid`
   listener (see `ctl-flowd-legacy-uid-no-push` in the plan), so
   `release-tag` here fails before pushing. The documented fallback is the
