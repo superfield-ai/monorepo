@@ -1034,3 +1034,35 @@ fn the_shipped_serve_registers_and_unregisters_on_its_live_registry() {
         std::panic::resume_unwind(e);
     }
 }
+
+// Feature `fastenv-register-volume-journal-no-name-collision`.
+//
+// Two registrations back to back, 200 times on a fresh state directory, never fail on a file name.
+#[test]
+fn two_registrations_back_to_back_never_collide_on_a_file_name_in_200_loops() {
+    let r = rig("b2b");
+    for i in 0..200u64 {
+        let a = format!("out-a-{i}");
+        let b = format!("out-b-{i}");
+        let scope = format!("{DEPLOYMENT}/{}", op(i));
+        r.register(WORKER, &a, &scope, false, 1 << 20, 100)
+            .unwrap_or_else(|e| panic!("loop {i}: first registration: {e:?}"));
+        r.register(WORKER, &b, &scope, false, 1 << 20, 100)
+            .unwrap_or_else(|e| panic!("loop {i}: second registration: {e:?}"));
+    }
+}
+
+// A data directory that no registry record names, left by an earlier run, must not refuse a
+// registration with `persistence-failed: File exists`. The registration adopts the empty directory.
+#[test]
+fn a_leftover_empty_data_directory_does_not_refuse_the_registration() {
+    let r = rig("stale");
+    let id = "out-stale";
+    std::fs::create_dir_all(r.vol_dir.join("data").join(id)).unwrap();
+    let scope = format!("{DEPLOYMENT}/{}", op(1));
+    let reg = r
+        .register(WORKER, id, &scope, false, 1 << 20, 100)
+        .unwrap_or_else(|e| panic!("registration refused: {e:?}"));
+    assert!(reg.created);
+    assert!(reg.data_dir.is_dir());
+}
