@@ -1394,7 +1394,7 @@ impl DockerBackend {
                     _ => HealthState::Starting,
                 }
             }
-            ReadinessProbe::Tcp { port } => {
+            ReadinessProbe::Tcp { port, .. } => {
                 let host_port = spec
                     .network
                     .ingress
@@ -1420,7 +1420,7 @@ impl DockerBackend {
                     HealthState::Starting
                 }
             }
-            ReadinessProbe::Http { port, path } => {
+            ReadinessProbe::Http { port, path, .. } => {
                 let host_port = spec
                     .network
                     .ingress

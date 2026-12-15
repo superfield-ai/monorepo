@@ -441,13 +441,21 @@ fn caps_with_unscoped_health() -> Capabilities {
 #[test]
 fn a_tcp_probe_is_admitted_against_a_health_endpoint_with_no_path_scope() {
     let c = caps_with_unscoped_health();
-    let tcp = exposure_env(&|s| s.readiness = Some(ReadinessProbe::Tcp { port: 5432 }));
+    let tcp = exposure_env(&|s| {
+        s.readiness = Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port: 5432,
+        })
+    });
     assert_eq!(c.admit(&tcp), Ok(()));
     // The port is still the admission: a TCP probe on an undeclared port is
     // refused whatever the endpoint scopes.
     let r = c
         .admit(&exposure_env(&|s| {
-            s.readiness = Some(ReadinessProbe::Tcp { port: 5433 })
+            s.readiness = Some(ReadinessProbe::Tcp {
+                deadline_secs: None,
+                port: 5433,
+            })
         }))
         .unwrap_err();
     assert_eq!(
@@ -464,6 +472,7 @@ fn an_http_probe_still_needs_its_path_scoped() {
         let r = caps_with_unscoped_health()
             .admit(&exposure_env(&|s| {
                 s.readiness = Some(ReadinessProbe::Http {
+                    deadline_secs: None,
                     port: 5432,
                     path: path.into(),
                 })
@@ -478,6 +487,7 @@ fn an_http_probe_still_needs_its_path_scoped() {
     let r = caps()
         .admit(&exposure_env(&|s| {
             s.readiness = Some(ReadinessProbe::Http {
+                deadline_secs: None,
                 port: 8080,
                 path: "/metrics".into(),
             })
@@ -502,13 +512,19 @@ fn ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares() 
     let ok = exposure_env(&|s| {
         s.network.ingress = vec!["web".into()];
         s.readiness = Some(ReadinessProbe::Http {
+            deadline_secs: None,
             port: 8080,
             path: "/healthz".into(),
         });
     });
     assert_eq!(relay.admit(&ok), Ok(()));
     // A TCP probe on the declared port takes the endpoint's first scoped path.
-    let tcp = exposure_env(&|s| s.readiness = Some(ReadinessProbe::Tcp { port: 8080 }));
+    let tcp = exposure_env(&|s| {
+        s.readiness = Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port: 8080,
+        })
+    });
     assert_eq!(relay.admit(&tcp), Ok(()));
 
     // Relay: an undeclared ingress name is refused by name, not by position.
@@ -525,7 +541,10 @@ fn ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares() 
     // one does not scope, are each refused.
     let r = relay
         .admit(&exposure_env(&|s| {
-            s.readiness = Some(ReadinessProbe::Tcp { port: 9999 })
+            s.readiness = Some(ReadinessProbe::Tcp {
+                deadline_secs: None,
+                port: 9999,
+            })
         }))
         .unwrap_err();
     assert_eq!(
@@ -535,6 +554,7 @@ fn ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares() 
     let r = relay
         .admit(&exposure_env(&|s| {
             s.readiness = Some(ReadinessProbe::Http {
+                deadline_secs: None,
                 port: 8080,
                 path: "/metrics".into(),
             })
@@ -571,7 +591,10 @@ fn ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares() 
     );
     let r = none
         .admit(&exposure_env(&|s| {
-            s.readiness = Some(ReadinessProbe::Tcp { port: 8080 })
+            s.readiness = Some(ReadinessProbe::Tcp {
+                deadline_secs: None,
+                port: 8080,
+            })
         }))
         .unwrap_err();
     assert_eq!(

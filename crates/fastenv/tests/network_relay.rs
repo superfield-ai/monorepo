@@ -991,6 +991,7 @@ fn spec(
         volumes: vec![],
         files: vec![],
         readiness: readiness.or(Some(ReadinessProbe::Http {
+            deadline_secs: None,
             port: t.job_serve,
             path: "/healthz".into(),
         })),
@@ -1540,7 +1541,10 @@ fn the_daemon_runs_a_tcp_probe_as_a_connect_on_an_endpoint_with_no_path() {
         &t,
         &[],
         &[],
-        Some(ReadinessProbe::Tcp { port: t.job_serve }),
+        Some(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port: t.job_serve,
+        }),
     );
     let created = c
         .submit(&envelope(
@@ -2902,6 +2906,7 @@ fn same_port_spec(
         ingress: ingress.iter().map(|s| s.to_string()).collect(),
     };
     base.readiness = Some(ReadinessProbe::Http {
+        deadline_secs: None,
         port: health,
         path: "/healthz".into(),
     });
@@ -4030,6 +4035,7 @@ fn grant_host_a_long_running_service_takes_a_thousand_connections() {
         THOUSAND_PORT,
     );
     service.readiness = Some(ReadinessProbe::Tcp {
+        deadline_secs: None,
         port: THOUSAND_PORT,
     });
     service.env = [

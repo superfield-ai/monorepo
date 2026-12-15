@@ -89,7 +89,10 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
     denials.push(("an undeclared ingress endpoint", s3, "network.ingress"));
     if ctx.caps.health_endpoints.is_empty() {
         let mut s4 = bounded(ctx, spec(ctx, "/bin/net"));
-        s4.readiness = Some(ReadinessProbe::Tcp { port: 18080 });
+        s4.readiness = Some(ReadinessProbe::Tcp {
+            port: 18080,
+            deadline_secs: None,
+        });
         denials.push((
             "a readiness probe on no declared health endpoint",
             s4,

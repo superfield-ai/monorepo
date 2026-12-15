@@ -60,11 +60,15 @@ fn spec_of(name: &str) -> ServiceSpec {
     assert!(!b.is_empty(), "service {name} not found in the fixture");
     let probe = if scalar(&b, "command").is_some() {
         ReadinessProbe::Http {
+            deadline_secs: None,
             port: 8080,
             path: "/health".into(),
         }
     } else {
-        ReadinessProbe::Tcp { port: 7000 }
+        ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port: 7000,
+        }
     };
     ServiceSpec {
         image: ImageRef {

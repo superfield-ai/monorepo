@@ -263,10 +263,27 @@ pub struct FileMount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadinessProbe {
-    Tcp { port: u16 },
-    Http { port: u16, path: String },
-    Exec { command: Vec<String> },
+    /// `deadline_secs` is the per-service readiness wait. Unset keeps the
+    /// daemon default. It is left out of the serialised spec when unset, so
+    /// a spec without it keeps its digest.
+    Tcp {
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_secs: Option<u64>,
+    },
+    Http {
+        port: u16,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_secs: Option<u64>,
+    },
+    Exec {
+        command: Vec<String>,
+    },
 }
+
+/// The largest per-service readiness deadline a provider admits, in seconds.
+pub const MAX_READINESS_DEADLINE_SECS: u64 = 600;
 
 /// The immutable spec `create` and `replace` carry. `tier`, `profile` and
 /// `credentials.mode` are checked against `Capabilities`, not parsed here, so
@@ -325,7 +342,7 @@ impl ServiceSpec {
     /// The job port the readiness probe connects to. An exec probe has none.
     pub(crate) fn readiness_port(&self) -> Option<u16> {
         match self.readiness.as_ref()? {
-            ReadinessProbe::Tcp { port } | ReadinessProbe::Http { port, .. } => Some(*port),
+            ReadinessProbe::Tcp { port, .. } | ReadinessProbe::Http { port, .. } => Some(*port),
             ReadinessProbe::Exec { .. } => None,
         }
     }
@@ -1146,9 +1163,29 @@ impl Capabilities {
                     "an exec readiness probe runs a command inside the job and has no server here",
                     Some("readiness:exec"),
                 )),
-                ReadinessProbe::Tcp { port } => (*port, None),
-                ReadinessProbe::Http { port, path } => (*port, Some(path.as_str())),
+                ReadinessProbe::Tcp { port, .. } => (*port, None),
+                ReadinessProbe::Http { port, path, .. } => (*port, Some(path.as_str())),
             };
+        if let ReadinessProbe::Tcp {
+            deadline_secs: Some(d),
+            ..
+        }
+        | ReadinessProbe::Http {
+            deadline_secs: Some(d),
+            ..
+        } = probe
+        {
+            if *d > MAX_READINESS_DEADLINE_SECS {
+                return Err(Refusal::new(
+                    "readiness.deadline_secs",
+                    &format!(
+                        "a readiness deadline of {d} s is beyond the maximum of \
+                         {MAX_READINESS_DEADLINE_SECS} s"
+                    ),
+                    Some("readiness:deadline"),
+                ));
+            }
+        }
         let Some(h) = self.health_endpoints.iter().find(|h| h.port == port) else {
             return Err(Refusal::new(
                 "readiness",

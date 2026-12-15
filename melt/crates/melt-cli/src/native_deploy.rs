@@ -630,12 +630,28 @@ fn map_as(
             "the native provider runs an explicit command; the image default is not read",
         );
     }
+    if let Some(h) = w.health.as_ref() {
+        if h.deadline_secs > fastenv::backend::MAX_READINESS_DEADLINE_SECS {
+            refuse(
+                "health.deadline_secs",
+                &format!(
+                    "{} s is beyond the native provider's maximum of {} s",
+                    h.deadline_secs,
+                    fastenv::backend::MAX_READINESS_DEADLINE_SECS
+                ),
+            );
+        }
+    }
     let readiness = match w.health.as_ref().map(|h| &h.probe) {
         None => None,
-        Some(Probe::Tcp { port }) => Some(ReadinessProbe::Tcp { port: *port }),
+        Some(Probe::Tcp { port }) => Some(ReadinessProbe::Tcp {
+            port: *port,
+            deadline_secs: w.health.as_ref().map(|h| h.deadline_secs),
+        }),
         Some(Probe::Http { port, path }) => Some(ReadinessProbe::Http {
             port: *port,
             path: path.clone(),
+            deadline_secs: w.health.as_ref().map(|h| h.deadline_secs),
         }),
         Some(_) => {
             refuse(
@@ -3500,6 +3516,55 @@ mod tests {
     }
 
     #[test]
+    fn a_health_deadline_reaches_the_readiness_probe_and_a_huge_one_is_refused_by_name() {
+        let with = |d: u64| {
+            text(
+                NATIVE_TOP,
+                "    profile: native-service\n    egress: [queue-api]\n",
+            )
+            .replacen(
+                "port: 8080}",
+                &format!("port: 8080, deadline_secs: {d}}}"),
+                1,
+            )
+        };
+        let d = desired(&Spec::parse(&with(60)).unwrap()).unwrap();
+        assert_eq!(
+            d.services[0].spec.readiness,
+            Some(ReadinessProbe::Tcp {
+                deadline_secs: Some(60),
+                port: 8080
+            })
+        );
+        let r = desired(&Spec::parse(&with(100_000)).unwrap()).unwrap_err();
+        assert!(
+            r.iter().any(|m| m.contains("health.deadline_secs")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn the_wire_spec_json_carries_the_deadline_and_a_probe_with_none_keeps_its_bytes() {
+        let json = |p: ReadinessProbe| serde_json::to_string(&p).unwrap();
+        let with = json(ReadinessProbe::Tcp {
+            deadline_secs: Some(60),
+            port: 8080,
+        });
+        assert!(with.contains("\"deadline_secs\":60"), "{with}");
+        let none = json(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port: 8080,
+        });
+        assert_eq!(none, r#"{"kind":"tcp","port":8080}"#);
+        let http = json(ReadinessProbe::Http {
+            deadline_secs: None,
+            port: 1,
+            path: "/h".into(),
+        });
+        assert_eq!(http, r#"{"kind":"http","port":1,"path":"/h"}"#);
+    }
+
+    #[test]
     fn a_native_spec_maps_and_every_unmappable_field_is_named_at_once() {
         let ok = Spec::parse(&text(
             NATIVE_TOP,
@@ -3512,7 +3577,13 @@ mod tests {
         assert_eq!(s.profile, "native-service");
         assert_eq!(s.credentials.mode, "none");
         assert_eq!(s.network.egress, vec!["queue-api"]);
-        assert_eq!(s.readiness, Some(ReadinessProbe::Tcp { port: 8080 }));
+        assert_eq!(
+            s.readiness,
+            Some(ReadinessProbe::Tcp {
+                deadline_secs: Some(30),
+                port: 8080
+            })
+        );
         assert_eq!(s.image.repository, "registry.example/web");
 
         let bad = Spec::parse(&text(
@@ -3659,7 +3730,13 @@ mod tests {
         assert_eq!(pg.volumes.len(), 1);
         assert_eq!(pg.volumes[0].name, "pgdata");
         assert!(!pg.volumes[0].read_only);
-        assert_eq!(pg.readiness, Some(ReadinessProbe::Tcp { port: 6543 }));
+        assert_eq!(
+            pg.readiness,
+            Some(ReadinessProbe::Tcp {
+                deadline_secs: Some(30),
+                port: 6543
+            })
+        );
         assert_eq!(pg.limits.memory_bytes, Some(512 * MIB));
         // Secrets are files under the secrets directory, mode 0400, with the host file's bytes.
         let api = &d.services[1].spec;
@@ -3687,6 +3764,7 @@ mod tests {
         assert_eq!(
             api.readiness,
             Some(ReadinessProbe::Http {
+                deadline_secs: Some(30),
                 port: 8080,
                 path: "/healthz".into()
             })

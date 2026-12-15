@@ -73,7 +73,10 @@ pub(super) fn through_the_relay(ctx: &Ctx) -> R {
         free += 1;
     }
     let mut d = spec(ctx, "/bin/ready");
-    d.readiness = Some(ReadinessProbe::Tcp { port: free });
+    d.readiness = Some(ReadinessProbe::Tcp {
+        port: free,
+        deadline_secs: None,
+    });
     denials.push((
         "a readiness probe on no declared health endpoint",
         d,
@@ -84,6 +87,7 @@ pub(super) fn through_the_relay(ctx: &Ctx) -> R {
         d.readiness = Some(ReadinessProbe::Http {
             port: h.port,
             path: format!("/not-scoped-{}", &uuid()[..8]),
+            deadline_secs: None,
         });
         denials.push(("an http probe of an unscoped path", d, "readiness"));
     }
@@ -151,6 +155,7 @@ pub(super) fn through_the_relay(ctx: &Ctx) -> R {
     sp.readiness = Some(ReadinessProbe::Http {
         port,
         path: path.clone(),
+        deadline_secs: None,
     });
     let (run, activated) = activate(ctx, "ready-http", sp)?;
     let judged = (|| -> R {
@@ -180,7 +185,10 @@ pub(super) fn through_the_relay(ctx: &Ctx) -> R {
     let token = format!("ready-{}", &uuid()[..12]);
     let mut sp = spec(ctx, "/bin/ready-tcp");
     sp.command = ic.server_argv(&token);
-    sp.readiness = Some(ReadinessProbe::Tcp { port });
+    sp.readiness = Some(ReadinessProbe::Tcp {
+        port,
+        deadline_secs: None,
+    });
     let (run, activated) = activate(ctx, "ready-tcp", sp)?;
     let judged = (|| -> R {
         ready(ctx, &activated, &health.name, "")?;

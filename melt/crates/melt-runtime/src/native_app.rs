@@ -151,10 +151,14 @@ fn wire_spec(spec: &AppSpec) -> ServiceSpec {
             .collect(),
         files: Vec::new(),
         readiness: spec.readiness.as_ref().map(|p| match p {
-            AppProbe::Tcp { port } => ReadinessProbe::Tcp { port: *port },
+            AppProbe::Tcp { port } => ReadinessProbe::Tcp {
+                port: *port,
+                deadline_secs: None,
+            },
             AppProbe::Http { port, path } => ReadinessProbe::Http {
                 port: *port,
                 path: path.clone(),
+                deadline_secs: None,
             },
         }),
         incarnation_env: None,
