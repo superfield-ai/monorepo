@@ -1,6 +1,7 @@
 //! flowd's trigger scheduler (`ci-scheduled-and-tag-triggered-runs`): it
 //! starts a project's `schedule:` profiles on the clock and its `on_tag:`
-//! profiles when flowd itself pushes a matching release tag. The operator
+//! profiles when a matching release tag is queued (`queue_tag`, which has no
+//! caller since `release-tag` left: `forgectl-groups-are-not-releases`). The operator
 //! ruled on 2026-10-19 that flowd owns CI scheduling, so the clock lives
 //! here, not in workctl and not in an OS timer.
 //!
@@ -228,8 +229,10 @@ pub fn watch(log_root: &Path, entry: WatchedProject) -> Result<(), String> {
     write_json(&log_root.join(PROJECTS_FILE), &all)
 }
 
-/// Queue the `on_tag` profiles of `project` for `tag` at `commit`. Called
-/// by `release-tag` once flowd has pushed the tag; the next tick runs them.
+/// Queue the `on_tag` profiles of `project` for `tag` at `commit`; the next
+/// tick runs them. `release-tag` was the one caller, and it is gone
+/// (`forgectl-groups-are-not-releases`): flowd pushes no tag now, so no
+/// `on_tag` profile is queued until a new tag source calls this.
 pub fn queue_tag(log_root: &Path, project: &str, repo: &str, uid: u32, tag: &str, commit: &str) {
     let _files = files_lock();
     let mut state = load_state(log_root);

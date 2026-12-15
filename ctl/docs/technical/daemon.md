@@ -1275,7 +1275,7 @@ constraint that recovery needs root and revokes the old tree.
   for it are removed — grants live in `~/.config/flowd/config.yaml` only, and
   `~/.config/forgectl/config.yaml` no longer has a place to put one (a
   leftover entry is a load-time error naming the new location).
-- The gate family keeps `merge-feature`, `release-tag` and `pr merge` (`set-ci`, `adopt-merged`, `set-default-branch` and `import` left it on 14 November 2026, because flowd only answered `done`; `adopt-merged` was removed on 12 December 2026's owner decision). It is advisory on a developer host: the caller picks the socket. The check for that family becomes:
+- The gate family keeps `merge-feature`, `force-close` and `pr merge` (`release-tag` was removed on 15 December 2026, `forgectl-groups-are-not-releases`; `set-ci`, `adopt-merged`, `set-default-branch` and `import` left it on 14 November 2026, because flowd only answered `done`; `adopt-merged` was removed on 12 December 2026's owner decision). It is advisory on a developer host: the caller picks the socket. The check for that family becomes:
   connect, send `gate`, act on the answer. The capability variable stopped
   recognising `gate` as a token (exit 2, naming the change) so that no
   script kept "working" by accident. Since 4 November 2026 nothing parses

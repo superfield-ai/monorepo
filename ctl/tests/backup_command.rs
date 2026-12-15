@@ -109,15 +109,25 @@ fn a_backup_that_reaches_origin_exits_zero() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A push that never happened exits non-zero, so a script can branch on it
-/// instead of grepping stdout for a phrase. This is the case the plugin prompt
-/// could only handle by asking an agent to read git's output and judge.
-/// `release-tag-cadence`: trunk's `<group>/v*` tags travel with trunk, each
-/// by its own refspec; other tags stay local.
-#[test]
-fn a_backup_pushes_trunks_release_tags_with_it() {
-    let root = scratch("release-tags");
-    let repo = repo_with_commit(&root);
+/// The tags on `origin`, read from the bare repository's refs: what landed
+/// is what it holds.
+fn remote_tags(origin: &Path) -> String {
+    let out = Command::new("git")
+        .args(["-C", origin.to_str().unwrap(), "for-each-ref", "refs/tags"])
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A repo with a bare `origin` and, on trunk, a plan-group style tag
+/// (`web/v2026.10.09`), the two product tags this monorepo cuts (`v1.0.0`,
+/// `melt/v0.3.0`) and a plain tag. `v9.9.9` sits on a side branch only.
+fn repo_with_tags(root: &Path) -> (PathBuf, PathBuf) {
+    let repo = repo_with_commit(root);
     let origin = root.join("origin.git");
     sh(&repo, &format!("git init -q --bare {}", origin.display()));
     sh(
@@ -126,8 +136,55 @@ fn a_backup_pushes_trunks_release_tags_with_it() {
     );
     sh(
         &repo,
-        "git tag web/v2026.10.09 && git tag api/v1.2.0 && git tag scratch-note",
+        "git tag web/v2026.10.09 && git tag v1.0.0 && git tag melt/v0.3.0 && git tag scratch-note",
     );
+    sh(
+        &repo,
+        "git checkout -qb side && git commit -q --allow-empty -m side && git tag v9.9.9 \
+         && git checkout -q main",
+    );
+    (repo, origin)
+}
+
+/// `forgectl-groups-are-not-releases`: a plan group names no tag, so with no
+/// `release_tag_patterns` in `.forgectl.yaml` a backup pushes trunk and no
+/// tag at all, not even a `<group>/v*` one.
+#[test]
+fn a_backup_with_no_release_tag_patterns_pushes_no_tags() {
+    let root = scratch("no-patterns");
+    let (repo, origin) = repo_with_tags(&root);
+
+    let out = backup_in(&repo, &root.join("proj.plan"), &[]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pushed origin/main"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("release tag"), "stdout:\n{stdout}");
+    let listed = remote_tags(&origin);
+    assert!(
+        !listed.contains("refs/tags/"),
+        "no pattern set means no tag is pushed: {listed}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// With patterns set, only the tags they match that trunk reaches are
+/// pushed, each by its own refspec. A `<group>/v*` tag no pattern names
+/// stays local, and so does a matching tag that is not on trunk.
+#[test]
+fn a_backup_pushes_only_the_trunk_tags_its_patterns_name() {
+    let root = scratch("patterns");
+    let (repo, origin) = repo_with_tags(&root);
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "release_tag_patterns: ['v*', 'melt/v*']\n",
+    )
+    .unwrap();
 
     let out = backup_in(&repo, &root.join("proj.plan"), &[]);
     assert_eq!(
@@ -141,27 +198,50 @@ fn a_backup_pushes_trunks_release_tags_with_it() {
         stdout.contains("2 release tag(s) pushed"),
         "stdout:\n{stdout}"
     );
-
-    // Read the bare repository's refs directly: what landed is what it holds.
-    let remote_tags = Command::new("git")
-        .args(["-C", origin.to_str().unwrap(), "for-each-ref", "refs/tags"])
-        .output()
-        .unwrap();
-    let listed = format!(
-        "{}{}",
-        String::from_utf8_lossy(&remote_tags.stdout),
-        String::from_utf8_lossy(&remote_tags.stderr)
-    );
-    assert!(listed.contains("refs/tags/web/v2026.10.09"), "{listed}");
-    assert!(listed.contains("refs/tags/api/v1.2.0"), "{listed}");
+    let listed = remote_tags(&origin);
+    assert!(listed.contains("refs/tags/v1.0.0"), "{listed}");
+    assert!(listed.contains("refs/tags/melt/v0.3.0"), "{listed}");
     assert!(
-        !listed.contains("scratch-note"),
-        "a plain tag is not a release: {listed}"
+        !listed.contains("web/v2026.10.09"),
+        "a group tag no pattern names stays local: {listed}"
+    );
+    assert!(!listed.contains("scratch-note"), "{listed}");
+    assert!(
+        !listed.contains("v9.9.9"),
+        "a tag trunk does not reach stays local: {listed}"
     );
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `forgectl-groups-are-not-releases`: no command derives a tag from a plan
+/// group, so `release-tag` is no longer a command at all.
+#[test]
+fn release_tag_is_an_unknown_command() {
+    let root = scratch("release-tag-gone");
+    let repo = repo_with_commit(&root);
+    let out = crate::support::forgectl()
+        .arg("--db")
+        .arg(root.join("proj.plan"))
+        .args(["release-tag", "web", "1.0.0"])
+        .current_dir(&repo)
+        .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
+        .output()
+        .expect("the forgectl binary must be runnable");
+    assert_ne!(code(&out), 0);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unrecognized subcommand 'release-tag'"),
+        "stderr:\n{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A push that never happened exits non-zero, so a script can branch on it
+/// instead of grepping stdout for a phrase. This is the case the plugin prompt
+/// could only handle by asking an agent to read git's output and judge.
 #[test]
 fn a_backup_with_no_origin_exits_non_zero_and_says_why() {
     let root = scratch("no-origin");

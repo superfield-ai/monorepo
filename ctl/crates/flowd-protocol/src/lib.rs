@@ -1482,13 +1482,6 @@ pub enum GateAction {
     Import {
         data: serde_json::Value,
     },
-    /// `product-release-tags-sender`: push the release tag for `feature_id`
-    /// (the group). `args` carries `project`, `repo`, `group`, `version`,
-    /// `head_sha`, `workflow_hash` and `trunk`.
-    ReleaseTag {
-        feature_id: String,
-        args: serde_json::Value,
-    },
     /// `forgectl-force-close-unattested`: close `feature_id` without a gated
     /// merge. Policy plus audit only; `args` carries `project`, `kind`,
     /// `caller`, `reason` and `commit`. The caller performs the local write.
@@ -1524,9 +1517,9 @@ impl GateAction {
     /// project binding and never uses it in place of that binding.
     pub fn named_project(&self) -> Option<&str> {
         match self {
-            GateAction::MergeFeature { args, .. }
-            | GateAction::ReleaseTag { args, .. }
-            | GateAction::ForceClose { args, .. } => args.get("project").and_then(|v| v.as_str()),
+            GateAction::MergeFeature { args, .. } | GateAction::ForceClose { args, .. } => {
+                args.get("project").and_then(|v| v.as_str())
+            }
             GateAction::SetCi { .. }
             | GateAction::SetDefaultBranch { .. }
             | GateAction::Import { .. } => None,

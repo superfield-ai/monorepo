@@ -959,10 +959,6 @@ pub enum GateActionType {
     MergeFeature = 3,
     SetDefaultBranch = 4,
     Import = 5,
-    /// product-release-tags-sender: carries feature_id (the group) and data_json.
-    /// A peer that predates it maps an unknown value to a harmless no-op, so a
-    /// client must check the answer is a tag receipt before trusting it.
-    ReleaseTag = 6,
     /// forgectl-force-close-unattested: policy plus audit only; carries
     /// feature_id and data_json (kind, caller, reason, commit). The caller
     /// performs the local write.
@@ -980,7 +976,6 @@ impl GateActionType {
             Self::MergeFeature => "MERGE_FEATURE",
             Self::SetDefaultBranch => "SET_DEFAULT_BRANCH",
             Self::Import => "IMPORT",
-            Self::ReleaseTag => "RELEASE_TAG",
             Self::ForceClose => "FORCE_CLOSE",
         }
     }
@@ -992,7 +987,6 @@ impl GateActionType {
             "MERGE_FEATURE" => Some(Self::MergeFeature),
             "SET_DEFAULT_BRANCH" => Some(Self::SetDefaultBranch),
             "IMPORT" => Some(Self::Import),
-            "RELEASE_TAG" => Some(Self::ReleaseTag),
             "FORCE_CLOSE" => Some(Self::ForceClose),
             _ => None,
         }

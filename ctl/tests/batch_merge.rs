@@ -878,7 +878,7 @@ fn a_flowd_that_denies_the_caller_refuses_the_landing_and_an_allowing_one_audits
     assert!(b.compose("n", &["a", "b", "c"]).status.success());
     b.record_pass("n");
     let trunk = b.rev("main");
-    let (deny, _) = start_scratch_flowd_granting(&["release-tag"], None);
+    let (deny, _) = start_scratch_flowd_granting(&["force-close"], None);
     let o = b
         .cmd(&["merge-feature", "n", "--batch", "--no-push"])
         .env("XDG_CONFIG_HOME", xdg_config_home_for(&deny))

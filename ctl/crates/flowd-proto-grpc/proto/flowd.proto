@@ -247,10 +247,12 @@ enum GateActionType {
   MERGE_FEATURE = 3;
   SET_DEFAULT_BRANCH = 4;
   IMPORT = 5;
-  // product-release-tags-sender: carries feature_id (the group) and data_json.
-  // A peer that predates it maps an unknown value to a harmless no-op, so a
-  // client must check the answer is a tag receipt before trusting it.
-  RELEASE_TAG = 6;
+  // Value 6 was RELEASE_TAG. A plan group names no tag
+  // (forgectl-groups-are-not-releases, 15 December 2026); the number stays
+  // reserved so it is never reused, and a peer that sends it is refused as an
+  // unknown action.
+  reserved 6;
+  reserved "RELEASE_TAG";
   // Value 7 was ADOPT_MERGED. adopt-merged is removed
   // (forgectl-adopt-merged-removed, 12 December 2026); the number stays
   // reserved so it is never reused, and a peer that sends it is refused as an

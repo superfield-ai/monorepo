@@ -1,67 +1,5 @@
 use crate::*;
 
-/// `release-tag <group> <version>`: ask flowd to push `<group>/v<version>` at
-/// one exact commit. Everything that decides whether the tag may exist (a
-/// green run recorded for this group, sha and hash, the commit being on trunk,
-/// the tag never moving) is flowd's; this sends the request and prints the tag
-/// and signed receipt it returns. Nothing is tagged locally.
-fn release_tag(db: &mut Database, group: &str, version: &str, sha: Option<&str>) -> CommandOutcome {
-    let head_sha = match sha {
-        Some(s) => s.to_string(),
-        None => match forge_git::git_head_sha("HEAD") {
-            Some(s) => s,
-            None => {
-                eprintln!("release-tag: cannot resolve HEAD; pass --sha <commit>");
-                return CommandOutcome::failed();
-            }
-        },
-    };
-    let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let output = match send_gate(
-        db.config(),
-        "release-tag",
-        group,
-        serde_json::json!({
-            "project": gate_project_name(db.config()),
-            "repo": repo.display().to_string(),
-            "group": group,
-            "version": version,
-            "head_sha": head_sha,
-            "workflow_hash": db.config().ci_cost_workflow_hash(),
-            "trunk": db.effective_default_branch(),
-        }),
-    ) {
-        Ok(out) => out,
-        Err(failure) => {
-            eprintln!("{}", failure.message());
-            return CommandOutcome::with_code(failure.exit_code());
-        }
-    };
-    // A flowd that predates release-tag answers an unknown gate command with a
-    // bare "permitted" line and tags nothing. Only a tag receipt is a tag.
-    let parsed: Option<serde_json::Value> = serde_json::from_str(&output).ok();
-    let (Some(tag), Some(receipt)) = (
-        parsed
-            .as_ref()
-            .and_then(|v| v.get("tag"))
-            .and_then(|v| v.as_str()),
-        parsed.as_ref().and_then(|v| v.get("receipt")),
-    ) else {
-        eprintln!(
-            "release-tag: flowd answered without a tag receipt ({output:?}); it may predate \
-             release-tag support, and nothing was confirmed tagged"
-        );
-        return CommandOutcome::with_code(forge_core::exit::EXIT_FAILED);
-    };
-    println!("tag: {tag}");
-    println!("commit: {head_sha}");
-    println!(
-        "receipt: {}",
-        serde_json::to_string(receipt).unwrap_or_default()
-    );
-    CommandOutcome::ok()
-}
-
 /// `ci-cache-auto-reclaim`: the merge removes the feature's worktree, and with
 /// it the only checkout its CI cache partition serves. Reclaim that partition
 /// now, and any other whose checkout is gone, instead of leaving them for an
@@ -380,11 +318,6 @@ pub(super) fn execute(
         // has. This is a deliberate reading of an underspecified corner, not
         // daemon.md's own text — flagged in this feature's report for the
         // coordinator to confirm.
-        Commands::ReleaseTag {
-            group,
-            tag_version,
-            sha,
-        } => release_tag(db, &group, &tag_version, sha.as_deref()),
         Commands::MergeFeature {
             id,
             no_push,

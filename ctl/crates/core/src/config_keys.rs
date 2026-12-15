@@ -20,6 +20,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     "format_version",
     "peers",
     "plan_path",
+    "release_tag_patterns",
     "sandbox",
     "sparse",
     "trunk",

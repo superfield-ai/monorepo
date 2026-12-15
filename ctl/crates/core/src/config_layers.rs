@@ -272,6 +272,11 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
         };
     }
     set_list(&mut config.peers, &project.peers, Layer::Project);
+    set_list(
+        &mut config.release_tag_patterns,
+        &project.release_tag_patterns,
+        Layer::Project,
+    );
     set_str(&mut config.arbiter, &project.arbiter, Layer::Project);
     set_str(
         &mut config.sandbox_image,
@@ -363,7 +368,7 @@ pub(crate) fn apply_env(config: &mut Config, env: &Env) -> Result<(), String> {
         };
     }
     // The caller can redirect the gate socket here (CTL-N-5). Plan-only commands no longer ask flowd, so only
-    // `merge-feature` and `release-tag` are affected, and the gate is advisory on a developer host.
+    // `merge-feature` and `force-close` are affected, and the gate is advisory on a developer host.
     if let Some(value) = env.get(ENV_FLOWD_SOCKET) {
         config.flowd_socket = Resolved {
             value: PathBuf::from(value),

@@ -124,9 +124,9 @@ pub struct RunStepArgs<'a> {
     /// The config file `workflow_hash` came from, for the same ledger line;
     /// empty when unknown.
     pub workflow_source: &'a str,
-    /// The plan group this run was for, recorded in the run ledger so a
-    /// group's release tag can require its own group's green line
-    /// (`product-release-tags-sender`); empty when unknown.
+    /// The plan group this run was for, recorded in the run ledger as a
+    /// record only: a plan group names no tag
+    /// (`forgectl-groups-are-not-releases`). Empty when unknown.
     pub group: &'a str,
     /// `docker-api-job-carries-trace-context`: the W3C `traceparent` this run
     /// should join, verbatim and unvalidated — `None` for an untraced run.

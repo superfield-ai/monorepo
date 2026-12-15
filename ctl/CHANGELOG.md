@@ -2,6 +2,20 @@
 
 The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
+## Unreleased
+
+- Plan groups organize work only (`forgectl-groups-are-not-releases`, owner
+  concern of 15 December 2026). `forgectl release-tag` is removed: clap
+  answers `unrecognized subcommand 'release-tag'`. flowd refuses a `release-tag`
+  gate request as an unknown command, and the wire value `RELEASE_TAG = 6`
+  stays reserved in `flowd.proto`. Each repo names and cuts its own releases.
+- `forgectl backup` pushes no tags by default. It pushes the tags reachable
+  from trunk that match the new `release_tag_patterns` list in
+  `.forgectl.yaml`, such as `['v*', 'melt/v*']`. A `<group>/v*` tag is not
+  pushed unless a pattern names it. An older forgectl refuses a
+  `.forgectl.yaml` that sets the key, so install this release before a repo
+  sets it.
+
 ## 0.25.0
 
 - `sync-branch` records a batch landing as merged. The merge marker now accepts

@@ -56,7 +56,7 @@ pub fn warn_if_stale_caps() {
 macro_rules! gate_family {
     (gate: [$($gate:ident),* $(,)?], ungated: [$($other:ident),* $(,)?] $(,)?) => {
         /// Whether flowd's policy decides `command` (`merge-feature`,
-        /// `release-tag`, `force-close`, and `pr merge`).
+        /// `force-close`, and `pr merge`).
         #[allow(clippy::unneeded_struct_pattern)]
         pub fn is_gate_command(command: &Commands) -> bool {
             match command {
@@ -83,17 +83,17 @@ macro_rules! gate_family {
 
 gate_family! {
     // The gate family is the commands whose effect flowd performs itself:
-    // `merge-feature` (flowd pushes trunk) and `release-tag` (flowd cuts the
-    // tag), plus `force-close`, which closes a feature with no gated merge:
+    // `merge-feature` (flowd pushes trunk), plus `force-close`, which closes a feature with no gated merge:
     // flowd's policy decides who may, and its audit log names the caller, the
     // kind and the reason (`forgectl-force-close-unattested`). `set-ci`, `set-default-branch` and `import` write
     // the plan or the config in this process and flowd only ever answered
     // `done`, so they left the family (`forgectl-gate-authority-not-caller-chosen`).
+    // `release-tag` left with the command itself: a plan group names no tag
+    // (`forgectl-groups-are-not-releases`).
     // Even for the two that remain the gate is advisory on a developer host:
     // the caller picks the daemon through `FLOWD_SOCKET`, `XDG_CONFIG_HOME` or `HOME`.
     gate: [
         MergeFeature,
-        ReleaseTag,
         ForceClose,
     ],
     ungated: [
@@ -434,8 +434,8 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
 pub struct BackupReport {
     branch: String,
     outcome: forge_git::PushOutcome,
-    /// `release-tag-cadence`: how many `<group>/v*` tags went with trunk,
-    /// or why they did not.
+    /// How many tags matching `release_tag_patterns` went with trunk, or why
+    /// they did not.
     tags: Option<Result<usize, String>>,
     /// A pending push record (from a merge that landed locally without
     /// pushing) was cleared by this push.
@@ -547,11 +547,15 @@ pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
                 cleared = true;
             }
         }
-        // `release-tag-cadence`: trunk's release tags travel with trunk. A
-        // tag cut by hand on a node whose flowd withholds the push credential
-        // (AGENTS.md, "Cutting a release tag") reaches the remote here.
+        // The repo's own release tags travel with trunk, but only those its
+        // `release_tag_patterns` name: a plan group names no tag
+        // (`forgectl-groups-are-not-releases`). No pattern pushes no tag.
         let remote = if arbiter.is_empty() { "origin" } else { arbiter.as_str() };
-        tags = Some(push_release_tags(remote, &branch));
+        tags = Some(push_release_tags(
+            remote,
+            &branch,
+            &db.config().release_tag_patterns.value,
+        ));
     }
     BackupReport {
         branch,
@@ -561,11 +565,12 @@ pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
     }
 }
 
-/// Push every local `<group>/v*` tag reachable from `trunk` to `remote`,
-/// each by its fully qualified refspec (never `--tags`, never a glob git
-/// could read as something else). Returns how many were sent.
-pub fn push_release_tags(remote: &str, trunk: &str) -> Result<usize, String> {
-    let tags = crate::release_tags_on(trunk);
+/// Push every local tag reachable from `trunk` that matches one of
+/// `patterns` to `remote`, each by its fully qualified refspec (never
+/// `--tags`, never a glob git could read as something else). No patterns
+/// pushes nothing. Returns how many were sent.
+pub fn push_release_tags(remote: &str, trunk: &str, patterns: &[String]) -> Result<usize, String> {
+    let tags = crate::release_tags_on(trunk, patterns);
     if tags.is_empty() {
         return Ok(0);
     }
