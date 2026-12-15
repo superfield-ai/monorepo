@@ -616,6 +616,22 @@ impl Runtime {
         {
             return Err(vf(VaultFault::AlreadyImported));
         }
+        // A synced path, such as a Tier 1 password-hash entry copied by
+        // `secret sync`, takes its value from its source (ADR 0041). Once it
+        // is retired here, a local import takes it over and its provenance
+        // goes, as for `secret store`.
+        let synced = g
+            .vault
+            .as_ref()
+            .expect("checked")
+            .provenance
+            .get(path)
+            .map(|p| p.retired);
+        if synced == Some(false) {
+            return Err(Refusal::Sync(
+                super::secret_sync::SyncFault::SyncedPathLocalStore,
+            ));
+        }
         let now = g.now()?;
         // A Tier 2 secret is sealed to the quorum key once the ceremony is
         // configured. Replacing one is a rotation, which needs the quorum.
@@ -630,7 +646,7 @@ impl Runtime {
         {
             return Err(Refusal::QuorumRequired);
         }
-        let (next, version) = {
+        let (mut next, version) = {
             let seal = g.seal.as_ref().expect("checked");
             g.vault
                 .as_ref()
@@ -647,6 +663,9 @@ impl Runtime {
                 )
                 .map_err(vf)?
         };
+        if synced.is_some() {
+            next.provenance.remove(path);
+        }
         g.commit_vault(
             next,
             VAULT_IMPORT,

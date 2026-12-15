@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ccsd_protocol::sync_wire::{
     SyncCommittedWire, SyncEntryWire, SyncExportWire, SyncExportedWire, SyncImportWire,
-    SyncOfferRequestWire, SyncOfferWire, SYNC_ENTRY_VALUE, SYNC_EXPORT_RUN, SYNC_OFFER_NEW,
+    SyncOfferRequestWire, SyncOfferWire, SYNC_ENTRY_HASH_VALUE, SYNC_ENTRY_VALUE, SYNC_EXPORT_RUN,
+    SYNC_OFFER_NEW,
 };
 use ring::{agreement, rand::SystemRandom};
 
@@ -197,6 +198,20 @@ fn forge(
     incarnation: u64,
     rows: &[(&str, u64, &[u8])],
 ) -> (SyncExportedWire, Vec<SyncEntryWire>) {
+    let rows: Vec<(&str, u64, u8, &[u8])> = rows
+        .iter()
+        .map(|(p, v, value)| (*p, *v, SYNC_ENTRY_VALUE, *value))
+        .collect();
+    forge_kinds(offer, store, incarnation, &rows)
+}
+
+/// As [`forge`], with each row's kind named.
+fn forge_kinds(
+    offer: &SyncOfferWire,
+    store: [u8; 16],
+    incarnation: u64,
+    rows: &[(&str, u64, u8, &[u8])],
+) -> (SyncExportedWire, Vec<SyncEntryWire>) {
     let rng = SystemRandom::new();
     let private = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).unwrap();
     let public = private.compute_public_key().unwrap().as_ref().to_vec();
@@ -216,7 +231,7 @@ fn forge(
     .unwrap();
     let entries = rows
         .iter()
-        .map(|(p, v, value)| seal_entry(&key, p, *v, SYNC_ENTRY_VALUE, value).unwrap())
+        .map(|(p, v, kind, value)| seal_entry(&key, p, *v, *kind, value).unwrap())
         .collect();
     let h = SyncExportedWire {
         store_id: store,
@@ -764,4 +779,155 @@ fn the_prefix_matches_whole_segments_and_a_string_prefix_would_not() {
     // Defeat: the string test this replaces.
     assert!("/x/stagingk".starts_with(PREFIX));
     assert!("/x/staging-old/k".starts_with(PREFIX));
+}
+
+// ---- Tier 1 password-hash entries (ADR 0041, amended 15 December 2026) ------
+
+const H: &str = "/x/staging/first-admin";
+const VH: &[u8] = b"SYNTHETIC-SYNC-PASSWORD-h-5e21";
+
+/// (tier, provider) of every version the runtime holds of `path`.
+fn classes(rt: &Runtime, path: &str) -> Vec<(u8, String)> {
+    let g = rt.inner.lock().unwrap();
+    let v = g.vault.as_ref().unwrap();
+    v.info(path)
+        .into_iter()
+        .map(|i| (i.tier, i.provider))
+        .collect()
+}
+
+/// The set is Tier 0 static and Tier 1 password-hash entries only. Each
+/// value row names its class, and the target keeps the tier and provider.
+#[test]
+fn the_set_holds_tier_0_static_and_tier_1_hash_entries_only() {
+    assert_eq!(
+        value_kind(STATIC_RELEASE_PROVIDER, 0),
+        Some(SYNC_ENTRY_VALUE)
+    );
+    assert_eq!(
+        value_kind(PASSWORD_HASH_PROVIDER, 1),
+        Some(SYNC_ENTRY_HASH_VALUE)
+    );
+    for (provider, tier) in [
+        (STATIC_RELEASE_PROVIDER, 1),
+        (PASSWORD_HASH_PROVIDER, 0),
+        (PASSWORD_HASH_PROVIDER, 2),
+        ("melt-pg", 1),
+        ("melt-pg", 0),
+    ] {
+        assert_eq!(value_kind(provider, tier), None, "{provider} at {tier}");
+    }
+    let (_s, src) = stocked_source();
+    src.import_new_secret(ADMIN, APP, H, 1, PASSWORD_HASH_PROVIDER, val(VH))
+        .unwrap();
+    let t0 = "/x/staging/hash-at-tier-0";
+    src.import_new_secret(ADMIN, APP, t0, 0, PASSWORD_HASH_PROVIDER, val(VB))
+        .unwrap();
+    let pg = "/x/staging/pg";
+    src.import_new_secret(ADMIN, APP, pg, 1, "melt-pg", val(VB))
+        .unwrap();
+    let d = store(DST);
+    let dst = d.rt();
+    let o = offer(&dst);
+    let (h, e) = export_as(&src, ADMIN, &o).unwrap();
+    let kinds: Vec<(&str, u8)> = e.iter().map(|e| (e.path.as_str(), e.kind)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (A, SYNC_ENTRY_VALUE),
+            (B, SYNC_ENTRY_VALUE),
+            (H, SYNC_ENTRY_HASH_VALUE)
+        ]
+    );
+    let c = import_as(&dst, ADMIN, &o, &h, e).unwrap();
+    assert_eq!((c.installed, c.retired), (3, 0));
+    assert_eq!(
+        classes(&dst, H),
+        vec![(1, PASSWORD_HASH_PROVIDER.to_string())]
+    );
+    assert_eq!(
+        classes(&dst, A),
+        vec![(0, STATIC_RELEASE_PROVIDER.to_string())]
+    );
+    assert_eq!(value(&dst, H).as_deref(), Some(VH));
+    assert!(classes(&dst, t0).is_empty());
+    assert!(classes(&dst, pg).is_empty());
+    // The target's static release refuses the hash entry.
+    assert_eq!(
+        dst.release_static_secret(APP, H).err(),
+        Some(Refusal::Vault(VaultFault::NoSuchSecret))
+    );
+    // `secret retire` takes a hash entry of the set, never one outside it.
+    assert_eq!(src.retire_static_secret(ADMIN, H), Ok(1));
+    assert_eq!(
+        src.retire_static_secret(ADMIN, t0),
+        Err(Refusal::Sync(SyncFault::NoActiveStatic))
+    );
+}
+
+/// A hash row relabelled as a static value does not open, and a hash row for
+/// a path that holds a static secret is refused by name. Nothing commits.
+#[test]
+fn a_hash_row_installs_at_tier_1_and_a_relabelled_one_does_not_open() {
+    let s = store(SRC);
+    let src = s.rt();
+    src.import_new_secret(ADMIN, APP, H, 1, PASSWORD_HASH_PROVIDER, val(VH))
+        .unwrap();
+    let d = store(DST);
+    let dst = d.rt();
+    let before = counter(&dst);
+    let o = offer(&dst);
+    let (h, mut e) = export_as(&src, ADMIN, &o).unwrap();
+    assert_eq!(e[0].kind, SYNC_ENTRY_HASH_VALUE);
+    e[0].kind = SYNC_ENTRY_VALUE;
+    assert_eq!(
+        import_as(&dst, ADMIN, &o, &h, e),
+        Err(Refusal::Sync(SyncFault::TransportOpen))
+    );
+    assert_eq!(counter(&dst), before);
+    assert!(classes(&dst, H).is_empty());
+    // A target path that holds a static secret never becomes a hash entry,
+    // and a static row never lands on a hash entry.
+    dst.store_static_secret(ADMIN, APP, A, val(VA)).unwrap();
+    dst.import_new_secret(ADMIN, APP, B, 1, PASSWORD_HASH_PROVIDER, val(VB))
+        .unwrap();
+    let before = counter(&dst);
+    for (path, kind) in [(A, SYNC_ENTRY_HASH_VALUE), (B, SYNC_ENTRY_VALUE)] {
+        let o = offer(&dst);
+        let (h, e) = forge_kinds(&o, SRC, 1, &[(path, 1, kind, VH)]);
+        let key_hash = sync_key_hash(&o.public_key);
+        dst.sync_import_begin(
+            ADMIN,
+            SyncImportWire {
+                key_hash,
+                source_store_id: h.store_id,
+                source_incarnation: h.incarnation,
+                sender_public: h.sender_public.clone(),
+                owner_uid: APP,
+                adopt: true,
+                accept_source_incarnation: 0,
+                revive: Vec::new(),
+                count: 1,
+            },
+        )
+        .unwrap();
+        for e in e {
+            dst.sync_import_entry(ADMIN, &key_hash, e).unwrap();
+        }
+        assert_eq!(
+            dst.sync_commit(ADMIN, &key_hash),
+            Err(Refusal::Vault(VaultFault::BadName)),
+            "{path}"
+        );
+    }
+    assert_eq!(counter(&dst), before);
+    assert_eq!(value(&dst, A).as_deref(), Some(VA));
+    assert_eq!(value(&dst, B).as_deref(), Some(VB));
+    // The honest hash row installs at Tier 1 under the hash provider.
+    let c = sync(&src, &dst).unwrap();
+    assert_eq!(c.installed, 1);
+    assert_eq!(
+        classes(&dst, H),
+        vec![(1, PASSWORD_HASH_PROVIDER.to_string())]
+    );
 }

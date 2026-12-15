@@ -25,7 +25,7 @@ ccsd-ctl secret sync --from-socket SRC --to-socket DST --prefix P --owner-uid UI
 ccsd-ctl --socket PATH secret retire --path P
 ```
 
-`SRC` is the source core's local socket. `DST` is the target core's socket, usually an ssh-forwarded Unix socket (the pattern of ADR 0022 item 8). The set is every Tier 0 `ccsd-static-release` entry of the source whose path is under `P` by whole segments: `/x/staging` covers `/x/staging/k` and never `/x/staging-old/k`. `P` is a valid ADR 0004 policy path with no wildcard. `/`, `/ccsd`, `/melt/db` and anything under them are refused by name at the command and again at both cores. One prefix per environment: no credential is shared between two environments (testing-design 8.1).
+`SRC` is the source core's local socket. `DST` is the target core's socket, usually an ssh-forwarded Unix socket (the pattern of ADR 0022 item 8). The set is every Tier 0 `ccsd-static-release` entry of the source whose path is under `P` by whole segments, and since 15 December 2026 every Tier 1 `ccsd-password-hash` entry too (see the amendment below): `/x/staging` covers `/x/staging/k` and never `/x/staging-old/k`. `P` is a valid ADR 0004 policy path with no wildcard. `/`, `/ccsd`, `/melt/db` and anything under them are refused by name at the command and again at both cores. One prefix per environment: no credential is shared between two environments (testing-design 8.1).
 
 ### Wire
 
@@ -154,6 +154,18 @@ The design record gives no text for R9 to R11, R13, R14, S8, S15, C4, C6, C9 and
 | C10 | `secret_sync_process::entries_outside_the_set_are_not_copied` |
 | C11 | `ctl_secret_retire_process::retire_marks_the_active_version_retired` |
 | C12 | `secret_sync_process::adopt_refuses_a_local_path_of_another_owner` |
+
+## Amendment, 15 December 2026: the set includes Tier 1 `ccsd-password-hash` entries
+
+Owner approved on 15 December 2026, from a carbonext finding (plan feature `ccsd-secret-sync-copies-hash-release-entries`). A first administrator's password is a Tier 1 entry under `ccsd-password-hash`, whose only release is its Argon2id hash ([ADR 0012](0012-released-static-secrets.md), "The administrator's hash release"). The set of "Shape" left it out, so a person typed it into each deploy host's store on every rebuild. The owner's rule is that setup runs with no person.
+
+- **The set** is every Tier 0 `ccsd-static-release` entry and every Tier 1 `ccsd-password-hash` entry of the source under `P`. Any other provider or tier stays out, as before. `--check` lists a hash entry like any synced path.
+- **Wire.** A hash entry travels as a `SyncEntry` of the new kind 3 (`SYNC_ENTRY_HASH_VALUE`). The body is unchanged. The value is the vault entry ADR 0012 keeps, opened only inside the source core and sealed to the offer's key, as kind 1 is. The kind is in the entry's additional data, so a relay that relabels a hash entry as a static value breaks the seal and the whole import commits nothing. No hash is computed for the transport: the target derives a fresh-salted hash at each release, as the source does.
+- **Target.** A kind 3 row is installed at Tier 1 under `ccsd-password-hash`, never at Tier 0. A row whose kind differs from the class of a version the target already holds for the path is refused by name (`Vault(BadName)`), and the import commits nothing. So the target's only release of the entry stays the hash release: the static and environment releases answer `unknown secret`, as at the source.
+- **Rules unchanged.** The version floor, provenance, one source per path, the source incarnation rule, retire rows, `--revive`, `--adopt` and the restore hold apply to a hash entry as written above. The restore hold now also covers the hash release. A local `vault import` of a synced path is refused `synced path refused for local store`, as `secret store` is, and takes the path over once it is retired. `secret retire` retires a hash entry too.
+- **Old builds.** An older target refuses a kind 3 row as `import frames do not match`, and that import commits nothing. Both ends run the same build in practice.
+
+Tests: `secret_sync_process::hash_entries::a_tier_1_password_hash_entry_syncs_and_releases_only_its_hash`, `secret_sync_process::hash_entries::check_lists_a_hash_entry`, `secret_sync_process::hash_entries::the_version_floor_holds_for_a_hash_entry`, `secret_sync_process::hash_entries::a_retire_reaches_a_synced_hash_entry`, `secret_sync_process::hash_entries::adopt_rules_hold_for_a_hash_entry`, `secret_sync_process::hash_entries::a_restored_target_holds_a_synced_hash_entry_until_one_sync`, and the set selection in `secret_sync_tests::the_set_holds_tier_0_static_and_tier_1_hash_entries_only` and `secret_sync_tests::a_hash_row_installs_at_tier_1_and_a_relabelled_one_does_not_open`.
 
 ## References
 
