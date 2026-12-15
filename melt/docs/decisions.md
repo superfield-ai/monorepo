@@ -1822,3 +1822,11 @@ Choice:
 - Every melt crate moves to 0.4.0, by minor for added behaviour (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
 - `melt/v0.4.0` names `9b7b260e828d02f28d55723f16bc15172952cb7f`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
 Alternatives: 0.3.1 (not taken: the release adds behaviour, and a patch is for fixes only).
+
+## 2026-12-15: `melt/v0.4.1` is cut for the stage deploy fixes since `melt/v0.4.0`
+
+Status: owner decision of 15 December 2026: fix the three stage showstoppers and tag a melt version.
+Choice:
+- Every melt crate moves to 0.4.1, by patch for fixes (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
+- `melt/v0.4.1` names `17fc9aae4e6fbb86e4939373209ef7f778982bf1`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
+Alternatives: 0.5.0 (not taken: the release carries fixes, and no new surface).

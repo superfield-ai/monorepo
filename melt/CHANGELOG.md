@@ -9,6 +9,15 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.4.1
+
+- Commit: `17fc9aae4e6fbb86e4939373209ef7f778982bf1` (chore(melt): melt crates move to 0.4.1), on the trunk. The melt crate version there is 0.4.1.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October, 13 December and 14 December 2026). The version moves by patch: it carries fixes only.
+- Changes since `melt/v0.4.0`:
+  - `melt deploy` carries `health.deadline_secs` to fastenv. A native service's readiness probe now holds the deadline, and fastenv waits that long on activate, up to 600 s, in place of its fixed 10 s. A service with no deadline keeps the daemon default. Melt always sends its value (default 30), so a health-checked native service's spec digest changes. A larger deadline is refused at plan time.
+  - A rolled-back deploy no longer blocks the next one: fastenv `create` adopts an empty scope of the same name and owner, and melt reports `scope: already-exists` as that refusal, not as a health failure. A failed launch left uncertain still blocks the next deploy's cleanup.
+  - `fastenv register-volume` adopts an empty leftover `data/<id>` directory, and refuses a non-empty one by name. It no longer deletes a directory it did not make.
+
 ## melt/v0.4.0
 
 - Commit: `9b7b260e828d02f28d55723f16bc15172952cb7f` (chore(melt): melt crates move to 0.4.0), on the trunk. The melt crate version there is 0.4.0.
