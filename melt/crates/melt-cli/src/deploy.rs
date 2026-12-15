@@ -880,7 +880,7 @@ pub struct Spec {
     pub telemetry_readers: Vec<pg_rotation::PgRotationSpec>,
     /// `accounts: separate`: CCSD's administrator, each broker and each workload run as accounts of their own, and
     /// the deploy refuses a spec that leaves one to the deploying UID (ccsd ADR 0035, item 14). The default is the
-    /// one-account model, for development and staging only.
+    /// one-account model. `accounts: separate` is an opt-in (owner decision of 15 December 2026, `docs/decisions.md`).
     pub separate_accounts: bool,
     /// The text the spec was parsed from. `melt deploy` hands it to each workload account's native client under
     /// `fastenv.accounts`, which may not read the administrator's spec file.

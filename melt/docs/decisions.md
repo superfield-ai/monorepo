@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
+
+Status: owner decision of 15 December 2026, for feature `docs-fastenv-isolation-not-separate-accounts`. It changes direction. The owner's words, relayed by the carbonext session with the owner's approval: "Drop separate accounts permanently from the carbonext design, and ensure we are not actively recommending it in ~/superfield/monorepo in blueprint or in melt. I think this is overzealous. There is a case for a certain amount of user separation, but not on every named service by default. Fastenv should be providing the majority of the isolation benefits, not the Linux OS." The rules are in [design/deploy.md](design/deploy.md), "Isolation between workloads", "The one-account model" and "Separate accounts".
+Choice:
+- The one-account model is the default for every host. No doc calls it development only. The 2026-12-03 entry below and the owner decision D125 of 8 December 2026 (ccsd ADR 0035, item 14) are amended: carbonext no longer waits for separate accounts.
+- fastenv isolates each job: its own namespaces, its own cgroup bounds, declared egress only and brokered secrets ([design/deploy.md](design/deploy.md), "Isolation between workloads").
+- `accounts: separate` stays, as an opt-in for a specific case that justifies it, such as two workloads CCSD must tell apart by UID. No doc, template or Blueprint rule recommends one Unix account per named service by default.
+- No code changes. `accounts: separate` parses and deploys as before.
+Alternatives: removing `accounts: separate` (not asked: the owner kept a case for some user separation); keeping separate accounts as the target model (refused by the owner as overzealous).
+
 ## 2026-12-14: `melt/v0.3.0` is cut for the melt changes since `melt/v0.2.0`
 
 Status: owner decision of 14 December 2026: tag a new melt version.
@@ -91,7 +101,7 @@ Not proven: the CI host has one account (25 November 2026), so CI takes the acco
 
 ## 2026-12-03: carbonext staging and development hosts run on one account, with the full risk accepted
 
-Status: owner decisions of 1 and 3 December 2026, for feature `ccsd-hand-bound-db-session-renewal`. The rules and the limits are in [design/deploy.md](design/deploy.md), "Operator order for a new host", "The one-account model".
+Status: owner decisions of 1 and 3 December 2026, for feature `ccsd-hand-bound-db-session-renewal`. The rules and the limits are in [design/deploy.md](design/deploy.md), "Operator order for a new host", "The one-account model". Amended by the owner decision of 15 December 2026 (entry above): the one-account model is the default for every host, and "Production must not use this model" no longer holds. fastenv provides the main isolation, and separate accounts are an opt-in.
 Choice:
 - On carbonext staging and on development hosts, one Unix account runs CCSD, its brokers, `melt deploy` and the workloads.
 - The owner accepts that a taken-over workload there could control CCSD's policy, replace its secrets, bind sessions, get released secrets and read the vault files with their key. A taken-over workload asking for a database password is part of that.

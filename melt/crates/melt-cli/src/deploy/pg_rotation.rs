@@ -1615,7 +1615,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Defeat run: the one-account model, which the default stays for development, accepts the spec the test above
+    /// Defeat run: the one-account model, the default, accepts the spec the test above
     /// refuses. A check that always refused, or never ran, fails one of the two.
     #[test]
     fn defeat_run_the_one_account_model_leaves_the_administrators_uid_to_every_workload() {

@@ -521,3 +521,38 @@ fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
         assert!(doc.contains(kept), "deploy.md lacks: {kept}");
     }
 }
+
+/// Owner decision of 15 December 2026: fastenv provides the main isolation between workloads, the one-account model
+/// is the default and not "development only", and `accounts: separate` is an opt-in, never the target for every
+/// named service. deploy.md and runtime-unprivileged.md say so, and the old framing is gone.
+#[test]
+fn deploy_md_frames_separate_accounts_as_an_opt_in_and_fastenv_as_the_main_isolation() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design");
+    let deploy = fs::read_to_string(docs.join("deploy.md")).unwrap();
+    for gone in [
+        "now for development only",
+        "for development only, with its risks",
+        "and it is not for production (\"Operator order for a new host\"",
+        "A production host must not use this model",
+        "The one-account model stays for development",
+        "stays for development and is the default",
+        "Those are the one-account model, for development and staging only.",
+    ] {
+        assert!(!deploy.contains(gone), "deploy.md still says: {gone}");
+    }
+    for kept in [
+        "**Isolation between workloads: fastenv provides the main isolation** (owner decision of 15 December 2026",
+        "Unix account separation is an opt-in, not a default and not a target for every named service.",
+        "**The one-account model**, the default (owner decision of 15 December 2026",
+        "It is an opt-in, for a specific case that justifies it (owner decision of 15 December 2026",
+    ] {
+        assert!(deploy.contains(kept), "deploy.md lacks: {kept}");
+    }
+    let unpriv = fs::read_to_string(docs.join("runtime-unprivileged.md")).unwrap();
+    for kept in [
+        "Isolation between workloads comes mainly from fastenv, not from Unix accounts",
+        "Unix account separation, `accounts: separate`, is an opt-in for a specific case that justifies it",
+    ] {
+        assert!(unpriv.contains(kept), "runtime-unprivileged.md lacks: {kept}");
+    }
+}

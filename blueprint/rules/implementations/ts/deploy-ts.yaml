@@ -335,14 +335,15 @@ rules:
     name: bootstrap-service-account-ownership
     type: implementation
     description: >
-      init-host.sh creates dedicated service accounts for every bootstrap-
-      installed long-running service, locks password auth, installs only
+      init-host.sh creates the non-root service accounts that run the
+      bootstrap-installed long-running services, locks password auth, installs only
       approved admin keys, and transfers orchestration state directories to
       those accounts during bootstrap. If any required service cannot run
       unprivileged on the chosen platform, bootstrap fails rather than falling
-      back to root-owned daemons.
+      back to root-owned daemons. One account may run several services. A
+      dedicated account per service is an opt-in for a case that justifies it.
       Named root opt-in under ARCH-P-006: this production-host bootstrap step may use root,
-      and the reason is that it installs the orchestrator and creates the dedicated non-root
+      and the reason is that it installs the orchestrator and creates the non-root
       service accounts.
     links:
       - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
