@@ -26,6 +26,10 @@
 //! (`a_fenced_source_refuses_an_export`), because a fenced daemon needs the
 //! fencing roster and seal service of `ctl_restore_fencing_process.rs`.
 //!
+//! Tier 1 `ccsd-password-hash` entries (ADR 0041, amended 15 December 2026)
+//! are covered in the child module `hash_entries`, in
+//! `secret_sync_process/hash_entries.rs`.
+//!
 //! Waits: every wait polls a condition with a bound (`support::LISTEN_WAIT`
 //! for a daemon start). No test sleeps for a set time to let a step finish.
 
@@ -135,12 +139,15 @@ fn collect(mut from: impl Read + Send + 'static, into: Arc<Mutex<Vec<u8>>>) {
 }
 
 /// A Development policy that lets this UID release every path under `/x` and
-/// `/y` through the socket.
+/// `/y` through the socket, and the Argon2id hash of a Tier 1 password under
+/// `/x` (ADR 0012), which `hash_entries` reads.
 fn policy_json(store_id: &str, epoch: u64) -> String {
     format!(
         r#"{{"store_id":"{store_id}","policy_epoch":{epoch},"roster_epoch":1,"rules":[
-{{"id":"sync-release","kind":"allow","actions":["release"],"uids":[{}],"paths":["/x/**","/y/**"],
-"tiers":[0],"delivery_modes":["socket-release"]}}]}}"#,
+{{"id":"sync-release","kind":"allow","actions":["release"],"uids":[{0}],"paths":["/x/**","/y/**"],
+"tiers":[0],"delivery_modes":["socket-release"]}},
+{{"id":"sync-hash","kind":"allow","actions":["release"],"uids":[{0}],"paths":["/x/**"],
+"tiers":[1],"delivery_modes":["argon2id-hash"]}}]}}"#,
         me()
     )
 }
@@ -1900,3 +1907,6 @@ fn check_against_an_unreachable_target_names_the_socket() {
     assert!(e.contains(gone.to_str().unwrap()), "{e}");
     assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
 }
+
+#[path = "secret_sync_process/hash_entries.rs"]
+mod hash_entries;

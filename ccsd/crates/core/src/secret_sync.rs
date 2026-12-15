@@ -18,8 +18,13 @@
 //!
 //! * Only an administrator offers, exports, imports or retires. A refusal of
 //!   an export or an import is audited.
-//! * The set is every Tier 0 [`STATIC_RELEASE_PROVIDER`] entry under the
-//!   prefix by whole segments, never under `/ccsd` or `/melt/db`.
+//! * The set is every Tier 0 [`STATIC_RELEASE_PROVIDER`] entry and every
+//!   Tier 1 [`PASSWORD_HASH_PROVIDER`] entry under the prefix by whole
+//!   segments, never under `/ccsd` or `/melt/db` (ADR 0041, amended 15
+//!   December 2026). A password-hash entry travels sealed core to core like a
+//!   static value, with its own row kind [`SYNC_ENTRY_HASH_VALUE`], and the
+//!   target installs it at Tier 1 under the same provider, so its only release
+//!   there stays the Argon2id hash of ADR 0012.
 //! * The target keeps per synced path the source store, incarnation and
 //!   version ([`Provenance`]). A lower (incarnation, version) is refused, an
 //!   equal one is a no-op, a higher source incarnation needs the operator's
@@ -36,9 +41,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use ccsd_protocol::sync_wire::{
     SyncApprovalRequestWire, SyncEntryWire, SyncExportWire, SyncExportedWire, SyncImportWire,
     SyncOfferRequestWire, SyncOfferWire, SyncRowWire, SyncSourceListWire, SyncSourceRowWire,
-    SYNC_ENTRY_RETIRE, SYNC_ENTRY_VALUE, SYNC_EXPORT_LIST, SYNC_EXPORT_REQUEST, SYNC_EXPORT_RUN,
-    SYNC_OFFER_CHECK, SYNC_OFFER_LOOKUP, SYNC_OFFER_NEW, SYNC_ROW_ACTIVE, SYNC_ROW_HELD,
-    SYNC_ROW_LOCAL, SYNC_ROW_RETIRED, SYNC_SOURCE_ACTIVE, SYNC_SOURCE_RETIRED,
+    SYNC_ENTRY_HASH_VALUE, SYNC_ENTRY_RETIRE, SYNC_ENTRY_VALUE, SYNC_EXPORT_LIST,
+    SYNC_EXPORT_REQUEST, SYNC_EXPORT_RUN, SYNC_OFFER_CHECK, SYNC_OFFER_LOOKUP, SYNC_OFFER_NEW,
+    SYNC_ROW_ACTIVE, SYNC_ROW_HELD, SYNC_ROW_LOCAL, SYNC_ROW_RETIRED, SYNC_SOURCE_ACTIVE,
+    SYNC_SOURCE_RETIRED,
 };
 use ring::{agreement, hkdf, rand::SystemRandom};
 use sha2::{Digest, Sha256};
@@ -218,8 +224,28 @@ pub fn under(prefix: &str, path: &str) -> bool {
         && path.as_bytes()[prefix.len()] == b'/'
 }
 
+/// The value row kind of an entry in the sync set: a Tier 0 static secret is
+/// [`SYNC_ENTRY_VALUE`], a Tier 1 password whose only release is its hash is
+/// [`SYNC_ENTRY_HASH_VALUE`]. Any other entry is outside the set.
+pub(crate) fn value_kind(provider: &str, tier: u8) -> Option<u8> {
+    match (provider, tier) {
+        (STATIC_RELEASE_PROVIDER, 0) => Some(SYNC_ENTRY_VALUE),
+        (PASSWORD_HASH_PROVIDER, 1) => Some(SYNC_ENTRY_HASH_VALUE),
+        _ => None,
+    }
+}
+
+/// The tier and provider a target installs a value row of `kind` under.
+fn install_class(kind: u8) -> (u8, &'static str) {
+    if kind == SYNC_ENTRY_HASH_VALUE {
+        (1, PASSWORD_HASH_PROVIDER)
+    } else {
+        (0, STATIC_RELEASE_PROVIDER)
+    }
+}
+
 fn in_set(prefix: &str, e: &crate::vault::SecretInfo) -> bool {
-    e.provider == STATIC_RELEASE_PROVIDER && e.tier == 0 && under(prefix, &e.path)
+    value_kind(&e.provider, e.tier).is_some() && under(prefix, &e.path)
 }
 
 struct Len(usize);
@@ -642,19 +668,33 @@ impl Runtime {
         let revive: BTreeSet<String> = x.revive.iter().cloned().collect();
         let targets: BTreeMap<&str, &SyncRowWire> =
             offer.rows.iter().map(|r| (r.path.as_str(), r)).collect();
-        let plan: Vec<(String, u64, u8)> = rows
-            .iter()
-            .filter_map(|r| {
-                plan_row(
-                    &store_id,
-                    incarnation,
-                    r,
-                    targets.get(r.path.as_str()).copied(),
-                    &revive,
-                )
-                .map(|k| (r.path.clone(), r.version, k))
-            })
-            .collect();
+        let plan: Vec<(String, u64, u8)> = {
+            let v = g.vault.as_ref().expect("checked");
+            rows.iter()
+                .filter_map(|r| {
+                    plan_row(
+                        &store_id,
+                        incarnation,
+                        r,
+                        targets.get(r.path.as_str()).copied(),
+                        &revive,
+                    )
+                    .map(|k| (r.path.clone(), r.version, k))
+                })
+                // A value row names the class of the entry it carries, so the
+                // target keeps its tier and provider.
+                .map(|(path, version, k)| {
+                    let k = if k == SYNC_ENTRY_VALUE {
+                        v.latest_active(&path)
+                            .and_then(|e| value_kind(&e.provider, e.tier))
+                            .unwrap_or(k)
+                    } else {
+                        k
+                    };
+                    (path, version, k)
+                })
+                .collect()
+        };
         let listed: Vec<(String, u64)> = plan.iter().map(|p| (p.0.clone(), p.1)).collect();
         let payload = approval_payload(&offer.store_id, offer.incarnation, &listed);
         let caps = g.sync_caps();
@@ -730,7 +770,7 @@ impl Runtime {
         let mut entries = Vec::with_capacity(plan.len());
         let mut total = 0usize;
         for (path, version, kind) in &plan {
-            let value = if *kind == SYNC_ENTRY_VALUE {
+            let value = if *kind != SYNC_ENTRY_RETIRE {
                 let opened = {
                     let seal = g.seal.as_ref().expect("checked");
                     let v = g.vault.as_ref().expect("checked");
@@ -847,7 +887,7 @@ impl Runtime {
             .as_ref()
             .expect("checked")
             .latest_active(path)
-            .filter(|e| e.provider == STATIC_RELEASE_PROVIDER && e.tier == 0)
+            .filter(|e| value_kind(&e.provider, e.tier).is_some())
             .map(|e| e.version)
             .ok_or(sf(SyncFault::NoActiveStatic))?;
         let mut next = g
@@ -942,7 +982,10 @@ impl Inner {
         for e in &staged.entries {
             if !under(&offer.prefix, &e.path)
                 || !seen.insert(e.path.clone())
-                || !matches!(e.kind, SYNC_ENTRY_VALUE | SYNC_ENTRY_RETIRE)
+                || !matches!(
+                    e.kind,
+                    SYNC_ENTRY_VALUE | SYNC_ENTRY_HASH_VALUE | SYNC_ENTRY_RETIRE
+                )
                 || e.source_version == 0
             {
                 return Err(sf(SyncFault::FramesMismatch));
@@ -959,10 +1002,18 @@ impl Inner {
             if infos.iter().any(|i| i.owner_uid != x.owner_uid) {
                 return Err(sf(SyncFault::OwnerMismatch));
             }
-            if infos
-                .iter()
-                .any(|i| i.provider != STATIC_RELEASE_PROVIDER || i.tier != 0)
-            {
+            // Every version the target holds of the path is of the class the
+            // row carries: a value row never changes a path's tier or
+            // provider, and a retire row touches only a path in the set.
+            let class_ok = |i: &crate::vault::SecretInfo| {
+                let have = value_kind(&i.provider, i.tier);
+                if e.kind == SYNC_ENTRY_RETIRE {
+                    have.is_some()
+                } else {
+                    have == Some(e.kind)
+                }
+            };
+            if !infos.iter().all(class_ok) {
                 return Err(Refusal::Vault(VaultFault::BadName));
             }
             let local_active = infos.iter().any(|i| i.state == EntryState::Active);
@@ -1029,16 +1080,9 @@ impl Inner {
             let changed = match change {
                 Change::Install(value) => {
                     let seal = self.seal.as_ref().expect("checked");
+                    let (tier, provider) = install_class(*kind);
                     next = next
-                        .with_import(
-                            seal,
-                            x.owner_uid,
-                            path,
-                            0,
-                            STATIC_RELEASE_PROVIDER,
-                            value,
-                            now,
-                        )
+                        .with_import(seal, x.owner_uid, path, tier, provider, value, now)
                         .map_err(Refusal::Vault)?
                         .0;
                     installed += 1;
@@ -1153,7 +1197,9 @@ impl Inner {
                 let kind = if p.retired {
                     SYNC_ENTRY_RETIRE
                 } else {
-                    SYNC_ENTRY_VALUE
+                    v.latest_active(path)
+                        .and_then(|e| value_kind(&e.provider, e.tier))
+                        .unwrap_or(SYNC_ENTRY_VALUE)
                 };
                 (path.clone(), p.source_version, kind)
             })

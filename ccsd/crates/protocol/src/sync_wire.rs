@@ -43,6 +43,11 @@ pub const SYNC_EXPORT_LIST: u8 = 3;
 pub const SYNC_ENTRY_VALUE: u8 = 1;
 /// A retire row: no ciphertext but its authenticated tag.
 pub const SYNC_ENTRY_RETIRE: u8 = 2;
+/// A sealed value of a Tier 1 `ccsd-password-hash` entry, whose only release
+/// is its Argon2id hash (ADR 0012). The target installs it at Tier 1 under
+/// that provider. The kind is bound into the entry's additional data, so a
+/// relay cannot turn it into a static value.
+pub const SYNC_ENTRY_HASH_VALUE: u8 = 3;
 
 /// `SyncSourceRowWire.state`: active at the source.
 pub const SYNC_SOURCE_ACTIVE: u8 = 1;

@@ -21,7 +21,10 @@
 //!   the connected socket, never a field of the request. A missing entry,
 //!   another kind of entry and another owner's entry all answer
 //!   `unknown secret`. An administrator imports the entry with `ccsd-ctl
-//!   vault import --provider ccsd-password-hash`. No broker is ever served
+//!   vault import --provider ccsd-password-hash`, or `ccsd-ctl secret sync`
+//!   copies a Tier 1 one from another store (ADR 0041, amended 15 December
+//!   2026). A synced entry is held after a restore of this store until one
+//!   sync confirms it, and answers `unknown secret` meanwhile. No broker is ever served
 //!   one, and the static and environment releases never serve one, so the
 //!   hash is the only form in which such an entry leaves core.
 //! * Typed policy has an applicable `Allow` rule and no applicable `Deny`
@@ -151,11 +154,21 @@ impl Runtime {
         if g.is_denied(&Scope::Principal(peer_uid)) || g.is_denied(&Scope::Store) {
             return g.refuse_hash(peer_uid, digest, Refusal::Denied);
         }
-        let found = g
-            .vault
-            .as_ref()
-            .expect("checked")
+        let v = g.vault.as_ref().expect("checked");
+        // After a restore a synced entry is held until one sync confirms it at
+        // this incarnation, as for a static secret (ADR 0041), so a password
+        // retired at its source after the backup has no hash here.
+        #[cfg(test)]
+        let defeat_hold = g.cfg.defeat_sync_restore_hold;
+        #[cfg(not(test))]
+        let defeat_hold = false;
+        let held = !defeat_hold
+            && v.provenance
+                .get(path)
+                .is_some_and(|p| p.synced_incarnation != v.incarnation);
+        let found = v
             .latest_active(path)
+            .filter(|_| !held)
             .map(|e| (e.owner_uid, e.tier, e.version, e.provider.clone()));
         // Only a password-hash entry has a released hash. A missing entry,
         // another kind and another owner's entry look the same.
