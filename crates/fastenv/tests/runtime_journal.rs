@@ -734,6 +734,55 @@ fn the_lifecycle_diagram_is_enforced() {
     ));
 }
 
+/// Feature `fastenv-rollback-leaves-no-orphaned-scope`: a scope whose only incarnation was removed holds nothing,
+/// so the owner's `create` adopts it at the next generation, and the adoption replays after a restart. A scope
+/// with a live incarnation is still refused `already-exists`.
+#[test]
+fn create_adopts_an_empty_scope_of_the_same_owner_and_refuses_a_live_one() {
+    let d = tmp();
+    let (j, _) = open(d.path(), &clock());
+    session_open(&j);
+    let id = running(&j, "web", 20, 4001);
+    let c = |n: u64| {
+        env(
+            1,
+            n,
+            "web",
+            None,
+            None,
+            Mutation::Create {
+                spec: spec("/bin/b"),
+            },
+        )
+    };
+    // A scope with a live incarnation is not empty.
+    assert!(matches!(
+        j.begin(P, &c(80)),
+        Err(JournalError::AlreadyExists)
+    ));
+    // The rollback ends and removes the only incarnation: the scope is empty.
+    j.transition(&id, Lifecycle::Exited, Some(ExitView::Code(0)), None)
+        .unwrap();
+    j.transition(&id, Lifecycle::Removed, None, None).unwrap();
+    let t = fresh(j.begin(P, &c(81)).unwrap());
+    let g = j.allocate_generation(&t, &spec("/bin/b")).unwrap();
+    assert_eq!(g.get(), 2, "the adopted scope continues its generations");
+    j.complete(&t, Outcome::Succeeded(json!({})), None).unwrap();
+    let again = prepare_and_activate(&j, "web", 90, 2, 4002);
+    // A second create over the new live incarnation is refused.
+    assert!(matches!(
+        j.begin(P, &c(82)),
+        Err(JournalError::AlreadyExists)
+    ));
+    drop(j);
+    let (j2, _) = open(d.path(), &clock());
+    assert_eq!(
+        j2.incarnation(&again).unwrap().generation,
+        Generation::new(2).unwrap(),
+        "the adoption replays"
+    );
+}
+
 // ---- corruption, torn tails, competing roots --------------------------------
 
 fn log_path(d: &Path) -> PathBuf {

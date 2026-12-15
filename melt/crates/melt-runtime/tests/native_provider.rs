@@ -61,6 +61,8 @@ struct Inner {
     unknown_on: Option<&'static str>,
     /// Operations the double refuses by name before any effect, until cleared.
     refuse_ops: Vec<&'static str>,
+    /// When set, a `create` is refused `scope: already-exists` before any effect, as fastenv's journal does.
+    scope_exists: bool,
     /// The double's clock, in milliseconds since the Unix epoch. It moves only when a test moves it.
     now_ms: u64,
     /// When each session sent its first request, as fastenv's journal records `SessionOpen`.
@@ -223,6 +225,10 @@ impl Fake {
         self.inner.lock().unwrap().refuse_ops.push(op);
     }
 
+    fn refuse_create_scope_exists(&self) {
+        self.inner.lock().unwrap().scope_exists = true;
+    }
+
     fn allow(&self, op: &'static str) {
         self.inner.lock().unwrap().refuse_ops.retain(|o| *o != op);
     }
@@ -290,6 +296,13 @@ impl Backend for Fake {
                 "op",
                 "the double refuses this operation",
                 Some(env.body.op()),
+            )));
+        }
+        if g.scope_exists && env.body.op() == "create" {
+            return Err(BackendError::Refused(Refusal::new(
+                "scope",
+                "already-exists",
+                None,
             )));
         }
         let session = env.session.to_string();
@@ -1178,6 +1191,23 @@ fn a_later_service_failing_rolls_back_the_new_earlier_service_too() {
     assert!(f.running("b").is_empty());
     let st = State::load(&state_path(&dir)).unwrap().unwrap();
     assert!(st.services.is_empty(), "nothing is recorded as running");
+}
+
+/// Feature `fastenv-rollback-leaves-no-orphaned-scope`: a `create` fastenv refuses `scope: already-exists` is
+/// reported as that refusal, with nothing changed, and never as a failed health gate.
+#[test]
+fn a_scope_already_exists_refusal_is_reported_as_that_refusal() {
+    let dir = TempDir::new("native-scope-exists");
+    let f = Fake::new(true);
+    f.refuse_create_scope_exists();
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap_err();
+    // A refusal inside a run is named as the refusal, in the error and the log. The run unwinds what it did.
+    let text = e.to_string();
+    assert!(text.contains("refused"), "{text}");
+    assert!(text.contains("scope: already-exists"), "{text}");
+    assert!(!text.contains("health"), "{text}");
 }
 
 #[test]
