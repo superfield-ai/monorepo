@@ -216,7 +216,7 @@ The reason is fixed per status, so a caller still cannot tell which check failed
 
 ```toml
 [dev-dependencies]
-melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.3.0" }
+melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.4.0" }
 ```
 
 ```rust

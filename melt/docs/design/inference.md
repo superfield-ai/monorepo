@@ -162,7 +162,7 @@ The ledger and its reservations are in process memory only. A batch can run at t
 
 ```toml
 [dev-dependencies]
-melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.3.0" }
+melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.4.0" }
 ```
 
 ```rust

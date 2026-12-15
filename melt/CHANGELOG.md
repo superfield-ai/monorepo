@@ -9,6 +9,15 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.4.0
+
+- Commit: `9b7b260e828d02f28d55723f16bc15172952cb7f` (chore(melt): melt crates move to 0.4.0), on the trunk. The melt crate version there is 0.4.0.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October, 13 December and 14 December 2026). The version moves by minor: it adds behaviour.
+- Changes since `melt/v0.3.0`:
+  - Seeded people from a CCSD hash release: `Passwords::create_user_from_released_hash_in(tx, actor, subject, ccsd, path)` stores the Argon2id hash CCSD releases for `path` as a must-rotate, non-administrator credential, on the caller's transaction, with no session and without the password. It refuses a hash `released_hash_admissible` rejects, stages a `password.seed` audit entry that names the caller's system actor and holds no hash, and leaves a subject that already has a credential unchanged.
+  - A failed runbook step keeps a bounded, redacted tail of its stderr, so the failure names its cause.
+  - Docs: fastenv provides the main isolation between workloads. Separate Unix accounts are an opt-in for a case that justifies one, and the one-account model is no longer called development only (owner decision, 15 December 2026). `accounts: separate` is unchanged.
+
 ## melt/v0.3.0
 
 - Commit: `774d83bf570edcfc55f4df2d1d58c2f76c9a49bb` (chore(melt): melt crates move to 0.3.0), on the trunk. The melt crate version there is 0.3.0.
