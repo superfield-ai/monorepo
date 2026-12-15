@@ -123,6 +123,8 @@ mod protocol_version_negotiation;
 mod registry_sync_command;
 #[path = "relative_store_path.rs"]
 mod relative_store_path;
+#[path = "release_due.rs"]
+mod release_due;
 #[path = "release_hygiene_gate.rs"]
 mod release_hygiene_gate;
 #[path = "release_set.rs"]

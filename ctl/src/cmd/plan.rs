@@ -311,27 +311,10 @@ fn full_report(db: &mut Database, agent: Option<&str>, now: u64, json: bool) -> 
             })
             .collect();
         let groups = groups_json(db);
-        let release_due: Vec<serde_json::Value> = crate::release_due_groups(db, &trunk)
-            .into_iter()
-            .map(|g| {
-                serde_json::json!({
-                    "group": g,
-                    "sha": crate::release_sha_for(db, &g),
-                    "command": format!(
-                        "forgectl release-tag {g} {}{}",
-                        crate::release_calver(now),
-                        crate::release_sha_for(db, &g)
-                            .map(|s| format!(" --sha {s}"))
-                            .unwrap_or_default()
-                    ),
-                })
-            })
-            .collect();
         let mut open_audits: Vec<&forge_core::flake_audit::FlakeAudit> =
             db.flake_audits.values().filter(|a| a.is_open()).collect();
         open_audits.sort_by(|a, b| a.id.cmp(&b.id));
         let out = serde_json::json!({
-            "release_due": release_due,
             "flake_audits": open_audits,
             "summary": {
                 "features_total": total,
@@ -389,20 +372,8 @@ fn full_report(db: &mut Database, agent: Option<&str>, now: u64, json: bool) -> 
         );
     }
 
-    // `release-tag-cadence`: a complete group with no `<group>/v*`
-    // tag on trunk is a release nobody cut. One line here, because a
-    // list of every due group buried the plan
-    // (`ctl-release-due-not-a-claim-gate`); `show-plan --json` lists
-    // each with its command. Never cut here.
-    let release_due = crate::release_due_groups(db, &trunk);
-    if !release_due.is_empty() {
-        println!();
-        println!(
-            "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show-plan --json lists them)",
-            release_due.len(),
-            trunk
-        );
-    }
+    // A completed plan group needs no release tag (owner decision, 15
+    // December 2026, `forgectl-no-release-due-for-groups`): no line here.
 
     // `ci-flake-audit-and-recheck-log`: every open flake audit, with
     // its age, owner, expiry and recheck-log length.
@@ -1073,8 +1044,6 @@ pub(super) fn execute(
                 all,
             };
             let caller = caller_of(agent);
-            let trunk_name = db.effective_default_branch().to_string();
-            let release_due_now = crate::release_due_groups(db, &trunk_name);
             // Archived records are stubs: the plan's path-derived tree has
             // them, `show` does not list them.
             // Done work is archived, and an archived record is a stub until
@@ -1138,20 +1107,6 @@ pub(super) fn execute(
                     },
                     "caller": caller,
                     "order": forge_core::rank::ORDER_NOTE,
-                    "release_due": release_due_now
-                        .iter()
-                        .map(|g| serde_json::json!({
-                            "group": g,
-                            "sha": crate::release_sha_for(db, g),
-                            "command": format!(
-                                "forgectl release-tag {g} {}{}",
-                                crate::release_calver(now),
-                                crate::release_sha_for(db, g)
-                                    .map(|s| format!(" --sha {s}"))
-                                    .unwrap_or_default()
-                            ),
-                        }))
-                        .collect::<Vec<_>>(),
                     "summary": {
                         "features_shown": view.counts.total,
                         "features_ready": view.counts.ready,
@@ -1244,13 +1199,6 @@ pub(super) fn execute(
                     String::new()
                 }
             );
-            if !release_due_now.is_empty() {
-                println!(
-                    "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show --json lists them)",
-                    release_due_now.len(),
-                    trunk_name
-                );
-            }
             if view.rows.is_empty() {
                 println!("  Nothing matches.");
                 return CommandOutcome::ok();
