@@ -3544,6 +3544,27 @@ mod tests {
     }
 
     #[test]
+    fn the_wire_spec_json_carries_the_deadline_and_a_probe_with_none_keeps_its_bytes() {
+        let json = |p: ReadinessProbe| serde_json::to_string(&p).unwrap();
+        let with = json(ReadinessProbe::Tcp {
+            deadline_secs: Some(60),
+            port: 8080,
+        });
+        assert!(with.contains("\"deadline_secs\":60"), "{with}");
+        let none = json(ReadinessProbe::Tcp {
+            deadline_secs: None,
+            port: 8080,
+        });
+        assert_eq!(none, r#"{"kind":"tcp","port":8080}"#);
+        let http = json(ReadinessProbe::Http {
+            deadline_secs: None,
+            port: 1,
+            path: "/h".into(),
+        });
+        assert_eq!(http, r#"{"kind":"http","port":1,"path":"/h"}"#);
+    }
+
+    #[test]
     fn a_native_spec_maps_and_every_unmappable_field_is_named_at_once() {
         let ok = Spec::parse(&text(
             NATIVE_TOP,

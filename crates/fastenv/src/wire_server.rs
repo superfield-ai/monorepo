@@ -3501,10 +3501,7 @@ impl Server {
         // runs on an endpoint that scopes none. An `http` probe asks for its
         // own path, which the relay refuses unless the endpoint scopes it
         // (`fastenv-daemon-tcp-probe-is-tcp`).
-        let within = match deadline {
-            Some(secs) => Duration::from_secs(secs),
-            None => Duration::from_millis(self.cfg.readiness_wait_ms),
-        };
+        let within = readiness_wait(deadline, self.cfg.readiness_wait_ms);
         let measured = match &path {
             None => relay.wait_ready_tcp(&h.name, within),
             Some(want) => relay.wait_ready(&h.name, want, within),
@@ -6458,5 +6455,50 @@ struct Proven<'a> {
 impl Liveness for Proven<'_> {
     fn life(&self, _incarnation: &str) -> Life {
         Life::Terminated
+    }
+}
+
+/// How long `activate` waits for a probe: the service's own `deadline_secs` when it names one, else the
+/// daemon default. A deadline of 0 is no deadline. One above `MAX_READINESS_DEADLINE_SECS` is refused at
+/// admission, and is capped here so a spec that skipped admission cannot wait longer.
+fn readiness_wait(deadline_secs: Option<u64>, default_ms: u64) -> Duration {
+    match deadline_secs {
+        Some(secs) if secs > 0 => {
+            Duration::from_secs(secs.min(crate::backend::MAX_READINESS_DEADLINE_SECS))
+        }
+        _ => Duration::from_millis(default_ms),
+    }
+}
+
+#[cfg(test)]
+mod readiness_wait_tests {
+    use super::readiness_wait;
+    use crate::backend::MAX_READINESS_DEADLINE_SECS;
+    use std::time::Duration;
+
+    #[test]
+    fn a_deadline_of_60_waits_60_seconds_not_the_daemon_default() {
+        assert_eq!(readiness_wait(Some(60), 10_000), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn no_deadline_waits_the_daemon_default() {
+        assert_eq!(readiness_wait(None, 10_000), Duration::from_millis(10_000));
+    }
+
+    #[test]
+    fn a_deadline_of_zero_is_no_deadline() {
+        assert_eq!(
+            readiness_wait(Some(0), 10_000),
+            Duration::from_millis(10_000)
+        );
+    }
+
+    #[test]
+    fn a_deadline_above_the_maximum_is_capped_at_it() {
+        assert_eq!(
+            readiness_wait(Some(MAX_READINESS_DEADLINE_SECS + 1), 10_000),
+            Duration::from_secs(MAX_READINESS_DEADLINE_SECS)
+        );
     }
 }
