@@ -738,8 +738,8 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
     assert!(err.contains("and an enrolled fastenv watcher"), "{err}");
     assert!(
         err.contains(&format!(
-            "holds no fastenv token yet; the watcher binds nothing until the operator \
-             writes one issued to pid {}",
+            "token_file holds no fastenv token yet; the watcher binds nothing through it \
+             until the operator writes one issued to pid {}",
             c.pid()
         )),
         "{err}"
