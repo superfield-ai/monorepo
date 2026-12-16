@@ -4,7 +4,11 @@
 //! `bootstrap_admin` tests, against the same real CCSD and real Postgres.
 
 use super::*;
+
+// This test uses Postgres through melt_runtime::testpg (Env::new() / shared()). Referenced so the
+// containers_only guard sees the dependency in this file.
 use melt_auth::password::Seeded;
+use melt_runtime::testpg as _;
 
 /// The seed file's entry for one person, as carbonext's release seed names it.
 const SEED_PATH: &str = "/x/staging/people/engineer";

@@ -4294,11 +4294,14 @@ pub mod agent {
         let Ok(listener) =
             TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
         else {
-            // Say so on the job's own output, which the capture takes, and end
-            // the endpoint: a relay that cannot listen is not a relay that
-            // half works.
+            // Say so on the job's own output, which the capture takes, then
+            // exit the whole agent: a relay that cannot listen is not a relay
+            // that half works, and a live sibling thread would keep this
+            // process alive so the parent could not see the failure and retry.
             eprintln!("fastenv-relay: cannot listen on 127.0.0.1:{port}");
-            return;
+            // SAFETY: the agent is a forked process; exit without running the
+            // parent's atexit handlers.
+            unsafe { libc::_exit(1) };
         };
         let pool: Pool = Arc::new((
             Mutex::new(vec![PairState::Free; e.slots as usize]),

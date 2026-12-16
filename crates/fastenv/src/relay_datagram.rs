@@ -386,7 +386,10 @@ pub(super) fn agent_flow(e: &AgentEndpoint) {
     let fd = e.first_fd;
     let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)) else {
         eprintln!("fastenv-relay: cannot bind udp 127.0.0.1:{port}");
-        return;
+        // Exit the whole agent: a live sibling would keep the process up so the
+        // parent could not see the failure and retry (same as the TCP listen).
+        // SAFETY: the agent is a forked process; exit without atexit handlers.
+        unsafe { libc::_exit(1) };
     };
     let mut buf = vec![0u8; cap + 1];
     let (first, local) = loop {
