@@ -114,6 +114,9 @@ fn open(workload: Workload, faults: bool) -> Option<NativeHarness> {
     match started {
         Ok(h) => Some(h),
         Err(e) => {
+            if std::env::var("FASTENV_HOST_GRANT").as_deref() == Ok("1") {
+                panic!("native conformance provider: {e}");
+            }
             fastenv::conformance::record_skip(
                 env!("CARGO_CRATE_NAME"),
                 &format!("native conformance provider: {e}"),

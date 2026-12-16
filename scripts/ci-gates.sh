@@ -605,6 +605,15 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   fi
 fi
 
+if [ "${FASTENV_HOST_GRANT:-}" = "1" ]; then
+  if step "fastenv native-service profile (grant host)" check; then
+    # Required grant-host CI job path (fastenv-record-profile-lifecycle-conformance):
+    # executes the native-service conformance catalog and grant-host record-profile tests,
+    # reports executed case counts, and fails loudly on missing launcher/delegated cgroup.
+    check bash scripts/ci-fastenv-native-service-profile.sh
+  fi
+fi
+
 if step "seccomp profile" check; then
   # The launcher's seccomp allow list (fastenv::launcher, moved from melt-runtime by
   # fastenv-launcher-from-melt) is generated from a vendored, hash-pinned copy of moby's default

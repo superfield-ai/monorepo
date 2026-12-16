@@ -873,6 +873,26 @@ fn lifecycle(ctx: &Ctx) -> R {
     ctx.check(view(ctx, &scope)?.generation == Generation::new(1), || {
         "create did not make generation 1".into()
     })?;
+    // The scope has no incarnation yet. A same-owner create adopts the empty scope and advances the
+    // generation instead of refusing it.
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(ctx, "/bin/a2"),
+            },
+        ),
+    )?;
+    ctx.check(view(ctx, &scope)?.generation == Generation::new(2), || {
+        "adopting an empty scope did not make generation 2".into()
+    })?;
+    submit(ctx, &env(&s, &scope, Some(2), None, Mutation::Prepare))?;
+    let inc1 = view(ctx, &scope)?.incarnation.expect("prepared");
+    // Create is refused once the scope is occupied by a live incarnation.
     let x = refused(
         ctx,
         &env(
@@ -886,20 +906,18 @@ fn lifecycle(ctx: &Ctx) -> R {
         ),
     )?;
     ctx.check(x.field == "scope", || {
-        format!("a second create was refused on {:?}", x.field)
+        format!("create after prepare was refused on {:?}", x.field)
     })?;
-    submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
-    let inc1 = view(ctx, &scope)?.incarnation.expect("prepared");
     submit(
         ctx,
-        &env(&s, &scope, Some(1), Some(&inc1), Mutation::Activate),
+        &env(&s, &scope, Some(2), Some(&inc1), Mutation::Activate),
     )?;
     submit(
         ctx,
         &env(
             &s,
             &scope,
-            Some(1),
+            Some(2),
             None,
             Mutation::Replace {
                 spec: spec(ctx, "/bin/b"),
@@ -907,8 +925,8 @@ fn lifecycle(ctx: &Ctx) -> R {
         ),
     )?;
     let v = view(ctx, &scope)?;
-    ctx.check(v.generation == Generation::new(2), || {
-        "replace did not reach generation 2".into()
+    ctx.check(v.generation == Generation::new(3), || {
+        "replace did not reach generation 3".into()
     })?;
     ctx.check(
         v.incarnation.as_ref() == Some(&inc1) && v.lifecycle == Lifecycle::Running,
@@ -919,7 +937,7 @@ fn lifecycle(ctx: &Ctx) -> R {
         &env(
             &s,
             &scope,
-            Some(1),
+            Some(2),
             None,
             Mutation::Replace {
                 spec: spec(ctx, "/bin/c"),
@@ -929,10 +947,10 @@ fn lifecycle(ctx: &Ctx) -> R {
     ctx.check(x.field == "expected_generation", || {
         format!("refused on {:?}", x.field)
     })?;
-    submit(ctx, &env(&s, &scope, Some(2), None, Mutation::Prepare))?;
+    submit(ctx, &env(&s, &scope, Some(3), None, Mutation::Prepare))?;
     let inc2 = view(ctx, &scope)?.incarnation.expect("prepared");
     ctx.check(inc2 != inc1, || "an incarnation ID was reused".into())?;
-    let x = refused(ctx, &env(&s, &scope, Some(2), None, Mutation::Prepare))?;
+    let x = refused(ctx, &env(&s, &scope, Some(3), None, Mutation::Prepare))?;
     ctx.check(x.field == "incarnation", || {
         format!("a second live prepare was refused on {:?}", x.field)
     })?;

@@ -102,6 +102,9 @@ fn start_full() -> Option<NativeHarness> {
     match NativeHarness::start_integrated(&opts, Integrated::native_service()) {
         Ok(h) => Some(h),
         Err(e) => {
+            if std::env::var("FASTENV_HOST_GRANT").as_deref() == Ok("1") {
+                panic!("native-service profile harness: {e}");
+            }
             fastenv::conformance::record_skip(
                 env!("CARGO_CRATE_NAME"),
                 &format!("native-service profile harness: {e}"),
