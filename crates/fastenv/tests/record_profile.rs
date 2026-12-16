@@ -71,6 +71,23 @@ fn record_profile_refuses_an_unusable_launcher_by_name() {
     }
 }
 
+fn grant_host_prerequisites() -> Result<(), String> {
+    fastenv::grant::probe().map_err(|e| format!("fastenv-ns grant launcher unusable: {e}"))?;
+    // record-profile exercises native jobs through the throwaway server; a delegated
+    // cgroup subtree is required for the server to run jobs on a grant host.
+    let dir = home_dir("probe-cgroup");
+    let launched = fastenv::throwaway::ThrowawayServer::start(&fastenv::throwaway::Options {
+        launcher: fastenv::throwaway::Launcher::Named(std::path::PathBuf::from(
+            fastenv::grant::GRANT_PATH,
+        )),
+        parent: dir.path().join("srv"),
+        integrations: fastenv::throwaway::Integrations::default(),
+    })
+    .map_err(|e| format!("throwaway server cannot start on grant host: {e}"))?;
+    drop(launched);
+    Ok(())
+}
+
 #[test]
 fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serve_accepts() {
     let name =
@@ -84,6 +101,9 @@ fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serv
             ),
         );
         return;
+    }
+    if let Err(reason) = grant_host_prerequisites() {
+        panic!("{name}: missing grant-host prerequisite: {reason}");
     }
     let dir = home_dir("copy");
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -192,6 +212,9 @@ fn grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases
             ),
         );
         return;
+    }
+    if let Err(reason) = grant_host_prerequisites() {
+        panic!("{name}: missing grant-host prerequisite: {reason}");
     }
     let runs: u32 = std::env::var("FASTENV_IO_LOAD_RUNS")
         .map(|v| v.parse().expect("FASTENV_IO_LOAD_RUNS"))
