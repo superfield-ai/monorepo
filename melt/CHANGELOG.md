@@ -9,6 +9,14 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.4.2
+
+- Commit: `efb2ad3a1949c00c5d80c99259c7fe828ffe1614` (chore(melt): melt crates move to 0.4.2), on the trunk. The melt crate version there is 0.4.2.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October, 13 December and 14 December 2026). The version moves by patch: it carries fixes only.
+- Changes since `melt/v0.4.1`:
+  - fastenv relay/datagram agents exit the whole forked process when a listen bind fails, so the parent can observe the failure and retry with fresh ports instead of hanging on a live-but-not-listening agent.
+  - The melt password `released_hash` test carries the `melt_runtime::testpg` marker the containers-only guard requires for a file that opens Postgres connections.
+
 ## melt/v0.4.1
 
 - Commit: `17fc9aae4e6fbb86e4939373209ef7f778982bf1` (chore(melt): melt crates move to 0.4.1), on the trunk. The melt crate version there is 0.4.1.

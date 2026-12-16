@@ -1830,3 +1830,11 @@ Choice:
 - Every melt crate moves to 0.4.1, by patch for fixes (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
 - `melt/v0.4.1` names `17fc9aae4e6fbb86e4939373209ef7f778982bf1`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
 Alternatives: 0.5.0 (not taken: the release carries fixes, and no new surface).
+## 2026-12-16: `melt/v0.4.2` is cut for the relay bind-failure hang and containers-only test guard fixes since `melt/v0.4.1`
+
+Status: owner decision of 16 December 2026: fix the two gate failures on main and tag a melt version.
+Choice:
+- Every melt crate moves to 0.4.2, by patch for fixes (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
+- `melt/v0.4.2` names `efb2ad3a1949c00c5d80c99259c7fe828ffe1614`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
+Alternatives: 0.4.1 patch reuse (not taken: `melt/v0.4.1` is already tagged on an earlier commit).
+
