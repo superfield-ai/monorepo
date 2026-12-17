@@ -1837,4 +1837,10 @@ Choice:
 - Every melt crate moves to 0.4.2, by patch for fixes (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it. `MELT_VERSION` moves in the same commit.
 - `melt/v0.4.2` names `efb2ad3a1949c00c5d80c99259c7fe828ffe1614`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
 Alternatives: 0.4.1 patch reuse (not taken: `melt/v0.4.1` is already tagged on an earlier commit).
+## 2026-12-17: `melt/v0.5.0` is cut for image composition with a pinned precompiled runtime layout since `melt/v0.4.2`
 
+Status: owner decision of 17 December 2026: merge `melt-image-precompiled-runtime-dependencies` and tag a new melt release.
+Choice:
+- Every melt crate moves to 0.5.0, by minor for added behaviour (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it, including the exact `=X.Y.Z` pins. `MELT_VERSION` and the melt-etl no-store probe's own `Cargo.lock` move in the same commit.
+- `melt/v0.5.0` names `f5fb2e6ca534885601dcd0e6af965ebf203e18d3`, the commit that moves the version and nothing else. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
+Alternatives: 0.4.3 (not taken: image composition is new behaviour, not a fix).

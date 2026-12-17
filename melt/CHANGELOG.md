@@ -9,6 +9,15 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## melt/v0.5.0
+
+- Commit: `f5fb2e6ca534885601dcd0e6af965ebf203e18d3` (chore(melt): melt crates move to 0.5.0), on the trunk. The melt crate version there is 0.5.0.
+- Evidence tier: advisory. The tag is cut by hand with `git tag` by the planning session, without the sandboxed end-to-end gate (owner decisions, 31 October, 13 December and 14 December 2026). The version moves by minor: it adds behaviour.
+- Changes since `melt/v0.4.2`:
+  - `melt image build` composes a static application binary onto a local OCI runtime layout pinned by manifest digest (`--base-layout`, `--base-digest`), with `--mount-dir` points and `--env` overrides (`melt-image-precompiled-runtime-dependencies`). The build is deterministic, keeps the base files, and refuses a mismatched digest or blob, a wrong platform, and a conflicting application or mount path, publishing no layout then. A static entrypoint can launch a dynamically linked tool with the image's own loader and libraries on the unprivileged tier.
+  - The melt-auth `released_hash` test names the `melt_runtime::testpg::Scope` its seed connection uses, in place of an unused import that failed clippy.
+  - The melt-etl no-store probe's own `Cargo.lock` moves with the melt version, so its `--locked` build passes.
+
 ## melt/v0.4.2
 
 - Commit: `efb2ad3a1949c00c5d80c99259c7fe828ffe1614` (chore(melt): melt crates move to 0.4.2), on the trunk. The melt crate version there is 0.4.2.
