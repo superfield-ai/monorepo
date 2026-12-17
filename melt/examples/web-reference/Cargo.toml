@@ -1,7 +1,7 @@
 [package]
 name = "melt-example-web-reference"
 description = "Example: the reference web UI. A plain HTML and Alpine.js bundle served by melt-http. It signs users in with the browser session cookie from melt_auth::session and makes a melt-cred outside call. It serves a Chord surface and sends browser telemetry."
-version = "0.4.2"
+version = "0.5.0"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -11,14 +11,14 @@ name = "web-reference"
 path = "src/main.rs"
 
 [dependencies]
-melt-auth = { version = "0.4.2", path = "../../crates/melt-auth" }
-melt-core = { version = "0.4.2", path = "../../crates/melt-core" }
-melt-cred = { version = "0.4.2", path = "../../crates/melt-cred" }
-melt-http = { version = "0.4.2", path = "../../crates/melt-http" }
-melt-pg = { version = "0.4.2", path = "../../crates/melt-pg" }
-melt-telemetry = { version = "0.4.2", path = "../../crates/melt-telemetry" }
+melt-auth = { version = "0.5.0", path = "../../crates/melt-auth" }
+melt-core = { version = "0.5.0", path = "../../crates/melt-core" }
+melt-cred = { version = "0.5.0", path = "../../crates/melt-cred" }
+melt-http = { version = "0.5.0", path = "../../crates/melt-http" }
+melt-pg = { version = "0.5.0", path = "../../crates/melt-pg" }
+melt-telemetry = { version = "0.5.0", path = "../../crates/melt-telemetry" }
 # `content_type` and `is_hashed`, one copy shared with melt-web-host.
-melt-web-bundle = { version = "0.4.2", path = "../../crates/melt-web-bundle" }
+melt-web-bundle = { version = "0.5.0", path = "../../crates/melt-web-bundle" }
 http = "1"
 # HMAC-SHA256 signs the Chord join ticket (src/chord_ticket.rs). Cryptographic primitives are imported
 # (docs/engineering-strategy.md, "Buy versus build", step 4). Both are already in the lockfile through melt.
@@ -28,8 +28,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
-melt-data = { version = "0.4.2", path = "../../crates/melt-data" }
-melt-runtime = { version = "0.4.2", path = "../../crates/melt-runtime" }
+melt-data = { version = "0.5.0", path = "../../crates/melt-data" }
+melt-runtime = { version = "0.5.0", path = "../../crates/melt-runtime" }
 # The Chromium driver at crates/cdp-runner, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml). It is a
 # test driver for any page. This app links no wham renderer.
 cdp-runner = { version = "0.1.0", path = "../../../crates/cdp-runner" }
