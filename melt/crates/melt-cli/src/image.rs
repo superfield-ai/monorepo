@@ -1,7 +1,8 @@
 //! `melt image build`: one static binary plus web assets become a distroless OCI image layout.
 //!
-//! The image holds only `/app/<binary>`, the assets under `/app/web`, and a two-line `/etc/passwd` and
-//! `/etc/group`. It has no shell, no libc, and no package database. Its config names a numeric non-root user.
+//! A standalone image holds `/app/<binary>`, the assets under `/app/web`, and a two-line `/etc/passwd` and
+//! `/etc/group`. It has no shell, libc, or package database. A build may instead compose those application files
+//! over a verified, digest-pinned local runtime layout. Its config names a numeric non-root user.
 //! The layout is the one `melt deploy` imports (`layout:`), addressed by the manifest digest this command prints.
 //!
 //! A native deploy binds secret files and volumes onto paths the image must already hold, because a pinned tree is
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use flate2::write::GzEncoder;
-use melt_runtime::{Digest, ImageRef, ImageStore, Registry, Trust};
+use melt_runtime::{Digest, ImageRef, ImageStore, Registry, ResolvedImage, Trust};
 use serde_json::json;
 
 use crate::deploy::Spec;
@@ -531,10 +532,28 @@ fn put_blob(layout: &Path, bytes: &[u8]) -> Result<(Digest, u64), String> {
 
 /// Build the image into the OCI layout directory `out`, replacing its `index.json`.
 pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
+    build_image(spec, out, None)
+}
+
+fn build_image(spec: &BuildSpec, out: &Path, base: Option<&Base>) -> Result<Built, String> {
     let (uid, gid) = parse_user(&spec.user)?;
     let bin = fs::read(&spec.binary)
         .map_err(|e| format!("cannot read {}: {e}", spec.binary.display()))?;
     check_static(&bin, &spec.binary)?;
+    if base.is_some() {
+        let machine = u16::from_le_bytes([bin[18], bin[19]]);
+        let expected = match host_arch() {
+            "amd64" => 62,
+            "arm64" => 183,
+            _ => return Err("unsupported host architecture".into()),
+        };
+        if machine != expected {
+            return Err(format!(
+                "application ELF architecture is incompatible with linux/{}",
+                host_arch()
+            ));
+        }
+    }
     let name = spec
         .binary
         .file_name()
@@ -546,30 +565,35 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
     tree.insert("app".to_string(), Node::Dir);
     tree.insert(format!("app/{name}"), Node::File(bin, 0o755));
     if let Some(assets) = &spec.assets {
+        if base.is_some() && name == "web" {
+            return Err("the application /app/web conflicts with the assets directory".into());
+        }
         tree.insert("app/web".to_string(), Node::Dir);
         walk(assets, "app/web", &mut tree)?;
     }
-    tree.insert("etc".to_string(), Node::Dir);
-    tree.insert(
-        "etc/passwd".to_string(),
-        Node::File(
-            format!(
-                "root:x:0:0:root:/nonexistent:/sbin/nologin\nnonroot:x:{uid}:{gid}:nonroot:/nonexistent:/sbin/nologin\n"
-            )
-            .into_bytes(),
-            0o644,
-        ),
-    );
-    tree.insert(
-        "etc/group".to_string(),
-        Node::File(format!("root:x:0:\nnonroot:x:{gid}:\n").into_bytes(), 0o644),
-    );
+    if base.is_none() {
+        tree.insert("etc".to_string(), Node::Dir);
+        let passwd = format!(
+            "root:x:0:0:root:/nonexistent:/sbin/nologin\nnonroot:x:{uid}:{gid}:nonroot:/nonexistent:/sbin/nologin\n"
+        );
+        tree.insert(
+            "etc/passwd".to_string(),
+            Node::File(passwd.into_bytes(), 0o644),
+        );
+        tree.insert(
+            "etc/group".to_string(),
+            Node::File(format!("root:x:0:\nnonroot:x:{gid}:\n").into_bytes(), 0o644),
+        );
+    }
     let points: Vec<(PointKind, &String)> = spec
         .mount_dirs
         .iter()
         .map(|p| (PointKind::Dir, p))
         .chain(spec.mount_files.iter().map(|p| (PointKind::File, p)))
         .collect();
+    if let Some(base) = base {
+        return compose(spec, out, base, tree, &points, name);
+    }
     add_points(&mut tree, &points)?;
     let paths: Vec<String> = tree.keys().cloned().collect();
     for p in &paths {
@@ -617,12 +641,156 @@ pub fn build(spec: &BuildSpec, out: &Path) -> Result<Built, String> {
     Ok(Built { digest, entrypoint })
 }
 
-/// The upstream image `melt image extend` adds points to.
+/// The image `melt image extend` adds points to, or `melt image build` adds an application to.
 pub enum Base {
     /// `name@sha256:<hex>`, pulled from its registry.
     Registry(String),
     /// The image a digest names in an OCI layout on disk.
     Layout(PathBuf, Digest),
+}
+
+/// Check that the base config's uncompressed layer digests describe its manifest's layers.
+fn verify_diff_ids(
+    layout: &Path,
+    manifest: &serde_json::Value,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    let layers = manifest["layers"]
+        .as_array()
+        .ok_or("the base manifest has no layers")?;
+    let ids = config["rootfs"]["diff_ids"]
+        .as_array()
+        .ok_or("the base config names no rootfs.diff_ids")?;
+    if layers.len() != ids.len() {
+        return Err("the base config's diff_ids count does not match its layers".into());
+    }
+    for (layer, expected) in layers.iter().zip(ids) {
+        let digest = descriptor(layer)?;
+        let file = fs::File::open(layout.join("blobs/sha256").join(digest.hex()))
+            .map_err(|e| format!("cannot read blob {digest}: {e}"))?;
+        let media = layer["mediaType"].as_str().unwrap_or_default();
+        let mut input: Box<dyn Read> = if media.ends_with("gzip") {
+            Box::new(flate2::read::MultiGzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = input
+                .read(&mut buf)
+                .map_err(|e| format!("cannot decompress blob {digest}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        let hex: String = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let actual = format!("sha256:{hex}");
+        if expected.as_str() != Some(actual.as_str()) {
+            return Err(format!(
+                "the base layer {digest} does not match its diff_id"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Write into `out` an OCI layout of `base` plus one layer: the application in `tree` and its points. Nothing is
+/// written to `out` unless the whole run succeeds.
+fn compose(
+    spec: &BuildSpec,
+    out: &Path,
+    base: &Base,
+    mut tree: BTreeMap<String, Node>,
+    points: &[(PointKind, &String)],
+    name: &str,
+) -> Result<Built, String> {
+    let (uid, gid) = parse_user(&spec.user)?;
+    for value in &spec.env {
+        if value.split_once('=').is_none_or(|(key, _)| key.is_empty()) || value.contains('\0') {
+            return Err(format!(
+                "--env {value:?} must be KEY=VALUE with a nonempty key and no NUL"
+            ));
+        }
+    }
+    for (_, point) in points {
+        let rel = point_path(point)?;
+        if tree.iter().any(|(path, node)| {
+            matches!(node, Node::File(..))
+                && path
+                    .strip_prefix(rel)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        }) {
+            return Err(format!(
+                "the image point {point:?} would hide an application file"
+            ));
+        }
+    }
+    add_points(&mut tree, points)?;
+    let paths: Vec<String> = tree.keys().cloned().collect();
+    for p in &paths {
+        add_parents(&mut tree, p);
+    }
+    // `resolve` inside refuses a base for another platform.
+    let mut base = OpenBase::open(base, out)?;
+    verify_diff_ids(base.store.root(), &base.manifest, &base.config)?;
+    let Unpacked { held, dirs } = layout_tree(base.store.root(), &base.image.manifest)?;
+    for (path, node) in &mut tree {
+        if path.split('/').any(|part| part.starts_with(".wh.")) {
+            return Err(format!(
+                "/{path} is refused: whiteout names are not allowed"
+            ));
+        }
+        match (held.get(path), &*node) {
+            (None, _) => {}
+            (Some(Held::Dir), Node::Dir) => {
+                if let Some(meta) = dirs.get(path) {
+                    *node = Node::BaseDir(*meta);
+                }
+            }
+            _ => return Err(format!("/{path} conflicts with the base image")),
+        }
+    }
+    if let Some(Node::BaseDir(meta)) = tree.get("app") {
+        let bit = if meta.uid == u64::from(uid) {
+            0o100
+        } else if meta.gid == u64::from(gid) {
+            0o010
+        } else {
+            0o001
+        };
+        if meta.mode & bit == 0 {
+            return Err(format!(
+                "/app in the base image is not searchable by user {uid}:{gid}"
+            ));
+        }
+    }
+
+    let entrypoint = format!("/app/{name}");
+    let config = &mut base.config["config"];
+    config["Entrypoint"] = json!([entrypoint]);
+    config["User"] = json!(format!("{uid}:{gid}"));
+    config["WorkingDir"] = json!("/app");
+    // The base's default arguments are for its own entrypoint.
+    if let Some(fields) = config.as_object_mut() {
+        fields.remove("Cmd");
+    }
+    // Keep the runtime's environment, replacing only keys the application names.
+    let mut env = config["Env"].as_array().cloned().unwrap_or_default();
+    for value in &spec.env {
+        let key = value.split('=').next();
+        env.retain(|held| held.as_str().and_then(|held| held.split('=').next()) != key);
+        env.push(value.clone().into());
+    }
+    config["Env"] = env.into();
+    let digest = base.publish(&tree, "melt image build", out)?;
+    Ok(Built { digest, entrypoint })
 }
 
 /// The layer that gives `base` the points it lacks: each missing point as an empty entry, with its parents. A parent
@@ -683,7 +851,7 @@ fn point_layer(
     Ok(layer)
 }
 
-/// A directory beside `--out` where an extend works. It is removed however the run ends.
+/// A directory beside `--out` where an extend or a composition works. It is removed however the run ends.
 struct Staging(PathBuf);
 
 impl Staging {
@@ -751,6 +919,113 @@ fn fetch_base(store: &ImageStore, base: &Base) -> Result<Digest, String> {
     }
 }
 
+/// A verified base image in a staging directory beside `--out`, ready for one more layer.
+struct OpenBase {
+    staging: Staging,
+    store: ImageStore,
+    image: ResolvedImage,
+    manifest: serde_json::Value,
+    config: serde_json::Value,
+}
+
+impl OpenBase {
+    fn open(base: &Base, out: &Path) -> Result<OpenBase, String> {
+        check_empty(out)?;
+        let staging = Staging::beside(out)?;
+        let store = ImageStore::open(staging.0.join("base")).map_err(|e| e.to_string())?;
+        let named = fetch_base(&store, base)?;
+        let image = store.resolve(&named).map_err(|e| e.to_string())?;
+        let json_of = |digest: &Digest| -> Result<serde_json::Value, String> {
+            serde_json::from_slice(&layout_blob(store.root(), digest)?)
+                .map_err(|e| format!("blob {digest} is not JSON: {e}"))
+        };
+        let manifest = json_of(&image.manifest)?;
+        let config = json_of(&image.config_digest)?;
+        Ok(OpenBase {
+            staging,
+            store,
+            image,
+            manifest,
+            config,
+        })
+    }
+
+    /// Put `layer` on top of the base's own layers and move the finished layout to `out`.
+    fn publish(
+        self,
+        layer: &BTreeMap<String, Node>,
+        created_by: &str,
+        out: &Path,
+    ) -> Result<Digest, String> {
+        let OpenBase {
+            staging,
+            store,
+            image,
+            mut manifest,
+            mut config,
+        } = self;
+        let new = staging.0.join("out");
+        let blobs = new.join("blobs/sha256");
+        fs::create_dir_all(&blobs)
+            .map_err(|e| format!("cannot create {}: {e}", blobs.display()))?;
+        fs::write(new.join("oci-layout"), br#"{"imageLayoutVersion":"1.0.0"}"#)
+            .map_err(|e| e.to_string())?;
+        for held in &image.layers {
+            let to = blobs.join(held.digest.hex());
+            // An image may name one layer twice.
+            if !to.exists() {
+                fs::rename(store.blob_path(&held.digest), &to)
+                    .map_err(|e| format!("cannot move blob {}: {e}", held.digest))?;
+            }
+        }
+
+        let tar = layer_tar(layer)?;
+        let (layer_d, layer_size) = put_blob(&new, &gzip(&tar)?)?;
+        config["rootfs"]["diff_ids"]
+            .as_array_mut()
+            .ok_or("the base config names no rootfs.diff_ids")?
+            .push(Digest::of(&tar).to_string().into());
+        // A history, where there is one, has an entry for each layer. It carries no time.
+        if let Some(history) = config.get_mut("history").and_then(|h| h.as_array_mut()) {
+            history.push(json!({"created_by": created_by}));
+        }
+        let (config_d, config_size) = put_blob(
+            &new,
+            &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+        )?;
+
+        let media = manifest["mediaType"]
+            .as_str()
+            .unwrap_or(MANIFEST_TYPE)
+            .to_string();
+        let layer_type = if media == DOCKER_MANIFEST_TYPE {
+            DOCKER_LAYER_TYPE
+        } else {
+            LAYER_TYPE
+        };
+        let described = manifest["config"]
+            .as_object_mut()
+            .ok_or("the base manifest names no config")?;
+        // An inline copy of the base config would no longer be the config.
+        described.remove("data");
+        described.insert("digest".into(), config_d.to_string().into());
+        described.insert("size".into(), config_size.into());
+        manifest["layers"]
+            .as_array_mut()
+            .ok_or("the base manifest has no layers")?
+            .push(
+                json!({"mediaType": layer_type, "digest": layer_d.to_string(), "size": layer_size}),
+            );
+        let (digest, size) = put_blob(
+            &new,
+            &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
+        )?;
+        write_index(&new, &media, &digest, size)?;
+        fs::rename(&new, out).map_err(|e| format!("cannot write --out {}: {e}", out.display()))?;
+        Ok(digest)
+    }
+}
+
 /// Write into `out` an OCI layout of `base` plus one layer of empty points, and return the new manifest digest. Of an
 /// index, this host's linux child is extended. The base layers keep their bytes, and the config keeps all it had,
 /// with the new layer's diff ID added. Nothing is written to `out` unless the whole run succeeds. The output depends
@@ -783,77 +1058,12 @@ pub fn extend(
             "the image point {path:?} is refused: a name that starts with \".wh.\" is a whiteout in a layer"
         ));
     }
-    check_empty(out)?;
-
-    let staging = Staging::beside(out)?;
-    let store = ImageStore::open(staging.0.join("base")).map_err(|e| e.to_string())?;
-    let named = fetch_base(&store, base)?;
-    let image = store.resolve(&named).map_err(|e| e.to_string())?;
-    let layer = point_layer(&layout_tree(store.root(), &image.manifest)?, &points)?;
-
-    let json_of = |digest: &Digest| -> Result<serde_json::Value, String> {
-        serde_json::from_slice(&layout_blob(store.root(), digest)?)
-            .map_err(|e| format!("blob {digest} is not JSON: {e}"))
-    };
-    let mut manifest = json_of(&image.manifest)?;
-    let mut config = json_of(&image.config_digest)?;
-
-    let new = staging.0.join("out");
-    let blobs = new.join("blobs/sha256");
-    fs::create_dir_all(&blobs).map_err(|e| format!("cannot create {}: {e}", blobs.display()))?;
-    fs::write(new.join("oci-layout"), br#"{"imageLayoutVersion":"1.0.0"}"#)
-        .map_err(|e| e.to_string())?;
-    for held in &image.layers {
-        let to = blobs.join(held.digest.hex());
-        // An image may name one layer twice.
-        if !to.exists() {
-            fs::rename(store.blob_path(&held.digest), &to)
-                .map_err(|e| format!("cannot move blob {}: {e}", held.digest))?;
-        }
-    }
-
-    let tar = layer_tar(&layer)?;
-    let (layer_d, layer_size) = put_blob(&new, &gzip(&tar)?)?;
-    config["rootfs"]["diff_ids"]
-        .as_array_mut()
-        .ok_or("the base config names no rootfs.diff_ids")?
-        .push(Digest::of(&tar).to_string().into());
-    // A history, where there is one, has an entry for each layer. It carries no time.
-    if let Some(history) = config.get_mut("history").and_then(|h| h.as_array_mut()) {
-        history.push(json!({"created_by": "melt image extend"}));
-    }
-    let (config_d, config_size) = put_blob(
-        &new,
-        &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+    let base = OpenBase::open(base, out)?;
+    let layer = point_layer(
+        &layout_tree(base.store.root(), &base.image.manifest)?,
+        &points,
     )?;
-
-    let media = manifest["mediaType"]
-        .as_str()
-        .unwrap_or(MANIFEST_TYPE)
-        .to_string();
-    let layer_type = if media == DOCKER_MANIFEST_TYPE {
-        DOCKER_LAYER_TYPE
-    } else {
-        LAYER_TYPE
-    };
-    let described = manifest["config"]
-        .as_object_mut()
-        .ok_or("the base manifest names no config")?;
-    // An inline copy of the base config would no longer be the config.
-    described.remove("data");
-    described.insert("digest".into(), config_d.to_string().into());
-    described.insert("size".into(), config_size.into());
-    manifest["layers"]
-        .as_array_mut()
-        .ok_or("the base manifest has no layers")?
-        .push(json!({"mediaType": layer_type, "digest": layer_d.to_string(), "size": layer_size}));
-    let (digest, size) = put_blob(
-        &new,
-        &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
-    )?;
-    write_index(&new, &media, &digest, size)?;
-    fs::rename(&new, out).map_err(|e| format!("cannot write --out {}: {e}", out.display()))?;
-    Ok(digest)
+    base.publish(&layer, "melt image extend", out)
 }
 
 fn write_index(layout: &Path, media: &str, digest: &Digest, size: u64) -> Result<(), String> {
@@ -872,7 +1082,7 @@ fn write_index(layout: &Path, media: &str, digest: &Digest, size: u64) -> Result
     .map_err(|e| e.to_string())
 }
 
-const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image extend (--base <name>@sha256:<hex> | --base-layout <dir> --base-digest sha256:<hex>) --out <layout-dir> [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image verify <layout-dir>";
+const USAGE: &str = "usage: melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--base-layout <dir> --base-digest sha256:<hex>] [--user <uid[:gid]>] [--env KEY=VALUE]... [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image extend (--base <name>@sha256:<hex> | --base-layout <dir> --base-digest sha256:<hex>) --out <layout-dir> [--mount-dir <path>]... [--mount-file <path>]... [--points-from <spec.yaml> --repository <repository>] | melt image verify <layout-dir>";
 
 /// The manifest digest of the layout's image, the one [`build`] returns: `manifests[0]` of `index.json`, whose blob
 /// is read and checked against it.
@@ -994,6 +1204,8 @@ fn build_cli(args: &[String]) -> Result<String, String> {
     let mut user = DEFAULT_USER.to_string();
     let mut env = Vec::new();
     let mut points = PointFlags::default();
+    let mut base_layout = None;
+    let mut base_digest = None;
     read_flags(args, &mut points, |flag, value| {
         match flag {
             "--binary" => binary = Some(PathBuf::from(value)),
@@ -1001,6 +1213,8 @@ fn build_cli(args: &[String]) -> Result<String, String> {
             "--assets" => assets = Some(PathBuf::from(value)),
             "--user" => user = value,
             "--env" => env.push(value),
+            "--base-layout" => base_layout = Some(PathBuf::from(value)),
+            "--base-digest" => base_digest = Some(value),
             _ => return false,
         }
         true
@@ -1017,7 +1231,18 @@ fn build_cli(args: &[String]) -> Result<String, String> {
         mount_dirs,
         mount_files,
     };
-    let b = build(&spec, &out)?;
+    let base = match (base_layout, base_digest) {
+        (None, None) => None,
+        (Some(path), Some(digest)) => Some(Base::Layout(
+            path,
+            Digest::parse(&digest).map_err(|e| format!("--base-digest: {e}"))?,
+        )),
+        _ => return Err("--base-layout and --base-digest go together".into()),
+    };
+    let b = match &base {
+        Some(_) => build_image(&spec, &out, base.as_ref())?,
+        None => build(&spec, &out)?,
+    };
     Ok(format!(
         "layout: {}\nentrypoint: {}\ndigest: {}\n",
         out.display(),

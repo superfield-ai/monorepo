@@ -291,6 +291,106 @@ fn a_built_image_deploys_by_digest_as_a_non_root_numeric_user_and_serves() {
     assert!(line.contains("healthy"), "{out}");
 }
 
+#[test]
+fn a_composed_image_runs_its_dynamic_child_on_the_unprivileged_tier() {
+    let d = Dirs::new("compose-runtime");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../melt-runtime/tests/fixtures/hello_service.rs");
+    let child = d.dir.join("dynamic-helper");
+    assert!(Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "panic=abort",
+            "-o"
+        ])
+        .arg(&child)
+        .arg(source)
+        .status()
+        .unwrap()
+        .success());
+    let deps = Command::new("ldd").arg(&child).output().unwrap();
+    assert!(deps.status.success());
+    let triple = if cfg!(target_arch = "aarch64") {
+        "aarch64-linux-gnu"
+    } else {
+        "x86_64-linux-gnu"
+    };
+    let mut entries = vec![file("bin/helper", &fs::read(&child).unwrap(), 0o755)];
+    let mut seen = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&deps.stdout).lines() {
+        let candidate = if let Some((_, rest)) = line.split_once("=>") {
+            rest.split_whitespace().next()
+        } else {
+            line.split_whitespace().next()
+        };
+        if let Some(p) = candidate.filter(|p| p.starts_with('/')) {
+            let name = Path::new(p).file_name().unwrap().to_str().unwrap();
+            if seen.insert(name.to_owned()) {
+                entries.push(file(
+                    &format!("lib/{triple}/{name}"),
+                    &fs::read(p).unwrap(),
+                    0o755,
+                ));
+            }
+        }
+    }
+    assert!(seen.contains("libc.so.6"), "libc fixture missing");
+    assert!(
+        seen.iter()
+            .any(|name| name.starts_with("ld-linux") || name.starts_with("ld-musl")),
+        "loader fixture missing"
+    );
+    let base = d.dir.join("runtime-base");
+    let pinned = write_image(&base, &Image::new(vec![entries]))
+        .digest
+        .to_string();
+    let layout = d.dir.join("composed");
+    let (code, out, err) = build(&[
+        "--binary",
+        path(hello_binary()),
+        "--base-layout",
+        path(&base),
+        "--base-digest",
+        &pinned,
+        "--out",
+        path(&layout),
+        "--env",
+        "PATH=/bin",
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    let digest = digest_of(&out);
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let spec = format!("release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: sample-app@{digest}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    ports: [0]\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n", root=d.dir.join("runtime").display(), layout=layout.display());
+    fs::write(d.dir.join("deploy.yaml"), spec).unwrap();
+    let (code, out, err) = d.deploy(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .write_all(b"GET /spawn/helper HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.contains("exit=0\n"), "{response}");
+    for name in ["libc=", "loader="] {
+        let line = response
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("{response}"));
+        assert!(
+            line.contains("/containers/") && line.contains("/root/"),
+            "{line}"
+        );
+    }
+}
+
 /// A native spec where `api`, the `seed` job and a scaled worker share the repository `registry.example/app`, and
 /// `db` uses another. `root` is the directory every host path lies under.
 fn points_spec(root: &str) -> String {
@@ -656,6 +756,202 @@ fn base_layout(dir: &Path) -> String {
     let m = put(dir, &serde_json::to_vec(&manifest).unwrap());
     fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
     m["digest"].as_str().unwrap().to_string()
+}
+
+/// `melt image build` of the hello-service over a pinned runtime layout, with one mount point and one variable.
+fn compose(base: &Path, pin: &str, out: &Path, extra: &[&str]) -> (i32, String, String) {
+    let mut args = vec![
+        "--binary",
+        path(hello_binary()),
+        "--base-layout",
+        path(base),
+        "--base-digest",
+        pin,
+        "--out",
+        path(out),
+        "--user",
+        "123:456",
+        "--mount-dir",
+        "/run/data",
+        "--env",
+        "LANG=C",
+    ];
+    args.extend_from_slice(extra);
+    build(&args)
+}
+
+/// Write into `layout` a variant of its image `digest`: `change` edits the config, and `layer`, where given, goes on
+/// top. Every blob is correctly hashed. Returns the variant's manifest digest.
+fn variant(
+    layout: &Path,
+    digest: &str,
+    layer: Option<&[Entry]>,
+    change: impl FnOnce(&mut serde_json::Value),
+) -> String {
+    let mut manifest = json_blob(layout, digest);
+    let mut config = json_blob(layout, manifest["config"]["digest"].as_str().unwrap());
+    if let Some(entries) = layer {
+        let (gz, diff_id) = gz_layer(entries);
+        let mut desc = put(layout, &gz);
+        desc["mediaType"] = "application/vnd.oci.image.layer.v1.tar+gzip".into();
+        manifest["layers"].as_array_mut().unwrap().push(desc);
+        let ids = config["rootfs"]["diff_ids"].as_array_mut().unwrap();
+        ids.push(diff_id.into());
+    }
+    change(&mut config);
+    let mut desc = put(layout, &serde_json::to_vec(&config).unwrap());
+    desc["mediaType"] = manifest["config"]["mediaType"].clone();
+    manifest["config"] = desc;
+    let m = put(layout, &serde_json::to_vec(&manifest).unwrap());
+    m["digest"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_composed_image_is_reproducible_and_keeps_the_pinned_runtime() {
+    let d = Dirs::new("compose");
+    let base = d.dir.join("base");
+    let plain = base_layout(&base);
+    // Default arguments belong to the runtime's own entrypoint.
+    let pin = variant(&base, &plain, None, |c| {
+        c["config"]["Cmd"] = serde_json::json!(["postgres"])
+    });
+    let assets = d.assets();
+    let extra = ["--assets", path(&assets), "--mount-file", "/run/key"];
+    let first = d.dir.join("first");
+    let (code, so, se) = compose(&base, &pin, &first, &extra);
+    assert_eq!(code, 0, "{so}{se}");
+    let digest = digest_of(&so);
+    // Let the clock move: nothing time-dependent may reach the output.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (code, so, se) = compose(&base, &pin, &d.dir.join("second"), &extra);
+    assert_eq!(code, 0, "{so}{se}");
+    assert_eq!(digest, digest_of(&so));
+
+    // The base layers stay, byte for byte, below one new layer.
+    let (manifest, held) = (json_blob(&first, &digest), json_blob(&base, &pin));
+    let (layers, below) = (
+        manifest["layers"].as_array().unwrap(),
+        held["layers"].as_array().unwrap(),
+    );
+    assert_eq!(layers.len(), below.len() + 1);
+    assert_eq!(&layers[..below.len()], &below[..]);
+    for layer in below {
+        let blob = layer["digest"].as_str().unwrap();
+        assert_eq!(
+            fs::read(blob_path(&first, blob)).unwrap(),
+            fs::read(blob_path(&base, blob)).unwrap()
+        );
+    }
+    // The new layer adds the application and the points, and replaces no base file, mode or owner.
+    assert_eq!(
+        added(&first, &digest),
+        [
+            "app",
+            "app/hello",
+            "app/web",
+            "app/web/css",
+            "app/web/css/app.css",
+            "app/web/index.html",
+            "run",
+            "run/data",
+            "run/key"
+        ]
+    );
+    let after = merged(&first, &digest);
+    for (name, entry) in merged(&base, &pin) {
+        assert_eq!(after[&name], entry, "{name}");
+    }
+    assert_eq!(after["run/data"].0, tar::EntryType::Directory);
+    assert_eq!(after["run/key"].0, tar::EntryType::Regular);
+
+    let config = json_blob(&first, manifest["config"]["digest"].as_str().unwrap());
+    assert_eq!(
+        config["config"],
+        serde_json::json!({
+            "Entrypoint": ["/app/hello"],
+            "Env": ["PGDATA=/var/lib/postgresql/data", "LANG=C"],
+            "User": "123:456",
+            "WorkingDir": "/app",
+        })
+    );
+    assert_eq!(config["rootfs"]["diff_ids"].as_array().unwrap().len(), 3);
+    assert_no_staging(&d.dir);
+}
+
+#[test]
+fn a_composition_refuses_a_bad_base_or_a_conflicting_path_and_publishes_nothing() {
+    use tar::EntryType::{Directory as D, Regular as F};
+    let d = Dirs::new("compose-refuse");
+    let base = d.dir.join("base");
+    let good = base_layout(&base);
+    let refuse = |name: &str, base: &Path, pin: &str, extra: &[&str], why: &str| {
+        let out = d.dir.join(name);
+        let (code, so, se) = compose(base, pin, &out, extra);
+        assert_ne!(code, 0, "{name}: {so}");
+        assert!(se.contains(why), "{name}: {se}");
+        assert!(!out.exists(), "{name} left an output");
+        assert_no_staging(&d.dir);
+    };
+
+    // A path the runtime already holds, or reaches through a link.
+    let conflict = "conflicts with the base image";
+    for (name, extra) in [
+        ("point-on-file", ["--mount-file", "/usr/hello"]),
+        ("point-dir-on-file", ["--mount-dir", "/usr/hello"]),
+        ("point-below-link", ["--mount-dir", "/var/run/data"]),
+    ] {
+        refuse(name, &base, &good, &extra, conflict);
+    }
+    let taken = variant(
+        &base,
+        &good,
+        Some(&[("app/hello", F, 0o755, 0, "x")]),
+        |_| {},
+    );
+    refuse("app-on-file", &base, &taken, &[], conflict);
+    // A point that would hide the application, and a malformed variable.
+    let hide = "hide an application file";
+    refuse("hide-app", &base, &good, &["--mount-dir", "/app"], hide);
+    let binary = ["--mount-file", "/app/hello"];
+    refuse("hide-binary", &base, &good, &binary, hide);
+    refuse("bad-env", &base, &good, &["--env", "PATH"], "KEY=VALUE");
+    // A root-only /app would make the declared non-root entrypoint inaccessible.
+    let locked = variant(&base, &good, Some(&[("app", D, 0o700, 0, "")]), |_| {});
+    refuse("locked-app", &base, &locked, &[], "not searchable");
+
+    let other = variant(&base, &good, None, |c| c["architecture"] = "s390x".into());
+    refuse("platform", &base, &other, &[], "is for linux/s390x");
+    // Correctly hashed blobs can still claim the wrong uncompressed digest.
+    let none = variant(&base, &good, None, |c| {
+        c["rootfs"]["diff_ids"] = serde_json::json!([])
+    });
+    refuse("diff-count", &base, &none, &[], "diff_ids count");
+    let wrong = variant(&base, &good, None, |c| {
+        c["rootfs"]["diff_ids"][0] = format!("sha256:{}", "0".repeat(64)).into()
+    });
+    refuse(
+        "diff-hash",
+        &base,
+        &wrong,
+        &[],
+        "does not match its diff_id",
+    );
+
+    // A pin the layout does not hold, then each blob the pin reaches, changed in place.
+    let absent = format!("sha256:{}", "a".repeat(64));
+    refuse("absent", &base, &absent, &[], &"a".repeat(64));
+    let manifest = json_blob(&base, &good);
+    for (name, digest) in [
+        ("manifest", good.as_str()),
+        ("config", manifest["config"]["digest"].as_str().unwrap()),
+        ("layer", manifest["layers"][0]["digest"].as_str().unwrap()),
+    ] {
+        let copy = d.dir.join(format!("base-{name}"));
+        assert_eq!(base_layout(&copy), good);
+        // The same length, so only the digest can tell.
+        flip_byte(&blob_path(&copy, digest));
+        refuse(name, &copy, &good, &[], "its content hashes to");
+    }
 }
 
 /// The uncompressed tar of one gzip layer blob of a layout.
@@ -1162,6 +1458,27 @@ fn a_plan_accepts_a_snapshot_database_that_names_the_extended_layout() {
         )
     };
     let (code, text) = plan(&out, &digest);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("db: create"), "{text}");
+    let composed = root.join("composed");
+    let (code, so, se) = build(&[
+        "--binary",
+        path(hello_binary()),
+        "--base-layout",
+        path(&base),
+        "--base-digest",
+        &base_digest,
+        "--out",
+        path(&composed),
+        "--mount-dir",
+        "/run/snapshot",
+        "--mount-dir",
+        "/run/pg-brokers",
+        "--mount-dir",
+        "/var/lib/postgresql/data",
+    ]);
+    assert_eq!(code, 0, "{so}{se}");
+    let (code, text) = plan(&composed, &digest_of(&so));
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("db: create"), "{text}");
     // The control: the plan reads the layout, and the base lacks the database's own volume point.
