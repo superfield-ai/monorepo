@@ -773,6 +773,65 @@ fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libr
     );
 }
 
+#[test]
+fn a_static_application_starts_an_image_supplied_dynamic_child() {
+    let Some(host) = Host::new("static-child") else {
+        return;
+    };
+    let mut image = dynamic_image(&host);
+    image.layers.push(vec![file(
+        "app/hello",
+        &fs::read(hello_binary()).unwrap(),
+        0o755,
+    )]);
+    image.entrypoint = vec!["/app/hello".into()];
+    let (digest, _) = host.add(&image);
+    let port = free_port();
+    host.rt()
+        .deploy(&spec("static-child", &digest, port))
+        .unwrap();
+    let tree = host.container_dir("static-child").join("root");
+    let result = host.get("static-child", port, "/spawn/helper");
+    assert!(result.starts_with("exit=0\n"), "{result}");
+    assert!(
+        report_field(&result, "libc").starts_with(&tree.display().to_string()),
+        "{result}"
+    );
+    assert!(
+        report_field(&result, "loader").starts_with(&tree.display().to_string()),
+        "{result}"
+    );
+    let mut missing = dynamic_image(&host);
+    assert!(
+        missing.layers[0]
+            .iter()
+            .any(|entry| matches!(entry, Entry::File(path, _, _) if path.ends_with("/libc.so.6"))),
+        "libc fixture missing before defeat"
+    );
+    missing.layers[0]
+        .retain(|entry| !matches!(entry, Entry::File(path, _, _) if path.ends_with("/libc.so.6")));
+    missing.layers.push(vec![file(
+        "app/hello",
+        &fs::read(hello_binary()).unwrap(),
+        0o755,
+    )]);
+    missing.entrypoint = vec!["/app/hello".into()];
+    let (digest, _) = host.add(&missing);
+    let port = free_port();
+    host.rt()
+        .deploy(&spec("missing-lib", &digest, port))
+        .unwrap();
+    let result = host.get("missing-lib", port, "/spawn/helper");
+    assert!(
+        !result.starts_with("exit=0\n"),
+        "missing libc must fail: {result}"
+    );
+    assert!(
+        result.contains("libc.so.6") && result.contains("cannot open shared object file"),
+        "expected the loader to report the missing libc: {result}"
+    );
+}
+
 /// An image program at a path every host also has, so a path that reached the host would find the host's file
 /// there, and Landlock would refuse it with EACCES.
 const BOTH: &str = "/usr/bin/env";
