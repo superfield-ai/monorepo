@@ -2,8 +2,15 @@
 
 The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
-## Unreleased
+## 0.26.0
 
+- `show` and `show-plan` print no `RELEASE DUE` line for a completed plan
+  group, their `--json` output has no `release_due` list, and `merge-feature`
+  prints no `release:` reminder (`forgectl-no-release-due-for-groups`, owner
+  decision of 15 December 2026).
+- The `replan` and `spec` skills and the plugin README say who runs
+  `force-close`: `--merged` is for work already on trunk, and `--wontfix` is
+  the owner's alone. The forgectl plugin is 0.33.39.
 - Plan groups organize work only (`forgectl-groups-are-not-releases`, owner
   concern of 15 December 2026). `forgectl release-tag` is removed: clap
   answers `unrecognized subcommand 'release-tag'`. flowd refuses a `release-tag`
