@@ -22,5 +22,5 @@ Require a feature id from the invoking request; if it is missing, ask rather tha
 
 Two things this command must not do:
 
-- **Don't set status.** `set-status` is removed and refuses every value, and forgectl derives readiness from git and CI on purpose. Closing a feature without a gated merge is `force-close`, the owner's plan cleanup only. Use `<bin> sync-all <id>` to refresh state from reality.
+- **Don't set status.** `set-status` is removed and refuses every value, and forgectl derives readiness from git and CI on purpose. Closing a feature without a gated merge is `force-close`, for plan cleanup only: `--merged` when the work is already on trunk, and `--wontfix` by the owner only. Use `<bin> sync-all <id>` to refresh state from reality.
 - **Don't touch dependencies, group membership, or parallelism.** Those reshape the plan, not the spec — use the `replan` skill.

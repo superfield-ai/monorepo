@@ -74,16 +74,23 @@ check() {
     done
   fi
 
-  # Rule 4: the strategy says only the owner runs `force-close`, only for plan cleanup; AGENTS.md has one instruction
-  # line on `force-close`, and it points at that rule.
-  grep -E 'Only the owner runs `forgectl force-close`' "$strategy" | grep -q 'plan cleanup' ||
-    fail "$strategy does not say that only the owner runs force-close, and only for plan cleanup"
+  # Rule 4 (owner decision, 21 December 2026): the strategy says `force-close` is for plan cleanup only, that an agent
+  # runs `--merged` for work already on main, and that only the owner runs `--wontfix`; AGENTS.md has one instruction
+  # line on `force-close`, and it points at that rule and forbids `--wontfix`.
+  grep -F '`forgectl force-close` is for plan cleanup only' "$strategy" >/dev/null ||
+    fail "$strategy does not say that force-close is for plan cleanup only"
+  grep -F 'An agent runs `force-close --merged` itself' "$strategy" >/dev/null ||
+    fail "$strategy does not say that an agent runs force-close --merged for work already on main"
+  grep -F 'Only the owner runs `force-close --wontfix`' "$strategy" >/dev/null ||
+    fail "$strategy does not say that only the owner runs force-close --wontfix"
   local fc
   fc=$(grep -n 'force-close' "$agents" || true)
   if [ "$(grep -c . <<<"$fc")" -ne 1 ] || [ -z "$fc" ]; then
     fail "$agents needs exactly one instruction line on force-close, found: ${fc:-none}"
   elif ! grep -q 'engineering-strategy.md' <<<"$fc"; then
     fail "$agents:${fc%%:*} names force-close without pointing at the rule in docs/engineering-strategy.md"
+  elif ! grep -q 'Never run it with `--wontfix`' <<<"$fc"; then
+    fail "$agents:${fc%%:*} does not forbid force-close --wontfix"
   fi
 
   # Rule 5: the paused list under "Planner only" holds the `--no-push` allowance in the same paragraph.
@@ -152,14 +159,19 @@ selftest() {
   # "Recording a merge" without the batch form.
   sed -i '/^- Recording a merge\./,/^$/ s/merge-feature --batch/merge-feature/g' "$strategy"
   expect_fail "Recording a merge without --batch" "$strategy" "does not name 'merge-feature --batch'"
-  # The strategy without the owner-only force-close rule.
-  sed -i 's/Only the owner runs `forgectl force-close`/Anyone runs `forgectl force-close`/' "$strategy"
-  expect_fail "no owner-only force-close" "$strategy" "only the owner runs force-close"
+  # The strategy without the owner-only --wontfix rule, then without the agent's --merged rule.
+  sed -i 's/Only the owner runs `force-close --wontfix`/Anyone runs `force-close --wontfix`/' "$strategy"
+  expect_fail "no owner-only force-close --wontfix" "$strategy" "only the owner runs force-close --wontfix"
+  sed -i 's/An agent runs `force-close --merged` itself/Only the owner runs `force-close --merged`/' "$strategy"
+  expect_fail "no agent force-close --merged" "$strategy" "an agent runs force-close --merged"
   # AGENTS.md with a second force-close line, then with one that does not point at the rule.
   echo '- Close debris with `forgectl force-close <id> --wontfix`.' >>"$agents"
   expect_fail "two force-close lines" "$agents" "exactly one instruction line on force-close"
   sed -i '/force-close/ s#\[docs/engineering-strategy.md\](docs/engineering-strategy.md)#the strategy#' "$agents"
   expect_fail "force-close line with no pointer" "$agents" "AGENTS.md:[0-9]+ names force-close without pointing"
+  # AGENTS.md with a force-close line that no longer forbids --wontfix.
+  sed -i '/force-close/ s/ Never run it with `--wontfix`\.//' "$agents"
+  expect_fail "force-close line that allows --wontfix" "$agents" "AGENTS.md:[0-9]+ does not forbid force-close --wontfix"
   # The paused paragraph listing every form of merge-feature.
   sed -i '/^What is paused/ s/ `merge-feature --batch <name> --no-push` and `check-merge-ready --batch <name>` are allowed by the owner decision of 12 December 2026 below\.//' "$strategy"
   expect_fail "paused list without the --no-push allowance" "$strategy" "engineering-strategy.md:[0-9]+ pauses every form"

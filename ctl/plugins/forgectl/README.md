@@ -135,7 +135,7 @@ Several finished features can be gated once and land together. `forgectl batch-c
 
 The `replan` skill covers the commands that re-wire the DAG — dependency edges, parallelism, `bump`/`bump-now`, taking work back out of a group, reopening work someone dropped. forgectl gates none of them: its old `spec`/`plan`/`replan` capability families were removed on 4 November 2026, because any caller could grant them to itself. Every plan edit runs for any caller, and the plan's git history is the record of who changed what. The full statement is under *Capabilities* in the root `architecture.md`.
 
-What forgectl does not enforce, the skill still asks for: an agent handed one feature to implement should not reorder the plan it was handed a slice of. Write those commands up and hand them to the user. The flowd gate family (`merge-feature`, `release-tag`, `force-close`) is different: flowd's policy file decides it, and a refusal there exits 3 and names the file. `force-close` closes a feature without a gated merge, for plan cleanup by the owner only; every reader marks it UNATTESTED. `set-status` is removed and refuses every value.
+What forgectl does not enforce, the skill still asks for: an agent handed one feature to implement should not reorder the plan it was handed a slice of. Write those commands up and hand them to the user. The flowd gate family (`merge-feature`, `release-tag`, `force-close`) is different: flowd's policy file decides it, and a refusal there exits 3 and names the file. `force-close` closes a feature without a gated merge, for plan cleanup only; every reader marks it UNATTESTED. `--merged` is for work already on trunk, and `--wontfix` is the owner's alone. `set-status` is removed and refuses every value.
 
 ## Scope
 
