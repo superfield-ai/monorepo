@@ -9,7 +9,7 @@
 //! What counts as test code: a file under a `tests` directory, a file named
 //! `tests.rs` or `*_tests.rs`, and the part of any other file from its first
 //! `#[cfg(test)]` on. The unit tests of `ccsd`'s flag parser
-//! (`src/bin/ccsd/tests.rs`) start no process and are not read. What counts
+//! (`src/programs/ccsd/tests.rs`) start no process and are not read. What counts
 //! as a start: a function whose body holds the literal `"--store"` and
 //! `--allow-uid`, the flag only the `ccsd` daemon takes (so `ccsd-ctl restore
 //! --store` and `ccsd-approver roster --store` are not starts). It passes
@@ -38,7 +38,7 @@ const STORE: &str = "\"--store\"";
 const SERVICE: &str = "--seal-service";
 const DAEMON: &str = "--allow-uid";
 /// The flag parser's unit tests: they parse, and start nothing.
-const PARSER_TESTS: &str = "ccsd/crates/core/src/bin/ccsd/tests.rs";
+const PARSER_TESTS: &str = "ccsd/crates/core/src/programs/ccsd/tests.rs";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")

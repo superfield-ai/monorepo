@@ -83,9 +83,13 @@ Development uses a local file sink with no host-compromise retention guarantee. 
 
 An attacker controlling core memory can forge later records and steal the audit key. Immutable storage protects acknowledged history within retention; it does not make a compromised host trustworthy. Seal failure blocks unseal. Core failure blocks new requests. An unavailable quorum blocks gated operations without reducing M. Existing upstream credentials have their recorded residual lifetime.
 
+### Programs are library functions
+
+Since 21 December 2026 (`ccsd-core-programs-are-library-entry-points`, `melt/docs/decisions.md`) each of the nine shipped programs of `ccsd-core` is one public function in `ccsd_core::programs`, and `programs::PROGRAMS` lists them by binary name. Each file under `ccsd/crates/core/src/bin/` is one call of its function. A function takes the argument list after the program name and returns the exit status. It is the whole program. A process calls one, once, from its main thread, before it starts any other thread or async runtime, and ends with the returned status. The caller does not read standard input or write standard output, and installs no signal handler and no panic hook. Evidence: `ccsd/crates/core/tests/program_surface.rs`.
+
 ### The daemon's runtime configuration
 
-Since 6 November 2026 (`ccsd-daemon-attaches-runtime`) the shipped `ccsd` binary attaches a `Runtime` built from its command line, and from nothing else: no file, no environment variable. Code: `ccsd/crates/core/src/bin/ccsd.rs` (the entry point), `bin/ccsd/args.rs` (the flags) and `bin/ccsd/start.rs` (the start and shutdown sequence). Evidence: `ccsd/crates/core/tests/daemon_runtime.rs`, which starts the real `ccsd` and `ccsd-pg-broker` binaries.
+Since 6 November 2026 (`ccsd-daemon-attaches-runtime`) the shipped `ccsd` binary attaches a `Runtime` built from its command line, and from nothing else: no file, no environment variable. Code: `ccsd/crates/core/src/programs/ccsd.rs` (the entry function), `programs/ccsd/args.rs` (the flags) and `programs/ccsd/start.rs` (the start and shutdown sequence). Evidence: `ccsd/crates/core/tests/daemon_runtime.rs`, which starts the real `ccsd` and `ccsd-pg-broker` binaries.
 
 ```text
 ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
@@ -153,7 +157,7 @@ Tests for item 9, in `tests/fastenv_token_refresh.rs`: fastenv in its own proces
 
 ### The operator's command
 
-Since 6 November 2026 (`ccsd-operator-cli`) the `ccsd-ctl` binary runs the two operator steps of a broker deployment: it applies a policy file and binds a broker session for a named workload. Code: `ccsd/crates/core/src/bin/ccsd-ctl.rs`, `Runtime::operator_bind_session` in `ccsd/crates/core/src/operator_ops.rs`. Evidence: `ccsd/crates/core/tests/operator_cli.rs`, which runs the real `ccsd-ctl` against the real `ccsd` binary.
+Since 6 November 2026 (`ccsd-operator-cli`) the `ccsd-ctl` binary runs the two operator steps of a broker deployment: it applies a policy file and binds a broker session for a named workload. Code: `ccsd/crates/core/src/programs/ccsd_ctl.rs`, `Runtime::operator_bind_session` in `ccsd/crates/core/src/operator_ops.rs`. Evidence: `ccsd/crates/core/tests/operator_cli.rs`, which runs the real `ccsd-ctl` against the real `ccsd` binary.
 
 ```text
 ccsd-ctl policy check FILE
