@@ -26,7 +26,7 @@
 //! gets nothing.
 //!
 //! **Which UID.** The broker runs as the configured broker UID and refuses any
-//! other UID or root (`bin/ccsd-pg-broker.rs`). The daemon never uses sudo,
+//! other UID or root (`programs/ccsd_pg_broker.rs`). The daemon never uses sudo,
 //! setuid binaries or a helper. Decided from canon, least privilege
 //! ([`launch_path`]):
 //!
