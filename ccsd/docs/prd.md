@@ -38,7 +38,7 @@ Containment applies to the configured permissions and trust boundaries. Neither 
 | Hardened deployment | Operator sealing backend, immutable off-host audit, remote identity if enabled, independently provisioned vault shards, isolated services, release verification | Production gates in CI policy and all applicable P1–P10 checks pass |
 | Later extensions | DB/SSH and typed transaction-signing adapters, shard migration, automated provider rotation, additional log adapters, macOS convenience support, MCP guard | Separate adapter-specific acceptance evidence; no implied support from this list |
 
-High availability with shared writable state, cross-zone replication, threshold signing, and arbitrary dynamic plugins require future designs and are excluded from these stages. One authoritative core owns each store. An operator-run copy of named Tier 0 static secrets from one store to another (`ccsd-ctl secret sync`, [ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)) is in scope: it runs only when an operator runs it, and it is not replication.
+High availability with shared writable state, cross-zone replication, threshold signing, and arbitrary dynamic plugins require future designs and are excluded from these stages. One authoritative core owns each store. An operator-run copy of named Tier 0 static secrets from one store to another (`ccsd-ctl secret sync`, [ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)) is in scope: it runs only when an operator runs it, and it is not replication. A delegated store is in scope as a later extension (owner decision, 21 December 2026, [ADR 0042](adr/0042-delegated-stores-with-expiring-grants.md), specified and not built): it serves named vaults of Tier 0 static secrets of another store under a grant inside a delegation policy, and under a short lease that expires unless the granting store renews it. The granting store stays the only writer, so it is not replication either.
 
 ## 4. Secret tiers
 
@@ -69,7 +69,7 @@ The core is networkless. Trusted provider and identity services have explicitly 
 
 ## 7. Out of scope and limits
 
-- General agent orchestration, centralized fleet secret distribution, and managed hosting. The operator-run copy of named Tier 0 entries between two stores ([ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)) is not fleet distribution: no daemon, schedule, listener or standing subscription runs it.
+- General agent orchestration, centralized fleet secret distribution, and managed hosting. The operator-run copy of named Tier 0 entries between two stores ([ADR 0041](adr/0041-operator-run-secret-sync-between-stores.md)) is not fleet distribution: no daemon, schedule, listener or standing subscription runs it. One exception, by owner decision of 21 December 2026 ([ADR 0042](adr/0042-delegated-stores-with-expiring-grants.md), specified and not built): a relay renews the lease of a delegated store, and it can only keep alive what a delegation policy allows.
 - General-purpose host TLS interception, inline leak scanning, model-vendor payload filtering, spend caps, and silent redaction. The opt-in credential injection proxy is explicitly in scope.
 - Guaranteed immediate upstream revocation, universal minute-scale provider TTLs, complete attribution of direct upstream use, or guaranteed detection of paraphrased/unknown secrets.
 - Automatic coverage of clipboard, history, editor, container, Kubernetes, and CI logs without an installed and tested source adapter.

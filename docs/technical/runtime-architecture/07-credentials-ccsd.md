@@ -17,7 +17,7 @@ Until those features exist, an application may explicitly select today's `melt-c
 
 A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.
 
-The runtime is trusted with any file it mounts and any workload it can inspect or exec. It does not become a credential issuer, and it never fetches provider roots on a caller's behalf. CCSD remains the authorization authority; Melt/flowd orchestrate sessions. A dedicated CCSD lifecycle watcher may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec authority.
+The runtime is trusted with any file it mounts and any workload it can inspect or exec. It does not become a credential issuer, and it never fetches provider roots on a caller's behalf. Owner decision, 21 December 2026, recorded and not built: CCSD is built into the `melt` program, which starts it, and `melt cred` passes through to it (`melt/docs/decisions.md`). CCSD remains the authorization authority; Melt/flowd orchestrate sessions. A dedicated CCSD lifecycle watcher may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec authority.
 
 ## Passwords come from CCSD
 

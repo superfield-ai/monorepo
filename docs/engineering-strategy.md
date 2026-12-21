@@ -210,13 +210,14 @@ What the procedure predicted, checked against what happened:
   - _Precedent._ `ci-storage-dedup-and-reclamation` (merged) is the repository's earlier dedup work, for CI cache storage in `crates/core`. This store is separate: it carries the per-org tenancy rule and lives in fastenv, which links no sibling crate for it.
   - _Placement (step 7)._ Inside fastenv, behind the `vm-snapshot` cargo feature and a run-time profile flag, both off by default.
 
+**Settled 21 December 2026: `melt-cred` and CCSD.** The question was "one hard part built twice: `melt-cred` and CCSD both hold keys". Owner decision, in the owner's words: "`melt cred` in my view is just a pass through of ccsd. it instantiates it with project settings, but otherwise it is unchanged ccsd. We should not require the user to compile ccsd separately, and be responsible for version compatibility changes." CCSD is the one credential manager. The user manages one program, `melt`: CCSD's programs are built into it, `melt cred` runs them unchanged with the project's settings, and Melt starts them. CCSD core stays its own process under its own user: no application links it. The steps, and what is built, are in `melt/docs/decisions.md` under 21 December 2026. Recorded, not built: the table row above for `melt-cred` and the `ccsd` row of `scripts/product-deps.toml` hold until the features land.
+
 **Not yet settled.** The owner has not ruled on these. File a question for the owner. Do not act on a guess.
 
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
 
 - Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Owner decision 28 October 2026: inference provider routing is a Platform service in its own right ("Service catalog" in `platform/docs/prd.md`), reached the same way. Real providers are optional adapters the owner chooses and can swap at any time ("Optional external items" in section 4). The provider list is configuration (`PLATFORM_DAVE_PROVIDERS_FILE`, `platform/src/dave.rs`), and routing is proven against scripted OpenAI-compatible upstreams, not a real provider (`platform-dave-provider-routing`, refiled 11 November 2026). The live check is the optional `platform-dave-real-provider-evidence-optional`.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
-- One hard part built twice: `melt-cred` and CCSD both hold keys.
 - Docker in Docker in CI (owner decision, 9 October 2026) against step 6. Retired: CI reaches Docker through forgectl's docker API proxy (`monorepo-ci-docker-proxy`), and the CI image starts no daemon (`ci-entrypoint-never-root`, `ci-no-nested-containers`).
 
 ## Database migration policy

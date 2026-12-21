@@ -17,7 +17,7 @@ Melt may depend on Superfield libraries and utilities that `scripts/product-deps
 | Crate | Pattern source | What melt keeps | What melt drops |
 |---|---|---|---|
 | `melt-runtime` | fastenv | OCI images, per-task isolation, resource limits | Firecracker microVMs, jailer, eBPF host monitoring |
-| `melt-cred` | ccsd | leases, revocation, audit, approval | multi-process guards, remote identity, out-of-band leak monitoring |
+| `melt-cred` | ccsd | leases, revocation, audit, approval. Direction, recorded and not built (owner decision, 21 December 2026, in [decisions.md](decisions.md)): the `melt cred` command becomes a pass-through of CCSD, which is built into the `melt` program and started by it. The `melt-cred` library keeps only the CCSD client | multi-process guards, remote identity, out-of-band leak monitoring |
 | `melt-telemetry` (adapter) | anomaly (`anomaly/crates/anomaly`, includes the probes) | OTLP, external probes | nothing: melt imports the `anomaly` crate, an allowed link |
 | `melt-flow` | the shared flow engine (`forge-flow-model`, `forge-flow`) | a product runs a versioned flow as one queue task, resumes after a crash, and pays for a model batch once | flowd, workctl, forgectl, the plan store, CI sweeps, a shell or run step |
 | `melt-queue`, `melt-worker` | blueprint rules | every rule as a test | rules that do not fit, listed with a reason |

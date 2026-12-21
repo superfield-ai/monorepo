@@ -33,7 +33,7 @@ The PRD owns product scope, the architecture owns component boundaries, and ADRs
 
 CCSD aims to provide one seamless credential-management product across applications, CI, developer operations and isolated agents. It includes its own vault and credential brokerage; iron-proxy, Bitwarden and other external credential-management products are not required. Protocol/provider adapters extend the same policy, audit and lifecycle model. Hermes is limited prior art for a subset of execution-proxy workflows, not the boundary of CCSD’s intended coverage.
 
-CCSD focuses on the credential boundary around local tools and node workloads. It is not a general agent runtime or a fleet-wide secret distribution service. Existing credential stores and execution frameworks inform the design; this repository does not yet offer a deployable alternative to them.
+CCSD focuses on the credential boundary around local tools and node workloads. It is not a general agent runtime or a fleet-wide secret distribution service. A delegated store, which serves named vaults of static secrets of another store under an expiring grant, is specified and not built ([specification](docs/specs/delegated-stores.md), [ADR 0042](docs/adr/0042-delegated-stores-with-expiring-grants.md)). Existing credential stores and execution frameworks inform the design; this repository does not yet offer a deployable alternative to them.
 
 ## Name and package names
 
