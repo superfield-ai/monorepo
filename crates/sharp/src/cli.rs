@@ -20,8 +20,8 @@ use serde_json::Value;
 use crate::error::SharpError;
 use crate::gitlib::Repo;
 use crate::{
-    admit, blameverb, changeset, diffverb, dilemma, land, logverb, mono, ops, projection_git,
-    readverbs, show, symbol_graph, task, transport, watch,
+    admit, blameverb, changeset, composeverb, diffverb, dilemma, land, logverb, mono, ops,
+    projection_git, readverbs, show, symbol_graph, task, transport, watch,
 };
 
 type RunFn = fn(&ArgMatches, &Repo) -> Result<Value, SharpError>;
@@ -128,6 +128,11 @@ const VERBS: &[Verb] = &[
         name: "watch",
         command: watch::command,
         run: watch::run,
+    },
+    Verb {
+        name: "compose-candidate",
+        command: composeverb::command,
+        run: composeverb::run,
     },
     Verb {
         name: "symbol-selection",

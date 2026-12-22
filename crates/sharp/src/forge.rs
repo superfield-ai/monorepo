@@ -5,8 +5,8 @@
 //! [`crate::projection_git::compute_with`], [`crate::dilemma::dilemma`] and [`crate::dilemma::resolve`],
 //! [`crate::land::land_report`] and [`crate::ops::undo`]. `tests/library_consumer.rs` calls each one. The gate
 //! starts its own runtime, so an async server calls them from a blocking thread. This module holds what a hosted
-//! forge asks for on top of them, and a named refusal ([`ForgeUnsupported`]) for each thing that is not built. No
-//! verb of the command line reaches it.
+//! forge asks for on top of them, and a named refusal ([`ForgeUnsupported`]) for each thing that is not built. One
+//! verb of the command line reaches it: `compose-candidate` ([`crate::composeverb`]).
 //!
 //! Each block names its feature of `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are in that
 //! document only. They are not filed in the plan store. Sharp still links no Superfield crate: a consumer such

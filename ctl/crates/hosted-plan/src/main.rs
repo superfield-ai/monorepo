@@ -1,18 +1,22 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--share-records]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--share-records] [--sharp <program>]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
 //!
 //! `--share-records` moves the plan's queue and batch records into the plan, for every writer. It is one way, and it
 //! needs every `forgectl` on the plan to be new enough. The queue calls are refused until it was given once.
+//!
+//! `--sharp` names the `sharp` program that merges the tickets of a candidate. Without it plain Git merges them, and
+//! every text conflict is a question.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use forge_ci::hosted_plan_adapter::{parse_listen, serve};
 use forge_hosted_plan::StoreService;
+use forge_workflow::hosted_queue::SharpProgram;
 
 fn main() {
     if let Err(e) = run() {
@@ -22,7 +26,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let (mut listen, mut project, mut repo, mut db) = (None, None, None, None);
+    let (mut listen, mut project, mut repo, mut db, mut sharp) = (None, None, None, None, None);
     let mut share_records = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -35,6 +39,7 @@ fn run() -> Result<(), String> {
             "--project" => &mut project,
             "--repo" => &mut repo,
             "--db" => &mut db,
+            "--sharp" => &mut sharp,
             other => return Err(format!("unknown argument {other}")),
         };
         *slot = Some(args.next().ok_or(format!("{a} needs a value"))?);
@@ -47,8 +52,14 @@ fn run() -> Result<(), String> {
     let db = db
         .map(|db| std::path::absolute(&db).map_err(|e| format!("--db {db}: {e}")))
         .transpose()?;
+    let sharp = sharp
+        .map(|p| std::fs::canonicalize(&p).map_err(|e| format!("--sharp {p}: {e}")))
+        .transpose()?;
     std::env::set_current_dir(&repo).map_err(|e| format!("--repo {}: {e}", repo.display()))?;
-    let service = StoreService::open(&project, db, share_records)?;
+    let mut service = StoreService::open(&project, db, share_records)?;
+    if let Some(program) = sharp {
+        service = service.with_composer(Box::new(SharpProgram { program }));
+    }
     let store = service.store().display().to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

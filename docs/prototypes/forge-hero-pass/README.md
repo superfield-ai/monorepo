@@ -104,18 +104,18 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 
 ## Blockers, by owner
 
-| Blocker                                                                                                             | Owner        |
-| ------------------------------------------------------------------------------------------------------------------- | ------------ |
-| Nothing of the forge verbs is tested on their final code. `MergeQueue::answer` does not reach Sharp                 | Sharp        |
-| Nothing of the hosted plan and its queue is tested. Shared records are opt-in. The batched policy refuses           | ctl          |
-| Two `queue-add` commands at once can lose a ticket on an unshared plan (`ctl/crates/core/src/plan/sidecar.rs:1005`) | ctl          |
-| Registration and shadow reuse are untested. The ctl adapter exposes neither over HTTP                               | ctl          |
-| `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                           | ctl, owner   |
-| No CI parity proof, no reflink observed inside a job, no complete step read record                                  | FastEnv      |
-| No caller supplies a job host to a Melt flow. No route serves the drawn page                                        | Melt         |
-| melt-flow has no named consumer (`melt/crates/melt-flow/Cargo.toml`)                                                | owner        |
-| The hook, the queue's billing, the browser's project role, the routes, the catalog rows and a storage price         | Platform     |
-| The canon edits of the plan's section 7                                                                             | each feature |
+| Blocker                                                                                                                                                                                                                                                                                             | Owner        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| Nothing of the forge verbs is tested on their final code. An answer reaches Sharp only through `forgectl-hosted-plan --sharp`. `forgectl queue-split` still merges with plain Git. Nothing calls `prepare_plain_push` when Platform creates a repository, and Sharp refuses a repository without it | Sharp        |
+| Nothing of the hosted plan and its queue is tested. Shared records are opt-in. The batched policy refuses                                                                                                                                                                                           | ctl          |
+| Two `queue-add` commands at once can lose a ticket on an unshared plan (`ctl/crates/core/src/plan/sidecar.rs:1005`)                                                                                                                                                                                 | ctl          |
+| Registration and shadow reuse are untested. The ctl adapter exposes neither over HTTP                                                                                                                                                                                                               | ctl          |
+| `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                                                                                                                                                                                                           | ctl, owner   |
+| No CI parity proof, no reflink observed inside a job, no complete step read record                                                                                                                                                                                                                  | FastEnv      |
+| No caller supplies a job host to a Melt flow. No route serves the drawn page                                                                                                                                                                                                                        | Melt         |
+| melt-flow has no named consumer (`melt/crates/melt-flow/Cargo.toml`)                                                                                                                                                                                                                                | owner        |
+| The hook, the queue's billing, the browser's project role, the routes, the catalog rows and a storage price                                                                                                                                                                                         | Platform     |
+| The canon edits of the plan's section 7                                                                                                                                                                                                                                                             | each feature |
 
 ## Retained versus throwaway
 

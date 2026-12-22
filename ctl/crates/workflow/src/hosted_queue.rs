@@ -6,8 +6,8 @@
 //! existing `merge-feature --batch`. This module composes and refuses. It never writes a pass of its own:
 //! [`adopt_tip_verdict`] copies one from flowd's run ledger or refuses.
 //!
-//! Who merges the tickets is a [`CandidateComposer`]. [`PlainGit`] is `git merge-tree`. Sharp's composer fits the same
-//! trait. The queue checks what a composer hands back ([`check_report`]) and trusts none.
+//! Who merges the tickets is a [`CandidateComposer`]. [`PlainGit`] is `git merge-tree`. [`SharpProgram`] runs
+//! `sharp`. The queue checks what a composer hands back ([`check_report`]) and trusts none.
 //!
 //! Status: implemented, compile only, untested. Every change here is to the database in memory, and the caller saves it once. The one exception is the branch
 //! `integration/queue-<ticket>`, which moves first. A candidate whose save was refused is composed again.
@@ -20,6 +20,9 @@ use forge_core::batches::{batch_branch, BatchEvidence, BatchMember, BatchRecord,
 use forge_core::hosted_plan::{HostedPlanError, HostedState};
 use forge_core::lanes::{split_failed_batch, Fault, SplitOutcome, Verdict};
 use forge_core::{hosted_plan, Database, ParkedTicket, QueueEntry, TermAnswer};
+
+mod sharp_program;
+pub use sharp_program::SharpProgram;
 
 use crate::batch::BatchRunError;
 use crate::ledger_adopt::{ledger_project, line_is_partial};
