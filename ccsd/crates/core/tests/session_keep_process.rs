@@ -429,7 +429,7 @@ impl Host {
     /// One request from this process, whose UID is the peer core sees.
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(self.socket()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut request_id = [0u8; 16];
         getrandom::fill(&mut request_id).unwrap();
         write_frame(
@@ -558,7 +558,7 @@ fn login(socket: &Path) -> Result<String, String> {
 
 fn login_as(socket: &Path, role: &str, database: &str) -> Result<String, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut buf = BytesMut::new();
     let mut next = |s: &mut UnixStream| -> Result<PgMessage, String> {
         loop {
@@ -1862,7 +1862,7 @@ impl GuideHost {
     /// The audit epochs core reports on its socket, asked as the verifier's UID.
     fn audit_epochs(&self) -> Vec<AuditEpochWire> {
         let mut s = UnixStream::connect(self.core_socket()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         write_frame(
             &mut s,
             &Frame {

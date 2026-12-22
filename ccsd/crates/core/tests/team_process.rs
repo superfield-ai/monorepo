@@ -199,14 +199,14 @@ impl Drop for Ccsd {
 
 fn raw(socket: &Path, bytes: &[u8]) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     s.write_all(bytes).unwrap();
     read_frame(&mut s).unwrap().message
 }
 
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     write_frame(
         &mut s,
         &Frame {

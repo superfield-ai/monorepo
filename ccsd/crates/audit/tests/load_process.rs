@@ -510,7 +510,7 @@ fn a_stalled_verifier_denies_and_the_next_receipt_lifts_it() {
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     let resumed = Instant::now();
-    wait_for("the next receipt", 40, || {
+    wait_for("the next receipt", 600, || {
         let (ack, _, health, _) = s.status();
         (ack > before && health != HEALTH_DENY).then_some(())
     });

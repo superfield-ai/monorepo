@@ -1,0 +1,5 @@
+status 2
+stdout 0
+stderr 418
+ccsd-proxy: unknown argument "--no-such-argument"
+usage: ccsd-proxy --core-socket PATH --broker-uid UID --session-id HEX32 --incarnation-id HEX32 --listen IP:PORT --ca-out PEM_FILE --upstream-ca PEM_FILE --path VAULT_PATH --adapter NAME --auth-header NAME [--auth-prefix TEXT] --method METHOD ... --allow-destination HOST:PORT ... [--scope SCOPE ...] [--max-body BYTES] [--read-deadline-ms MS] [--monitor-socket PATH]

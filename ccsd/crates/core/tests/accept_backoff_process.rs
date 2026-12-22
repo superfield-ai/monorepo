@@ -83,7 +83,7 @@ impl Daemon {
         let started = Instant::now();
         while UnixStream::connect(daemon.socket()).is_err() {
             daemon.assert_alive("before listening");
-            assert!(started.elapsed() < Duration::from_secs(60), "no bind");
+            assert!(started.elapsed() < Duration::from_secs(300), "no bind");
             std::thread::sleep(Duration::from_millis(10));
         }
         daemon

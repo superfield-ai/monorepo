@@ -1,0 +1,12 @@
+status 2
+stdout 0
+stderr 612
+ccsd-approver: unknown command --no-such-argument
+usage:
+  ccsd-approver keygen --id ID --key FILE
+  ccsd-approver roster --store HEX32 --epoch N --threshold M --entry ID:PUBKEY_HEX [--entry ...] [--revoked ID ...] --out FILE
+  ccsd-approver show --request FILE --payload FILE [--current-payload FILE]
+  ccsd-approver sign --id ID --key FILE --request FILE --payload FILE [--current-payload FILE] --out FILE [--yes]
+  ccsd-approver bundle --request FILE --payload FILE --sig FILE [--sig FILE ...] --out FILE
+  ccsd-approver fetch --socket PATH --out-dir DIR
+  ccsd-approver fetch-roster --socket PATH --out FILE
