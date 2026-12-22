@@ -14,11 +14,21 @@
 //! provider request when one is bad. One batch carries every item under one reservation and parks one step. When the
 //! batch ends the reply is one JSON object keyed by custom id, in custom id order whatever order the provider returned:
 //! `{"<id>": {"status": "succeeded"|"refused"|"errored"|"canceled"|"expired"|"missing"|"malformed", "text": ...,
-//! "error_type": ...}}`. `text` is present for a succeeded or refused item, `error_type` for an errored item. A
+//! "stop_reason": ..., "error_type": ...}}`. `text` is present for a succeeded or refused item, `error_type` for an
+//! errored item. `stop_reason` is present for a succeeded or refused item whose provider gave one: `end_turn`,
+//! `max_tokens`, `stop_sequence`, `tool_use`, `refused`, or the provider's own word for `StopReason::Other`. No entry
+//! holds the provider's error message. A
 //! refused or errored item does not make the step `Refused` or `Failed`: the step is `Finished` and the flow reads
 //! each entry (a refusal is a conclusion in that entry and is never retried). Spend is the sum over every item,
 //! refused and errored items included. An adopted batch carries no request modes, so `text` is the model's text and
 //! no structured value is decoded.
+//!
+//! # A refused submission
+//!
+//! When submitting a batch ends the step `Failed` (the provider refused it, or a request failed the check), the
+//! reason is a [`BatchRefused`]: it starts with [`BatchRefused::CODE`] and holds the step id, the error's kind and
+//! the HTTP status when there is one. [`BatchRefused::parse`] reads it back. It holds no provider message. A response
+//! that does not decode is not a refusal, because the batch may exist. A submission that aborts is not one either.
 //!
 //! # Building the request
 //!
@@ -106,7 +116,7 @@ use forge_flow_model::types::FlowStep;
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-inference delete forces this use to change (see the melt-inference line in Cargo.toml).
 use melt_inference::{
     BatchHandle, BatchItemResult, BatchRecord, Completion, InferenceClient, InferenceError,
-    InferenceRequest, ItemError,
+    InferenceRequest, ItemError, StopReason,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -207,6 +217,65 @@ impl std::fmt::Display for RequestNotSent {
 }
 
 impl std::error::Error for RequestNotSent {}
+
+/// A batch whose submission was refused, so the step ends `Failed` (module docs, "A refused submission"). Its text is
+/// the reason of that [`PortReply::Failed`]. It starts with [`BatchRefused::CODE`] and a colon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRefused {
+    /// The step whose batch was refused.
+    pub step: String,
+    /// [`InferenceError::kind`] of the refusal.
+    pub kind: String,
+    /// The HTTP status, when the provider answered with one.
+    pub status: Option<u16>,
+    /// The client's own description of the error. It carries no provider message.
+    pub why: String,
+}
+
+impl BatchRefused {
+    /// The stable name of the error.
+    pub const CODE: &'static str = "batch_refused";
+
+    /// Read a port's `Failed` reason. `None` when it is not this error.
+    pub fn parse(message: &str) -> Option<Self> {
+        let rest = message.strip_prefix(Self::CODE)?.strip_prefix(": step=")?;
+        // The step id is a JSON string, so no character in it can be taken for a field.
+        let mut step = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let name = step.next()?.ok()?;
+        let rest = rest[step.byte_offset()..].strip_prefix(" kind=")?;
+        let (kind, rest) = rest.split_once(" status=")?;
+        let (status, why) = rest.split_once(": ")?;
+        let status = match status {
+            "none" => None,
+            n => Some(n.parse().ok()?),
+        };
+        Some(BatchRefused {
+            step: name,
+            kind: kind.to_string(),
+            status,
+            why: why.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Display for BatchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = match self.status {
+            Some(n) => n.to_string(),
+            None => "none".to_string(),
+        };
+        write!(
+            f,
+            "{}: step={} kind={} status={status}: {}",
+            Self::CODE,
+            json!(self.step),
+            self.kind,
+            self.why
+        )
+    }
+}
+
+impl std::error::Error for BatchRefused {}
 
 /// Batch handles this process already holds, by provider batch id. A wake in the same process reuses the handle, so
 /// a batch that is still running does not take a new reservation on every look.
@@ -362,8 +431,10 @@ impl<'a> InferencePromptPort<'a> {
         match handle {
             // defeat-anchor: sending-record
             None if self.adopting() => self.first_send(call, wire),
-            None => self.submit(wire),
-            Some(logged) if is_looking(logged) => self.lookup(logged, &tag, wire),
+            None => self.submit(&call.key.step_id, wire),
+            Some(logged) if is_looking(logged) => {
+                self.lookup(&call.key.step_id, logged, &tag, wire)
+            }
             // `prompt` resumes a logged batch before it builds anything, so this arm is not reached from there.
             Some(logged) => self.resume(logged, &tag),
         }
@@ -379,7 +450,7 @@ impl<'a> InferencePromptPort<'a> {
             Err(e @ InferenceError::Credential(_)) if no_earlier_send(call) => {
                 return not_sent(&call.key.step_id, &e)
             }
-            Err(e) => return from_error(e),
+            Err(e) => return submit_error(&call.key.step_id, e),
         };
         let sending = PendingHandle::Looking {
             attempt_key: attempt_key_text(call.key),
@@ -393,11 +464,17 @@ impl<'a> InferencePromptPort<'a> {
             };
         }
         let sent = self.runtime.block_on(prepared.send());
-        self.submitted(sent)
+        self.submitted(&call.key.step_id, sent)
     }
 
     /// A sending record is on the log: find the batch it may have begun, wait for it, or submit.
-    fn lookup(&self, logged: &str, tag: &str, wire: Vec<(String, InferenceRequest)>) -> PortReply {
+    fn lookup(
+        &self,
+        step: &str,
+        logged: &str,
+        tag: &str,
+        wire: Vec<(String, InferenceRequest)>,
+    ) -> PortReply {
         let since = match PendingHandle::parse(logged) {
             Ok(PendingHandle::Looking { since, .. }) => {
                 since.unwrap_or(0).saturating_sub(SKEW_SECS)
@@ -439,23 +516,23 @@ impl<'a> InferencePromptPort<'a> {
                 Err(e) => from_error(e),
             };
         }
-        self.submit(wire)
+        self.submit(step, wire)
     }
 
-    fn submit(&self, items: Vec<(String, InferenceRequest)>) -> PortReply {
+    fn submit(&self, step: &str, items: Vec<(String, InferenceRequest)>) -> PortReply {
         let sent = self.runtime.block_on(self.client.submit_batch(items));
-        self.submitted(sent)
+        self.submitted(step, sent)
     }
 
     /// A submitted batch parks the step on its handle.
-    fn submitted(&self, sent: Result<BatchHandle, InferenceError>) -> PortReply {
+    fn submitted(&self, step: &str, sent: Result<BatchHandle, InferenceError>) -> PortReply {
         match sent {
             Ok(handle) => {
                 let logged = serde_json::to_string(&handle.record()).expect("a record serializes");
                 self.hold(handle);
                 PortReply::Pending { handle: logged }
             }
-            Err(e) => from_error(e),
+            Err(e) => submit_error(step, e),
         }
     }
 
@@ -563,11 +640,11 @@ fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
         let mut entry = match item.outcome {
             Ok(done) => {
                 tokens = tokens.saturating_add(usage_tokens(&done));
-                json!({"status": "succeeded", "text": done.text, "usage": usage_json(&done)})
+                completion_entry("succeeded", &done)
             }
             Err(ItemError::Refused(done)) => {
                 tokens = tokens.saturating_add(usage_tokens(&done));
-                json!({"status": "refused", "text": done.text, "usage": usage_json(&done)})
+                completion_entry("refused", &done)
             }
             Err(ItemError::Errored { error_type, .. }) => {
                 json!({"status": "errored", "error_type": error_type})
@@ -592,6 +669,27 @@ fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
             usd: micros as f64 / 1_000_000.0,
         },
         node: None,
+    }
+}
+
+/// The entry of an item that has a completion.
+fn completion_entry(status: &str, done: &Completion) -> Value {
+    let mut entry = json!({"status": status, "text": done.text, "usage": usage_json(done)});
+    if let Some(stop) = &done.stop_reason {
+        entry["stop_reason"] = json!(stop_word(stop));
+    }
+    entry
+}
+
+/// The word a reply entry names a stop reason by.
+fn stop_word(stop: &StopReason) -> &str {
+    match stop {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::ToolUse => "tool_use",
+        StopReason::Refused => "refused",
+        StopReason::Other(word) => word,
     }
 }
 
@@ -646,6 +744,36 @@ fn not_sent(step: &str, e: &InferenceError) -> PortReply {
             why: e.to_string(),
         }
         .to_string(),
+    }
+}
+
+/// The reply to a batch submission that failed: [`from_error`]'s, with a `Failed` reason that is a [`BatchRefused`].
+/// A response that does not decode keeps its own text, because the batch may exist.
+fn submit_error(step: &str, e: InferenceError) -> PortReply {
+    if matches!(e, InferenceError::MalformedResponse(_)) {
+        return from_error(e);
+    }
+    let kind = e.kind().to_string();
+    let status = http_status(&e);
+    match from_error(e) {
+        PortReply::Failed { reason } => PortReply::Failed {
+            reason: BatchRefused {
+                step: step.to_string(),
+                kind,
+                status,
+                why: reason,
+            }
+            .to_string(),
+        },
+        other => other,
+    }
+}
+
+fn http_status(e: &InferenceError) -> Option<u16> {
+    match e {
+        InferenceError::Rejected { status } => Some(*status),
+        InferenceError::BatchItem { error, .. } => http_status(error),
+        _ => None,
     }
 }
 
@@ -712,6 +840,34 @@ mod tests {
         assert!(PendingHandle::parse("not json").is_err());
         assert!(PendingHandle::parse(r#"{"looking_for":3}"#).is_err());
         assert!(PendingHandle::parse(r#"{"batch_id":"b"}"#).is_err());
+    }
+
+    #[test]
+    fn the_batch_refused_parser_reads_only_its_own_text() {
+        let refused = BatchRefused {
+            step: "i 1: status=9".into(),
+            kind: "inference.rejected".into(),
+            status: Some(400),
+            why: "request rejected with 400".into(),
+        };
+        assert_eq!(
+            BatchRefused::parse(&refused.to_string()),
+            Some(refused.clone())
+        );
+        let no_status = BatchRefused {
+            status: None,
+            ..refused
+        };
+        assert_eq!(BatchRefused::parse(&no_status.to_string()), Some(no_status));
+
+        let not_sent = RequestNotSent {
+            step: "i1".into(),
+            why: "credential: refused".into(),
+        }
+        .to_string();
+        assert_eq!(BatchRefused::parse(&not_sent), None);
+        assert_eq!(BatchRefused::parse("request rejected with 400"), None);
+        assert_eq!(BatchRefused::parse("batch_refused: nonsense"), None);
     }
 
     /// Golden: the logged handle bytes. A handle already on a log must still parse after this type.
