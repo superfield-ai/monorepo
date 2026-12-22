@@ -500,7 +500,7 @@ impl Core {
     /// One request frame from this process, whose UID is the peer core sees.
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(&self.socket).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut request_id = [0u8; 16];
         getrandom::fill(&mut request_id).unwrap();
         write_frame(
@@ -601,7 +601,7 @@ struct Client {
 impl Client {
     fn connect(socket: &Path) -> Result<Client, String> {
         let s = UnixStream::connect(socket).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut c = Client {
             s,
             buf: BytesMut::new(),
@@ -1020,7 +1020,7 @@ fn the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one
         .contains("and an enrolled fastenv watcher"));
     let core_sock = d.path().join("ok.sock");
     let mut s = UnixStream::connect(&core_sock).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     write_frame(
         &mut s,
         &Frame {

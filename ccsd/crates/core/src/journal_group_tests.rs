@@ -390,15 +390,17 @@ fn a_group_closes_at_its_size_bound() {
 
 /// Samples of each side of a latency comparison.
 const SAMPLES: usize = 101;
-/// Room for the timer's wake-up and the disk's jitter between the two medians.
+/// Room for the timer's wake-up and the disk's jitter between the two minima.
 const NOISE: Duration = Duration::from_millis(1);
 /// Each fsync's extra delay, so the disk's own jitter is a small part of it.
 const SYNC_MS: u64 = 5;
 
-/// How much the median latency of one sequential caller's `authorize_use`
+/// How much the least latency of one sequential caller's `authorize_use`
 /// rises over core without group commit (one fsync per record under the state
 /// lock) when a group is held open for `wait`. The two are sampled in turn, so
-/// a drift of the host's disk reaches both.
+/// a drift of the host's disk reaches both. The least sample of each side is
+/// compared: host load only adds time, so it moves a median but not the floor,
+/// and a held group is in every grouped sample's floor.
 fn sequential_rise(wait: Duration) -> (Duration, Duration, Duration) {
     let e = env();
     let rt = e.rt();
@@ -419,9 +421,8 @@ fn sequential_rise(wait: Duration) -> (Duration, Duration, Duration) {
         alone.push(call(false));
         grouped.push(call(true));
     }
-    alone.sort();
-    grouped.sort();
-    let (a, g) = (alone[SAMPLES / 2], grouped[SAMPLES / 2]);
+    let least = |v: &[Duration]| *v.iter().min().unwrap();
+    let (a, g) = (least(&alone), least(&grouped));
     (g.saturating_sub(a), a, g)
 }
 

@@ -29,7 +29,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
-use ccsd_core::operator_import::{read_all, MAX_STATIC_SECRET_LEN};
+use crate::operator_import::{read_all, MAX_STATIC_SECRET_LEN};
 use zeroize::Zeroizing;
 
 use super::Failure;

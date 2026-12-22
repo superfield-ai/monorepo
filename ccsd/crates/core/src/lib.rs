@@ -6,7 +6,8 @@
 //! request carries is the release manifest of typed signing format 2
 //! ([`release_manifest`], ADR 0040): bounded, one fixed shape, unknown fields
 //! refused. The policy authoring file is the operator's own input, read by the
-//! `ccsd-ctl` binary in the operator's process and never in the daemon.
+//! `ccsd-ctl` program in the operator's process and never in the daemon. The
+//! code of each shipped program is in [`programs`].
 //!
 //! Implemented so far: the local Unix socket daemon in [`daemon`], the
 //! in-memory key operations in [`keys`], and the runtime policy, journal,
@@ -80,6 +81,7 @@ pub mod pkcs11_approver;
 pub mod pkcs11_seal;
 pub mod platform;
 pub mod policy;
+pub mod programs;
 pub mod provider;
 pub mod provider_aws_sts;
 pub mod provider_broker;

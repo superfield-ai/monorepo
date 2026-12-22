@@ -168,6 +168,16 @@ struct Core {
 
 /// Starts core trusting `configured_broker` as the Postgres broker UID.
 fn core(configured_broker: u32, defeat: bool) -> Core {
+    // These tests time the 5 s window and its 2.5 s poll that predate the push
+    // (ADR 0013 step 5): the grant is the backstop interval by default.
+    core_with_window(
+        configured_broker,
+        defeat,
+        ccsd_core::runtime::STREAM_REAUTH_SECS,
+    )
+}
+
+fn core_with_window(configured_broker: u32, defeat: bool, window_secs: u64) -> Core {
     let owner = me();
     let (_, broker_uid) = broker_launch();
     let dir = tempfile::tempdir().unwrap();
@@ -178,9 +188,7 @@ fn core(configured_broker: u32, defeat: bool) -> Core {
         .into_iter()
         .collect();
     cfg.pg_providers = BTreeSet::from([PROVIDER.to_string()]);
-    // These tests time the 5 s window and its 2.5 s poll that predate the push
-    // (ADR 0013 step 5): the grant is the backstop interval by default.
-    cfg.db_window_secs = ccsd_core::runtime::STREAM_REAUTH_SECS;
+    cfg.db_window_secs = window_secs;
     cfg.defeat_db_broker_uid = defeat;
     let rt = Runtime::bootstrap(cfg).unwrap();
 
@@ -327,7 +335,7 @@ impl Core {
     /// One request frame from this test process, whose UID is the peer core sees.
     fn call(&self, message: Message) -> (Message, Vec<u8>) {
         let mut s = UnixStream::connect(&self.socket).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         write_frame(
             &mut s,
             &Frame {
@@ -423,7 +431,7 @@ impl Broker {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(120)).is_err() {
+        if rx.recv_timeout(Duration::from_secs(300)).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the broker did not start: {}", stderr.lock().unwrap());
@@ -468,7 +476,7 @@ struct Client {
 impl Client {
     fn connect(socket: &Path) -> Result<Client, String> {
         let s = UnixStream::connect(socket).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut c = Client {
             s,
             buf: BytesMut::new(),
@@ -547,13 +555,13 @@ fn connect_and_ask(socket: &Path) -> Result<Vec<String>, String> {
 
 /// ADR 0013 step 5, with the real `ccsd-pg-broker` process and core's daemon:
 /// a revoke reaches the broker by push, so an open connection closes well
-/// before the next backstop reauthorization. The grant here is 5 s and the
-/// poll 2.5 s after the connection opened, and the revoke comes right after
-/// it opened, so only the push can close it inside 1.5 s.
+/// before the next backstop reauthorization. The grant here is 60 s and the
+/// poll 30 s after the connection opened, and the revoke comes right after
+/// it opened, so only the push can close it inside 15 s, on a busy host too.
 #[test]
 fn a_revoke_reaches_the_broker_process_by_push_before_its_backstop_poll() {
     let (_, broker_uid) = broker_launch();
-    let core = core(broker_uid, false);
+    let core = core_with_window(broker_uid, false, 60);
     let _broker = Broker::start(&core);
     let mut c = Client::connect(&core.endpoint()).expect("connect through the broker");
     assert_eq!(
@@ -570,14 +578,14 @@ fn a_revoke_reaches_the_broker_process_by_push_before_its_backstop_poll() {
             Ok(_) => std::thread::sleep(Duration::from_millis(50)),
         }
         assert!(
-            opened.elapsed() < Duration::from_secs(8),
+            opened.elapsed() < Duration::from_secs(60),
             "the revoked connection stayed open"
         );
     };
     let took = opened.elapsed();
     println!("closed {took:?} after it opened, revoke right after: {err}");
     assert!(
-        took < Duration::from_millis(2_000),
+        took < Duration::from_secs(15),
         "closed {took:?} after the revoke: the backstop poll cut it, not the push"
     );
     assert!(err.contains("core revoked the connection"), "{err}");

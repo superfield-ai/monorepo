@@ -1669,7 +1669,7 @@ pub fn run_scaled(
     for c in &mut configs {
         tune(c);
     }
-    let keep = AtomicBool::new(false);
+    let keep = std::sync::OnceLock::new();
     crate::scheduler_wiring::run_scaled(configs, deps, stop, &keep, observe)
 }
 
@@ -5018,6 +5018,62 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_stop_whose_scheduler_still_runs_ends_nothing_and_a_later_stop_ends_it_all() {
+        let n = Native::new("stop-held-lock");
+        let at = n.dir.display();
+        let top = format!(
+            "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, user: app_admin, database: app, {}}}\n",
+            n.snaps().display(),
+            n.broker_volume()
+        );
+        let api = format!(
+            "    database: {{role: app_rw, name: appdb, endpoint: {at}/pg-app, socket: 6571, volume: pg-app}}\npg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {{endpoint: {at}/pg-app, socket: 6571}}\n    admin: {{role: postgres, endpoint: {at}/pg-adm, socket: 6572}}\n    ccsd_socket: {at}/ccsd.sock\n    upstream: '127.0.0.1:6570'\n"
+        );
+        let spec = n.spec(&top, "", "    entrypoint: [/migrate]\n", &api);
+        // A job, the services and the snapshot's tool job run, and the rotation broker beside them.
+        let all = ["api", "db", "db-snapshot", "migrate"];
+        for name in all {
+            run_at_provider(&n.provider, "nr", name);
+        }
+        let mut broker = recorded_broker(&spec, "app_rw");
+
+        let scheduler = stop::running(&spec, stop::SCHEDULER_LOCK).unwrap();
+        stop::TEST_SCHEDULER_WAIT.with(|w| w.set(Some(Duration::from_secs(1))));
+        let effects = n.provider.effects();
+        let r = stop_with(&spec, &ProcCgroups::host()).unwrap();
+        stop::TEST_SCHEDULER_WAIT.with(|w| w.set(None));
+        let broker_ended = broker.try_wait().unwrap();
+        let mut live = n.provider.live();
+        live.sort();
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        assert_eq!(n.provider.effects(), effects, "{:?}", r.lines);
+        assert_eq!(live, all, "{:?}", r.lines);
+        assert!(broker_ended.is_none(), "{:?}", r.lines);
+        assert!(spec.root.join("pg-rotation/app_rw.pid").exists());
+        let why = r
+            .lines
+            .iter()
+            .find(|l| l.starts_with("could not stop: "))
+            .unwrap_or_else(|| panic!("{:?}", r.lines));
+        for part in [
+            "melt deploy scheduler",
+            "1 s after the stop request",
+            "The rest of the deployment was left running",
+        ] {
+            assert!(why.contains(part), "{why}");
+        }
+
+        drop(scheduler);
+        let again = stop_with(&spec, &ProcCgroups::host()).unwrap();
+        let broker_ended = broker.try_wait().unwrap();
+        let _ = broker.kill();
+        let _ = broker.wait();
+        assert_eq!(again.code, 0, "{:?}", again.lines);
+        assert!(n.provider.live().is_empty(), "{:?}", n.provider.live());
+        assert!(broker_ended.is_some(), "{:?}", again.lines);
     }
 
     // ---- melt deploy plan on the native provider (feature melt-deploy-plan-dry-run) ---------------------------
