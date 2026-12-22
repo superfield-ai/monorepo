@@ -923,9 +923,8 @@ fn main() -> ExitCode {
             })
             .unwrap_or_else(|| "127.0.0.1:7443".parse().unwrap());
 
-        let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).ok();
-        let projects = policy_cfg
-            .and_then(|p| forge_flowd::execution::validate_registered_projects(&p.projects).ok())
+        let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).unwrap_or_default();
+        let projects = forge_flowd::execution::validate_registered_projects(&policy_cfg.projects)
             .unwrap_or_default();
         let engine_durable = durable.clone().unwrap_or_else(|| {
             std::sync::Arc::new(
@@ -967,6 +966,7 @@ fn main() -> ExitCode {
                 config.run_root.clone(),
             )
             .with_install_profile(install_profile)
+            .with_policy(&policy_cfg)
             .with_execution_profiles(execution_profiles.clone())
             .with_cache_root(config.cache_root.clone())
             .with_build_context_grants(config.build_contexts.clone())

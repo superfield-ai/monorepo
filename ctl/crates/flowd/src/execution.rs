@@ -173,7 +173,7 @@ pub struct AttemptEngine {
     projects: Arc<HashMap<String, RegisteredProject>>,
     pub(crate) durable: Arc<DurableStore>,
     repos_root: PathBuf,
-    run_root: PathBuf,
+    pub(crate) run_root: PathBuf,
     pub(crate) state: Mutex<EngineState>,
     /// Serialize submissions and cancellation for each attempt. Without
     /// this, cancellation could free a slot and delete a workspace while a
@@ -212,6 +212,16 @@ pub struct AttemptEngine {
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
+    /// The operator's `workflow_registration` entries, and the versions calls registered under them
+    /// (`crate::workflow_versions`).
+    pub(crate) registration_grants: Vec<crate::workflow_versions::RegistrationGrant>,
+    pub(crate) versions: crate::workflow_versions::VersionStore,
+    /// The operator's `workflow_secrets` entries. Without one, a registered version gets no secret.
+    pub(crate) workflow_secret_grants: Vec<crate::workflow_versions::WorkflowSecretGrant>,
+    /// The operator's `check_reuse` entries (`crate::check_reuse`).
+    pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
+    /// The commit this daemon was built from, an input of every reuse fingerprint.
+    pub(crate) build_stamp: String,
     /// The configured execution profiles (`crate::profile_limits`); a
     /// project's `execution_profile` must name one of these at admission.
     profiles: ExecutionProfiles,
@@ -255,7 +265,15 @@ impl AttemptEngine {
             crate::watchdog::LocalAttemptWatchdog::in_dir(durable.storage_dir())
                 .expect("local watchdog registry"),
         );
+        let versions = crate::workflow_versions::VersionStore::new(
+            durable.storage_dir().join("workflow-versions"),
+        );
         AttemptEngine {
+            registration_grants: Vec::new(),
+            workflow_secret_grants: Vec::new(),
+            reuse_grants: Vec::new(),
+            build_stamp: forge_core::GIT_COMMIT.to_string(),
+            versions,
             projects: Arc::new(projects),
             durable,
             repos_root,
@@ -313,7 +331,7 @@ impl AttemptEngine {
     /// The profile a record was admitted under. Admission guarantees the
     /// name resolves; a record from before profiles existed gets the
     /// built-in default rather than no limit.
-    fn profile_for(&self, name: &str) -> ExecutionProfile {
+    pub(crate) fn profile_for(&self, name: &str) -> ExecutionProfile {
         self.profiles
             .get(name)
             .cloned()
@@ -341,6 +359,21 @@ impl AttemptEngine {
     /// (`protected-install-profile`); every attempt record carries it.
     pub fn with_install_profile(mut self, profile: forge_flowd_protocol::InstallProfile) -> Self {
         self.install_profile = profile;
+        self
+    }
+
+    /// State the commit this daemon was built from (tests). Production keeps the build's own stamp.
+    pub fn with_build_stamp(mut self, stamp: &str) -> Self {
+        self.build_stamp = stamp.to_string();
+        self
+    }
+
+    /// Take the operator's `workflow_registration` and `check_reuse` entries. Without one, no call registers a
+    /// workflow, and no reuse is predicted.
+    pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
+        self.registration_grants = policy.workflow_registration.clone();
+        self.workflow_secret_grants = policy.workflow_secrets.clone();
+        self.reuse_grants = policy.check_reuse.clone();
         self
     }
 
@@ -409,7 +442,7 @@ impl AttemptEngine {
         &self.watchdog_manager
     }
 
-    fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
+    pub(crate) fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
         self.projects.get(project_id).ok_or_else(|| {
             ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
         })
@@ -496,7 +529,7 @@ impl AttemptEngine {
         );
     }
 
-    fn clone_path(&self, project_id: &str) -> PathBuf {
+    pub(crate) fn clone_path(&self, project_id: &str) -> PathBuf {
         self.repos_root.join(project_id)
     }
 
@@ -778,7 +811,7 @@ impl AttemptEngine {
     /// Resolve the secret *values* for the manifest's references from the
     /// registered protected sources. The manifest itself carries only the
     /// references; the values are read at run time and never recorded.
-    fn secret_env(
+    pub(crate) fn secret_env(
         &self,
         project: &RegisteredProject,
         manifest: &ExecutionManifest,
@@ -807,7 +840,7 @@ impl AttemptEngine {
     /// gate flow file read from the expected trunk object (never from the
     /// candidate), then compare the caller's expectations against it.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_manifest(
+    pub(crate) fn resolve_manifest(
         &self,
         project: &RegisteredProject,
         spec: &ExecutionSpec,
@@ -817,12 +850,21 @@ impl AttemptEngine {
         source_oid: &str,
         object_format: &str,
     ) -> Result<ExecutionManifest, ProtocolError> {
-        let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
-        let flow = crate::flow_pin::resolve(
-            &self.clone_path(&project.project_id),
-            trunk_oid.as_deref(),
-            &project.gate_flow,
-        )?;
+        // A registered version holds only the secrets its steps declare and the operator granted it.
+        let mut step_secrets = std::collections::BTreeMap::new();
+        let (pin, flow) = if spec.workflow_version.is_empty() {
+            let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
+            let flow = crate::flow_pin::resolve(
+                &self.clone_path(&project.project_id),
+                trunk_oid.as_deref(),
+                &project.gate_flow,
+            )?;
+            (project.gate_flow.clone(), flow)
+        } else {
+            let version = self.registered_flow(&project.project_id, &spec.workflow_version)?;
+            step_secrets = version.step_secrets;
+            (version.pin, version.flow)
+        };
         let steps = flow.steps;
         let required_step_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
 
@@ -831,7 +873,7 @@ impl AttemptEngine {
             repository: project.repository.clone(),
             source_oid: source_oid.to_string(),
             object_format: object_format.to_string(),
-            workflow: project.gate_flow.name.clone(),
+            workflow: pin.name,
             gate_eligible,
             required_step_ids,
             steps,
@@ -840,6 +882,10 @@ impl AttemptEngine {
             environment: project
                 .secrets
                 .iter()
+                .filter(|s| {
+                    spec.workflow_version.is_empty()
+                        || step_secrets.values().flatten().any(|name| name == &s.name)
+                })
                 .map(|s| SecretReference {
                     name: s.name.clone(),
                     version_id: project.pinned_policy.as_ref().and_then(|p| {
@@ -873,7 +919,9 @@ impl AttemptEngine {
                 .as_ref()
                 .map(|a| a.application.clone())
                 .unwrap_or_default(),
-            flow_path: project.gate_flow.path.clone(),
+            flow_path: pin.path,
+            workflow_version: spec.workflow_version.clone(),
+            step_secrets,
             flow_digest: flow.digest,
             ..ExecutionManifest::default()
         };
@@ -1254,6 +1302,30 @@ fn manifest_network(network_rules: &[String]) -> String {
 include!("execution_dockerfile.rs");
 
 impl ExecutionBackend for AttemptEngine {
+    fn register_workflow(
+        &self,
+        registration: &forge_flowd_protocol::forge_host::WorkflowRegistration,
+        file: &[u8],
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflow, ProtocolError> {
+        self.register_version(registration, file)
+    }
+
+    fn request_reuse(
+        &self,
+        request: &forge_flowd_protocol::forge_host::ReuseRequest,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ProtocolError> {
+        self.decide_reuse(request)
+    }
+
+    fn resolve_workflow(
+        &self,
+        project_id: &str,
+        version: &str,
+        source_oid: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ResolvedWorkflow, ProtocolError> {
+        self.resolve_version(project_id, version, source_oid)
+    }
+
     fn begin(
         &self,
         intent: &BeginExecutionIntent,
@@ -1264,6 +1336,9 @@ impl ExecutionBackend for AttemptEngine {
         let project = self.project(&spec.project_id)?;
         if let Some(app) = &project.application {
             admit_application_begin(project, app, intent)?;
+        }
+        if !spec.workflow_version.is_empty() {
+            self.admit_registered_begin(intent)?;
         }
         // Admission: the registered profile must exist and this runtime
         // must be able to enforce its hard limits — refused by name,
@@ -1501,6 +1576,7 @@ impl ExecutionBackend for AttemptEngine {
             }
             Some(GateStepResult::OutputLimit(msg)) => {
                 record.steps[next_index].status = AttemptStepStatus::Failed;
+                self.shadow_end(intent.execution_id, &step.step_id, false);
                 self.stop(
                     &mut record,
                     StopCause::OutputLimitExceeded,
@@ -1537,6 +1613,7 @@ impl ExecutionBackend for AttemptEngine {
             AttemptStepStatus::Failed
         };
         record.steps[next_index].status = step_status;
+        self.shadow_end(intent.execution_id, &step.step_id, passed);
         // Each completed step extends the lease.
         record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
 
@@ -1706,7 +1783,10 @@ impl AttemptEngine {
         // verified — the workspace is the caller's own, and the label is
         // what keeps it out of gate evidence.
         // An application graph attempt is never gate eligible either.
-        let gate_eligible = intent.workspace.is_none() && project.application.is_none();
+        // Neither is a run of a registered version: only the operator's pin is this project's gate.
+        let gate_eligible = intent.workspace.is_none()
+            && project.application.is_none()
+            && spec.workflow_version.is_empty();
         let (workspace, object_format) = match &intent.workspace {
             Some(path) => {
                 let p = Path::new(path);
@@ -1843,6 +1923,7 @@ impl AttemptEngine {
         // first step. A record with no log is stopped at reconcile.
         self.start_gate_log(&record)?;
         self.save(&record)?;
+        self.shadow_begin(project, &record);
 
         // Preparation succeeded; the attempt accepts the first required
         // step.

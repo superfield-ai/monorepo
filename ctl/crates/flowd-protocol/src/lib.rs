@@ -100,6 +100,11 @@ pub struct ExecutionSpec {
     pub project_id: String,
     /// Workflow digest (sha256 of approved workflow).
     pub workflow_digest: String,
+    /// A registered workflow version (`sha256:` of its flow file) to run in place of the pinned gate flow
+    /// (`flowd-workflow-registration-by-call`). Empty runs the pin. It is left out of the JSON when empty, so
+    /// the digest of every earlier request stays the same.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow_version: String,
     /// Source object ID (full git object ID).
     pub source_oid: String,
     /// Execution profile name (e.g., "ci-unprivileged").
@@ -740,15 +745,26 @@ pub struct ExecutionManifest {
     /// [`GateFlowPin::digest`]. Empty (not serialized) like `flow_path`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub flow_digest: String,
+    /// The registered workflow version the steps came from
+    /// (`flowd-workflow-registration-by-call`), when they did not come from
+    /// the operator's pin. Empty is not serialized, so a manifest of the pin
+    /// keeps its bytes and digest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow_version: String,
+    /// The secrets each step of a registered version is handed, by step id. A step that is not here gets none.
+    /// `environment` then holds their union. Empty is not serialized: it means a manifest of the operator's pin,
+    /// whose every step gets `environment`, or a version with no secret.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub step_secrets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl ExecutionManifest {
     /// Whether flowd created (and so must clean up) this attempt's
     /// workspace. A developer mutable workspace belongs to the caller. An
-    /// application graph attempt is never gate eligible, yet its workspace
-    /// is flowd's own.
+    /// application graph attempt and a run of a registered workflow version
+    /// are never gate eligible, yet their workspaces are flowd's own.
     pub fn authority_owned_workspace(&self) -> bool {
-        self.gate_eligible || !self.application.is_empty()
+        self.gate_eligible || !self.application.is_empty() || !self.workflow_version.is_empty()
     }
 }
 
@@ -784,6 +800,8 @@ impl Default for ExecutionManifest {
             application: String::new(),
             flow_path: String::new(),
             flow_digest: String::new(),
+            workflow_version: String::new(),
+            step_secrets: Default::default(),
         }
     }
 }
@@ -1385,6 +1403,41 @@ pub trait ExecutionBackend: Send + Sync {
         &self,
         request: &CandidateRequest,
     ) -> Result<CandidateBinding, ProtocolError>;
+
+    /// Register one workflow version for the session the authority admitted. A backend with no version store
+    /// refuses.
+    fn register_workflow(
+        &self,
+        _registration: &forge_host::WorkflowRegistration,
+        _file: &[u8],
+    ) -> Result<forge_host::RegisteredWorkflow, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend registers no workflow".to_string(),
+        ))
+    }
+
+    /// Decide whether an earlier run's result stands for this request, and sign that. The answer is a receipt or
+    /// the reasons to run.
+    fn request_reuse(
+        &self,
+        _request: &forge_host::ReuseRequest,
+    ) -> Result<forge_host::ReuseAnswer, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend reuses no result".to_string(),
+        ))
+    }
+
+    /// The manifest digest a run of `version` at `source_oid` will have. Nothing runs.
+    fn resolve_workflow(
+        &self,
+        _project_id: &str,
+        _version: &str,
+        _source_oid: &str,
+    ) -> Result<forge_host::ResolvedWorkflow, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend registers no workflow".to_string(),
+        ))
+    }
 }
 
 /// Protocol errors.

@@ -272,7 +272,7 @@ impl<'a> GateRunPort<'a> {
                 let (mounts, warnings, custody) = crate::secret_delivery::cache_mount_args(
                     root,
                     &project.project_id,
-                    &self.record.execution_profile,
+                    &crate::workflow_versions::cache_partition(self.record),
                     !self.record.manifest.environment.is_empty(),
                     &step_id,
                     &self.record.manifest.mounts,
@@ -305,8 +305,8 @@ impl<'a> GateRunPort<'a> {
         // `secret-identity-delivery`: resolve, then check identity, ownership
         // and the network+secrets permission before anything is delivered.
         let prepared = engine
-            .secret_env(project, &self.record.manifest)
-            .and_then(|secrets| {
+            .step_secrets(project, self.record, &step_id)
+            .and_then(|(secrets, scrub)| {
                 crate::secret_delivery::prepare_step(
                     &profile,
                     &engine.run_root,
@@ -316,9 +316,10 @@ impl<'a> GateRunPort<'a> {
                     secrets,
                     crate::secret_delivery::authority_identity(),
                 )
+                .map(|prepared| (prepared.env, scrub))
             });
         let (env, secret_values) = match prepared {
-            Ok(p) => (p.env, p.secret_values),
+            Ok(prepared) => prepared,
             Err(why) => {
                 engine.remove_secret_dir(execution_id);
                 self.result = Some(GateStepResult::Refused(why.clone()));

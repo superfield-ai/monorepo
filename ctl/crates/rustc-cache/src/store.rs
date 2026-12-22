@@ -193,6 +193,20 @@ impl Store {
         meta: &Meta,
         source: &dyn Fn(&str) -> Option<PathBuf>,
     ) -> std::io::Result<u64> {
+        self.insert_stamped(key, out_dir, meta, source, None)
+    }
+
+    /// [`Store::insert`], with the entry's last-use time set to `stamp`
+    /// before the entry is visible (`rustc-cache-free-by-reference`): any use
+    /// after that moves the time, so a use nobody recorded shows.
+    pub fn insert_stamped(
+        &self,
+        key: &str,
+        out_dir: &Path,
+        meta: &Meta,
+        source: &dyn Fn(&str) -> Option<PathBuf>,
+        stamp: Option<std::time::SystemTime>,
+    ) -> std::io::Result<u64> {
         let tmp_root = self.root.join("tmp");
         std::fs::create_dir_all(&tmp_root)?;
         let tmp = tmp_root.join(format!(
@@ -227,6 +241,9 @@ impl Store {
                 set_readonly(&to)?;
             }
             std::fs::write(tmp.join(META), serde_json::to_vec(meta).unwrap_or_default())?;
+            if let Some(stamp) = stamp {
+                std::fs::File::open(tmp.join(META))?.set_modified(stamp)?;
+            }
             let dest = self.entry_dir(key);
             std::fs::create_dir_all(dest.parent().expect("entry has a parent"))?;
             match std::fs::rename(&tmp, &dest) {
@@ -250,7 +267,7 @@ impl Store {
     }
 }
 
-fn set_readonly(p: &Path) -> std::io::Result<()> {
+pub(crate) fn set_readonly(p: &Path) -> std::io::Result<()> {
     let mut perm = std::fs::metadata(p)?.permissions();
     perm.set_readonly(true);
     std::fs::set_permissions(p, perm)
@@ -331,26 +348,29 @@ pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result
     restore_from(entry, name, out_dir, false)
 }
 
-/// Clone `from` into a new file `to` with `FICLONE`. Fails when the
+/// Share `from`'s bytes with the empty file `to` (`FICLONE`). False when the
 /// filesystem or the mount pair does not support it.
-fn reflink(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn reflink(from: &std::fs::File, to: &std::fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: both descriptors are open for the duration of the call.
+    unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) == 0 }
+}
+
+/// Clone `from` into a new file `to`. Fails, leaving nothing, when that is
+/// not supported.
+fn reflink_file(from: &Path, to: &Path) -> std::io::Result<()> {
     let src = std::fs::File::open(from)?;
     let dst = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(to)?;
-    // SAFETY: both descriptors are open for the duration of the call.
-    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        let e = std::io::Error::last_os_error();
-        drop(dst);
-        let _ = std::fs::remove_file(to);
-        Err(e)
+    if reflink(&src, &dst) {
+        return Ok(());
     }
+    drop(dst);
+    let _ = std::fs::remove_file(to);
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn restore_from(
@@ -387,7 +407,7 @@ fn restore_from(
             WritableStoreFile(from),
         ));
     }
-    let how = if link && reflink(&from, &to).is_ok() {
+    let how = if link && reflink_file(&from, &to).is_ok() {
         Restored::Reflink
     } else if link && allow_hardlink && std::fs::hard_link(&from, &to).is_ok() {
         Restored::Hardlink

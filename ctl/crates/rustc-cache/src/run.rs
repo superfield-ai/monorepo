@@ -5,6 +5,7 @@ use crate::depinfo;
 use crate::key;
 use crate::paths::{self, Rewrites};
 use crate::store::{self, Meta, Store, OUT_MARK};
+use crate::{uses, warm};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -274,6 +275,16 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     if std::fs::create_dir_all(&store_dir).is_err() {
         return passthrough(rustc, args);
     }
+    // `rustc-cache-warm-from-landed-candidate`: no build writes a trunk-only
+    // store, whatever its environment says. Nothing is logged in it either.
+    if warm::is_trunk_only(&store_dir) {
+        if let Some(events) = std::env::var_os("FORGE_RUSTC_CACHE_EVENTS") {
+            record_event(Path::new(&events), "pass\tstore-is-trunk-only\t-");
+        }
+        return passthrough(rustc, args);
+    }
+    // `rustc-cache-free-by-reference`: the commit whose build this is.
+    let commit = uses::commit_from_env().filter(|c| uses::mark_commit(&store_dir, c).is_ok());
     let parsed = match args::parse(args) {
         Verdict::Cacheable(p) => p,
         Verdict::Passthrough(reason) => {
@@ -320,12 +331,24 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         .map(PathBuf::from)
         .filter(|d| *d != store_dir)
         .map(|d| Store::new(&d));
-    let found = store
-        .lookup(&key)
-        .map(|f| (f, false))
-        .or_else(|| read_only.as_ref()?.lookup(&key).map(|f| (f, true)));
+    let found = store.lookup(&key).map(|f| (f, false)).or_else(|| {
+        let shared = read_only.as_ref()?;
+        let found = shared.lookup(&key)?;
+        // This side cannot write the read-only store, so the use waits in
+        // its own store until the build is closed. An entry of a
+        // trunk-only store is not used at all when the use cannot be
+        // named: the store is freed by reference.
+        let named = commit.is_some() && uses::record_borrowed(&store_dir, &key).is_ok();
+        (named || !warm::is_trunk_only(shared.root())).then_some((found, true))
+    });
     if let Some(((meta, entry), from_read_only)) = found {
         let _ = std::fs::create_dir_all(&out_dir);
+        if !from_read_only {
+            // The entry's last use, for eviction: `meta.json`'s mtime. It is
+            // recorded before the restore, so a pass that frees by reference
+            // sees the use while the files are still being read.
+            let _ = uses::record_use(&store_dir, &key, commit.as_deref());
+        }
         let mut how = store::RestoreCounts::default();
         let restored = meta.outputs.iter().try_for_each(|name| {
             let r = if from_read_only {
@@ -370,9 +393,6 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
                     ),
                 );
             } else {
-                // The entry's last use, for eviction: `meta.json`'s mtime.
-                let _ = std::fs::File::open(entry.join(store::META))
-                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
                 event_tail(
                     &store_dir,
                     &format!("hit\t{}\t{bytes}", parsed.crate_name),
@@ -427,12 +447,19 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         rustc_version: version,
     };
     let staged = stage_dep_info(&store_dir, &out_dir, &meta.outputs, &rewrites, &out_str);
-    let result = store.insert(&key, &out_dir, &meta, &|name| {
-        staged
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, at)| at.clone())
-    });
+    let stamp = std::time::SystemTime::now();
+    let result = store.insert_stamped(
+        &key,
+        &out_dir,
+        &meta,
+        &|name| {
+            staged
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, at)| at.clone())
+        },
+        Some(stamp),
+    );
     if let Some((_, at)) = staged.first() {
         if let Some(dir) = at.parent() {
             let _ = std::fs::remove_dir_all(dir);
@@ -440,6 +467,13 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     }
     match result {
         Ok(bytes) => {
+            // A failure leaves the entry's use unknown, which keeps it.
+            if let Some(c) = &commit {
+                let _ = match bytes {
+                    0 => uses::record_use(&store_dir, &key, Some(c)), // another run stored it
+                    _ => uses::record_stored(&store_dir, &key, c, stamp),
+                };
+            }
             event(&store_dir, &format!("miss\t{}\t{bytes}", parsed.crate_name));
             // The budget: throttled, lock-free for everyone who loses.
             let _ = crate::evict::maybe_evict(&store_dir);

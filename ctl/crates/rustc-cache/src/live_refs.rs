@@ -1,151 +1,158 @@
-//! Freeing the store by reference, and who may warm it. Hero Pass candidate
-//! (`docs/prototypes/forge-hero-pass/README.md`).
+//! Freeing the store by reference (`rustc-cache-free-by-reference`,
+//! docs/technical/rustc-cache.md "Freed by reference").
 //!
-//! The wrapper does not call this module. Eviction stays `evict`'s size budget, least recently used. Nothing here
-//! removes an entry. Each block names its feature of `docs/prototypes/forge-prototype-plan.md` section 6. Those
-//! ids are not filed in the plan store.
+//! The caller names the commits that are alive. An entry is freed when every
+//! use of it is known ([`crate::uses`]) and none of them is a live commit's.
+//! Age never frees an entry here. The size budget ([`crate::evict`]) stays the
+//! outer limit and still removes the least recently used entries.
+
+// Plan: rustc-cache-free-by-reference (forge plan section 4.7 item 7, section 5 ctl)
+// Status: implemented, compile only, untested (Hero Pass mode). It runs only when a caller asks for `free` by name.
+//         The feature id is not filed in the plan store. The
+//         caller of `free` on a hosted store is Platform's (`platform-forge-build-store`), which does not exist.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-/// Why the store cannot do what a hosted forge asks.
+use crate::{evict, uses, warm};
+
+/// Why nothing was freed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LiveRefsUnsupported {
-    /// The store records an entry's last use, and not the commits whose builds used it.
-    NoEntryToCommitIndex,
+pub enum LiveRefsRefused {
     /// The caller named no trunk commit, so every entry would look dead.
     NoTrunkCommit,
-    /// Only a clean tree at trunk's commit writes the store, in its own warm build
-    /// (`docs/technical/rustc-cache.md`). Warming from a landed candidate's build changes that rule.
-    WarmRuleNotChanged,
-    /// A ticket's or a candidate's build never writes the shared store.
-    NotATrunkBuild,
+    /// A live commit is not a full object id, so no record can match it.
+    NotACommit(String),
+    /// These live commits have no recorded build here. What they use is
+    /// unknown, so no entry can be called dead.
+    UnrecordedCommits(Vec<String>),
+    /// These builds of live commits have not reported what they used.
+    UnsettledBuilds(Vec<String>),
+    /// The store's build records cannot be read.
+    Unreadable(String),
 }
 
-impl fmt::Display for LiveRefsUnsupported {
+impl fmt::Display for LiveRefsRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            LiveRefsUnsupported::NoEntryToCommitIndex => {
-                "the store keeps no index from an entry to the commits that used it, so it frees by size only"
+        match self {
+            LiveRefsRefused::NoTrunkCommit => {
+                f.write_str("no trunk commit was named, so no entry can be called dead")
             }
-            LiveRefsUnsupported::NoTrunkCommit => {
-                "no trunk commit was named, so no entry can be called dead"
+            LiveRefsRefused::NotACommit(c) => write!(
+                f,
+                "{c:?} is not a full commit id (40 or 64 lowercase hex digits)"
+            ),
+            LiveRefsRefused::UnrecordedCommits(c) => write!(
+                f,
+                "no build of these live commits recorded what it used: {}. Build them with {} set, \
+                 or name each one that was never built as never built",
+                c.join(", "),
+                uses::COMMIT_ENV
+            ),
+            LiveRefsRefused::UnsettledBuilds(b) => write!(
+                f,
+                "these builds of live commits are not closed, so what they used is unknown: {}",
+                b.join(", ")
+            ),
+            LiveRefsRefused::Unreadable(why) => {
+                write!(f, "the build records are unreadable: {why}")
             }
-            LiveRefsUnsupported::WarmRuleNotChanged => {
-                "only a clean tree at trunk's commit writes the store, in its own warm build"
-            }
-            LiveRefsUnsupported::NotATrunkBuild => {
-                "a ticket's or a candidate's build never writes the shared store"
-            }
-        })
+        }
     }
 }
 
-impl std::error::Error for LiveRefsUnsupported {}
+impl std::error::Error for LiveRefsRefused {}
 
-// Plan: rustc-cache-free-by-reference (forge plan §4.7 item 7, §5 ctl)
-// Intent: an entry no live commit uses is freed, and an entry a live commit uses is never freed by age.
-// Approach: each build records the keys it restored or stored under its commit. The forge supplies the live
-//           commits (trunk, open tickets, queued candidates), and the evictor frees the rest. `events.log` cannot
-//           stand in for that record: its lines name a crate and a process, not a key and a commit.
-// Status: `stored_keys` and `sort_by_reference` are implemented and untested. They read and compute only, over an
-//         index the caller supplies. No build writes that index, so `free_by_reference` always refuses.
-//         `evict::evict` is unchanged.
 /// The commits whose entries must stay.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveCommits {
     pub trunk: String,
     pub open_tickets: BTreeSet<String>,
     pub queued_candidates: BTreeSet<String>,
+    /// Live commits the caller knows no build ever compiled. They use
+    /// nothing yet, so they do not stop a pass. Trunk cannot be one.
+    pub never_built: BTreeSet<String>,
 }
 
 impl LiveCommits {
-    fn holds(&self, commit: &str) -> bool {
-        self.trunk == commit
-            || self.open_tickets.contains(commit)
-            || self.queued_candidates.contains(commit)
+    fn all(&self) -> BTreeSet<&String> {
+        std::iter::once(&self.trunk)
+            .chain(&self.open_tickets)
+            .chain(&self.queued_candidates)
+            .chain(&self.never_built)
+            .collect()
+    }
+
+    /// Every live commit, once each has a complete record in `store`.
+    fn checked(&self, store: &Path) -> Result<BTreeSet<&String>, LiveRefsRefused> {
+        if self.trunk.is_empty() {
+            return Err(LiveRefsRefused::NoTrunkCommit);
+        }
+        let all = self.all();
+        if let Some(bad) = all.iter().find(|c| !uses::is_commit(c)) {
+            return Err(LiveRefsRefused::NotACommit(bad.to_string()));
+        }
+        let unsettled = warm::unsettled_builds(store)
+            .map_err(LiveRefsRefused::Unreadable)?
+            .into_iter()
+            .filter(|(_, commit)| all.contains(commit))
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        if !unsettled.is_empty() {
+            return Err(LiveRefsRefused::UnsettledBuilds(unsettled));
+        }
+        let unrecorded: Vec<String> = all
+            .iter()
+            .filter(|c| **c == &self.trunk || !self.never_built.contains(**c))
+            .filter(|c| !uses::has_commit(store, c))
+            .map(|c| c.to_string())
+            .collect();
+        if !unrecorded.is_empty() {
+            return Err(LiveRefsRefused::UnrecordedCommits(unrecorded));
+        }
+        Ok(all)
     }
 }
 
-/// The keys one build restored or stored, under the commit it built.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildUse {
-    pub commit: String,
-    pub keys: BTreeSet<String>,
-}
-
-/// The stored keys, by what the live commits say about them.
+/// What one pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ByReference {
-    /// A live commit's build used it. It must stay.
-    pub live: BTreeSet<String>,
-    /// Builds used it, and none of their commits is live.
-    pub dead: BTreeSet<String>,
-    /// No recorded build used it. It must stay: a missing record is not proof of disuse.
-    pub unrecorded: BTreeSet<String>,
+pub struct Freed {
+    pub freed: u64,
+    pub freed_bytes: u64,
+    /// Kept: a live commit's build used it.
+    pub live: u64,
+    /// Kept: some use of it is unknown. Only the size budget removes these.
+    pub unknown: u64,
 }
 
-/// The keys the store holds, read from its entry directories.
-pub fn stored_keys(store: &Path) -> BTreeSet<String> {
-    crate::evict::entries(store)
-        .iter()
-        .filter_map(|e| Some(e.dir.file_name()?.to_str()?.to_string()))
-        .collect()
-}
-
-/// Sort `stored` by whether a live commit's build used each key. It removes nothing.
-pub fn sort_by_reference(
-    stored: &BTreeSet<String>,
-    uses: &[BuildUse],
-    live: &LiveCommits,
-) -> Result<ByReference, LiveRefsUnsupported> {
-    if live.trunk.is_empty() {
-        return Err(LiveRefsUnsupported::NoTrunkCommit);
-    }
-    let mut out = ByReference::default();
-    for key in stored {
-        let mut users = uses.iter().filter(|u| u.keys.contains(key)).peekable();
-        let side = if users.peek().is_none() {
-            &mut out.unrecorded
-        } else if users.any(|u| live.holds(&u.commit)) {
-            &mut out.live
-        } else {
-            &mut out.dead
+/// Free every entry whose uses are all known and none of them live.
+pub fn free_by_reference(store: &Path, live: &LiveCommits) -> Result<Freed, LiveRefsRefused> {
+    let live = live.checked(store)?;
+    let mut out = Freed::default();
+    for (n, entry) in evict::entries(store).into_iter().enumerate() {
+        let key = entry.dir.file_name().and_then(|k| k.to_str());
+        // The lock is what makes the answer still true at the rename.
+        let guard = key
+            .filter(|k| uses::is_key(k))
+            .and_then(|k| Some((k, uses::lock(store, k).ok()?)));
+        let Some((key, guard)) = guard else {
+            out.unknown += 1;
+            continue;
         };
-        side.insert(key.clone());
+        match uses::known_commits(store, key) {
+            None => out.unknown += 1,
+            Some(commits) if commits.iter().any(|c| live.contains(c)) => out.live += 1,
+            Some(_) => {
+                if let Some(gone) = evict::take_out(store, &entry, "unreferenced", n) {
+                    uses::forget(store, key);
+                    drop(guard);
+                    evict::remove_tree(&gone);
+                    out.freed += 1;
+                    out.freed_bytes += entry.bytes;
+                }
+            }
+        }
     }
     Ok(out)
-}
-
-/// Free every entry no live commit uses. Always refused.
-pub fn free_by_reference(_store: &Path, _live: &LiveCommits) -> Result<u64, LiveRefsUnsupported> {
-    Err(LiveRefsUnsupported::NoEntryToCommitIndex)
-}
-
-// Plan: rustc-cache-warm-from-landed-candidate (forge plan §4.7 items 4 and 5, §5 ctl)
-// Intent: only trunk code writes the shared store, and a landed candidate's own build could be that write.
-// Approach: the wrapper learns the build's source from the job, never from the code it compiles. A landed
-//           candidate is the tree trunk now names, so its build could stand as the warm build. The build ran
-//           before the landing, so its entries wait in the job's scratch store until the landing is known.
-// Status: refuses. `may_write_store` admits only the rule in force today. It is a statement of that rule and
-//         guards nothing: the wrapper does not read it.
-/// Where a build's code came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuildSource {
-    /// A separate build of a clean tree at trunk's commit.
-    CleanTrunkWarm,
-    /// The build that tested a candidate, after that candidate landed.
-    LandedCandidate,
-    /// A ticket's commit, or a candidate that has not landed.
-    Ticket,
-}
-
-/// Whether a build from `source` may write the shared store under the rule in force.
-pub fn may_write_store(source: BuildSource) -> Result<(), LiveRefsUnsupported> {
-    match source {
-        BuildSource::CleanTrunkWarm => Ok(()),
-        BuildSource::LandedCandidate => Err(LiveRefsUnsupported::WarmRuleNotChanged),
-        BuildSource::Ticket => Err(LiveRefsUnsupported::NotATrunkBuild),
-    }
 }

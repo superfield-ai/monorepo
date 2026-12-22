@@ -73,19 +73,24 @@ pub fn resolve(
             pin.path
         ))
     })?;
-    let steps = forge_flow::gate::gate_steps_from_flow_text(&text, &pin.path)
-        .map_err(|why| ProtocolError::PolicyDenied(format!("gate flow file refused: {why}")))?;
     Ok(ResolvedGateFlow {
-        steps: steps
-            .into_iter()
-            .map(|s| ManifestStep {
-                id: s.id,
-                command: s.command,
-                timeout_seconds: s.timeout_seconds,
-            })
-            .collect(),
+        steps: steps_from_text(&text, &pin.path)?,
         digest,
     })
+}
+
+/// The `run:` steps of a flow file's text, in file order.
+pub(crate) fn steps_from_text(text: &str, path: &str) -> Result<Vec<ManifestStep>, ProtocolError> {
+    let steps = forge_flow::gate::gate_steps_from_flow_text(text, path)
+        .map_err(|why| ProtocolError::PolicyDenied(format!("gate flow file refused: {why}")))?;
+    Ok(steps
+        .into_iter()
+        .map(|s| ManifestStep {
+            id: s.id,
+            command: s.command,
+            timeout_seconds: s.timeout_seconds,
+        })
+        .collect())
 }
 
 /// The bytes of `path` at `oid`, exactly as git stores them.

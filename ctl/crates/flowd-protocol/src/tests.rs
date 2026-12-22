@@ -23,6 +23,7 @@ fn execution_spec_serializes() {
     let spec = ExecutionSpec {
         project_id: "test-project".to_string(),
         workflow_digest: "sha256:abc".to_string(),
+        workflow_version: String::new(),
         source_oid: "oid123".to_string(),
         execution_profile: "ci-unprivileged".to_string(),
         commands: vec!["echo hello".to_string()],

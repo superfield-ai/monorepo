@@ -1,0 +1,447 @@
+//! What a reuse of an earlier check would have done, in shadow (`flowd-reuse-receipt`).
+//!
+//! Off unless the operator's `policy.yaml` names the project, the mode, the steps and an age:
+//!
+//! ```yaml
+//! check_reuse:
+//!   - project_id: acme
+//!     mode: shadow
+//!     steps: [lint, test]
+//!     max_age_hours: 24
+//!     cleared_misses: []
+//! ```
+//!
+//! Shadow is the only mode. Every step runs. Before the first one, flowd records for each step whether an earlier
+//! result would have stood for it, and why not. When the step ends, its real result is written beside that. A step
+//! that failed where a reuse was predicted is a miss. A miss stops predictions for that step until the operator
+//! lists its execution id under `cleared_misses`. No receipt is issued from any of this.
+//!
+//! The operator's list is needed and is not enough. Listing a step says that its result depends on the source tree
+//! and on nothing flowd cannot see. The shadow sample is what tests that statement. Only steps of the pinned gate
+//! are covered, because a registered workflow could give any step a listed name.
+
+use crate::execution::AttemptEngine;
+use forge_flowd_proto_grpc::durable::types::write_atomic;
+use forge_flowd_protocol::forge_host::{obstacles, ReuseAnswer, ReuseRequest, ReusedRun};
+use forge_flowd_protocol::{
+    AttemptRecord, AttemptState, ExecutionManifest, GateFlowPin, OperationId, ProtocolError,
+    RegisteredProject,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// The refusal of every request to let a reuse stand for a run.
+pub const ENFORCE_REFUSED: &str = "reuse_enforcement_not_approved: a reuse stays in shadow and proves nothing. Turning \
+     it on needs an owner decision after a same-candidate shadow sample of at least two weeks with zero misses \
+     (docs/engineering-strategy.md, \"Enforce stays off\")";
+
+/// Open flake audits are in the plan store, which flowd does not read.
+const FLAKE_AUDIT_UNKNOWN: &str =
+    "unknown: flowd cannot see whether this step has an open flake audit";
+
+/// The longest age an operator may allow.
+pub const MAX_AGE_HOURS: u64 = 24 * 30;
+
+/// One `check_reuse:` entry of `policy.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReuseGrant {
+    pub project_id: String,
+    pub mode: ReuseMode,
+    pub steps: Vec<String>,
+    pub max_age_hours: u64,
+    /// The misses the operator has cleared, by the execution id each one names.
+    #[serde(default)]
+    pub cleared_misses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReuseMode {
+    Shadow,
+    /// Read so that it can be refused by name.
+    Enforce,
+}
+
+/// What flowd predicted for one attempt, and what then happened. A log, never evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowRecord {
+    pub schema: String,
+    pub mode: String,
+    pub execution_id: OperationId,
+    pub project_id: String,
+    pub source_oid: String,
+    /// `None` when some input is unknown.
+    pub fingerprint: Option<String>,
+    pub decided_at: u64,
+    pub steps: Vec<ShadowStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowStep {
+    pub step_id: String,
+    /// Always `run`.
+    pub decision: String,
+    /// Why it runs. The unseen flake audit is always one reason.
+    pub because: Vec<String>,
+    /// The run whose result would have stood, when the unseen flake audit is the only reason against it. This is
+    /// what the real result is compared with.
+    pub would_reuse: Option<ReusedRun>,
+    /// The real result. `None` while the step has reached no verdict.
+    pub passed: Option<bool>,
+    /// A reuse was predicted and the step failed.
+    pub miss: bool,
+}
+
+pub fn validate_grants(
+    grants: &[ReuseGrant],
+    projects: &[crate::config::RegisteredProjectYaml],
+) -> Result<(), String> {
+    for (i, grant) in grants.iter().enumerate() {
+        let id = &grant.project_id;
+        let refuse = |why: &str| Err(format!("check_reuse for project {id}: {why}"));
+        let Some(project) = projects.iter().find(|p| &p.project_id == id) else {
+            return refuse("no `projects:` entry registers this project");
+        };
+        if project.application.is_some() {
+            return refuse("an application workflow holds no gate check to reuse");
+        }
+        if grants[..i].iter().any(|g| &g.project_id == id) {
+            return refuse("the project has two entries");
+        }
+        if grant.mode == ReuseMode::Enforce {
+            return refuse(ENFORCE_REFUSED);
+        }
+        if grant.steps.is_empty() {
+            return refuse("`steps` names no step");
+        }
+        if !(1..=MAX_AGE_HOURS).contains(&grant.max_age_hours) {
+            return refuse("`max_age_hours` must be from 1 to 720");
+        }
+    }
+    Ok(())
+}
+
+/// The build stamp of this daemon, or why it names no exact build.
+fn build_stamp(stamp: &str) -> Option<&str> {
+    let exact = stamp.len() >= 7 && stamp.bytes().all(|b| b.is_ascii_hexdigit());
+    exact.then_some(stamp)
+}
+
+impl AttemptEngine {
+    fn reuse_grant(&self, project_id: &str) -> Option<&ReuseGrant> {
+        self.reuse_grants
+            .iter()
+            .find(|g| g.project_id == project_id)
+    }
+
+    /// The fingerprint of everything a step of `manifest` can depend on, or the inputs flowd cannot state.
+    fn reuse_fingerprint(
+        &self,
+        project: &RegisteredProject,
+        manifest: &ExecutionManifest,
+    ) -> Result<String, Vec<String>> {
+        let mut unknown = Vec::new();
+        let mut when = |yes: bool, why: &str| {
+            if yes {
+                unknown.push(format!("unknown input: {why}"));
+            }
+        };
+        let digest_pinned = |image: &str| {
+            image
+                .rsplit_once('@')
+                .is_some_and(|(_, d)| GateFlowPin::digest_is_sha256(d))
+        };
+        when(manifest.build.is_some(), "the image is built per run");
+        when(
+            !digest_pinned(&project.image),
+            "the image is named by a tag, not by a digest",
+        );
+        when(
+            manifest.network_rules.iter().any(|n| n != "none"),
+            "the steps have a network",
+        );
+        when(!manifest.environment.is_empty(), "the steps hold secrets");
+        when(
+            !manifest.mounts.is_empty(),
+            "the steps mount a cache that outlives a run",
+        );
+        when(project.allow_submodules, "the source may name submodules");
+        let stamp = build_stamp(&self.build_stamp);
+        when(stamp.is_none(), "flowd's own build has no exact commit");
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+        when(kernel.is_none(), "the kernel release cannot be read");
+        let profile = serde_json::to_string(&self.profile_for(&manifest.execution_profile)).ok();
+        when(profile.is_none(), "the execution profile cannot be stated");
+        let tree = self.tree_of(project, &manifest.source_oid);
+        when(tree.is_none(), "the commit's tree cannot be read");
+        // The commit is the one field that differs between two commits of one tree.
+        let same_for_both = ExecutionManifest {
+            source_oid: String::new(),
+            candidate: None,
+            ..manifest.clone()
+        };
+        let policy = same_for_both.digest().ok();
+        when(policy.is_none(), "the manifest cannot be stated");
+        if !unknown.is_empty() {
+            return Err(unknown);
+        }
+        let parts = serde_json::json!({
+            "schema": "flowd.reuse-fingerprint.v1",
+            "tree": tree,
+            "manifest": policy,
+            "image": project.image,
+            "profile": profile,
+            "flowd": stamp,
+            "kernel": kernel,
+            "arch": std::env::consts::ARCH,
+        });
+        forge_flowd_protocol::jcs::canonicalize_restricted(&parts)
+            .map(|text| forge_flowd_protocol::jcs::digest(&text))
+            .map_err(|e| vec![format!("unknown input: {e}")])
+    }
+
+    fn tree_of(&self, project: &RegisteredProject, oid: &str) -> Option<String> {
+        let clone = self.clone_path(&project.project_id);
+        let tree = format!("{oid}^{{tree}}");
+        let args = ["-C", clone.to_str()?, "rev-parse", "--verify", &tree];
+        let out = forge_git::run_in("git", &args, None);
+        out.exit_ok.then(|| out.stdout.trim().to_string())
+    }
+
+    fn fingerprint_path(&self, id: OperationId) -> PathBuf {
+        let dir = self.durable.storage_dir().join("reuse-fingerprints");
+        dir.join(id.to_string())
+    }
+
+    fn shadow_path(&self, id: OperationId) -> PathBuf {
+        let dir = self.durable.storage_dir().join("reuse-shadow");
+        dir.join(format!("{id}.json"))
+    }
+
+    /// The folder of one step's misses. Neither id is a safe path component, so a digest names it.
+    fn misses_dir(&self, project_id: &str, step: &str) -> PathBuf {
+        let digest = GateFlowPin::digest_of(format!("{project_id}\0{step}").as_bytes());
+        let dir = self.durable.storage_dir().join("reuse-misses");
+        dir.join(digest.trim_start_matches("sha256:"))
+    }
+
+    /// The first miss of `step` the operator has not cleared. An unreadable folder counts as one.
+    fn open_miss(&self, grant: &ReuseGrant, step: &str) -> Option<String> {
+        let entries = match std::fs::read_dir(self.misses_dir(&grant.project_id, step)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("the misses of this step cannot be read: {e}")),
+        };
+        for entry in entries {
+            let name = match entry {
+                Ok(entry) => entry.file_name().to_string_lossy().into_owned(),
+                Err(e) => return Some(format!("the misses of this step cannot be read: {e}")),
+            };
+            // An unfinished write is no miss of its own, and its attempt still names itself here.
+            let id = name.trim_end_matches(".json");
+            if !grant.cleared_misses.iter().any(|c| c == id) {
+                return Some(format!(
+                    "disabled by the miss of execution {id}, until the operator clears it"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Record an attempt's inputs and predictions before its first step. Every step still runs, and a failure
+    /// here changes no run. An attempt with no recorded inputs is never the source of a reuse.
+    pub(crate) fn shadow_begin(&self, project: &RegisteredProject, record: &AttemptRecord) {
+        let Some(grant) = self.reuse_grant(&project.project_id) else {
+            return;
+        };
+        if !record.manifest.gate_eligible {
+            return;
+        }
+        let now = (self.clock)();
+        let required = &record.manifest.required_step_ids;
+        let inputs = self.reuse_fingerprint(project, &record.manifest);
+        let run = match &inputs {
+            Err(unknown) => Err(unknown.clone()),
+            Ok(fingerprint) => {
+                let path = self.fingerprint_path(record.execution_id);
+                if let Err(e) = write_atomic(&path, fingerprint.as_bytes()) {
+                    eprintln!("flowd: warning: reuse shadow: {}: {e}", path.display());
+                }
+                let own = record.execution_id;
+                self.reusable_run(project, grant, own, required, fingerprint, now)
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .map_err(|why| vec![why])
+            }
+        };
+        let steps = required
+            .iter()
+            .map(|step| {
+                let mut because = run.as_ref().err().cloned().unwrap_or_default();
+                if !grant.steps.contains(step) {
+                    because.push("the operator does not list this step as reusable".to_string());
+                }
+                because.extend(self.open_miss(grant, step));
+                let would_reuse = because.is_empty().then(|| run.clone().ok()).flatten();
+                because.push(FLAKE_AUDIT_UNKNOWN.to_string());
+                ShadowStep {
+                    step_id: step.clone(),
+                    decision: "run".to_string(),
+                    because,
+                    would_reuse,
+                    passed: None,
+                    miss: false,
+                }
+            })
+            .collect();
+        self.save_shadow(&ShadowRecord {
+            schema: "flowd.reuse-shadow.v1".to_string(),
+            mode: "shadow".to_string(),
+            execution_id: record.execution_id,
+            project_id: project.project_id.clone(),
+            source_oid: record.manifest.source_oid.clone(),
+            fingerprint: inputs.ok(),
+            decided_at: now,
+            steps,
+        });
+    }
+
+    fn save_shadow(&self, shadow: &ShadowRecord) {
+        let path = self.shadow_path(shadow.execution_id);
+        let written = serde_json::to_vec_pretty(shadow)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| write_atomic(&path, &bytes).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            eprintln!("flowd: warning: reuse shadow: {}: {e}", path.display());
+        }
+    }
+
+    /// Write a step's real result beside what was predicted for it. A miss is on disk before the record says so.
+    pub(crate) fn shadow_end(&self, execution_id: OperationId, step: &str, passed: bool) {
+        let Ok(bytes) = std::fs::read(self.shadow_path(execution_id)) else {
+            return;
+        };
+        let Ok(mut shadow) = serde_json::from_slice::<ShadowRecord>(&bytes) else {
+            eprintln!("flowd: warning: reuse shadow: the record of {execution_id} is unreadable");
+            return;
+        };
+        let Some(entry) = shadow.steps.iter_mut().find(|s| s.step_id == step) else {
+            return;
+        };
+        entry.passed = Some(passed);
+        entry.miss = !passed && entry.would_reuse.is_some();
+        if entry.miss {
+            let dir = self.misses_dir(&shadow.project_id, step);
+            let miss = serde_json::json!({
+                "project_id": shadow.project_id,
+                "step_id": step,
+                "execution_id": execution_id,
+                "would_reuse": entry.would_reuse,
+                "fingerprint": shadow.fingerprint,
+            });
+            let path = dir.join(format!("{execution_id}.json"));
+            if let Err(e) = write_atomic(&path, miss.to_string().as_bytes()) {
+                eprintln!("flowd: warning: reuse shadow: {}: {e}", path.display());
+            }
+            eprintln!(
+                "flowd: reuse shadow: miss: step {step} failed in execution {execution_id}, where a reuse was \
+                 predicted"
+            );
+        }
+        self.save_shadow(&shadow);
+    }
+
+    /// Refuse to let a reuse stand for a run. Nothing here signs a reuse receipt.
+    pub(crate) fn decide_reuse(
+        &self,
+        request: &ReuseRequest,
+    ) -> Result<ReuseAnswer, ProtocolError> {
+        self.project(&request.project_id)?;
+        Err(ProtocolError::PolicyDenied(ENFORCE_REFUSED.to_string()))
+    }
+
+    /// The newest run of this project with `fingerprint`, when its receipt still stands. The inner error is the
+    /// reason to run.
+    fn reusable_run(
+        &self,
+        project: &RegisteredProject,
+        grant: &ReuseGrant,
+        own: OperationId,
+        steps: &[String],
+        fingerprint: &str,
+        now: u64,
+    ) -> Result<Result<ReusedRun, String>, ProtocolError> {
+        // A run with no record may be a failure on these very inputs, so it stands in the way of an older pass.
+        let recorded =
+            |r: &AttemptRecord| std::fs::read_to_string(self.fingerprint_path(r.execution_id)).ok();
+        let newest = self
+            .durable
+            .list_attempts()
+            .map_err(|e| ProtocolError::Unavailable(format!("durable store: {e}")))?
+            .into_iter()
+            .filter(|r| r.execution_id != own)
+            // A cancelled run says nothing about the inputs. A failed or a lost one does.
+            .filter(|r| r.project_id == project.project_id && r.state() != AttemptState::Cancelled)
+            .filter(|r| r.manifest.gate_eligible)
+            .map(|r| (recorded(&r), r))
+            .filter(|(inputs, _)| inputs.as_deref().is_none_or(|f| f == fingerprint))
+            .max_by_key(|(inputs, r)| {
+                let passed = r.state() == AttemptState::Succeeded;
+                (r.created_at, inputs.is_none(), !passed)
+            });
+        let Some((inputs, newest)) = newest else {
+            return Ok(Err("no run of these inputs is recorded".into()));
+        };
+        let no = |why: &str| Ok(Err(why.to_string()));
+        if inputs.is_none() {
+            return no("a later run recorded no inputs, so it may have failed on these");
+        }
+        if newest.state() != AttemptState::Succeeded {
+            return no("the newest run of these inputs did not pass");
+        }
+        let (Some(receipt), Some(key)) = (&newest.receipt, &self.receipt_key) else {
+            return no("the earlier run has no receipt");
+        };
+        let p = &receipt.payload;
+        let signed = receipt.payload.signed_message().is_ok_and(|message| {
+            crate::receipt::hex_decode(&receipt.signature).is_ok_and(|signature| {
+                crate::receipt::verify_strict(key.public_key_bytes(), &message, &signature).is_ok()
+            })
+        });
+        if p.key_id != key.key_id() || !signed || p.execution_id != newest.execution_id {
+            return no("the earlier receipt is not signed by this flowd's key");
+        }
+        if project.revoked_keys.iter().any(|k| k.key_id == p.key_id) {
+            return no("the key of the earlier receipt is revoked");
+        }
+        if let Some(why) = obstacles(p, &project.project_id, steps).first() {
+            return no(why);
+        }
+        // The fingerprint again, from what the receipt signed and not from the record beside it.
+        let manifest = receipt
+            .manifest
+            .as_ref()
+            .filter(|m| m.source_oid == p.source_oid)
+            .filter(|m| m.digest().is_ok_and(|d| d == p.manifest_digest));
+        if manifest.map(|m| self.reuse_fingerprint(project, m)) != Some(Ok(fingerprint.to_string()))
+        {
+            return no("the earlier receipt covers other inputs");
+        }
+        let max_age = grant.max_age_hours * 3600;
+        if p.finished_at > now || now - p.finished_at > max_age {
+            return no("the earlier run is too old, or is dated in the future");
+        }
+        let Ok(receipt_digest) = p.digest() else {
+            return no("the earlier receipt has no digest");
+        };
+        Ok(Ok(ReusedRun {
+            receipt_digest,
+            key_id: p.key_id.clone(),
+            execution_id: p.execution_id,
+            attempt_id: p.attempt_id,
+            source_oid: p.source_oid.clone(),
+            manifest_digest: p.manifest_digest.clone(),
+            finished_at: p.finished_at,
+        }))
+    }
+}

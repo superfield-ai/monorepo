@@ -72,6 +72,14 @@ pub struct Pin {
     pub project_id: String,
     pub commit_sha: String,
     pub workflow_digest: String,
+    /// The registered workflow version to run (`params.workflow_version`). Empty runs the pinned gate flow.
+    #[serde(default)]
+    pub workflow_version: String,
+    /// The caller takes a `flowd.reuse-receipt.v1` in place of a run (`params.accept_reuse_receipt`). Off unless
+    /// the operation says so, because a verifier that does not know the schema refuses the receipt.
+    /// flowd refuses to issue one today, so the operation runs.
+    #[serde(default)]
+    pub accept_reuse_receipt: bool,
     pub tool_version: String,
     pub policy_version: String,
     pub manifest_digest: String,
@@ -249,10 +257,15 @@ impl Adapter {
         let spec = ExecutionSpec {
             project_id: pin.project_id.clone(),
             source_oid: pin.commit_sha.clone(),
+            workflow_version: pin.workflow_version.clone(),
             // The expected digest is checked here against the manifest flowd resolved, not sent: the
             // authority refuses any `spec.workflow_digest` until it registers a resolved digest for the project.
             ..ExecutionSpec::default()
         };
+
+        if pin.accept_reuse_receipt && self.reused(&shared, &pin).await {
+            return;
+        }
 
         // Begin. The key is the operation ID, so a repeat after a restart returns the same attempt.
         let (execution_id, manifest_digest, steps) = loop {
@@ -375,6 +388,57 @@ impl Adapter {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Ask flowd to answer the operation with an earlier run's result. `true` when it did, and the operation is
+    /// settled. Any other answer, and any error, leaves the operation to run.
+    async fn reused(&self, shared: &Shared, pin: &Pin) -> bool {
+        let key = format!("{}:reuse", pin.operation_id);
+        let asked = self
+            .client
+            .request_reuse(
+                &pin.project_id,
+                &pin.commit_sha,
+                &pin.workflow_version,
+                &key,
+            )
+            .await;
+        // A cancel that came meanwhile is the run path's to answer.
+        if shared.lock().unwrap().cancel_requested {
+            return false;
+        }
+        let answer = match asked {
+            Ok(answer) => answer,
+            Err(e) => {
+                self.update(shared, |en| {
+                    en.logs.push_str(&format!("reuse not decided: {e}\n"))
+                });
+                return false;
+            }
+        };
+        for why in &answer.rerun_because {
+            self.update(shared, |e| e.logs.push_str(&format!("not reused: {why}\n")));
+        }
+        let Some(receipt) = answer
+            .receipt
+            .filter(|_| answer.manifest_digest == pin.workflow_digest)
+        else {
+            return false;
+        };
+        let run = receipt.payload.reused.execution_id;
+        let summary = format!("flowd reused attempt {run}");
+        self.update(shared, |e| e.logs.push_str(&format!("{summary}\n")));
+        let receipt = serde_json::to_value(&receipt).ok();
+        self.finish(
+            shared,
+            "succeeded",
+            None,
+            Some(summary),
+            receipt,
+            None,
+            true,
+        );
+        true
     }
 
     fn settle(
@@ -511,6 +575,16 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         .filter(|s| s.starts_with("sha256:"))
         .map(str::to_string)
         .ok_or("missing_workflow_digest")?;
+    let workflow_version = match &params["workflow_version"] {
+        Value::Null => String::new(),
+        Value::String(v) if forge_flowd_protocol::GateFlowPin::digest_is_sha256(v) => v.clone(),
+        _ => return Err("invalid_workflow_version"),
+    };
+    let accept_reuse_receipt = match &params["accept_reuse_receipt"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err("invalid_accept_reuse_receipt"),
+    };
     if params["sandbox"].as_str() != Some("docker") {
         return Err("unsupported_sandbox");
     }
@@ -519,6 +593,8 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         project_id,
         commit_sha,
         workflow_digest,
+        workflow_version,
+        accept_reuse_receipt,
         tool_version: text("tool_version").ok_or("missing_tool_version")?,
         policy_version: text("policy_version").ok_or("missing_policy_version")?,
         manifest_digest: text("manifest_digest").ok_or("missing_manifest_digest")?,

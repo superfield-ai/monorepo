@@ -1,7 +1,8 @@
 //! `forge-rustc-cache`: set as `RUSTC_WRAPPER`, cargo calls it as
 //! `forge-rustc-cache <path-to-rustc> <rustc args...>`. `forge-rustc-cache
 //! stats` prints what the store in `FORGE_RUSTC_CACHE_DIR` holds and has done;
-//! `forge-rustc-cache --version` names the build.
+//! `forge-rustc-cache --version` names the build. The [`forge_rustc_cache::cli`]
+//! subcommands serve a trunk-only store.
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -25,6 +26,9 @@ fn main() {
             }
         }
         return;
+    }
+    if let Some(code) = forge_rustc_cache::cli::run(&args) {
+        std::process::exit(code);
     }
     let Some((rustc, rest)) = args.split_first() else {
         eprintln!("forge-rustc-cache: expected the path to rustc and its arguments (it is a RUSTC_WRAPPER)");

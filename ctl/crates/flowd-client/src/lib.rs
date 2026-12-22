@@ -47,6 +47,43 @@ pub use qualification::{
 /// while exposing the same typed surface.
 #[async_trait::async_trait]
 pub trait FlowdClient: Send + Sync {
+    /// Register one workflow version. `flow.digest` is its name. The operator's policy decides who may.
+    async fn register_workflow(
+        &self,
+        _project_id: &str,
+        _flow: &forge_flowd_protocol::GateFlowPin,
+        _file: &[u8],
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflow, ClientError> {
+        Err(ClientError::Protocol(ProtocolError::UnsupportedProtocol(
+            "this client registers no workflow".to_string(),
+        )))
+    }
+
+    /// Ask flowd to answer this request with an earlier run's result. No receipt means it must run.
+    async fn request_reuse(
+        &self,
+        _project_id: &str,
+        _source_oid: &str,
+        _workflow_version: &str,
+        _idempotency_key: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ClientError> {
+        Err(ClientError::Protocol(ProtocolError::UnsupportedProtocol(
+            "this client asks for no reuse".to_string(),
+        )))
+    }
+
+    /// The manifest digest a run of `version` at `source_oid` must pin.
+    async fn resolve_workflow(
+        &self,
+        _project_id: &str,
+        _version: &str,
+        _source_oid: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ResolvedWorkflow, ClientError> {
+        Err(ClientError::Protocol(ProtocolError::UnsupportedProtocol(
+            "this client registers no workflow".to_string(),
+        )))
+    }
+
     /// Get server information (protocol version, build, installation, profiles).
     async fn get_server_info(&self) -> Result<ServerInfo, ClientError>;
 
@@ -758,6 +795,96 @@ impl FlowdClient for GrpcFlowdClient {
         };
 
         Ok(Box::pin(s))
+    }
+
+    async fn register_workflow(
+        &self,
+        project_id: &str,
+        flow: &forge_flowd_protocol::GateFlowPin,
+        file: &[u8],
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflow, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RegisterWorkflowRequest {
+            project_id: project_id.to_string(),
+            name: flow.name.clone(),
+            path: flow.path.clone(),
+            digest: flow.digest.clone(),
+            file: file.to_vec(),
+        };
+        let held = self
+            .within_control_deadline(async {
+                let mut inner = self.inner.clone();
+                Ok(inner.register_workflow(self.control_request(req)).await?)
+            })
+            .await?
+            .into_inner();
+        Ok(forge_flowd_protocol::forge_host::RegisteredWorkflow {
+            flow: forge_flowd_protocol::GateFlowPin {
+                digest: held.version,
+                ..flow.clone()
+            },
+            registered_by: held.registered_by,
+            registered_at: held.registered_at,
+            created: held.created,
+            step_ids: held.step_ids,
+        })
+    }
+
+    async fn request_reuse(
+        &self,
+        project_id: &str,
+        source_oid: &str,
+        workflow_version: &str,
+        idempotency_key: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RequestReuseRequest {
+            project_id: project_id.to_string(),
+            source_oid: source_oid.to_string(),
+            workflow_version: workflow_version.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+        };
+        let answer = self
+            .within_control_deadline(async {
+                let mut inner = self.inner.clone();
+                Ok(inner.request_reuse(self.control_request(req)).await?)
+            })
+            .await?
+            .into_inner();
+        let receipt = match answer.receipt_json.as_str() {
+            "" => None,
+            text => Some(serde_json::from_str(text).map_err(|e| {
+                ClientError::InvalidResponse(format!("unreadable reuse receipt: {e}"))
+            })?),
+        };
+        Ok(forge_flowd_protocol::forge_host::ReuseAnswer {
+            receipt,
+            manifest_digest: answer.manifest_digest,
+            rerun_because: answer.rerun_because,
+        })
+    }
+
+    async fn resolve_workflow(
+        &self,
+        project_id: &str,
+        version: &str,
+        source_oid: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ResolvedWorkflow, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::ResolveWorkflowRequest {
+            project_id: project_id.to_string(),
+            version: version.to_string(),
+            source_oid: source_oid.to_string(),
+        };
+        let resolved = self
+            .within_control_deadline(async {
+                let mut inner = self.inner.clone();
+                Ok(inner.resolve_workflow(self.control_request(req)).await?)
+            })
+            .await?
+            .into_inner();
+        Ok(forge_flowd_protocol::forge_host::ResolvedWorkflow {
+            manifest_digest: resolved.manifest_digest,
+            required_step_ids: resolved.required_step_ids,
+            policy_version: resolved.policy_version,
+        })
     }
 
     async fn begin_execution(
