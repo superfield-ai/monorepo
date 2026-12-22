@@ -18,6 +18,12 @@
 #       and `flowd-clients` groups, the §9.0 table, the system unit
 #       (scripts/flowd-system.service) and the watchdog. Root only, and
 #       only with a named reason: root is never the default.
+#   --profile closed-account --account NAME --reason TEXT: the system
+#       install with no account of flowd's own (daemon.md §9.5). flowd runs
+#       as NAME, which must exist and be closed. Creates no user and no
+#       group, and changes nothing about NAME: it names what is open and
+#       stops. --trust-unit UNIT (repeatable) names each other system unit
+#       that runs as NAME. Root only.
 #
 # Usage:
 #     scripts/install-flowd.sh                       # same-user install
@@ -45,6 +51,8 @@ PROFILE="user"
 REASON=""
 DRY_RUN=0
 SYSTEMCTL=1
+ACCOUNT=""
+TRUST_UNITS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -62,6 +70,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --reason=*)
             REASON="${1#--reason=}"
+            shift
+            ;;
+        --account)
+            ACCOUNT="$2"
+            shift 2
+            ;;
+        --account=*)
+            ACCOUNT="${1#--account=}"
+            shift
+            ;;
+        --trust-unit)
+            TRUST_UNITS+=("$2")
+            shift 2
+            ;;
+        --trust-unit=*)
+            TRUST_UNITS+=("${1#--trust-unit=}")
             shift
             ;;
         --system)
@@ -93,7 +117,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,38p' "$0"
+            sed -n '2,45p' "$0"
             exit 0
             ;;
         *)
@@ -104,9 +128,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-    user|protected|developer) ;;
+    user|protected|developer|closed-account) ;;
     *)
-        echo "install-flowd.sh: unknown --profile '$PROFILE' (expected 'user', 'protected' or 'developer')" >&2
+        echo "install-flowd.sh: unknown --profile '$PROFILE' (expected 'user', 'protected', 'developer' or 'closed-account')" >&2
         exit 2
         ;;
 esac
@@ -114,6 +138,22 @@ esac
 if [[ "$PROFILE" == "protected" && -z "${REASON// /}" ]]; then
     echo "install-flowd.sh: --system (--profile protected) is an explicit opt-in: it needs root and a system account, so it requires --reason \"<why this host cannot run flowd as the invoking user>\"" >&2
     exit 2
+fi
+
+if [[ "$PROFILE" != "closed-account" && ( -n "$ACCOUNT" || ${#TRUST_UNITS[@]} -gt 0 ) ]]; then
+    echo "install-flowd.sh: --account and --trust-unit belong to --profile closed-account" >&2
+    exit 2
+fi
+
+if [[ "$PROFILE" == "closed-account" ]]; then
+    if [[ -z "$ACCOUNT" || -z "${REASON// /}" || -n "$PREFIX" ]]; then
+        echo "install-flowd.sh: --profile closed-account needs --account NAME and --reason TEXT, and takes no --prefix" >&2
+        exit 2
+    fi
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        echo "install-flowd.sh: --profile closed-account must run as root (it lays down root's own files and units)" >&2
+        exit 1
+    fi
 fi
 
 if [[ "$PROFILE" == "user" && -n "$PREFIX" ]]; then
@@ -142,6 +182,276 @@ log() { echo "install-flowd.sh: $*"; }
 # or group entry (a container run as `--user uid:gid`): `id -un` fails there.
 invoking_user() { local n; n="$(id -un 2>/dev/null)" || n="$(id -u)"; echo "$n"; }
 invoking_group() { local n; n="$(id -gn 2>/dev/null)" || n="$(id -g)"; echo "$n"; }
+
+# --- closed account: flowd runs as the one product account (daemon.md §9.5) ---
+#
+# Plan: flowd-protected-install-on-hosted-platform (forge plan decision 2).
+# Intent: a protected install with no second user id. The owner refused one on
+#   25 November 2026.
+# Approach: root owns the program, the config and the key. flowd runs as an
+#   account nobody can log in to, and proves at every start what it can see
+#   (crates/flowd/src/closed_account.rs). This script checks what flowd cannot
+#   see as that account: the password lock, sshd, sudoers, cron and at. Those
+#   are checked here only, so a later change to one of them goes unseen.
+# Status: implemented, never run, untested.
+
+if [[ "$PROFILE" == "closed-account" ]]; then
+    C_ETC=/etc/flowd
+    C_LIB=/var/lib/flowd
+    C_LOG=/var/log/flowd
+    C_UNITS=/etc/systemd/system
+    C_BIN=/usr/local/bin
+    C_MARK="${C_ETC}/closed-account"
+    C_KEY="${C_ETC}/keys/receipt.key"
+    C_STATE=("${C_LIB}" "${C_LIB}/cache" "${C_LIB}/repos" "${C_LIB}/context" "${C_LIB}/durable" "${C_LIB}/watchdog" "${C_LOG}" "${C_LOG}/ci")
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "plan: profile closed-account"
+        echo "plan: user ${ACCOUNT} (must exist and be closed; no user or group is created or changed)"
+        echo "plan: binary ${C_BIN}/flowd root:root 0711"
+        echo "plan: binary ${C_BIN}/flowd-watchdog root:root 0755"
+        for d in "${C_ETC}" "${C_ETC}/home" "${C_ETC}/docker"; do
+            echo "plan: dir ${d} root:<group of ${ACCOUNT}> 0750"
+        done
+        echo "plan: file ${C_ETC}/config.yaml root:<group of ${ACCOUNT}> 0640"
+        echo "plan: file ${C_ETC}/policy.yaml root:<group of ${ACCOUNT}> 0640"
+        echo "plan: file ${C_MARK} root:root 0644"
+        echo "plan: dir ${C_ETC}/keys root:root 0700"
+        echo "plan: key ${C_KEY} root:root 0600 (made by flowd receipt-key new, as root)"
+        for d in "${C_STATE[@]}"; do
+            echo "plan: dir ${d} ${ACCOUNT}:<group of ${ACCOUNT}> 0700"
+        done
+        echo "plan: unit ${C_UNITS}/flowd.service root:root 0644"
+        echo "plan: unit ${C_UNITS}/flowd-watchdog.service root:root 0644"
+        exit 0
+    fi
+
+    OPEN=()
+    open() { OPEN+=("$*"); }
+    die() { echo "install-flowd.sh: $*" >&2; exit 1; }
+
+    [[ "$ACCOUNT" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "'${ACCOUNT}' is not a plain account name"
+    ENTRY="$(getent passwd "$ACCOUNT")" || die "account ${ACCOUNT} does not exist, and this script creates none"
+    IFS=: read -r _ _ A_UID A_GID _ A_HOME A_SHELL <<<"$ENTRY"
+    [[ "$A_UID" -ne 0 ]] || die "refusing root as flowd's account"
+    if [[ "$ACCOUNT" == "${SUDO_USER:-}" || "$A_UID" == "${SUDO_UID:-}" ]]; then
+        die "refusing ${ACCOUNT}: it is the account you are logged in with, so it is open"
+    fi
+    for unit in "${TRUST_UNITS[@]}"; do
+        [[ "$unit" =~ ^[A-Za-z0-9_.-]+\.service$ ]] || die "--trust-unit '${unit}' is not a plain *.service name"
+    done
+    for tool in systemctl docker getent passwd ps find; do
+        command -v "$tool" >/dev/null 2>&1 || die "${tool} is missing, and this install needs it"
+    done
+    SYSTEMD_VERSION="$(systemctl --version | sed -n '1s/^systemd \([0-9]*\).*/\1/p')"
+    [[ "${SYSTEMD_VERSION:-0}" -ge 253 ]] || die "systemd ${SYSTEMD_VERSION:-unknown} has no OpenFile=; 253 or newer is needed"
+    WATCHDOG_SRC="$(dirname "$BINARY")/flowd-watchdog"
+    for built in "$BINARY" "$WATCHDOG_SRC"; do
+        [[ -x "$built" ]] || die "no built binary at '${built}'"
+    done
+
+    # What is open is named and never changed.
+    case "$(basename "$A_SHELL")" in
+        nologin|false) ;;
+        *) open "its shell is ${A_SHELL}" ;;
+    esac
+    case "$(passwd -S "$ACCOUNT" 2>/dev/null | awk '{print $2}')" in
+        L|LK) ;;
+        *) open "its password is not locked" ;;
+    esac
+    [[ ! -e "${A_HOME}/.ssh" ]] || open "${A_HOME}/.ssh exists"
+    [[ ! -e "/run/user/${A_UID}" ]] || open "it has a login session or a user manager"
+    [[ ! -e "/var/lib/systemd/linger/${ACCOUNT}" ]] || open "it lingers"
+    if grep -Eqs "^(${ACCOUNT}|${A_UID}):" /etc/subuid /etc/subgid; then
+        open "it has a subordinate id range"
+    fi
+
+    # A key can live outside the home directory, so sshd itself must refuse the account by its exact name.
+    SSHD="$(command -v sshd || true)"
+    [[ -n "$SSHD" || ! -x /usr/sbin/sshd ]] || SSHD=/usr/sbin/sshd
+    if [[ -n "$SSHD" ]]; then
+        if SSHD_CONFIG="$("$SSHD" -T -C "user=${ACCOUNT},host=localhost,addr=127.0.0.1" 2>/dev/null)"; then
+            grep -Eiqx "denyusers ${ACCOUNT}" <<<"$SSHD_CONFIG" \
+                || open "sshd does not deny it (add 'DenyUsers ${ACCOUNT}')"
+        else
+            open "sshd -T gave no answer, so nobody can say whether ssh lets it in"
+        fi
+    fi
+
+    mentions() {
+        local lines
+        lines="$(grep -RhsE "(^|[^A-Za-z0-9_-])(${ACCOUNT}|#${A_UID})([^A-Za-z0-9_-]|\$)" "$@" | grep -Ev '^[[:space:]]*#[^0-9]' || true)"
+        [[ -n "$lines" ]]
+    }
+    if mentions /etc/sudoers /etc/sudoers.d /etc/doas.conf; then
+        open "sudoers or doas.conf names it"
+    fi
+    if mentions /etc/crontab /etc/cron.d || [[ -e "/var/spool/cron/crontabs/${ACCOUNT}" || -e "/var/spool/cron/${ACCOUNT}" ]]; then
+        open "it has a cron job"
+    fi
+    for spool in /var/spool/cron/atjobs /var/spool/at; do
+        if [[ -d "$spool" && -n "$(find "$spool" -type f -user "$A_UID" -print -quit)" ]]; then
+            open "it has an at job"
+        fi
+    done
+
+    DOCKER_ENTRY="$(getent group docker)" || die "there is no docker group"
+    [[ -z "${DOCKER_ENTRY##*:}" ]] || open "the docker group has members (${DOCKER_ENTRY##*:}); only the units may grant it"
+    DOCKER_GID="$(cut -d: -f3 <<<"$DOCKER_ENTRY")"
+    [[ "$A_GID" != "$DOCKER_GID" ]] || open "docker is its primary group"
+    for group in sudo wheel admin lxd incus incus-admin libvirt disk; do
+        if [[ " $(id -nG "$ACCOUNT") " == *" ${group} "* ]]; then
+            open "it is in the ${group} group"
+        fi
+    done
+
+    UNITS=(flowd.service flowd-watchdog.service "${TRUST_UNITS[@]}")
+    while read -r pid; do
+        [[ -n "$pid" ]] || continue
+        cgroup="$(sed -n 's/^0:://p' "/proc/${pid}/cgroup" 2>/dev/null)" || continue
+        known=0
+        for unit in "${UNITS[@]}"; do
+            [[ "$cgroup" != "/system.slice/${unit}" ]] || known=1
+        done
+        [[ "$known" -eq 1 || -z "$cgroup" ]] || open "process ${pid} runs as it in ${cgroup}"
+    done < <(ps -o pid= -U "$A_UID" -u "$A_UID" 2>/dev/null || true)
+
+    if [[ "${#OPEN[@]}" -gt 0 ]]; then
+        echo "install-flowd.sh: account ${ACCOUNT} is not closed. Nothing was changed." >&2
+        printf '  - %s\n' "${OPEN[@]}" >&2
+        exit 1
+    fi
+
+    # Never adopt what another install left, or what the account wrote before.
+    if [[ -e "$C_MARK" ]]; then
+        [[ "$(cat "$C_MARK")" == "$ACCOUNT" ]] || die "${C_MARK} names another account"
+    else
+        for d in "$C_ETC" "$C_LIB" "$C_LOG"; do
+            if [[ -e "$d" && -n "$(find "$d" -mindepth 1 -print -quit)" ]]; then
+                die "${d} already holds data this profile did not lay down"
+            fi
+        done
+        for unit in flowd.service flowd-watchdog.service; do
+            [[ ! -e "${C_UNITS}/${unit}" ]] || die "${C_UNITS}/${unit} belongs to another install"
+        done
+    fi
+
+    install -d -o root -g "$A_GID" -m 0750 "$C_ETC" "${C_ETC}/home" "${C_ETC}/docker"
+    printf '%s\n' "$ACCOUNT" > "$C_MARK"
+    chown root:root "$C_MARK"
+    chmod 0644 "$C_MARK"
+    install -d -o root -g root -m 0700 "${C_ETC}/keys"
+    install -d -o "$A_UID" -g "$A_GID" -m 0700 "${C_STATE[@]}"
+    install -o root -g root -m 0711 "$BINARY" "${C_BIN}/flowd"
+    install -o root -g root -m 0755 "$WATCHDOG_SRC" "${C_BIN}/flowd-watchdog"
+
+    if [[ ! -e "${C_ETC}/config.yaml" ]]; then
+        {
+            cat <<'EOF'
+# flowd node configuration — docs/technical/daemon.md §5.1 and §9.5.
+# Seeded by scripts/install-flowd.sh --profile closed-account. The block below
+# is the declaration: flowd refuses to start when the host does not keep it.
+legacy_listener: disabled
+capability_grants: []
+closed_account:
+  trusted_units:
+EOF
+            printf '    - %s\n' "${UNITS[@]}"
+        } > "${C_ETC}/config.yaml"
+    fi
+    if [[ ! -e "${C_ETC}/policy.yaml" ]]; then
+        printf '# flowd gate policy — docs/technical/daemon.md §5.2.\ngate: []\n' > "${C_ETC}/policy.yaml"
+    fi
+    chown "root:${A_GID}" "${C_ETC}/config.yaml" "${C_ETC}/policy.yaml"
+    chmod 0640 "${C_ETC}/config.yaml" "${C_ETC}/policy.yaml"
+
+    if [[ ! -e "$C_KEY" ]]; then
+        "${C_BIN}/flowd" receipt-key new --out "$C_KEY"
+    fi
+
+    A_GROUP="$(getent group "$A_GID" | cut -d: -f1 || true)"
+    cat > "${C_UNITS}/flowd.service" <<UNIT
+[Unit]
+Description=flowd, closed-account profile (docs/technical/daemon.md §9.5)
+Requires=docker.service
+After=docker.service
+
+[Service]
+User=${ACCOUNT}
+Group=${A_GROUP:-$A_GID}
+# The unit grants docker. The group database must not, or any process of the account could start a container.
+SupplementaryGroups=docker
+# Root opens the key. flowd gets the descriptor and cannot open the path.
+OpenFile=${C_KEY}:flowd-receipt-key:read-only
+ExecStart=${C_BIN}/flowd --config ${C_ETC}/config.yaml
+Environment=PATH=/usr/bin:/bin HOME=${C_ETC}/home DOCKER_CONFIG=${C_ETC}/docker GIT_CONFIG_GLOBAL=/dev/null
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# No ProtectHome= and no ProtectProc=: flowd must see /run/user and every process to know who shares its uid.
+ProtectSystem=strict
+ReadWritePaths=${C_LIB} ${C_LOG}
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Restart=no
+KillMode=mixed
+TimeoutStopSec=900
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    cat > "${C_UNITS}/flowd-watchdog.service" <<UNIT
+[Unit]
+Description=flowd-watchdog, closed-account profile (docs/technical/daemon.md §4.2 and §9.5)
+Requires=docker.service
+After=docker.service
+
+[Service]
+User=${ACCOUNT}
+Group=${A_GROUP:-$A_GID}
+SupplementaryGroups=docker
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStart=${C_BIN}/flowd-watchdog --socket /run/flowd/flowd-watchdog.sock --token /run/flowd/flowd-watchdog.token --registry ${C_LIB}/watchdog/registry.json
+Environment=PATH=/usr/bin:/bin HOME=${C_ETC}/home DOCKER_CONFIG=${C_ETC}/docker
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=${C_LIB}/watchdog
+Restart=always
+RestartSec=1
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target flowd.service
+UNIT
+    chown root:root "${C_UNITS}/flowd.service" "${C_UNITS}/flowd-watchdog.service"
+    chmod 0644 "${C_UNITS}/flowd.service" "${C_UNITS}/flowd-watchdog.service"
+
+    cat <<EOF
+install-flowd.sh: installed (profile: closed-account, account ${ACCOUNT}). Nothing was started.
+
+Checked now and never again: the password lock, sshd, sudoers, cron and at.
+
+Next steps, as root:
+  1. In ${C_ETC}/config.yaml set endpoint:, tls_cert:, tls_key: and installation:.
+     The TLS key is readable by ${ACCOUNT}. The receipt key is not.
+  2. ${C_BIN}/flowd bootstrap operator --privileged --config ${C_ETC}/config.yaml --out /root/flowd-operator.token
+  3. systemctl daemon-reload && systemctl enable --now flowd-watchdog flowd
+     flowd names every failed check and does not start when one fails.
+
+Its receipts say "developer" for now, so Platform makes no run green from them (daemon.md §9.5).
+EOF
+    exit 0
+fi
 
 # --- the default: same-user install under HOME and XDG (§5.0) ---
 #

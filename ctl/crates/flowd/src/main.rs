@@ -29,7 +29,19 @@ fn main() -> ExitCode {
     // is an inherited descriptor. flowd serves several consumers and outlives
     // the process that started it, so it must hold nothing it did not open.
     // First thing, before this process opens a descriptor of its own.
-    forge_core::inherited_fds::close_inherited_fds();
+    // The closed-account profile's receipt key is the one descriptor systemd may hand over
+    // (`forge_flowd::closed_account`). No other start has one.
+    let mut handed_key = match forge_flowd::closed_account::take_handed_key() {
+        Ok(handed) => handed,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match &handed_key {
+        Some(key) => forge_core::inherited_fds::close_inherited_fds_except(key.raw_fd()),
+        None => forge_core::inherited_fds::close_inherited_fds(),
+    }
     let startup_start = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -63,6 +75,30 @@ fn main() -> ExitCode {
     // Local disk only, root or the flowd account; never a network method.
     if args.first().map(|s| s.as_str()) == Some("bootstrap") {
         return bootstrap_command(&args[1..]);
+    }
+
+    // `flowd receipt-key new --out <path>`: root makes the closed-account profile's key (`daemon.md` §9.5).
+    if args.first().map(|s| s.as_str()) == Some("receipt-key") {
+        let [_, verb, flag, out] = &args[..] else {
+            eprintln!("Usage: flowd receipt-key new --out <path>");
+            return ExitCode::FAILURE;
+        };
+        if verb != "new" || flag != "--out" {
+            eprintln!("Usage: flowd receipt-key new --out <path>");
+            return ExitCode::FAILURE;
+        }
+        return match forge_flowd::closed_account::new_key_file(std::path::Path::new(out)) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("flowd receipt-key: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // `--version`/`--help` are answered before anything touches the config.
@@ -137,6 +173,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let closed_account = config.closed_account.clone();
+    if closed_account.is_some() != handed_key.is_some() {
+        eprintln!(
+            "flowd: refusing to start: key_custody: `closed_account:` in config.yaml and the key descriptor from \
+             systemd (OpenFile=) come together, and here is only one of them"
+        );
+        return ExitCode::FAILURE;
+    }
 
     // Which flowd this is, for the `flowd.instance` label every container
     // spawned below carries and startup reconciliation filters on — pinned
@@ -214,19 +259,23 @@ fn main() -> ExitCode {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| config.socket.with_file_name(""));
-    forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
-
-    let entries = match real_paths(
-        &config_path,
-        &config.cache_root,
-        &config.run_root,
-        &config.log_root,
-        &config.secret_grants,
-    ) {
-        Ok(entries) => entries,
-        Err(message) => {
-            eprintln!("flowd: refusing to start: {message}");
-            return ExitCode::FAILURE;
+    // The closed-account profile has no clients group and other owners: `closed_account::qualify` checks its paths.
+    let entries = if closed_account.is_some() {
+        Vec::new()
+    } else {
+        forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
+        match real_paths(
+            &config_path,
+            &config.cache_root,
+            &config.run_root,
+            &config.log_root,
+            &config.secret_grants,
+        ) {
+            Ok(entries) => entries,
+            Err(message) => {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -241,10 +290,33 @@ fn main() -> ExitCode {
     // `config.yaml`'s `profile:` label. One line names the result and, for
     // developer, every protected check that failed. A config that *declares*
     // protected and does not qualify is refused rather than downgraded.
-    let qualification =
-        forge_flowd::profile::qualify_real(&config_path, &config.run_root, &config.socket);
-    eprintln!("{}", qualification.diagnostic_line());
-    let install_profile = qualification.profile;
+    let install_profile = if let (Some(closed), Some(key)) = (&closed_account, &handed_key) {
+        use forge_flowd::closed_account::{qualify, PROFILE_NAME, RECEIPT_PROFILE};
+        let checks = qualify(&config, closed, &config_path, key);
+        let failed: Vec<String> = checks
+            .iter()
+            .filter_map(|c| Some(format!("{}: {}", c.name, c.failure.as_ref()?)))
+            .collect();
+        if !failed.is_empty() {
+            eprintln!(
+                "flowd: refusing to start: config.yaml declares `closed_account` but this install is not \
+                 {PROFILE_NAME}: {}",
+                failed.join("; ")
+            );
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "flowd: install profile: {PROFILE_NAME} ({} checks passed; its receipts say {RECEIPT_PROFILE}, because \
+             the receipt format has no value for this profile yet)",
+            checks.len()
+        );
+        RECEIPT_PROFILE
+    } else {
+        let qualification =
+            forge_flowd::profile::qualify_real(&config_path, &config.run_root, &config.socket);
+        eprintln!("{}", qualification.diagnostic_line());
+        qualification.profile
+    };
     if config.profile == Some(forge_flowd_protocol::InstallProfile::Protected)
         && install_profile != forge_flowd_protocol::InstallProfile::Protected
     {
@@ -512,6 +584,27 @@ fn main() -> ExitCode {
         }
     }
 
+    // Orphans are gone now, so every process left at this uid must be explained.
+    let protection = match &closed_account {
+        Some(closed) => {
+            let guard = std::sync::Arc::new(forge_flowd::closed_account::ProtectionGuard::new(
+                closed,
+                &live_attempts,
+            ));
+            let watched = guard.check_now().and_then(|()| {
+                guard
+                    .watch()
+                    .map_err(|e| format!("no scanning thread: {e}"))
+            });
+            if let Err(message) = watched {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+
     eprintln!("{}", startup.step("orphan_reconcile"));
     // `ci-ephemeral-target-partitions`: per-run build directories under flowd's
     // own cache root whose owning run is gone (a killed run, this daemon's
@@ -737,6 +830,17 @@ fn main() -> ExitCode {
     // under the install profile's key custody path and never shared with
     // the TLS key or the push credential. Only a `Succeeded` attempt is
     // ever signed with it (`receipt::ReceiptKey::sign_attempt`).
+    let mut receipt_key_from_systemd = None;
+    if let Some(key) = handed_key.take() {
+        let others: Vec<&std::path::Path> = config.tls_key.as_deref().into_iter().collect();
+        match key.into_key(&installation, &others) {
+            Ok(key) => receipt_key_from_systemd = Some(key),
+            Err(message) => {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let receipt_key_path = config
         .receipt_key
         .clone()
@@ -751,12 +855,25 @@ fn main() -> ExitCode {
         eprintln!("flowd: refusing to start: {message}");
         return ExitCode::FAILURE;
     }
-    let receipt_key = match forge_flowd::receipt::ReceiptKey::load_or_generate(
-        &receipt_key_path,
-        None,
-        installation.clone(),
-    ) {
-        Ok((key, created)) => {
+    let loaded_key = match receipt_key_from_systemd {
+        Some(key) => {
+            eprintln!(
+                "flowd: receipt key {} from systemd (public key {})",
+                key.key_id(),
+                key.public_key_hex()
+            );
+            Ok((key, None))
+        }
+        None => forge_flowd::receipt::ReceiptKey::load_or_generate(
+            &receipt_key_path,
+            None,
+            installation.clone(),
+        )
+        .map(|(key, created)| (key, Some(created))),
+    };
+    let receipt_key = match loaded_key {
+        Ok((key, None)) => std::sync::Arc::new(key),
+        Ok((key, Some(created))) => {
             eprintln!(
                 "flowd: receipt key {} at {} ({}; public key {})",
                 key.key_id(),
@@ -799,6 +916,25 @@ fn main() -> ExitCode {
         Ok(l) => l,
         Err(message) => {
             eprintln!("flowd: refusing to start: revocation listener: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // `flowd-reuse-receipt`: `mode: enforce` needs the owner's approval in policy.yaml and that same sample in this
+    // flowd's own shadow log. Without a `mode: enforce` entry this reads nothing.
+    // A policy that does not load holds no approval, so it admits nothing.
+    let reuse_policy = forge_flowd::config::load_policy_config(&policy_path)
+        .map(|policy| policy.check_reuse)
+        .unwrap_or_default();
+    let shadow_dir = durable.as_ref().map(|d| d.storage_dir().to_path_buf());
+    let reuse_enforced = match forge_flowd::reuse_enforce::admit_enforcement(
+        &reuse_policy,
+        &shadow_dir.unwrap_or_default(),
+        install_profile,
+        forge_flowd::config::unix_now(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -958,20 +1094,25 @@ fn main() -> ExitCode {
             &projects,
             engine_durable.request_policy(),
         );
+        let mut engine = forge_flowd::execution::AttemptEngine::new(
+            projects,
+            std::sync::Arc::clone(&engine_durable),
+            config.repos_root.clone(),
+            config.run_root.clone(),
+        );
+        if let Some(guard) = protection {
+            engine = engine.with_protection(guard);
+        }
         let engine = std::sync::Arc::new(
-            forge_flowd::execution::AttemptEngine::new(
-                projects,
-                std::sync::Arc::clone(&engine_durable),
-                config.repos_root.clone(),
-                config.run_root.clone(),
-            )
-            .with_install_profile(install_profile)
-            .with_policy(&policy_cfg)
-            .with_execution_profiles(execution_profiles.clone())
-            .with_cache_root(config.cache_root.clone())
-            .with_build_context_grants(config.build_contexts.clone())
-            .with_receipt_key(std::sync::Arc::clone(&receipt_key))
-            .with_attempt_watchdog(attempt_watchdog),
+            engine
+                .with_install_profile(install_profile)
+                .with_policy(&policy_cfg)
+                .with_reuse_enforcement(reuse_enforced)
+                .with_execution_profiles(execution_profiles.clone())
+                .with_cache_root(config.cache_root.clone())
+                .with_build_context_grants(config.build_contexts.clone())
+                .with_receipt_key(std::sync::Arc::clone(&receipt_key))
+                .with_attempt_watchdog(attempt_watchdog),
         );
 
         if let Err(e) = engine.reconcile() {

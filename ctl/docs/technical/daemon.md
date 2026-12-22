@@ -52,7 +52,8 @@ The claims are the system install's (§9.0), where flowd runs as its own
 `flowd` account. A same-user flowd (§5.0, the default) runs as the agent's
 uid: it still confines every CI step, but none of the **Prevented** claims
 hold against that uid, and it reports the `developer` profile (§9.1) so its
-evidence never satisfies a protected merge policy.
+evidence never satisfies a protected merge policy. The closed-account profile
+has its own, shorter list of claims (§9.5).
 
 **Prevented** (the agent's uid cannot do these at all):
 
@@ -652,6 +653,28 @@ bounds staleness of a revocation to zero requests rather than to a process
 lifetime (the gap `flowd.md` closed for `ci-worker`'s per-iteration
 re-read, applied to the daemon).
 
+**`check_reuse`** lists the steps whose earlier result might stand for a run
+(`flowd-reuse-receipt`, `crates/flowd/src/check_reuse.rs` and
+`reuse_enforce.rs`). Absent, nothing is predicted. `mode: shadow` runs every
+step and logs what a reuse would have done. `mode: enforce` is built and off,
+compile only, untested. It loads only when all of this holds, and each gap is a
+named refusal:
+
+- The entry holds an `owner_approval` that names the project, exactly the
+  entry's steps, the date, who approved, where the decision is written, and the
+  sample: its first and last second and the comparisons of each step.
+- flowd's own shadow log shows exactly that sample, with at least 14 days
+  between the first and the last comparison of each step.
+- No step has a miss since the sample began. A cleared miss still counts here.
+- The install qualified as `protected`.
+
+No approval exists, so nothing can turn it on today. In that mode each request
+checks every precondition again, and one unknown means that the gate runs. A
+reuse covers the whole gate or nothing. The signed `flowd.reuse-receipt.v1`
+names the source run and the fingerprint, and Platform does not accept it yet.
+Open flake audits are unknown to flowd unless `flake_audits` names a file that
+lists them, no older than one hour. Nothing writes that file today.
+
 ## 6. Run step: the exact sequence
 
 Today `ci_exec` (`crates/ci/src/exec.rs`) orders its guards: kind support →
@@ -1017,7 +1040,7 @@ design and nothing in §9.4 applies to it.
 
 ### 9.1 Install profiles (`protected-install-profile`)
 
-Three named install profiles exist, and `scripts/install-flowd.sh --profile
+Four named install profiles exist, and `scripts/install-flowd.sh --profile
 <name>` lays down one of them:
 
 | Profile | Installer does | Who runs flowd |
@@ -1025,6 +1048,7 @@ Three named install profiles exist, and `scripts/install-flowd.sh --profile
 | `user` (default) | the §3 same-user layout under `HOME` and the XDG directories, owned by the invoking user; flowd, forgectl and workctl in `~/.local/bin`; a `systemctl --user` unit. No account, no root (§5.0). | the invoking user |
 | `protected` (`--system`) | the system install of §9.0: the `flowd` user and the `flowd`/`flowd-clients` groups; the §9.0 system table with its owners and modes, key custody included; the system `flowd.service`, the `flowd-watchdog` binary and `flowd-watchdog.service` (§4.2; wanted by `flowd.service`, enable it with `systemctl enable --now flowd-watchdog`), and the watchdog registry directory. Root only, and only with `--reason`. | the `flowd` account, under systemd |
 | `developer` | the same-user path of [`lazy-spawn.md`](lazy-spawn.md) §8: the §3 layout under a required `--prefix`, owned by the invoking user, no account, no unit, no root. | the invoking user, usually lazy-spawned |
+| `closed-account` | the system install with no account of flowd's own (§9.5). Root only, and only with `--account` and `--reason`. It creates no user and no group. | the one product account, which is closed, under systemd |
 
 `--dry-run` prints the plan for either profile (`plan: <kind> <path>
 <owner:group> <mode>` lines) without root, a built binary, or any change to
@@ -1259,6 +1283,94 @@ under the old operator are gone with it and are re-enrolled from the new
 credential. The choice of mechanism was the implementing agent's, within the
 constraint that recovery needs root and revokes the old tree.
 
+### 9.5 The closed-account profile (`flowd-protected-install-on-hosted-platform`)
+
+Implemented in `crates/flowd/src/closed_account.rs`, compile only, untested. It
+is off until `config.yaml` holds a `closed_account` block. Every other profile
+is unchanged by it, and a host that qualifies as `protected` today still does.
+
+**Why.** The owner decided on 25 November 2026 that no product asks for a
+second user id. Platform accepts only a protected receipt (forge plan decision
+2). This profile runs flowd as the one account the product already has, and
+relies on that account being closed: nobody logs in as it, and only root's
+units start processes as it. Whether a closed account meets the owner's rule is
+the owner's to say. It has not been asked.
+
+**Its receipts still say `developer`.** `install_profile` in the receipt has no
+value for this profile yet. Until it has one, and until Platform opts in to it
+key by key, no verifier accepts these receipts for a protected gate. flowd
+records its own verdict as an event of each attempt:
+`{"protection": "protected-closed-account", "held": ..., "because": ...}`. This
+flowd's own gate is a developer gate, and it signs no reuse receipt.
+
+**The declaration.** `closed_account: {trusted_units: [...]}`. It names each
+system unit that may run processes as the account, `flowd.service` among them.
+A unit name with `@` is refused, so a user manager is never trusted. A
+declaration that the host does not keep is a refusal to start that names every
+failed check. It never falls back to another profile.
+
+**The key.** `flowd receipt-key new --out <path>` makes it once, as root. It
+lies in `/etc/flowd/keys`, which only root can enter. systemd opens it
+(`OpenFile=`, version 253 or newer) and hands flowd the descriptor. flowd takes
+it before it does anything else, seals its own memory (`PR_SET_DUMPABLE`), and
+never looks for the key by a path.
+
+| Check | What must hold | When |
+|---|---|---|
+| `system_unit` | flowd runs in `/system.slice/flowd.service` as one ordinary uid, with no capability, in the host's own pid and user namespaces | start |
+| `account_closed` | one name for the uid, no login shell, no `.ssh`, no user manager, no linger, no subordinate ids | start |
+| `runtime_closed` | the Docker socket is `root:docker` and closed to others, the docker group has no member in the group database, the account is in no group that leads to root, `docker_api` is unset | start |
+| `key_custody` | the descriptor is root's own file, read-only, and flowd's account cannot open its path | start |
+| `process_sealed` | the program was unreadable for the account when it started, no core file, memory sealed | start, then live |
+| `program_custody`, `config_custody`, `policy_custody` | root alone can write each file and every directory above it | start |
+| `state_custody` | every state root is the account's alone | start |
+| `session_callers` | the old socket is off, and TLS is configured | start |
+| `no_push_key` | no push key on this host | start |
+| `sole_occupant` | every process at this uid is in a trusted unit, or in a container that Docker lists as an attempt of this flowd. No other process holds the docker group | live |
+| `job_boundary` | see below | each attempt |
+
+The live checks run every two seconds on a thread of their own, around each
+step, and directly before each signature. The first failure is final until a
+restart. An attempt that this flowd process did not begin is never protected,
+so an attempt that spans a restart is not.
+
+**The job.** A step runs as flowd's own uid, never as the owner of a path, with
+no capability and a read-only root. flowd reads the final `docker` arguments
+and starts nothing whose host paths are other than the attempt's workspace,
+the project's clone (read-only) and the attempt's secrets (read-only). A
+project with a `dockerfile:` image, a registered cache or a host network is
+refused. An image that is not pinned by digest runs, and is not protected.
+
+**What it protects against.** Code under test cannot read the receipt key,
+flowd's memory or flowd's config, and cannot reach Docker. A stray process at
+the account's uid cannot read the key or flowd's memory, and it ends the
+protection when it is seen.
+
+**What it does not protect against.**
+
+- Root, a kernel fault, or an escape from the container.
+- A trusted unit that is taken over. It shares flowd's uid, so it can write
+  flowd's state, use the TLS key and fake a result.
+- A process that appears and ends between two scans.
+- What only the installer checks, and only once: the password lock, `sshd`,
+  sudoers, cron and `at`.
+- Accounts that `getent` does not list, such as those of a directory service.
+- Secrets in files and the TLS key. Every process at the uid can read them.
+
+**Where it is never protected.** An owner's own machine, or any host where an
+agent or a person runs at the account's uid. A host where workloads, a deploy
+or a forward run at that uid outside the named units. A host that runs
+`fastenv serve` as this account, because it needs a user manager. A host with
+the account in the docker group database. A host whose context service runs
+confined commands (`context-service.md`), because their containers are not attempts. The
+profile covers Docker jobs only. FastEnv jobs, where the plan puts CI, have no
+such profile: a process of the same uid can join them.
+
+**Installing it.** `sudo scripts/install-flowd.sh --profile closed-account
+--account <name> --reason <why>`. It refuses an account that does not exist, is
+root, is the one you logged in with, or is open. It names what is open and
+changes nothing. `--dry-run` prints the plan.
+
 ## 10. What forgectl and workctl change
 
 `forgectl` (`flowd-switch-run-executor`, `flowd-gate-authority`):
@@ -1339,6 +1451,8 @@ constraint that recovery needs root and revokes the old tree.
 | §4, `flowd-transports.md` §6, §10: migrate forge-ci and forgectl to v2 client over gRPC/TLS, gate retry with the same idempotency key on timeout (the server returns the recorded result), sequential attempt slot and step execution, gate exit codes without false "flowd is not running" | `flowd-v2-client-migration` |
 | §3.1, §9, `flowd-transports.md` §9: qualify portable v2 client on Linux, macOS and Windows against Linux authority; deliberate IPv4/IPv6 loopback and container bridge provisioning; launcher policy forbidding auto-spawn of external authorities or writable binaries; honest support matrix; macOS Docker Desktop boundary reduction to developer mode; WSL classified as Linux support | `flowd-v2-platform-qualification` |
 | §3.3, `flowd-transports.md` §3.3 & §10: retire ambient OS UID authority; enforce opaque session credentials for all v2 operations; legacy listener modes (`disabled`, `session_routed`, `legacy_uid`); downgrade and fallback prohibition across all failure scenarios; isolated credential protection | `flowd-v2-retire-uid-authority` |
+| §9.5: the closed-account profile, its key by descriptor, its checks and its guard (compile only, untested) | `flowd-protected-install-on-hosted-platform` |
+| §5.2 `check_reuse`: shadow predictions, and enforcement that no record turns on (compile only, untested) | `flowd-reuse-receipt` |
 | §7.5, `flowd-transports.md` §11: final v2 production conformance audit; record single carrier, library versions, rationale, maintenance policies, budgets, rotation runbooks, test vectors, platform matrix, and durable store risk analysis amendment | `flowd-v2-decisions-recorded` |
 
 ## 13. Open questions
