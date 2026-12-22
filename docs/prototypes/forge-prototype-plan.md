@@ -1,0 +1,328 @@
+# Forge prototype plan
+
+**Status:** brainstorm draft, 22 December 2026. Not canonical yet. It creates no plan feature. It was reviewed against canon the same day: section 11 lists what was read in full. Section 5 lists what each component owes the forge. Section 6 lists where this plan and canon disagree. Those rows need dated edits in canon before any feature is filed.
+
+## 1. Goal
+
+Platform becomes a forge built for agents. Many agents merge at once. CI runs only when behavior could have changed.
+
+The human interface is minimal: monospace, black and white. The API is maximal: an agent can query, command and control everything.
+
+## 2. Strategy
+
+Owner, 22 December 2026. Each win opens the next one.
+
+1. **Win the forge.** Platform is a better forge than GitHub for AI agents.
+2. **Win AI workflow hosting.** A team whose code and merges live here runs its agent workflows here.
+3. **Win enterprise app hosting.** A team whose workflows run here hosts its applications here.
+
+Sharp is how the forge wins. Every forge feature uses Sharp where Sharp can do the job. Section 4.0 lists the uses.
+
+**Where this sits in the recorded strategy.** The forge is milestone M5 of Stage 4 ("CI and forge"), whose exit is not met (`docs/engineering-strategy.md`, the milestones appendix and Stage 4). The order above keeps the forge before app hosting, as the stages do. Two things are new and are not in the strategy: the thesis of beating GitHub, and Sharp as the engine. The strategy puts Sharp outside the shortest path to a customer ("Groups outside the stages") and ranks it 700 in the pick order. Section 6 lists the edit.
+
+## 3. Owner decisions, 22 December 2026
+
+1. **Pages.** The prototype's human pages are fixed pages built into Platform. The end state is generated surfaces. Each fixed page is therefore drawn from a page model that a generated surface can supply later.
+2. **Protected install only.** Platform only ever uses a protected flowd install. No advisory tier exists in the product. PRD P5 and rule 3 of "CI runs and flowd receipts" stand unchanged.
+3. **The host is not this machine.** The prototype targets a host named by configuration. The limits of the development host do not shape the design.
+4. **Isolation.** CI jobs and workctl jobs run in the FastEnv microVM.
+5. **Configuration by API.** An agent submits every configuration through the API. The pages configure nothing.
+6. **Humans read, agents act.** A human has a read-only view through the browser, with no exception. Every command goes through the API, from the human's agent. The forge pages hold no button that changes anything.
+7. **Not shown.** No file trees. No commit metadata beyond the short id and the subject line.
+8. **Platform links Sharp directly.** The forge is Platform's own product, so Sharp does not come through Melt. `scripts/product-deps.toml` gains `sharp` in Platform's row. Sharp still links no Superfield crate.
+9. **Agents push with plain Git.** An agent needs no Sharp install. Sharp runs on Platform's side, on the commits an agent pushed.
+10. **Team members are agents and humans.** An enrolled agent is a member. A human in a paired browser is a member too.
+11. **Platform is the customer.** Platform's promise sets the requirements for the components under it. Sharp, ctl, FastEnv and Melt evolve so that Platform keeps its promise. A gap in a component is a requirement on that component, not a reason to shrink the promise. The strategy already says this: "Platform is also the first real customer of the suite", and "Every failure inside the loop is a product finding filed in the owning repository" (`docs/engineering-strategy.md`, section 1).
+
+## 4. The products
+
+Each product below says what exists, what the forge adds, and the gap between them. "Exists" means canon records it as built. By decision 11, each gap is a requirement on the component that owns it. Section 5 collects them.
+
+### 4.0 Sharp is the engine
+
+Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). It is a library and a program. It runs no server and has no tenancy of its own (`crates/sharp/docs/server-config.md`). Its design claims no load test (`git-backed-design.md`).
+
+| Forge need                                          | Sharp capability                                                                                            | State in canon                                                                                |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Platform reads a pushed repository with no checkout | `read`, `tree`, `log`, `diff`                                                                               | Built. Works on a bare repository. Not in the default build                                   |
+| A ticket knows what it writes                       | The write set of a commit made outside Sharp is its tree diff against its first parent (`src/changeset.rs`) | Built, path level. The read set is empty for a plain push                                     |
+| Two tickets collide before work is wasted           | `admit` checks declared paths against every in-flight branch                                                | Built, path level. It answers `unknown` when nothing is declared                              |
+| A ticket knows whether it merges                    | `projection`: the merge over trunk, kept as a commit                                                        | Built. Nothing runs in the background. In a Cargo tree one projection costs one `cargo check` |
+| A conflict is a question, never a red build         | `dilemma` and `resolve`. A resolution is reapplied when the same term returns                               | Built. Resolutions are local notes. They do not travel over push or fetch                     |
+| Trunk moves only behind a gate                      | `land`, by compare-and-swap. `--fission` lands one merge commit per changeset                               | Built for one branch. Sharp has no batch                                                      |
+| A landing can be taken back                         | The operation log and `undo`                                                                                | Built, narrow. `undo` reverses the last operation only. A plain push writes no log entry      |
+| Two sources are equal by meaning                    | `ast_equal`: Rust only, whitespace and trailing commas                                                      | Built inside the merge ladder. Not a CI capability. Comments still count as a change          |
+| CI knows what a change reaches                      | `symbol-selection`                                                                                          | Shadow mode. Rust only. It needs a working tree, so it cannot run on a bare repository        |
+
+**What "built" means here.** Every verb except `symbol-selection` sits behind a non-default cargo feature. The strategy flags that code and says a land-gate fix (`sharp-land-gate-policy-from-trunk-and-no-build-scripts`) must land before any consumer turns it on. No script or ctl code calls those verbs today. Platform would be their first consumer.
+
+**What the gate proves.** The merge gate proves the merged tree compiles. It does not prove behavior. Sharp's own taxonomy says a wrong merge that compiles still passes. The TypeScript path has no compile gate. The test corpus is twelve Rust scenarios.
+
+**What the gate needs.** A scratch checkout, the project's toolchains, and a sandbox launcher that needs the fastenv host grant. Its timeout is 600 seconds.
+
+### 4.1 Git remote and code browser
+
+- **Exists.** Tenant-scoped Git over TLS, quotas, audit, backup (`platform/docs/architecture.md`, "Tenants and Git ingress"). Platform shells out to `git` for every read. `GET /v1/projects` and `GET /v1/projects/:id` exist.
+- **Adds.** An API that lists branches. An API that lists the commits of a branch. A commit row holds the short id and the subject line only. `platform/docs/ui-scheme.md` already proposes `/v1/refs`, unbuilt.
+- **Trunk rule.** Only a queue landing moves trunk.
+- **Gap.** A protected ref today refuses a delete and a non-fast-forward. A fast-forward push lands (`platform/docs/architecture.md`, "Protected refs", rule 1). The trunk rule is new work.
+- **Limits that matter.** Pushes to one tenant run one at a time. A tenant gets 10 pushes a minute. A repository holds 1 GiB. A tenant holds 10 queued or running requests at once. No per-tenant override exists.
+
+### 4.2 Workflows: workctl on Platform
+
+- **Exists.** One state machine language for agent flows and CI workflows, with parity between the two engines not yet proven (`ctl/docs/technical/statemachine-dsl-unification.md`). Melt runs flows on the same engine crates, which link no ctl crate (`melt/docs/design/flow.md`). A Melt flow refuses a `run` or `wait` step, so it cannot run a command. Platform runs tasks from an operator's catalog file on FastEnv, at advisory fixture tier.
+- **Adds.** A project registers a workflow through the API. Platform stores it as an immutable version named by its digest. Platform runs any registered workflow as a job in FastEnv.
+- **Gap: registration.** Today an operator pins a workflow's digest in flowd's policy file, out of band. A Platform task comes from the operator's catalog, and a caller supplies none of it. workctl flow versions change status in place. Registration by API is new work on both sides.
+- **CI is one use of this.** A CI workflow is a registered workflow whose result is bound to a commit. The PRD's service catalog already says this ("MicroVMs" row).
+- **What FastEnv is.** A rootless general container runtime (`crates/fastenv/docs/prd.md`, section 0). A job runs as the invoking user inside a user namespace made by the launcher `fastenv-ns`, under one operator step per host, the fastenv host grant. It needs no KVM. Decision 4 is read as this runtime.
+- **What FastEnv is not, by default.** A Firecracker VM. That is an optional tier, one VM per organization, with no guest booted and two owner decisions open (`crates/fastenv/docs/ext-vm-design.md`). Platform's own documents use "FastEnv microVM" for both. Section 6 lists the wording to settle.
+- **Isolation limit.** A FastEnv job is isolated from other jobs and other users. It is not isolated from a process of the user that started it (owner decision, 25 November 2026).
+- **One organization per host.** PRD P22 and `platform/docs/architecture.md` ("Org VM acceptance") admit one organization per host. The prototype follows that.
+
+### 4.3 CI
+
+- **Exists.** `POST /v1/ci/runs` pins a commit and a workflow digest. A run turns green only on a protected flowd receipt. An agent stops a run with `POST /v1/requests/:id/cancel`, which needs an agent session. The flowd adapter speaks HTTP to Platform, so Platform links no ctl crate.
+- **Not proven.** No deployed Platform runs customer CI. Every receipt so far is a developer profile, which Platform refuses. The protected install waits on a host with a dedicated flowd user.
+- **Adds.** An API and a page that list a project's registered workflows. An API and a page that list runs and their results. `platform/docs/ui-scheme.md` already proposes `GET /v1/ci/runs`, unbuilt.
+- **What starts a run.** Two callers only. An agent files a run for a commit. The queue files a run for a batch. A push alone starts nothing (PRD, "Service independence").
+- **Gap: a run with no agent behind it.** Every request today comes from an agent session, and each usage row names the agent that caused it. The only acts without a session are worker acts such as `system:deploy-executor`, which are not requests. A queue run needs a new system actor and a billing rule.
+- **Leaves out.** Extensive logs. Configuration screens.
+
+### 4.4 Tickets and the plan: forgectl on Platform
+
+- **Exists.** A forgectl feature is one object for the issue and the branch, with no pull request and no human approval pause (`ctl/docs/prd.md`, P1). Review is a gate derived from stored CI counts. A feature moves through six states: proposed, specced, in-progress, coded, qa, merged. Most are derived, not set by hand. forgectl already reports path overlaps between declared features, and holds claims with a four-hour lease.
+- **Adds.** A hosted plan per project. Several team members write to it. Ticket templates. A ticket is the issue and the pull request in one.
+- **Gap: no way in.** forgectl has no daemon and no API. `multimaster-forge.md` rules a `forgectl serve` out. flowd answers no query. That document is a design rationale, not the current system. Platform links no ctl crate. So the hosted plan is either Platform's own store that follows forgectl's schema, or forgectl run as a program per call. This draft does not choose.
+- **Gap: many writers.** On one host, plan writes are guarded by an advisory lock and a compare-and-swap. Batch records live in a node-local file that a second writer never sees.
+- **Roles.** Membership today is per tenant, with one agent role, `member`. No project role exists.
+
+### 4.5 Merge queue with Sharp
+
+- **Exists.** forgectl composes a batch, records it, and lands it whole or not at all (`batch-compose`, `batch-record`, `merge-feature --batch`). forgectl also holds queue verbs (`queue-add`, `queue-reconcile`) and an admission record. Sharp merges one branch by meaning behind a compile gate.
+- **Adds.** The queue bundles many tickets into one pre-merge branch. Sharp composes that branch. A conflict Sharp can settle behind its gate is settled. A conflict it cannot settle becomes a named question for the ticket's agent. The other tickets continue.
+- **Gap: composing.** Today forgectl merges each member with plain Git and refuses the whole batch on any conflict. Sharp has no batch. Composing a batch with Sharp is new work in both.
+- **Gap: splitting.** The split of a failed batch is written (`lanes::split_failed_batch`) and not wired. Today a person composes a smaller batch by hand. A passing larger batch does not vouch for a changed subset, so each split is checked again (chapter 10 of `docs/technical/agentic-development/`).
+- **Division.** forgectl owns the queue. Sharp only merges. Owner decision, 13 October 2026: Sharp is not a merge queue.
+- **Order of work, from the measured evidence.** Chapter 10 measured this repository's loop. A plain serial queue, with no graph and no batching, removes the largest cost: runs per feature fall from about 2.6 to about 1.3. Lanes and batching did not bind at 2.5 merges an hour. The forge should ship the serial queue first.
+- **The design is not policy.** Chapters 6 and 7 are proposals. The engineering strategy remains the adopted policy, and it says features merge serially.
+
+### 4.6 CI memory, built on Sharp
+
+CI memory answers one question for every check: can this change alter this check's result?
+
+- **Exists.** Result reuse on an identical tree is on, for hand runs through one script only. Any changed file is a new tree, and every step then runs again. Per-check fingerprints are designed for shadow mode and are off until configured. `sharp symbol-selection` runs in shadow mode and never changes what runs (`docs/engineering-strategy.md`, section 4).
+- **Step 1: is it a change at all?** Sharp compares the old and new source by meaning. Whitespace and comments do not count. Owner decision, 14 October 2026: a comment-only edit is whitespace-equivalent (taxonomy A7). A change that is equal by meaning reruns nothing.
+- **Step 2: what does it reach?** For a real change, Sharp walks the symbol graph from each changed item to the tests that reach it. Only those checks rerun.
+- **Step 3: remember.** Each check result is keyed by a fingerprint of its inputs by meaning, not by bytes. A later ticket with the same fingerprint reuses the result.
+- **Gap: the receipt rules.** One receipt turns one request green, even for the same commit and workflow. A receipt binds to its own commit and is good for 24 hours. Results expire after 30 days. Reuse across tickets needs a new kind of proof that P5 still accepts. This is the hardest design point in the plan.
+- **Gap: the reuse rule in canon.** Canon allows reuse only against the same feature's earlier green. It records a merge queue run and never compares it. Symbol selection gates a merge only after the owner approves a shadow report.
+- **Gap: Sharp.** Comment equivalence is decided and not coded. Equivalence is not a CI capability yet. Selection needs a working tree. rust-analyzer does not index code inside doc comments.
+- **Fail closed.** Every unknown reruns the check. The strategy's list is long: macros, `build.rs`, `cfg`, `include_str!`, generic or trait signatures, public API, type definitions, a change outside every item, an added, removed or renamed file, a non-Rust file, a proc-macro crate, a walk past 5000 items, any analyzer error, a run past 300 seconds.
+- **Checks that are not Rust tests.** A workflow step can be any command. Nothing in canon records the files a step reads. The nearest thing is a package's declared `reads` in Cargo metadata, which misses some runtime reads. A check that reads a clock, a network service or an unrecorded tool can never be reused on a source hash alone (chapter 11).
+- **Documentation.** A documentation change reaches only the checks that read documents. In this repository those include one package's tests and a guard that reads a document at run time.
+- **Expected payoff, from the measured evidence.** Chapter 10 found that carry-forward "would have carried almost nothing" here: 40 of 50 stale cases touched CI files, scripts, the lockfile or tests. It rates the payoff small after the queue. A customer's mix may differ. No customer project has been measured.
+- **Caution from canon.** A structural claim is not a behavioral claim (chapter 7). Sharp's merge graph must not stand in for the check graph. A branch cannot supply its own green.
+
+### 4.7 Rust build cache
+
+Rust build caches are a large pain for a customer's CI. A `target/` folder is 7 to 11 GB per checkout. Other forges save and restore it as one archive per branch, under a size cap. Many agents on many branches multiply it.
+
+**The answer: the forge never caches a `target/` folder. It stores each compiled crate once, by content, and every job borrows it.**
+
+- **Exists.** `forge-rustc-cache` is a rustc wrapper with a content-addressed store (`ctl/docs/technical/rustc-cache.md`). A key covers everything rustc reads: compiler, flags, sources, environment, dependencies. Keys do not depend on the checkout path. A hit restores by reflink, else by hardlink within one mount, else by copy. Measured there: a second worktree adds under 10 percent of the first, and copy mode adds about the full size again.
+
+1. **One store per organization.** Every compile of every ticket, batch and trunk build goes through it. Storage grows with distinct code, not with the number of branches, agents or runs. The store is a FastEnv volume registered shared read-only, bound into each job (`crates/fastenv/docs/service-seam.md`, "Read-only attach of a shared volume").
+2. **Nothing to configure.** Platform puts the wrapper and the store into every CI job. The customer writes no cache step and picks no cache key.
+3. **No archive.** A hit links the entry into the job's build folder. Nothing is downloaded before the build or uploaded after it.
+4. **Only trunk writes it.** Ticket code never writes the store. A ticket's job writes to its own scratch store, which dies with the job. A build script in a ticket could forge an entry for any key.
+5. **Warming.** The rule the monorepo follows is strict: only a clean tree at trunk's commit writes the store, in a separate warm build. A landed candidate is that tree. Reusing the candidate's own build as the warm build saves one build, and it is a change to that rule. A candidate that fails or splits adds nothing.
+6. **Public crates are compiled once per organization.** The first build of `serde` fills the store. Every later ticket of that organization borrows it.
+7. **Freed by reference, never by age.** The forge knows which commits are alive: trunk, open tickets, queued candidates. An entry no live commit uses is freed. The wrapper today frees by a size budget, least recently used. Freeing by reference is new work.
+8. **Big outputs are never kept.** Test binaries and executables end with the job.
+9. **Visible and metered.** The API reports store size, hit rate and the bytes each ticket added. Billing has no storage price today. A unit such as `gb-month` is allowed.
+
+**Limits to state.**
+
+- **The filesystem decides the saving.** A hardlink cannot cross from the store's mount to the build folder's mount. So a free restore needs a reflink, which needs a host filesystem such as XFS or btrfs. On ext4 every hit is a copy at full size. The feature must prove a reflink between two volumes in one FastEnv job.
+- FastEnv's bounded scratch is a tmpfs. A build folder there costs memory, so the build folder must be a volume.
+- A proc macro that reads a file rustc does not list can cause a stale hit.
+- The wrapper lives in ctl. Platform runs it as a program inside the job and links no ctl crate.
+- **Compile time is not the main CI cost.** In this repository 73 percent of CI hours are in running tests, and the cache hit rate is already 97 percent (chapter 2). The strategy says further speed needs test-time work. The cache answers the storage pain. It does not make CI much faster.
+
+**Later.** An agent's own machine reads the store through `sf`, read-only.
+
+**Later, and only with a change to PRD P22.** Platform compiles popular public crates once for every customer. P22 forbids any layer or volume shared between organizations. FastEnv shares a read-only volume within one principal only.
+
+### 4.8 Human pages
+
+```text
+CODE     branches > commits
+CI       workflows > runs > result
+TICKETS  proposed | specced | in-progress | coded | qa | merged
+QUEUE    7 tickets waiting, 1 needs an answer, 41 checks reused
+```
+
+- **Exists.** Generated surfaces are live in Platform today. A surface is a Chord domain spec stored as data, bound to the authorized catalog, checked before publication, and published on the owner's proof (`platform/docs/ui-scheme.md`). Only the `view.navigate` action is offered. The browser catalog holds no project data. Platform's fixed pages are the bootstrap, pairing and billing pages.
+- **Adds.** Four read-only forge pages. Each is drawn from a page model: the entities, fields and views it shows, as data. Decision 1 keeps them fixed for the prototype.
+- **Scaffold for the end state.** The page model is the same shape a Chord spec binds to: catalog entities and fields. So each forge read joins the catalog as a row in `src/api_catalog.rs`. A generated surface can then draw the same page with no new server code.
+- **Gap.** The browser holds one role, `billing`, and sees no project rows. A read-only project member role is new.
+
+### 4.9 The one flow
+
+This is the flow the Hero Pass joins end to end.
+
+1. An agent pushes a branch with plain Git.
+2. The agent opens a ticket for that branch through the API.
+3. Platform computes the write set. It warns when another open ticket writes the same paths.
+4. The agent files a CI run.
+5. The agent asks the queue to take the ticket.
+6. The queue tests trunk, plus the tickets ahead, plus this ticket. Sharp merges.
+7. A conflict Sharp cannot settle becomes a named question for that ticket's agent. The tickets behind it continue.
+8. A green candidate lands by compare-and-swap.
+9. The human sees each step on the pages.
+
+**Gap: events.** No feed, webhook or long poll exists in Platform or in ctl. An agent reads `GET /v1/requests/<id>`. Polling is the prototype's answer.
+
+### 4.10 API
+
+Every page reads from the public API. The API holds more than the pages show. Each new operation joins the authorized catalog. A request needs an `Idempotency-Key` header and refuses unknown fields.
+
+Operations the plan names, all new unless marked:
+
+| Area      | Reads                                         | Commands                                    |
+| --------- | --------------------------------------------- | ------------------------------------------- |
+| Code      | list branches, list commits                   | none beyond Git push (exists)               |
+| Workflows | list workflows, read one by digest            | register a workflow                         |
+| CI        | list runs, read a run (exists)                | file a run (exists), cancel (exists)        |
+| Tickets   | list, read, read write set and overlaps       | open, edit, close, apply a template         |
+| Queue     | read queue, read a candidate, read a question | enter, leave, answer a question, set policy |
+| Cache     | read store size, hit rate, bytes per ticket   | set budget                                  |
+
+## 5. What each component owes the forge
+
+Decision 11 turns every gap of section 4 into a requirement. Each row is filed as a feature in the product that owns it, with Platform named as the consumer. Platform's promise is the acceptance test.
+
+**The promise.** An agent pushes with plain Git. Its ticket merges fast and safely beside many others. A check reruns only when its result could change. A green is always backed by protected proof. A human can watch all of it and change none of it.
+
+### Sharp
+
+| Requirement                                                                            | Why Platform needs it                                                 |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Every verb in a build a library consumer can call, with the land-gate fix landed first | Platform is the first consumer (4.0)                                  |
+| Compose a queue candidate from several branches, and report each conflict per branch   | The queue (4.5). Sharp has no batch today                             |
+| Run every merge verb on a bare repository fed by plain Git pushes                      | Decision 9. `undo` and the operation log assume Sharp moved every ref |
+| Resolutions that the server keeps for every ticket of a repository                     | A conflict answered once stays answered (4.5)                         |
+| Equivalence by meaning as a call CI can make, with comments equal (taxonomy A7)        | CI memory, step 1 (4.6)                                               |
+| Symbol selection from a commit, with no working tree kept by the caller                | CI memory, step 2 (4.6)                                               |
+| A stated cost and a load test for a host with many repositories and agents             | The forge is multi-repository. Sharp claims no load test              |
+| A compile gate for TypeScript, or a named refusal                                      | The gate proves compilation for Rust only                             |
+
+### ctl (forgectl, workctl, flowd)
+
+| Requirement                                                                          | Why Platform needs it                                   |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------- |
+| A plan store a hosted service can read and write without linking a ctl crate         | Tickets (4.4). forgectl has no daemon and no API        |
+| Batch and queue records that every writer sees                                       | Many writers (4.4). They are node-local today           |
+| A serial queue first, then the failed-batch split wired                              | The queue (4.5)                                         |
+| Workflow registration by an authorized call, as an immutable version named by digest | Decision 5. An operator pins digests by hand today      |
+| FastEnv as a first-class sandbox for flowd, at parity with Docker                    | Decision 4. Docker is ctl's only sandbox                |
+| A protected install that a host operator can stand up from a runbook                 | Decision 2. Every receipt so far is a developer profile |
+| A receipt form that proves a reused check, bound to the run it reuses                | CI memory under P5 (4.6)                                |
+| The rustc store freed by reference, and warmed from a landed candidate's build       | The build cache (4.7)                                   |
+
+### FastEnv
+
+| Requirement                                                                                    | Why Platform needs it                              |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| CI jobs at parity with Docker, proven at grant tier                                            | Decision 4                                         |
+| A shared read-only volume and a writable volume in one job, with a proven reflink between them | The build cache (4.7)                              |
+| A record of the files a step reads                                                             | CI memory for checks that are not Rust tests (4.6) |
+| The org VM tier, when two organizations must share a host                                      | PRD P22. Not needed for the prototype              |
+
+### Melt
+
+| Requirement                                                  | Why Platform needs it                                       |
+| ------------------------------------------------------------ | ----------------------------------------------------------- |
+| A flow that can run a command step through FastEnv           | Workflows (4.2). A Melt flow refuses `run` and `wait` today |
+| Generated surfaces that can draw the forge's read-only pages | Decision 1, the end state                                   |
+
+### Platform's own work
+
+The trunk rule on protected refs. A system actor and a billing rule for queue runs. A read-only project member role for a browser. The branch, commit, ticket, queue and cache operations in the catalog. The four pages and their page model. A storage price.
+
+## 6. Conflicts with canonical documents
+
+Each needs a dated edit in the document it changes, before features are filed. The strategy requires that: an owner decision is recorded in the canonical document it changes.
+
+| Document                                                                                                      | Today                                                                                                                   | This plan                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `docs/engineering-strategy.md`, sections 1, 2 and 5                                                           | Platform's job is to make the loop truthful. Sharp is outside the shortest path, rank 700                               | The forge thesis, and Sharp as its engine                                                                    |
+| `docs/engineering-strategy.md`, the Sharp row of the orphan code table                                        | Merge verbs stay behind a cargo feature until a land-gate fix lands. The named consumer is the code-aware merge path    | Platform is the first consumer                                                                               |
+| `docs/engineering-strategy.md`, Stage 4 item 2, and `ctl/docs/architecture.md`                                | Docker is the CI focus and ctl's only sandbox. FastEnv is an optional switch (1 November 2026)                          | CI and workflow jobs run on FastEnv                                                                          |
+| `platform/docs/architecture.md`, CI rules 1 and 2                                                             | Every CI operation names the `docker` sandbox. Native FastEnv CI is not at parity                                       | CI runs on FastEnv                                                                                           |
+| `platform/docs/architecture.md`, CI rule 4                                                                    | One receipt, one green request                                                                                          | CI memory reuses a result across tickets                                                                     |
+| `docs/engineering-strategy.md`, "Per-check evidence carry-forward" and "Symbol-level merge runs"              | Shadow only. Reuse only against the same feature's earlier green. Selection gates after an owner-approved shadow report | The product gates merges on reuse and selection                                                              |
+| `docs/engineering-strategy.md`, "Features merge serially"                                                     | Serial merges, batches composed by hand                                                                                 | A queue, later with batches and automatic splits                                                             |
+| `platform/docs/architecture.md`, "Protected refs"                                                             | A fast-forward push to a protected ref lands. Lifting a protection is a role on the paired browser                      | Only the queue moves trunk. The browser changes nothing (decision 6)                                         |
+| `platform/docs/prd.md`, "Product"                                                                             | The onboarding page is the one fixed human surface                                                                      | Fixed forge pages for the prototype, generated later                                                         |
+| `platform/docs/prd.md`, P15, `platform/docs/onboarding.md`, "Browser roles", and `platform/docs/ui-scheme.md` | A browser holds one role, `billing`. The browser catalog holds no project data                                          | A browser can hold a read-only project member role                                                           |
+| `platform/docs/prd.md`, "Service independence"                                                                | Four services: `audit`, `ci`, `task`, `app`                                                                             | Tickets and the queue need a service name, or join source control                                            |
+| `platform/docs/billing.md`                                                                                    | One unit per succeeded request. Each usage row names an agent. No storage price                                         | A queue run with no agent. Reused checks. Stored bytes                                                       |
+| `platform/docs/prd.md` and `platform/docs/architecture.md`, the word "microVM"                                | Used for both the rootless runtime and the Firecracker tier                                                             | One meaning, stated                                                                                          |
+| `ctl/docs/prd.md`, section 5, and `multimaster-forge.md`                                                      | A hosted forge, a web UI, a daemon and an API are out of scope for ctl                                                  | Platform owns the hosted forge and its pages                                                                 |
+| `ctl/docs/architecture.md`                                                                                    | An operator pins workflow digests in flowd's policy, out of band                                                        | An agent registers a workflow by API                                                                         |
+| `crates/sharp/docs/git-backed-design.md`, section 2.4                                                         | Owner decision, 14 October 2026: neither users nor agents run `git`                                                     | Agents push with plain Git (decision 9)                                                                      |
+| `crates/sharp/README.md`                                                                                      | Merge verbs sit behind a cargo feature                                                                                  | The forge needs every verb in a build Platform can call                                                      |
+| `scripts/product-deps.toml`                                                                                   | Platform may link Melt, Wham, Studio and CCSD only                                                                      | Platform's row gains `sharp` (decision 8). Sharp's design already permits a Superfield crate to depend on it |
+| `crates/sharp/docs/merge-conflict-taxonomy.md`, A7                                                            | Decided, and the code has not converged                                                                                 | Comment equivalence is built                                                                                 |
+| `ctl/docs/technical/rustc-cache.md` and the strategy's compile store rule                                     | Only a clean tree at trunk's commit writes the store, in its own warm build. Freed by a size budget                     | The landed candidate's build warms it. Freed by reference                                                    |
+
+The PRD's service catalog already supports this plan. Its "Source control" row names plans, claims and merges on forgectl. Its "MicroVMs" row names CI as a run bound to a commit and a workflow digest.
+
+"Planner only" governs this repository's own development loop. It does not govern the product.
+
+## 7. Risks
+
+By decision 11 these are not reasons to cut scope. Each names the component work that carries the most uncertainty.
+
+- **Sharp carries the plan and is the least proven part.** Its merge verbs have no consumer, sit behind a flag, and wait on a land-gate fix. Its gate proves compilation only. It has no batch, no server and no load test.
+- **CI memory conflicts with the receipt rules** that make a green trustworthy. Its measured payoff in this repository is small.
+- **CI on FastEnv has no parity proof.** Canon rates a FastEnv CI backend as a second unproven runtime on the critical path.
+- **The protected install needs a host with a dedicated flowd user.** No such host is chosen. The owner has said no second user id is planned on the development host.
+- **forgectl has no way in for a hosted service.**
+- **A host needs the fastenv host grant**, or FastEnv refuses by name.
+- **The build cache saving depends on the host filesystem.**
+- **Symbol selection costs 12 to 30 seconds and about 2 GB** per change on this repository.
+- **The Hero Pass proves nothing.** It compiles and runs nothing. A stub is not implementation evidence.
+
+## 8. Out of scope for the prototype
+
+File trees. Commit metadata. Log browsing. Configuration pages. Any browser action that changes state. Human review. Dave, billing prices and app hosting stay as they are. Two organizations on one host. A build store shared between organizations. An event feed.
+
+## 9. Working defaults
+
+None of these is an owner decision. Each is cheap to change, so the draft picks one.
+
+1. **Ticket template.** The fields forgectl already holds. A project adds its own templates through the API.
+2. **Queue policy.** A serial queue first. Batch size, longest wait and split budget arrive with batching, per project, through the API.
+3. **Metering.** A filed run is one unit, as today. A reused check is recorded and adds no unit.
+4. **Languages.** CI memory by meaning covers Rust first. Every other language gets byte-level memory.
+5. **Write sets.** A write set computed from pushed commits is exact. Reads are unknown, so overlap warnings use writes only. A partial trace cannot prove two tickets independent.
+6. **Events.** Agents poll.
+
+## 10. Path
+
+1. Finish this document.
+2. Edit the canonical documents in section 6.
+3. File each requirement of section 5 as a feature in the product that owns it.
+4. File Platform's own features. The Hero Pass takes its scope from open plan features.
+5. Run the Hero Pass. It scaffolds the seams and the one flow of section 4.9.
+6. Build each feature normally, with tests.
+
+## 11. Sources
+
+**Read in full:** `platform/docs/prd.md`, `platform/docs/architecture.md`, `platform/docs/ui-scheme.md`, `platform/docs/onboarding.md`, `platform/docs/billing.md` and `platform/AGENTS.md`. `docs/engineering-strategy.md`. `docs/technical/code-aware-sdlc.md`. Every chapter and appendix of `docs/technical/agentic-development/`. `ctl/docs/prd.md`, `ctl/docs/architecture.md`, `ctl/docs/technical/multimaster-forge.md`, `statemachine-dsl-unification.md` and `rustc-cache.md`. In `crates/sharp`: `README.md`, and in `docs/`: `git-backed-design.md`, `branch-semantics.md`, `merge-conflict-taxonomy.md`, `git-interop.md`, `projections.md`, `write-time-mergeability.md`, `server-config.md`, `server-operations.md`, `scale-limits.md`, `monorepo-isolation.md`, `client-architecture.md`. `melt/docs/design/flow.md`. `crates/fastenv/docs/ci-job-manifest-schema.md`.
+
+**Read in part:** `crates/fastenv/docs/prd.md` (section 0), `service-seam.md` (overview, mounts, volumes, the workctl turn), `ext-vm-design.md`.
+
+**Not yet read:** `crates/fastenv/docs/redesign-architecture.md`, `platform/docs/operator-runbook.md`, `ctl/docs/technical/control-flow-design.md`, `melt/docs/decisions.md`.
