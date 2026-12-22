@@ -381,6 +381,12 @@ pub struct SplitOutcome {
     pub budget_exhausted: bool,
 }
 
+// Plan: docs/prototypes/forge-prototype-plan.md §5 ctl row 3 (a serial queue first, then the failed-batch split
+//       wired); §4.5
+// Intent: a hosted queue splits a failed batch itself, within a per-project budget.
+// Approach: `hosted_plan::QueuePolicy::Batched` would call this with its `split_budget`, each subset as a fresh run.
+// Status: this function is implemented and has no caller. The wiring is a proposed scaffold; not yet implemented
+//         (`hosted_plan::require_wired_split` refuses).
 /// Split a failed batch before admission. `members` are in dependency-valid order.
 /// `run` validates `trunk + subset` privately and must be a fresh, complete run.
 /// At most `budget` runs are spent. A prefix is used, so dependencies stay with dependents.

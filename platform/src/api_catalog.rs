@@ -189,6 +189,11 @@ const fn op(
     }
 }
 
+// Plan: docs/prototypes/forge-prototype-plan.md §4.10 and §4.8 "Scaffold for the end state"
+// Intent: each forge read and command joins this table as a row, so a generated surface can draw the forge pages.
+// Approach: the proposed rows are listed in the isolated library, `forge::api::OPERATIONS` (`src/forge/api.rs`).
+//           A row moves here only with its route and its real gate.
+// Status: proposed scaffold; not yet implemented. This table is unchanged and lists no forge operation.
 const OPERATIONS: &[OpDef] = &[
     // ---- member: an enrolled agent's session ----
     OpDef {

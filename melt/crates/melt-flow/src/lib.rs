@@ -45,3 +45,5 @@ pub mod log_ops;
 pub mod log_store;
 pub mod prompt_port;
 pub mod reply_protection;
+// Hero Pass scaffold of the forge plan (docs/prototypes/forge-hero-pass/README.md). The host does not install it.
+pub mod run_port;

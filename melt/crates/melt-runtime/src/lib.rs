@@ -53,6 +53,8 @@ pub mod credential_orchestration;
 pub mod credential_start;
 pub mod event_sources;
 pub mod fastenv_token;
+// Hero Pass scaffold of the forge plan (docs/prototypes/forge-hero-pass/README.md). Inert and review-only.
+pub mod forge_jobs;
 pub mod launcher_retirement;
 pub mod native;
 pub mod native_app;

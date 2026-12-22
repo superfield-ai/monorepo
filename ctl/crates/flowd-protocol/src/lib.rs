@@ -832,6 +832,8 @@ pub enum ManifestParseError {
 }
 
 pub mod descriptor_transport;
+// Hero Pass scaffold of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
+pub mod forge_host;
 pub mod gate_flow;
 pub mod job_evidence;
 pub mod policy_pin;

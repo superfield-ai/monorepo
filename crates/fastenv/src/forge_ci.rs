@@ -1,0 +1,144 @@
+//! What a hosted forge asks of FastEnv for CI jobs. Hero Pass scaffold
+//! (`docs/prototypes/forge-hero-pass/README.md`): plain shapes and named refusals.
+//!
+//! Nothing here is registered with the service, the journal, the wire server or any backend. No job is
+//! created, no volume is registered and no mount is made. The rows are the FastEnv table of
+//! `docs/prototypes/forge-prototype-plan.md` section 5.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::backend::VolumeMount;
+
+/// Why FastEnv cannot serve a forge CI request today.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ForgeCiUnsupported {
+    #[error("native fastenv CI is not at parity with docker, and no grant-tier run proves it")]
+    CiParityNotProven,
+    #[error("no run proves a reflink between two volumes in one job, so a restore may be a full copy")]
+    ReflinkNotProven,
+    #[error("build cache mounts refused: {0}")]
+    MountShape(&'static str),
+    #[error("fastenv keeps no record of the files a step reads")]
+    StepReadsNotRecorded,
+    #[error("{organizations} organizations on one host need the org VM tier, which no real guest has booted")]
+    TwoOrganizationsNeedOrgVm { organizations: usize },
+}
+
+// Plan: docs/prototypes/forge-prototype-plan.md §5 FastEnv row 1 (CI jobs at parity with Docker, proven at
+//       grant tier); decision 4; §6 (canon says Docker stays selected)
+// Intent: a consumer learns whether a CI job may run on the rootless runtime before it plans one.
+// Approach: the parity proof is a recorded grant-tier run of the CI job contract
+//           (`docs/ci-job-manifest-schema.md`) against both sandboxes. The standing below is read from that
+//           record once it exists.
+// Status: proposed scaffold; not yet implemented. No record exists, so `require_ci_parity` always refuses.
+//         ctl's `forge_sandbox::backend::backend_available` is the host probe, and is unchanged.
+/// Whether a CI job on FastEnv is proven at parity with Docker. Always refused.
+pub fn require_ci_parity() -> Result<(), ForgeCiUnsupported> {
+    Err(ForgeCiUnsupported::CiParityNotProven)
+}
+
+// Plan: docs/prototypes/forge-prototype-plan.md §5 FastEnv row 2 (a shared read-only volume and a writable
+//       volume in one job, with a proven reflink between them); §4.7
+// Intent: one compile store per organization, bound read-only into every job, beside the job's own writable
+//         build folder, so a cache hit links an entry and copies nothing.
+// Approach: both mounts are the existing `backend::VolumeMount`. The store is registered `--shared-readonly`
+//           (`service-seam.md`, "Read-only attach of a shared volume"), so another scope of the same principal
+//           attaches it read-only. The build folder is a volume and not the bounded tmpfs scratch, which
+//           would cost memory.
+// Status: proposed scaffold; not yet implemented. `build_cache_mounts` only shapes two mounts. It registers
+//         and attaches nothing. Whether a restore is a reflink depends on the host filesystem, and no run
+//         proves one: `require_reflink` always refuses.
+/// The two mounts of a build cache job, as the existing mount type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCacheMounts {
+    /// The organization's compile store. Always read-only.
+    pub store: VolumeMount,
+    /// The job's own build folder. Writable, and gone with the job.
+    pub build: VolumeMount,
+}
+
+/// Shape the two mounts. The store mount is read-only whatever the caller asks, and the two never share a
+/// volume or a path.
+pub fn build_cache_mounts(
+    store_volume: &str,
+    store_path: &str,
+    build_volume: &str,
+    build_path: &str,
+) -> Result<BuildCacheMounts, ForgeCiUnsupported> {
+    if store_volume.is_empty() || build_volume.is_empty() {
+        return Err(ForgeCiUnsupported::MountShape("a volume has no name"));
+    }
+    if store_volume == build_volume {
+        return Err(ForgeCiUnsupported::MountShape(
+            "the store and the build folder name one volume, so the job could write the store",
+        ));
+    }
+    if !store_path.starts_with('/') || !build_path.starts_with('/') {
+        return Err(ForgeCiUnsupported::MountShape("a mount path is not absolute"));
+    }
+    if store_path == build_path
+        || store_path.starts_with(&format!("{build_path}/"))
+        || build_path.starts_with(&format!("{store_path}/"))
+    {
+        return Err(ForgeCiUnsupported::MountShape(
+            "the store and the build folder share a path",
+        ));
+    }
+    Ok(BuildCacheMounts {
+        store: VolumeMount {
+            name: store_volume.to_string(),
+            path: store_path.to_string(),
+            read_only: true,
+            before_service: None,
+        },
+        build: VolumeMount {
+            name: build_volume.to_string(),
+            path: build_path.to_string(),
+            read_only: false,
+            before_service: None,
+        },
+    })
+}
+
+/// Whether a reflink from the store volume to the build volume is proven on this host. Always refused. A
+/// consumer must then count every hit as a copy at full size.
+pub fn require_reflink(_mounts: &BuildCacheMounts) -> Result<(), ForgeCiUnsupported> {
+    Err(ForgeCiUnsupported::ReflinkNotProven)
+}
+
+// Plan: docs/prototypes/forge-prototype-plan.md §5 FastEnv row 3 (a record of the files a step reads); §4.6
+// Intent: a check that is not a Rust test can be remembered only when every file it read is known.
+// Approach: the launcher records opens under the job's root and volumes for one step, and marks the record
+//           incomplete when it could not see everything (a network read, a clock, an unrecorded tool).
+// Status: proposed scaffold; not yet implemented. Nothing records a read. `step_reads` always refuses, and a
+//         record that says `complete: false` can never prove a check independent of a change.
+/// The files one step read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepReadSet {
+    pub step_id: String,
+    /// Paths relative to the source mount.
+    pub paths: Vec<String>,
+    /// False when any read could not be observed. A partial trace proves nothing.
+    pub complete: bool,
+}
+
+/// The read set of one step of one incarnation. Always refused.
+pub fn step_reads(_incarnation: &str, _step_id: &str) -> Result<StepReadSet, ForgeCiUnsupported> {
+    Err(ForgeCiUnsupported::StepReadsNotRecorded)
+}
+
+// Plan: docs/prototypes/forge-prototype-plan.md §5 FastEnv row 4 (the org VM tier, when two organizations
+//       must share a host); PRD P22
+// Intent: the prototype admits one organization per host, and names the tier a second one needs.
+// Approach: the tier is `org_vm` and `placement::OrgVmDesignQuestion`. This check only counts organizations.
+// Status: proposed scaffold; not yet implemented. Not needed for the prototype. One organization passes
+//         and decides nothing else. Two or more are refused by name.
+/// Whether `organizations` may share one host without the org VM tier.
+pub fn require_single_organization(organizations: usize) -> Result<(), ForgeCiUnsupported> {
+    if organizations <= 1 {
+        Ok(())
+    } else {
+        Err(ForgeCiUnsupported::TwoOrganizationsNeedOrgVm { organizations })
+    }
+}

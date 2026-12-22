@@ -182,6 +182,9 @@ pub mod containment;
 #[cfg(feature = "redesign-pending")]
 pub mod efficiency;
 pub mod foundation;
+// Hero Pass scaffold of the forge plan (docs/prototypes/forge-hero-pass/README.md): CI parity, build cache
+// mounts and step read sets, each behind a named refusal. Registered with nothing.
+pub mod forge_ci;
 pub mod lifecycle;
 pub mod log_pipeline;
 pub mod network;
