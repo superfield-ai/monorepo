@@ -238,13 +238,29 @@ async fn defeat_run_the_plain_host_check_runs_the_build_script_on_the_host() {
 /// `HostCheck` and the marker appears, so this test fails.
 #[tokio::test]
 async fn the_default_options_with_no_sandbox_env_refuse_and_never_run_the_build_script() {
+    // The variable is a fact of the process, so the test runs itself in a child without it.
+    const CHILD: &str = "SHARP_TEST_NO_SANDBOX_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "the_default_options_with_no_sandbox_env_refuse_and_never_run_the_build_script";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env_remove(sharp::cargo_check::SANDBOX_ENV)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     require_cargo();
     let work = TempDir::new().unwrap();
     let marker = work.path().join("marker");
     let dir = crate_with_marker_build_script(&marker);
     let [base, ours, theirs] = versions(&dir.path().join("src/main.rs"));
-    // Only this test reads the variable; the others name their runner.
-    std::env::remove_var(sharp::cargo_check::SANDBOX_ENV);
     let opts = MergeOptions {
         workspace_root: dir.path().to_path_buf(),
         rust_analyzer_path: Some(require_rust_analyzer()),

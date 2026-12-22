@@ -126,9 +126,50 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
                 "--fission and --dry-run do not combine".into(),
             ));
         }
-        return fission_with(repo, branch, &target, &opts, runner.as_ref());
+        return print_stopped(fission_report(
+            repo,
+            branch,
+            &target,
+            &opts,
+            runner.as_ref(),
+        ));
     }
-    land_with(repo, branch, &target, &opts, runner.as_ref())
+    print_stopped(land_report(repo, branch, &target, &opts, runner.as_ref()))
+}
+
+/// A landing that stopped: the error, and the report the verb prints beside it when there is one (§10).
+#[derive(Debug)]
+pub struct Stopped {
+    /// What was found before the stop: the terms, the gate's output or what a fission deferred.
+    pub report: Option<Value>,
+    pub error: SharpError,
+}
+
+impl<E: Into<SharpError>> From<E> for Stopped {
+    fn from(e: E) -> Self {
+        Stopped {
+            report: None,
+            error: e.into(),
+        }
+    }
+}
+
+fn stopped(report: Value, error: SharpError) -> Stopped {
+    Stopped {
+        report: Some(report),
+        error,
+    }
+}
+
+/// The command line's half of [`Stopped`]: the report on stdout, the error to the caller. The library functions
+/// print nothing, because a server that links Sharp owns its own stdout.
+fn print_stopped(result: Result<Value, Stopped>) -> Result<Value, SharpError> {
+    result.map_err(|s| {
+        if let Some(report) = &s.report {
+            println!("{report}");
+        }
+        s.error
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -636,17 +677,19 @@ fn push_remote(repo: &Repo, trunk: ObjectId) -> Result<Option<(String, String)>,
 }
 
 /// The dilemma output: the projection's own object, tagged with the verb,
-/// printed on stdout before the exit-2 error goes to stderr (§8 step 1).
-fn dilemma(p: Projection) -> Result<Value, SharpError> {
+/// which the verb prints on stdout before the exit-2 error goes to stderr (§8 step 1).
+fn dilemma(p: Projection) -> Stopped {
     let mut out = p.to_json();
     out["verb"] = json!("land");
-    println!("{out}");
-    Err(SharpError::Dilemma(format!(
-        "{} unresolved term(s): the projection of {} over {} must be clean to land",
-        p.note.terms.len(),
-        p.note.branch,
-        p.note.target
-    )))
+    stopped(
+        out,
+        SharpError::Dilemma(format!(
+            "{} unresolved term(s): the projection of {} over {} must be clean to land",
+            p.note.terms.len(),
+            p.note.branch,
+            p.note.target
+        )),
+    )
 }
 
 /// Land `branch` into `target` (§8).
@@ -662,12 +705,21 @@ pub fn land_with(
     opts: &Options,
     runner: &dyn CheckRunner,
 ) -> Result<Value, SharpError> {
+    land_report(repo, branch, target, opts, runner).map_err(|s| s.error)
+}
+
+/// [`land_with`], keeping the report of a landing that stopped.
+pub fn land_report(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+    runner: &dyn CheckRunner,
+) -> Result<Value, Stopped> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
-        return Err(SharpError::Usage(format!(
-            "{branch_ref} cannot land into itself"
-        )));
+        return Err(SharpError::Usage(format!("{branch_ref} cannot land into itself")).into());
     }
     let episode = open_episode(repo)?;
 
@@ -686,7 +738,7 @@ pub fn land_with(
     for attempt in 1..=MAX_ATTEMPTS {
         let p = projection_git::ensure_with(repo, branch, target, runner)?;
         if !p.is_clean() {
-            return dilemma(p);
+            return Err(dilemma(p));
         }
         let target_tip = p.note.target_tip;
         let branch_tip = p.note.branch_tip;
@@ -694,7 +746,8 @@ pub fn land_with(
             return Err(SharpError::Refused(format!(
                 "{} is already reachable from {}: nothing to land",
                 p.note.branch, p.note.target
-            )));
+            ))
+            .into());
         }
         let footprint = branch_footprint(repo, branch_tip, target_tip)?;
 
@@ -715,8 +768,7 @@ pub fn land_with(
                         "gate": r,
                         "attempts": attempts,
                     });
-                    println!("{out}");
-                    return Err(gate_refusal(&r));
+                    return Err(stopped(out, gate_refusal(&r)));
                 }
                 r
             }
@@ -765,7 +817,7 @@ pub fn land_with(
                 last_cas = Some(e);
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
 
         // 5. the log and the dependent projections
@@ -817,7 +869,7 @@ pub fn land_with(
                         });
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 },
             }
         }
@@ -841,7 +893,9 @@ pub fn land_with(
             "episode": episode,
         }));
     }
-    Err(last_cas.unwrap_or_else(|| SharpError::Git("land: retries exhausted".into())))
+    Err(last_cas
+        .unwrap_or_else(|| SharpError::Git("land: retries exhausted".into()))
+        .into())
 }
 
 /// After a push, the tracking ref follows the remote.
@@ -965,18 +1019,28 @@ pub fn fission_with(
     opts: &Options,
     runner: &dyn CheckRunner,
 ) -> Result<Value, SharpError> {
+    fission_report(repo, branch, target, opts, runner).map_err(|s| s.error)
+}
+
+/// [`fission_with`], keeping the report of a fission that stopped.
+pub fn fission_report(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+    runner: &dyn CheckRunner,
+) -> Result<Value, Stopped> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
-        return Err(SharpError::Usage(format!(
-            "{branch_ref} cannot land into itself"
-        )));
+        return Err(SharpError::Usage(format!("{branch_ref} cannot land into itself")).into());
     }
     let deferred_ref = format!("{branch_ref}-deferred");
     if gitlib::ref_target(repo, &deferred_ref)?.is_some() {
         return Err(SharpError::Refused(format!(
             "{deferred_ref} exists; land or undo it before another fission of {branch}"
-        )));
+        ))
+        .into());
     }
     let branch_tip = gitlib::ref_target(repo, &branch_ref)?
         .ok_or_else(|| SharpError::RefNotFound(branch_ref.clone()))?;
@@ -988,9 +1052,9 @@ pub fn fission_with(
     let mut changesets = gitlib::rev_walk(repo, &[branch_tip], &[trunk])?;
     changesets.reverse(); // oldest first
     if changesets.is_empty() {
-        return Err(SharpError::Refused(format!(
-            "{branch} has no changeset that {target} lacks"
-        )));
+        return Err(
+            SharpError::Refused(format!("{branch} has no changeset that {target} lacks")).into(),
+        );
     }
 
     let mut landed: Vec<Landed> = Vec::new();
@@ -1068,7 +1132,7 @@ pub fn fission_with(
                         .ok_or_else(|| SharpError::RefNotFound(target_ref.clone()))?;
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         match (outcome, deferral) {
@@ -1085,7 +1149,8 @@ pub fn fission_with(
                     observed: gitlib::ref_target(repo, &target_ref)?
                         .map(|i| i.to_hex())
                         .unwrap_or_default(),
-                })
+                }
+                .into())
             }
         }
     }
@@ -1238,14 +1303,14 @@ pub fn fission_with(
                         "landed": landed, "deferred": deferred, "deferred_branch": deferred_json,
                         "target": projection_git::short_ref(&target_ref), "tip": trunk, "reason": why,
                     });
-                    println!("{out}");
-                    return Err(SharpError::RefCasFailed {
+                    let lost = SharpError::RefCasFailed {
                         ref_name: format!("{name}/{}", projection_git::short_ref(&target_ref)),
                         expected: trunk.to_hex(),
                         observed: "rejected".into(),
-                    });
+                    };
+                    return Err(stopped(out, lost));
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             },
         }
     }
@@ -1266,14 +1331,14 @@ pub fn fission_with(
         "episode": episode,
     });
     if nothing_landed {
-        // Every changeset was deferred: a dilemma by the §10 contract. The
-        // object goes to stdout, the error to stderr, exit 2.
-        println!("{out}");
-        return Err(SharpError::Dilemma(format!(
+        // Every changeset was deferred: a dilemma by the §10 contract. The verb prints the
+        // object on stdout and the error on stderr, exit 2.
+        let error = SharpError::Dilemma(format!(
             "nothing landed: every changeset of {} was deferred on {}",
             projection_git::short_ref(&branch_ref),
             deferred_ref
-        )));
+        ));
+        return Err(stopped(out, error));
     }
     Ok(out)
 }

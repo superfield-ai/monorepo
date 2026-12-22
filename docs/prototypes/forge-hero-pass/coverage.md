@@ -14,6 +14,7 @@ Each feature has one standing:
 - **Mixed.** One part does real work. The other part refuses by name, or cannot be reached because it needs a value that no code can make.
 - **Refuses.** Every call that matters returns a named refusal.
 - **No code seam.** The reason is in the row.
+- **Implemented, compile only, untested.** Built after this snapshot. The counts below are the snapshot's.
 
 | Product  | Implemented | Mixed | Refuses | No code seam | Total |
 | -------- | ----------- | ----- | ------- | ------------ | ----- |
@@ -46,16 +47,16 @@ Each feature has one standing:
 
 Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file.
 
-| Feature                                   | Standing    | Seam                                                                                  | What it does today                                                                            |
-| ----------------------------------------- | ----------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `sharp-forge-verbs-for-library-consumers` | Refuses     | `verb_in_this_build`, `FORGE_VERBS`                                                   | Names the feature flag for every verb but `symbol-selection`. The flag was not touched        |
-| `sharp-forge-plain-push-merge`            | Mixed       | `write_set`, `require_plain_push_merge`                                               | The write set of a pushed commit is implemented. The merge verbs refuse                       |
-| `sharp-forge-compose-candidate`           | Mixed       | `preview_candidate`, `compose_candidate`. `gitlib.rs`: `Repo::with_objects_in_memory` | A text-only preview is implemented, one tree at a time in memory. `compose_candidate` refuses |
-| `sharp-forge-server-resolutions`          | Refuses     | `ResolutionStore`, `require_server_resolutions`                                       | No implementation of the trait                                                                |
-| `sharp-forge-typescript-gate`             | Refuses     | `require_compile_gate`                                                                | The named refusal for the semantic merge                                                      |
-| `sharp-forge-load-test`                   | Refuses     | `require_load_test`                                                                   | A measurement. It has no other code seam                                                      |
-| `sharp-forge-equal-by-meaning`            | Implemented | `equal_by_meaning`, `SourceLanguage`, `Equivalence`                                   | Rust only. Every other language and every doubt is a refusal. The merge ladder is unchanged   |
-| `sharp-forge-select-from-commit`          | Mixed       | `changed_sources`, `path_fallbacks`, `select_from_commit`                             | The changed files and the path reasons to rerun are implemented. The symbol walk refuses      |
+| Feature                                   | Standing      | Seam                                                                                    | What it does today                                                                            |
+| ----------------------------------------- | ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `sharp-forge-verbs-for-library-consumers` | Implemented, compile only, untested | `readverbs`, `logverb`, `diffverb`, `admit`, `projection_git`, `dilemma`, `land`, `ops` | The feature flag is deleted. Each verb is a library function        |
+| `sharp-forge-plain-push-merge`            | Mixed         | `write_set`, `require_plain_push_merge`                                                 | The write set of a pushed commit is implemented. The merge verbs refuse                       |
+| `sharp-forge-compose-candidate`           | Mixed         | `preview_candidate`, `compose_candidate`. `gitlib.rs`: `Repo::with_objects_in_memory`   | A text-only preview is implemented, one tree at a time in memory. `compose_candidate` refuses |
+| `sharp-forge-server-resolutions`          | Refuses       | `ResolutionStore`, `require_server_resolutions`                                         | No implementation of the trait                                                                |
+| `sharp-forge-typescript-gate`             | Refuses       | `require_compile_gate`                                                                  | The named refusal for the semantic merge                                                      |
+| `sharp-forge-load-test`                   | Refuses       | `require_load_test`                                                                     | A measurement. It has no other code seam                                                      |
+| `sharp-forge-equal-by-meaning`            | Implemented   | `equal_by_meaning`, `SourceLanguage`, `Equivalence`                                     | Rust only. Every other language and every doubt is a refusal. The merge ladder is unchanged   |
+| `sharp-forge-select-from-commit`          | Mixed         | `changed_sources`, `path_fallbacks`, `select_from_commit`                               | The changed files and the path reasons to rerun are implemented. The symbol walk refuses      |
 
 ### ctl
 

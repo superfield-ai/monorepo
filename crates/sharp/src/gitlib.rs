@@ -256,7 +256,7 @@ impl Repo {
         self.inner.is_bare()
     }
 
-    // Plan: sharp-forge-compose-candidate (forge plan §4.5; docs/prototypes/forge-prototype-plan.md §6)
+    // Plan: sharp-forge-compose-candidate (docs/prototypes/forge-prototype-plan.md sections 4.5 and 6)
     // Intent: forecast a merge of pushed branches and leave the pushed repository as it was.
     // Approach: gitoxide's in-memory object store. Every object written through this handle stays in the handle.
     // Status: implemented and untested. Only `forge::preview_candidate` calls it, and no verb does.

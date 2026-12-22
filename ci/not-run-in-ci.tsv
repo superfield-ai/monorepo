@@ -422,8 +422,7 @@ melt/crates/melt-cli/tests/new_app.rs::scaffolded_app_builds_locked_and_passes_d
 melt/crates/melt-cli/tests/new_app.rs::workspace_inheritance_the_app_lacks_fails_the_build	#[ignore]d, so it never starts: needs the network; run with --ignored
 # Test targets behind a cargo feature that is off by default and that no `ci` run turns on, so they never start there
 # (the feature-gated tests that "ran no work"; `scripts/ci-gates.sh full` builds fastenv's redesign-pending ones).
-# ci/skip-sites.py fails the `fast` gate on a #[test] of such a target with no row (sharp's non-selection-verbs
-# targets run in the `sharp-features` step, so they are not listed).
+# ci/skip-sites.py fails the `fast` gate on a #[test] of such a target with no row.
 crates/fastenv/tests/gha_adapter.rs::roundtrip_fixture_workflows	test target never built unless feature redesign-pending, which no `ci` run enables (`scripts/ci-gates.sh full` does): the GitHub Actions adapter of ci_import is redesign-pending code
 crates/fastenv/tests/gha_adapter.rs::unsupported_construct_errors_loudly	test target never built unless feature redesign-pending, which no `ci` run enables (`scripts/ci-gates.sh full` does): the GitHub Actions adapter of ci_import is redesign-pending code
 crates/fastenv/tests/gha_adapter.rs::golden_import_emit	test target never built unless feature redesign-pending, which no `ci` run enables (`scripts/ci-gates.sh full` does): the GitHub Actions adapter of ci_import is redesign-pending code

@@ -8,11 +8,23 @@ An agent never checks out. It reads objects by id, sends changed files, and rece
 
 The design of record is [`docs/git-backed-design.md`](docs/git-backed-design.md). Section numbers below refer to it.
 
-## The `non-selection-verbs` feature
+## One build, for the binary and for a library consumer
 
-The default build (`cargo build -p sharp`) holds one verb, `sharp symbol-selection`, the only one with a consumer (`ci/select-packages.sh`). Every other verb sits behind the non-default cargo feature `non-selection-verbs`: `read`, `tree`, `show`, `log`, `diff`, `blame`, `write-changeset`, `projection`, `dilemma`, `resolve`, `land`, `undo`, `task`, `admit`, `clone`, `fetch`, `push`, `mono` and `watch`, with the modules behind them (episodes, hooks, the semantic-merge ladder, textmerge). Without the feature they are refused by name (`unrecognized subcommand 'land'`, exit 1). CA-5 in [`docs/technical/code-aware-sdlc.md`](../../docs/technical/code-aware-sdlc.md), the symbol-aware merge path, is the consumer that turns the feature on. `sharp-land-gate-policy-from-trunk-and-no-build-scripts` must land first. The gate step "sharp non-selection-verbs feature" in `scripts/ci-gates.sh` tests it with the feature on. Build it with `cargo build -p sharp --features non-selection-verbs`.
+Every verb and every module is in the one build. Sharp has no cargo feature. "Platform links Sharp directly" (Owner decision, 22 December 2026, recorded in [`docs/prototypes/forge-prototype-plan.md`](../../docs/prototypes/forge-prototype-plan.md) section 3), so Platform is the first library consumer of the merge verbs. Until that date they sat behind the feature `non-selection-verbs`, which waited for the land gate fix `sharp-land-gate-policy-from-trunk-and-no-build-scripts`. That fix is in [`src/land.rs`](src/land.rs) and [`src/rust_analyzer_client.rs`](src/rust_analyzer_client.rs). `sharp symbol-selection`, which `ci/select-packages.sh` runs, is unchanged.
 
-The rest of this README describes the build with the feature on.
+A consumer calls the function behind a verb, never the command line:
+
+| Verb                          | Function                                                               |
+| ----------------------------- | ---------------------------------------------------------------------- |
+| `read`, `tree`, `log`, `diff` | `readverbs::read`, `readverbs::tree`, `logverb::log`, `diffverb::diff` |
+| `write-changeset`             | `changeset::write_changeset`                                           |
+| `admit`                       | `admit::admit`                                                         |
+| `projection`                  | `projection_git::compute_with`, `ensure_with`                          |
+| `dilemma`, `resolve`          | `dilemma::dilemma`, `dilemma::resolve`                                 |
+| `land`, `land --fission`      | `land::land_report`, `land::fission_report`                            |
+| `undo`                        | `ops::undo`                                                            |
+
+Three rules are engineering choices of this feature, not owner decisions. A library function prints nothing: a landing that stops returns its report in `land::Stopped`. A function that can run the gate takes the runner, so the caller chooses the sandbox by name. The gate starts its own runtime, so an async server calls these functions from a blocking thread. [`tests/library_consumer.rs`](tests/library_consumer.rs) is a consumer that calls each one.
 
 ## What is built and what is specified only
 
@@ -249,7 +261,7 @@ cargo test -p sharp                      # every test, none ignored
 cargo test -p sharp --test scenarios     # the 12 Rust merge fixtures under tests/scenarios
 ```
 
-No test is ignored or skipped for a missing tool. A test that needs `cargo`, `rust-analyzer`, or `bun` with the bridge's `typescript` package checks for it first and fails by the tool's name. Install bun at the version [`ci/bun.version`](../../ci/bun.version) pins. Sharp has no database and no cargo features. [`tests/no_database.rs`](tests/no_database.rs) fails if `sqlx`, a `postgres` feature or a Superfield crate comes back.
+No test is ignored or skipped for a missing tool. A test that needs `cargo`, `rust-analyzer`, or `bun` with the bridge's `typescript` package checks for it first and fails by the tool's name. Install bun at the version [`ci/bun.version`](../../ci/bun.version) pins. Sharp has no database and no cargo feature. [`tests/no_database.rs`](tests/no_database.rs) fails if `sqlx`, a `postgres` feature or a Superfield crate comes back.
 
 ## What CI covers
 

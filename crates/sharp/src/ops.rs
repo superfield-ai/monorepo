@@ -316,14 +316,21 @@ pub fn command() -> Command {
 }
 
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
-    let episode = matches.get_one::<String>("episode");
+    undo(
+        repo,
+        matches.get_one::<String>("episode").map(String::as_str),
+    )
+}
+
+/// The library entry behind `undo`: reverse the last applied operation, or every one of `episode`.
+pub fn undo(repo: &Repo, episode: Option<&str>) -> Result<Value, SharpError> {
     let log = history(repo, None)?;
     let applied = applied(&log)
         .into_iter()
         .filter(|l| !is_episode_record(&l.op));
     let targets: Vec<&LoggedOperation> = match episode {
         Some(id) => applied
-            .filter(|l| l.op.verb != "undo" && l.op.episode.as_deref() == Some(id.as_str()))
+            .filter(|l| l.op.verb != "undo" && l.op.episode.as_deref() == Some(id))
             .collect(),
         None => applied.take(1).collect(),
     };

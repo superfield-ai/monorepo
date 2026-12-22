@@ -1,17 +1,12 @@
-//! What a hosted forge asks of Sharp.
+//! What a hosted forge asks of Sharp (`docs/git-backed-design.md` §2.4, §8 and §10).
 //!
-//! Hero Pass candidate (`docs/prototypes/forge-hero-pass/README.md`). No verb of the command line reaches this
-//! module, and no Sharp code calls it. It is in the default build, so a library consumer reaches it with no
-//! cargo feature. It uses [`crate::gitlib`] and the tree-sitter grammar only, and nothing the
-//! `non-selection-verbs` feature gates.
-//!
-//! Two kinds of code live here, and each block says which it is.
-//!
-//! - **Reads and computations**, implemented and untested: [`write_set`], [`changed_sources`],
-//!   [`path_fallbacks`], [`preview_candidate`] and [`equal_by_meaning`]. They open a repository, read objects
-//!   and answer. None of them writes an object to disk, moves a ref, starts a process or checks out a tree.
-//! - **Named refusals** ([`ForgeUnsupported`]) for everything that gates, lands, composes a real candidate,
-//!   keeps a resolution or runs a language server.
+//! The merge verbs a forge needs are library functions of their own modules: [`crate::readverbs::read`] and
+//! [`crate::readverbs::tree`], [`crate::logverb::log`], [`crate::diffverb::diff`], [`crate::admit::admit`],
+//! [`crate::projection_git::compute_with`], [`crate::dilemma::dilemma`] and [`crate::dilemma::resolve`],
+//! [`crate::land::land_report`] and [`crate::ops::undo`]. `tests/library_consumer.rs` calls each one. The gate
+//! starts its own runtime, so an async server calls them from a blocking thread. This module holds what a hosted
+//! forge asks for on top of them, and a named refusal ([`ForgeUnsupported`]) for each thing that is not built. No
+//! verb of the command line reaches it.
 //!
 //! Each block names its feature of `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are in that
 //! document only. They are not filed in the plan store. Sharp still links no Superfield crate: a consumer such
@@ -20,25 +15,16 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::error::SharpError;
 use crate::gitlib::{self, ChangeKind, ObjectId, Repo};
+use crate::projection_git::term_id;
 use crate::symbol_graph::SymbolSelection;
-
-/// The feature a consumer waits on before it can call a merge verb. The land-gate fix the strategy names
-/// (`sharp-land-gate-policy-from-trunk-and-no-build-scripts`) is in this source: `land.rs` reads the policy and
-/// the hooks from trunk, and `rust_analyzer_client.rs` turns build scripts off. What is left is the flag.
-pub const VERBS_FEATURE: &str = "sharp-forge-verbs-for-library-consumers";
 
 /// Why Sharp cannot serve a forge request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ForgeUnsupported {
-    #[error(
-        "sharp {verb} is behind the non-selection-verbs feature until {VERBS_FEATURE} lifts it"
-    )]
-    VerbBehindFeature { verb: String },
     #[error("sharp composes no queue candidate: it merges one branch over one target")]
     NoBatchCompose,
     #[error("sharp's operation log and undo assume sharp moved every ref, which a plain git push does not")]
@@ -80,40 +66,6 @@ impl From<SharpError> for ForgeError {
     }
 }
 
-// Plan: sharp-forge-verbs-for-library-consumers (forge plan §5 Sharp, §4.0)
-// Intent: a consumer asks whether a verb is compiled in before it plans work on it.
-// Approach: one table of the verbs the forge needs, answered from the build's own feature switch. The feature
-//           that removes the switch deletes this table.
-// Status: refuses by name for every verb but symbol-selection. The switch stays off by default, and this pass
-//         neither turns it on nor compiles with it.
-/// The verbs section 4.0 of the forge plan names.
-pub const FORGE_VERBS: [&str; 12] = [
-    "read",
-    "tree",
-    "log",
-    "diff",
-    "admit",
-    "projection",
-    "dilemma",
-    "resolve",
-    "land",
-    "undo",
-    "write-changeset",
-    "symbol-selection",
-];
-
-/// Whether `verb` is in this build. A verb outside [`FORGE_VERBS`] is refused as behind the feature too.
-pub fn verb_in_this_build(verb: &str) -> Result<(), ForgeUnsupported> {
-    if verb == "symbol-selection"
-        || (cfg!(feature = "non-selection-verbs") && FORGE_VERBS.contains(&verb))
-    {
-        return Ok(());
-    }
-    Err(ForgeUnsupported::VerbBehindFeature {
-        verb: verb.to_string(),
-    })
-}
-
 // ── Reads of a commit range ─────────────────────────────────────────────────
 
 /// The largest source file this module reads into memory or parses.
@@ -129,7 +81,7 @@ fn commit(repo: &Repo, oid: &str) -> Result<gitlib::Commit, ForgeError> {
     Ok(gitlib::read_commit(repo, id)?)
 }
 
-// Plan: sharp-forge-plain-push-merge (forge plan §5 Sharp; decision 9; §4.9 step 3)
+// Plan: sharp-forge-plain-push-merge (forge plan section 5 Sharp; decision 9; section 4.9 step 3)
 // Intent: agents push with plain Git and never install Sharp, so every merge verb must work on refs Sharp did
 //         not move. The write set of a pushed branch is the first such read.
 // Approach: `write_set` diffs the merge base against the head, so work trunk gained since is not counted, and
@@ -224,7 +176,7 @@ pub fn changed_sources(
 
 // ── Candidates ──────────────────────────────────────────────────────────────
 
-// Plan: sharp-forge-compose-candidate (forge plan §5 Sharp, §4.5)
+// Plan: sharp-forge-compose-candidate (forge plan section 5 Sharp, section 4.5)
 // Intent: the queue hands Sharp trunk and an ordered list of branches. It gets one candidate commit, and for
 //         each branch either "merged" or the terms Sharp could not settle.
 // Approach: fold `projection_git::compute_with` over the members in order, each on the tree the earlier members
@@ -289,7 +241,6 @@ pub struct CandidateReport {
 
 /// Compose a queue candidate. Always refused: Sharp has no batch.
 pub fn compose_candidate(_request: &CandidateRequest) -> Result<CandidateReport, ForgeUnsupported> {
-    verb_in_this_build("projection")?;
     Err(ForgeUnsupported::NoBatchCompose)
 }
 
@@ -385,18 +336,7 @@ fn branch_target(repo: &Repo, name: &str) -> Result<Option<ObjectId>, ForgeError
     Ok(gitlib::ref_target(repo, name)?)
 }
 
-/// `projection_git::term_id`, which is behind the feature. The two must stay the same formula, so the feature
-/// that lifts the flag deletes this copy.
-fn term_id(base: Option<ObjectId>, ours: Option<ObjectId>, theirs: Option<ObjectId>) -> String {
-    let mut h = Sha256::new();
-    for side in [base, ours, theirs] {
-        h.update(side.map_or_else(|| "-".to_string(), |id| id.to_hex()));
-        h.update(b"\n");
-    }
-    hex::encode(h.finalize())
-}
-
-// Plan: sharp-forge-server-resolutions (forge plan §5 Sharp, §4.5)
+// Plan: sharp-forge-server-resolutions (forge plan section 5 Sharp, section 4.5)
 // Intent: a conflict answered once stays answered for every later ticket that meets the same term.
 // Approach: the memo `projection_git::memo_get` and `memo_set` read moves behind this trait, so a server can
 //           keep one store per repository. The local notes stay the default implementation.
@@ -452,7 +392,7 @@ pub enum Equivalence {
     Different,
 }
 
-// Plan: sharp-forge-equal-by-meaning (forge plan §5 Sharp, §4.6 step 1; taxonomy A7)
+// Plan: sharp-forge-equal-by-meaning (forge plan section 5 Sharp, section 4.6 step 1; taxonomy A7)
 // Intent: CI memory asks whether two versions of one source file differ by meaning at all.
 // Approach: parse both with the Rust grammar, drop whitespace and plain comments, and compare what is left.
 //           Literals are compared whole. Inside a macro's input the glue between tokens is compared too, because
@@ -629,7 +569,7 @@ fn split_keeping_glue(gap: &str, glued: &mut bool) -> Vec<(String, bool)> {
     out
 }
 
-// Plan: sharp-forge-select-from-commit (forge plan §5 Sharp, §4.6 step 2)
+// Plan: sharp-forge-select-from-commit (forge plan section 5 Sharp, section 4.6 step 2)
 // Intent: the forge holds bare repositories, and asks which tests a commit range reaches.
 // Approach: Sharp materialises the head tree in a scratch directory it owns, runs `symbol_graph::select` there,
 //           and removes it. The caller names two commits and never a path. Running cargo and rust-analyzer over
@@ -681,22 +621,21 @@ pub fn select_from_commit(request: &SelectionFromCommit) -> Result<SymbolSelecti
 
 // ── The gate and its cost ───────────────────────────────────────────────────
 
-// Plan: sharp-forge-typescript-gate (forge plan §5 Sharp)
+// Plan: sharp-forge-typescript-gate (forge plan section 5 Sharp)
 // Intent: a consumer knows which languages the merge gate proves compilation for.
 // Approach: `land::detect_gate` already picks `tsc --noEmit` for a tree with a root `tsconfig.json` and no root
 //           `Cargo.toml`. Two gaps are left. A tree with both runs `cargo check` only. The TypeScript path of the
 //           semantic ladder (`semantic_merge_ts`) runs no compile gate of its own.
-// Status: refuses. Rust and TypeScript both answer "behind the feature", because `land` is. Any other language
-//         has no known gate here.
+// Status: Rust answers yes. TypeScript and every other language are a refusal.
 /// Whether the land gate can prove compilation for `language` in this build.
 pub fn require_compile_gate(language: SourceLanguage) -> Result<(), ForgeUnsupported> {
     match language {
-        SourceLanguage::Rust | SourceLanguage::TypeScript => verb_in_this_build("land"),
-        SourceLanguage::Other => Err(ForgeUnsupported::NoCompileGate),
+        SourceLanguage::Rust => Ok(()),
+        SourceLanguage::TypeScript | SourceLanguage::Other => Err(ForgeUnsupported::NoCompileGate),
     }
 }
 
-// Plan: sharp-forge-load-test (forge plan §5 Sharp)
+// Plan: sharp-forge-load-test (forge plan section 5 Sharp)
 // Intent: the forge is multi-repository, and Sharp's design claims no load test (`docs/scale-limits.md`).
 // Approach: a measured cost statement recorded in Sharp's own documents. It is a measurement, not code.
 // Status: refuses. No measurement exists. `preview_candidate` and `write_set` open the repository on every call

@@ -264,8 +264,6 @@ impl MergeEngine for SharpEngine {
         members: &[QueueEntry],
     ) -> Result<Candidate, ForgeError> {
         let request = self.request(repo, trunk, members)?;
-        sharp_forge::verb_in_this_build("projection")
-            .map_err(|e| refused("sharp-forge-verbs-for-library-consumers", e))?;
         sharp_forge::require_plain_push_merge()
             .map_err(|e| refused("sharp-forge-plain-push-merge", e))?;
         let report = sharp_forge::compose_candidate(&request)
