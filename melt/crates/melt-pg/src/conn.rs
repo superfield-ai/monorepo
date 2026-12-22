@@ -398,7 +398,8 @@ impl Connection {
     }
 
     /// True when the server ended this idle connection, for example after `pg_terminate_backend`. A holder of one
-    /// connection asks before it reuses it, as the pool does at checkout. Never ask in the middle of a query.
+    /// connection asks before it reuses it, as the pool does at checkout. Never ask in the middle of a query. The answer
+    /// comes from what has already arrived: the call never waits.
     pub fn idle_peer_closed(&self) -> bool {
         // An ErrorResponse waiting on an idle connection is the server saying goodbye.
         if self.inbox.first() == Some(&b'E') {
@@ -921,6 +922,14 @@ mod tests {
             Connection::connect(&options),
             Err(PgError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
         ));
+    }
+
+    #[test]
+    fn an_error_response_in_the_inbox_means_the_server_left() {
+        let (mut client, _server) = fake_connection();
+        assert!(!client.idle_peer_closed());
+        client.inbox.extend_from_slice(b"E");
+        assert!(client.idle_peer_closed(), "with the peer still open");
     }
 
     #[test]
