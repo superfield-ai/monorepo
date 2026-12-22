@@ -56,6 +56,18 @@ check() {
     section "$skill" '^## Merge' | sed "s|^|$skill:|"
   )
 
+  # A sentence that names a plain `git merge` must forbid it (ci-plan-documents-and-agent-instructions).
+  while IFS=$'\t' read -r n text; do
+    grep -Eq 'git merge([ `]|$)' <<<"$text" || continue
+    grep -Eq '(^|[^A-Za-z])(Never|never|Nobody|nobody|not|Not)([^A-Za-z]|$)' <<<"$text" && continue
+    fail "$n lands a change with git merge: ${text:0:120}"
+  done < <(
+    {
+      awk '{ print FILENAME ":" FNR "\t" $0 }' "$agents"
+      section "$skill" '^## Merge' | sed "s|^|$skill:|"
+    } | awk -F'\t' '{ n = split($2, part, /[.!?] +/); for (i = 1; i <= n; i++) print $1 "\t" part[i] }'
+  )
+
   # Rule 3: AGENTS.md names `scripts/integration-batch.sh land`; "Recording a merge" names `merge-feature --batch`,
   # `--no-push` and the decision of 12 December 2026.
   grep -q 'scripts/integration-batch.sh land' "$agents" ||
@@ -150,6 +162,9 @@ selftest() {
   # git merge --no-ff in AGENTS.md.
   echo '- Land it: `git merge --no-ff feature/<id>` from the main checkout.' >>"$agents"
   expect_fail "git merge --no-ff in AGENTS" "$agents" "AGENTS.md:[0-9]+ lands"
+  # Defeat run: a code change landed with a plain git merge in the main checkout.
+  echo '- Land a code change with `git merge` in the main checkout.' >>"$agents"
+  expect_fail "plain git merge in AGENTS" "$agents" "AGENTS.md:[0-9]+ lands a change with git merge"
   # AGENTS.md without the land command.
   sed -i 's#scripts/integration-batch.sh land#scripts/integration-batch.sh finish#g' "$agents"
   expect_fail "no land in AGENTS" "$agents" "does not name 'scripts/integration-batch.sh land'"

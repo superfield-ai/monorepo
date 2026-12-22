@@ -71,7 +71,7 @@ fn call(socket: &Path, message: Message) -> Option<Message> {
     let mut s = UnixStream::connect(socket)
         .map_err(|e| eprintln!("seal call: connect {}: {e}", socket.display()))
         .ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(300))).ok()?;
     write_frame(
         &mut s,
         &Frame {

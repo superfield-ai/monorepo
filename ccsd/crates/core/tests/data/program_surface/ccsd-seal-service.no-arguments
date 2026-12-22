@@ -1,0 +1,4 @@
+status 2
+stdout 0
+stderr 105
+ccsd-seal-service: usage: ccsd-seal-service --dir DIR --socket PATH [--allow-uid UID] [--socket-gid GID]

@@ -24,6 +24,7 @@ use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_cred::kms::{Kms, KmsError};
 use melt_pg::{PgError, Pool, Transaction};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -183,6 +184,12 @@ pub struct Registry {
 
 const ENC_KEY: &str = "$enc";
 
+/// The most ids one [`Registry::get_many`] takes. A caller splits a longer list.
+pub const MAX_READ_MANY: usize = 1000;
+
+/// What a many-read returns: one result for each id asked for, in order.
+type ManyRead = Vec<Result<Option<Entity>, DataError>>;
+
 /// Where a write's audit entry goes.
 #[derive(Clone, Copy)]
 enum WriteAudit {
@@ -190,6 +197,32 @@ enum WriteAudit {
     Direct,
     /// To `audit_outbox`, in the same transaction as the write. The forms on a caller's transaction.
     Staged,
+}
+
+/// The ids of a many-read in canonical form. Refused here, before any statement or audit entry.
+fn canonical_ids(ids: &[&str]) -> Result<Vec<String>, DataError> {
+    if ids.len() > MAX_READ_MANY {
+        return Err(DataError::BadInput("too many entity ids for one read"));
+    }
+    ids.iter()
+        .map(|id| {
+            uuid::Uuid::parse_str(id)
+                .map(|u| u.to_string())
+                .map_err(|_| DataError::BadInput("entity id must be a UUID"))
+        })
+        .collect()
+}
+
+/// A Postgres array literal of canonical UUIDs, which need no quoting.
+fn uuid_array<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+    format!("{{{}}}", ids.collect::<Vec<_>>().join(","))
+}
+
+/// A column that must not be null.
+fn column(row: &[Option<String>], i: usize) -> Result<&str, DataError> {
+    row.get(i)
+        .and_then(Option::as_deref)
+        .ok_or(DataError::Corrupt("null column"))
 }
 
 fn context(id: &str, prop: &str) -> String {
@@ -354,6 +387,11 @@ impl Registry {
             .rows
             .first()
             .ok_or_else(|| DataError::UnknownType(name.to_string()))?;
+        Self::type_info(row)
+    }
+
+    /// Build a type from its `schema`, `sensitive` and `kms_key_id` columns.
+    fn type_info(row: &[Option<String>]) -> Result<TypeInfo, DataError> {
         let schema_json: Value =
             serde_json::from_str(row[0].as_deref().ok_or(DataError::Corrupt("null schema"))?)
                 .map_err(|_| DataError::Corrupt("schema is not JSON"))?;
@@ -644,23 +682,144 @@ impl Registry {
         let Some(row) = r.rows.first() else {
             return Ok(None);
         };
-        let col = |i: usize| row[i].as_deref().ok_or(DataError::Corrupt("null column"));
-        let stored: Value = serde_json::from_str(col(2)?)
-            .map_err(|_| DataError::Corrupt("properties are not JSON"))?;
+        let stored = Self::stored_properties(row)?;
         let ty = Self::load_type_on(x, &entity_type)?;
-        let properties = match self.crypto(&ty, &entity_type)? {
-            Some((kms, key)) => Self::open_props(kms, key, &ty, col(0)?, stored)?,
+        self.open_entity(row, entity_type, &ty, stored).map(Some)
+    }
+
+    fn stored_properties(row: &[Option<String>]) -> Result<Value, DataError> {
+        serde_json::from_str(column(row, 2)?)
+            .map_err(|_| DataError::Corrupt("properties are not JSON"))
+    }
+
+    /// The entity in a fetched row of `id, type, properties, version, tenant_id`, its sensitive properties opened.
+    fn open_entity(
+        &self,
+        row: &[Option<String>],
+        entity_type: String,
+        ty: &TypeInfo,
+        stored: Value,
+    ) -> Result<Entity, DataError> {
+        let id = column(row, 0)?;
+        let properties = match self.crypto(ty, &entity_type)? {
+            Some((kms, key)) => Self::open_props(kms, key, ty, id, stored)?,
             None => stored,
         };
-        Ok(Some(Entity {
-            id: col(0)?.to_string(),
+        Ok(Entity {
+            id: id.to_string(),
             entity_type,
             properties,
-            version: col(3)?
+            version: column(row, 3)?
                 .parse()
                 .map_err(|_| DataError::Corrupt("bad version"))?,
             tenant_id: row[4].clone(),
-        }))
+        })
+    }
+
+    /// Read many entities, as [`Registry::get`] reads one: one result for each id, in the order asked. The app
+    /// database sees at most three statements. The audit entries, one for each id and each in its own transaction, go
+    /// to the audit database in one round trip and have all committed before any property is fetched.
+    ///
+    /// The outer error returns no property. An id that is not a UUID, or more than [`MAX_READ_MANY`] ids, is
+    /// [`DataError::BadInput`] with nothing read or audited. An inner error is the failure of that one entity.
+    pub fn get_many(&self, who: &Accessor, ids: &[&str]) -> Result<ManyRead, DataError> {
+        // Refused input and an empty list take no connection.
+        if canonical_ids(ids)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut c = self.pool.get(self.wait)?;
+        self.get_many_on(&mut *c, who, ids)
+    }
+
+    /// Like `get_many`, on the caller's open transaction, so it sees the caller's uncommitted rows. The audit entries
+    /// go straight to the audit database and stay even if the caller rolls back, as for [`Registry::get_in_tx`].
+    pub fn get_many_in_tx(
+        &self,
+        tx: &mut Transaction<'_>,
+        who: &Accessor,
+        ids: &[&str],
+    ) -> Result<ManyRead, DataError> {
+        self.get_many_on(tx, who, ids)
+    }
+
+    /// The one body of `get_many` and `get_many_in_tx`.
+    fn get_many_on<X: Exec + ?Sized>(
+        &self,
+        x: &mut X,
+        who: &Accessor,
+        ids: &[&str],
+    ) -> Result<ManyRead, DataError> {
+        let ids = canonical_ids(ids)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let asked: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        let found = x.run(
+            "select id::text, type from entities where id = any($1::uuid[])",
+            &[Some(&uuid_array(asked.into_iter()))],
+        )?;
+        let mut types_of = BTreeMap::new();
+        for row in &found.rows {
+            types_of.insert(column(row, 0)?, column(row, 1)?);
+        }
+
+        let entries: Vec<AuditEntry> = ids
+            .iter()
+            .map(|id| match types_of.get(id.as_str()) {
+                Some(entity_type) => entry(who, "read", entity_type, id, AuditResult::Allowed),
+                None => entry(who, "read", "unknown", id, AuditResult::Denied),
+            })
+            .collect();
+        self.audit
+            .record_many(&entries)
+            .map_err(DataError::AuditUnavailable)?;
+        if types_of.is_empty() {
+            return Ok(ids.iter().map(|_| Ok(None)).collect());
+        }
+
+        // Only the ids whose entries say `allowed`: one that appeared since the lookup was audited as denied.
+        let fetched = x.run(
+            "select id::text, type, properties::text, version::text, tenant_id::text from entities where id = any($1::uuid[])",
+            &[Some(&uuid_array(types_of.keys().copied()))],
+        )?;
+        let mut rows = BTreeMap::new();
+        for row in &fetched.rows {
+            rows.insert(column(row, 0)?, row);
+        }
+
+        let names: BTreeSet<&str> = types_of.values().copied().collect();
+        let definitions = x.run(
+            "select schema::text, to_jsonb(sensitive)::text, kms_key_id, type from entity_types where type in (select jsonb_array_elements_text($1::jsonb))",
+            &[Some(&json!(names).to_string())],
+        )?;
+        // Each schema is compiled once. One that does not load keeps its row, to give each position its own error.
+        let mut types = BTreeMap::new();
+        for row in &definitions.rows {
+            types.insert(column(row, 3)?, (row, Self::type_info(row)));
+        }
+
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let Some(row) = rows.get(id.as_str()) else {
+                    return Ok(None);
+                };
+                // The type the audit entry names.
+                let entity_type = types_of[id.as_str()];
+                let stored = Self::stored_properties(row)?;
+                let loaded;
+                let ty = match types.get(entity_type) {
+                    Some((_, Ok(ty))) => ty,
+                    Some((definition, Err(_))) => {
+                        loaded = Self::type_info(definition)?;
+                        &loaded
+                    }
+                    None => return Err(DataError::UnknownType(entity_type.to_string())),
+                };
+                self.open_entity(row, entity_type.to_string(), ty, stored)
+                    .map(Some)
+            })
+            .collect())
     }
 
     /// Re-encrypt every entity of `entity_type` whose sensitive properties use an older key version, and every stored
@@ -730,3 +889,6 @@ fn entry(
         on_behalf_of: who.on_behalf_of.clone(),
     }
 }
+
+#[cfg(test)]
+mod many_read_tests;

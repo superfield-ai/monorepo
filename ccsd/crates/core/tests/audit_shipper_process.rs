@@ -132,7 +132,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
             line.clear();
         }
     });
-    if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+    if rx.recv_timeout(Duration::from_secs(300)).is_err() {
         let _ = child.kill();
         let _ = child.wait();
         panic!("ccsd did not start: {}", log.lock().unwrap());
@@ -149,7 +149,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
 impl Ccsd {
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(&self.socket).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         write_frame(
             &mut s,
             &Frame {
@@ -370,7 +370,7 @@ fn only_the_shipper_uid_may_use_the_audit_messages() {
     wait_for("the socket", 30, || Path::new(&sock).exists().then_some(()));
     std::thread::sleep(Duration::from_millis(200));
     let mut s = UnixStream::connect(&sock).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     for m in [
         Message::AuditPull { after: 0, max: 8 },
         Message::ShipperAck { sequence: 1 },

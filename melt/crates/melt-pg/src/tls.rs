@@ -4,6 +4,7 @@
 //! There is no fallback to the system roots and no way to turn verification off. A server that does not offer TLS is an
 //! error, never a silent downgrade to plain text.
 
+use bytes::BytesMut;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -76,6 +77,42 @@ impl std::fmt::Debug for TlsConfig {
     }
 }
 
+/// Lets a test act on the thread that checks a socket, immediately before the `peek`. The hook gets the read timeout
+/// the socket has at that moment.
+#[cfg(test)]
+pub(crate) mod peek_hook {
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    type Hook = Box<dyn Fn(Option<Duration>)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Clears the hook when dropped.
+    pub(crate) struct Installed;
+
+    pub(crate) fn install(hook: impl Fn(Option<Duration>) + 'static) -> Installed {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        Installed
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            HOOK.with(|h| h.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn call(read_timeout: Option<Duration>) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(read_timeout);
+            }
+        });
+    }
+}
+
 /// The socket a `Connection` talks over, plain or wrapped in TLS.
 pub(crate) enum Stream {
     Plain(TcpStream),
@@ -98,20 +135,98 @@ impl Stream {
         self.tcp().set_read_timeout(d)
     }
 
+    pub(crate) fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.tcp().set_nonblocking(on)
+    }
+
+    /// True while TLS records wait to reach the socket.
+    pub(crate) fn wants_write(&self) -> bool {
+        match self {
+            Stream::Plain(_) => false,
+            Stream::Tls(s) => s.conn.wants_write(),
+        }
+    }
+
+    /// On a nonblocking socket, write what goes now. Returns how many bytes of `data` were taken, and whether anything
+    /// moved. TLS holds taken bytes in its own buffer until the socket accepts them.
+    pub(crate) fn try_write(&mut self, data: &[u8]) -> io::Result<(usize, bool)> {
+        match self {
+            Stream::Plain(s) => {
+                if data.is_empty() {
+                    return Ok((0, false));
+                }
+                match s.write(data) {
+                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => Ok((n, true)),
+                    Err(e) if not_now(&e) => Ok((0, false)),
+                    Err(e) => Err(e),
+                }
+            }
+            Stream::Tls(s) => {
+                let taken = s.conn.writer().write(data)?;
+                let mut moved = taken > 0;
+                while s.conn.wants_write() {
+                    match s.conn.write_tls(&mut s.sock) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(_) => moved = true,
+                        Err(e) if not_now(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok((taken, moved))
+            }
+        }
+    }
+
+    /// On a nonblocking socket, append what has arrived to `into`. Returns whether anything did. A closed peer is
+    /// `UnexpectedEof`.
+    pub(crate) fn try_read(&mut self, into: &mut BytesMut) -> io::Result<bool> {
+        let before = into.len();
+        let mut chunk = [0u8; 16 * 1024];
+        match self {
+            Stream::Plain(s) => match s.read(&mut chunk) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => into.extend_from_slice(&chunk[..n]),
+                Err(e) if not_now(&e) => {}
+                Err(e) => return Err(e),
+            },
+            Stream::Tls(s) => {
+                match s.conn.read_tls(&mut s.sock) {
+                    // The end of the stream. The reader below reports it once the plaintext is drained.
+                    Ok(0) => {}
+                    Ok(_) => {
+                        s.conn
+                            .process_new_packets()
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    }
+                    Err(e) if not_now(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                loop {
+                    match s.conn.reader().read(&mut chunk) {
+                        Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                        Ok(n) => into.extend_from_slice(&chunk[..n]),
+                        Err(e) if not_now(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Ok(into.len() > before)
+    }
+
     pub(crate) fn peer_closed(&self) -> bool {
         let socket = self.tcp();
-        let Ok(old_timeout) = socket.read_timeout() else {
-            return true;
-        };
-        if socket
-            .set_read_timeout(Some(Duration::from_millis(1)))
-            .is_err()
-        {
+        // Look at what has arrived, without waiting for more. The socket is in blocking mode, and is again on return.
+        // Its read timeout is not touched.
+        if socket.set_nonblocking(true).is_err() {
             return true;
         }
         let mut byte = [0u8; 1];
+        #[cfg(test)]
+        peek_hook::call(socket.read_timeout().ok().flatten());
         let result = socket.peek(&mut byte);
-        if socket.set_read_timeout(old_timeout).is_err() {
+        if socket.set_nonblocking(false).is_err() {
             return true;
         }
         match result {
@@ -121,14 +236,7 @@ impl Stream {
             // pg_terminate_backend: it sends FATAL first and closes afterwards, so the socket
             // can look open for a while. Notices and parameter status changes are harmless.
             Ok(_) => byte[0] == b'E',
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                false
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
             Err(_) => true,
         }
     }
@@ -144,6 +252,14 @@ impl Stream {
         let conn = ClientConnection::new(cfg.config.clone(), name).map_err(io::Error::other)?;
         Ok(Stream::Tls(Box::new(StreamOwned::new(conn, sock))))
     }
+}
+
+/// A nonblocking call that could do nothing yet.
+fn not_now(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 impl Read for Stream {
@@ -167,6 +283,64 @@ impl Write for Stream {
         match self {
             Stream::Plain(s) => s.flush(),
             Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+
+    /// A plain stream over a socket pair, built as `dial` in conn.rs builds the local socket, and the peer's end.
+    fn pair() -> (Stream, UnixStream) {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        (Stream::Plain(TcpStream::from(OwnedFd::from(ours))), peer)
+    }
+
+    #[test]
+    fn peer_closed_sets_no_timeout_and_returns_on_a_silent_socket() {
+        let (stream, _peer) = pair();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let record = seen.clone();
+        let _hook = peek_hook::install(move |t| record.borrow_mut().push(t));
+        // With no read timeout, a blocking peek could never return here.
+        stream.set_read_timeout(None).unwrap();
+        let closed = stream.peer_closed();
+        assert_eq!(
+            *seen.borrow(),
+            [None],
+            "a read timeout was set for the peek"
+        );
+        assert!(!closed);
+        assert_eq!(stream.read_timeout().unwrap(), None);
+
+        let five = Some(Duration::from_secs(5));
+        stream.set_read_timeout(five).unwrap();
+        assert!(!stream.peer_closed());
+        assert_eq!(*seen.borrow(), [None, five]);
+        assert_eq!(stream.read_timeout().unwrap(), five);
+    }
+
+    #[test]
+    fn peer_closed_keeps_its_answers() {
+        let (stream, peer) = pair();
+        drop(peer);
+        assert!(stream.peer_closed(), "end of file");
+
+        // A peer that closes with a byte unread gives ECONNRESET on Linux.
+        let (mut stream, peer) = pair();
+        stream.write_all(b"x").unwrap();
+        drop(peer);
+        assert!(stream.peer_closed(), "connection reset");
+
+        for (byte, closed) in [(b'E', true), (b'N', false), (b'S', false)] {
+            let (stream, mut peer) = pair();
+            peer.write_all(&[byte]).unwrap();
+            assert_eq!(stream.peer_closed(), closed, "waiting {}", byte as char);
         }
     }
 }
