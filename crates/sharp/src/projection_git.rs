@@ -838,7 +838,7 @@ fn honesty_terms(
         return Ok((Vec::new(), None));
     }
     // The branch alone must pass, or the breakage is its own.
-    let alone = crate::land::gate_with(repo, ours_tree, trunk, runner)?;
+    let alone = crate::land::gate_alone(repo, ours_tree, trunk, runner)?;
     if !alone.passed() {
         return Ok((Vec::new(), None));
     }

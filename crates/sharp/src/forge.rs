@@ -222,6 +222,7 @@ pub fn changed_sources(
 //           2026: Sharp is not a merge queue).
 //           `preview_candidate` is the same fold with Git's own three-way tree merge as the only merge step. It
 //           keeps its objects in memory and runs nothing.
+//           A member that would change trunk's detected gate is a question too (`land::gate_change`).
 // Status: implemented, compile only, untested. Landing the candidate is the queue's compare-and-swap, not here.
 /// One branch the queue wants in a candidate, in queue order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,7 +398,19 @@ fn fold(
         }
         let mut terms = merged.terms;
         let mut gated = stack.gated && merged.tree == stack.tip.tree;
-        if let (Some(runner), true, false) = (gate, terms.is_empty(), merged.tree == stack.tip.tree)
+        let change = match terms.is_empty() {
+            true => land::gate_change(repo, merged.tree, trunk.id)?,
+            false => None,
+        };
+        if let Some(change) = change {
+            // Trunk's gate stands, so the member that would change it is the question. Nothing ran.
+            let (path, theirs) = (&change.path, stack.tip.tree);
+            let mut t =
+                projection_git::path_term(repo, path, base_tree, head.tree, theirs, "gate")?;
+            t.detail = Some(change.to_string());
+            terms.push(t);
+        } else if let (Some(runner), true, false) =
+            (gate, terms.is_empty(), merged.tree == stack.tip.tree)
         {
             let report = run_gate(repo, merged.tree, trunk.id, runner)?;
             gated = report.passed() && report.command.is_some();

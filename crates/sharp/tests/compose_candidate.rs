@@ -340,3 +340,56 @@ fn a_repository_where_a_push_can_forge_an_answer_is_refused() {
     let e = forge::compose_candidate(&request(&p, &["one"]), &HostCheck).unwrap_err();
     assert!(matches!(e, ForgeError::Unsupported(_)), "{e}");
 }
+
+/// A branch cannot take trunk's gate away or swap it for another one (`docs/git-backed-design.md` §7).
+#[test]
+fn a_member_that_changes_the_detected_gate_is_the_question_and_cannot_land() {
+    use sharp::land;
+    let cargo = "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"l.rs\"\n";
+    let p = Pushed::new(&[("tsconfig.json", "{}\n"), ("l.rs", "")]);
+    forge::prepare_plain_push(&p.bare()).unwrap();
+    p.branch("swaps", "main", &[("Cargo.toml", cargo)]);
+    pushed::git(&p.work(), &["checkout", "-q", "-b", "drops", "main"]);
+    pushed::git(&p.work(), &["rm", "-q", "tsconfig.json"]);
+    pushed::git(&p.work(), &["commit", "-q", "-m", "drop the gate"]);
+    pushed::git(&p.work(), &["push", "-q", "origin", "drops"]);
+    let tip = |name: &str| p.tip(name).unwrap();
+    let member = |b: &str| forge::CandidateMember {
+        ticket: b.into(),
+        branch_ref: format!("refs/heads/{b}"),
+        head_oid: tip(&format!("refs/heads/{b}")),
+    };
+    let request = forge::CandidateRequest {
+        repo: p.bare(),
+        trunk_ref: pushed::MAIN.into(),
+        trunk_oid: tip(pushed::MAIN),
+        members: vec![member("swaps"), member("drops")],
+    };
+    let host = sharp::cargo_check::HostCheck;
+    let r = forge::compose_candidate(&request, &host).unwrap();
+    assert_eq!(r.candidate_oid, None);
+    for (i, path) in ["Cargo.toml", "tsconfig.json"].iter().enumerate() {
+        let forge::MemberOutcome::Question { terms } = &r.members[i].1 else {
+            panic!("{r:?}")
+        };
+        assert_eq!(
+            (terms[0].path.as_str(), terms[0].classification.as_str()),
+            (*path, "gate")
+        );
+        assert!(terms[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("changes its own gate"));
+    }
+    let before = tip(pushed::MAIN);
+    let options = land::Options {
+        no_push: true,
+        dry_run: false,
+    };
+    for branch in ["swaps", "drops"] {
+        let e = land::land_with(&p.repo(), branch, "main", &options, &host).unwrap_err();
+        assert!(e.to_string().contains("gate changed"), "{e}");
+    }
+    assert_eq!(tip(pushed::MAIN), before);
+}

@@ -286,11 +286,64 @@ pub fn detect_gate(
     Ok(None)
 }
 
+/// A merged tree that asks for another gate than trunk's tree does, or for none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateChange {
+    /// The root file that made the difference.
+    pub path: String,
+    pub trunk: Vec<String>,
+    pub candidate: Option<Vec<String>>,
+}
+
+impl std::fmt::Display for GateChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let candidate = match &self.candidate {
+            Some(c) => format!("`{}`", c.join(" ")),
+            None => "no gate".into(),
+        };
+        write!(
+            f,
+            "the branch changes its own gate through {}: trunk's tree asks for `{}`, and the merged tree asks for \
+             {candidate}. Name the gate in trunk's `.sharp/policy.toml` first",
+            self.path,
+            self.trunk.join(" ")
+        )
+    }
+}
+
+/// Whether merging `tree` over `trunk` changes the detected gate (§7: a branch cannot change its own gate).
+/// `None` when trunk detects no gate, and when trunk's policy names one, because that one holds for every tree.
+pub fn gate_change(
+    repo: &Repo,
+    tree: ObjectId,
+    trunk: ObjectId,
+) -> Result<Option<GateChange>, SharpError> {
+    let policy = load_trunk_policy(repo, trunk)?;
+    let trunk_tree = gitlib::read_commit(repo, trunk)?.tree;
+    let Some((on_trunk, marker)) = detect_gate(repo, trunk_tree, &policy)? else {
+        return Ok(None);
+    };
+    let (candidate, path) = match detect_gate(repo, tree, &policy)? {
+        Some((command, _)) if command == on_trunk => return Ok(None),
+        // A file that wins over trunk's, or trunk's file is gone and another one counts now.
+        Some((command, from)) => {
+            let gone = gitlib::tree_lookup(repo, tree, &marker)?.is_none();
+            (Some(command), if gone { marker } else { from })
+        }
+        None => (None, marker),
+    };
+    Ok(Some(GateChange {
+        path,
+        trunk: on_trunk,
+        candidate,
+    }))
+}
+
 /// What the gate did for one tree. Serialized into the landing record.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GateReport {
     pub tree: ObjectId,
-    /// `passed`, `failed`, `timed out`, `vetoed`, `skipped`, `none`.
+    /// `passed`, `failed`, `timed out`, `vetoed`, `skipped`, `none`, `gate changed`.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
@@ -344,8 +397,23 @@ pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, 
     gate_with(repo, tree, trunk, &SandboxedCheck::from_env())
 }
 
-/// [`gate`] through `runner`. [`HostCheck`] is the trusted-tree opt-out.
+/// [`gate`] through `runner`. [`HostCheck`] is the trusted-tree opt-out. A `tree` that changes trunk's gate
+/// ([`gate_change`]) does not pass, and nothing runs for it.
 pub fn gate_with(
+    repo: &Repo,
+    tree: ObjectId,
+    trunk: ObjectId,
+    runner: &dyn CheckRunner,
+) -> Result<GateReport, SharpError> {
+    if let Some(change) = gate_change(repo, tree, trunk)? {
+        return Ok(gate_changed(tree, trunk, &change));
+    }
+    gate_alone(repo, tree, trunk, runner)
+}
+
+/// The gate `tree` asks for, whatever trunk's tree asks for. Only for a tree that is not about to land: the honesty
+/// rule asks whether a branch passes alone, and the branch may be older than trunk's gate.
+pub(crate) fn gate_alone(
     repo: &Repo,
     tree: ObjectId,
     trunk: ObjectId,
@@ -533,9 +601,24 @@ fn gate_in(
 
 fn skipped(tree: ObjectId, trunk: ObjectId, why: &str) -> GateReport {
     GateReport {
-        tree,
-        status: "skipped".into(),
         skipped: Some(why.to_string()),
+        ..not_run(tree, trunk, "skipped")
+    }
+}
+
+fn gate_changed(tree: ObjectId, trunk: ObjectId, change: &GateChange) -> GateReport {
+    GateReport {
+        command: change.candidate.clone(),
+        stderr: Some(change.to_string()),
+        ..not_run(tree, trunk, "gate changed")
+    }
+}
+
+fn not_run(tree: ObjectId, trunk: ObjectId, status: &str) -> GateReport {
+    GateReport {
+        tree,
+        status: status.into(),
+        skipped: None,
         command: None,
         detected_from: None,
         exit: None,
@@ -556,6 +639,10 @@ fn gate_refusal(report: &GateReport) -> SharpError {
             hook: report.hook.clone().unwrap_or_default(),
             reason: report.hook_reason.clone().unwrap_or_default(),
         },
+        "gate changed" => SharpError::Refused(format!(
+            "gate changed: {}",
+            report.stderr.as_deref().unwrap_or("")
+        )),
         _ => SharpError::MergeRefused {
             diagnostics: format!(
                 "gate {} ({}): {}",
@@ -785,9 +872,12 @@ pub fn land_report(
             Some(g) if same_but_for_trunk(repo, g, p.tree, target_tip)? => Some(g.trunk),
             _ => None,
         };
+        // A skipped gate must still be trunk's gate, so this is asked before the skip.
+        let change = gate_change(repo, p.tree, target_tip)?;
         let report = match regate_decision(repo, gated_at, target_tip, &footprint)? {
-            Ok(why) => skipped(p.tree, gated_at.unwrap_or(target_tip), &why),
-            Err(overlap) => {
+            Ok(why) if change.is_none() => skipped(p.tree, gated_at.unwrap_or(target_tip), &why),
+            decision => {
+                let overlap = decision.err().unwrap_or_default();
                 let r = gate_with(repo, p.tree, target_tip, runner)?;
                 if !r.passed() {
                     let out = json!({
