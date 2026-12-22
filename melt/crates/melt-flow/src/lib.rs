@@ -10,7 +10,8 @@
 //!   worker holds no database credentials. `log_ops` (feature `api-server`) is the API server half.
 //! * [`reply_protection::ReplyProtection`]: how the API server half keeps step replies out of the clear at rest,
 //!   encrypted with melt-data's key service or kept in a product-side vault.
-//! * No run port. A flow with a `run` step is refused by step id before any step starts.
+//! * No run port by default. A flow with a `run` step is refused by step id before any step starts, unless the caller
+//!   supplies a job host ([`run_port`]).
 //!
 //! [`host::FlowHandler`] ties them together as a `melt_worker::Handler`.
 //!
@@ -45,5 +46,5 @@ pub mod log_ops;
 pub mod log_store;
 pub mod prompt_port;
 pub mod reply_protection;
-// Hero Pass scaffold of the forge plan (docs/prototypes/forge-hero-pass/README.md). The host does not install it.
+// Hero Pass code of the forge plan (docs/prototypes/forge-hero-pass/README.md). Installed only for a supplied job host.
 pub mod run_port;

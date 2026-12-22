@@ -85,7 +85,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | Feature                           | Standing | Seam                                                                         | What it does today                                                             |
 | --------------------------------- | -------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `melt-runtime-forge-jobs`         | Mixed | `melt/crates/melt-runtime/src/forge_jobs.rs`: `plan`, `complete_step_reads`. `forge_jobs/run.rs`: `ForgeJobs`, `ForgeVolumes`, `cache_restore`. `forge_jobs/reads.rs`: `StepReads`, `StepReadRecords` | Implemented, compile only, untested. `ForgeJobs` plans and submits an advisory job. Parity is refused. The live server must have proven the job's profile. No job has been submitted |
-| `melt-flow-command-step-run-port` | Refuses  | `melt/crates/melt-flow/src/run_port.rs`: `CommandJobs`, `JobRunPort`         | Declines. Not installed in any engine                                          |
+| `melt-flow-command-step-run-port` | Mixed | `melt/crates/melt-flow/src/run_port.rs`: `CommandJobs`, `JobRunPort`. `host.rs`: `FlowHandler::with_command_jobs` | Implemented, compile only, untested. The port starts and observes a job through a supplied `CommandJobs`. No caller supplies one, so every host still refuses a `run` step |
 | `melt-ui-read-only-page-surface`  | Mixed    | `melt/crates/melt-ui/src/read_only_page.rs`: `to_domain_spec`, `render_text` | The spec and the text form are implemented. No surface renderer draws the spec |
 
 ### Parts of the plan with no feature
