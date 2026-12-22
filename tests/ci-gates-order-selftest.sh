@@ -47,6 +47,13 @@ check_order() {
 check_order "$ROOT/scripts/ci-gates.sh" || fail "order"
 echo "ok: order"
 
+# The CI plan check and its self-test run in the "ci gate order" step.
+gate_step=$(sed -n '/^if step "ci gate order" check; then$/,/^fi$/p' "$ROOT/scripts/ci-gates.sh")
+for line in 'check bash scripts/check-ci-strategy.sh' 'check bash scripts/check-ci-strategy.sh --selftest'; do
+  grep -qxF "  $line" <<<"$gate_step" || fail "the ci gate order step does not run: $line"
+done
+echo "ok: ci-strategy"
+
 # The step functions, run alone: two steps, then a failure.
 sed -n '/^script_start=/,/^trap finish EXIT/p' "$ROOT/scripts/ci-gates.sh" | sed '$d' >"$TMP/steps.sh"
 [ -s "$TMP/steps.sh" ] || fail "could not extract the step functions"

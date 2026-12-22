@@ -47,7 +47,7 @@ use melt_worker::transport::{QuicControllerClient, WorkerRow, WorkerScope};
 use melt_worker::ApiError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The line `melt deploy scheduler` prints once every scaled service is wired and its loops start. A caller that
@@ -870,17 +870,21 @@ pub struct Unretired {
 }
 
 /// Drain, stop and release every replica the authority holds, for the stop request of `melt deploy stop`
-/// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` the error names each replica still held
-/// and what the last pass observed. It returns at once, naming the reason, when `refused` says the job token can end
+/// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` past `asked`, when this process saw the
+/// stop request, the error names each replica still held and what the last pass observed. At least one pass runs,
+/// even when the bound has passed before the call. It returns at once, naming the reason, when `refused` says the job token can end
 /// nothing more. Each replica left carries the last observation that named it, such as the provider's answer to its
 /// stop, or else what the last pass observed.
 pub fn retire(
     w: &mut Wired,
     bound: Duration,
+    asked: std::time::Instant,
     mut refused: impl FnMut() -> Option<String>,
     mut observe: impl FnMut(&TickReport, &[OrphanFinding]),
 ) -> Result<(), Unretired> {
-    let until = std::time::Instant::now() + bound;
+    // Counted from the request, as the wait of `melt deploy stop` is: a pass the loop was in used up part of it.
+    let until = asked + bound;
+    let mut passed = false;
     let mut why: Vec<String> = Vec::new();
     // The last observation that named each replica.
     let mut about: BTreeMap<String, String> = BTreeMap::new();
@@ -890,7 +894,7 @@ pub fn retire(
             return Ok(());
         }
         let over = refused();
-        if over.is_some() || std::time::Instant::now() >= until {
+        if over.is_some() || (passed && std::time::Instant::now() >= until) {
             let ran_out = format!(
                 "it was still held when the scheduler's stop bound of {} s ran out, and no pass named a reason",
                 bound.as_secs()
@@ -949,14 +953,16 @@ pub fn retire(
             }
         }
         observe(&report, &findings);
+        passed = true;
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 /// Wire every scaled service, then run one loop per service until `stop`. A job token the provider refuses ends the
 /// call before a service is set up. Every service is wired before any loop
-/// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_replicas` set when a
-/// loop stops, its replicas are drained, stopped and released before the call returns ([`retire`]), and a replica
+/// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_asked` set when a
+/// loop stops, to the time the stop request was seen, its replicas are drained, stopped and released before the call
+/// returns ([`retire`]), and a replica
 /// that could not be is the error. Without it they are left as they are, for a successor to adopt. Once the loops
 /// ran, each replica left by a failed retire or a refused job token is recorded in [`SCHEDULER_LEFT`] beside the
 /// services' state directories, with its reason, and a run that left none removes the record.
@@ -964,7 +970,7 @@ pub fn run_scaled(
     configs: Vec<WireConfig>,
     deps: &dyn ScaleDeps,
     stop: &AtomicBool,
-    retire_replicas: &AtomicBool,
+    retire_asked: &OnceLock<std::time::Instant>,
     observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
 ) -> Result<Vec<String>, String> {
     let mut wired = Vec::new();
@@ -1061,7 +1067,7 @@ pub fn run_scaled(
                         "{service}: scheduler loop stopped after {ticks} reconcile passes"
                     ));
                 let over = || refused.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                if !retire_replicas.load(Ordering::SeqCst) {
+                let Some(&asked) = retire_asked.get() else {
                     // A refused token ended the loop: what it still holds is left, for that reason.
                     if let (Some(why), Ok(held)) = (over(), w.scheduler.held_replicas()) {
                         unended.lock().unwrap_or_else(|p| p.into_inner()).extend(
@@ -1071,8 +1077,8 @@ pub fn run_scaled(
                         );
                     }
                     return;
-                }
-                match retire(w, bound, over, see) {
+                };
+                match retire(w, bound, asked, over, see) {
                     Ok(()) => lines
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1295,7 +1301,7 @@ pub fn scheduler_with(
     let stop_file = crate::native_deploy::stop_request(spec);
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
-    let retire_replicas = AtomicBool::new(false);
+    let retire_asked = OnceLock::new();
     // DEFEAT HOOK (tests only): the scheduler stops on request and leaves its replicas, as it once did.
     #[cfg(test)]
     let end = !tests::TEST_KEEP_REPLICAS.with(|d| d.get());
@@ -1307,7 +1313,9 @@ pub fn scheduler_with(
             .is_ok_and(|t| t >= run.started);
         if asked {
             // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
-            retire_replicas.store(end, Ordering::SeqCst);
+            if end {
+                retire_asked.get_or_init(std::time::Instant::now);
+            }
             stop.store(true, Ordering::SeqCst);
         }
     };
@@ -1324,7 +1332,7 @@ pub fn scheduler_with(
             .map_err(|rs| rs.join("\n"))
             .and_then(|mut configs| {
                 configs.iter_mut().for_each(&tune);
-                run_scaled(configs, deps, &stop, &retire_replicas, observe)
+                run_scaled(configs, deps, &stop, &retire_asked, observe)
             });
         done.store(true, Ordering::SeqCst);
         out
@@ -2964,6 +2972,86 @@ pub(crate) mod tests {
             dbl.running().is_empty(),
             "the exact incarnation was stopped"
         );
+    }
+
+    // ---- the scheduler's stop bound (feature melt-deploy-stop-keeps-dependencies-while-the-scheduler-runs) --
+
+    #[test]
+    fn a_pass_in_progress_at_the_stop_request_uses_up_part_of_the_retire_bound() {
+        // Many retiring passes long, so a bound counted from the end of the pass shows as more than one.
+        const BOUND: Duration = Duration::from_secs(8);
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        // The replica stays held, so only the bound ends the retire.
+        deps.refuse_stop = true;
+        deps.stop_bound = Some(BOUND);
+        let dir = tmp("melt-sched-bound-from-request");
+        let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 1}\n");
+        let mut configs = crate::native_deploy::wire_configs(&spec)
+            .map_err(|r| r.join("\n"))
+            .unwrap();
+        configs.iter_mut().for_each(fast);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = OnceLock::new();
+        let (in_pass, pass_began) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let finished = Mutex::new(finished);
+        // Passes observed after the one in progress: the loop has seen the request, so each is a retiring pass.
+        let held_one = AtomicBool::new(false);
+        let retiring = AtomicUsize::new(0);
+        let observe = |_: &str, t: &TickReport, _: &[OrphanFinding]| {
+            deps.clock.pass();
+            if held_one.load(Ordering::SeqCst) {
+                retiring.fetch_add(1, Ordering::SeqCst);
+            } else if !t.started.is_empty() {
+                held_one.store(true, Ordering::SeqCst);
+                in_pass.send(()).unwrap();
+                finished.lock().unwrap().recv().unwrap();
+            }
+        };
+        let deadline = Deadline::arm(&stop);
+        let out = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                crate::scheduler_wiring::run_scaled(configs, &deps, &stop, &asked, &observe)
+            });
+            pass_began.recv_timeout(RUN_DEADLINE).unwrap();
+            asked.set(std::time::Instant::now()).unwrap();
+            stop.store(true, Ordering::SeqCst);
+            // The pass outlasts the bound. A longer sleep changes nothing.
+            std::thread::sleep(BOUND + Duration::from_secs(1));
+            finish.send(()).unwrap();
+            run.join().unwrap()
+        });
+        deadline.check("the retire to give up");
+        let why = out.expect_err("the replica the provider keeps is named");
+        assert!(why.contains("replica/shop/render/1 is still held"), "{why}");
+        assert_eq!(retiring.load(Ordering::SeqCst), 1, "{why}");
+    }
+
+    #[test]
+    fn a_retire_whose_bound_has_passed_still_runs_one_retiring_pass() {
+        let mut s = OneIdleReplica::new();
+        let clock = Arc::clone(&s.clock);
+        clock.advance();
+        let mut passes = 0;
+        let out = retire(
+            &mut s.wired,
+            Duration::ZERO,
+            std::time::Instant::now(),
+            || None,
+            |_, _| {
+                passes += 1;
+                clock.advance();
+            },
+        );
+        assert!(out.is_ok(), "{:?}", out.map_err(|e| e.lines));
+        assert_eq!(passes, 1);
+        assert_eq!(s.held(), 0);
+        assert!(s.dbl.running().is_empty(), "{:?}", s.dbl.running());
     }
 
     // ---- a stop the provider cannot finish (feature melt-replica-stop-retry-uses-fresh-request) ------------

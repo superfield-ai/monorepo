@@ -66,7 +66,7 @@ impl ProxyWorkload {
     }
 
     /// The proxy's argv after the program name: exactly the flags
-    /// `bin/ccsd-proxy.rs` takes. Nothing here is a credential.
+    /// `programs/ccsd_proxy.rs` takes. Nothing here is a credential.
     pub fn proxy_args(
         &self,
         core_socket: &Path,

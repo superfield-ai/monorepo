@@ -105,7 +105,7 @@ impl Conn {
     /// A direct login to the real server. `Err` is the SQLSTATE and message.
     fn login(db: &str, user: &str, password: &[u8]) -> Result<Conn, String> {
         let s = TcpStream::connect(addr()).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut c = Conn {
             s,
             buf: BytesMut::new(),

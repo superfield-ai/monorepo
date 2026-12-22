@@ -1,0 +1,5 @@
+status 2
+stdout 0
+stderr 610
+ccsd-pg-broker: --upstream is required
+usage: ccsd-pg-broker --core-socket PATH --broker-uid UID --session-id HEX32 --incarnation-id HEX32 --socket-dir DIR --socket-number N --upstream HOST:PORT --path VAULT_PATH --database NAME --role NAME [--scope SCOPE ...] [--handshake-timeout-ms MS] [--core-timeout-ms MS] [--upstream-tls-ca PEM_FILE --upstream-tls-name NAME [--channel-binding prefer|require]] [--rotation-admin-path VAULT_PATH --rotation-admin-role NAME --rotation-admin-owner-uid UID --rotation-group NAME --rotation-blue NAME --rotation-green NAME [--rotation-poll-ms MS] [--rotation-timeout-ms MS]]
