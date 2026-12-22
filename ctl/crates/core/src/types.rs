@@ -364,13 +364,30 @@ pub struct QueueEntry {
     pub expected_trunk_parent: Option<String>,
 }
 
-/// A ticket out of the line until its agent answers one conflict (`ctl-serial-queue-for-hosted-plan`).
+/// A run of a candidate that flowd says failed. `ParkedTicket` keeps the one that took its ticket out of the line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedRun {
+    /// The commit that failed.
+    pub candidate_oid: String,
+    /// The trunk it was composed on.
+    pub trunk_oid: String,
+    /// flowd's own id of the run or the attempt.
+    pub run_id: String,
+    /// What failed, for a reader.
+    pub detail: String,
+}
+
+/// A ticket out of the line until its agent answers one conflict (`ctl-serial-queue-for-hosted-plan`), or until it does
+/// something about a failed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParkedTicket {
     pub ticket: String,
-    /// The composer's name for the conflict.
+    /// The composer's name for the conflict. Empty when a failed run parked the ticket, and `path` is too.
     pub term: String,
     pub path: String,
+    /// The run that parked it. There is no question then, and no answer brings the ticket back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_run: Option<FailedRun>,
     pub branch: String,
     pub branch_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

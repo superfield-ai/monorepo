@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use forge_ci::hosted_plan_adapter::PlanService;
+use forge_core::attempt_proof::{self, AttemptPin, AttemptSaid};
+use forge_core::batches::BatchRecord;
 use forge_core::config::{Config, Overrides};
 use forge_core::exit::EXIT_CAPABILITY;
 use forge_core::hosted_plan::{
@@ -19,6 +21,7 @@ use forge_core::hosted_plan::{
 use forge_core::plan::schema::QUEUE_POLICY_FORMAT_VERSION;
 use forge_core::plan::{find_noted_commit, CommitNote, SaveOutcome};
 use forge_core::{claim_state, ClaimState, Database, FeatureKind, FeatureStatus};
+use forge_flowd_protocol::{OperationId, TrustedExecutor};
 use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
 use forgectl::{now_secs, Commands};
 
@@ -149,6 +152,44 @@ impl StoreService {
         Database::load_with_config(&self.store, config).map_err(HostedPlanError::Failed)
     }
 
+    /// The flowd attempt a call points at. `None` when it names none, or when this program admits by the run ledger alone.
+    fn attempt_of(&self, call: &HostedPlanCall) -> Result<Option<Attempt<'_>>, HostedPlanError> {
+        let (HostedPlanCall::AdmitCandidate {
+            candidate_oid,
+            execution_id: Some(id),
+            ..
+        }
+        | HostedPlanCall::ConfirmLanding {
+            candidate_oid,
+            execution_id: Some(id),
+            ..
+        }
+        | HostedPlanCall::ParkFailedRun {
+            candidate_oid,
+            execution_id: Some(id),
+            ..
+        }) = call
+        else {
+            return Ok(None);
+        };
+        let Some((flowd, keys)) = self
+            .flowd
+            .as_ref()
+            .and_then(|f| Some((f, f.landing_keys()?)))
+        else {
+            return Ok(None);
+        };
+        let execution_id = id
+            .parse::<OperationId>()
+            .map_err(|e| HostedPlanError::Invalid(format!("execution_id: {e}")))?;
+        Ok(Some(Attempt {
+            project: &self.project,
+            keys,
+            execution_id,
+            said: flowd.attempt(&self.project, candidate_oid, execution_id)?,
+        }))
+    }
+
     fn read(&self, call: &HostedPlanCall) -> Answer {
         let mut db = self.load()?;
         if let HostedPlanCall::ReadTicket { ticket } = call {
@@ -160,11 +201,13 @@ impl StoreService {
     fn write(&self, request: &HostedPlanRequest) -> Answer {
         let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let digest = digest_of(request)?;
-        // These two answer from the state of the line, so a repeat needs no record. The same ticket can meet the same
+        // These answer from the state of the line, so a repeat needs no record. The same ticket can meet the same
         // conflict again after its answer, and a record would answer "parked" for a ticket that is in the line.
         let by_state = matches!(
             request.call,
-            HostedPlanCall::QueuePark { .. } | HostedPlanCall::ComposeCandidate { .. }
+            HostedPlanCall::QueuePark { .. }
+                | HostedPlanCall::ParkFailedRun { .. }
+                | HostedPlanCall::ComposeCandidate { .. }
         );
         let earlier = if by_state {
             None
@@ -191,10 +234,21 @@ impl StoreService {
         }
         // An admission moves trunk before its save. A save that is refused after that must not answer "nothing
         // changed", so the call goes on from what is there: it finds its candidate on trunk and records it.
-        let landing = matches!(request.call, HostedPlanCall::AdmitCandidate { .. });
+        let landing = matches!(
+            request.call,
+            HostedPlanCall::AdmitCandidate { .. } | HostedPlanCall::ConfirmLanding { .. }
+        );
+        // Read once, before the store is: flowd's answer does not depend on the plan.
+        let attempt = self.attempt_of(&request.call)?;
         for _ in 0..SHARE_ATTEMPTS {
             let mut db = self.load()?;
-            let done = apply(&mut db, &self.store, self.composer.as_ref(), &request.call)?;
+            let done = apply(
+                &mut db,
+                &self.store,
+                self.composer.as_ref(),
+                attempt.as_ref(),
+                &request.call,
+            )?;
             let result = serde_json::to_string(&done.reply)
                 .map_err(|e| HostedPlanError::Failed(e.to_string()))?;
             let mut trailers = vec![
@@ -262,6 +316,42 @@ fn digest_of(request: &HostedPlanRequest) -> Result<String, HostedPlanError> {
     ]))
 }
 
+/// One flowd attempt, as flowd told this program about it.
+struct Attempt<'a> {
+    project: &'a str,
+    keys: &'a [TrustedExecutor],
+    execution_id: OperationId,
+    said: AttemptSaid,
+}
+
+impl Attempt<'_> {
+    fn pin<'a>(&'a self, record: &'a BatchRecord) -> AttemptPin<'a> {
+        AttemptPin {
+            project: self.project,
+            source_oid: &record.tip_commit,
+            base_oid: &record.expected_trunk,
+            execution_id: self.execution_id,
+        }
+    }
+}
+
+/// Record that flowd passed the candidate in `record`, or refuse. The attempt decides when there is one, and else flowd's
+/// run ledger. `fresh_at` holds an attempt to the landing window.
+fn take_pass(
+    db: &mut Database,
+    record: &BatchRecord,
+    attempt: Option<&Attempt<'_>>,
+    fresh_at: Option<u64>,
+    now: u64,
+) -> Result<(), HostedPlanError> {
+    let Some(attempt) = attempt else {
+        return queue::adopt_tip_verdict(db, &record.name, now);
+    };
+    let proof = attempt_proof::prove(&attempt.pin(record), &attempt.said, attempt.keys, fresh_at)
+        .map_err(|why| HostedPlanError::refused("candidate_not_green", why))?;
+    queue::adopt_attempt(db, &record.name, &proof, now)
+}
+
 /// What one write did in memory.
 struct Done {
     reply: HostedPlanReply,
@@ -273,6 +363,7 @@ fn apply(
     db: &mut Database,
     store: &Path,
     composer: &dyn CandidateComposer,
+    attempt: Option<&Attempt<'_>>,
     call: &HostedPlanCall,
 ) -> Result<Done, HostedPlanError> {
     match call {
@@ -387,7 +478,7 @@ fn apply(
         read if read.is_read() => Err(HostedPlanError::Invalid("the call is a read".into())),
         _ => {
             hosted_plan::require_shared_records(db)?;
-            queue_call(db, composer, call)
+            queue_call(db, composer, attempt, call)
         }
     }
 }
@@ -764,6 +855,7 @@ const THE_QUEUE: &str = "queue";
 fn queue_call(
     db: &mut Database,
     composer: &dyn CandidateComposer,
+    attempt: Option<&Attempt<'_>>,
     call: &HostedPlanCall,
 ) -> Result<Done, HostedPlanError> {
     let now = now_secs();
@@ -827,13 +919,35 @@ fn queue_call(
             ticket,
             candidate_oid,
             member,
+            ..
         } => {
-            let tickets = admit(db, ticket, candidate_oid, member, now)?;
+            let tickets = admit(db, ticket, candidate_oid, attempt, member, now)?;
             let reply = HostedPlanReply::Landed {
                 trunk_oid: candidate_oid.clone(),
                 tickets,
             };
             Ok(done("admit-candidate", ticket, member, reply))
+        }
+        HostedPlanCall::ConfirmLanding {
+            ticket,
+            candidate_oid,
+            member,
+            ..
+        } => {
+            let tickets = confirm_landing(db, ticket, candidate_oid, attempt, now)?;
+            let reply = HostedPlanReply::Landed {
+                trunk_oid: candidate_oid.clone(),
+                tickets,
+            };
+            Ok(done("confirm-landing", ticket, member, reply))
+        }
+        HostedPlanCall::ParkFailedRun {
+            ticket,
+            candidate_oid,
+            ..
+        } => {
+            park_failed_run(db, ticket, candidate_oid, attempt, &dir, now)?;
+            Ok(done("park-failed-run", ticket, THE_QUEUE, nothing))
         }
         other => Err(HostedPlanError::Invalid(format!(
             "{other:?} is not a queue call"
@@ -841,14 +955,88 @@ fn queue_call(
     }
 }
 
+/// The record of `ticket`'s candidate, which has to be `candidate`.
+fn candidate_at(
+    db: &Database,
+    ticket: &str,
+    candidate: &str,
+) -> Result<BatchRecord, HostedPlanError> {
+    let Some(record) = db.batch(&queue::candidate_name(ticket)).cloned() else {
+        return Err(HostedPlanError::refused(
+            "no_candidate",
+            format!("{ticket} has no candidate; compose one"),
+        ));
+    };
+    if record.tip_commit != candidate {
+        return Err(HostedPlanError::refused(
+            "candidate_replaced",
+            format!("the candidate of {ticket} is {} now", record.tip_commit),
+        ));
+    }
+    Ok(record)
+}
+
+// Plan: platform-forge-serial-queue (forge plan §4.9 step 8); found by reading: a landing moves two trunks, one after the
+//       other
+// Intent: the hosted service can finish a landing that was cut off after this trunk moved, also when the receipt is older
+//         than the landing window by then.
+// Approach: this trunk has to hold the candidate, and the record or flowd itself has to show the pass it landed on. A
+//           plan writer alone can fake neither: the record of a pass is not enough without the commit on trunk.
+// Status: implemented, compile only, untested. It moves no ref.
+/// Say that this plan landed `candidate` before. Returns the tickets that landed.
+fn confirm_landing(
+    db: &mut Database,
+    ticket: &str,
+    candidate: &str,
+    attempt: Option<&Attempt<'_>>,
+    now: u64,
+) -> Result<Vec<String>, HostedPlanError> {
+    let record = candidate_at(db, ticket, candidate)?;
+    let trunk = db.effective_default_branch().to_string();
+    if !forge_git::git_is_ancestor(candidate, &trunk) {
+        return Err(HostedPlanError::refused(
+            "landing_not_begun",
+            format!("{trunk} does not hold {candidate}, so no landing of it was cut off here"),
+        ));
+    }
+    if !record.is_green_under(true) {
+        take_pass(db, &record, attempt, None, now)?;
+    }
+    forge_workflow::batch::reconcile_batches(db);
+    Ok(record.member_ids())
+}
+
+/// Take `ticket` out of the line because flowd says that the run of its candidate failed.
+fn park_failed_run(
+    db: &mut Database,
+    ticket: &str,
+    candidate: &str,
+    attempt: Option<&Attempt<'_>>,
+    dir: &Path,
+    now: u64,
+) -> Result<(), HostedPlanError> {
+    let record = candidate_at(db, ticket, candidate)?;
+    let run = match attempt {
+        None => queue::adopt_ledger_red(db, &record.name, now)?,
+        Some(attempt) => {
+            let red = attempt_proof::prove_red(&attempt.pin(&record), &attempt.said)
+                .map_err(|why| HostedPlanError::refused("candidate_not_red", why))?;
+            queue::adopt_attempt_red(db, &record.name, &red, now)?
+        }
+    };
+    queue::park_failed(db, ticket, &run, dir, now)
+}
+
 /// Land the candidate of `ticket`, which has to be `candidate`. Returns the tickets that landed.
 ///
-/// flowd passed it or it does not land: the verdict comes from flowd's ledger, flowd's policy is asked for
-/// `merge-feature`, and trunk moves by compare-and-swap. This is `merge-feature <name> --batch --no-push`.
+/// flowd passed it or it does not land: the verdict comes from flowd's ledger or from a protected attempt this program
+/// read from flowd, flowd's policy is asked for `merge-feature`, and trunk moves by compare-and-swap. This is
+/// `merge-feature <name> --batch --no-push`.
 fn admit(
     db: &mut Database,
     ticket: &str,
     candidate: &str,
+    attempt: Option<&Attempt<'_>>,
     member: &str,
     now: u64,
 ) -> Result<Vec<String>, HostedPlanError> {
@@ -856,19 +1044,8 @@ fn admit(
     use forge_workflow::batch;
     let name = queue::candidate_name(ticket);
     let refused = HostedPlanError::refused;
-    let Some(record) = db.batch(&name).cloned() else {
-        return Err(refused(
-            "no_candidate",
-            format!("{ticket} has no candidate; compose one"),
-        ));
-    };
+    let record = candidate_at(db, ticket, candidate)?;
     let tickets = record.member_ids();
-    if record.tip_commit != candidate {
-        return Err(refused(
-            "candidate_replaced",
-            format!("the candidate of {ticket} is {} now", record.tip_commit),
-        ));
-    }
     if record.state == BatchState::Landed {
         return Ok(tickets);
     }
@@ -884,7 +1061,7 @@ fn admit(
             format!("a ticket of this candidate left the line or moved; compose {ticket} again"),
         ));
     }
-    queue::adopt_tip_verdict(db, &name, now)?;
+    take_pass(db, &record, attempt, Some(now), now)?;
     let refusals = batch::batch_refusals(db, &name);
     if !refusals.is_empty() {
         let detail = refusals.join("; ");
