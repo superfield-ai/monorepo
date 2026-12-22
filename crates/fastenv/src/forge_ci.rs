@@ -7,18 +7,21 @@
 //! calls it (`melt_runtime::forge_jobs`). Each block names its feature of
 //! `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are not filed in the plan store.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::backend::VolumeMount;
+use crate::backend::{Capabilities, DiskBound, VolumeMount};
 
 pub mod parity;
 pub mod reflink;
+pub mod source_tree;
 pub mod step_reads;
 
 pub use parity::{gaps_for, CiGap, CiJobNeeds, GapStanding, KnownGap, KNOWN_GAPS};
 pub use reflink::Reflink;
-pub use step_reads::{ReadGap, StepEnd, StepReadRecorder};
+pub use step_reads::{ReadGap, StepEnd, StepInputs, StepReadRecorder};
 
 /// Why FastEnv cannot serve a forge CI request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -33,6 +36,8 @@ pub enum ForgeCiUnsupported {
     MountShape(&'static str),
     #[error("the files the step reads are not recorded: {0}")]
     StepReadsNotStarted(String),
+    #[error("the record of the files the step reads is partial: {0:?}")]
+    StepReadsPartial(Vec<ReadGap>),
     #[error("fastenv keeps no record of the files a step reads")]
     StepReadsNotRecorded,
     #[error("{organizations} organizations on one host need the org VM tier, which no real guest has booted")]
@@ -144,10 +149,11 @@ pub fn require_reflink(answer: &Reflink) -> Result<(), ForgeCiUnsupported> {
 // Plan: fastenv-step-read-record (forge plan §5 FastEnv, §4.6 "Checks that are not Rust tests")
 // Intent: a check that is not a Rust test can be remembered only when every file it read is known.
 // Approach: `StepReadRecorder` watches the source volume's data directory with inotify from the caller's process. The
-//           launcher, the server and the wire format are unchanged. Every record names what it did not see.
-// Status: implemented, compile only, untested. Every record is incomplete today: inotify sees no `stat`, no failed
-//         lookup and no file outside the source folder. So every check runs again. FastEnv keeps no record: the
-//         caller holds what `finish` gives it, and `step_reads` refuses.
+//           launcher, the server and the wire format are unchanged. What inotify cannot see is pinned by digest: the
+//           tree's names and metadata, and what the caller states about the image and the other mounts.
+// Status: implemented, compile only, untested. A record is complete only for a step with a pinned image, no network,
+//         no compile store in use and a person's word that it needs no clock. Every other record names its gaps, and
+//         the check runs again. A caller starts a record. No server does. FastEnv keeps none, and `step_reads` refuses.
 /// The files one step read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReadSet {
@@ -158,6 +164,47 @@ pub struct StepReadSet {
     pub complete: bool,
     /// What was not observed. Required on the wire, so a record that names no gap states that.
     pub gaps: Vec<ReadGap>,
+    /// The digest of the source folder's names and metadata ([`source_tree`]). A changed name, size or mode anywhere in
+    /// the folder may change what the step saw, whatever `paths` holds.
+    pub shape: Option<String>,
+    /// The digest of the contents of `paths`.
+    pub contents: Option<String>,
+    /// The caller's digest of everything else the step could see.
+    pub outside: Option<String>,
+    /// A person declared that the step needs no clock and no other ambient input. Required on the wire.
+    pub declared_deterministic: bool,
+}
+
+impl StepReadSet {
+    /// Whether a step with these inputs would see the same in the folder `source`, with `outside` as the digest of
+    /// everything else. Refused for a record that is not complete. The caller keeps `source` still meanwhile.
+    pub fn same_inputs(&self, source: &Path, outside: &str) -> Result<bool, ForgeCiUnsupported> {
+        let (true, true, Some(shape), Some(contents), Some(pinned)) = (
+            self.complete && self.gaps.is_empty(),
+            self.declared_deterministic,
+            &self.shape,
+            &self.contents,
+            &self.outside,
+        ) else {
+            return Err(ForgeCiUnsupported::StepReadsPartial(self.gaps.clone()));
+        };
+        if pinned != outside {
+            return Ok(false);
+        }
+        let unread = |e: std::io::Error| ForgeCiUnsupported::StepReadsNotStarted(e.to_string());
+        // The shape first: with the same shape, every path of the record is a plain file there too.
+        if source_tree::read(source).map_err(unread)?.shape != *shape {
+            return Ok(false);
+        }
+        Ok(source_tree::contents(source, &self.paths).map_err(unread)? == *contents)
+    }
+}
+
+/// Whether the server in `caps` starts every job in a pinned image tree. A server states no such capability by itself.
+/// These two exist only on a server with image admission (`wire_serve::OperatorConfig::check`), so another server is
+/// not known to pin anything.
+pub fn pins_image_root(caps: &Capabilities) -> bool {
+    caps.makes_mount_points || caps.disk == Some(DiskBound::Hard)
 }
 
 /// The read set of one step of one incarnation, from FastEnv's own records. Always refused: it keeps none.

@@ -1142,8 +1142,7 @@ verify = true)`, which rechecks the pin and the tree against its manifest again,
 launcher mounts. With a launcher that does not, they are refused as unsupported with that reason.
 
 Implementer defaults, not owner decisions: the mount point must pre-exist in the image, unless the operator writes
-`ci.make_mount_points` ("The operator's `ci` section, prototype" below). Without it (no overlay is added
-to create one), and the rw bind is requested at launch while the fence is taken right after the hold and
+`ci.make_mount_points` ("The operator's `ci` section, prototype" below), and the rw bind is requested at launch while the fence is taken right after the hold and
 re-proven at activation. Both are the conservative options. Neither changes a canon document.
 
 Defeat runs (`tests/native_seam_services.rs`): `defeat_run_without_tree_verification_a_tampered_image_becomes_the_root`
