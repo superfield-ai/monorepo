@@ -18,6 +18,9 @@
 //!   defeat run starts the same workload with the node registry wiring taken out of the operator file.
 //!   Elsewhere these print `not run:`. Advisory developer-host evidence, never protected-runner proof.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -619,6 +622,8 @@ impl Drop for Serve {
 }
 
 fn start_serve(tag: &str, source: (&str, &str), repository: &str, digest: &str) -> (Serve, String) {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let dir = home_dir(tag);
     let config = json!({
         "state_dir": dir.path().join("op"),
@@ -638,7 +643,7 @@ fn start_serve(tag: &str, source: (&str, &str), repository: &str, digest: &str) 
     let cfg = dir.path().join("op.json");
     std::fs::write(&cfg, config.to_string()).unwrap();
     let v1 = dir.path().join("v1.sock");
-    let fastenv = env!("CARGO_BIN_EXE_fastenv");
+    let fastenv = fastenv_bin::path();
     let spawn = |args: &[&str]| {
         Command::new(fastenv)
             .args(args)

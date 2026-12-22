@@ -24,6 +24,9 @@
 // - `the_operator_file_refuses_a_volume_policy_that_is_incomplete`
 // - `the_shipped_serve_registers_and_unregisters_on_its_live_registry`
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -156,6 +159,8 @@ fn rig(tag: &str) -> Rig {
 }
 
 fn rig_with(tag: &str, ledger_writable: Option<u64>, mounts: &[String]) -> Rig {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let root = private_dir(tag);
     let host = fixture::Host::new(&root.path().join("host")).unwrap();
     let job = root.path().join("job");
@@ -830,7 +835,7 @@ fn operator_file(root: &Path) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    Command::new(fastenv_bin::path())
         .args(args)
         .output()
         .unwrap()
@@ -960,7 +965,7 @@ fn the_shipped_serve_registers_and_unregisters_on_its_live_registry() {
         return;
     }
     let v1 = dir.path().join("v1.sock");
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let mut serve = Command::new(fastenv_bin::path())
         .arg("serve")
         .arg("--wire-config")
         .arg(&cfg)

@@ -1,0 +1,382 @@
+[
+  {
+    "case": "help-long",
+    "program": "fastenv",
+    "args": [
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "OCI-native copy-on-write workspace forking for AI agent orchestration\n\nUsage: fastenv [OPTIONS] <COMMAND>\n\nCommands:\n  serve                Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given\n  watchdog             Run the domain watchdog of the version 1 server `serve --wire-config FILE` opens\n  issue-watcher-token  Issue CCSD's lifecycle watcher its token, from the running `serve --wire-config FILE`\n  enroll-controller    Enroll a recorded controller principal as a running process, from `serve --wire-config FILE`\n  run-enrolled         Run a command as a recorded controller principal, from `serve --wire-config FILE`\n  unenroll-controller  End a recorded controller's enrollment, from `serve --wire-config FILE`\n  grant-job            Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`\n  register-volume      Register a volume on the live registry of `serve --wire-config FILE`, for an enrolled controller\n  unregister-volume    Delete a registered volume, its data and its reservation, from `serve --wire-config FILE`\n  list-incarnations    List every incarnation of the running `serve --wire-config FILE`, across principals\n  stop-incarnation     Stop one incarnation by id on `serve --wire-config FILE`, whatever principal started it\n  record-profile       Record the native-service profile run `fastenv serve` advertises the profile from\n  probe                Check the fastenv host grant and the layers a job gets\n  lint-manifest        Statically validate a CI manifest against the four executed-coverage invariants (docs/testing-invariants.md) and the ci-taxonomy job-class rules, rejecting any manifest that would produce a false green BEFORE it runs. Does NOT execute the manifest \u2014 it inspects the typed TestContract / gate fields. Exits non-zero (loud red) if any violation is found\n  help                 Print this message or the help of the given subcommand(s)\n\nOptions:\n      --root <ROOT>  fastenv data root directory (default: /var/lib/fastenv) [default: /var/lib/fastenv]\n  -h, --help         Print help\n  -V, --version      Print version\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-short",
+    "program": "fastenv",
+    "args": [
+      "-h"
+    ],
+    "code": 0,
+    "stdout": "OCI-native copy-on-write workspace forking for AI agent orchestration\n\nUsage: fastenv [OPTIONS] <COMMAND>\n\nCommands:\n  serve                Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given\n  watchdog             Run the domain watchdog of the version 1 server `serve --wire-config FILE` opens\n  issue-watcher-token  Issue CCSD's lifecycle watcher its token, from the running `serve --wire-config FILE`\n  enroll-controller    Enroll a recorded controller principal as a running process, from `serve --wire-config FILE`\n  run-enrolled         Run a command as a recorded controller principal, from `serve --wire-config FILE`\n  unenroll-controller  End a recorded controller's enrollment, from `serve --wire-config FILE`\n  grant-job            Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`\n  register-volume      Register a volume on the live registry of `serve --wire-config FILE`, for an enrolled controller\n  unregister-volume    Delete a registered volume, its data and its reservation, from `serve --wire-config FILE`\n  list-incarnations    List every incarnation of the running `serve --wire-config FILE`, across principals\n  stop-incarnation     Stop one incarnation by id on `serve --wire-config FILE`, whatever principal started it\n  record-profile       Record the native-service profile run `fastenv serve` advertises the profile from\n  probe                Check the fastenv host grant and the layers a job gets\n  lint-manifest        Statically validate a CI manifest against the four executed-coverage invariants (docs/testing-invariants.md) and the ci-taxonomy job-class rules, rejecting any manifest that would produce a false green BEFORE it runs. Does NOT execute the manifest \u2014 it inspects the typed TestContract / gate fields. Exits non-zero (loud red) if any violation is found\n  help                 Print this message or the help of the given subcommand(s)\n\nOptions:\n      --root <ROOT>  fastenv data root directory (default: /var/lib/fastenv) [default: /var/lib/fastenv]\n  -h, --help         Print help\n  -V, --version      Print version\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-verb",
+    "program": "fastenv",
+    "args": [
+      "help"
+    ],
+    "code": 0,
+    "stdout": "OCI-native copy-on-write workspace forking for AI agent orchestration\n\nUsage: fastenv [OPTIONS] <COMMAND>\n\nCommands:\n  serve                Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given\n  watchdog             Run the domain watchdog of the version 1 server `serve --wire-config FILE` opens\n  issue-watcher-token  Issue CCSD's lifecycle watcher its token, from the running `serve --wire-config FILE`\n  enroll-controller    Enroll a recorded controller principal as a running process, from `serve --wire-config FILE`\n  run-enrolled         Run a command as a recorded controller principal, from `serve --wire-config FILE`\n  unenroll-controller  End a recorded controller's enrollment, from `serve --wire-config FILE`\n  grant-job            Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`\n  register-volume      Register a volume on the live registry of `serve --wire-config FILE`, for an enrolled controller\n  unregister-volume    Delete a registered volume, its data and its reservation, from `serve --wire-config FILE`\n  list-incarnations    List every incarnation of the running `serve --wire-config FILE`, across principals\n  stop-incarnation     Stop one incarnation by id on `serve --wire-config FILE`, whatever principal started it\n  record-profile       Record the native-service profile run `fastenv serve` advertises the profile from\n  probe                Check the fastenv host grant and the layers a job gets\n  lint-manifest        Statically validate a CI manifest against the four executed-coverage invariants (docs/testing-invariants.md) and the ci-taxonomy job-class rules, rejecting any manifest that would produce a false green BEFORE it runs. Does NOT execute the manifest \u2014 it inspects the typed TestContract / gate fields. Exits non-zero (loud red) if any violation is found\n  help                 Print this message or the help of the given subcommand(s)\n\nOptions:\n      --root <ROOT>  fastenv data root directory (default: /var/lib/fastenv) [default: /var/lib/fastenv]\n  -h, --help         Print help\n  -V, --version      Print version\n",
+    "stderr": ""
+  },
+  {
+    "case": "version",
+    "program": "fastenv",
+    "args": [
+      "--version"
+    ],
+    "code": 0,
+    "stdout": "fastenv 0.1.0\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-serve",
+    "program": "fastenv",
+    "args": [
+      "serve",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given.\n\nThe wire protocol is crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv serve [OPTIONS]\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-socket <WIRE_SOCKET>\n          Also open the version 1 lifecycle server on this socket (mode 0600). Needs --wire-config\n\n      --wire-config <WIRE_CONFIG>\n          The operator's JSON file naming the state directory, the launcher and the image and volume integrations (crate::wire_serve::OperatorConfig). An integration absent from it is refused as unsupported, never defaulted on\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-watchdog",
+    "program": "fastenv",
+    "args": [
+      "watchdog",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Run the domain watchdog of the version 1 server `serve --wire-config FILE` opens.\n\nIts own process, as the same ordinary uid as `serve`, in the foreground until it is ended. A timed job (limits.wall_clock_secs) is admitted only while it runs, and it ends every timed job at its deadline whether or not `serve` is alive. A second watchdog on the same state directory is refused. See \"Starting the domain watchdog\" in crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv watchdog [OPTIONS] --wire-config <WIRE_CONFIG>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads. Only its state directory is used\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-issue-watcher-token",
+    "program": "fastenv",
+    "args": [
+      "issue-watcher-token",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Issue CCSD's lifecycle watcher its token, from the running `serve --wire-config FILE`.\n\nAsks the operator socket that `serve` opens when FILE has a `ccsd` section. The token is bound to the one process PID (its uid, start time and cgroup, read by fastenv), granted only `attest`, `attest_snapshot` and `present_receipt`, and written to OUT with mode 0600. Any other operation is refused and nothing is written. Prints the token ID and expiry, never the token. See \"The watcher token, as implemented\" in crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv issue-watcher-token [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --pid <PID> --out <OUT>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          The watcher principal, one of the file's `ccsd.watchers`\n\n      --pid <PID>\n          The CCSD daemon process the token is bound to\n\n      --out <OUT>\n          The file the token is written to (mode 0600). An earlier token file is replaced\n\n      --op <OPS>\n          An operation to grant, repeatable. Default: all three watcher operations\n\n      --ttl-secs <TTL_SECS>\n          The token lifetime in seconds (default 900, at most 3600)\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-enroll-controller",
+    "program": "fastenv",
+    "args": [
+      "enroll-controller",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Enroll a recorded controller principal as a running process, from `serve --wire-config FILE`.\n\nAsks the operator socket that `serve` opens when FILE has a `controllers` record. The principal must be one of the record's keys. fastenv reads the process PID's uid, start time and cgroup from /proc itself and enrolls it. The token, carrying the grant the record names, is written to OUT with mode 0600. The process may start before it is enrolled. Prints the token ID and expiry, never the token. See \"The controller enrollment, as implemented\" in crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv enroll-controller [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --pid <PID> --out <OUT>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          The controller principal, a key of the file's `controllers`\n\n      --pid <PID>\n          The process the principal is enrolled as\n\n      --out <OUT>\n          The file the token is written to (mode 0600). An earlier token file is replaced\n\n      --ttl-secs <TTL_SECS>\n          The token lifetime in seconds (default 900, at most 3600)\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-run-enrolled",
+    "program": "fastenv",
+    "args": [
+      "run-enrolled",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Run a command as a recorded controller principal, from `serve --wire-config FILE`.\n\nfastenv holds COMMAND before its first instruction, enrolls its pid as PRINCIPAL through the operator socket, writes the token to OUT with mode 0600 or stores it in CCSD at OUT_CCSD, prints the token ID and expiry, and only then lets COMMAND run. The token is never in COMMAND's arguments or environment. A refusal ends COMMAND before it runs and exits 1. Otherwise the exit code is COMMAND's. See \"The native deploy token, as implemented\" in crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv run-enrolled [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> <--out <OUT>|--out-ccsd <PATH>> -- <COMMAND>...\n\nArguments:\n  <COMMAND>...\n          The command and its arguments, after `--`\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          The controller principal, a key of the file's `controllers`\n\n      --out <OUT>\n          The file the token is written to (mode 0600). An earlier token file is replaced. Name exactly one of --out and --out-ccsd\n\n      --out-ccsd <PATH>\n          The CCSD path the token is stored at, as a static secret for the uid that runs this command. No file is written. CCSD stores for a configured administrator only. Needs --ccsd-socket\n\n      --ccsd-socket <SOCKET>\n          The CCSD daemon's socket, for --out-ccsd\n\n      --ttl-secs <TTL_SECS>\n          The token lifetime in seconds (default 900, at most 3600)\n\n      --renew\n          Keep the token fresh while COMMAND runs: at two thirds of its lifetime, write a new one to OUT in one rename, or store it as a new version at OUT_CCSD, and log its ID and expiry on stderr. A refused renewal is logged, and COMMAND keeps running\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-unenroll-controller",
+    "program": "fastenv",
+    "args": [
+      "unenroll-controller",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "End a recorded controller's enrollment, from `serve --wire-config FILE`.\n\nEvery later call with the principal's tokens is refused `not-enrolled`. Another principal is untouched. Unenrolling a principal that is not enrolled is no error.\n\nUsage: fastenv unenroll-controller [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          The controller principal, a key of the file's `controllers`\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-grant-job",
+    "program": "fastenv",
+    "args": [
+      "grant-job",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`.\n\nThe principal must already be enrolled (`enroll-controller`) and have `job_prefix` and `job_max_ttl_secs` in the file's `controllers`. JOB must be that prefix and 36 characters of `[0-9a-f-]`, never a pattern, and not granted before. The token names only JOB and ends at TTL_SECS. It is written to OUT with mode 0600. Prints the token ID and expiry, never the token. See \"The job grant, as implemented\" in crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv grant-job [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --job <JOB> --ttl-secs <TTL_SECS> --out <OUT>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          The enrolled controller principal\n\n      --job <JOB>\n          The one job name the token grants\n\n      --ttl-secs <TTL_SECS>\n          The lifetime in seconds, which is the job deadline\n\n      --out <OUT>\n          The file the token is written to (mode 0600). An earlier token file is replaced\n\n      --volume <VOLUMES>\n          A registered volume of the principal the token may mount, by exact name. Repeatable\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-register-volume",
+    "program": "fastenv",
+    "args": [
+      "register-volume",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Register a volume on the live registry of `serve --wire-config FILE`, for an enrolled controller.\n\nThe principal must be enrolled and have `volume_prefixes`, `volume_max_bytes` and `volume_max_inodes` in the file's `controllers`. ID must start with one of those prefixes. The server makes the record, the ledger reservation and the data directory, and prints the directory. See \"The volume registration, as implemented\" in crates/fastenv/docs/service-seam.md.\n\nUsage: fastenv register-volume [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --id <ID> --scope <SCOPE> --byte-budget <BYTE_BUDGET> --inode-budget <INODE_BUDGET>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          \n\n      --id <ID>\n          \n\n      --scope <SCOPE>\n          The service scope that may write it, `<deployment>/<service>`\n\n      --shared-readonly\n          Other scopes of the owner may attach it read-only\n\n      --byte-budget <BYTE_BUDGET>\n          \n\n      --inode-budget <INODE_BUDGET>\n          \n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-unregister-volume",
+    "program": "fastenv",
+    "args": [
+      "unregister-volume",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Delete a registered volume, its data and its reservation, from `serve --wire-config FILE`.\n\nRefused by name when the volume is attached, owned by another principal or not delete-on-request.\n\nUsage: fastenv unregister-volume [OPTIONS] --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --id <ID>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --principal <PRINCIPAL>\n          \n\n      --id <ID>\n          \n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-list-incarnations",
+    "program": "fastenv",
+    "args": [
+      "list-incarnations",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "List every incarnation of the running `serve --wire-config FILE`, across principals.\n\nOne line each: incarnation id, principal, scope (deployment/service), image, state, pid. Only the daemon's own uid, outside its job cgroup root, is answered. The operator file must serve the operator socket.\n\nUsage: fastenv list-incarnations [OPTIONS] --wire-config <WIRE_CONFIG>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-stop-incarnation",
+    "program": "fastenv",
+    "args": [
+      "stop-incarnation",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Stop one incarnation by id on `serve --wire-config FILE`, whatever principal started it.\n\nThe server's own stop runs: pidfd identity check, SIGTERM then SIGKILL after the grace, cgroup kill, release of the reservation. The journal's record of the end names the operator that asked.\n\nUsage: fastenv stop-incarnation [OPTIONS] --wire-config <WIRE_CONFIG> --id <ID>\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --wire-config <WIRE_CONFIG>\n          The same operator JSON file `serve --wire-config` reads\n\n      --id <ID>\n          The incarnation id, as `list-incarnations` prints it\n\n      --grace-secs <GRACE_SECS>\n          Seconds between SIGTERM and SIGKILL (default 10, at most 600)\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-record-profile",
+    "program": "fastenv",
+    "args": [
+      "record-profile",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Record the native-service profile run `fastenv serve` advertises the profile from.\n\nStarts a throwaway server as this user, runs every case the profile requires against it, once, and writes the run to `OUT/<provider>-native-service.native.json`: the file the operator file's `profile_evidence` names. It needs the installed fastenv-ns, a delegated cgroup v2 subtree and the host's /bin/sh and /usr/bin/python3. Record again after a reboot or a launcher reinstall. Exit 0 = the run proves the profile; 1 = it was refused, each cause named. Never host root.\n\nUsage: fastenv record-profile [OPTIONS] --out <OUT>\n\nOptions:\n      --out <OUT>\n          The directory the run is written to\n\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n      --launcher <LAUNCHER>\n          The fastenv-ns the server that names this run launches with (the operator file's `launcher`). Default: the installed grant path\n\n      --work <WORK>\n          A short directory for the throwaway server's sockets. Default: $HOME/tmp/ft\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-probe",
+    "program": "fastenv",
+    "args": [
+      "probe",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Check the fastenv host grant and the layers a job gets.\n\nInstalls the Landlock ruleset and the seccomp filter a job gets, then checks that fastenv-ns can write its uid_map and make a mount namespace. Exit 0 = a job can run; 3 = the grant is missing; 1 = any other refusal or error.\n\nUsage: fastenv probe [OPTIONS]\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "help-of-lint-manifest",
+    "program": "fastenv",
+    "args": [
+      "lint-manifest",
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Statically validate a CI manifest against the four executed-coverage invariants (docs/testing-invariants.md) and the ci-taxonomy job-class rules, rejecting any manifest that would produce a false green BEFORE it runs. Does NOT execute the manifest \u2014 it inspects the typed TestContract / gate fields. Exits non-zero (loud red) if any violation is found.\n\nCanonical docs: docs/adr-ci-execution-manifest.md (the gate is the enforcement boundary), crate::manifest_lint (the gate itself).\n\nUsage: fastenv lint-manifest [OPTIONS] <MANIFEST>\n\nArguments:\n  <MANIFEST>\n          Path to the CiManifest JSON file to validate\n\nOptions:\n      --root <ROOT>\n          fastenv data root directory (default: /var/lib/fastenv)\n          \n          [default: /var/lib/fastenv]\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "case": "no-verb",
+    "program": "fastenv",
+    "args": [],
+    "code": 2,
+    "stdout": "",
+    "stderr": "OCI-native copy-on-write workspace forking for AI agent orchestration\n\nUsage: fastenv [OPTIONS] <COMMAND>\n\nCommands:\n  serve                Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given\n  watchdog             Run the domain watchdog of the version 1 server `serve --wire-config FILE` opens\n  issue-watcher-token  Issue CCSD's lifecycle watcher its token, from the running `serve --wire-config FILE`\n  enroll-controller    Enroll a recorded controller principal as a running process, from `serve --wire-config FILE`\n  run-enrolled         Run a command as a recorded controller principal, from `serve --wire-config FILE`\n  unenroll-controller  End a recorded controller's enrollment, from `serve --wire-config FILE`\n  grant-job            Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`\n  register-volume      Register a volume on the live registry of `serve --wire-config FILE`, for an enrolled controller\n  unregister-volume    Delete a registered volume, its data and its reservation, from `serve --wire-config FILE`\n  list-incarnations    List every incarnation of the running `serve --wire-config FILE`, across principals\n  stop-incarnation     Stop one incarnation by id on `serve --wire-config FILE`, whatever principal started it\n  record-profile       Record the native-service profile run `fastenv serve` advertises the profile from\n  probe                Check the fastenv host grant and the layers a job gets\n  lint-manifest        Statically validate a CI manifest against the four executed-coverage invariants (docs/testing-invariants.md) and the ci-taxonomy job-class rules, rejecting any manifest that would produce a false green BEFORE it runs. Does NOT execute the manifest \u2014 it inspects the typed TestContract / gate fields. Exits non-zero (loud red) if any violation is found\n  help                 Print this message or the help of the given subcommand(s)\n\nOptions:\n      --root <ROOT>  fastenv data root directory (default: /var/lib/fastenv) [default: /var/lib/fastenv]\n  -h, --help         Print help\n  -V, --version      Print version\n"
+  },
+  {
+    "case": "unknown-verb",
+    "program": "fastenv",
+    "args": [
+      "no-such-verb"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: unrecognized subcommand 'no-such-verb'\n\nUsage: fastenv [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "missing-required-watchdog",
+    "program": "fastenv",
+    "args": [
+      "watchdog"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --wire-config <WIRE_CONFIG>\n\nUsage: fastenv watchdog --wire-config <WIRE_CONFIG>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "missing-required-grant-job",
+    "program": "fastenv",
+    "args": [
+      "grant-job",
+      "--wire-config",
+      "c.json"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --principal <PRINCIPAL>\n  --job <JOB>\n  --ttl-secs <TTL_SECS>\n  --out <OUT>\n\nUsage: fastenv grant-job --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --job <JOB> --ttl-secs <TTL_SECS> --out <OUT>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "missing-required-lint-manifest",
+    "program": "fastenv",
+    "args": [
+      "lint-manifest"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  <MANIFEST>\n\nUsage: fastenv lint-manifest <MANIFEST>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "requires-wire-socket-needs-wire-config",
+    "program": "fastenv",
+    "args": [
+      "serve",
+      "--wire-socket",
+      "s.sock"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --wire-config <WIRE_CONFIG>\n\nUsage: fastenv serve --wire-socket <WIRE_SOCKET> --wire-config <WIRE_CONFIG>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "requires-wire-config-needs-wire-socket",
+    "program": "fastenv",
+    "args": [
+      "serve",
+      "--wire-config",
+      "c.json"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --wire-socket <WIRE_SOCKET>\n\nUsage: fastenv serve --wire-config <WIRE_CONFIG> --wire-socket <WIRE_SOCKET>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "requires-out-ccsd-needs-ccsd-socket",
+    "program": "fastenv",
+    "args": [
+      "run-enrolled",
+      "--wire-config",
+      "c.json",
+      "--principal",
+      "p",
+      "--out-ccsd",
+      "a/b",
+      "--",
+      "true"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --ccsd-socket <SOCKET>\n\nUsage: fastenv run-enrolled --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --ccsd-socket <SOCKET> <--out <OUT>|--out-ccsd <PATH>> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "requires-ccsd-socket-needs-out-ccsd",
+    "program": "fastenv",
+    "args": [
+      "run-enrolled",
+      "--wire-config",
+      "c.json",
+      "--principal",
+      "p",
+      "--ccsd-socket",
+      "s.sock",
+      "--",
+      "true"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  <--out <OUT>|--out-ccsd <PATH>>\n\nUsage: fastenv run-enrolled --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> --ccsd-socket <SOCKET> <--out <OUT>|--out-ccsd <PATH>> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "group-destination-missing",
+    "program": "fastenv",
+    "args": [
+      "run-enrolled",
+      "--wire-config",
+      "c.json",
+      "--principal",
+      "p",
+      "--",
+      "true"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  <--out <OUT>|--out-ccsd <PATH>>\n\nUsage: fastenv run-enrolled --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> <--out <OUT>|--out-ccsd <PATH>> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "group-destination-both",
+    "program": "fastenv",
+    "args": [
+      "run-enrolled",
+      "--wire-config",
+      "c.json",
+      "--principal",
+      "p",
+      "--out",
+      "t",
+      "--out-ccsd",
+      "a/b",
+      "--ccsd-socket",
+      "s.sock",
+      "--",
+      "true"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the argument '--out <OUT>' cannot be used with:\n  --out-ccsd <PATH>\n  --ccsd-socket <SOCKET>\n\nUsage: fastenv run-enrolled --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> <--out <OUT>|--out-ccsd <PATH>> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "conflicts-ccsd-socket-with-out",
+    "program": "fastenv",
+    "args": [
+      "run-enrolled",
+      "--wire-config",
+      "c.json",
+      "--principal",
+      "p",
+      "--out",
+      "t",
+      "--ccsd-socket",
+      "s.sock",
+      "--",
+      "true"
+    ],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the argument '--out <OUT>' cannot be used with '--ccsd-socket <SOCKET>'\n\nUsage: fastenv run-enrolled --wire-config <WIRE_CONFIG> --principal <PRINCIPAL> <--out <OUT>|--out-ccsd <PATH>> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "case": "throwaway-help",
+    "program": "fastenv-throwaway",
+    "args": [
+      "--help"
+    ],
+    "code": 0,
+    "stdout": "Usage: fastenv-throwaway [OPTIONS] --parent <PARENT> --grant <GRANT> --token-file <TOKEN_FILE> -- <COMMAND>...\n\nArguments:\n  <COMMAND>...  \n\nOptions:\n      --ns <NS>                      A fastenv-ns binary to use as is. It is never replaced by the installed launcher\n      --workspace <WORKSPACE>        Build fastenv-ns from this workspace root\n      --target-dir <TARGET_DIR>      Where the workspace build goes\n      --parent <PARENT>              The directory the private root is made under\n      --grant <GRANT>                A JSON `socket_grant::Grant` the command's token carries\n      --token-file <TOKEN_FILE>      Where the command's token is written, mode 0600\n      --integrations <INTEGRATIONS>  A JSON `throwaway::Integrations` file: images, volumes, worker_max\n      --principal <PRINCIPAL>        The principal the command is enrolled as [default: throwaway-controller]\n  -h, --help                         Print help\n",
+    "stderr": ""
+  },
+  {
+    "case": "throwaway-missing-argument",
+    "program": "fastenv-throwaway",
+    "args": [],
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --parent <PARENT>\n  --grant <GRANT>\n  --token-file <TOKEN_FILE>\n  <COMMAND>...\n\nUsage: fastenv-throwaway --parent <PARENT> --grant <GRANT> --token-file <TOKEN_FILE> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+  }
+]

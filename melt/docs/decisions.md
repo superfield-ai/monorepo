@@ -1869,3 +1869,13 @@ Choice:
 - Step 2, Melt's own key code is retired onto CCSD: the key service, key files, key splitting, leases and the lease socket. It is staged and not scheduled. Field encryption (`melt-data`), chunked content and replica credentials use that code today, so each moves only when CCSD serves its need, with its own decision entry. Until then that code stays as built.
 - What changes with step 1, in the same features: the `ccsd` row and comments of `scripts/product-deps.toml` (`melt-cli` links the CCSD crates, and no other Melt crate links `ccsd-core`), `design/deploy.md` ("The CCSD socket pattern", "Storing the passwords"), `architecture.md` (the `melt-cred` rows) and the `melt-cred` row of the buy-versus-build table.
 Alternatives: linking `ccsd-core` into Melt processes (not taken: it removes the process and user boundary CCSD's design rests on). Keeping two separately built products with a version table (not taken: the owner's words). Shipping the CCSD programs as files beside `melt` (not taken: the user would still place and manage them). Retiring Melt's key code in the same step (not taken: three built consumers depend on it).
+
+## 2026-12-22: fastenv's programs build from `fastenv-cli`, so the library links no clap
+
+Status: owner decision of 17 December 2026: the owner said "file clap" after being shown this design. Built by `fastenv-cli-own-package-no-clap-in-library`.
+Choice:
+- `melt-runtime` and `melt-cli` link the fastenv library. Cargo has no per-target dependencies, so a package with a library and clap-using bins passes clap to every dependent.
+- A new package, `crates/fastenv-cli`, builds the default `fastenv` program from `crates/fastenv/src/main.rs`, and `fastenv-throwaway`. clap is optional in `crates/fastenv` under the existing `redesign-pending` feature, which also builds the full `fastenv` program. No feature is added. The programs' arguments, help, errors and exit codes do not change.
+- A consumer that builds the fastenv program runs `cargo build -p fastenv-cli --bin fastenv` (was `-p fastenv`). `fastenv-ns` still builds from package `fastenv` (`scripts/build-fastenv-ns.sh`).
+- The tests that start the program stay in `crates/fastenv/tests` and build it through one helper, `tests/support/fastenv_bin.rs`, because moving them would move about 14,400 lines.
+Alternatives: one package that parses by hand or with a lighter parser (not taken: it must reproduce clap's help and errors for the live and gated verbs, with groups, requires and conflicts, and the output must not change).

@@ -40,6 +40,9 @@
 // grant host are recorded in crates/fastenv/docs/service-seam.md, "Datagram ingress: QUIC into a
 // job" (feature `fastenv-relay-quic-grant-host-proof`).
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -2132,6 +2135,8 @@ impl Drop for Serve {
 /// endpoint aimed at the ingress host port.
 #[test]
 fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job() {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     use fastenv::backend::{
         Backend, DeploymentId, Envelope, Generation, IncarnationId, Mutation, OperationState,
         RequestId, Scope, ServiceId, SessionId, UnixTransport, WireBackend,
@@ -2200,7 +2205,7 @@ fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_anoth
     write_pki(&workspace);
 
     let v1 = dir.join("v1.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let child = Command::new(fastenv_bin::path())
         .arg("serve")
         .arg("--wire-config")
         .arg(&config_path)

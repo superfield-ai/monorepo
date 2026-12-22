@@ -315,13 +315,13 @@ out=""
 named=$(grep -vE '^[[:space:]]*#' "$SCRIPT" | grep 'next:' |
   sed -E 's/cargo run [^;&|]*fastenv[^;&|]* -- +/fastenv /g' |
   grep -oE '(^|[^[:alnum:]_./-])fastenv +[a-z][a-z0-9-]*' | awk '{ print $NF }' | sort -u) || named=""
-help=$(cd "$ROOT" && cargo run -q --locked -p fastenv -- --help) || help=""
+help=$(cd "$ROOT" && cargo run -q --locked -p fastenv-cli --bin fastenv -- --help) || help=""
 # The first column of the Commands section, so a word in a description does not count.
 commands=$(awk '/^Commands:$/ { on = 1; next } /^[^ ]/ || /^$/ { on = 0 } on && /^  [a-z]/ { print $1 }' <<<"$help")
 if [ -z "$named" ]; then
   fail "subcommand: no next: line of the script names a fastenv subcommand"
 elif [ -z "$commands" ]; then
-  fail "subcommand: cargo run -p fastenv -- --help listed no command"
+  fail "subcommand: cargo run -p fastenv-cli -- --help listed no command"
 else
   for name in $named; do
     if grep -qxF -- "$name" <<<"$commands"; then
