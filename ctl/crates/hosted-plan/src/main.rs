@@ -1,6 +1,6 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>] [--landing-workflow <version> --landing-receipt-keys <id>:<hex>,... [--flowd-runs-credential <file>]]]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>] [--landing-workflow <version> --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--flowd-runs-credential <file>]]]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
@@ -31,6 +31,10 @@
 //! attempt only to the session that began it, so `--flowd-runs-credential` names the credential of
 //! `flowd_platform_executor`'s session when that is not this program's own. A call that names no attempt is still
 //! judged by `flowd.socket`'s run ledger, and that socket's policy is asked before every landing.
+//!
+//! `--landing-closed-account-key` names one of those keys, by its id. An attempt of a `protected-closed-account` install
+//! then counts when that key signed it. Without it only a `protected` install counts. Platform has the same setting of its
+//! own, `PLATFORM_CI_CLOSED_ACCOUNT_KEY`, and a landing needs both.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,7 +55,7 @@ fn run() -> Result<(), String> {
     let (mut flowd, mut installation, mut trust, mut credential, mut tls_domain) =
         (None, None, None, None, None);
     let (mut remote, mut share_records, mut shown) = (None, false, None);
-    let (mut landing, mut keys, mut runs) = (None, None, None);
+    let (mut landing, mut keys, mut closed, mut runs) = (None, None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--share-records" {
@@ -73,6 +77,7 @@ fn run() -> Result<(), String> {
             "--flowd-tls-domain" => &mut tls_domain,
             "--landing-workflow" => &mut landing,
             "--landing-receipt-keys" => &mut keys,
+            "--landing-closed-account-key" => &mut closed,
             "--flowd-runs-credential" => &mut runs,
             other => return Err(format!("unknown argument {other}")),
         };
@@ -105,17 +110,18 @@ fn run() -> Result<(), String> {
                     .into(),
             ),
         };
-    let flowd =
-        match (flowd, landing, keys) {
-            (flowd, None, None) if runs.is_none() => flowd,
-            (Some(flowd), Some(landing), Some(keys)) => {
-                Some(flowd.with_landing_runs(&landing, &keys, runs.as_deref())?)
-            }
-            _ => return Err(
+    let flowd = match (flowd, landing, keys) {
+        (flowd, None, None) if runs.is_none() && closed.is_none() => flowd,
+        (Some(flowd), Some(landing), Some(keys)) => {
+            Some(flowd.with_landing_runs(&landing, &keys, closed.as_deref(), runs.as_deref())?)
+        }
+        _ => {
+            return Err(
                 "--landing-workflow and --landing-receipt-keys go together, and they need --flowd"
                     .into(),
-            ),
-        };
+            )
+        }
+    };
     let remote = remote
         .map(|name: String| Remote::new(&repo, &name))
         .transpose()?;

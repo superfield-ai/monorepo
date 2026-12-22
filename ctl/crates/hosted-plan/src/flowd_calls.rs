@@ -11,14 +11,12 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use forge_core::attempt_proof::{self, AttemptSaid};
+use forge_core::attempt_proof::{AttemptSaid, LandingKeys};
 use forge_core::hosted_plan::{
     HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanUnsupported,
 };
 use forge_flowd_client::{ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
-use forge_flowd_protocol::{
-    BearerToken, Endpoint, GateFlowPin, OperationId, ProtocolError, TrustedExecutor,
-};
+use forge_flowd_protocol::{BearerToken, Endpoint, GateFlowPin, OperationId, ProtocolError};
 
 /// Where flowd is, and what this program shows it.
 pub struct FlowdCalls {
@@ -37,7 +35,7 @@ pub struct FlowdCalls {
 struct LandingRuns {
     /// The version's name, `sha256:` and 64 hex characters.
     workflow: String,
-    keys: Vec<TrustedExecutor>,
+    keys: LandingKeys,
     credential: PathBuf,
 }
 
@@ -83,12 +81,14 @@ impl FlowdCalls {
     }
 
     /// Admit a candidate on a protected attempt of `workflow`, too. `keys` are the receipt keys, as
-    /// `<key_id>:<64 hex>` with commas. `credential` holds the token of the session that begins those attempts. Without
-    /// it this program's own is used.
+    /// `<key_id>:<64 hex>` with commas. `closed_account_key` is the id of the one key whose closed-account install counts
+    /// as well. `credential` holds the token of the session that begins those attempts. Without it this program's own is
+    /// used.
     pub fn with_landing_runs(
         mut self,
         workflow: &str,
         keys: &str,
+        closed_account_key: Option<&str>,
         credential: Option<&str>,
     ) -> Result<FlowdCalls, String> {
         if !GateFlowPin::digest_is_sha256(workflow) {
@@ -96,8 +96,13 @@ impl FlowdCalls {
                 "--landing-workflow {workflow} is not `sha256:` and 64 lowercase hex"
             ));
         }
-        let keys = attempt_proof::parse_keys(keys)
-            .map_err(|why| format!("--landing-receipt-keys: {why}"))?;
+        let mut keys =
+            LandingKeys::parse(keys).map_err(|why| format!("--landing-receipt-keys: {why}"))?;
+        if let Some(id) = closed_account_key {
+            keys = keys
+                .with_closed_account(id)
+                .map_err(|why| format!("--landing-closed-account-key: {why}"))?;
+        }
         let credential = match credential {
             None => self.credential.clone(),
             Some(file) => std::path::absolute(file)
@@ -114,8 +119,8 @@ impl FlowdCalls {
 
     /// The keys a landing attempt's receipt may be signed with. `None` when a candidate is admitted by the run ledger
     /// alone.
-    pub(crate) fn landing_keys(&self) -> Option<&[TrustedExecutor]> {
-        self.landing.as_ref().map(|landing| landing.keys.as_slice())
+    pub(crate) fn landing_keys(&self) -> Option<&LandingKeys> {
+        self.landing.as_ref().map(|landing| &landing.keys)
     }
 
     /// What flowd says of the attempt `execution` and of the landing workflow at `source_oid`. Nothing is judged here.

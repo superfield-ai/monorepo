@@ -8,9 +8,10 @@
 //! the program, the config and the key. systemd opens the key and hands flowd the descriptor. flowd then checks the
 //! host by name ([`qualify`]) and refuses to start when one check fails. [`ProtectionGuard`] repeats the checks that
 //! can change while it runs. What this protects against, and what it does not, is `docs/technical/daemon.md` §9.5.
-//! Status: implemented, compile only, untested. Off until `config.yaml` holds a `closed_account` block. The receipt
-//! format has no value for this profile, so its receipts say `developer` ([`RECEIPT_PROFILE`]) and prove nothing to
-//! Platform. The verdict is an event of the attempt.
+//! Status: implemented, compile only, untested. Off until `config.yaml` holds a `closed_account` block. A receipt says
+//! `protected-closed-account` ([`RECEIPT_PROFILE`]) when the guard's verdict held to the signature, and `developer` when
+//! it did not. No verifier takes the first for `protected`. Platform and ctl's hosted plan each take it from one key that
+//! an operator names, and from none by default. The verdict is an event of the attempt too.
 //!
 //! The older `protected` profile and its checks (`crate::profile`) are not touched by any of this.
 
@@ -33,10 +34,9 @@ use std::time::{Duration, Instant};
 /// The name every line and event uses.
 pub const PROFILE_NAME: &str = "protected-closed-account";
 
-/// What the receipts of this profile say. `InstallProfile` has no value of its own for it yet: a third value needs
-/// one more arm in `forge_core::receipt_key::default_key_path`, and Platform must opt in to it key by key. Until
-/// then these receipts are developer receipts, which every verifier already refuses for a protected gate.
-pub const RECEIPT_PROFILE: InstallProfile = InstallProfile::Developer;
+/// What a receipt of this profile says when [`ProtectionGuard::verdict`] held. It is not `protected`: whoever runs as
+/// the account is outside this boundary, and a verifier has to say that it accepts that.
+pub const RECEIPT_PROFILE: InstallProfile = InstallProfile::ProtectedClosedAccount;
 
 /// The name the unit's `OpenFile=` gives the key's descriptor.
 pub const KEY_FD_NAME: &str = "flowd-receipt-key";

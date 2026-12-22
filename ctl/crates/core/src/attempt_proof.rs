@@ -7,6 +7,8 @@
 //           asks flowd what the operator's landing workflow resolves to at this commit, and verifies the signed receipt
 //           against keys the operator gave ctl (`executor_trust::verify`). The proof types have private fields, and
 //           `prove` and `prove_red` are the only functions that make one, so no caller's word can stand in for it.
+//           Only a `protected` install counts. An operator may name one key whose `protected-closed-account` install
+//           counts too (`LandingKeys::with_closed_account`). The hosted service has the same setting for itself.
 // Status: implemented, compile only, untested. Off without `forgectl-hosted-plan --landing-workflow`. No protected flowd
 //         is installed on any host, so no attempt passes in practice.
 use forge_flowd_protocol::forge_host::ResolvedWorkflow;
@@ -15,7 +17,7 @@ use forge_flowd_protocol::{
     TrustedExecutor,
 };
 
-use crate::executor_trust::{verify, TrustPolicy};
+use crate::executor_trust::{verify_from, TrustPolicy};
 
 /// How long after its end an attempt may start a landing. The hosted service has the same window
 /// (`platform/src/ci_receipt.rs`).
@@ -53,6 +55,41 @@ pub fn parse_keys(text: &str) -> Result<Vec<TrustedExecutor>, String> {
         return Err("no receipt key is named".to_string());
     }
     Ok(keys)
+}
+
+/// The receipt keys an operator trusts for a landing, and what each one may sign.
+#[derive(Debug, Clone)]
+pub struct LandingKeys {
+    executors: Vec<TrustedExecutor>,
+    closed_account: Option<String>,
+}
+
+impl LandingKeys {
+    /// The keys of `text` ([`parse_keys`]). Each one counts for a `protected` install and for nothing else.
+    pub fn parse(text: &str) -> Result<LandingKeys, String> {
+        Ok(LandingKeys {
+            executors: parse_keys(text)?,
+            closed_account: None,
+        })
+    }
+
+    /// Take the closed-account profile from the one trusted key `key_id` as well.
+    pub fn with_closed_account(mut self, key_id: &str) -> Result<LandingKeys, String> {
+        if !self.executors.iter().any(|k| k.key_id == key_id) {
+            return Err(format!("the key {key_id} is not one of the receipt keys"));
+        }
+        self.closed_account = Some(key_id.to_string());
+        Ok(self)
+    }
+
+    /// Whether an installation of this profile can sign what one of these keys may sign.
+    fn takes(&self, profile: InstallProfile) -> bool {
+        match profile {
+            InstallProfile::Protected => true,
+            InstallProfile::ProtectedClosedAccount => self.closed_account.is_some(),
+            InstallProfile::Developer => false,
+        }
+    }
 }
 
 /// What flowd said about one attempt, in the answers to three calls of ctl's own.
@@ -118,14 +155,14 @@ impl AttemptRed {
     }
 }
 
-/// The attempt is the one asked for, of this very commit under this very workflow, on a protected installation.
-fn bound(pin: &AttemptPin<'_>, said: &AttemptSaid) -> Result<(), String> {
+/// The attempt is the one asked for, of this very commit under this very workflow, on an installation that counts.
+fn bound(pin: &AttemptPin<'_>, said: &AttemptSaid, keys: &LandingKeys) -> Result<(), String> {
     let AttemptSaid {
         server,
         resolved,
         state,
     } = said;
-    if server.profile != InstallProfile::Protected {
+    if !keys.takes(server.profile) {
         return Err(format!(
             "flowd {} is a {} install, not a protected one",
             server.installation,
@@ -155,10 +192,10 @@ fn bound(pin: &AttemptPin<'_>, said: &AttemptSaid) -> Result<(), String> {
 pub fn prove(
     pin: &AttemptPin<'_>,
     said: &AttemptSaid,
-    keys: &[TrustedExecutor],
+    keys: &LandingKeys,
     fresh_at: Option<u64>,
 ) -> Result<AttemptProof, String> {
-    bound(pin, said)?;
+    bound(pin, said, keys)?;
     let AttemptSaid {
         resolved, state, ..
     } = said;
@@ -191,7 +228,7 @@ pub fn prove(
     }
     let policy = TrustPolicy {
         project_id: pin.project.to_string(),
-        executors: keys.to_vec(),
+        executors: keys.executors.clone(),
         policy_version: resolved.policy_version.clone(),
         pinned_manifest_digest: resolved.manifest_digest.clone(),
         freshness_window_secs: if fresh_at.is_some() {
@@ -202,12 +239,13 @@ pub fn prove(
         ..TrustPolicy::default()
     };
     for step in &resolved.required_step_ids {
-        verify(
+        verify_from(
             &policy,
             &receipt,
             pin.source_oid,
             step,
             fresh_at.unwrap_or(p.finished_at),
+            keys.closed_account.as_deref(),
         )?;
     }
     Ok(AttemptProof {
@@ -219,8 +257,12 @@ pub fn prove(
 /// Prove that the attempt failed `pin.source_oid` by one of its own checks. An attempt that expired, was cancelled or
 /// lost its runtime proves nothing, and neither does a command that never ran. flowd signs no receipt for a failure, so
 /// this stands on the TLS session with the installation the operator named. It can only keep a commit off trunk.
-pub fn prove_red(pin: &AttemptPin<'_>, said: &AttemptSaid) -> Result<AttemptRed, String> {
-    bound(pin, said)?;
+pub fn prove_red(
+    pin: &AttemptPin<'_>,
+    said: &AttemptSaid,
+    keys: &LandingKeys,
+) -> Result<AttemptRed, String> {
+    bound(pin, said, keys)?;
     let AttemptSaid {
         resolved, state, ..
     } = said;

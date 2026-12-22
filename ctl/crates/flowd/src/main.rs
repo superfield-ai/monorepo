@@ -306,8 +306,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         eprintln!(
-            "flowd: install profile: {PROFILE_NAME} ({} checks passed; its receipts say {RECEIPT_PROFILE}, because \
-             the receipt format has no value for this profile yet)",
+            "flowd: install profile: {PROFILE_NAME} ({} checks passed; a verifier takes its receipts only from a key \
+             it names for this profile)",
             checks.len()
         );
         RECEIPT_PROFILE
@@ -323,6 +323,14 @@ fn main() -> ExitCode {
         eprintln!(
             "flowd: refusing to start: config.yaml declares `profile: protected` but this \
              install did not qualify as protected (see the failed checks above)"
+        );
+        return ExitCode::FAILURE;
+    }
+    // The `closed_account` block is that profile's one declaration, and it stands beside no `profile:`.
+    if config.profile == Some(forge_flowd_protocol::InstallProfile::ProtectedClosedAccount) {
+        eprintln!(
+            "flowd: refusing to start: config.yaml declares `profile: protected-closed-account`; that profile is \
+             declared by a `closed_account:` block"
         );
         return ExitCode::FAILURE;
     }

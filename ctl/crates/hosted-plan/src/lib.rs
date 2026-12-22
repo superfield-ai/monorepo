@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use forge_ci::hosted_plan_adapter::PlanService;
-use forge_core::attempt_proof::{self, AttemptPin, AttemptSaid};
+use forge_core::attempt_proof::{self, AttemptPin, AttemptSaid, LandingKeys};
 use forge_core::batches::BatchRecord;
 use forge_core::config::{Config, Overrides};
 use forge_core::exit::EXIT_CAPABILITY;
@@ -21,7 +21,7 @@ use forge_core::hosted_plan::{
 use forge_core::plan::schema::QUEUE_POLICY_FORMAT_VERSION;
 use forge_core::plan::{find_noted_commit, CommitNote, SaveOutcome};
 use forge_core::{claim_state, ClaimState, Database, FeatureKind, FeatureStatus};
-use forge_flowd_protocol::{OperationId, TrustedExecutor};
+use forge_flowd_protocol::OperationId;
 use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
 use forgectl::{now_secs, Commands};
 
@@ -319,7 +319,7 @@ fn digest_of(request: &HostedPlanRequest) -> Result<String, HostedPlanError> {
 /// One flowd attempt, as flowd told this program about it.
 struct Attempt<'a> {
     project: &'a str,
-    keys: &'a [TrustedExecutor],
+    keys: &'a LandingKeys,
     execution_id: OperationId,
     said: AttemptSaid,
 }
@@ -1019,7 +1019,7 @@ fn park_failed_run(
     let run = match attempt {
         None => queue::adopt_ledger_red(db, &record.name, now)?,
         Some(attempt) => {
-            let red = attempt_proof::prove_red(&attempt.pin(&record), &attempt.said)
+            let red = attempt_proof::prove_red(&attempt.pin(&record), &attempt.said, attempt.keys)
                 .map_err(|why| HostedPlanError::refused("candidate_not_red", why))?;
             queue::adopt_attempt_red(db, &record.name, &red, now)?
         }

@@ -597,11 +597,11 @@ fn resolve_merge_feature(
         Some(push) => check_push_credential(request, ctx, push).err(),
     };
 
-    // A protected gate (this node qualified as protected) always requires a
-    // verified receipt from a protected issuer; a developer gate requires
-    // one when the project names trusted executors (§7.2, §7.3,
-    // `signed-receipts`).
-    let protected_gate = ctx.install_profile == forge_flowd_protocol::InstallProfile::Protected;
+    // A protected gate (this node qualified as protected, or as a closed
+    // account) always requires a verified receipt from an issuer whose
+    // profile satisfies its own; a developer gate requires one when the
+    // project names trusted executors (§7.2, §7.3, `signed-receipts`).
+    let protected_gate = ctx.install_profile != forge_flowd_protocol::InstallProfile::Developer;
     let mut receipt_digest = None;
     let mut receipt_check: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>> =
         None;

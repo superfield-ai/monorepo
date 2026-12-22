@@ -351,6 +351,11 @@ pub enum InstallProfile {
     /// Qualified protected install: a separate service account owns the
     /// socket, config, policy and push key, and the worker has no path to them.
     Protected,
+    /// The closed-account install (`forge_flowd::closed_account`, `daemon.md` §9.5): flowd runs as the host's one
+    /// product account, and only root can hand it the receipt key. It is another boundary than `Protected`, so no
+    /// verifier takes it for one. An operator opts in to it for one key by name.
+    #[serde(rename = "protected-closed-account")]
+    ProtectedClosedAccount,
 }
 
 impl InstallProfile {
@@ -358,6 +363,17 @@ impl InstallProfile {
         match self {
             InstallProfile::Developer => "developer",
             InstallProfile::Protected => "protected",
+            InstallProfile::ProtectedClosedAccount => "protected-closed-account",
+        }
+    }
+
+    /// Whether evidence of this profile may pass a gate of `gate`'s profile. A gate takes nothing weaker than itself,
+    /// and a protected gate takes no closed account.
+    pub fn satisfies(self, gate: InstallProfile) -> bool {
+        match gate {
+            InstallProfile::Developer => true,
+            InstallProfile::Protected => self == InstallProfile::Protected,
+            InstallProfile::ProtectedClosedAccount => self != InstallProfile::Developer,
         }
     }
 }
@@ -375,8 +391,9 @@ impl std::str::FromStr for InstallProfile {
         match s.trim().to_ascii_lowercase().as_str() {
             "developer" => Ok(InstallProfile::Developer),
             "protected" => Ok(InstallProfile::Protected),
+            "protected-closed-account" => Ok(InstallProfile::ProtectedClosedAccount),
             other => Err(format!(
-                "unknown install profile '{other}' (expected 'developer' or 'protected')"
+                "unknown install profile '{other}' (expected 'developer', 'protected' or 'protected-closed-account')"
             )),
         }
     }

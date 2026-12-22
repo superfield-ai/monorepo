@@ -503,7 +503,11 @@ impl AttemptEngine {
             }
         }
         self.advance(record, AttemptState::Succeeded, now)?;
-        // `crate::closed_account`: the last look comes directly before the signature.
+        // `crate::closed_account`: the last look comes directly before the signature. With no guard there is no verdict,
+        // so a record that an earlier start made under that profile is not signed as one.
+        if self.protection.is_none() && record.profile == crate::closed_account::RECEIPT_PROFILE {
+            record.profile = forge_flowd_protocol::InstallProfile::Developer;
+        }
         if let Some(guard) = &self.protection {
             let verdict = guard.verdict(record.execution_id);
             record.profile = match verdict {

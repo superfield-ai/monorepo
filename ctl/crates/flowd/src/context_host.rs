@@ -602,7 +602,9 @@ impl ContextHost {
                 ],
                 vec!["protection from the flowd service account itself"],
             ),
-            InstallProfile::Developer => (
+            // Another process of the one product account could reach the stores, so custody is not claimed for a closed
+            // account either.
+            InstallProfile::Developer | InstallProfile::ProtectedClosedAccount => (
                 vec![
                     Guarantee {
                         name: "authenticated_carrier",

@@ -68,7 +68,8 @@ impl Qualification {
                 "flowd: install profile: protected ({} protected checks passed)",
                 self.checks.len()
             ),
-            InstallProfile::Developer => {
+            // `closed_account::qualify` prints its own line, and `qualify` here never earns that profile.
+            InstallProfile::Developer | InstallProfile::ProtectedClosedAccount => {
                 let reasons: Vec<String> = self
                     .failed()
                     .map(|check| {

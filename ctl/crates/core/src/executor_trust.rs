@@ -427,6 +427,20 @@ pub fn verify(
     step: &str,
     now: u64,
 ) -> Result<(), String> {
+    verify_from(policy, receipt, source_oid, step, now, None)
+}
+
+/// [`verify`], which also takes a receipt of the closed-account profile from the one key `closed_account_key` names.
+/// `None` is [`verify`] itself: only a `protected` install counts. A plan store's policy cannot ask for this. Only
+/// `attempt_proof` does, on an operator's own flag.
+pub fn verify_from(
+    policy: &TrustPolicy,
+    receipt: &ExecutionReceipt,
+    source_oid: &str,
+    step: &str,
+    now: u64,
+    closed_account_key: Option<&str>,
+) -> Result<(), String> {
     let p = &receipt.payload;
     forge_flowd_protocol::receipt_canon::check_versions(p).map_err(|e| e.to_string())?;
     if let Some(r) = policy.revoked.iter().find(|r| r.key_id == p.key_id) {
@@ -468,7 +482,12 @@ pub fn verify(
     if p.source_oid != source_oid {
         return Err("receipt is bound to a different commit".to_string());
     }
-    if p.install_profile != InstallProfile::Protected {
+    let accepted = match p.install_profile {
+        InstallProfile::Protected => true,
+        InstallProfile::ProtectedClosedAccount => closed_account_key == Some(p.key_id.as_str()),
+        InstallProfile::Developer => false,
+    };
+    if !accepted {
         return Err(format!(
             "receipt came from a {} install, not a protected one",
             p.install_profile.as_str()

@@ -84,7 +84,7 @@ pub struct ServerInfo {
     pub installation: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "4")]
     pub profiles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Qualified install profile: "developer" or "protected" (daemon.md §9).
+    /// Qualified install profile: "developer", "protected" or "protected-closed-account" (daemon.md §9).
     #[prost(string, tag = "5")]
     pub install_profile: ::prost::alloc::string::String,
     /// Supported workflow format_version values (workflow-version-envelope-wiring).
