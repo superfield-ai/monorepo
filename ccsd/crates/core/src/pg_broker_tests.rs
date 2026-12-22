@@ -2401,6 +2401,9 @@ struct Scripted {
     /// The first grant's window is stretched to this many seconds, so a slow
     /// first reauthorization does not reach the window's end.
     first_window_secs: Option<u64>,
+    /// How long the first grant takes, as a slow connection setup does. The
+    /// window is counted from before it.
+    connect_takes: Duration,
     reauths: AtomicU64,
     /// Set by the test to end a [`Step::Held`] call.
     release: AtomicBool,
@@ -2410,6 +2413,7 @@ struct Scripted {
 
 impl Authority for Scripted {
     fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        std::thread::sleep(self.connect_takes);
         let mut g = self.core.connect(c)?;
         if let Some(secs) = self.first_window_secs {
             g.auth.expires_at = g.auth.authorized_at + secs;
@@ -2439,11 +2443,22 @@ impl Authority for Scripted {
     }
 }
 
+/// [`scripted_broker_after`] with a first grant that answers at once.
+fn scripted_broker(
+    e: &Env,
+    steps: &[Step],
+    first_window_secs: Option<u64>,
+    f: impl FnOnce(PgBroker) -> PgBroker,
+) -> (Running, Arc<Scripted>) {
+    scripted_broker_after(e, Duration::ZERO, steps, first_window_secs, f)
+}
+
 /// A broker in front of the shared Postgres whose reauthorizations follow
 /// `steps`, changed by `f` before it runs. Returns the broker and its
 /// authority, for the reauthorization count.
-fn scripted_broker(
+fn scripted_broker_after(
     e: &Env,
+    connect_takes: Duration,
     steps: &[Step],
     first_window_secs: Option<u64>,
     f: impl FnOnce(PgBroker) -> PgBroker,
@@ -2463,6 +2478,7 @@ fn scripted_broker(
         },
         steps: std::sync::Mutex::new(steps.iter().copied().collect()),
         first_window_secs,
+        connect_takes,
         reauths: AtomicU64::new(0),
         release: AtomicBool::new(false),
         held_returned: AtomicBool::new(false),
@@ -2503,28 +2519,56 @@ fn hold_for(c: &mut Client, secs: u64) -> Option<(Duration, String)> {
     None
 }
 
-/// A held connection whose first reauthorization misses with `miss` and
-/// whose later ones pass. With `defeat` the broker closes on the first miss,
-/// as before. Returns the held connection's first failure.
-fn one_miss(miss: Declined, defeat: bool) -> Option<(Duration, String)> {
+/// The first window of a run whose scripted answer must reach a connection
+/// that is still inside its window. The first poll is half of it after the
+/// broker asked, so the other half is what a busy host may delay the setup
+/// and the poll by.
+const SCRIPTED_WINDOW_SECS: u64 = 30;
+
+/// A held connection whose setup takes `connect_takes`, whose first
+/// reauthorization misses with `miss` and whose later ones pass. `f` changes
+/// the broker. Returns the held connection's first failure.
+fn one_miss_after(
+    connect_takes: Duration,
+    miss: Declined,
+    f: impl FnOnce(PgBroker) -> PgBroker,
+) -> Option<(Duration, String)> {
     let e = env();
-    let (b, authority) = scripted_broker(&e, &[Step::Miss(miss)], None, |b| {
+    let script = [Step::Miss(miss)];
+    let window = Some(SCRIPTED_WINDOW_SECS);
+    let (b, authority) = scripted_broker_after(&e, connect_takes, &script, window, f);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    let begun = Instant::now();
+    // The miss, the retry that passes, and the next poll: the third call is
+    // asked only once the retry was answered.
+    loop {
+        if let Err(err) = c.query("select current_user") {
+            return Some((begun.elapsed(), err));
+        }
+        if authority.reauths.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(120),
+            "the connection was not reauthorized after the miss"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    c.query("select current_user")
+        .err()
+        .map(|err| (begun.elapsed(), err))
+}
+
+/// [`one_miss_after`] a quick setup. With `defeat` the broker closes on the
+/// first miss, as before.
+fn one_miss(miss: Declined, defeat: bool) -> Option<(Duration, String)> {
+    one_miss_after(Duration::ZERO, miss, |b| {
         if defeat {
             b.defeat_close_on_first_miss()
         } else {
             b
         }
-    });
-    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
-    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
-    let failed = hold_for(&mut c, 9);
-    if failed.is_none() {
-        assert!(
-            authority.reauths.load(Ordering::SeqCst) >= 3,
-            "the connection was not reauthorized after the miss"
-        );
-    }
-    failed
+    })
 }
 
 #[test]
@@ -2548,6 +2592,36 @@ fn defeat_run_closing_on_the_first_miss_cuts_the_held_connection() {
     assert!(
         failed.is_some(),
         "the held connection survived the defeat run"
+    );
+}
+
+/// Longer than half the window, so a first poll counted from the relay's
+/// start falls past the window's end, with seconds to spare on both sides.
+const SLOW_SETUP: Duration = Duration::from_secs(SCRIPTED_WINDOW_SECS / 2 + 3);
+
+/// The first poll is counted from when the broker asked, so a setup that used
+/// more than half the window leaves a missed reauthorization time to be
+/// retried.
+#[test]
+fn a_slow_setup_still_leaves_a_missed_first_reauthorization_time_to_retry() {
+    let miss = Declined::Unavailable(CallPhase::Reply);
+    let failed = one_miss_after(SLOW_SETUP, miss, |b| b);
+    assert_eq!(
+        failed, None,
+        "one miss after a slow setup cut the connection"
+    );
+}
+
+/// Defeat run: with the first poll counted from the relay's start, the same
+/// setup leaves one call, made at the window's end, and its miss cuts.
+#[test]
+fn defeat_run_a_first_poll_counted_from_the_relay_start_cuts_after_a_slow_setup() {
+    let miss = Declined::Unavailable(CallPhase::Reply);
+    let failed = one_miss_after(SLOW_SETUP, miss, |b| b.defeat_first_poll_from_relay_start());
+    let (_, err) = failed.expect("the held connection survived the defeat run");
+    assert!(
+        err.contains("no reauthorization within the authorization window"),
+        "cut for another reason: {err}"
     );
 }
 
@@ -2592,17 +2666,12 @@ fn a_window_with_no_reauthorization_is_refused_by_name_when_it_ends() {
     );
 }
 
-/// The first window of a run that must see its scripted refusal inside the
-/// window. The first poll is half of it after the relay starts, so the rest is
-/// what a busy host may delay the handshake and the poll by.
-const REFUSAL_WINDOW_SECS: u64 = 30;
-
 #[test]
 fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
     let e = env();
     let denied = crate::runtime::Refusal::Denied.code();
     let script = [Step::Miss(Declined::Refused(denied))];
-    let (b, authority) = scripted_broker(&e, &script, Some(REFUSAL_WINDOW_SECS), |b| b);
+    let (b, authority) = scripted_broker(&e, &script, Some(SCRIPTED_WINDOW_SECS), |b| b);
     let opened = Instant::now();
     let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
     assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
@@ -2622,7 +2691,7 @@ fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
     // window ends.
     assert_eq!(authority.reauths.load(Ordering::SeqCst), 1, "asked again");
     assert!(
-        opened.elapsed() < Duration::from_secs(REFUSAL_WINDOW_SECS),
+        opened.elapsed() < Duration::from_secs(SCRIPTED_WINDOW_SECS),
         "closed late"
     );
     assert!(
