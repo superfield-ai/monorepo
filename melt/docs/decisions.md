@@ -24,6 +24,17 @@ Choice:
 - The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
 Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
 
+## 2026-12-17: Melt reads no PDF files, and a consumer extracts its own text
+
+Status: owner decision of 17 December 2026, for feature `melt-inference-delete-pdf-text`. It changes direction. It reverses the two entries "2026-11-05: melt-inference buys `pdf-extract` on `lopdf`" and "2026-11-06: melt-inference drops `pdf-extract`". The owner's words: "think this is the category of thing a consumer of melt would implement in their flow", then "delete the pdf libs, force downstream to reimplement". On the one consumer that calls it: "carbonext will reimplement pdf".
+Choice:
+- `melt-inference` deletes its `pdf` module, `extract_pdf_text`, `PdfError` and `PdfLimits`, and no crate links `lopdf`. `scripts/check-melt-inference-deps.sh` refuses `lopdf` and `pdf-extract` in `Cargo.lock`.
+- `grounding::check_quotes` is unchanged and takes plain text from the caller.
+- Base64 PDF document blocks sent to a model, and their page count, stay.
+- No example crate, shim, re-export or deprecation period. Carbonext stays on its Melt pin until its own reader is ready.
+Alternatives: keep the parser behind a feature or in a separate crate (refused: the owner asked for the libraries to be deleted, and reading a file format is the consumer's work).
+Tests: `tests/melt-inference-deps-selftest.sh` fails a lock copy that gains `lopdf` or `pdf-extract`. `crates/melt-inference/tests/grounding.rs` passes unchanged.
+
 ## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
 
 Status: owner decision of 15 December 2026, for feature `docs-fastenv-isolation-not-separate-accounts`. It changes direction. The owner's words, relayed by the carbonext session with the owner's approval: "Drop separate accounts permanently from the carbonext design, and ensure we are not actively recommending it in ~/superfield/monorepo in blueprint or in melt. I think this is overzealous. There is a case for a certain amount of user separation, but not on every named service by default. Fastenv should be providing the majority of the isolation benefits, not the Linux OS." The rules are in [design/deploy.md](design/deploy.md), "Isolation between workloads", "The one-account model" and "Separate accounts".
@@ -373,6 +384,8 @@ Consequence: `docs/design/consumer-ci.md` describes tooling that is not used. Re
 
 ## 2026-11-06: melt-inference drops `pdf-extract` and reads PDF text with `lopdf` 0.47, so `ttf-parser` leaves the lock
 
+Reversed by the 2026-12-17 entry, "Melt reads no PDF files". This entry is history.
+
 Status: engineering choice decided from canon, for feature `melt-inference-pdf-drops-ttf-parser`. It amends the 2026-11-05 entry below. It changes no direction.
 Problem: `pdf-extract` 0.12.1, the newest release, requires `lopdf` ^0.42. `lopdf` 0.38 to 0.43 link `ttf-parser` unconditionally, so default features off could not remove it. `ttf-parser` is unmaintained with no fixed release (RUSTSEC-2026-0192). wham-font's guard (`wham/crates/wham-font/tests/no_ttf_parser.rs`) failed on main, and `ci/cargo-audit-ignore.toml` carried an ignore for it.
 Choice: melt-inference drops `pdf-extract` and pins `lopdf` `=0.47.0` with default features off. `lopdf` 0.45 and later have no `ttf-parser`. Font embedding moved to `skrifa` behind the `font_embedding` feature, which stays off. `pdf::extract_text` calls `Document::extract_text_chunks_with_limit` on every page, with `max_inflated_bytes` as lopdf's own per-page decompression limit. A chunk over that limit is `TooMuchContent`. A font lopdf cannot decode drops its own text. When no text is left, the first such error is `Malformed`. lopdf 0.47 repairs a damaged cross-reference table and skips a content stream it cannot find, so a page that names a content stream the file does not hold is refused as `Malformed` before extraction. Without that check a truncated file reads as `ImageOnly`. Every other bound in the 2026-11-05 entry is unchanged. The audit ignore is deleted. `crates/melt-inference/tests/no_ttf_parser.rs` reads the whole `Cargo.lock`, so it guards every melt crate.
@@ -382,6 +395,8 @@ Cost: `pdf-extract` placed text by position. `lopdf` breaks lines only at `T*`, 
 Tests: `crates/melt-inference/tests/pdf_text.rs` unchanged, and `crates/melt-inference/tests/no_ttf_parser.rs` with its defeat run `defeat_run_a_lock_with_lopdf_0_42_is_refused`. Setting `lopdf` back to `=0.42.0` fails `lock_file_has_no_ttf_parser_or_fontdue`.
 
 ## 2026-11-05: melt-inference buys `pdf-extract` on `lopdf` for PDF text, and bounds it as untrusted input
+
+Reversed by the 2026-12-17 entry, "Melt reads no PDF files". This entry is history.
 
 Status: engineering choice decided from canon, for feature `melt-pdf-text-extraction`. It changes no direction.
 Choice: `melt_inference::pdf::extract_text` turns PDF bytes into the source text `grounding::check_quotes` takes. The parser is bought: `pdf-extract` 0.12.1 lays out each page's text through the font encodings and ToUnicode maps, over `lopdf` 0.42.0 with default features off. Melt writes only the bounds and refusals around it (`docs/design/inference.md`, "PDF text"): a size limit before parsing, a Flate inflation budget checked before the parser inflates, LZW refused by name, encryption refused even with an empty user password, a page limit, a text limit, a timeout, and the parser run on its own thread so a panic becomes `PdfError::Malformed`. A PDF with pages and no text is refused as `ImageOnly`. It lives in melt-inference, unfeatured, beside the grounding check it serves.
