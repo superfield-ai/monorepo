@@ -9,6 +9,15 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## Unreleased
+
+- `ResolvedImage.config` is a `fastenv::oci_image::ImageConfiguration` with plain public fields. It was an `oci_spec::image::ImageConfiguration`. `melt-runtime` no longer links `oci-spec` (`docs/decisions.md`, 2026-12-17).
+- The fastenv library that `melt-runtime` and `melt-cli` link no longer carries clap. A consumer that builds the fastenv program passes `-p fastenv-cli` (was `-p fastenv`), as in `cargo build -p fastenv-cli --bin fastenv`.
+- **Breaking.** `melt-etl` no longer has an IMAP adapter: `melt_etl::imap` is deleted. A product that ingests mail implements the `Source` trait itself (`docs/decisions.md`, 2026-12-22).
+- **Breaking.** The `imap` feature of `melt-etl` is deleted, and async-imap leaves the dependency tree. A manifest that names the feature stops resolving.
+- **Breaking.** `melt_runtime::testmail` is deleted, with the `TestHelper::Mail` variant and the `testmail` row of `melt native-default-gate`. `melt new --ci forgectl` no longer lists the Greenmail image.
+- Breaking: `melt-inference` no longer reads PDF files. `extract_pdf_text`, `PdfError`, `PdfLimits` and the `pdf` module are removed, and `lopdf` leaves the lockfile (`melt-inference-delete-pdf-text`). `check_quotes` takes plain text: a consumer that grounds quotes against a PDF extracts the text itself. Base64 PDF document blocks sent to a model are unchanged.
+
 ## melt/v0.5.0
 
 - Commit: `f5fb2e6ca534885601dcd0e6af965ebf203e18d3` (chore(melt): melt crates move to 0.5.0), on the trunk. The melt crate version there is 0.5.0.

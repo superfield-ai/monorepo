@@ -1,4 +1,4 @@
-//! The launcher behind `testpg` and `testmail`: one process-wide [`Runtime`] on a persistent root, and the pinned
+//! The launcher behind `testpg`: one process-wide [`Runtime`] on a persistent root, and the pinned
 //! images pulled into it once.
 //!
 //! The root is `target/melt-test-runtime` of the build that holds this test binary, or the directory named by
@@ -637,7 +637,7 @@ mod tests {
 // ---------------------------------------------------------------------------------------------------------------
 // Backend selection for the helpers (feature `melt-runtime-testhelpers-native`).
 //
-// `testpg` and `testmail` run on melt-runtime's own launcher. They may be asked, explicitly, to run on the native
+// `testpg` runs on melt-runtime's own launcher. They may be asked, explicitly, to run on the native
 // fastenv provider instead. The legacy launcher stays the default and nothing falls back to it from a refused native
 // request. A native request is judged against what the native client has been observed to do, field by field. An
 // unobserved capability is unsupported, never passed (docs/design/deploy.md, "Native deployment client, as

@@ -11,13 +11,14 @@
 // proves `fastenv probe` and `fastenv exec` refuse by name and run no job.
 // The runs that need the grant live in tests/grant_host.rs.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output};
 
 use fastenv::grant::{self, Refusal};
 use fastenv::ns::seccomp;
-
-const FASTENV: &str = env!("CARGO_BIN_EXE_fastenv");
 
 /// The exact text of section 3 for the errno this host's probe sees.
 const SECTION_3: &str = "fastenv: refused: the fastenv host grant is missing on this host
@@ -34,7 +35,7 @@ fn granted() -> bool {
 /// `denied` with `errno`, so the host looks like one without that layer.
 fn fastenv_with_filter(args: &[&str], denied: &[libc::c_long], errno: i32) -> Output {
     let filter = seccomp::filter_denying(denied.iter().copied(), errno, false);
-    let mut cmd = Command::new(FASTENV);
+    let mut cmd = Command::new(fastenv_bin::path());
     cmd.args(args);
     // SAFETY: two syscalls on memory built before the fork.
     unsafe {
@@ -57,7 +58,10 @@ fn stderr(out: &Output) -> String {
 /// lines.
 #[test]
 fn defeat_run_1_probe_refuses_without_the_grant() {
-    let out = Command::new(FASTENV).arg("probe").output().unwrap();
+    let out = Command::new(fastenv_bin::path())
+        .arg("probe")
+        .output()
+        .unwrap();
     if granted() {
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         return;
@@ -78,7 +82,10 @@ fn defeat_run_1_probe_refuses_without_the_grant() {
     // `fastenv doctor` is a `redesign-pending` verb.
     #[cfg(feature = "redesign-pending")]
     {
-        let doctor = Command::new(FASTENV).arg("doctor").output().unwrap();
+        let doctor = Command::new(fastenv_bin::path())
+            .arg("doctor")
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&doctor.stdout);
         assert!(
             text.contains(&expected.to_string()),
@@ -156,7 +163,7 @@ fn defeat_run_9_exec_runs_no_job_without_a_layer() {
 #[test]
 fn a_docker_job_request_is_refused_by_the_binary() {
     let root = tempfile::tempdir().unwrap();
-    let out = Command::new(FASTENV)
+    let out = Command::new(fastenv_bin::path())
         .args(["--root", root.path().to_str().unwrap()])
         .args(["exec", "--backend", "docker", "any-fork", "--", "true"])
         .output()
@@ -176,10 +183,43 @@ fn a_docker_job_request_is_refused_by_the_binary() {
 #[cfg(feature = "redesign-pending")]
 #[test]
 fn no_require_tier_flag_exists() {
-    let out = Command::new(FASTENV)
+    let out = Command::new(fastenv_bin::path())
         .args(["exec", "--require-tier", "grant", "f", "--", "true"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("unexpected argument '--require-tier'"));
+}
+
+/// `--network` parses exactly the five words. `--backend docker` is refused right after parsing,
+/// so no case starts a job.
+// `fastenv exec` is a `redesign-pending` verb.
+#[cfg(feature = "redesign-pending")]
+#[test]
+fn exec_network_accepts_exactly_the_five_words() {
+    let run = |word: &str| {
+        Command::new(fastenv_bin::path())
+            .args(["exec", "--backend", "docker", "--network", word])
+            .args(["any-fork", "--", "true"])
+            .output()
+            .unwrap()
+    };
+    let words = [
+        "host",
+        "none",
+        "package-mirror-only",
+        "allowlist",
+        "audited-egress",
+    ];
+    for word in words {
+        let out = run(word);
+        assert_eq!(out.status.code(), Some(1), "{word}: {}", stderr(&out));
+    }
+    for word in ["Host", "audited", "package_mirror_only", "bridge", ""] {
+        let out = run(word);
+        assert_eq!(out.status.code(), Some(2), "{word:?}: {}", stderr(&out));
+    }
+    let listed = format!("[possible values: {}]", words.join(", "));
+    let out = run("bridge");
+    assert!(stderr(&out).contains(&listed), "{}", stderr(&out));
 }

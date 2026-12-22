@@ -1136,7 +1136,7 @@ fn step_build(run: &mut Run) -> Step {
     run.names.worker_image = Some((layouts.join("worker"), worker_d));
     // The shipped binaries this run starts, built into this test's own target directory.
     for (package, bin) in [
-        ("fastenv", "fastenv"),
+        ("fastenv-cli", "fastenv"),
         ("ccsd-core", "ccsd"),
         ("ccsd-core", "ccsd-ctl"),
         ("ccsd-core", "ccsd-pg-broker"),

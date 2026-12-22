@@ -21,6 +21,9 @@
 // only under `--test`), where `cfg(test)` is NOT set, so gating the module on
 // it would silently collect zero tests.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 mod gha_adapter {
     mod tests {
         use std::collections::BTreeMap;
@@ -226,7 +229,7 @@ mod gha_adapter {
         /// main.rs tests.
         #[test]
         fn cli_emit_and_import_roundtrip() {
-            let bin = env!("CARGO_BIN_EXE_fastenv");
+            let bin = crate::fastenv_bin::path();
             let tmp = tempfile::tempdir().expect("tempdir");
             let manifest_path = PathBuf::from(concat!(
                 env!("CARGO_MANIFEST_DIR"),

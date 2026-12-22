@@ -22,6 +22,7 @@
 # (ci/check-wham-excluded.sh).
 cdp-runner = "cdp-runner"
 fastenv = "fastenv"
+fastenv-cli = "fastenv"
 # contextctl is ctl's context assembly library, moved to the shared crates/ directory so a product worker can link it
 # (owner decision, 10 November 2026, melt/docs/decisions.md; feature contextctl-library-for-products). It is its own
 # product, `contextctl`. Built with default-features = false it links no ctl crate, no clap, no libc and no process
