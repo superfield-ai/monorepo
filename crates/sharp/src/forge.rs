@@ -43,8 +43,8 @@ pub enum ForgeUnsupported {
     SelectionFallsBack { reasons: Vec<String> },
     #[error("symbol selection needs a working tree, cargo metadata and rust-analyzer, so it cannot run from a commit of a bare repository")]
     SelectionNeedsWorkingTree,
-    #[error("no compile gate is known for this language")]
-    NoCompileGate,
+    #[error("the merge gate does not prove that this language compiles: {0}")]
+    NoCompileGate(String),
     #[error(
         "sharp claims no load test and states no cost for a host with many repositories and agents"
     )]
@@ -787,18 +787,58 @@ pub fn select_from_commit(request: &SelectionFromCommit) -> Result<SymbolSelecti
 
 // ── The gate and its cost ───────────────────────────────────────────────────
 
-// Plan: sharp-forge-typescript-gate (forge plan section 5 Sharp)
+// Plan: sharp-forge-typescript-gate (forge plan §5 Sharp)
 // Intent: a consumer knows which languages the merge gate proves compilation for.
-// Approach: `land::detect_gate` already picks `tsc --noEmit` for a tree with a root `tsconfig.json` and no root
-//           `Cargo.toml`. Two gaps are left. A tree with both runs `cargo check` only. The TypeScript path of the
-//           semantic ladder (`semantic_merge_ts`) runs no compile gate of its own.
-// Status: Rust answers yes. TypeScript and every other language are a refusal.
-/// Whether the land gate can prove compilation for `language` in this build.
-pub fn require_compile_gate(language: SourceLanguage) -> Result<(), ForgeUnsupported> {
-    match language {
-        SourceLanguage::Rust => Ok(()),
-        SourceLanguage::TypeScript | SourceLanguage::Other => Err(ForgeUnsupported::NoCompileGate),
+// Approach: `land::detect_gate` runs `tsc --noEmit` for a root `tsconfig.json` with no root `Cargo.toml`, in a
+//           landing and in a candidate. `require_compile_gate` names that command for one tree. Every TypeScript
+//           tree the gate does not prove, a tree with both root files among them, is a named refusal.
+// Status: implemented, compile only, untested. `semantic_merge_ts`, a library call no merge verb reaches, still
+//         gates nothing of its own.
+/// The command that proves `language` compiles when `commit_oid` passes the gate over `trunk_oid`, or the
+/// refusal that says why nothing does. The answer is about the whole tree as the compiler's own root file
+/// describes it: `cargo check` builds no tests, and `tsc` reads the files `tsconfig.json` names.
+pub fn require_compile_gate(
+    repo: &Path,
+    trunk_oid: &str,
+    commit_oid: &str,
+    language: SourceLanguage,
+) -> Result<Vec<String>, ForgeError> {
+    let repo = open_repo(repo)?;
+    let policy = land::load_trunk_policy(&repo, commit(&repo, trunk_oid)?.id)?;
+    let tree = commit(&repo, commit_oid)?.tree;
+    let no_gate = |why: &str| Err(ForgeUnsupported::NoCompileGate(why.to_string()).into());
+    if policy.gate_command.is_some() {
+        return no_gate("trunk's policy names its own gate, and sharp cannot say what it proves");
     }
+    let marker = match language {
+        SourceLanguage::Rust => "Cargo.toml",
+        SourceLanguage::TypeScript => "tsconfig.json",
+        SourceLanguage::Other => return no_gate("sharp knows no compiler for this language"),
+    };
+    let command = match land::detect_gate(&repo, tree, &policy)? {
+        Some((command, from)) if from == marker => command,
+        // The gate runs one command. A root `Cargo.toml` wins over a root `tsconfig.json`.
+        Some((command, _)) if gitlib::tree_lookup(&repo, tree, marker)?.is_some() => {
+            return no_gate(&format!(
+                "the tree has a {marker}, and the gate runs `{}` in its place",
+                command.join(" ")
+            ))
+        }
+        _ => return no_gate(&format!("the tree has no {marker} at its root")),
+    };
+    if language == SourceLanguage::TypeScript {
+        let entry = gitlib::tree_lookup(&repo, tree, marker)?;
+        let text = match entry {
+            Some(e) => gitlib::read_blob(&repo, e.id)?,
+            None => Vec::new(),
+        };
+        // `tsc --noEmit` does not follow project references, so a root file that only lists them checks nothing
+        // and passes.
+        if String::from_utf8_lossy(&text).contains("\"references\"") {
+            return no_gate("tsconfig.json uses project references, which `tsc --noEmit` skips");
+        }
+    }
+    Ok(command)
 }
 
 // Plan: sharp-forge-load-test (forge plan section 5 Sharp)
