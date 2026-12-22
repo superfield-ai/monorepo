@@ -147,6 +147,57 @@ fn merge_log(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>)
     Some(Value::Array(merged))
 }
 
+/// Two copies of the merge queue, ticket by ticket.
+///
+/// A ticket we did not touch is as they have it, gone included. One we added or entered again is ours. One we took
+/// out stays out. The order is theirs, with the tickets they do not have at the end, so a ticket that was saved
+/// first keeps its place. When both hold the same tickets the order is ours: [`publish`] reads back with the disk's
+/// copy as "mine", and an order alone must never make it write again.
+///
+/// A ticket they took out while we only composed it again stays out. It landed or left the line, and our composition
+/// asks for nothing.
+fn merge_line(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
+    let (Some(mine_a), Some(theirs_a)) = (array(mine), array(theirs)) else {
+        return merge_whole(base, mine, theirs);
+    };
+    let empty: Vec<Value> = Vec::new();
+    let base_a = array(base).unwrap_or(&empty);
+    if mine_a == base_a {
+        return theirs.cloned();
+    }
+    let ticket = |entry: &Value| entry.get("feature_id").cloned();
+    let find = |line: &[Value], id: &Option<Value>| -> Option<Value> {
+        line.iter().find(|entry| ticket(entry) == *id).cloned()
+    };
+    let entered = |entry: &Value| {
+        (
+            entry.get("branch_sha").cloned(),
+            entry.get("enqueued_at").cloned(),
+        )
+    };
+    let chosen = |id: &Option<Value>| -> Option<Value> {
+        let (b, m, t) = (find(base_a, id), find(mine_a, id), find(theirs_a, id));
+        match (&b, &m) {
+            _ if b == m => t,
+            (Some(read), Some(now)) if t.is_none() && entered(read) == entered(now) => None,
+            _ => m,
+        }
+    };
+    let mut ids: Vec<Option<Value>> = Vec::new();
+    for entry in theirs_a.iter().chain(mine_a) {
+        let id = ticket(entry);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.retain(|id| chosen(id).is_some());
+    let ours: Vec<Option<Value>> = mine_a.iter().map(ticket).collect();
+    if ours.len() == ids.len() && ids.iter().all(|id| ours.contains(id)) {
+        ids = ours;
+    }
+    Some(Value::Array(ids.iter().filter_map(chosen).collect()))
+}
+
 fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
     value.and_then(|value| value.as_object())
 }
@@ -154,4 +205,3 @@ fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
 fn array(value: Option<&Value>) -> Option<&Vec<Value>> {
     value.and_then(|value| value.as_array())
 }
-

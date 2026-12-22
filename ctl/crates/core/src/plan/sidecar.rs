@@ -976,6 +976,8 @@ pub(super) enum Rule {
     Whole,
     /// An append-only log: theirs, with whatever we appended re-appended.
     Log,
+    /// The merge queue: an ordered list of tickets, merged ticket by ticket.
+    Line,
 }
 
 /// `derived.json` is one map of features and nothing else.
@@ -996,13 +998,26 @@ pub(super) fn derived_rule(field: &str) -> Rule {
 /// `select_history` is the only append-only log in either file: two processes
 /// each recording a selection is not a conflict, and losing one of them would
 /// make `is_spinning` under-count exactly when two agents are churning.
+///
+/// `merge_queue` and `composition_conflicts` hold one entry per ticket. They once merged whole, and that lost
+/// tickets. A command reads the line before its save takes the write lock, so the second of two `queue-add`
+/// commands held a line without the first one's ticket. It wrote that line over the first, and both had said yes.
+/// The lock cannot fix that without being held from load to save, which [`crate::plan::lock`] rules out: a parent
+/// would wait for its own child. The merge fixes it, under the lock the save already holds.
+// Plan: no feature id yet; "Lost tickets" in docs/prototypes/forge-build-checklist.md
+// Intent: two writers of one unshared plan never lose a ticket that neither of them removed.
+// Approach: the three-way merge every other collection of this file has, one ticket at a time, in line order.
+// Status: implemented, compile only, untested. It is on for every plan. The file's format is the same.
 fn local_rule(field: &str) -> Rule {
     match field {
-        "flows" | "flow_executions" | "vendors" | "remediation_attempts" | "batches" => {
-            Rule::Entries
-        }
+        "flows"
+        | "flow_executions"
+        | "vendors"
+        | "remediation_attempts"
+        | "batches"
+        | "composition_conflicts" => Rule::Entries,
         "select_history" => Rule::Log,
-        "merge_queue" | "composition_conflicts" => Rule::Whole,
+        "merge_queue" => Rule::Line,
         _ => Rule::Whole,
     }
 }
@@ -1041,6 +1056,7 @@ fn merge(base: &Value, mine: &Value, theirs: &Value, rule: fn(&str) -> Rule) -> 
             Rule::Entries => merge_entries(b, m, t),
             Rule::Whole => merge_whole(b, m, t),
             Rule::Log => merge_log(b, m, t),
+            Rule::Line => merge_line(b, m, t),
         };
         if let Some(value) = value {
             merged.insert(field, value);
@@ -1051,7 +1067,7 @@ fn merge(base: &Value, mine: &Value, theirs: &Value, rule: fn(&str) -> Rule) -> 
 
 // The three-way merge helpers `publish` applies to one sidecar object —
 // `union`, `merge_entries` (with the lease rule of
-// `sync-all-clobbers-renewed-claim`), `merge_whole`, `merge_log`. One module
+// `sync-all-clobbers-renewed-claim`), `merge_whole`, `merge_log`, `merge_line`. One module
 // with this file; split out only for the navigation ceiling.
 include!("sidecar_merge.rs");
 
