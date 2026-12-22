@@ -1,0 +1,1 @@
+usage: ccsd-checkpoint-store --sink SOCKET --head-dir DIR --seed-file F --socket PATH

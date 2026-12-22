@@ -83,6 +83,8 @@ Development uses a local file sink with no host-compromise retention guarantee. 
 
 An attacker controlling core memory can forge later records and steal the audit key. Immutable storage protects acknowledged history within retention; it does not make a compromised host trustworthy. Seal failure blocks unseal. Core failure blocks new requests. An unavailable quorum blocks gated operations without reducing M. Existing upstream credentials have their recorded residual lifetime.
 
+The four audit programs are library entry points in `ccsd_audit::programs`: `ccsd_audit_shipper`, `ccsd_audit_sink`, `ccsd_audit_verifier` and `ccsd_checkpoint_store`, listed by binary name in `PROGRAMS`. Each takes the arguments after the program name and returns the exit status, and each binary under `ccsd/crates/audit/src/bin/` is one call of its function. An entry function is the whole program: a process calls one, once, from its main thread, before it starts any other thread or async runtime, and ends with the returned status. The caller does not read standard input, does not write to standard output, and installs no signal handler and no panic hook.
+
 ### The daemon's runtime configuration
 
 Since 6 November 2026 (`ccsd-daemon-attaches-runtime`) the shipped `ccsd` binary attaches a `Runtime` built from its command line, and from nothing else: no file, no environment variable. Code: `ccsd/crates/core/src/bin/ccsd.rs` (the entry point), `bin/ccsd/args.rs` (the flags) and `bin/ccsd/start.rs` (the start and shutdown sequence). Evidence: `ccsd/crates/core/tests/daemon_runtime.rs`, which starts the real `ccsd` and `ccsd-pg-broker` binaries.
