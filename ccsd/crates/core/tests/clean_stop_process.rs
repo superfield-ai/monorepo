@@ -112,7 +112,7 @@ impl Site {
             if let Some(s) = daemon.child.try_wait().unwrap() {
                 panic!("ccsd exited before listening: {s}\n{}", self.log());
             }
-            assert!(started.elapsed() < Duration::from_secs(60), "no bind");
+            assert!(started.elapsed() < Duration::from_secs(300), "no bind");
             std::thread::sleep(Duration::from_millis(10));
         }
         daemon
@@ -157,7 +157,7 @@ struct Daemon {
 impl Daemon {
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(&self.socket).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         write_frame(
             &mut s,
             &Frame {

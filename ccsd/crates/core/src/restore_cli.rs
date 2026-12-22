@@ -6,7 +6,7 @@
 //! exist yet, so no daemon can serve it. It runs `Runtime::restore` as the
 //! invoking user, who must be an administrator of the new store (the command
 //! makes the invoker the administrator). In its own module because
-//! `ccsd-ctl.rs` is near the source line ceiling.
+//! `programs/ccsd_ctl.rs` is near the source line ceiling.
 //!
 //! ```text
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32

@@ -136,24 +136,35 @@ impl Pool {
             let mut retired = Vec::new();
             let mut found = None;
             while let Some(i) = st.idle.pop_front() {
-                if !self.0.expired(&i, now) && !i.conn.is_broken() && !i.conn.idle_peer_closed() {
+                if !self.0.expired(&i, now) && !i.conn.is_broken() {
                     found = Some(i);
                     break;
                 }
                 st.open -= 1;
                 retired.push(i);
             }
-            if let Some(i) = found {
-                drop(st);
-                drop(retired);
-                return Ok(Pooled {
-                    conn: Some(i.conn),
-                    born: i.born,
-                    pool: self.0.clone(),
-                });
-            }
             if !retired.is_empty() {
                 self.0.freed.notify_one();
+            }
+            if let Some(i) = found {
+                // The socket is checked with the lock free. `open` still counts the connection, so no other checkout
+                // can take its slot meanwhile.
+                drop(st);
+                drop(retired);
+                if !i.conn.idle_peer_closed() {
+                    return Ok(Pooled {
+                        conn: Some(i.conn),
+                        born: i.born,
+                        pool: self.0.clone(),
+                    });
+                }
+                // The server left. Give up the slot, then carry on under the same lock, so a checkout with no time
+                // left to wait can still replace the connection.
+                drop(i);
+                st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.open -= 1;
+                self.0.freed.notify_one();
+                continue;
             }
             if st.open < self.0.max {
                 st.open += 1;

@@ -167,13 +167,15 @@ impl Pki {
 }
 
 /// A deterministic body made on the fly, never held whole. At `hook_at` bytes it runs `hook` once before it
-/// yields another byte.
+/// yields another byte. `end_hook` runs once when the source is asked for a byte past the last one, which is after
+/// every byte was written to the reply and before the server's last proof of the claim.
 struct Pattern {
     len: u64,
     pos: u64,
     seed: u64,
     hook_at: u64,
     hook: Option<Box<dyn FnOnce() + Send>>,
+    end_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Pattern {
@@ -184,6 +186,7 @@ impl Pattern {
             seed,
             hook_at: u64::MAX,
             hook: None,
+            end_hook: None,
         }
     }
 
@@ -212,6 +215,11 @@ impl Read for Pattern {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pos >= self.hook_at {
             if let Some(hook) = self.hook.take() {
+                hook();
+            }
+        }
+        if self.pos == self.len {
+            if let Some(hook) = self.end_hook.take() {
                 hook();
             }
         }
@@ -368,6 +376,7 @@ use melt_queue::payload::{PayloadSource, StoredPayload};
 struct MemSource {
     entries: Mutex<std::collections::HashMap<String, (u64, u64, Option<String>)>>,
     hook: Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>>,
+    end_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MemSource {
@@ -395,6 +404,7 @@ impl PayloadSource for MemSource {
         if let Some((at, hook)) = self.hook.lock().unwrap().take() {
             body = body.with_hook(at, hook);
         }
+        body.end_hook = self.end_hook.lock().unwrap().take();
         Ok(Some(StoredPayload {
             length: len,
             sha256: declared.unwrap_or_else(|| Pattern::sha256(len, seed)),
@@ -691,6 +701,9 @@ fn a_pre_claimed_task_keeps_the_proof_lease_token_heartbeat_complete_and_fail() 
 /// A pre-claimed over-bound payload is read under the claim, and the lease expires after 128 KiB of a 1 MiB read.
 /// Returns how many bytes reached the worker and whether the stream was then reset. The claim is proven again every
 /// 64 KiB, so a live re-check stops the stream soon after the expiry.
+///
+/// A reset drops the bytes the worker has not read yet. The server's last proof therefore waits until the worker
+/// holds all 1 MiB, so the count is what the server let through and does not depend on how fast the worker reads.
 fn recheck_case(env: &Env) -> (u64, bool) {
     let source = env.with_source();
     env.handler.set_payload_limits(PayloadLimits {
@@ -724,6 +737,11 @@ fn recheck_case(env: &Env) -> (u64, bool) {
                 .unwrap();
         }),
     ));
+    let (all_read, wait_all_read) = std::sync::mpsc::channel::<()>();
+    *source.end_hook.lock().unwrap() = Some(Box::new(move || {
+        // The bound only keeps a broken stream from hanging the test: the count assertions then fail.
+        let _ = wait_all_read.recv_timeout(std::time::Duration::from_secs(120));
+    }));
     let mut reply = env
         .client
         .call_reading(
@@ -748,7 +766,13 @@ fn recheck_case(env: &Env) -> (u64, bool) {
     loop {
         match reply.read_chunk(&mut buf) {
             Ok(0) => return (counted, false),
-            Ok(n) => counted += n as u64,
+            Ok(n) => {
+                counted += n as u64;
+                if counted == len {
+                    // The receiver is gone when the server already stopped the stream.
+                    let _ = all_read.send(());
+                }
+            }
             Err(_) => return (counted, true),
         }
     }

@@ -223,7 +223,7 @@ fn a_pg_workload_names_a_configured_broker_and_is_checked_by_name() {
     assert!(w.scopes.contains("connect"));
     assert_eq!(
         w.service_id(),
-        ccsd_core::broker_supervisor::workload_service_id("app")
+        crate::broker_supervisor::workload_service_id("app")
     );
 
     assert!(err(&["--pg-workload", &good]).contains("--pg-workload needs --store"));
@@ -348,7 +348,7 @@ fn fastenv_needs_a_store_and_a_fastenv_workload_needs_fastenv() {
     assert_eq!(s.fastenv, [PathBuf::from("fastenv.json")]);
     assert_eq!(
         s.workloads[0].service_id(),
-        ccsd_core::broker_supervisor::fastenv_service_id("render")
+        crate::broker_supervisor::fastenv_service_id("render")
     );
 }
 
@@ -590,7 +590,7 @@ fn open_config_for_test(s: StoreArgs) -> RuntimeConfig {
 /// ADR 0010: a start that cannot write its journal says so in words.
 #[test]
 fn a_start_stopped_by_a_journal_fault_names_the_files() {
-    use ccsd_core::runtime::Refusal;
+    use crate::runtime::Refusal;
     let named = start::refusal_name(&Refusal::JournalFault);
     assert_eq!(named, start::refusal_name(&Refusal::Unavailable));
     assert!(named.contains("journal"), "{named}");
@@ -618,7 +618,7 @@ const HARDENED_CUSTODY: [&str; 15] = [
 
 #[test]
 fn hardened_needs_the_seal_service_whatever_else_is_given() {
-    use ccsd_core::platform::Profile;
+    use crate::platform::Profile;
     let e = seal_peer_of(Profile::Hardened, Some(65534), false, None, None).unwrap_err();
     assert!(e.contains("needs --seal-service"), "{e}");
     let e = seal_peer_of(Profile::Hardened, Some(65534), false, None, Some([3; 32])).unwrap_err();
@@ -633,7 +633,7 @@ fn hardened_needs_the_seal_service_whatever_else_is_given() {
 
 #[test]
 fn hardened_needs_the_checkpoint_store_in_its_hardened_profile() {
-    use ccsd_core::platform::Profile;
+    use crate::platform::Profile;
     let e = hardened_checkpoint_check(Profile::Hardened, None).unwrap_err();
     assert!(e.contains("needs --checkpoint-socket"), "{e}");
     let e = hardened_checkpoint_check(Profile::Hardened, Some(false)).unwrap_err();

@@ -1,0 +1,1 @@
+usage: ccsd-audit-sink --dir DIR --socket PATH [--socket-gid GID]

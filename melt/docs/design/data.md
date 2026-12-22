@@ -15,6 +15,7 @@ Every registry access is audited. A write's audit record is durable if and only 
 - `Registry::create` and `Registry::get` take a connection from the registry's own pool. Each commits on its own.
 - `Registry::create_in_tx` and `Registry::get_in_tx` take a `melt_pg::Transaction` the caller holds. The transaction must be on the app database, as the app role. The caller commits or rolls back.
 - Each pair shares one body (`create_on`, `get_on`). The body runs its statements through a small trait that both a pooled connection and a transaction implement. The only difference between the forms is where a write's audit entry goes.
+- `Registry::get_many` and `Registry::get_many_in_tx` read many entities in one call. "Reading many entities" covers them.
 
 ## Where the audit entry goes
 
@@ -121,6 +122,61 @@ Tests, on real Postgres, in `crates/melt-data/tests/seed.rs`. A second connectio
 - Every attempt lost: five attempts, four retry lines, an error naming `40P01`, and `schema_meta` unchanged.
 - Another SQLSTATE: one attempt, counted by a sequence. A `40001` is retried.
 - Defeat run: with the bound at one attempt, the first test fails.
+
+## Reading many entities
+
+Built in feature `melt-data-registry-reads-many-entities-in-one-call`.
+
+### The API
+
+`Registry::get_many(who, ids)` uses the registry's own pool. `Registry::get_many_in_tx(tx, who, ids)` uses the caller's open transaction, so it sees uncommitted rows. Both share one body, `get_many_on`. Each returns one result for each requested position, in the order asked. A found entity is what `get` returns for that id. A missing one is `Ok(None)`.
+
+`MAX_READ_MANY` is 1000. A caller splits a longer list. There is no tenant form. Like `get`, `get_many` does not check tenants.
+
+### The order of one call
+
+1. Check the input in this process. An empty list returns at once. No connection is taken.
+2. Look up the type of every id in one statement. It reads `id` and `type` only.
+3. Seal every entry. Send one insert for each requested position to the audit database in one `query_pipelined` call. Go on only when every insert succeeded.
+4. Fetch the entities that were found, in one statement. It names only the ids whose entries say `allowed`.
+5. Load the definitions of their types in one statement. Compile each schema once.
+6. Open each entity.
+
+The app database sees at most three statements, whatever the number of ids or types. When no id is found it sees one.
+
+### Audit
+
+The rule is Blueprint DATA-D-010, followed as written ("Many reads keep one audit transaction for each entry", `docs/decisions.md`, 2026-12-21). Each entry is saved on its own, in its own transaction. No two entries share a transaction. The inserts travel together in one round trip. All are committed before any property is fetched.
+
+A found id gets `read`, its type, and `allowed`. An unknown id gets `read`, `unknown`, and `denied`. Every other field is what `get` writes. An id given twice gets two entries. Ids are stored in canonical lowercase form. `get` stores the text it was given, so the two differ only for a caller that passes another form. Each justification is sealed once for each entry, under that entry's resource type and id.
+
+Entries saved one by one still show that they were read together: their times are close and the actor is the same. This design does not hide it. The server commits once for each entry. The saving is in round trips and pool checkouts.
+
+### Refusals of the whole call
+
+The outer result is an error and no property is returned.
+
+- An entry cannot be sealed or written: `AuditUnavailable`. No property is fetched. A sealing failure stores no entry. A failed insert does not undo the others, so the log can show `allowed` reads that returned nothing. After a lost connection the caller cannot know which entries were stored.
+- A statement on the app database fails: `Pg`. When the fetch failed, the entries stay.
+- An id is not a UUID, or there are more than `MAX_READ_MANY` ids: `BadInput`, before any statement and any entry.
+
+### Failures of one entity
+
+A bad envelope, a KMS error, a corrupt row, a type definition that does not load, or a sensitive type with no KMS is the result of that position only. An entity deleted between the lookup and the fetch is `None` with its `allowed` entry, as for `get`. An id that appears between them is `None` with its `denied` entry.
+
+### On a caller's transaction
+
+The entries go straight to the audit database, so they stay after a rollback. A failed app statement aborts the caller's transaction, and it then cannot commit. A refused input, a refused audit write, or one entity that does not open runs no failing statement there, so the caller can go on.
+
+### Tests
+
+- `crates/melt-data/src/registry/many_read_tests.rs`, in the crate because the statement runner is private, on real Postgres: the statement counts, no statement for refused input, the entries already visible to a second connection when the fetch is issued, a delete and an insert between the lookup and the fetch, and one refused entry that stops the fetch.
+- `crates/melt-data/tests/audit.rs`: results and audit rows equal to `get`, one `xmin` for each row, justifications, a full list of unknown ids, the refusal before any fetch, and damaged entities.
+- `crates/melt-data/tests/registry_in_tx.rs`: the uncommitted entity, the rollback, and which refusals leave the caller's transaction usable.
+- Defeat run 1: with the audit write after the entity fetch, the order test (`every_entry_is_committed_before_the_first_property_is_fetched`) and `a_many_read_is_audited_before_any_property_is_fetched` fail.
+- Defeat run 2: with the shared body looping over `get_on`, `the_statement_count_does_not_grow_with_the_ids_or_the_types` fails.
+- Defeat run 3: with the inserts in one transaction, the `xmin` check in `many_reads_match_single_reads_in_results_and_in_audit_rows` fails.
+- Defeat run 4: with `query_pipelined` waiting for each reply, the fake server test in `melt-pg` fails.
 
 ## Large content in chunks
 

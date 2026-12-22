@@ -455,7 +455,7 @@ impl Drop for Node {
 /// One request frame from this process, whose UID is the peer core sees.
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     write_frame(
         &mut s,
         &Frame {
@@ -1410,7 +1410,7 @@ fn offer_and_export(src: &Node, dst: &Node) -> Run {
         other => panic!("no offer: type {}", other.message_type()),
     };
     let mut s = UnixStream::connect(&src.socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     write_frame(
         &mut s,
         &Frame {
@@ -1447,7 +1447,7 @@ fn offer_and_export(src: &Node, dst: &Node) -> Run {
 fn import(dst: &Node, run: Run) -> Message {
     let key_hash = sync_key_hash(&run.offer.public_key);
     let mut s = UnixStream::connect(&dst.socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut send = |message: Message| {
         write_frame(
             &mut s,

@@ -14,16 +14,16 @@ The `after` edges in `deploy/deploy.yaml` fix this order:
 
 ## Before the first deploy
 
-- Build every binary and image on a development or control host. Never build one on a staging or production host. A step there only installs, verifies and runs what was built.
-- Have an administrator set up the host once. Superfield's tools need no root. These specs and steps use directories that only an administrator can make. On the serving host, the administrator makes `/var/lib/ccsd/__NAME__`, `/var/lib/melt/__NAME__`, `/etc/__NAME__` and `/srv/images`, owned by your user, mode 0700. On the build host, the administrator makes `/srv/images` the same way. `USER` and `GROUP` below are what `id -un` and `id -gn` print for you. The `cgroup:` line of the specs needs no setup, because only a root deploy uses it. melt takes its limits from your user's own cgroup. On a host that gives none, services run without limits, and `melt deploy` warns `no cgroup limits`.
+- First, make the directories, mode 0700, before any other step on any host. Every host path of the serving host and the build host starts with `__HOST_DIR__`, so no step needs an administrator. A host whose serving account has another home passes `--host-dir` to `melt new` when it scaffolds. The control host's ssh forward binds the seal socket under `__HOST_DIR__/ccsd`, so the serving host's line runs before it. The `cgroup:` line of the specs needs no setup, because only a root deploy reads it. melt takes its limits from your user's own cgroup. On a host that gives none, services run without limits, and `melt deploy` warns `no cgroup limits`.
 
   ```sh
-  # Run once on the serving host, as the administrator.
-  install -d -m 0700 -o USER -g GROUP /var/lib/ccsd/__NAME__ /var/lib/melt/__NAME__ /etc/__NAME__ /srv/images
-  # Run once on the build host, as the administrator.
-  install -d -m 0700 -o USER -g GROUP /srv/images
+  # On the serving host.
+  mkdir -p -m 700 __HOST_DIR__ __HOST_DIR__/melt __HOST_DIR__/ccsd __HOST_DIR__/images __HOST_DIR__/secrets
+  # On the build host.
+  mkdir -p -m 700 __HOST_DIR__ __HOST_DIR__/images
   ```
 
+- Build every binary and image on a development or control host. Never build one on a staging or production host. A step there only installs, verifies and runs what was built.
 - Add the binaries `__NAME__-server` and `__NAME__-worker`. Each must answer `GET /health` on its `LISTEN_ADDR`. Each reads every secret from the `_FILE` path its `env` names.
 - Build each binary static, for example with `--target x86_64-unknown-linux-musl`. `melt image build` refuses a dynamically linked binary.
 - Put the schema in `db/schema.json`, the wanted schema `melt migrate schema` makes the database match. It holds `CREATE` statements and grants only, one per object. The image build below puts it at `/app/web/schema.json`.
@@ -31,18 +31,18 @@ The `after` edges in `deploy/deploy.yaml` fix this order:
 - Put your own user and group on each `user:` line of `deploy/deploy.yaml`, as `user: "UID:GID"` with the numbers `id -u` and `id -g` print. `melt deploy` gives a workload's secret files to its `user`, and only root can give a file to another user. A service that has a secret and another user stops the deploy before any job or service runs.
 
 ```sh
-melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-server --out /srv/images/__NAME__-server
-melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-worker --out /srv/images/__NAME__-worker
-melt image build --binary "$(command -v melt)" --assets db --out /srv/images/__NAME__-migrate
+melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-server --out __HOST_DIR__/images/__NAME__-server
+melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-worker --out __HOST_DIR__/images/__NAME__-worker
+melt image build --binary "$(command -v melt)" --assets db --out __HOST_DIR__/images/__NAME__-migrate
 ```
 
 When the host that serves the release is another host, copy each layout directory to the same path there, and install `melt`, `ccsd`, `ccsd-ctl` and `ccsd-pg-broker` there from a build host too. Check that the SHA-256 of each installed program equals the one the build host has: run the `sha256sum` line below on both and compare. On the serving host, check each image against the digest on its `image:` line. `melt image verify` compares the layout's image with the digest in `TARGET_DIGEST`, and exits 1 when they differ.
 
 ```sh
 sha256sum "$(command -v melt)" "$(command -v ccsd)" "$(command -v ccsd-ctl)" "$(command -v ccsd-pg-broker)"
-TARGET_DIGEST=sha256:SERVER_DIGEST melt image verify /srv/images/__NAME__-server
-TARGET_DIGEST=sha256:WORKER_DIGEST melt image verify /srv/images/__NAME__-worker
-TARGET_DIGEST=sha256:MIGRATE_DIGEST melt image verify /srv/images/__NAME__-migrate
+TARGET_DIGEST=sha256:SERVER_DIGEST melt image verify __HOST_DIR__/images/__NAME__-server
+TARGET_DIGEST=sha256:WORKER_DIGEST melt image verify __HOST_DIR__/images/__NAME__-worker
+TARGET_DIGEST=sha256:MIGRATE_DIGEST melt image verify __HOST_DIR__/images/__NAME__-migrate
 ```
 
 ## The first deploy
@@ -78,7 +78,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
    while true; do
      ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
        -o StrictHostKeyChecking=yes \
-       -R "/var/lib/ccsd/__NAME__/seal.sock:$HOME/ccsd-seal/__NAME__/seal.sock" SERVING_HOST
+       -R "__HOST_DIR__/ccsd/seal.sock:$HOME/ccsd-seal/__NAME__/seal.sock" SERVING_HOST
      sleep 5
    done &
    ```
@@ -89,7 +89,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 
    ```sh
    # On the serving host.
-   audit=/var/lib/ccsd/__NAME__/audit
+   audit=__HOST_DIR__/ccsd/audit
    mkdir -p -m 700 "$audit" "$audit/sink" "$audit/verifier"
    [ -e "$audit/verifier/seed" ] || ccsd-ctl verifier-key create "$audit/verifier/seed" > "$audit/issuer.key"
    cat > "$audit/shipper.json" <<JSON
@@ -99,20 +99,20 @@ These hand steps are for a host that serves the release. A dev run of a `provide
    ccsd-audit-sink --dir "$audit/sink" --socket "$audit/sink.sock" &
    ccsd-audit-verifier --serve "$audit/verifier.sock" --sink "$audit/sink.sock" \
      --seed-file "$audit/verifier/seed" --key-id "${issuer%%:*}" \
-     --core-socket /var/lib/ccsd/__NAME__/core.sock --core-uid "$(id -u)" &
+     --core-socket __HOST_DIR__/ccsd/core.sock --core-uid "$(id -u)" &
    ```
 
    Then start CCSD with a store, with your UID as its administrator and as the Postgres broker of provider `melt-pg`. Put the service's public key in place of `SERVICE_KEY`. `--seal-service-uid` is your UID on the serving host, the account the forward logs in as, which owns the socket. `--audit-shipper` makes CCSD start the shipper as the account `shipper.json` names, and start it again when it exits. `--receipt-issuer-key` pins the verifier's key. Keep CCSD running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`, with the same seal and audit flags.
 
    ```sh
    # On the serving host.
-   ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" \
-     --store /var/lib/ccsd/__NAME__/store --create-store --admin "$(id -u)" \
+   ccsd --socket __HOST_DIR__/ccsd/core.sock --allow-uid "$(id -u)" \
+     --store __HOST_DIR__/ccsd/store --create-store --admin "$(id -u)" \
      --pg-broker "$(id -u)=melt-pg" \
-     --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY \
-     --audit-shipper /var/lib/ccsd/__NAME__/audit/shipper.json \
+     --seal-service __HOST_DIR__/ccsd/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY \
+     --audit-shipper __HOST_DIR__/ccsd/audit/shipper.json \
      --audit-shipper-bin "$(command -v ccsd-audit-shipper)" \
-     --receipt-issuer-key "$(cat /var/lib/ccsd/__NAME__/audit/issuer.key)"
+     --receipt-issuer-key "$(cat __HOST_DIR__/ccsd/audit/issuer.key)"
    ```
 
    With the key pinned, only the verifier's receipt lets CCSD drop audit records from its journal, and only records the sink holds. When no valid receipt arrives for 60 seconds, CCSD refuses each new grant and each broker reauthorization with code 22 (`AuditDeadline`) until one does (ccsd ADR 0024). A stopped sink or verifier therefore stops new database connections after a minute. A restarted one lifts the refusal, and no record is lost, because CCSD keeps every record the sink has not confirmed. "Shipping CCSD's audit records" below covers the sink on the control host and a store that ran before these flags.
@@ -122,7 +122,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 2. Import the Postgres admin password into CCSD with `ccsd-ctl vault import`. It is the database server's own password. It is a Tier 1 vault entry at `/melt/db/postgres` for the brokers of provider `melt-pg`, owned by your UID, the UID that runs `melt deploy`, `melt init-host` and the `schema` job. The command reads the password once, from a prompt with echo off, or from standard input. It never takes it as an argument, a file or an environment variable, and it never prints it. It makes the vault when there is none. Nobody needs to know this password, because every login goes through a broker, so let a generator make it:
 
    ```sh
-   sock=/var/lib/ccsd/__NAME__/core.sock
+   sock=__HOST_DIR__/ccsd/core.sock
    openssl rand -base64 32 | ccsd-ctl --socket "$sock" vault import --path /melt/db/postgres \
      --owner-uid "$(id -u)" --tier 1 --provider melt-pg
    ```
@@ -132,7 +132,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 3. Write the CCSD policy and apply it with `ccsd-ctl`. Put the store ID CCSD printed in place of `STORE_ID`, and your UID (`id -u`) in place of each `OPERATOR_UID`. The policy has three rules. `melt-db` lets your UID, the UID the server runs as, reach `/melt/db/app_rw` through a broker. `melt-admin` lets you reach `/melt/db/postgres` through a broker, for the health check, `melt init-host` and the `schema` job, and lets `melt deploy` prepare the session of `initdb`. Both are at tier 1, for sessions of at most 60 seconds. Both are limited to the destination `127.0.0.1:5432`. A broker names its upstream as its destination. The session of `initdb` names the `destination` of `scram_verifier` in the specs. To move Postgres, change that field and both rules together. CCSD refuses a session that names another destination with `Policy(Destination)`. It refuses one that names none with `Policy(MissingValue)`. `melt-db-bootstrap` lets you have a SCRAM-SHA-256 verifier of `/melt/db/postgres`, for `initdb`, and never the password. CCSD takes the policy only from its administrator.
 
    ```sh
-   cat > /var/lib/ccsd/__NAME__/policy.json <<'EOF'
+   cat > __HOST_DIR__/ccsd/policy.json <<'EOF'
    {
      "store_id": "STORE_ID",
      "policy_epoch": 1,
@@ -174,7 +174,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
      ]
    }
    EOF
-   ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock policy apply /var/lib/ccsd/__NAME__/policy.json
+   ccsd-ctl --socket __HOST_DIR__/ccsd/core.sock policy apply __HOST_DIR__/ccsd/policy.json
    ```
 
    A later policy change raises `policy_epoch`. CCSD refuses the same or a lower epoch.
@@ -183,11 +183,11 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 
    ```sh
    pg=sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
-   mkdir -p -m 700 /var/lib/ccsd/__NAME__/pg/health
+   mkdir -p -m 700 __HOST_DIR__/ccsd/pg/health
    ccsd-ctl --socket "$sock" session keep --workload health --uid "$(id -u)" --path /melt/db/postgres \
      --destination 127.0.0.1:5432 --scope connect --digest "$pg" -- \
      ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
-     --socket-dir /var/lib/ccsd/__NAME__/pg/health --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --socket-dir __HOST_DIR__/ccsd/pg/health --socket-number 5432 --upstream 127.0.0.1:5432 \
      --path /melt/db/postgres --database postgres --role postgres --scope connect &
    ```
 
@@ -204,22 +204,22 @@ These hand steps are for a host that serves the release. A dev run of a `provide
    ```sh
    init_brokers=()
    for db in postgres superfield_app superfield_analytics superfield_audit; do
-     mkdir -p -m 700 "/var/lib/ccsd/__NAME__/pg/init-$db"
+     mkdir -p -m 700 "__HOST_DIR__/ccsd/pg/init-$db"
      ccsd-ctl --socket "$sock" session keep --workload "init-$db" --uid "$(id -u)" \
        --path /melt/db/postgres --destination 127.0.0.1:5432 --scope connect --digest "$pg" -- \
        ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
-       --socket-dir "/var/lib/ccsd/__NAME__/pg/init-$db" --socket-number 5432 --upstream 127.0.0.1:5432 \
+       --socket-dir "__HOST_DIR__/ccsd/pg/init-$db" --socket-number 5432 --upstream 127.0.0.1:5432 \
        --path /melt/db/postgres --database "$db" --role postgres --scope connect &
      init_brokers+=($!)
    done
    ```
 
    ```sh
-   melt init-host --out /etc/__NAME__/host --ccsd-socket "$sock" --owner-uid "$(id -u)" --generate \
-     --admin-broker postgres=/var/lib/ccsd/__NAME__/pg/init-postgres:5432 \
-     --admin-broker superfield_app=/var/lib/ccsd/__NAME__/pg/init-superfield_app:5432 \
-     --admin-broker superfield_analytics=/var/lib/ccsd/__NAME__/pg/init-superfield_analytics:5432 \
-     --admin-broker superfield_audit=/var/lib/ccsd/__NAME__/pg/init-superfield_audit:5432 </dev/null
+   melt init-host --out __HOST_DIR__/host --ccsd-socket "$sock" --owner-uid "$(id -u)" --generate \
+     --admin-broker postgres=__HOST_DIR__/ccsd/pg/init-postgres:5432 \
+     --admin-broker superfield_app=__HOST_DIR__/ccsd/pg/init-superfield_app:5432 \
+     --admin-broker superfield_analytics=__HOST_DIR__/ccsd/pg/init-superfield_analytics:5432 \
+     --admin-broker superfield_audit=__HOST_DIR__/ccsd/pg/init-superfield_audit:5432 </dev/null
    ```
 
    These four brokers stay serving while their commands run. When `melt init-host` is done, nothing else uses them, and each renewal takes room in CCSD's journal ("Limits" below), so you may stop them. Stopping a command ends its broker, and its session ends within 60 seconds.
@@ -255,21 +255,21 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 7. Start the broker of each workload with a `database` block, on the endpoint the block names, and leave both running. The principal of each session is you, because each workload runs as your UID, and CCSD admits a login only from that UID. The `schema` job connects minutes after this step, and the server for as long as it runs. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload.
 
    ```sh
-   mkdir -p -m 700 /var/lib/ccsd/__NAME__/pg/schema /var/lib/ccsd/__NAME__/pg/server
+   mkdir -p -m 700 __HOST_DIR__/ccsd/pg/schema __HOST_DIR__/ccsd/pg/server
    ccsd-ctl --socket "$sock" session keep --workload schema --uid "$(id -u)" --path /melt/db/postgres \
      --destination 127.0.0.1:5432 --scope connect --digest sha256:MIGRATE_DIGEST -- \
      ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
-     --socket-dir /var/lib/ccsd/__NAME__/pg/schema --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --socket-dir __HOST_DIR__/ccsd/pg/schema --socket-number 5432 --upstream 127.0.0.1:5432 \
      --path /melt/db/postgres --database superfield_app --role postgres --scope connect &
 
    ccsd-ctl --socket "$sock" session keep --workload server --uid "$(id -u)" --path /melt/db/app_rw \
      --destination 127.0.0.1:5432 --scope connect --digest sha256:SERVER_DIGEST -- \
      ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
-     --socket-dir /var/lib/ccsd/__NAME__/pg/server --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --socket-dir __HOST_DIR__/ccsd/pg/server --socket-number 5432 --upstream 127.0.0.1:5432 \
      --path /melt/db/app_rw --database superfield_app --role app_rw --scope connect &
    ```
 
-8. Write the worker's API credential to `/etc/__NAME__/worker.cred`, mode 0600. How the server issues it is the app's own choice.
+8. Write the worker's API credential to `__HOST_DIR__/secrets/worker.cred`, mode 0600. How the server issues it is the app's own choice.
 
 9. Deploy the whole release. The database is unchanged, so it is left alone, and `initdb` is skipped. `melt deploy` refuses a `database` block whose broker endpoint has no listener, before any change. `schema` runs once `postgres` is healthy, then `server`, then `worker`.
 
@@ -288,29 +288,29 @@ A host set up before this guide used the remote seal started `ccsd` with no `--s
 2. Move the vault to the service. `seal migrate` rewraps every entry under the service's key and prints `migrated entries N`. The same `ccsd` process serves at once. While it runs, the old start has no `--seal-service-key`, so only the socket's UID is checked: the forward must log in as the account that runs `ccsd`.
 
    ```sh
-   sock=/var/lib/ccsd/__NAME__/core.sock
-   ccsd-ctl --socket "$sock" seal migrate /var/lib/ccsd/__NAME__/seal.sock
+   sock=__HOST_DIR__/ccsd/core.sock
+   ccsd-ctl --socket "$sock" seal migrate __HOST_DIR__/ccsd/seal.sock
    ```
 
 3. Stop `ccsd`, then start it again with the seal flags. The old command line no longer starts, because the vault now names the service. Put the store ID in place of `STORE_ID` and the service's key in place of `SERVICE_KEY`. Keep every other flag the old start had, such as `--responder` or `--rotation-provider`.
 
    ```sh
-   ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" \
-     --store /var/lib/ccsd/__NAME__/store --store-id STORE_ID --admin "$(id -u)" \
+   ccsd --socket __HOST_DIR__/ccsd/core.sock --allow-uid "$(id -u)" \
+     --store __HOST_DIR__/ccsd/store --store-id STORE_ID --admin "$(id -u)" \
      --pg-broker "$(id -u)=melt-pg" \
-     --seal-service /var/lib/ccsd/__NAME__/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY
+     --seal-service __HOST_DIR__/ccsd/seal.sock --seal-service-uid "$(id -u)" --seal-service-key SERVICE_KEY
    ```
 
 4. Erase the old key. `seal erase-retired` removes the retired key file from the store's `kek/`. Each secret you stored before the move still releases through the service.
 
    ```sh
-   sock=/var/lib/ccsd/__NAME__/core.sock
+   sock=__HOST_DIR__/ccsd/core.sock
    ccsd-ctl --socket "$sock" seal erase-retired
    ```
 
-Do this move before you install a `ccsd` that no longer has the software seal (ccsd feature `ccsd-software-seal-retired`). Such a `ccsd` refuses the old command line, because a start with `--store` needs `--seal-service`. If it is already installed, step 2 and step 4 run against a one-way start instead of the old `ccsd`: `--socket`, `--allow-uid`, `--admin`, `--responder`, `--store` and `--store-id` from the old command line, the remote seal's `--seal-service-uid` and `--seal-service-key`, and `--migrate-from-software-kek /var/lib/ccsd/__NAME__/store/kek`. It refuses the old line's broker, proxy, monitor, fastenv, schedule, shipper, checkpoint and fencing flags. That start serves only `seal migrate` and `seal erase-retired`, and refuses every other call by name. Run step 2 against it, then step 4, then stop it and do step 3. Once the old key is erased, that start refuses to run again.
+Do this move before you install a `ccsd` that no longer has the software seal (ccsd feature `ccsd-software-seal-retired`). Such a `ccsd` refuses the old command line, because a start with `--store` needs `--seal-service`. If it is already installed, step 2 and step 4 run against a one-way start instead of the old `ccsd`: `--socket`, `--allow-uid`, `--admin`, `--responder`, `--store` and `--store-id` from the old command line, the remote seal's `--seal-service-uid` and `--seal-service-key`, and `--migrate-from-software-kek __HOST_DIR__/ccsd/store/kek`. It refuses the old line's broker, proxy, monitor, fastenv, schedule, shipper, checkpoint and fencing flags. That start serves only `seal migrate` and `seal erase-retired`, and refuses every other call by name. Run step 2 against it, then step 4, then stop it and do step 3. Once the old key is erased, that start refuses to run again.
 
-Under a `team` policy, a plain `seal migrate` and a plain `seal erase-retired` are refused `QuorumRequired`. For each, write the request with `ccsd-ctl --socket "$sock" seal request migrate /var/lib/ccsd/__NAME__/seal.sock --out-dir DIR`, or `seal request erase-retired --out-dir DIR`. The roster's approvers read it with `ccsd-approver show` and sign it with `ccsd-approver sign`. `ccsd-approver bundle` joins the signatures into one file. Then run the step with `--bundle FILE` added (ccsd ADR 0029).
+Under a `team` policy, a plain `seal migrate` and a plain `seal erase-retired` are refused `QuorumRequired`. For each, write the request with `ccsd-ctl --socket "$sock" seal request migrate __HOST_DIR__/ccsd/seal.sock --out-dir DIR`, or `seal request erase-retired --out-dir DIR`. The roster's approvers read it with `ccsd-approver show` and sign it with `ccsd-approver sign`. `ccsd-approver bundle` joins the signatures into one file. Then run the step with `--bundle FILE` added (ccsd ADR 0029).
 
 ## Shipping CCSD's audit records
 
@@ -331,9 +331,9 @@ Step 1 of "The first deploy" runs the sink and the verifier on the serving host.
 1. Build the server image into the layout the spec names, once for each new build:
 
    ```sh
-   mkdir -p -m 700 /var/tmp/melt-dev/__NAME__
+   mkdir -p -m 700 __HOST_DIR__ __HOST_DIR__/dev
    melt image build --binary target/x86_64-unknown-linux-musl/release/__NAME__-server \
-     --out /var/tmp/melt-dev/__NAME__/layouts/server
+     --out __HOST_DIR__/dev/layouts/server
    ```
 
 2. Put the digest it prints on the `image:` line of `deploy/dev.yaml`, in place of the old one.
@@ -351,7 +351,7 @@ Step 1 of "The first deploy" runs the sink and the verifier on the serving host.
    export MELT_ENV=dev
    export MELT_RUNBOOK=runbooks/deployment-dev.yaml
    export MELT_DIGEST=sha256:SERVER_DIGEST
-   export MELT_STATE_DIR=/var/tmp/melt-dev/__NAME__/runbook-state
+   export MELT_STATE_DIR=__HOST_DIR__/dev/runbook-state
    export MELT_KEYFILE="$HOME/.config/__NAME__/dev-runbook.keys"
    melt runbook step dev:image-provenance
    melt runbook step dev:preflight
@@ -360,13 +360,13 @@ Step 1 of "The first deploy" runs the sink and the verifier on the serving host.
    melt runbook status
    ```
 
-`dev:preflight` fails when no service of `deploy/dev.yaml` pins `MELT_DIGEST`. `dev:deploy` leaves a process that holds the run. `dev:verify-postflight` asks that process whether the server is ready, with `melt dev status /var/tmp/melt-dev/__NAME__/run`, and fails when no service of the running spec pins `MELT_DIGEST`. The server then answers on 127.0.0.1:18080. End the run with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. The records in the state directory stay.
+`dev:preflight` fails when no service of `deploy/dev.yaml` pins `MELT_DIGEST`. `dev:deploy` leaves a process that holds the run. `dev:verify-postflight` asks that process whether the server is ready, with `melt dev status __HOST_DIR__/dev/run`, and fails when no service of the running spec pins `MELT_DIGEST`. The server then answers on 127.0.0.1:18080. End the run with `melt dev stop __HOST_DIR__/dev/run`. The records in the state directory stay.
 
-- Run `melt dev stop /var/tmp/melt-dev/__NAME__/run` before you run the steps for a new digest, after an interrupt, and before the next `dev:deploy` whenever you ran `melt dev up` yourself. `melt dev up` refuses a run root that is not empty.
+- Run `melt dev stop __HOST_DIR__/dev/run` before you run the steps for a new digest, after an interrupt, and before the next `dev:deploy` whenever you ran `melt dev up` yourself. `melt dev up` refuses a run root that is not empty.
 - A bring-up that fails by itself leaves no run. Fix the cause and run the four steps again. An interrupt of `melt runbook step` does not stop `melt dev up`, which can still bring the run up.
-- If the process that holds the run was killed, `melt dev stop` says it is gone and the root remains, and nothing tears it down. `melt dev check-clean --base /var/tmp/melt-dev/__NAME__` names the root, and the processes and sockets of the run that it finds. It removes nothing, and it does not look for the run's fastenv cgroup. `melt dev up` refuses the root while it is there.
+- If the process that holds the run was killed, `melt dev stop` says it is gone and the root remains, and nothing tears it down. `melt dev check-clean --base __HOST_DIR__/dev` names the root, and the processes and sockets of the run that it finds. It removes nothing, and it does not look for the run's fastenv cgroup. `melt dev up` refuses the root while it is there.
 - `melt runbook step` shows only the last line a failed command printed. Run that step's command yourself to see the rest.
-- A passed `dev:deploy` does not run again for the same digest. After a stop, or to go back to a digest that already passed, stop the current run first with `melt dev stop /var/tmp/melt-dev/__NAME__/run`. Then put that digest in `deploy/dev.yaml`, export it again as `MELT_DIGEST`, run the command of `dev:deploy` from the runbook yourself, and run `dev:verify-postflight`. A new digest starts all four steps again.
+- A passed `dev:deploy` does not run again for the same digest. After a stop, or to go back to a digest that already passed, stop the current run first with `melt dev stop __HOST_DIR__/dev/run`. Then put that digest in `deploy/dev.yaml`, export it again as `MELT_DIGEST`, run the command of `dev:deploy` from the runbook yourself, and run `dev:verify-postflight`. A new digest starts all four steps again.
 
 ## The lower-security opt-in
 
@@ -378,13 +378,13 @@ The specs `melt new` wrote run one worker and do not scale it. A service with `s
 
 ```yaml
 secrets:
-  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: /var/lib/ccsd/__NAME__/core.sock }
+  model-key: { ccsd: /__NAME__/model-key, ccsd_socket: __HOST_DIR__/ccsd/core.sock }
 ```
 
 Set CCSD up before the scheduler starts:
 
 - The UID that runs `melt deploy scheduler` is one of the daemon's `--allow-uid` UIDs.
-- A CCSD administrator stores the value for that UID with `ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock secret store --path SECRET_PATH --owner-uid UID`, which reads it from standard input or a prompt.
+- A CCSD administrator stores the value for that UID with `ccsd-ctl --socket __HOST_DIR__/ccsd/core.sock secret store --path SECRET_PATH --owner-uid UID`, which reads it from standard input or a prompt.
 - The CCSD policy has an `allow` rule for action `release` that names that UID, the path and Tier 0. A `team` policy's rule also names the delivery mode `socket-release`.
 - CCSD runs. `melt deploy plan` and `melt deploy` refuse a `ccsd_socket` that accepts no connection.
 

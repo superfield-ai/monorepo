@@ -35,7 +35,7 @@ On that socket-release path the workload still holds the password in memory, bec
 
 ## The Postgres broker, the default
 
-The owner's second decision makes a broker the default. CCSD specifies it in `ccsd/docs/adr/0013-postgres-static-key-broker.md`. Code: `ccsd/crates/core/src/pg_broker.rs`, the `ccsd-pg-broker` binary (`ccsd/crates/core/src/bin/ccsd-pg-broker.rs`) and `ccsd/crates/core/src/db_ops.rs`.
+The owner's second decision makes a broker the default. CCSD specifies it in `ccsd/docs/adr/0013-postgres-static-key-broker.md`. Code: `ccsd/crates/core/src/pg_broker.rs`, the `ccsd-pg-broker` binary (`ccsd/crates/core/src/programs/ccsd_pg_broker.rs`) and `ccsd/crates/core/src/db_ops.rs`.
 
 - **What the workload gets.** A local Unix socket, `<dir>/.s.PGSQL.<n>`, in a directory mounted only into its container. A libpq client connects with `host=<dir> port=<n>`, the role and the database, and no password. The workload receives no password in a file, the environment, argv or any message.
 - **Who sees the password.** Core and the broker only. The broker is its own process, `ccsd-pg-broker`, under the configured broker UID. It asks core over core's socket (wire types 61 to 64), and core refuses the password to any peer whose kernel UID is not that broker UID. One broker UID serves one provider identity. One broker instance serves one session, role, database and upstream.

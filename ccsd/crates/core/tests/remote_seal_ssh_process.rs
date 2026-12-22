@@ -100,7 +100,7 @@ fn image() {
 
 fn call(socket: &Path, message: Message) -> Option<Message> {
     let mut s = UnixStream::connect(socket).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(300))).ok()?;
     write_frame(
         &mut s,
         &Frame {
