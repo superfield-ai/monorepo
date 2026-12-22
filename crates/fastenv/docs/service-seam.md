@@ -2060,7 +2060,7 @@ container launcher. Code: `crates/fastenv/src/launcher/` and `crates/fastenv/src
 and a launcher protocol. No `fastenv serve` path calls it, so no profile is supported because of it.
 
 What moved from `melt-runtime`, with its tests. `melt-runtime` now calls each piece in fastenv, and its
-`Runtime`, `LocalProvider` and every consumer (`melt deploy`, `testpg`, `testmail`, Platform's tests) behave as
+`Runtime`, `LocalProvider` and every consumer (`melt deploy`, `testpg`, Platform's tests) behave as
 before. Docker stays the default where it was, and nothing switches a consumer.
 
 | Piece                                                      | fastenv module                                   | What stays in `melt-runtime`                                  |
@@ -3994,7 +3994,6 @@ protocol than the one needed is never a pass.
 | `platform-edge-ingress`   | HTTP     | `SupportedByRelay` as a declared `ingress` over TCP. The declaration loader accepts it.                                                                               |
 | `melt-queue-api-in-job`   | QUIC/UDP | A stream class refuses `quic`. It is carried from host loopback into the job only by a declared `datagram_ingress` endpoint ("The datagram class, as implemented").   |
 | `testpg`                  | TCP      | `SupportedByRelay` as a declared `database` endpoint. The declaration loader accepts it.                                                                              |
-| `testmail`                | TCP      | `SupportedByRelay` as declared TCP endpoints. The declaration loader accepts it.                                                                                      |
 | `ci-node-oci-registry`    | HTTP     | `SupportedByRelay` as a declared TCP endpoint. The declaration loader accepts it.                                                                                     |
 | `job-name-resolution`     | DNS      | `Refused` as `no-dns-relay`. A job resolves nothing, the daemon resolves a pinned destination on connect.                                                             |
 | `unix-socket-peer`        | unix     | `Refused` as `no-unix-relay`.                                                                                                                                         |

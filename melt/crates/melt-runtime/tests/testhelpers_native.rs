@@ -1,4 +1,4 @@
-//! The native backend selection of `testpg` and `testmail` (feature `melt-runtime-testhelpers-native`).
+//! The native backend selection of `testpg` (feature `melt-runtime-testhelpers-native`).
 //!
 //! Advisory evidence: these cases run no container and no fastenv server. They show that an explicit native request is
 //! judged field by field against the recorded observation, that a refusal is `unsupported` and never a pass, that no
@@ -6,7 +6,6 @@
 //! does not turn a refusal into a migration. The real helper acceptance (TLS, auth, seed, roles, readiness) still runs
 //! only on the legacy launcher, in `testpg.rs`, `testpg_images.rs` and `testpg_shared.rs`.
 
-use melt_runtime::testmail::TestMail;
 use melt_runtime::testpg::{
     decide, native_refusals, HelperBackend, NativeObserved, StartError, TestPg, IMAGE,
     NATIVE_OBSERVED, PGVECTOR_IMAGE,
@@ -48,27 +47,6 @@ fn postgres_on_the_native_provider_is_refused_by_every_unsupported_field() {
     assert!(
         caps.contains(&"startup-user") && caps.contains(&"image-tree-mount"),
         "{caps:?}"
-    );
-}
-
-#[test]
-fn mail_on_the_native_provider_is_refused_and_never_started() {
-    let r = native_refusals(&TestMail::profile(), &NATIVE_OBSERVED);
-    let f = fields(&r);
-    assert!(
-        f.contains(&"image") && f.contains(&"ingress") && f.contains(&"health"),
-        "{r:?}"
-    );
-    assert!(
-        !f.contains(&"user"),
-        "greenmail starts as its own user: {r:?}"
-    );
-    let e = TestMail::start_on(HelperBackend::Native)
-        .err()
-        .expect("refused");
-    assert!(
-        e.starts_with("unsupported:") && e.contains("No fallback"),
-        "{e}"
     );
 }
 
@@ -146,12 +124,6 @@ fn the_legacy_selection_is_unchanged() {
     assert!(decide(
         HelperBackend::Legacy,
         &TestPg::profile(IMAGE),
-        &NATIVE_OBSERVED
-    )
-    .is_ok());
-    assert!(decide(
-        HelperBackend::Legacy,
-        &TestMail::profile(),
         &NATIVE_OBSERVED
     )
     .is_ok());
