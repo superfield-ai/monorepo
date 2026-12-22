@@ -1,15 +1,15 @@
-//! Plan section 4.10: the forge's operations, as one table.
+//! The forge's operations, as one table (forge plan §4.10).
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.10; §4.8 "Scaffold for the end state"; decisions 5 and 6;
-//       §5 Platform's own work (the branch, commit, ticket, queue and cache operations in the catalog)
-// Intent: every page reads from the public API, the API holds more than the pages show, and each new
-//         operation joins the authorized catalog.
-// Approach: each row here would become a row of `OPERATIONS` in the executable's `api_catalog.rs`, with its
-//           real gate, when its route is built. A read is offered to members and, once the project reader
-//           role exists, to browsers. A command is offered to members only.
-// Status: proposed scaffold; not yet implemented. This table is a plan of names. It is not the catalog: no
-//         route serves these paths, `api_catalog.rs` lists none of them, and `GET /v1/catalog` is unchanged.
-//         Rows marked `Exists` name a route the executable already serves.
+// Plan: every Platform feature with a route (forge plan §4.10, §4.8 "Scaffold for the end state"; decisions 5 and 6):
+//       platform-forge-branch-and-commit-lists, platform-forge-workflow-registry, platform-forge-ci-lists,
+//       platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions, platform-forge-build-store
+// Intent: every page reads from the public API, the API holds more than the pages show, and each new operation joins
+//         the authorized catalog.
+// Approach: each row here would become a row of `OPERATIONS` in the executable's `api_catalog.rs`, with its real gate,
+//           when its route is built. A read is offered to members and, once the project reader role exists, to
+//           browsers. A command is offered to members only.
+// Status: a plan of names, not a catalog. No route serves the proposed paths, `api_catalog.rs` lists none of them,
+//         and `GET /v1/catalog` is unchanged. Rows marked `Exists` name a route the executable already serves.
 /// Whether an operation reads or commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -91,19 +91,19 @@ pub const OPERATIONS: &[ForgeOp] = &[
     read("ci.runs", "ci", "/v1/ci/runs", "ci::CiRuns::list"),
     exists(read("ci.run", "ci", "/v1/requests/:id", "ci::RunRow")),
     exists(command("ci.submit", "ci", "/v1/ci/runs", "ci::CiRuns::file")),
-    exists(command("ci.cancel", "ci", "/v1/requests/:id/cancel", "ci::CiRuns")),
+    exists(command("ci.cancel", "ci", "/v1/requests/:id/cancel", "none: the executable serves it")),
     // Tickets.
     read("tickets.list", "tickets", "/v1/projects/:id/tickets", "tickets::PlanStore::open_tickets"),
     read("tickets.read", "tickets", "/v1/projects/:id/tickets/:ticket", "tickets::PlanStore::read"),
     read("tickets.write_set", "tickets", "/v1/projects/:id/tickets/:ticket/write-set", "queue::MergeEngine::write_set"),
     read("tickets.overlaps", "tickets", "/v1/projects/:id/tickets/:ticket/overlaps", "tickets::overlaps"),
     command("tickets.open", "tickets", "/v1/projects/:id/tickets", "tickets::PlanStore::open"),
-    command("tickets.edit", "tickets", "/v1/projects/:id/tickets/:ticket", "tickets::PlanStore"),
+    command("tickets.edit", "tickets", "/v1/projects/:id/tickets/:ticket", "tickets::PlanStore::edit"),
     command("tickets.close", "tickets", "/v1/projects/:id/tickets/:ticket/close", "tickets::PlanStore::close"),
-    command("tickets.apply_template", "tickets", "/v1/projects/:id/tickets/:ticket/template", "tickets::PlanStore"),
+    command("tickets.apply_template", "tickets", "/v1/projects/:id/tickets/:ticket/template", "tickets::Template::check"),
     // Queue.
-    read("queue.read", "queue", "/v1/projects/:id/queue", "queue::MergeQueue::order"),
-    read("queue.candidate", "queue", "/v1/projects/:id/queue/candidates/:oid", "queue::Candidate"),
+    read("queue.read", "queue", "/v1/projects/:id/queue", "queue::MergeQueue::line"),
+    read("queue.candidate", "queue", "/v1/projects/:id/queue/candidates/:oid", "queue::MergeEngine::forecast"),
     read("queue.question", "queue", "/v1/projects/:id/queue/questions/:term", "queue::Question"),
     command("queue.enter", "queue", "/v1/projects/:id/queue", "queue::MergeQueue::enter"),
     command("queue.leave", "queue", "/v1/projects/:id/queue/:ticket/leave", "queue::MergeQueue::leave"),

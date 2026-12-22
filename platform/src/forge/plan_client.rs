@@ -1,0 +1,349 @@
+//! Platform's side of the hosted plan contract: an HTTP client for the adapter program ctl owns (forge plan
+//! §4.4, "Choice, from canon").
+//!
+//! It is shaped after `executor.rs`, the client of the flowd adapter. ctl's side is
+//! `forge_core::hosted_plan` (the shapes) and `forge_ci::hosted_plan_adapter` (the route). Platform links no ctl
+//! crate, so the wire names are written again here.
+//!
+//! **The contract.** `POST <base>/plan/calls` with a request that carries a `call_id`.
+//! - `200` carries the reply. It must name the same schema and the same `call_id`, or the outcome is unknown.
+//! - `501` names what ctl has not built.
+//! - Any other `4xx` is a definite refusal that changed nothing.
+//! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
+//!   same command with the same key. This client never retries.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::members::Command;
+use super::queue::{MergeQueue, Question, QueueEntry};
+use super::tickets::{OpenTicket, PlanStore, Ticket, TicketState};
+use super::{Component, ForgeError, ProjectRef, Unsupported};
+
+/// The contract's name. A copy of `forge_core::hosted_plan::HOSTED_PLAN_SCHEMA`.
+pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
+/// The largest reply this client reads.
+const MAX_REPLY: u64 = 4 * 1024 * 1024;
+
+// Plan: platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions (forge plan §4.4, §4.5);
+//       the other side is ctl-hosted-plan-adapter
+// Intent: Platform reads and writes a project's plan and its queue, which forgectl owns.
+// Approach: one client implements both `PlanStore` and `MergeQueue`. The base URL must be an http loopback
+//           address, because the client sends no credential. A write's `call_id` is the agent and the command's
+//           own idempotency key, so a repeat is the same call.
+// Status: implemented in the isolated library, untested, not wired. Nothing builds one, no setting names a base
+//         URL, and no adapter program exists to answer it.
+/// The client. It holds no policy.
+pub struct HostedPlanClient {
+    base: String,
+    agent: ureq::Agent,
+}
+
+#[derive(Deserialize)]
+struct WireTicket {
+    id: String,
+    branch: String,
+    title: String,
+    state: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct WireQueueEntry {
+    ticket: String,
+    branch: String,
+    branch_sha: String,
+    entered_by: Option<String>,
+}
+
+impl WireTicket {
+    fn ticket(self) -> Result<Ticket, ForgeError> {
+        let state = TicketState::parse(&self.state)
+            .ok_or_else(|| unreadable(format!("unknown state {:?}", self.state)))?;
+        Ok(Ticket {
+            id: self.id,
+            branch: self.branch,
+            title: self.title,
+            state,
+            revision: self.revision,
+        })
+    }
+}
+
+fn unreadable(detail: impl std::fmt::Display) -> ForgeError {
+    ForgeError::failed("forge_plan_reply_unreadable", detail)
+}
+
+impl HostedPlanClient {
+    /// A client of the adapter at `base`, such as `http://127.0.0.1:7071`. Any other shape is refused.
+    pub fn new(base: &str, timeout: Duration) -> Result<HostedPlanClient, ForgeError> {
+        let addr = base
+            .strip_prefix("http://")
+            .and_then(|rest| rest.parse::<SocketAddr>().ok())
+            .filter(|addr| addr.ip().is_loopback());
+        if addr.is_none() {
+            return Err(ForgeError::failed(
+                "forge_plan_adapter_not_loopback",
+                "the adapter's address must be http:// and a loopback address with a port",
+            ));
+        }
+        Ok(HostedPlanClient {
+            base: base.to_string(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(timeout)
+                .redirects(0)
+                .build(),
+        })
+    }
+
+    /// One call. `write` says what a lost answer means.
+    fn call(
+        &self,
+        call_id: &str,
+        project: &ProjectRef,
+        write: bool,
+        call: Value,
+    ) -> Result<Value, ForgeError> {
+        let lost = |detail: String| {
+            let code = if write {
+                "forge_plan_outcome_unknown"
+            } else {
+                "forge_plan_unreachable"
+            };
+            ForgeError::failed(code, detail)
+        };
+        let body = json!({
+            "schema": HOSTED_PLAN_SCHEMA,
+            "call_id": call_id,
+            "project": project.project.to_string(),
+            "call": call,
+        });
+        let sent = self
+            .agent
+            .post(&format!("{}/plan/calls", self.base))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        let (status, response) = match sent {
+            Ok(r) => (r.status(), r),
+            Err(ureq::Error::Status(status, r)) => (status, r),
+            Err(e) => return Err(lost(e.to_string())),
+        };
+        let mut bytes = Vec::new();
+        if let Err(e) = response.into_reader().take(MAX_REPLY).read_to_end(&mut bytes) {
+            return Err(lost(e.to_string()));
+        }
+        let doc: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let text = |key: &str| doc[key].as_str().unwrap_or("").to_string();
+        match status {
+            200 if doc["schema"] == HOSTED_PLAN_SCHEMA && doc["call_id"] == call_id => {
+                Ok(doc["reply"].clone())
+            }
+            501 => Err(Unsupported::new(
+                "forge_plan_call_unsupported",
+                Component::Ctl,
+                "ctl-hosted-plan-adapter",
+            )
+            .because(format!("{}: {}", text("error"), text("detail")))
+            .into()),
+            400..=499 => Err(ForgeError::failed(
+                "forge_plan_call_refused",
+                format!("{status} {}: {}", text("error"), text("detail")),
+            )),
+            _ => Err(lost(format!("the adapter answered {status}"))),
+        }
+    }
+
+    fn read_call(&self, project: &ProjectRef, call: Value) -> Result<Value, ForgeError> {
+        self.call(&format!("read-{}", Uuid::new_v4()), project, false, call)
+    }
+
+    fn write_call(&self, by: &Command, project: &ProjectRef, call: Value) -> Result<Value, ForgeError> {
+        if by.tenant() != project.tenant {
+            return Err(ForgeError::failed(
+                "forge_unknown_project",
+                "the project belongs to no tenant of this agent",
+            ));
+        }
+        // Two agents may choose the same key, so the agent's id is part of the call's id.
+        self.call(&format!("{}-{}", by.agent_id(), by.key()), project, true, call)
+    }
+}
+
+/// The field `name` of a reply of kind `kind`.
+fn part<T: DeserializeOwned>(reply: &Value, kind: &str, name: &str) -> Result<T, ForgeError> {
+    if reply["reply"] != kind {
+        return Err(unreadable(format!("the reply is not a {kind} reply")));
+    }
+    serde_json::from_value(reply[name].clone()).map_err(unreadable)
+}
+
+fn done(reply: &Value) -> Result<(), ForgeError> {
+    if reply["reply"] == "done" {
+        Ok(())
+    } else {
+        Err(unreadable("the reply is not a done reply"))
+    }
+}
+
+impl PlanStore for HostedPlanClient {
+    fn open(&self, by: &Command, ticket: &OpenTicket) -> Result<Ticket, ForgeError> {
+        let reply = self.write_call(
+            by,
+            &ticket.project,
+            json!({
+                "call": "open-ticket",
+                "ticket": ticket.id,
+                "branch": ticket.branch,
+                "fields": ticket.fields,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        part::<WireTicket>(&reply, "ticket", "ticket")?.ticket()
+    }
+
+    fn edit(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<Ticket, ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "edit-ticket",
+                "ticket": ticket.id,
+                "revision": ticket.revision,
+                "fields": fields,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        part::<WireTicket>(&reply, "ticket", "ticket")?.ticket()
+    }
+
+    fn close(&self, by: &Command, project: &ProjectRef, ticket: &Ticket) -> Result<(), ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "close-ticket",
+                "ticket": ticket.id,
+                "revision": ticket.revision,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        done(&reply)
+    }
+
+    fn read(&self, project: &ProjectRef, id: &str) -> Result<Ticket, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-ticket", "ticket": id }))?;
+        part::<WireTicket>(&reply, "ticket", "ticket")?.ticket()
+    }
+
+    fn open_tickets(&self, project: &ProjectRef) -> Result<Vec<Ticket>, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "list-tickets" }))?;
+        part::<Vec<WireTicket>>(&reply, "tickets", "tickets")?
+            .into_iter()
+            .map(WireTicket::ticket)
+            .collect()
+    }
+}
+
+impl MergeQueue for HostedPlanClient {
+    fn enter(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        head_oid: &str,
+    ) -> Result<usize, ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "queue-enter",
+                "ticket": ticket,
+                "branch_sha": head_oid,
+                "entered_by": by.agent_id().to_string(),
+            }),
+        )?;
+        part(&reply, "queue-position", "position")
+    }
+
+    fn leave(&self, by: &Command, project: &ProjectRef, ticket: &str) -> Result<(), ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "queue-leave",
+                "ticket": ticket,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        done(&reply)
+    }
+
+    fn line(&self, project: &ProjectRef) -> Result<Vec<QueueEntry>, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-queue" }))?;
+        part::<Vec<WireQueueEntry>>(&reply, "queue", "entries")?
+            .into_iter()
+            .map(|e| {
+                let entered_by = e
+                    .entered_by
+                    .map(|id| Uuid::parse_str(&id).map_err(unreadable))
+                    .transpose()?;
+                Ok(QueueEntry {
+                    ticket: e.ticket,
+                    branch: e.branch,
+                    head_oid: e.branch_sha,
+                    entered_by,
+                })
+            })
+            .collect()
+    }
+
+    fn park(&self, project: &ProjectRef, question: &Question) -> Result<(), ForgeError> {
+        // The queue parks, and no agent asks for it. The ticket and the term name it, so a repeat is the same call.
+        let reply = self.call(
+            &format!("park-{}-{}", question.ticket, question.term),
+            project,
+            true,
+            json!({
+                "call": "queue-park",
+                "ticket": question.ticket,
+                "term": question.term,
+                "path": question.path,
+            }),
+        )?;
+        done(&reply)
+    }
+
+    fn answer(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        question: &Question,
+        resolution_blob_oid: &str,
+    ) -> Result<(), ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "answer-question",
+                "ticket": question.ticket,
+                "term": question.term,
+                "resolution_blob": resolution_blob_oid,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        done(&reply)
+    }
+}

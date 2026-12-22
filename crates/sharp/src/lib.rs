@@ -9,7 +9,7 @@
 //! The default build holds only `symbol-selection` and what it reaches: [`gitlib`], [`cli`], [`error`],
 //! [`symbol_graph`] and [`rust_analyzer_client`]. Every other module and verb sits behind the non-default
 //! `non-selection-verbs` feature (`README.md`, "The `non-selection-verbs` feature"). [`forge`] is the one
-//! addition: a Hero Pass scaffold of plain data that no verb reaches.
+//! addition: a Hero Pass candidate of reads and named refusals that no verb reaches.
 //!
 //! # Module layout
 //!
@@ -59,8 +59,9 @@
 // Without the feature, most of gitlib.rs has no caller: only symbol-selection reaches it.
 #![cfg_attr(not(feature = "non-selection-verbs"), allow(dead_code))]
 
-// Hero Pass scaffold (docs/prototypes/forge-hero-pass/README.md). Plain request and reply shapes for a hosted
-// forge, each behind a named refusal. No verb reaches it, and it uses nothing the feature gates.
+// Hero Pass candidate (docs/prototypes/forge-hero-pass/README.md). What a hosted forge asks of Sharp: untested
+// reads of a bare repository, and a named refusal for the rest. No verb reaches it, and it uses nothing the
+// feature gates.
 pub mod forge;
 
 // ── Git-backed Sharp (docs/git-backed-design.md) ─────────────────────────────

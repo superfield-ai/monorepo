@@ -1,21 +1,21 @@
-//! Plan section 4.6: can this change alter this check's result? Every unknown reruns the check.
+//! Can this change alter this check's result? (forge plan §4.6)
+
+use std::path::PathBuf;
 
 use sharp::forge as sharp_forge;
+use sharp_forge::{ChangedKind, Equivalence, SourceLanguage};
 
-use super::{Component, Unsupported};
+use super::{Component, ForgeError, Unsupported};
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.6 steps 1 to 3, "Gap: the receipt rules", "Fail closed" and
-//       "Checks that are not Rust tests"; §5 Sharp rows 5 and 6, ctl row 7, FastEnv row 3; working defaults 3
-//       and 4; §6 (canon: one receipt, one green request)
-// Intent: for each check of a workflow, decide whether its last result still holds for a new commit.
-// Approach: three questions in order. Is the change a change by meaning (`sharp::forge::equal_by_meaning`)?
-//           Does it reach the check (`sharp::forge::select_from_commit`, or the recorded reads of a command
-//           step through `melt_runtime::forge_jobs::complete_step_reads`)? Is there a protected proof of the
-//           earlier result, bound to the run it reuses (flowd's `forge_host::ReusedCheckClaim`)? One "no" or
-//           one unknown reruns the check.
-// Status: proposed scaffold; not yet implemented. `decide` asks every seam and always answers `Rerun`,
-//         because `AcceptedReuse` has no value: no receipt form proves a reused check, and Platform's CI
-//         rule 4 forbids one receipt turning two requests green. Nothing calls `decide` from a run.
+// Plan: platform-forge-ci-memory (forge plan §4.6; working defaults 3 and 4); it waits on flowd-reuse-receipt,
+//       sharp-forge-select-from-commit and fastenv-step-read-record
+// Intent: a check reruns only when protected flowd cannot prove a reuse.
+// Approach: Platform never decides a reuse. Protected flowd decides, and signs a new receipt for the new request
+//           that names the run it reuses. What Platform can do is forecast, for a reader and for an estimate:
+//           which files differ by meaning (`sharp::forge::equal_by_meaning`, for compiled Rust tests only), and
+//           which of them the check could see. The forecast is computed from the same commits, and it is never sent to flowd as a claim.
+// Status: `forecast` is implemented in the isolated library, untested, not wired. `plan_check` always answers
+//         `Rerun`: `ProtectedReuse` has no value, because no reuse receipt exists. Nothing calls either from a run.
 /// What kind of check a workflow step is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
@@ -34,141 +34,123 @@ pub struct Check {
     pub last_incarnation: Option<String>,
 }
 
-/// One file the new commit changes against the commit the last result is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedFile {
-    pub path: String,
-    pub old: String,
-    pub new: String,
-}
-
-/// The commits a decision is about, in one bare repository.
+/// Two commits of one bare repository: the one an earlier result is for, and the new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeRange {
-    pub repo: std::path::PathBuf,
+    pub repo: PathBuf,
     pub base_oid: String,
     pub head_oid: String,
-    pub files: Vec<ChangedFile>,
 }
 
-/// An accepted reuse of an earlier result. It has no value in this build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcceptedReuse {}
-
-/// The answer for one check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReuseDecision {
-    /// Run the check. Every reason is listed, so a reader sees how far the question got.
-    Rerun(Vec<Unsupported>),
-    Reuse(AcceptedReuse),
+/// What the commits alone say about one check. It is a forecast. It lets nothing skip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Forecast {
+    /// Files that differ in bytes and are equal by meaning.
+    pub equal_by_meaning: Vec<String>,
+    /// Files that differ by meaning, or that this module cannot compare.
+    pub changed: Vec<String>,
+    /// Why the check could still see one of [`Forecast::changed`]. Empty with changed files means the check is
+    /// known not to read any of them.
+    pub may_reach: Vec<String>,
 }
 
-/// Changes canon says can never be placed, so the check reruns (`docs/engineering-strategy.md`, section 4,
-/// "Symbol-level merge runs"). The list is the strategy's. A selector, not this table, would detect them.
-pub const ALWAYS_RERUN: [&str; 15] = [
-    "a macro",
-    "build.rs",
-    "a cfg attribute",
-    "include_str! or include_bytes!",
-    "a generic or trait signature",
-    "public API",
-    "a type definition",
-    "a change outside every item",
-    "an added, removed or renamed file",
-    "a non-Rust file",
-    "a proc-macro crate",
-    "a walk past 5000 items",
-    "any analyzer error",
-    "a run past 300 seconds",
-    "a check that reads a clock, a network service or an unrecorded tool",
-];
-
-fn language_of(path: &str) -> sharp_forge::SourceLanguage {
-    if path.ends_with(".rs") {
-        sharp_forge::SourceLanguage::Rust
-    } else if path.ends_with(".ts") || path.ends_with(".tsx") {
-        sharp_forge::SourceLanguage::TypeScript
-    } else {
-        sharp_forge::SourceLanguage::Other
+impl Forecast {
+    /// Whether nothing found here could alter the check's result.
+    pub fn looks_unaffected(&self) -> bool {
+        self.changed.is_empty() || self.may_reach.is_empty()
     }
 }
 
-/// Decide one check. Always `Rerun` today.
-pub fn decide(check: &Check, change: &ChangeRange) -> ReuseDecision {
-    let mut reasons = Vec::new();
+/// A reuse protected flowd signed for this request. It has no value in this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedReuse {}
 
-    // Step 1: is it a change at all?
-    for file in &change.files {
-        if let Err(e) = sharp_forge::equal_by_meaning(language_of(&file.path), &file.old, &file.new)
-        {
-            reasons.push(
-                Unsupported::new(
-                    "forge_memory_equivalence_unavailable",
-                    Component::Sharp,
-                    "§5 Sharp: equivalence by meaning as a call CI can make",
-                )
-                .because(format!("{}: {e}", file.path)),
-            );
-            break;
+/// What happens to one check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckPlan {
+    /// Run the check, because of `why`. The forecast is for a reader.
+    Rerun {
+        why: Unsupported,
+        forecast: Result<Forecast, ForgeError>,
+    },
+    Reuse(ProtectedReuse),
+}
+
+/// Forecast one check over one range.
+pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeError> {
+    let sources = sharp_forge::changed_sources(&range.repo, &range.base_oid, &range.head_oid)
+        .map_err(|e| ForgeError::failed("forge_memory_range_unreadable", e))?;
+    let mut out = Forecast::default();
+    for source in &sources {
+        let equal = match (&source.kind, &source.old, &source.new) {
+            // Only a compiled test ignores spacing and comments. A formatter, a linter or a guard that reads
+            // the source text does not, so any other command compares bytes.
+            (ChangedKind::Modified, Some(old), Some(new)) if check.kind == CheckKind::RustTests => matches!(
+                sharp_forge::equal_by_meaning(SourceLanguage::of(&source.path), old, new),
+                Ok(Equivalence::Equal)
+            ),
+            _ => false,
+        };
+        if equal {
+            out.equal_by_meaning.push(source.path.clone());
+        } else {
+            out.changed.push(source.path.clone());
+            // A rename is also a change of the path that is gone.
+            if let ChangedKind::Renamed { from } = &source.kind {
+                out.changed.push(from.clone());
+            }
         }
     }
-    if let Err(e) = sharp_forge::require_comment_equivalence() {
-        reasons.push(
-            Unsupported::new(
-                "forge_memory_comment_equivalence_uncoded",
-                Component::Sharp,
-                "§5 Sharp: comments equal (taxonomy A7)",
-            )
-            .because(e),
-        );
+    if out.changed.is_empty() {
+        return Ok(out);
     }
-
-    // Step 2: what does it reach?
     match check.kind {
         CheckKind::RustTests => {
+            // The walk is not available, so this never narrows: it only says why.
             let request = sharp_forge::SelectionFromCommit {
-                repo: change.repo.clone(),
-                base_oid: change.base_oid.clone(),
-                head_oid: change.head_oid.clone(),
+                repo: range.repo.clone(),
+                base_oid: range.base_oid.clone(),
+                head_oid: range.head_oid.clone(),
             };
-            if let Err(e) = sharp_forge::select_from_commit(&request) {
-                reasons.push(
-                    Unsupported::new(
-                        "forge_memory_selection_unavailable",
-                        Component::Sharp,
-                        "§5 Sharp: symbol selection from a commit, with no working tree",
-                    )
-                    .because(e),
-                );
-            }
+            out.may_reach.push(match sharp_forge::select_from_commit(&request) {
+                Ok(_) => "a selection was made, and nothing here reads it yet".to_string(),
+                Err(e) => e.to_string(),
+            });
         }
-        CheckKind::Command => {
-            let reads = match &check.last_incarnation {
-                Some(incarnation) => {
-                    melt_runtime::forge_jobs::complete_step_reads(incarnation, &check.step_id)
-                        .map(|_| ())
-                        .map_err(|r| format!("{}: {}", r.code, r.message))
+        CheckKind::Command => match &check.last_incarnation {
+            None => out.may_reach.push("the check has no earlier run".to_string()),
+            Some(incarnation) => {
+                match melt_runtime::forge_jobs::complete_step_reads(incarnation, &check.step_id) {
+                    Ok(reads) => {
+                        for path in &out.changed {
+                            if reads.contains(path) {
+                                out.may_reach.push(format!("the step read {path}"));
+                            }
+                        }
+                        // A record of opened files says nothing about a file that was not there to open.
+                        for source in &sources {
+                            if source.kind != ChangedKind::Modified {
+                                out.may_reach
+                                    .push(format!("added, removed or renamed: {}", source.path));
+                            }
+                        }
+                    }
+                    Err(r) => out.may_reach.push(format!("{}: {}", r.code, r.message)),
                 }
-                None => Err("the check has no earlier run".to_string()),
-            };
-            if let Err(why) = reads {
-                reasons.push(
-                    Unsupported::new(
-                        "forge_memory_step_reads_unknown",
-                        Component::FastEnv,
-                        "§5 FastEnv: a record of the files a step reads",
-                    )
-                    .because(why),
-                );
             }
-        }
+        },
     }
+    Ok(out)
+}
 
-    // Step 3: remember. No proof form exists, so nothing is ever reused.
-    reasons.push(Unsupported::new(
-        "forge_memory_no_reuse_proof",
-        Component::Ctl,
-        "§5 ctl: a receipt form that proves a reused check, bound to the run it reuses",
-    ));
-    ReuseDecision::Rerun(reasons)
+/// Plan one check. Always `Rerun`.
+pub fn plan_check(check: &Check, range: &ChangeRange) -> CheckPlan {
+    CheckPlan::Rerun {
+        why: Unsupported::new(
+            "forge_memory_no_reuse_receipt",
+            Component::Ctl,
+            "flowd-reuse-receipt",
+        ),
+        forecast: forecast(check, range),
+    }
 }

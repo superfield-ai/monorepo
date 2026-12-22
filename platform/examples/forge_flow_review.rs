@@ -1,21 +1,23 @@
-//! Disposable synthesis connection of the forge scaffold, compiled and never run by the Hero Pass
+//! Disposable synthesis connection of the forge candidate, compiled and never run by the Hero Pass
 //! (`docs/prototypes/forge-hero-pass/README.md`).
 //!
-//! It walks the one flow of `docs/prototypes/forge-prototype-plan.md` section 4.9 over the only seam
-//! implementations that exist: every seam unbuilt, and the Sharp-backed merge engine, which refuses. It opens
-//! no socket, repository or database, and it cannot push, merge, bill or land. It prints each refusal with
-//! the component that owes the missing piece, and always exits 2.
+//! It walks the one flow of `docs/prototypes/forge-prototype-plan.md` section 4.9. Two seams are real readers of a
+//! bare repository under `data/repos`: the branch and commit reader, and the Sharp-backed engine. Every other seam
+//! is unbuilt and refuses. It opens no socket and no database. It writes no object and moves no ref. It cannot
+//! push, merge, bill or land. It prints each record of the walk, then the pages, and always exits 2.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use superfield_platform::forge::api::{self, Effect, Standing};
 use superfield_platform::forge::build_cache;
 use superfield_platform::forge::ci_memory::{Check, CheckKind};
+use superfield_platform::forge::code::{GitCodeReader, Trunk};
 use superfield_platform::forge::flow::{walk, Assumptions, FlowInput, Outcome, Seams};
 use superfield_platform::forge::members::Member;
 use superfield_platform::forge::pages;
 use superfield_platform::forge::queue::SharpEngine;
-use superfield_platform::forge::workflows::WorkflowDigest;
-use superfield_platform::forge::{ProjectRef, RepoRef};
+use superfield_platform::forge::workflows::RegisteredWorkflow;
+use superfield_platform::forge::{ProjectRef, RepoRef, ReposRoot};
 use uuid::Uuid;
 
 /// Components the walk cannot reach from Platform, and why.
@@ -28,8 +30,13 @@ struct Disconnected {
 const DISCONNECTED: &[Disconnected] = &[
     Disconnected {
         owner: "ctl",
-        seam: "forge_core::hosted_plan, forge_flowd_protocol::forge_host, forge_rustc_cache::live_refs",
-        reason: "Platform links no ctl crate, so these are reached by wire contract only and the walk names them in its refusals",
+        seam: "forge_core::hosted_plan, forge_ci::hosted_plan_adapter",
+        reason: "Platform links no ctl crate. forge::plan_client speaks their HTTP contract, and no program answers it",
+    },
+    Disconnected {
+        owner: "ctl",
+        seam: "forge_flowd_protocol::forge_host, forge_rustc_cache::live_refs",
+        reason: "Platform links no ctl crate, so the walk only names these features in its refusals",
     },
     Disconnected {
         owner: "melt",
@@ -40,29 +47,38 @@ const DISCONNECTED: &[Disconnected] = &[
 
 fn main() {
     let tenant = Uuid::nil();
-    let engine = SharpEngine {
-        repos_root: PathBuf::from("data/repos"),
+    let project = ProjectRef {
+        tenant,
+        project: Uuid::nil(),
     };
-    let seams = Seams::unbuilt(&engine);
-    let Some(workflow) = WorkflowDigest::parse(&format!("sha256:{}", "0".repeat(64))) else {
-        eprintln!("the placeholder workflow digest does not parse");
-        std::process::exit(2);
+    let repos = ReposRoot(PathBuf::from("data/repos"));
+    let reader = GitCodeReader {
+        repos: repos.clone(),
+    };
+    let engine = SharpEngine { repos };
+    let seams = Seams::readers_only(&reader, &engine);
+    let flow_file = b"name: gate\nsteps:\n  - id: unit-tests\n    run: cargo test\n";
+    let workflow = match RegisteredWorkflow::propose(project, "gate", "ci/gate.yaml", flow_file) {
+        Ok(workflow) => workflow,
+        Err(e) => {
+            eprintln!("the example workflow is refused: {e}");
+            std::process::exit(2);
+        }
     };
     let input = FlowInput {
         member: Member::Agent {
             agent_id: Uuid::nil(),
             tenant,
         },
-        project: ProjectRef {
-            tenant,
-            project: Uuid::nil(),
-        },
+        key: "review".to_string(),
+        project,
         repo: RepoRef {
             tenant,
             name: "example".to_string(),
         },
         branch: "feature".to_string(),
-        title: "an example ticket".to_string(),
+        ticket_id: "an-example-ticket".to_string(),
+        fields: BTreeMap::from([("problem".to_string(), "an example ticket".to_string())]),
         workflow,
         checks: vec![
             Check {
@@ -76,22 +92,32 @@ fn main() {
                 last_incarnation: None,
             },
         ],
+        // Placeholders that name no commit, so work done on them fails by name.
         assumptions: Assumptions {
-            head_oid: "assumed-head".to_string(),
-            trunk_oid: "assumed-trunk".to_string(),
-            ticket_id: "assumed-ticket".to_string(),
-            candidate_oid: "assumed-candidate".to_string(),
+            head_oid: "1".repeat(40),
+            trunk: Trunk {
+                ref_name: "refs/heads/main".to_string(),
+                oid: "2".repeat(40),
+            },
         },
     };
 
     let trace = walk(&seams, &input);
     for step in &trace.steps {
-        let mark = if step.on_assumption { " (on an assumption)" } else { "" };
-        match &step.outcome {
-            Outcome::Answered(what) => println!("{:?} {}{mark}: {what}", step.step, step.seam),
-            Outcome::Refused(refusal) => println!("{:?} {}{mark}: REFUSED {refusal}", step.step, step.seam),
-            Outcome::NotReached(why) => println!("{:?} {}: NOT REACHED {why}", step.step, step.seam),
-        }
+        let line = match &step.outcome {
+            Outcome::Work {
+                what,
+                on_assumption: false,
+            } => format!("WORK {what}"),
+            Outcome::Work { what, .. } => format!("WORK ON AN ASSUMPTION {what}"),
+            Outcome::Refused(e) => format!("REFUSED {e}"),
+            Outcome::Assumed(what) => format!("ASSUMED {what}"),
+            Outcome::NotReached(why) => format!("NOT REACHED {why}"),
+        };
+        println!("{:?} {}: {line}", step.step, step.seam);
+    }
+    for (id, text) in &trace.pages {
+        println!("\n[{id}]\n{text}");
     }
 
     let proposed = api::OPERATIONS
@@ -109,8 +135,8 @@ fn main() {
     for error in pages::model_errors() {
         println!("page model: {error}");
     }
-    if let Err(refusal) = build_cache::require_storage_price() {
-        println!("billing: REFUSED {refusal}");
+    if let Err(e) = build_cache::require_storage_price() {
+        println!("billing: REFUSED {e}");
     }
     for d in DISCONNECTED {
         println!("disconnected {} {}: {}", d.owner, d.seam, d.reason);

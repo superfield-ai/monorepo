@@ -2,7 +2,7 @@
 
 **Status:** first draft, 22 December 2026. Not canonical yet. It was reviewed against canon the same day: section 12 lists what was read in full. Section 5 lists what each component owes the forge. Section 6 is the feature list. It files nothing in the plan store: the owner promotes features from it. Section 7 lists where this plan and canon disagree. Each of those edits is made by the feature that needs it.
 
-**Hero Pass candidate, 22 December 2026.** A first Hero Pass ran on this draft before section 6 existed, so its breadcrumbs name sections of this document. It is a compile-only proposal: untested and not deployable. [forge-hero-pass/README.md](forge-hero-pass/README.md) describes it. [forge-hero-pass/coverage.md](forge-hero-pass/coverage.md) maps each row of sections 4 and 5 to its seam. A second pass takes its scope from section 6.
+**Hero Pass candidate, 22 December 2026.** Two Hero Passes ran on this draft. The second took its scope from section 6, so each breadcrumb names a feature of that section. The candidate is a compile-only proposal: untested, not deployable, and unreached by the Platform executable. [forge-hero-pass/README.md](forge-hero-pass/README.md) describes it. [forge-hero-pass/coverage.md](forge-hero-pass/coverage.md) maps each feature of section 6 to its file, its symbol and its standing.
 
 ## 1. Goal
 
@@ -56,9 +56,9 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 | Two sources are equal by meaning                    | `ast_equal`: Rust only, whitespace and trailing commas                                                      | Built inside the merge ladder. Not a CI capability. Comments still count as a change          |
 | CI knows what a change reaches                      | `symbol-selection`                                                                                          | Shadow mode. Rust only. It needs a working tree, so it cannot run on a bare repository        |
 
-**What "built" means here.** Every verb except `symbol-selection` sits behind a non-default cargo feature. The strategy flags that code and says a land-gate fix (`sharp-land-gate-policy-from-trunk-and-no-build-scripts`) must land before any consumer turns it on. The plan store shows that fix merged on 14 November 2026. No script or ctl code calls those verbs today. Platform would be their first consumer.
+**What "built" means here.** Every verb except `symbol-selection` sits behind a non-default cargo feature. The strategy flags that code and says a land-gate fix (`sharp-land-gate-policy-from-trunk-and-no-build-scripts`) must land before any consumer turns it on. The plan store shows that fix merged on 14 November 2026, and the code holds it (`crates/sharp/src/land.rs`, `load_trunk_policy`). Only the feature flag remains. No script or ctl code calls those verbs today. Platform would be their first consumer.
 
-**What the gate proves.** The merge gate proves the merged tree compiles. It does not prove behavior. Sharp's own taxonomy says a wrong merge that compiles still passes. The TypeScript path has no compile gate. The test corpus is twelve Rust scenarios.
+**What the gate proves.** The merge gate proves the merged tree compiles. It does not prove behavior. Sharp's own taxonomy says a wrong merge that compiles still passes. The TypeScript path of the semantic merge has no compile gate. A landing does: `land` runs `tsc --noEmit` when the tree has a root `tsconfig.json` and no root `Cargo.toml`. A tree with both gets `cargo check` only. The test corpus is twelve Rust scenarios.
 
 **What the gate needs.** A scratch checkout, the project's toolchains, and a sandbox launcher that needs the fastenv host grant. Its timeout is 600 seconds.
 
@@ -84,6 +84,7 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 ### 4.3 CI
 
 - **Exists.** `POST /v1/ci/runs` pins a commit and a workflow digest. A run turns green only on a protected flowd receipt. An agent stops a run with `POST /v1/requests/:id/cancel`, which needs an agent session. The flowd adapter speaks HTTP to Platform, so Platform links no ctl crate.
+- **Gap: two digests.** The `workflow_digest` a run pins is the digest of flowd's manifest. A manifest holds its commit, so that digest is new for every commit. A registered workflow's version is named by the digest of its flow file (4.2). No call resolves the manifest digest of a commit from a registered workflow. `flowd-workflow-registration-by-call` needs one.
 - **Not proven.** No deployed Platform runs customer CI. Every receipt so far is a developer profile, which Platform refuses. The protected install waits on a host with a dedicated flowd user.
 - **Adds.** An API and a page that list a project's registered workflows. An API and a page that list runs and their results. `platform/docs/ui-scheme.md` already proposes `GET /v1/ci/runs`, unbuilt.
 - **What starts a run.** Two callers only. An agent files a run for a commit. The queue files a run for a batch. A push alone starts nothing (PRD, "Service independence").
@@ -211,16 +212,16 @@ Decision 11 turns every gap of section 4 into a requirement. Each row is filed a
 
 ### Sharp
 
-| Requirement                                                                            | Why Platform needs it                                                 |
-| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Every verb in a build a library consumer can call, with the land-gate fix landed first | Platform is the first consumer (4.0)                                  |
-| Compose a queue candidate from several branches, and report each conflict per branch   | The queue (4.5). Sharp has no batch today                             |
-| Run every merge verb on a bare repository fed by plain Git pushes                      | Decision 9. `undo` and the operation log assume Sharp moved every ref |
-| Resolutions that the server keeps for every ticket of a repository                     | A conflict answered once stays answered (4.5)                         |
-| Equivalence by meaning as a call CI can make, with comments equal (taxonomy A7)        | CI memory, step 1 (4.6)                                               |
-| Symbol selection from a commit, with no working tree kept by the caller                | CI memory, step 2 (4.6)                                               |
-| A stated cost and a load test for a host with many repositories and agents             | The forge is multi-repository. Sharp claims no load test              |
-| A compile gate for TypeScript, or a named refusal                                      | The gate proves compilation for Rust only                             |
+| Requirement                                                                          | Why Platform needs it                                                 |
+| ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| Every verb in a build a library consumer can call                                    | Platform is the first consumer (4.0)                                  |
+| Compose a queue candidate from several branches, and report each conflict per branch | The queue (4.5). Sharp has no batch today                             |
+| Run every merge verb on a bare repository fed by plain Git pushes                    | Decision 9. `undo` and the operation log assume Sharp moved every ref |
+| Resolutions that the server keeps for every ticket of a repository                   | A conflict answered once stays answered (4.5)                         |
+| Equivalence by meaning as a call CI can make, with comments equal (taxonomy A7)      | CI memory, step 1 (4.6)                                               |
+| Symbol selection from a commit, with no working tree kept by the caller              | CI memory, step 2 (4.6)                                               |
+| A stated cost and a load test for a host with many repositories and agents           | The forge is multi-repository. Sharp claims no load test              |
+| A compile gate for TypeScript, or a named refusal                                    | The semantic merge gates Rust only (4.0)                              |
 
 ### ctl (forgectl, workctl, flowd)
 
@@ -287,7 +288,7 @@ Build order: the record feature first, then the serial queue path (rows marked 1
 | `sharp-forge-plain-push-merge`            | Every merge verb works on a bare repository fed by plain Git pushes                             | `crates/sharp/src/forge.rs` | 1    |
 | `sharp-forge-compose-candidate`           | Sharp composes a queue candidate from several branches and reports each conflict per branch     | `crates/sharp/src/forge.rs` | 1    |
 | `sharp-forge-server-resolutions`          | A resolution is kept for every ticket of a repository                                           | `crates/sharp/src/forge.rs` | 1    |
-| `sharp-forge-typescript-gate`             | TypeScript has a compile gate, or a named refusal                                               | `crates/sharp/src/forge.rs` | 1    |
+| `sharp-forge-typescript-gate`             | TypeScript has a merge gate, or a named refusal                                                 | `crates/sharp/src/forge.rs` | 1    |
 | `sharp-forge-load-test`                   | Sharp states its cost on a host with many repositories and agents                               | `crates/sharp/src/forge.rs` | 2    |
 | `sharp-forge-equal-by-meaning`            | CI can ask whether two sources are equal by meaning. A comment-only edit is equal (taxonomy A7) | `crates/sharp/src/forge.rs` | 3    |
 | `sharp-forge-select-from-commit`          | Symbol selection runs from a commit, with no working tree kept by the caller                    | `crates/sharp/src/forge.rs` | 3    |
@@ -361,7 +362,7 @@ The PRD's service catalog already supports this plan. Its "Source control" row n
 
 By decision 11 these are not reasons to cut scope. Each names the component work that carries the most uncertainty.
 
-- **Sharp carries the plan and is the least proven part.** Its merge verbs have no consumer, sit behind a flag, and wait on a land-gate fix. Its gate proves compilation only. It has no batch, no server and no load test.
+- **Sharp carries the plan and is the least proven part.** Its merge verbs have no consumer, and sit behind a flag. Its gate proves compilation only. It has no batch, no server and no load test.
 - **CI memory conflicts with the receipt rules** that make a green trustworthy. Its measured payoff in this repository is small.
 - **CI on FastEnv has no parity proof.** Canon rates a FastEnv CI backend as a second unproven runtime on the critical path.
 - **The protected install needs a host with a dedicated flowd user.** No such host is chosen. The owner has said no second user id is planned on the development host.
@@ -389,7 +390,7 @@ None of these is an owner decision. Each is cheap to change, so the draft picks 
 ## 11. Path
 
 1. This document holds the feature list (section 6). Done, 22 December 2026.
-2. A second Hero Pass takes its scope from section 6 and names each feature in its breadcrumbs.
+2. A second Hero Pass took its scope from section 6 and named each feature in its breadcrumbs. Done, 22 December 2026. It is not implementation evidence.
 3. The owner promotes features from section 6 into the plan.
 4. Each feature is built normally, with tests, and makes its canon edit first.
 

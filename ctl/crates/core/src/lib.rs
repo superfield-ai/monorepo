@@ -45,7 +45,7 @@ pub mod flow_run;
 pub mod flowd_layout;
 pub mod flowd_unit;
 pub mod force_close;
-// Hero Pass scaffold of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
+// Hero Pass candidate of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
 pub mod hosted_plan;
 pub mod job_evidence_gate;
 mod lease_batch;

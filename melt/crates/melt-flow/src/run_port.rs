@@ -6,14 +6,13 @@
 
 use forge_flow::{PortCall, PortReply, RunPort};
 
-// Plan: docs/prototypes/forge-prototype-plan.md §5 Melt row 1 (a flow that can run a command step through
-//       FastEnv); §4.2
+// Plan: melt-flow-command-step-run-port (forge plan §5 Melt, §4.2)
 // Intent: a registered workflow whose step is a command runs that command as one bounded job.
 // Approach: the host owns a `CommandJobs`, which starts a step's commands as a job and reads its exit. The
 //           port answers `Pending` with the job's incarnation as the handle, and `Finished` or `Failed` when
 //           the job ends. melt-flow links no runtime crate (`tests/boundary.rs`), so the implementation of
 //           `CommandJobs` over `melt_runtime::native_job::JobHost` belongs to the crate that links both.
-// Status: proposed scaffold; not yet implemented. Nothing implements `CommandJobs`. `JobRunPort` declines
+// Status: refuses. Nothing implements `CommandJobs`. `JobRunPort` declines
 //         every call by name and starts nothing. A `wait` step has no design here.
 /// Why a command step did not become a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +46,7 @@ pub struct JobRunPort;
 
 /// The reason [`JobRunPort`] gives. It is a conclusion, so the driver never retries the step.
 pub const RUN_PORT_NOT_BUILT: &str =
-    "a command step through FastEnv is not built (docs/prototypes/forge-prototype-plan.md, section 5, Melt)";
+    "a command step through FastEnv is not built (melt-flow-command-step-run-port in docs/prototypes/forge-prototype-plan.md)";
 
 impl RunPort for JobRunPort {
     fn run(&mut self, call: &PortCall<'_>) -> PortReply {

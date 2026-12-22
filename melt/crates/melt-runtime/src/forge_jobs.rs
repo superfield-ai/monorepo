@@ -11,14 +11,13 @@ use fastenv::forge_ci;
 
 use crate::native_job::SourceMount;
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.2 (workflows run as jobs in FastEnv), §4.7 (the build
-//       cache mounts), decision 4; §5 FastEnv rows 1 to 4
+// Plan: melt-runtime-forge-jobs (forge plan §4.2, §4.7; decision 4)
 // Intent: Platform names a job's role and its volumes, and Melt answers with the mounts and with what the
 //         runtime has not proven.
 // Approach: a forge job is a `native_job::JobSpec` with two more mounts. The store is read-only for every
 //           role but the trunk warm build (plan §4.7, item 4: only trunk writes it). A real plan would be
 //           started through `native_job::JobHost`.
-// Status: proposed scaffold; not yet implemented. `plan` always returns at least one refusal, because CI
+// Status: refuses. `plan` always returns at least one refusal, because CI
 //         parity is not proven. `JobSpec` has no field for a second pair of mounts yet.
 /// What a forge job is for. The role decides who may write the compile store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

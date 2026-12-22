@@ -1,33 +1,34 @@
-//! Plan section 4.9: the one flow, wired through every seam of this module.
+//! The one flow (forge plan §4.9), wired through every seam of this module.
 //!
-//! Throwaway synthesis. [`walk`] asks each seam in the order the plan gives and records what it answered. It
-//! is not a request handler, and nothing in the Platform executable calls it. With the only implementations
-//! this library holds ([`Unbuilt`] and [`super::queue::SharpEngine`]), every step is refused and the trace
-//! says by whom. A walk can never end in a landing: step 8 needs a [`super::ci::ProtectedGreen`], which has
-//! no value.
+//! Throwaway synthesis. [`walk`] asks each seam in the order the plan gives and records what it answered. It is
+//! not a request handler, and nothing in the Platform executable calls it. Each record is one of four things: real
+//! work a seam did, a named refusal, a value a reviewer assumed in place of a refused answer, or a step that could
+//! not be reached. Work done on an assumed value is marked, because it proves nothing about the real one.
+//!
+//! A walk can never end in a landing: step 8 needs a [`super::ci::ProtectedGreen`], which has no value.
+
+use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
 use super::build_cache::{self, BuildStore, StoreStats};
-use super::ci::{self, CiRuns, ProtectedGreen, RunCaller, RunRef, RunRequest, RunRow};
-use super::ci_memory::{self, ChangeRange, Check, ReuseDecision};
-use super::code::{self, BranchRow, CodeReader, CommitRow, RefMover};
-use super::members::{self, BrowserRole, Member, SystemActor};
-use super::pages;
-use super::queue::{
-    self, Candidate, CandidateMember, Landed, MergeEngine, MergeQueue, Question, QueueEntry,
-};
-use super::tickets::{self, OpenTicket, PlanStore, Ticket, TicketState, WriteSet};
+use super::ci::{self, CiRuns, ManifestDigest, ProtectedGreen, RunCaller, RunRef, RunRequest, RunRow};
+use super::ci_memory::{self, ChangeRange, Check, CheckPlan};
+use super::code::{self, CodeReader, GitCodeReader, RefMover, Trunk};
+use super::members::{self, BrowserRole, Command, Member};
+use super::pages::{self, PageRows};
+use super::queue::{self, MergeEngine, MergeQueue, Question, QueueEntry};
+use super::tickets::{self, OpenTicket, PlanStore, Template, Ticket, TicketState, WriteSet};
 use super::workflows::{self, RegisteredWorkflow, WorkflowDigest, WorkflowRegistry};
-use super::{ProjectRef, RepoRef, Unsupported};
+use super::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use melt_runtime::forge_jobs::ForgeJobRole;
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.1 to §4.7 (every Platform-owned seam)
-// Intent: one explicit unsupported implementation of every forge seam, so an unfinished seam fails closed
-//         by name and never by a missing value.
-// Approach: `Unbuilt` implements each trait by returning that seam's `unbuilt()` refusal. A feature replaces
-//           one trait's implementation at a time and leaves the rest refusing.
-// Status: explicit unsupported path. It is the only implementation of every trait but `MergeEngine`.
+// Plan: every Platform feature of forge plan §6 whose seam is a trait
+// Intent: one explicit unsupported implementation of every forge seam that has no real one, so an unfinished seam
+//         fails closed by name and never by a missing value.
+// Approach: `Unbuilt` implements each trait by returning that seam's refusal. A feature replaces one trait's
+//           implementation at a time and leaves the rest refusing.
+// Status: explicit unsupported path. `CodeReader` and `MergeEngine` have real implementations instead.
 /// The implementation of every seam that is not built: it refuses every call.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unbuilt;
@@ -35,99 +36,90 @@ pub struct Unbuilt;
 /// One shared [`Unbuilt`].
 pub static UNBUILT: Unbuilt = Unbuilt;
 
-impl CodeReader for Unbuilt {
-    fn branches(&self, _: &RepoRef) -> Result<Vec<BranchRow>, Unsupported> {
-        Err(code::unbuilt())
-    }
-    fn commits(&self, _: &RepoRef, _: &str, _: usize) -> Result<Vec<CommitRow>, Unsupported> {
-        Err(code::unbuilt())
-    }
-    fn head_oid(&self, _: &RepoRef, _: &str) -> Result<String, Unsupported> {
-        Err(code::unbuilt())
-    }
-    fn trunk_oid(&self, _: &RepoRef) -> Result<String, Unsupported> {
-        Err(code::unbuilt())
-    }
-}
-
 impl WorkflowRegistry for Unbuilt {
-    fn register(&self, by: &Member, _: &RegisteredWorkflow) -> Result<RegisteredWorkflow, Unsupported> {
-        members::require_agent(by)?;
+    fn register(&self, _: &Command, _: &RegisteredWorkflow) -> Result<RegisteredWorkflow, ForgeError> {
         Err(workflows::unbuilt())
     }
-    fn list(&self, _: &ProjectRef) -> Result<Vec<RegisteredWorkflow>, Unsupported> {
+    fn list(&self, _: &ProjectRef) -> Result<Vec<RegisteredWorkflow>, ForgeError> {
         Err(workflows::unbuilt())
     }
-    fn read(&self, _: &ProjectRef, _: &WorkflowDigest) -> Result<RegisteredWorkflow, Unsupported> {
+    fn read(&self, _: &ProjectRef, _: &WorkflowDigest) -> Result<RegisteredWorkflow, ForgeError> {
         Err(workflows::unbuilt())
     }
 }
 
 impl CiRuns for Unbuilt {
-    fn file(&self, request: &RunRequest) -> Result<RunRef, Unsupported> {
-        if let RunCaller::Queue { actor } = request.caller {
-            members::require_queue_run_billing(actor)?;
+    fn manifest_digest(&self, _: &RepoRef, _: &str, _: &WorkflowDigest) -> Result<ManifestDigest, ForgeError> {
+        Err(ci::no_manifest())
+    }
+    fn file(&self, request: &RunRequest) -> Result<RunRef, ForgeError> {
+        if let RunCaller::Queue(filing) = &request.caller {
+            members::require_queue_run_billing(filing)?;
         }
         Err(ci::unbuilt())
     }
-    fn list(&self, _: &ProjectRef) -> Result<Vec<RunRow>, Unsupported> {
+    fn list(&self, _: &ProjectRef) -> Result<Vec<RunRow>, ForgeError> {
         Err(ci::unbuilt())
     }
-    fn protected_green(&self, _: &RunRef, _: &str) -> Result<ProtectedGreen, Unsupported> {
-        Err(ci::unbuilt().because("no protected flowd install exists, so no receipt can make a run green"))
+    fn protected_green(&self, _: &RunRef, _: &str) -> Result<ProtectedGreen, ForgeError> {
+        Err(ci::no_green())
     }
 }
 
 impl PlanStore for Unbuilt {
-    fn open(&self, by: &Member, _: &OpenTicket) -> Result<Ticket, Unsupported> {
-        members::require_agent(by)?;
+    fn open(&self, _: &Command, _: &OpenTicket) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
-    fn read(&self, _: &ProjectRef, _: &str) -> Result<Ticket, Unsupported> {
+    fn edit(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &Ticket,
+        _: &BTreeMap<String, String>,
+    ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
-    fn open_tickets(&self, _: &ProjectRef) -> Result<Vec<Ticket>, Unsupported> {
+    fn close(&self, _: &Command, _: &ProjectRef, _: &Ticket) -> Result<(), ForgeError> {
         Err(tickets::unbuilt())
     }
-    fn close(&self, by: &Member, _: &ProjectRef, _: &str) -> Result<(), Unsupported> {
-        members::require_agent(by)?;
+    fn read(&self, _: &ProjectRef, _: &str) -> Result<Ticket, ForgeError> {
+        Err(tickets::unbuilt())
+    }
+    fn open_tickets(&self, _: &ProjectRef) -> Result<Vec<Ticket>, ForgeError> {
         Err(tickets::unbuilt())
     }
 }
 
 impl MergeQueue for Unbuilt {
-    fn enter(&self, by: &Member, _: &ProjectRef, _: &QueueEntry) -> Result<usize, Unsupported> {
-        members::require_agent(by)?;
+    fn enter(&self, _: &Command, _: &ProjectRef, _: &str, _: &str) -> Result<usize, ForgeError> {
         Err(queue::unbuilt())
     }
-    fn leave(&self, by: &Member, _: &ProjectRef, _: &str) -> Result<(), Unsupported> {
-        members::require_agent(by)?;
+    fn leave(&self, _: &Command, _: &ProjectRef, _: &str) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
-    fn order(&self, _: &ProjectRef) -> Result<Vec<QueueEntry>, Unsupported> {
+    fn line(&self, _: &ProjectRef) -> Result<Vec<QueueEntry>, ForgeError> {
         Err(queue::unbuilt())
     }
-    fn park(&self, _: &ProjectRef, _: &Question) -> Result<(), Unsupported> {
+    fn park(&self, _: &ProjectRef, _: &Question) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
-    fn answer(&self, by: &Member, _: &ProjectRef, _: &Question, _: &str) -> Result<(), Unsupported> {
-        members::require_agent(by)?;
+    fn answer(&self, _: &Command, _: &ProjectRef, _: &Question, _: &str) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
 }
 
 impl BuildStore for Unbuilt {
-    fn stats(&self, _: Uuid) -> Result<StoreStats, Unsupported> {
+    fn stats(&self, _: Uuid) -> Result<StoreStats, ForgeError> {
         Err(build_cache::unbuilt())
     }
-    fn set_budget(&self, by: &Member, _: u64) -> Result<(), Unsupported> {
-        members::require_agent(by)?;
+    fn set_budget(&self, _: &Command, _: u64) -> Result<(), ForgeError> {
         Err(build_cache::unbuilt())
     }
 }
 
 /// The seams one walk uses.
 pub struct Seams<'a> {
+    pub repos: &'a ReposRoot,
     pub code: &'a dyn CodeReader,
     pub workflows: &'a dyn WorkflowRegistry,
     pub plan: &'a dyn PlanStore,
@@ -138,10 +130,11 @@ pub struct Seams<'a> {
 }
 
 impl<'a> Seams<'a> {
-    /// Every seam unbuilt, with `engine` as the merge engine.
-    pub fn unbuilt(engine: &'a dyn MergeEngine) -> Seams<'a> {
+    /// The two readers this library has, and every other seam unbuilt.
+    pub fn readers_only(code: &'a GitCodeReader, engine: &'a dyn MergeEngine) -> Seams<'a> {
         Seams {
-            code: &UNBUILT,
+            repos: &code.repos,
+            code,
             workflows: &UNBUILT,
             plan: &UNBUILT,
             engine,
@@ -152,26 +145,27 @@ impl<'a> Seams<'a> {
     }
 }
 
-/// What a reviewer supplies so that a walk can ask the seams behind a refusal. Each value stands in for
-/// the answer of a seam that refused. A step that used one is marked [`StepTrace::on_assumption`]. None of
-/// them can stand in for a green.
+/// What a reviewer supplies so that a walk can ask the seams behind a refused one. Nothing here can stand in for a
+/// receipt, a run or a green.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assumptions {
     pub head_oid: String,
-    pub trunk_oid: String,
-    pub ticket_id: String,
-    pub candidate_oid: String,
+    pub trunk: Trunk,
 }
 
 /// One walk's input: an agent that has pushed `branch` to `repo` with plain Git.
 #[derive(Debug, Clone)]
 pub struct FlowInput {
     pub member: Member,
+    /// The `Idempotency-Key` stem of the walk's commands.
+    pub key: String,
     pub project: ProjectRef,
     pub repo: RepoRef,
     pub branch: String,
-    pub title: String,
-    pub workflow: WorkflowDigest,
+    pub ticket_id: String,
+    /// The default template's fields.
+    pub fields: BTreeMap<String, String>,
+    pub workflow: RegisteredWorkflow,
     /// The checks of that workflow, for CI memory.
     pub checks: Vec<Check>,
     pub assumptions: Assumptions,
@@ -191,409 +185,584 @@ pub enum Step {
     Pages,
 }
 
-/// What one seam call answered.
+/// What one record of a walk is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The seam answered. The text says what it answered.
-    Answered(String),
-    Refused(Unsupported),
+    /// The seam did real work. `on_assumption` is true when an input of that work was assumed.
+    Work { what: String, on_assumption: bool },
+    Refused(ForgeError),
+    /// A reviewer's value stands where a refused answer would. It is not an outcome of the step.
+    Assumed(String),
     /// The call needs something no assumption can stand in for.
     NotReached(&'static str),
 }
 
-/// One seam call of the walk.
+/// One record of a walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepTrace {
     pub step: Step,
     pub seam: &'static str,
-    /// The page a human would see this on.
-    pub page: &'static str,
     pub outcome: Outcome,
-    /// True when an earlier refusal was replaced by a reviewer's assumption, so this answer proves nothing.
-    pub on_assumption: bool,
 }
 
-/// The record of one walk.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FlowTrace {
-    pub steps: Vec<StepTrace>,
+/// A value and whether it came from an assumption.
+struct Held<T> {
+    value: T,
     assumed: bool,
 }
 
+/// The record of one walk, and the pages a reader would see at its end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowTrace {
+    pub steps: Vec<StepTrace>,
+    /// Page id and text. Empty rows never stand for a refused read: the page says unavailable.
+    pub pages: Vec<(&'static str, String)>,
+}
+
 impl FlowTrace {
+    fn put(&mut self, step: Step, seam: &'static str, outcome: Outcome) {
+        self.steps.push(StepTrace {
+            step,
+            seam,
+            outcome,
+        });
+    }
+
+    fn work(&mut self, step: Step, seam: &'static str, on_assumption: bool, what: String) {
+        self.put(step, seam, Outcome::Work { what, on_assumption });
+    }
+
+    /// Record a seam's answer. A refusal answers `None`.
     fn ask<T>(
         &mut self,
         step: Step,
         seam: &'static str,
-        page: &'static str,
-        result: Result<T, Unsupported>,
-        assumed: impl FnOnce() -> T,
+        on_assumption: bool,
+        result: Result<T, ForgeError>,
         show: impl FnOnce(&T) -> String,
-    ) -> T {
-        let on_assumption = self.assumed;
+    ) -> Option<T> {
         match result {
             Ok(value) => {
-                self.steps.push(StepTrace {
-                    step,
-                    seam,
-                    page,
-                    outcome: Outcome::Answered(show(&value)),
-                    on_assumption,
-                });
-                value
+                self.work(step, seam, on_assumption, show(&value));
+                Some(value)
             }
-            Err(refusal) => {
-                self.steps.push(StepTrace {
-                    step,
-                    seam,
-                    page,
-                    outcome: Outcome::Refused(refusal),
-                    on_assumption,
-                });
-                self.assumed = true;
-                assumed()
+            Err(e) => {
+                self.put(step, seam, Outcome::Refused(e));
+                None
             }
         }
     }
 
-    fn note(&mut self, step: Step, seam: &'static str, page: &'static str, outcome: Outcome) {
-        let on_assumption = self.assumed;
-        if matches!(outcome, Outcome::Refused(_)) {
-            self.assumed = true;
+    /// The answer, or the reviewer's stand-in with a record that says so.
+    fn or_assume<T>(
+        &mut self,
+        step: Step,
+        seam: &'static str,
+        answer: Option<T>,
+        inputs_assumed: bool,
+        stand_in: impl FnOnce() -> (T, String),
+    ) -> Held<T> {
+        match answer {
+            Some(value) => Held {
+                value,
+                assumed: inputs_assumed,
+            },
+            None => {
+                let (value, what) = stand_in();
+                self.put(step, seam, Outcome::Assumed(what));
+                Held {
+                    value,
+                    assumed: true,
+                }
+            }
         }
-        self.steps.push(StepTrace {
-            step,
-            seam,
-            page,
-            outcome,
-            on_assumption,
-        });
     }
 
     /// Every refusal of the walk, in order.
-    pub fn refusals(&self) -> Vec<(&StepTrace, &Unsupported)> {
+    pub fn refusals(&self) -> Vec<(&StepTrace, &ForgeError)> {
         self.steps
             .iter()
             .filter_map(|s| match &s.outcome {
-                Outcome::Refused(u) => Some((s, u)),
+                Outcome::Refused(e) => Some((s, e)),
                 _ => None,
             })
             .collect()
     }
 
-    /// Whether every seam answered with no assumption. False for every walk this library can make.
+    /// Whether every record is real work on real inputs. False for every walk this library can make.
     pub fn complete(&self) -> bool {
-        !self.assumed
-            && self
-                .steps
-                .iter()
-                .all(|s| matches!(s.outcome, Outcome::Answered(_)))
+        !self.steps.is_empty()
+            && self.steps.iter().all(|s| {
+                matches!(
+                    s.outcome,
+                    Outcome::Work {
+                        on_assumption: false,
+                        ..
+                    }
+                )
+            })
     }
 }
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.9 (the one flow), steps 1 to 9
+// Plan: the one flow of forge plan §4.9, over every Platform feature of §6
 // Intent: show how the seams join end to end: push, ticket, write set and overlaps, run, queue, candidate,
 //         question, landing, pages.
-// Approach: call each seam in order with what the seam before answered. A refusal is recorded, and the
-//           walk goes on with the reviewer's assumption so that every seam is asked once. Landing is the
-//           exception: it takes a `ProtectedGreen`, and nothing stands in for one.
+// Approach: call each seam in order with what the seam before answered. A refusal is recorded. When a later seam
+//           needs the missing value, a separate record says which value was assumed. Landing is the exception: it
+//           takes a `ProtectedGreen`, and nothing stands in for one.
 // Status: throwaway synthesis wiring; not a product path. Compiled and never run by the Hero Pass.
 /// Walk the one flow.
 pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
     let mut t = FlowTrace::default();
-    let a = &input.assumptions;
+    let mut rows = PageRows::default();
     let tenant = input.member.tenant();
 
-    // 1. An agent pushes a branch with plain Git. The push itself is Git ingress, which exists. Here the
-    //    forge only reads what was pushed. A push to trunk is the trunk rule's business.
-    if let Err(refusal) = members::require_agent(&input.member) {
-        t.note(Step::Push, "members::require_agent", "code", Outcome::Refused(refusal));
+    // Every command of the walk comes from one agent. A browser stops here.
+    let command = |suffix: &str| Command::new(&input.member, &format!("{}-{suffix}", input.key));
+    if let Err(e) = command("start") {
+        t.put(Step::Push, "members::Command::new", Outcome::Refused(e));
+        t.put(
+            Step::OpenTicket,
+            "tickets::PlanStore::open",
+            Outcome::NotReached("a browser commands nothing"),
+        );
+        return t;
     }
-    let head_oid = t.ask(
+
+    // 1. An agent pushes a branch with plain Git. The push itself is Git ingress, which exists. Here the forge
+    //    only reads what was pushed.
+    let branches = seams.code.branches(&input.repo, code::MAX_ROWS);
+    let commits = seams.code.commits(&input.repo, &input.branch, 20);
+    t.ask(Step::Push, "code::CodeReader::branches", false, branches.clone(), |b| {
+        format!("{} branches listed", b.len())
+    });
+    t.ask(Step::Push, "code::CodeReader::commits", false, commits.clone(), |c| {
+        format!("{} commits of {} listed", c.len(), input.branch)
+    });
+    rows.branches = Some(branches);
+    rows.commits = Some(commits);
+    let head = t.ask(
         Step::Push,
         "code::CodeReader::head_oid",
-        "code",
+        false,
         seams.code.head_oid(&input.repo, &input.branch),
-        || a.head_oid.clone(),
         |oid| format!("{} is at {oid}", input.branch),
     );
-    let trunk_oid = t.ask(
+    let head = t.or_assume(Step::Push, "code::CodeReader::head_oid", head, false, || {
+        let oid = input.assumptions.head_oid.clone();
+        let what = format!("{} is at {oid}", input.branch);
+        (oid, what)
+    });
+    let trunk = t.ask(
         Step::Push,
-        "code::CodeReader::trunk_oid",
-        "code",
-        seams.code.trunk_oid(&input.repo),
-        || a.trunk_oid.clone(),
-        |oid| format!("trunk is at {oid}"),
+        "code::CodeReader::trunk",
+        false,
+        seams.code.trunk(&input.repo),
+        |trunk| format!("{} is at {}", trunk.ref_name, trunk.oid),
     );
-    if let Err(why) = code::trunk_rule(&RefMover::Push) {
-        t.note(
-            Step::Push,
-            "code::trunk_rule",
-            "code",
-            Outcome::Answered(format!("a push to trunk would be refused: {why}")),
-        );
-    }
+    let trunk = t.or_assume(Step::Push, "code::CodeReader::trunk", trunk, false, || {
+        let trunk = input.assumptions.trunk.clone();
+        let what = format!("{} is at {}", trunk.ref_name, trunk.oid);
+        (trunk, what)
+    });
+    let pushed_ref = format!("refs/heads/{}", input.branch);
+    let rule = match code::trunk_rule(&trunk.value.ref_name, &pushed_ref, &RefMover::Push) {
+        Ok(()) => format!("a push to {pushed_ref} is outside the rule"),
+        Err(why) => format!("the rule would refuse a push to {pushed_ref}: {why}. No hook asks it"),
+    };
+    t.work(Step::Push, "code::trunk_rule", trunk.assumed, rule);
 
     // 2. The agent opens a ticket for that branch.
-    let ticket = t.ask(
+    let template_errors = Template::default_fields().check(&input.fields);
+    t.work(
         Step::OpenTicket,
-        "tickets::PlanStore::open",
-        "tickets",
+        "tickets::Template::check",
+        false,
+        format!("{} template errors", template_errors.len()),
+    );
+    let opened = command("open").and_then(|by| {
         seams.plan.open(
-            &input.member,
+            &by,
             &OpenTicket {
                 project: input.project,
-                repository: input.repo.name.clone(),
+                id: input.ticket_id.clone(),
                 branch: input.branch.clone(),
-                title: input.title.clone(),
-                template: None,
+                fields: input.fields.clone(),
             },
-        ),
-        || Ticket {
-            id: a.ticket_id.clone(),
-            project: input.project,
-            repository: input.repo.name.clone(),
+        )
+    });
+    let ticket = t.ask(Step::OpenTicket, "tickets::PlanStore::open", false, opened, |ticket| {
+        format!("ticket {} is {}", ticket.id, ticket.state.as_str())
+    });
+    let ticket = t.or_assume(Step::OpenTicket, "tickets::PlanStore::open", ticket, false, || {
+        let problem = input.fields.get("problem").map_or("", String::as_str);
+        let ticket = Ticket {
+            id: input.ticket_id.clone(),
             branch: input.branch.clone(),
-            title: input.title.clone(),
+            title: problem.lines().next().unwrap_or("").to_string(),
             state: TicketState::Proposed,
-            head_oid: head_oid.clone(),
-        },
-        |ticket| format!("ticket {} is {}", ticket.id, ticket.state.as_str()),
-    );
+            revision: String::new(),
+        };
+        let what = format!("ticket {} is open", ticket.id);
+        (ticket, what)
+    });
 
     // 3. Platform computes the write set, and warns when another open ticket writes the same paths.
+    let ends_assumed = head.assumed || trunk.assumed;
     let mine = t.ask(
         Step::WriteSet,
         "queue::MergeEngine::write_set",
-        "tickets",
-        seams.engine.write_set(&input.repo, &trunk_oid, &head_oid),
-        WriteSet::default,
+        ends_assumed,
+        seams
+            .engine
+            .write_set(&input.repo, &trunk.value.oid, &head.value),
         |ws| format!("{} paths written", ws.paths.len()),
     );
+    let open_tickets = seams.plan.open_tickets(&input.project);
+    rows.tickets = Some(open_tickets.clone());
     let others = t.ask(
         Step::WriteSet,
         "tickets::PlanStore::open_tickets",
-        "tickets",
-        seams.plan.open_tickets(&input.project),
-        Vec::new,
+        false,
+        open_tickets,
         |open| format!("{} open tickets", open.len()),
     );
-    let mut their_sets = Vec::new();
-    for other in others.iter().filter(|o| o.id != ticket.id) {
-        match seams.engine.write_set(&input.repo, &trunk_oid, &other.head_oid) {
-            Ok(set) => their_sets.push((other.id.clone(), set)),
-            Err(refusal) => t.note(
+    let mut live_heads = vec![head.value.clone()];
+    match (&mine, &others) {
+        (Some(mine), Some(others)) => {
+            let mut their_sets: Vec<(String, WriteSet)> = Vec::new();
+            for other in others.iter().filter(|o| o.id != ticket.value.id) {
+                let set = seams
+                    .code
+                    .head_oid(&input.repo, &other.branch)
+                    .and_then(|oid| {
+                        live_heads.push(oid.clone());
+                        seams.engine.write_set(&input.repo, &trunk.value.oid, &oid)
+                    });
+                match set {
+                    Ok(set) => their_sets.push((other.id.clone(), set)),
+                    // A set that could not be computed is not an empty one.
+                    Err(e) => t.put(Step::WriteSet, "queue::MergeEngine::write_set", Outcome::Refused(e)),
+                }
+            }
+            let warnings = tickets::overlaps(mine, &their_sets);
+            t.work(
                 Step::WriteSet,
-                "queue::MergeEngine::write_set",
-                "tickets",
-                Outcome::Refused(refusal),
-            ),
+                "tickets::overlaps",
+                ends_assumed,
+                format!(
+                    "{} warnings over {} other tickets; no warning is not proof of independence",
+                    warnings.len(),
+                    their_sets.len()
+                ),
+            );
         }
+        _ => t.put(
+            Step::WriteSet,
+            "tickets::overlaps",
+            Outcome::NotReached("overlaps need this ticket's write set and the open tickets"),
+        ),
     }
-    let warnings = tickets::overlaps(&mine, &their_sets);
-    t.note(
-        Step::WriteSet,
-        "tickets::overlaps",
-        "tickets",
-        Outcome::Answered(format!(
-            "{} overlap warnings; none is not proof of independence",
-            warnings.len()
-        )),
-    );
 
     // 4. The agent files a CI run for its commit, on a registered workflow.
-    if let Err(refusal) = seams.workflows.read(&input.project, &input.workflow) {
-        t.note(Step::FileRun, "workflows::WorkflowRegistry::read", "ci", Outcome::Refused(refusal));
-    }
-    let agent_run = members::require_agent(&input.member).and_then(|agent_id| {
+    let registered = seams.workflows.read(&input.project, &input.workflow.digest);
+    rows.workflows = Some(seams.workflows.list(&input.project));
+    t.ask(
+        Step::FileRun,
+        "workflows::WorkflowRegistry::read",
+        false,
+        registered,
+        |w| format!("{} is {}", w.name, w.digest.as_str()),
+    );
+    t.ask(
+        Step::FileRun,
+        "ci::CiRuns::manifest_digest",
+        head.assumed,
+        seams
+            .runs
+            .manifest_digest(&input.repo, &head.value, &input.workflow.digest),
+        |d| format!("the run would pin {}", d.as_str()),
+    );
+    let run_of = |commit_oid: &str, caller: RunCaller| {
         seams.runs.file(&RunRequest {
             project: input.project,
             repo: input.repo.clone(),
-            commit_oid: head_oid.clone(),
-            workflow: input.workflow.clone(),
-            caller: RunCaller::Agent { agent_id },
+            commit_oid: commit_oid.to_string(),
+            workflow: input.workflow.digest.clone(),
+            caller,
         })
+    };
+    let agent_run = command("run")
+        .and_then(|by| run_of(&head.value, RunCaller::Agent { agent_id: by.agent_id() }));
+    t.ask(Step::FileRun, "ci::CiRuns::file", head.assumed, agent_run, |run| {
+        format!("run {} filed", run.request_id)
     });
-    match agent_run {
-        Ok(run) => t.note(
-            Step::FileRun,
-            "ci::CiRuns::file",
-            "ci",
-            Outcome::Answered(format!("run {} filed", run.request_id)),
-        ),
-        Err(refusal) => t.note(Step::FileRun, "ci::CiRuns::file", "ci", Outcome::Refused(refusal)),
-    }
+    rows.runs = Some(seams.runs.list(&input.project));
 
     // 5. The agent asks the queue to take the ticket.
-    let entry = QueueEntry {
-        ticket: ticket.id.clone(),
-        branch: input.branch.clone(),
-        head_oid: head_oid.clone(),
-    };
+    let entered = command("enter").and_then(|by| {
+        let at = seams
+            .queue
+            .enter(&by, &input.project, &ticket.value.id, &head.value)?;
+        Ok((at, by.agent_id()))
+    });
     t.ask(
         Step::EnterQueue,
         "queue::MergeQueue::enter",
-        "queue",
-        seams.queue.enter(&input.member, &input.project, &entry),
-        || 1,
-        |position| format!("position {position}"),
+        head.assumed || ticket.assumed,
+        entered,
+        |(at, _)| format!("position {at}"),
     );
 
     // 6. The queue tests trunk, plus the tickets ahead, plus this ticket. Sharp merges.
-    let order = t.ask(
-        Step::Candidate,
-        "queue::MergeQueue::order",
-        "queue",
-        seams.queue.order(&input.project),
-        || vec![entry.clone()],
-        |order| format!("{} tickets in line", order.len()),
-    );
-    let through_mine = order
-        .iter()
-        .position(|e| e.ticket == ticket.id)
-        .map_or(order.len(), |i| i + 1);
-    let members: Vec<CandidateMember> = order[..through_mine]
-        .iter()
-        .map(|e| CandidateMember {
-            ticket: e.ticket.clone(),
-            branch: e.branch.clone(),
-            head_oid: e.head_oid.clone(),
-        })
-        .collect();
-    let candidate = t.ask(
-        Step::Candidate,
-        "queue::MergeEngine::compose",
-        "queue",
-        seams.engine.compose(&input.repo, &trunk_oid, &members),
-        || Candidate {
-            trunk_oid: trunk_oid.clone(),
-            candidate_oid: Some(a.candidate_oid.clone()),
-            merged: members.iter().map(|m| m.ticket.clone()).collect(),
-            questions: Vec::new(),
-            moved: Vec::new(),
-            gated: false,
-        },
-        |c| format!("{} merged, {} questions", c.merged.len(), c.questions.len()),
-    );
-    let change = ChangeRange {
-        repo: std::path::PathBuf::new(),
-        base_oid: trunk_oid.clone(),
-        head_oid: candidate.candidate_oid.clone().unwrap_or_default(),
-        files: Vec::new(),
-    };
-    for check in &input.checks {
-        match ci_memory::decide(check, &change) {
-            ReuseDecision::Rerun(reasons) => {
-                for reason in reasons {
-                    t.note(Step::Candidate, "ci_memory::decide", "queue", Outcome::Refused(reason));
+    let line = seams.queue.line(&input.project);
+    rows.line = Some(line.clone());
+    let line = t.ask(Step::Candidate, "queue::MergeQueue::line", false, line, |line| {
+        format!("{} tickets in line", line.len())
+    });
+    let line = t.or_assume(Step::Candidate, "queue::MergeQueue::line", line, ends_assumed, || {
+        let Member::Agent { agent_id, .. } = input.member else {
+            return (Vec::new(), "the line is empty".to_string());
+        };
+        let entry = QueueEntry {
+            ticket: ticket.value.id.clone(),
+            branch: input.branch.clone(),
+            head_oid: head.value.clone(),
+            entered_by: Some(agent_id),
+        };
+        (vec![entry], "this ticket is alone in the line".to_string())
+    });
+    match queue::line_through(&line.value, &ticket.value.id) {
+        None => {
+            t.put(
+                Step::Candidate,
+                "queue::MergeEngine::compose",
+                Outcome::NotReached("the ticket is not in the line"),
+            );
+        }
+        Some(members) => {
+            t.ask(
+                Step::Candidate,
+                "queue::MergeEngine::forecast",
+                line.assumed,
+                seams.engine.forecast(&input.repo, &trunk.value, members),
+                |f| {
+                    format!(
+                        "{} would merge by text, {} text conflicts, {} moved; nothing was compiled",
+                        f.merges_by_text.len(),
+                        f.possible_questions.len(),
+                        f.moved.len()
+                    )
+                },
+            );
+            let candidate = t.ask(
+                Step::Candidate,
+                "queue::MergeEngine::compose",
+                line.assumed,
+                seams.engine.compose(&input.repo, &trunk.value, members),
+                |c| format!("{} merged, {} questions", c.merged.len(), c.questions.len()),
+            );
+            // 7. A conflict Sharp cannot settle becomes a named question. The tickets behind it continue.
+            match &candidate {
+                None => t.put(
+                    Step::Question,
+                    "queue::MergeQueue::park",
+                    Outcome::NotReached("only a composed candidate knows what Sharp could not settle"),
+                ),
+                Some(candidate) => {
+                    rows.questions = Some(Ok(candidate.questions.clone()));
+                    for question in &candidate.questions {
+                        t.ask(
+                            Step::Question,
+                            "queue::MergeQueue::park",
+                            line.assumed,
+                            seams.queue.park(&input.project, question),
+                            |()| format!("ticket {} is asked about {}", question.ticket, question.path),
+                        );
+                    }
                 }
             }
-            ReuseDecision::Reuse(accepted) => match accepted {},
-        }
-    }
-    if let Err(refusals) = build_cache::job_mounts(tenant, ForgeJobRole::QueueCandidate, &ticket.id) {
-        for refusal in refusals {
-            t.note(Step::Candidate, "build_cache::job_mounts", "queue", Outcome::Refused(refusal));
-        }
-    }
-    if let Err(refusal) = seams.store.stats(tenant) {
-        t.note(Step::Candidate, "build_cache::BuildStore::stats", "queue", Outcome::Refused(refusal));
-    }
-    let candidate_run = match &candidate.candidate_oid {
-        Some(oid) => seams
-            .runs
-            .file(&RunRequest {
-                project: input.project,
-                repo: input.repo.clone(),
-                commit_oid: oid.clone(),
-                workflow: input.workflow.clone(),
-                caller: RunCaller::Queue {
-                    actor: SystemActor::MergeQueue,
-                },
-            })
-            .map(Some),
-        None => Ok(None),
-    };
-    let candidate_run = match candidate_run {
-        Ok(run) => run,
-        Err(refusal) => {
-            t.note(Step::Candidate, "ci::CiRuns::file", "ci", Outcome::Refused(refusal));
-            None
-        }
-    };
-
-    // 7. A conflict Sharp cannot settle becomes a named question. The tickets behind it continue.
-    for question in &candidate.questions {
-        if let Err(refusal) = seams.queue.park(&input.project, question) {
-            t.note(Step::Question, "queue::MergeQueue::park", "queue", Outcome::Refused(refusal));
-        }
-    }
-    t.note(
-        Step::Question,
-        "queue::Candidate::questions",
-        "queue",
-        Outcome::Answered(format!("{} questions parked", candidate.questions.len())),
-    );
-
-    // 8. A green candidate lands by compare-and-swap. Only a protected receipt makes it green.
-    let landed: Option<Landed> = match (&candidate_run, &candidate.candidate_oid) {
-        (Some(run), Some(oid)) => match seams.runs.protected_green(run, oid) {
-            Ok(green) => match code::trunk_rule(&RefMover::QueueLanding { green }) {
-                Err(why) => {
-                    t.note(Step::Land, "code::trunk_rule", "queue", Outcome::NotReached(why));
+            // The queue files the candidate's run. Its usage row names the agent that entered the ticket under test.
+            let filing = members
+                .last()
+                .map(|entry| queue::filing_for(tenant, entry))
+                .and_then(|filing| {
+                    t.ask(
+                        Step::Candidate,
+                        "queue::filing_for",
+                        line.assumed,
+                        filing,
+                        |f| format!("{} would file for agent {}", f.filed_by(), f.entered_by),
+                    )
+                });
+            if let Some(filing) = &filing {
+                if let Err(e) = members::require_queue_run_billing(filing) {
+                    t.put(
+                        Step::Candidate,
+                        "members::require_queue_run_billing",
+                        Outcome::Refused(e),
+                    );
+                }
+            }
+            let candidate_oid = candidate.as_ref().and_then(|c| c.candidate_oid.clone());
+            let run = match (&candidate_oid, filing) {
+                (Some(oid), Some(filing)) => t.ask(
+                    Step::Candidate,
+                    "ci::CiRuns::file",
+                    line.assumed,
+                    run_of(oid, RunCaller::Queue(filing)),
+                    |run| format!("run {} filed", run.request_id),
+                ),
+                _ => {
+                    t.put(
+                        Step::Candidate,
+                        "ci::CiRuns::file",
+                        Outcome::NotReached("there is no candidate commit to test"),
+                    );
                     None
                 }
-                Ok(()) => match seams.engine.land(&input.repo, &candidate, green) {
-                    Ok(landed) => Some(landed),
-                    Err(refusal) => {
-                        t.note(Step::Land, "queue::MergeEngine::land", "queue", Outcome::Refused(refusal));
-                        None
+            };
+            // 8. A green candidate lands by compare-and-swap. Only a protected receipt makes it green.
+            match (candidate, candidate_oid, run) {
+                (Some(candidate), Some(oid), Some(run)) => {
+                    let green = t.ask(
+                        Step::Land,
+                        "ci::CiRuns::protected_green",
+                        line.assumed,
+                        seams.runs.protected_green(&run, &oid),
+                        |_| "a protected receipt is stored".to_string(),
+                    );
+                    if let Some(green) = green {
+                        t.ask(
+                            Step::Land,
+                            "queue::MergeEngine::land",
+                            line.assumed,
+                            seams.engine.land(&input.repo, &candidate, green),
+                            |landed| format!("trunk moved to {}", landed.trunk_oid),
+                        );
                     }
-                },
-            },
-            Err(refusal) => {
-                t.note(Step::Land, "ci::CiRuns::protected_green", "ci", Outcome::Refused(refusal));
-                None
+                }
+                _ => t.put(
+                    Step::Land,
+                    "queue::MergeEngine::land",
+                    Outcome::NotReached("no candidate run exists, so nothing can prove a green"),
+                ),
             }
-        },
-        _ => {
-            t.note(
-                Step::Land,
-                "ci::CiRuns::protected_green",
-                "ci",
-                Outcome::NotReached("no candidate run was filed, so there is nothing to prove green"),
-            );
-            None
         }
-    };
-    if let Some(landed) = landed {
-        t.note(
-            Step::Land,
-            "queue::MergeEngine::land",
-            "queue",
-            Outcome::Answered(format!("trunk moved to {}", landed.trunk_oid)),
+    }
+
+    // CI memory and the build store belong to the runs of steps 4 and 6. The range is this ticket against trunk.
+    match seams.repos.dir(&input.repo) {
+        Err(e) => t.put(Step::Candidate, "ci_memory::plan_check", Outcome::Refused(e)),
+        Ok(repo) => {
+            let range = ChangeRange {
+                repo,
+                base_oid: trunk.value.oid.clone(),
+                head_oid: head.value.clone(),
+            };
+            for check in &input.checks {
+                match ci_memory::plan_check(check, &range) {
+                    CheckPlan::Reuse(reuse) => match reuse {},
+                    CheckPlan::Rerun { why, forecast } => {
+                        t.ask(
+                            Step::Candidate,
+                            "ci_memory::forecast",
+                            ends_assumed,
+                            forecast,
+                            |f| {
+                                format!(
+                                    "{}: {} files changed, {} equal by meaning, looks unaffected: {}; it reruns",
+                                    check.step_id,
+                                    f.changed.len(),
+                                    f.equal_by_meaning.len(),
+                                    f.looks_unaffected()
+                                )
+                            },
+                        );
+                        t.put(
+                            Step::Candidate,
+                            "ci_memory::plan_check",
+                            Outcome::Refused(why.into()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    match build_cache::job_mounts(tenant, ForgeJobRole::QueueCandidate, &ticket.value.id) {
+        Ok(_) => t.work(
+            Step::Candidate,
+            "build_cache::job_mounts",
+            false,
+            "the job's mounts are planned".to_string(),
+        ),
+        Err(refusals) => {
+            for e in refusals {
+                t.put(Step::Candidate, "build_cache::job_mounts", Outcome::Refused(e));
+            }
+        }
+    }
+    let stats = seams.store.stats(tenant);
+    rows.store = Some(stats.clone());
+    t.ask(
+        Step::Candidate,
+        "build_cache::BuildStore::stats",
+        false,
+        stats,
+        |s| format!("{} bytes stored", s.bytes),
+    );
+    // A live commit that is missing here would free entries in use, so a partial set is no set.
+    if others.as_ref().is_some_and(|open| {
+        live_heads.len() > open.iter().filter(|o| o.id != ticket.value.id).count()
+    }) {
+        let live = build_cache::live_commits(&trunk.value, &live_heads, &line.value, &[]);
+        t.work(
+            Step::Candidate,
+            "build_cache::live_commits",
+            ends_assumed || line.assumed,
+            format!("{} live commits would keep their store entries", live.len()),
+        );
+    } else {
+        t.put(
+            Step::Candidate,
+            "build_cache::live_commits",
+            Outcome::NotReached("the live set needs the head of every open ticket"),
         );
     }
 
     // 9. The human sees each step on the pages, and changes none of it.
-    let model_errors = pages::model_errors();
-    t.note(
-        Step::Pages,
-        "pages::model_errors",
-        "code, ci, tickets, queue",
-        Outcome::Answered(format!("{} page model errors", model_errors.len())),
-    );
+    //    The pages show answers only. An assumed value or a forecast never reaches a page.
     let human = Member::Browser {
         tenant,
         role: BrowserRole::ProjectReader,
     };
-    if let Err(refusal) = members::require_project_reader(&human) {
-        t.note(Step::Pages, "members::require_project_reader", "code, ci, tickets, queue", Outcome::Refused(refusal));
-    }
+    t.ask(
+        Step::Pages,
+        "members::require_project_reader",
+        false,
+        members::require_project_reader(&human),
+        |()| "the browser may read this project".to_string(),
+    );
+    t.work(
+        Step::Pages,
+        "pages::model_errors",
+        false,
+        format!("{} page model errors", pages::model_errors().len()),
+    );
     for page in pages::PAGES {
-        if let Err(refusal) = pages::generated(page) {
-            t.note(Step::Pages, "pages::generated", page.id, Outcome::Refused(refusal));
+        let text = t.ask(
+            Step::Pages,
+            "pages::text",
+            false,
+            pages::text(page, &rows),
+            |text| format!("{} drawn as {} lines of text for no one", page.id, text.lines().count()),
+        );
+        if let Some(text) = text {
+            t.pages.push((page.id, text));
         }
+        t.ask(Step::Pages, "pages::generated", false, pages::generated(page), |_| {
+            format!("{} is published", page.id)
+        });
     }
     t
 }

@@ -29,7 +29,7 @@ pub mod depinfo;
 pub mod evict;
 pub mod host;
 pub mod key;
-// Hero Pass scaffold of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
+// Hero Pass candidate of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
 pub mod live_refs;
 pub mod paths;
 pub mod run;

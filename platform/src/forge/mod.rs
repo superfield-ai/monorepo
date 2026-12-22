@@ -1,30 +1,41 @@
-//! The forge: seams for the products of `docs/prototypes/forge-prototype-plan.md` section 4, and the one flow
-//! of its section 4.9 wired through them.
+//! The forge: seams for the products of `docs/prototypes/forge-prototype-plan.md` section 4, and the one flow of
+//! its section 4.9 wired through them.
 //!
-//! Hero Pass scaffold (`docs/prototypes/forge-hero-pass/README.md`). It is a compile-only proposal. This
+//! Hero Pass candidate (`docs/prototypes/forge-hero-pass/README.md`). It compiles and it has never run. This
 //! library is not the Platform executable: `main.rs` declares its own modules and uses none of these. No route,
-//! worker operation, catalog row, table or hook is registered here. Every seam that would touch authority,
-//! data, billing, credentials, isolation or a ref has one implementation, [`flow::Unbuilt`], which refuses
-//! every call with an [`Unsupported`] that names the owning component and the plan row.
+//! worker operation, catalog row, table or hook is registered here.
 //!
-//! Dependency rules kept: Platform links Sharp directly (owner decision 8, [`queue::SharpEngine`]). It links
-//! no ctl crate, so the plan store and flowd are named by wire contract only. It reaches FastEnv only through
-//! Melt (`melt_runtime::forge_jobs`).
+//! Two kinds of code live here, and each block's `Status` says which it is.
 //!
-//! | Plan section | Module |
+//! - **Reads and computations**, implemented and untested: branches and commits from a bare repository, write
+//!   sets and overlaps, a text forecast of a candidate, workflow digests, template checks, liveness sets, and
+//!   pages drawn as text from rows a caller supplies.
+//! - **Named refusals.** Every seam that would touch authority, billing, isolation, a receipt or a ref refuses
+//!   with an [`Unsupported`] that names the owning component and the feature it waits on, or cannot be reached
+//!   because it takes a proof type with no value.
+//!
+//! Each block names its feature of the plan document's section 6. Those ids are not filed in the plan store.
+//!
+//! Dependency rules kept: Platform links Sharp directly (owner decision 8, [`queue::SharpEngine`]). It links no
+//! ctl crate, so the plan store and flowd are named by wire contract only ([`plan_client`]). It reaches FastEnv
+//! only through Melt (`melt_runtime::forge_jobs`).
+//!
+//! | Feature | Module |
 //! |---|---|
-//! | 4.1 Git remote and code browser | [`code`] |
-//! | 4.2 Workflows | [`workflows`] |
-//! | 4.3 CI | [`ci`] |
-//! | 4.4 Tickets and the plan | [`tickets`], [`members`] |
-//! | 4.5 Merge queue with Sharp | [`queue`] |
-//! | 4.6 CI memory | [`ci_memory`] |
-//! | 4.7 Rust build cache | [`build_cache`] |
-//! | 4.8 Human pages | [`pages`] |
-//! | 4.9 The one flow | [`flow`] |
-//! | 4.10 API | [`api`] |
+//! | `platform-forge-branch-and-commit-lists`, `platform-forge-trunk-rule` | [`code`] |
+//! | `platform-forge-workflow-registry` | [`workflows`] |
+//! | `platform-forge-ci-lists` | [`ci`] |
+//! | `platform-forge-tickets` | [`tickets`], [`plan_client`] |
+//! | `platform-forge-queue-actor-and-billing`, `platform-forge-project-reader-role` | [`members`] |
+//! | `platform-forge-serial-queue`, `platform-forge-questions` | [`queue`], [`plan_client`] |
+//! | `platform-forge-ci-memory` | [`ci_memory`] |
+//! | `platform-forge-build-store` | [`build_cache`] |
+//! | `platform-forge-pages` | [`pages`] |
+//!
+//! [`api`] lists the operations of plan section 4.10, and [`flow`] joins the seams.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use uuid::Uuid;
 
@@ -36,6 +47,7 @@ pub mod code;
 pub mod flow;
 pub mod members;
 pub mod pages;
+pub mod plan_client;
 pub mod queue;
 pub mod tickets;
 pub mod workflows;
@@ -62,24 +74,24 @@ impl Component {
     }
 }
 
-/// A named refusal: the forge cannot do this yet. It is never a product error an agent caused.
+/// A named refusal: the forge cannot do this yet. It is never an error an agent caused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported {
     /// A stable name, such as `forge_plan_store_unbuilt`.
     pub code: &'static str,
     pub owner: Component,
-    /// The row of the forge plan this waits on.
-    pub requirement: &'static str,
+    /// The feature of the forge plan this waits on, or the owner decision that forbids it.
+    pub waits_on: &'static str,
     /// What the owning component said, when it said something.
     pub detail: Option<String>,
 }
 
 impl Unsupported {
-    pub const fn new(code: &'static str, owner: Component, requirement: &'static str) -> Self {
+    pub const fn new(code: &'static str, owner: Component, waits_on: &'static str) -> Self {
         Unsupported {
             code,
             owner,
-            requirement,
+            waits_on,
             detail: None,
         }
     }
@@ -94,10 +106,10 @@ impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: unsupported, waits on {} ({})",
+            "{}: unsupported in {}, waits on {}",
             self.code,
             self.owner.as_str(),
-            self.requirement
+            self.waits_on
         )?;
         if let Some(detail) = &self.detail {
             write!(f, ": {detail}")?;
@@ -106,7 +118,41 @@ impl fmt::Display for Unsupported {
     }
 }
 
-impl std::error::Error for Unsupported {}
+/// Why a seam gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeError {
+    /// The forge cannot do this yet.
+    Unsupported(Unsupported),
+    /// The code is there and this call failed: a bad name, a missing branch, an unreadable repository. `code` is
+    /// stable, and `detail` is for a reader.
+    Failed { code: &'static str, detail: String },
+}
+
+impl ForgeError {
+    pub fn failed(code: &'static str, detail: impl fmt::Display) -> ForgeError {
+        ForgeError::Failed {
+            code,
+            detail: detail.to_string(),
+        }
+    }
+}
+
+impl From<Unsupported> for ForgeError {
+    fn from(u: Unsupported) -> Self {
+        ForgeError::Unsupported(u)
+    }
+}
+
+impl fmt::Display for ForgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForgeError::Unsupported(u) => u.fmt(f),
+            ForgeError::Failed { code, detail } => write!(f, "{code}: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ForgeError {}
 
 /// One repository on the Superfield remote: `/git/<tenant>/<name>.git`. The tenant comes from the principal,
 /// never from a path (`platform/docs/architecture.md`, "Tenants and Git ingress", rule 5).
@@ -114,6 +160,35 @@ impl std::error::Error for Unsupported {}
 pub struct RepoRef {
     pub tenant: Uuid,
     pub name: String,
+}
+
+/// The worker's directory of bare repositories: `<data_dir>/repos`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReposRoot(pub PathBuf);
+
+impl ReposRoot {
+    /// The bare repository of `repo`. The name must be one plain path component, by the executable's own rule
+    /// (`wire.rs`, `valid_repo_name`), which this library cannot link.
+    pub fn dir(&self, repo: &RepoRef) -> Result<PathBuf, ForgeError> {
+        let name = &repo.name;
+        let plain = !name.is_empty()
+            && name.len() <= 64
+            && !name.starts_with('.')
+            && !name.ends_with(".git")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !plain {
+            return Err(ForgeError::failed(
+                "forge_invalid_repository",
+                format!("{name:?}"),
+            ));
+        }
+        Ok(self
+            .0
+            .join(repo.tenant.to_string())
+            .join(format!("{name}.git")))
+    }
 }
 
 /// One project of a tenant.

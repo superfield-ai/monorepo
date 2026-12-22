@@ -9,7 +9,7 @@ pub mod cancel_reconcile;
 pub mod customer_work;
 pub mod engine_evaluation;
 pub mod executors;
-// The forge scaffold and its one-flow synthesis (Hero Pass, docs/prototypes/forge-hero-pass/README.md). Isolated
+// The forge candidate and its one-flow synthesis (Hero Pass, docs/prototypes/forge-hero-pass/README.md). Isolated
 // like the rest of this library: the executable declares none of it.
 pub mod forge;
 pub mod telemetry_catalog;

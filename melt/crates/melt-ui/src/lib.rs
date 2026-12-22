@@ -15,7 +15,7 @@ pub mod assets;
 pub mod authority;
 pub mod html;
 pub mod pin;
-// Hero Pass scaffold of the forge plan (docs/prototypes/forge-hero-pass/README.md). Nothing here reads it yet.
+// Hero Pass candidate of the forge plan (docs/prototypes/forge-hero-pass/README.md). No service or route reads it.
 pub mod read_only_page;
 pub mod service;
 pub mod surface;

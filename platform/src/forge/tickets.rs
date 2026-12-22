@@ -1,24 +1,20 @@
-//! Plan section 4.4: tickets, the hosted plan, write sets and overlaps.
+//! Tickets, templates, write sets and overlaps (forge plan §4.4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::members::Member;
-use super::{Component, ProjectRef, Unsupported};
+use super::members::Command;
+use super::{Component, ForgeError, ProjectRef, Unsupported};
 
-/// The contract a hosted plan store speaks. A copy of `forge_core::hosted_plan::HOSTED_PLAN_SCHEMA`: Platform
-/// links no ctl crate (`scripts/product-deps.toml`), so it pins the name and keeps its own shapes.
-pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
-
-// Plan: docs/prototypes/forge-prototype-plan.md §4.4 "Adds", "Gap: no way in" and "Gap: many writers"; §4.10
-//       Tickets; §5 ctl rows 1 and 2; working default 1
-// Intent: a hosted plan per project, written by several team members. A ticket is the issue and the pull
-//         request in one, and moves through forgectl's six states.
-// Approach: `PlanStore` is the one seam. Behind it sits either Platform's own store that follows forgectl's
-//           schema, or forgectl run as a program per call over `HOSTED_PLAN_SCHEMA`. The plan draft does not
-//           choose, and neither does this trait.
-// Status: proposed scaffold; not yet implemented. Nothing implements `PlanStore` but `flow::Unbuilt`.
+// Plan: platform-forge-tickets (forge plan §4.4, §4.10 Tickets; working default 1)
+// Intent: a hosted plan per project, written by several team members. A ticket is the issue and the pull request
+//         in one, and moves through forgectl's six states.
+// Approach: `PlanStore` is the one seam. The plan of record is forgectl's store, reached through an adapter
+//           program ctl owns (`ctl-hosted-plan-adapter`). `plan_client::HostedPlanClient` is this side of that
+//           HTTP contract. Platform keeps no plan of its own.
+// Status: the shapes and the template check are implemented in the isolated library, untested, not wired. No
+//         ticket can be read or written: `flow::Unbuilt` refuses, and no adapter program exists for the client.
 /// The six states. Most are derived, not set by hand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TicketState {
     Proposed,
     Specced,
@@ -48,9 +44,32 @@ impl TicketState {
             TicketState::Merged => "merged",
         }
     }
+
+    pub fn parse(text: &str) -> Option<TicketState> {
+        TicketState::ALL.into_iter().find(|s| s.as_str() == text)
+    }
 }
 
-/// The fields of the default template: the ones forgectl already holds for a feature.
+/// One field of a template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateField {
+    pub name: String,
+    pub required: bool,
+}
+
+/// What a project asks a ticket to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    pub name: String,
+    pub fields: Vec<TemplateField>,
+}
+
+/// The largest value one field holds.
+pub const MAX_FIELD_BYTES: usize = 64 * 1024;
+const MAX_TEMPLATE_FIELDS: usize = 32;
+
+/// The fields of the default template: the ones forgectl already holds for a feature. Only `problem` is needed to
+/// open a ticket. The rest decide whether forgectl calls it specced.
 pub const DEFAULT_TEMPLATE_FIELDS: [&str; 6] = [
     "problem",
     "criteria",
@@ -60,48 +79,112 @@ pub const DEFAULT_TEMPLATE_FIELDS: [&str; 6] = [
     "touchpoints",
 ];
 
+impl Template {
+    pub fn default_fields() -> Template {
+        Template {
+            name: "default".to_string(),
+            fields: DEFAULT_TEMPLATE_FIELDS
+                .iter()
+                .map(|name| TemplateField {
+                    name: name.to_string(),
+                    required: *name == "problem",
+                })
+                .collect(),
+        }
+    }
+
+    /// Everything wrong with the template itself.
+    pub fn errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty() {
+            errors.push("the template has no name".to_string());
+        }
+        if self.fields.is_empty() || self.fields.len() > MAX_TEMPLATE_FIELDS {
+            errors.push(format!("a template has 1 to {MAX_TEMPLATE_FIELDS} fields"));
+        }
+        let mut seen = BTreeSet::new();
+        for field in &self.fields {
+            let plain = field.name.starts_with(|c: char| c.is_ascii_lowercase())
+                && field.name.len() <= 64
+                && field
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !plain {
+                errors.push(format!("{:?} is not a field name", field.name));
+            }
+            if !seen.insert(&field.name) {
+                errors.push(format!("the field {:?} appears twice", field.name));
+            }
+        }
+        errors
+    }
+
+    /// Everything wrong with a ticket's fields under this template. An unknown field is an error, as on every
+    /// Platform request.
+    pub fn check(&self, fields: &BTreeMap<String, String>) -> Vec<String> {
+        let mut errors = self.errors();
+        for field in self.fields.iter().filter(|f| f.required) {
+            if fields.get(&field.name).is_none_or(|v| v.trim().is_empty()) {
+                errors.push(format!("the field {:?} is missing", field.name));
+            }
+        }
+        for (name, value) in fields {
+            if !self.fields.iter().any(|f| f.name == *name) {
+                errors.push(format!("the template has no field {name:?}"));
+            }
+            if value.len() > MAX_FIELD_BYTES {
+                errors.push(format!("the field {name:?} is over {MAX_FIELD_BYTES} bytes"));
+            }
+        }
+        errors
+    }
+}
+
 /// A ticket to open for a pushed branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTicket {
     pub project: ProjectRef,
-    pub repository: String,
+    /// The ticket's id, which forgectl takes from the caller.
+    pub id: String,
     pub branch: String,
-    pub title: String,
-    /// A project's own template, or `None` for the default fields.
-    pub template: Option<String>,
+    pub fields: BTreeMap<String, String>,
 }
 
 /// One ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     pub id: String,
-    pub project: ProjectRef,
-    pub repository: String,
     pub branch: String,
+    /// The first line of the ticket's problem. forgectl holds no separate title.
     pub title: String,
     pub state: TicketState,
-    /// The full object id of the branch head the ticket was last read at.
-    pub head_oid: String,
+    /// The revision this was read at. A write names it, and a stale one is refused.
+    pub revision: String,
 }
 
-/// The hosted plan of a project.
+/// The hosted plan of a project. Every write takes a `Command`, so a browser can make none.
 pub trait PlanStore {
-    /// Open a ticket. The caller must be an agent (`members::require_agent`).
-    fn open(&self, by: &Member, ticket: &OpenTicket) -> Result<Ticket, Unsupported>;
-    fn read(&self, project: &ProjectRef, id: &str) -> Result<Ticket, Unsupported>;
-    /// Every ticket that is not merged.
-    fn open_tickets(&self, project: &ProjectRef) -> Result<Vec<Ticket>, Unsupported>;
-    fn close(&self, by: &Member, project: &ProjectRef, id: &str) -> Result<(), Unsupported>;
+    fn open(&self, by: &Command, ticket: &OpenTicket) -> Result<Ticket, ForgeError>;
+    fn edit(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<Ticket, ForgeError>;
+    fn close(&self, by: &Command, project: &ProjectRef, ticket: &Ticket) -> Result<(), ForgeError>;
+    fn read(&self, project: &ProjectRef, id: &str) -> Result<Ticket, ForgeError>;
+    /// Every ticket that is not merged and not closed.
+    fn open_tickets(&self, project: &ProjectRef) -> Result<Vec<Ticket>, ForgeError>;
 }
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.9 step 3; §4.0 (the write set of a plain push is its tree
-//       diff); working default 5
+// Plan: platform-forge-tickets (forge plan §4.9 step 3, §4.0; working default 5)
 // Intent: Platform computes a ticket's write set and warns when another open ticket writes the same paths.
-// Approach: a write set from pushed commits is exact, at path level. Reads are unknown for a plain push, so
-//           a warning uses writes only, and the absence of a warning never proves two tickets independent.
-// Status: `overlaps` is a plain set intersection and is complete as far as it goes. Computing a write set is
-//         `queue::MergeEngine::write_set`, a proposed scaffold; not yet implemented.
-/// The paths a ticket's commits change against trunk. Path level only.
+// Approach: a write set from pushed commits is exact, at path level (`queue::SharpEngine::write_set`). Reads are
+//           unknown for a plain push, so a warning uses writes only.
+// Status: implemented in the isolated library, untested, not wired.
+/// The paths a ticket's commits change since they left trunk. Path level only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteSet {
     pub paths: BTreeSet<String>,
@@ -129,11 +212,11 @@ pub fn overlaps(mine: &WriteSet, others: &[(String, WriteSet)]) -> Vec<Overlap> 
 }
 
 /// The refusal every unbuilt plan call gives.
-pub(super) fn unbuilt() -> Unsupported {
+pub(super) fn unbuilt() -> ForgeError {
     Unsupported::new(
         "forge_plan_store_unbuilt",
         Component::Ctl,
-        "§5 ctl: a plan store a hosted service can read and write without linking a ctl crate",
+        "ctl-hosted-plan-adapter",
     )
-    .because(format!("no store speaks {HOSTED_PLAN_SCHEMA}"))
+    .into()
 }

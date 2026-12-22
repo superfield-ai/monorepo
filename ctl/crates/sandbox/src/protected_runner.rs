@@ -3,8 +3,8 @@
 use forge_core::evidence::CandidateBinding;
 use std::num::NonZeroU64;
 
-// Plan: docs/prototypes/forge-prototype-plan.md §5 ctl row 6 (a protected install that a host operator can stand
-//       up from a runbook); decision 2; flowd-protected-install-on-hosted-platform
+// Plan: flowd-protected-install-on-hosted-platform (docs/prototypes/forge-prototype-plan.md §5 ctl; decision 2).
+//       This id is filed in the plan store. The other ids of that document are not.
 // Intent: every green on a hosted forge is backed by a receipt from a protected flowd install.
 // Approach: the install is an operator step (`scripts/install-flowd.sh --system`) on a host with a dedicated
 //           flowd user. It is a runbook and a host, not code, so it has no seam of its own here.

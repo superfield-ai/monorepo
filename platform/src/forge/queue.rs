@@ -1,22 +1,21 @@
-//! Plan section 4.5: the merge queue, with Sharp as the engine that composes a candidate.
-
-use std::path::PathBuf;
+//! The merge queue, with Sharp as the engine that composes a candidate (forge plan §4.5).
 
 use sharp::forge as sharp_forge;
+use uuid::Uuid;
 
 use super::ci::ProtectedGreen;
-use super::members::Member;
+use super::code::Trunk;
+use super::members::{Command, QueueFiling};
 use super::tickets::WriteSet;
-use super::{Component, ProjectRef, RepoRef, Unsupported};
+use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.5 "Adds" and "Division"; §4.10 Queue; §5 ctl row 3;
-//       working default 2
-// Intent: an agent asks the queue to take its ticket. The queue is serial first: trunk plus the tickets
-//         ahead plus this one.
-// Approach: forgectl owns the queue (owner decision, 13 October 2026), so `MergeQueue` is a seam over the
-//           hosted plan store's queue calls (`forge_core::hosted_plan::HostedPlanCall::QueueEnter` and its
-//           siblings). Platform keeps the order it is told and composes nothing itself.
-// Status: proposed scaffold; not yet implemented. Nothing implements `MergeQueue` but `flow::Unbuilt`.
+// Plan: platform-forge-serial-queue (forge plan §4.5, §4.10 Queue; working default 2)
+// Intent: an agent asks the queue to take its ticket. The queue is serial first: trunk plus the tickets ahead
+//         plus this one.
+// Approach: forgectl owns the queue (owner decision, 13 October 2026), so `MergeQueue` is a seam over the hosted
+//           plan's queue calls (`plan_client`). Platform keeps the order it is told and computes with it.
+// Status: `line_through` and `filing_for` are implemented in the isolated library, untested, not wired. No
+//         queue can be read or written: `flow::Unbuilt` refuses, and no adapter program exists for the client.
 //         `QueuePolicy` has one value because batching arrives after the serial queue.
 /// A project's queue policy. Serial only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,9 +30,37 @@ pub struct QueueEntry {
     pub branch: String,
     /// The full object id the ticket entered with. A later push is a new entry.
     pub head_oid: String,
+    /// The agent that entered the ticket. `None` when the queue did not record one.
+    pub entered_by: Option<Uuid>,
 }
 
-/// A conflict Sharp could not settle: a named question for one ticket's agent.
+/// The entries a candidate for `ticket` holds: every ticket ahead of it, then it. `None` when it is not in line.
+pub fn line_through<'a>(line: &'a [QueueEntry], ticket: &str) -> Option<&'a [QueueEntry]> {
+    let at = line.iter().position(|e| e.ticket == ticket)?;
+    Some(&line[..=at])
+}
+
+/// Who a run of this entry's candidate names. An entry with no recorded agent is refused, because every usage row
+/// names an agent.
+pub fn filing_for(tenant: Uuid, entry: &QueueEntry) -> Result<QueueFiling, ForgeError> {
+    let entered_by = entry.entered_by.ok_or_else(|| {
+        ForgeError::failed(
+            "forge_queue_entry_names_no_agent",
+            format!("ticket {} records no entering agent", entry.ticket),
+        )
+    })?;
+    Ok(QueueFiling { tenant, entered_by })
+}
+
+// Plan: platform-forge-questions (forge plan §4.5 "Adds", §4.9 step 7)
+// Intent: a conflict Sharp cannot settle is a named question. The ticket's agent answers it by API, and the
+//         tickets behind it continue.
+// Approach: a question is Sharp's open term under the ticket's name. The queue parks the ticket with it. The
+//           answer is a blob the agent pushed, kept by term so the next ticket that meets the same term does not
+//           ask again (`sharp-forge-server-resolutions`).
+// Status: `CandidateForecast::possible_questions` is implemented in the isolated library, untested, not wired.
+//         It lists text conflicts, which Sharp's ladder may still settle. `park` and `answer` refuse.
+/// A conflict that needs an answer from one ticket's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     pub ticket: String,
@@ -42,47 +69,49 @@ pub struct Question {
     pub path: String,
 }
 
-/// The queue of one project.
+/// The queue of one project. Every command takes a `Command`, so a browser can make none.
 pub trait MergeQueue {
-    /// Enter the queue. The caller must be an agent.
+    /// Enter the queue at one commit. Returns the position, head first, from 1.
     fn enter(
         &self,
-        by: &Member,
+        by: &Command,
         project: &ProjectRef,
-        entry: &QueueEntry,
-    ) -> Result<usize, Unsupported>;
-    fn leave(&self, by: &Member, project: &ProjectRef, ticket: &str) -> Result<(), Unsupported>;
+        ticket: &str,
+        head_oid: &str,
+    ) -> Result<usize, ForgeError>;
+    fn leave(&self, by: &Command, project: &ProjectRef, ticket: &str) -> Result<(), ForgeError>;
     /// The queue in order, head first.
-    fn order(&self, project: &ProjectRef) -> Result<Vec<QueueEntry>, Unsupported>;
+    fn line(&self, project: &ProjectRef) -> Result<Vec<QueueEntry>, ForgeError>;
     /// Take a ticket out of the line until its agent answers. The tickets behind it continue.
-    fn park(&self, project: &ProjectRef, question: &Question) -> Result<(), Unsupported>;
-    /// Answer a question. The caller must be an agent.
+    fn park(&self, project: &ProjectRef, question: &Question) -> Result<(), ForgeError>;
     fn answer(
         &self,
-        by: &Member,
+        by: &Command,
         project: &ProjectRef,
         question: &Question,
         resolution_blob_oid: &str,
-    ) -> Result<(), Unsupported>;
+    ) -> Result<(), ForgeError>;
 }
 
-// Plan: docs/prototypes/forge-prototype-plan.md §4.5 "Gap: composing"; §4.0; decisions 8 and 9; §5 Sharp rows
-//       1 to 4
-// Intent: Sharp computes write sets, composes the pre-merge branch, turns each conflict it cannot settle
-//         into a question, and lands a green candidate by compare-and-swap.
+// Plan: platform-forge-serial-queue (forge plan §4.5 "Gap: composing", §4.0; decisions 8 and 9); it waits on
+//       sharp-forge-verbs-for-library-consumers, sharp-forge-plain-push-merge and sharp-forge-compose-candidate
+// Intent: Sharp computes write sets, composes the pre-merge branch, turns each conflict it cannot settle into a
+//         question, and lands a green candidate by compare-and-swap.
 // Approach: Platform owns this trait, so the forge does not depend on which Sharp verbs are in a build.
-//           `SharpEngine` is the Sharp-backed implementation. It calls `sharp::forge`, which is in Sharp's
-//           default build. The verbs themselves sit behind Sharp's `non-selection-verbs` feature, which this
-//           pass does not enable.
-// Status: proposed scaffold; not yet implemented. Every `SharpEngine` method refuses, and names the blocker
-//         Sharp names: `sharp-land-gate-policy-from-trunk-and-no-build-scripts` must land before a consumer
-//         turns the verbs on. `land` also needs a `ProtectedGreen`, which has no value.
-/// One member of a candidate, in queue order.
+//           `SharpEngine` is the Sharp-backed implementation, over `sharp::forge` in Sharp's default build.
+// Status: `write_set` and `forecast` are implemented in the isolated library, untested, not wired. They read a bare
+//         repository and write nothing. `compose` refuses with Sharp's own reason. `land` cannot run: it takes a
+//         `ProtectedGreen`, which has no value.
+/// A text-only forecast of a candidate. It is not a candidate: nothing was compiled, and no commit exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateMember {
-    pub ticket: String,
-    pub branch: String,
-    pub head_oid: String,
+pub struct CandidateForecast {
+    pub trunk_oid: String,
+    pub merges_by_text: Vec<String>,
+    pub possible_questions: Vec<Question>,
+    /// Tickets whose branch moved since they entered. They re-enter with the new head.
+    pub moved: Vec<String>,
+    /// Tickets that share no commit with trunk.
+    pub unrelated: Vec<String>,
 }
 
 /// A composed candidate: trunk plus the members that merged.
@@ -93,7 +122,6 @@ pub struct Candidate {
     pub candidate_oid: Option<String>,
     pub merged: Vec<String>,
     pub questions: Vec<Question>,
-    /// Tickets whose branch moved since they entered. They re-enter with the new head.
     pub moved: Vec<String>,
     /// Whether Sharp's compile gate ran on the candidate. It proves compilation and nothing about behavior.
     pub gated: bool,
@@ -108,81 +136,62 @@ pub struct Landed {
 
 /// The merge engine, as Platform needs it.
 pub trait MergeEngine {
-    /// The paths `head_oid` changes against `base_oid`.
+    /// The paths `head_oid` changes since it left `base_oid`.
     fn write_set(
         &self,
         repo: &RepoRef,
         base_oid: &str,
         head_oid: &str,
-    ) -> Result<WriteSet, Unsupported>;
+    ) -> Result<WriteSet, ForgeError>;
+    /// Forecast a candidate by text alone, for a reader. Nothing is written.
+    fn forecast(
+        &self,
+        repo: &RepoRef,
+        trunk: &Trunk,
+        members: &[QueueEntry],
+    ) -> Result<CandidateForecast, ForgeError>;
     fn compose(
         &self,
         repo: &RepoRef,
-        trunk_oid: &str,
-        members: &[CandidateMember],
-    ) -> Result<Candidate, Unsupported>;
+        trunk: &Trunk,
+        members: &[QueueEntry],
+    ) -> Result<Candidate, ForgeError>;
     /// Move trunk from `candidate.trunk_oid` to the candidate, or change nothing.
     fn land(
         &self,
         repo: &RepoRef,
         candidate: &Candidate,
         green: ProtectedGreen,
-    ) -> Result<Landed, Unsupported>;
+    ) -> Result<Landed, ForgeError>;
 }
 
-/// The Sharp-backed engine. It refuses every call today.
+/// The Sharp-backed engine.
 #[derive(Debug, Clone)]
 pub struct SharpEngine {
-    /// The worker's `repos` directory: `<data_dir>/repos/<tenant>/<name>.git`.
-    pub repos_root: PathBuf,
+    pub repos: ReposRoot,
 }
 
-fn from_sharp(requirement: &'static str, e: sharp_forge::ForgeUnsupported) -> Unsupported {
-    Unsupported::new("forge_sharp_engine_unsupported", Component::Sharp, requirement).because(e)
+fn refused(waits_on: &'static str, e: sharp_forge::ForgeUnsupported) -> ForgeError {
+    Unsupported::new("forge_sharp_engine_unsupported", Component::Sharp, waits_on)
+        .because(e)
+        .into()
+}
+
+fn failed(e: sharp_forge::ForgeError) -> ForgeError {
+    ForgeError::failed("forge_sharp_read_failed", e)
 }
 
 impl SharpEngine {
-    fn repo_path(&self, repo: &RepoRef) -> PathBuf {
-        self.repos_root
-            .join(repo.tenant.to_string())
-            .join(format!("{}.git", repo.name))
-    }
-}
-
-impl MergeEngine for SharpEngine {
-    fn write_set(
-        &self,
-        _repo: &RepoRef,
-        _base_oid: &str,
-        _head_oid: &str,
-    ) -> Result<WriteSet, Unsupported> {
-        const ROW: &str = "§5 Sharp: every verb in a build a library consumer can call";
-        sharp_forge::verb_in_this_build("diff").map_err(|e| from_sharp(ROW, e))?;
-        // With the verb in the build, this is `sharp::changeset::changed_paths`. This pass does not call it.
-        Err(Unsupported::new(
-            "forge_write_set_unwired",
-            Component::Platform,
-            "§4.9 step 3: Platform computes the write set",
-        ))
-    }
-
-    fn compose(
+    fn request(
         &self,
         repo: &RepoRef,
-        trunk_oid: &str,
-        members: &[CandidateMember],
-    ) -> Result<Candidate, Unsupported> {
-        const ROW: &str = "§5 Sharp: compose a queue candidate from several branches";
-        sharp_forge::require_plain_push_merge().map_err(|e| {
-            from_sharp(
-                "§5 Sharp: every merge verb on a bare repository fed by plain Git pushes",
-                e,
-            )
-        })?;
-        let request = sharp_forge::CandidateRequest {
-            repo: self.repo_path(repo),
-            trunk_ref: "refs/heads/main".to_string(),
-            trunk_oid: trunk_oid.to_string(),
+        trunk: &Trunk,
+        members: &[QueueEntry],
+    ) -> Result<sharp_forge::CandidateRequest, ForgeError> {
+        Ok(sharp_forge::CandidateRequest {
+            repo: self.repos.dir(repo)?,
+            trunk_ref: trunk.ref_name.clone(),
+            trunk_oid: trunk.oid.clone(),
             members: members
                 .iter()
                 .map(|m| sharp_forge::CandidateMember {
@@ -191,8 +200,73 @@ impl MergeEngine for SharpEngine {
                     head_oid: m.head_oid.clone(),
                 })
                 .collect(),
+        })
+    }
+}
+
+fn questions(ticket: &str, terms: Vec<sharp_forge::OpenTerm>) -> impl Iterator<Item = Question> + '_ {
+    terms.into_iter().map(move |t| Question {
+        ticket: ticket.to_string(),
+        term: t.term,
+        path: t.path,
+    })
+}
+
+impl MergeEngine for SharpEngine {
+    fn write_set(
+        &self,
+        repo: &RepoRef,
+        base_oid: &str,
+        head_oid: &str,
+    ) -> Result<WriteSet, ForgeError> {
+        let paths =
+            sharp_forge::write_set(&self.repos.dir(repo)?, base_oid, head_oid).map_err(failed)?;
+        Ok(WriteSet {
+            paths: paths.into_iter().collect(),
+        })
+    }
+
+    fn forecast(
+        &self,
+        repo: &RepoRef,
+        trunk: &Trunk,
+        members: &[QueueEntry],
+    ) -> Result<CandidateForecast, ForgeError> {
+        let preview = sharp_forge::preview_candidate(&self.request(repo, trunk, members)?)
+            .map_err(failed)?;
+        let mut out = CandidateForecast {
+            trunk_oid: preview.trunk_oid,
+            merges_by_text: Vec::new(),
+            possible_questions: Vec::new(),
+            moved: Vec::new(),
+            unrelated: Vec::new(),
         };
-        let report = sharp_forge::compose_candidate(&request).map_err(|e| from_sharp(ROW, e))?;
+        for (ticket, outcome) in preview.members {
+            match outcome {
+                sharp_forge::PreviewOutcome::MergesByText => out.merges_by_text.push(ticket),
+                sharp_forge::PreviewOutcome::TextConflicts { terms } => {
+                    out.possible_questions.extend(questions(&ticket, terms))
+                }
+                sharp_forge::PreviewOutcome::Moved { .. } => out.moved.push(ticket),
+                sharp_forge::PreviewOutcome::NoCommonAncestor => out.unrelated.push(ticket),
+            }
+        }
+        Ok(out)
+    }
+
+    fn compose(
+        &self,
+        repo: &RepoRef,
+        trunk: &Trunk,
+        members: &[QueueEntry],
+    ) -> Result<Candidate, ForgeError> {
+        let request = self.request(repo, trunk, members)?;
+        sharp_forge::verb_in_this_build("projection")
+            .map_err(|e| refused("sharp-forge-verbs-for-library-consumers", e))?;
+        sharp_forge::require_plain_push_merge()
+            .map_err(|e| refused("sharp-forge-plain-push-merge", e))?;
+        let report = sharp_forge::compose_candidate(&request)
+            .map_err(|e| refused("sharp-forge-compose-candidate", e))?;
         let mut candidate = Candidate {
             trunk_oid: report.trunk_oid,
             candidate_oid: report.candidate_oid,
@@ -205,13 +279,7 @@ impl MergeEngine for SharpEngine {
             match outcome {
                 sharp_forge::MemberOutcome::Merged => candidate.merged.push(ticket),
                 sharp_forge::MemberOutcome::Question { terms } => {
-                    candidate
-                        .questions
-                        .extend(terms.into_iter().map(|t| Question {
-                            ticket: ticket.clone(),
-                            term: t.term,
-                            path: t.path,
-                        }))
+                    candidate.questions.extend(questions(&ticket, terms))
                 }
                 sharp_forge::MemberOutcome::Moved { .. } => candidate.moved.push(ticket),
             }
@@ -224,7 +292,7 @@ impl MergeEngine for SharpEngine {
         _repo: &RepoRef,
         _candidate: &Candidate,
         green: ProtectedGreen,
-    ) -> Result<Landed, Unsupported> {
+    ) -> Result<Landed, ForgeError> {
         // No value of `ProtectedGreen` exists, so this body can never run. With one, it is Sharp's `land`:
         // a compare-and-swap of trunk from `candidate.trunk_oid`.
         match green {}
@@ -232,15 +300,20 @@ impl MergeEngine for SharpEngine {
 }
 
 /// Set a project's queue policy. Always refused: the serial queue is the only policy.
-pub fn set_policy(_by: &Member, _project: &ProjectRef, _policy: QueuePolicy) -> Result<(), Unsupported> {
+pub fn set_policy(
+    _by: &Command,
+    _project: &ProjectRef,
+    _policy: QueuePolicy,
+) -> Result<(), ForgeError> {
     Err(unbuilt())
 }
 
 /// The refusal every unbuilt queue call gives.
-pub(super) fn unbuilt() -> Unsupported {
+pub(super) fn unbuilt() -> ForgeError {
     Unsupported::new(
         "forge_queue_unbuilt",
         Component::Ctl,
-        "§5 ctl: a serial queue first, then the failed-batch split wired",
+        "ctl-serial-queue-for-hosted-plan and ctl-shared-batch-and-queue-records",
     )
+    .into()
 }
