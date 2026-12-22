@@ -316,14 +316,21 @@ pub fn command() -> Command {
 }
 
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
-    let episode = matches.get_one::<String>("episode");
+    undo(
+        repo,
+        matches.get_one::<String>("episode").map(String::as_str),
+    )
+}
+
+/// The library entry behind `undo`: reverse the last applied operation, or every one of `episode`.
+pub fn undo(repo: &Repo, episode: Option<&str>) -> Result<Value, SharpError> {
     let log = history(repo, None)?;
     let applied = applied(&log)
         .into_iter()
         .filter(|l| !is_episode_record(&l.op));
     let targets: Vec<&LoggedOperation> = match episode {
         Some(id) => applied
-            .filter(|l| l.op.verb != "undo" && l.op.episode.as_deref() == Some(id.as_str()))
+            .filter(|l| l.op.verb != "undo" && l.op.episode.as_deref() == Some(id))
             .collect(),
         None => applied.take(1).collect(),
     };
@@ -333,17 +340,42 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
             None => format!("nothing to undo: {OPS_REF} holds no applied operation"),
         }));
     }
+    reverse(repo, &targets)
+}
 
+/// Take one landing back: reverse the applied operation that moved a branch to `landed`, whatever Sharp logged
+/// after it. A server needs this form, because [`undo`] reverses the last operation, and on a server that is
+/// often another branch's projection. It is refused when any ref of the landing moved since, by a later landing
+/// or by a plain git push that no operation names.
+pub fn undo_landing(repo: &Repo, landed: ObjectId) -> Result<Value, SharpError> {
+    let log = history(repo, None)?;
+    let target = applied(&log)
+        .into_iter()
+        .find(|l| {
+            l.op.verb == "land"
+                && l.op
+                    .moves
+                    .iter()
+                    .any(|m| m.after == Some(landed) && m.name.starts_with("refs/heads/"))
+        })
+        .ok_or_else(|| {
+            SharpError::Refused(format!("no applied landing in {OPS_REF} made {landed}"))
+        })?;
+    reverse(repo, &[target])
+}
+
+/// Reverse `targets`, newest first, in one ref transaction, and log it.
+fn reverse(repo: &Repo, targets: &[&LoggedOperation]) -> Result<Value, SharpError> {
     // Plan every reverse move, then apply them in one ref transaction so an
     // undo either happens whole or not at all. A ref that moved since is a
     // refusal (exit 2) found before anything is touched; a ref that moves
     // between that check and the transaction is a lost compare-and-swap
     // (exit 3). Nothing moves in either case.
-    let moves = reverse_moves(&targets);
+    let moves = reverse_moves(targets);
     let undone: Vec<u64> = targets.iter().map(|t| t.op.seq).collect();
     let changes = collapse(&moves)?;
     refuse_if_moved(repo, &changes)?;
-    let label = match targets.as_slice() {
+    let label = match targets {
         [one] => format!("undo op {} ({})", one.op.seq, one.op.verb),
         many => format!(
             "undo ops {}",

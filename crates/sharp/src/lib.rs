@@ -4,12 +4,11 @@
 //! the `git` program. The design of record is `docs/git-backed-design.md`;
 //! the section numbers below refer to it. `README.md` is the user's guide.
 //!
-//! # Cargo feature
+//! # One build
 //!
-//! The default build holds only `symbol-selection` and what it reaches: [`gitlib`], [`cli`], [`error`],
-//! [`symbol_graph`] and [`rust_analyzer_client`]. Every other module and verb sits behind the non-default
-//! `non-selection-verbs` feature (`README.md`, "The `non-selection-verbs` feature"). [`forge`] is the one
-//! addition: a Hero Pass candidate of reads and named refusals that no verb reaches.
+//! Sharp has no cargo feature. Every verb and every module is in the one build, so a library consumer calls the
+//! same functions the binary does (`README.md`, "One build, for the binary and for a library consumer").
+//! [`forge`] is what a hosted forge asks of Sharp on top of them. No verb of the command line reaches it.
 //!
 //! # Module layout
 //!
@@ -56,73 +55,43 @@
 //! Sharp starts only the gate command and the hooks (§7), plus the language
 //! servers the ladder detects at run time (§2.2). It never starts `git`.
 
-// Without the feature, most of gitlib.rs has no caller: only symbol-selection reaches it.
-#![cfg_attr(not(feature = "non-selection-verbs"), allow(dead_code))]
-
-// Hero Pass candidate (docs/prototypes/forge-hero-pass/README.md). What a hosted forge asks of Sharp: untested
-// reads of a bare repository, and a named refusal for the rest. No verb reaches it, and it uses nothing the
-// feature gates.
+// What a hosted forge asks of Sharp (docs/prototypes/forge-prototype-plan.md section 5). No verb reaches it.
 pub mod forge;
 
 // ── Git-backed Sharp (docs/git-backed-design.md) ─────────────────────────────
-#[cfg(feature = "non-selection-verbs")]
 pub mod admit;
-#[cfg(feature = "non-selection-verbs")]
 pub mod blameverb;
-#[cfg(feature = "non-selection-verbs")]
 pub mod changeset;
 pub mod cli;
-#[cfg(feature = "non-selection-verbs")]
 pub mod diffverb;
-#[cfg(feature = "non-selection-verbs")]
 pub mod dilemma;
-#[cfg(feature = "non-selection-verbs")]
 pub mod episode;
 pub mod gitlib;
-#[cfg(feature = "non-selection-verbs")]
 pub mod land;
-#[cfg(feature = "non-selection-verbs")]
 pub mod logverb;
-#[cfg(feature = "non-selection-verbs")]
+mod meaning;
 pub mod mono;
-#[cfg(feature = "non-selection-verbs")]
 pub mod ops;
-#[cfg(feature = "non-selection-verbs")]
 pub mod projection_git;
-#[cfg(feature = "non-selection-verbs")]
 pub mod readverbs;
-#[cfg(feature = "non-selection-verbs")]
 pub mod show;
-#[cfg(feature = "non-selection-verbs")]
 pub mod task;
-#[cfg(feature = "non-selection-verbs")]
 pub mod textmerge;
-#[cfg(feature = "non-selection-verbs")]
 pub mod transport;
-#[cfg(feature = "non-selection-verbs")]
 pub mod watch;
 
 // ── The semantic-merge ladder (operates on blobs) ───────────────────────────
-#[cfg(feature = "non-selection-verbs")]
 pub mod ast_equivalence;
-#[cfg(feature = "non-selection-verbs")]
 pub mod cargo_check;
 pub mod error;
-#[cfg(feature = "non-selection-verbs")]
 pub mod file_rename;
-#[cfg(feature = "non-selection-verbs")]
 pub mod hooks;
-#[cfg(feature = "non-selection-verbs")]
 pub mod oracle;
 pub mod rust_analyzer_client;
-#[cfg(feature = "non-selection-verbs")]
 pub mod semantic_merge;
-#[cfg(feature = "non-selection-verbs")]
 pub mod semantic_merge_ts;
 pub mod symbol_graph;
-#[cfg(feature = "non-selection-verbs")]
 pub mod tier1;
-#[cfg(feature = "non-selection-verbs")]
 pub mod tsserver_bridge_client;
 
 pub use error::SharpError;

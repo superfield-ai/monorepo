@@ -134,20 +134,32 @@ fn touches(declared: &str, actual: &str) -> bool {
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let task_id = matches.get_one::<String>("task").expect("required");
     let target = projection_git::target_or_default(repo, matches.get_one::<String>("target"))?;
-    let target_ref = projection_git::full_ref(&target);
+    let paths = matches
+        .get_many::<String>("paths")
+        .map(|ps| ps.cloned().collect());
+    admit(repo, task_id, &target, paths)
+}
+
+/// The library entry behind `admit`. `paths` is what the task declares. `None` reads the open task or
+/// `.sharp/tasks/<task>.toml`.
+pub fn admit(
+    repo: &Repo,
+    task_id: &str,
+    target: &str,
+    paths: Option<Vec<String>>,
+) -> Result<Value, SharpError> {
+    let target_ref = projection_git::full_ref(target);
     let target_tip = gitlib::ref_target(repo, &target_ref)?
         .ok_or_else(|| SharpError::RefNotFound(target_ref.clone()))?;
     let target_tree = gitlib::read_commit(repo, target_tip)?.tree;
     let open = task::load_current(repo)?;
 
-    let (declared, source): (Vec<String>, &str) = if let Some(ps) =
-        matches.get_many::<String>("paths")
-    {
+    let (declared, source): (Vec<String>, &str) = if let Some(ps) = paths {
         (
-            ps.map(|p| p.trim_matches('/').to_string()).collect(),
+            ps.iter().map(|p| p.trim_matches('/').to_string()).collect(),
             "args",
         )
-    } else if let Some(t) = open.as_ref().filter(|t| &t.episode == task_id) {
+    } else if let Some(t) = open.as_ref().filter(|t| t.episode == task_id) {
         (t.paths.clone(), "open task")
     } else if let Some(ps) = declared_from_file(repo, target_tree, task_id)? {
         (ps, ".sharp/tasks")
@@ -208,7 +220,7 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         }
     }
     // The open task, when it is another task, declares in-flight paths too.
-    if let Some(t) = open.as_ref().filter(|t| &t.episode != task_id) {
+    if let Some(t) = open.as_ref().filter(|t| t.episode != task_id) {
         for d in &declared {
             for p in &t.paths {
                 if touches(d, p) && seen.insert((d.clone(), p.clone())) {

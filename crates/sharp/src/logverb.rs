@@ -73,12 +73,26 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         .map(|p| p.map(|s| s.trim_matches('/').to_string()).collect())
         .unwrap_or_default();
     let max = matches.get_one::<usize>("max").copied();
+    let not: Vec<String> = matches
+        .get_many::<String>("not")
+        .map(|n| n.cloned().collect())
+        .unwrap_or_default();
+    log(repo, rev, &not, max, &filters)
+}
+
+/// The library entry behind `log`: at most `max` commits from `rev`, stopping at what `not` reaches, limited to
+/// the ones that touch `filters` when there are any.
+pub fn log(
+    repo: &Repo,
+    rev: &str,
+    not: &[String],
+    max: Option<usize>,
+    filters: &[String],
+) -> Result<Value, SharpError> {
     let tip = gitlib::resolve_commit(repo, rev)?;
     let mut exclude = Vec::new();
-    if let Some(nots) = matches.get_many::<String>("not") {
-        for n in nots {
-            exclude.push(gitlib::resolve_commit(repo, n)?);
-        }
+    for n in not {
+        exclude.push(gitlib::resolve_commit(repo, n)?);
     }
     let walk = gitlib::rev_walk(repo, &[tip], &exclude)?;
     let mut commits = Vec::new();
@@ -88,7 +102,7 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         }
         let c = gitlib::read_commit(repo, id)?;
         let changes = show::commit_changes(repo, &c)?;
-        if !filters.is_empty() && !touches(&changes, &filters) {
+        if !filters.is_empty() && !touches(&changes, filters) {
             continue;
         }
         let mut v = show::commit_json(repo, id, false)?;

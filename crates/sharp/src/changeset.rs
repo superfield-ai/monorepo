@@ -322,21 +322,21 @@ pub fn write_changeset(
 /// commit made outside Sharp still has a write set. `land`, `admit` and
 /// fission read footprints through this and nothing else (§2.5).
 pub fn footprint_of(repo: &Repo, commit: ObjectId) -> Result<Footprint, SharpError> {
-    if let Some(bytes) = gitlib::notes_get(repo, FOOTPRINT_NOTES, commit)? {
-        if let Ok(fp) = serde_json::from_slice::<Footprint>(&bytes) {
-            return Ok(fp);
-        }
-    }
     let c = gitlib::read_commit(repo, commit)?;
     let parent_tree = match c.parents.first() {
         Some(p) => gitlib::read_commit(repo, *p)?.tree,
         None => gitlib::empty_tree(repo),
     };
-    Ok(Footprint {
-        writes: changed_paths(repo, parent_tree, c.tree)?,
-        reads: Vec::new(),
-        resources: Vec::new(),
-    })
+    let writes = changed_paths(repo, parent_tree, c.tree)?;
+    let note = gitlib::notes_get(repo, FOOTPRINT_NOTES, commit)?
+        .and_then(|bytes| serde_json::from_slice::<Footprint>(&bytes).ok());
+    let mut fp = note.unwrap_or_default();
+    // The tree is the record. A note adds what the tree cannot say, and it never hides a write: the incremental
+    // gate (§7) skips on this set.
+    fp.writes.extend(writes);
+    fp.writes.sort();
+    fp.writes.dedup();
+    Ok(fp)
 }
 
 /// Every leaf path that differs between two trees, with the source of a

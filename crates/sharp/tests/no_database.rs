@@ -1,6 +1,5 @@
 //! Sharp has one store, git (`docs/git-backed-design.md` §1, §14). Its manifest
-//! names no database client, no `postgres` feature and no Superfield crate (its one feature,
-//! `non-selection-verbs`, gates code and adds no dependency),
+//! names no database client, no cargo feature and no Superfield crate,
 //! and the resolved dependency graph holds no `sqlx`.
 
 use std::path::Path;

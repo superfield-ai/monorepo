@@ -149,7 +149,7 @@ def declared(rows, path, root):
 
 
 # Features some CI step turns on for a package: its targets behind them do start (scripts/ci-gates.sh).
-ENABLED_IN_CI = {("sharp", "non-selection-verbs")}
+ENABLED_IN_CI = set()
 TEST_FN = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
 TEST_ATTR = re.compile(r"^\s*#\[([A-Za-z0-9_]+::)*test([\](]|\s*\()")
 

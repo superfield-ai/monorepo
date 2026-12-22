@@ -14,15 +14,16 @@ Each feature has one standing:
 - **Mixed.** One part does real work. The other part refuses by name, or cannot be reached because it needs a value that no code can make.
 - **Refuses.** Every call that matters returns a named refusal.
 - **No code seam.** The reason is in the row.
+- **Implemented, compile only, untested.** Built after this snapshot. The counts below are the snapshot's.
 
 | Product  | Implemented | Mixed | Refuses | No code seam | Total |
 | -------- | ----------- | ----- | ------- | ------------ | ----- |
 | Platform | 1           | 8     | 3       | 1            | 13    |
-| Sharp    | 1           | 3     | 4       | 0            | 8     |
+| Sharp    | 7           | 0     | 1       | 0            | 8     |
 | ctl      | 3           | 3     | 2       | 2            | 10    |
 | FastEnv  | 1           | 2     | 0       | 0            | 3     |
 | Melt     | 1           | 2     | 0       | 0            | 3     |
-| All      | 7           | 18    | 9       | 3            | 37    |
+| All      | 13          | 15    | 6       | 3            | 37    |
 
 ### Platform
 
@@ -33,7 +34,7 @@ Each feature has one standing:
 | `platform-forge-trunk-rule`              | Mixed        | `platform/src/forge/code.rs`: `trunk_rule`, `RefMover`. Breadcrumb in `platform/src/refs.rs`                                                       | The rule for a push is computed. The landing arm is unreachable. The hook does not ask the rule, so a fast-forward push to trunk still lands. Open question: who makes the first push to an empty repository |
 | `platform-forge-tickets`                 | Mixed        | `platform/src/forge/tickets.rs`: `PlanStore`, `Template`, `overlaps`. `platform/src/forge/plan_client.rs`: `HostedPlanClient`                      | The template check, the overlaps and the HTTP client are implemented. `Unbuilt` refuses every ticket call. No adapter program exists for the client                                                          |
 | `platform-forge-queue-actor-and-billing` | Refuses      | `platform/src/forge/members.rs`: `FORGE_QUEUE_ACTOR`, `QueueFiling`, `require_queue_run_billing`                                                   | `QueueFiling` names the actor, the entering agent and the tenant. Billing refuses                                                                                                                            |
-| `platform-forge-serial-queue`            | Mixed        | `platform/src/forge/queue.rs`: `MergeQueue`, `line_through`, `filing_for`, `SharpEngine`                                                           | The order, the write set and a text forecast are implemented. `compose` refuses. `land` is unreachable                                                                                                       |
+| `platform-forge-serial-queue`            | Mixed        | `platform/src/forge/queue.rs`: `MergeQueue`, `line_through`, `filing_for`, `SharpEngine`                                                           | The order, the write set and a text forecast are implemented. `compose` calls Sharp, compile only, untested, and refuses a repository without the push guard. `land` is unreachable                          |
 | `platform-forge-questions`               | Mixed        | `platform/src/forge/queue.rs`: `Question`, `MergeQueue::park`, `MergeQueue::answer`, `CandidateForecast`                                           | A forecast lists text conflicts, which Sharp may still settle. `park` and `answer` refuse                                                                                                                    |
 | `platform-forge-workflow-registry`       | Mixed        | `platform/src/forge/workflows.rs`: `WorkflowDigest::of`, `RegisteredWorkflow::propose`, `WorkflowRegistry`                                         | The digest and the checks on a proposed version are implemented. Register, list and read refuse                                                                                                              |
 | `platform-forge-ci-lists`                | Refuses      | `platform/src/forge/ci.rs`: `CiRuns`, `RunRow`, `RunView`, `ManifestDigest`                                                                        | Row shapes only. The rows live in a table this library cannot query                                                                                                                                          |
@@ -46,16 +47,16 @@ Each feature has one standing:
 
 Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file.
 
-| Feature                                   | Standing    | Seam                                                                                  | What it does today                                                                            |
-| ----------------------------------------- | ----------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `sharp-forge-verbs-for-library-consumers` | Refuses     | `verb_in_this_build`, `FORGE_VERBS`                                                   | Names the feature flag for every verb but `symbol-selection`. The flag was not touched        |
-| `sharp-forge-plain-push-merge`            | Mixed       | `write_set`, `require_plain_push_merge`                                               | The write set of a pushed commit is implemented. The merge verbs refuse                       |
-| `sharp-forge-compose-candidate`           | Mixed       | `preview_candidate`, `compose_candidate`. `gitlib.rs`: `Repo::with_objects_in_memory` | A text-only preview is implemented, one tree at a time in memory. `compose_candidate` refuses |
-| `sharp-forge-server-resolutions`          | Refuses     | `ResolutionStore`, `require_server_resolutions`                                       | No implementation of the trait                                                                |
-| `sharp-forge-typescript-gate`             | Refuses     | `require_compile_gate`                                                                | The named refusal for the semantic merge                                                      |
-| `sharp-forge-load-test`                   | Refuses     | `require_load_test`                                                                   | A measurement. It has no other code seam                                                      |
-| `sharp-forge-equal-by-meaning`            | Implemented | `equal_by_meaning`, `SourceLanguage`, `Equivalence`                                   | Rust only. Every other language and every doubt is a refusal. The merge ladder is unchanged   |
-| `sharp-forge-select-from-commit`          | Mixed       | `changed_sources`, `path_fallbacks`, `select_from_commit`                             | The changed files and the path reasons to rerun are implemented. The symbol walk refuses      |
+| Feature                                   | Standing                            | Seam                                                                                                    | What it does today                                                                                                                                                                      |
+| ----------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sharp-forge-verbs-for-library-consumers` | Implemented, compile only, untested | `readverbs`, `logverb`, `diffverb`, `admit`, `projection_git`, `dilemma`, `land`, `ops`                 | The feature flag is deleted. Each verb is a library function                                                                                                                            |
+| `sharp-forge-plain-push-merge`            | Implemented, compile only, untested | `write_set`, `prepare_plain_push`, `require_plain_push_merge`, `is_sharp_ref`. `ops.rs`: `undo_landing` | The merge verbs read pushed commits. Git is told to refuse a push to the refs Sharp trusts. Platform does not call `prepare_plain_push` yet, so its `compose` refuses                   |
+| `sharp-forge-compose-candidate`           | Implemented, compile only, untested | `compose_candidate`, `preview_candidate`. `projection_git.rs`: `merge_tips`                             | One commit from trunk and the members that merge. A conflict, a gate refusal or a change of trunk's detected gate is a question. It moves no ref                                        |
+| `sharp-forge-server-resolutions`          | Implemented, compile only, untested | `answer`, `Answer`                                                                                      | A text answer is kept as a memo and reused for the same term in that repository. A later answer supersedes the earlier one as a new record that names it. Platform does not call it yet |
+| `sharp-forge-typescript-gate`             | Implemented, compile only, untested | `require_compile_gate`                                                                                  | Names the `tsc --noEmit` command the gate runs for a tree. A TypeScript tree the gate does not prove is a named refusal. Gate detection is unchanged                                    |
+| `sharp-forge-load-test`                   | Refuses                             | `require_load_test`                                                                                     | A measurement. It has no other code seam                                                                                                                                                |
+| `sharp-forge-equal-by-meaning`            | Implemented, compile only, untested | `equal_by_meaning`, `EquivalenceUnknown`. `meaning.rs`                                                  | Rust only. Comments and layout do not count. Every doubt is a refusal. The merge ladder applies a comment-only edit to the other side (taxonomy A7), and a doubt stays a conflict       |
+| `sharp-forge-select-from-commit`          | Implemented, compile only, untested | `select_from_commit`, `changed_sources`, `path_fallbacks`                                               | The symbol walk runs in a scratch tree through the sandboxed runner. Every doubt is a named fallback                                                                                    |
 
 ### ctl
 
