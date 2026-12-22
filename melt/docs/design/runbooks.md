@@ -230,7 +230,7 @@ The engine writes each event to `runbook_events` first and then to `episodes`. I
 
 `melt runbook` uses Postgres when `MELT_RUNBOOK_DB_HOST` is set. Then `MELT_RUNBOOK_DB_PORT`, `MELT_RUNBOOK_DB_USER`, `MELT_RUNBOOK_DB_PASSWORD`, and `MELT_RUNBOOK_DB_NAME` must be set too. Setting any of them without the rest is an error, never a fall back to files. A database on another host needs `MELT_RUNBOOK_DB_CA`, the certificate authority to verify it with TLS. Every node of one runbook points at the same database, because a stage node reads the receipts a ci node wrote. The role needs read and write on the two runbook tables and the `episodes` grants.
 
-Without a database, the file store keeps working for offline use. `MELT_STATE_DIR` names a directory every node can reach. Records go to `records/` sealed the same way, and events go to `events.jsonl`. Nothing goes to `episodes`.
+Without a database, the file store keeps working for offline use. `MELT_STATE_DIR` names a directory every node can reach. Records go to `records/` sealed the same way, and events go to `events.jsonl`. Each event is one whole line there, written under an exclusive lock on the file, so parallel steps and processes never mix lines. Nothing goes to `episodes`.
 
 ## Rollback
 

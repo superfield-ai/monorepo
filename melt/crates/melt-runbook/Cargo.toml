@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 base64 = "0.23.1"
 glob = "0.3.4"
+libc = "0.2"
 melt-auth = { version = "0.5.0", path = "../melt-auth" }
 melt-cred = { version = "0.5.0", path = "../melt-cred" }
 melt-pg = { version = "0.5.0", path = "../melt-pg" }
