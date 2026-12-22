@@ -8,7 +8,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 - The second pass takes its scope from section 6 of the plan. Each breadcrumb names one of those features, with the section in parentheses.
 - Those feature ids exist in the plan document only. None is filed in the plan store, except `flowd-protected-install-on-hosted-platform`.
 - The live plan was only read. No canonical document was edited.
-- The Platform executable (`platform/src/main.rs`) declares none of this. No route, worker operation, table, hook or catalog row was added.
+- The Platform executable declared none of this in the pass. Built after it: `platform/src/forge_routes.rs` and `platform/src/forge_worker.rs` serve the library's forge when `PLATFORM_FORGE_CONFIG` is set. The variable is unset by default. No table and no hook was added.
 
 ## Shape
 
@@ -34,7 +34,7 @@ Pre-existing code changed in three small ways. Ten library roots gained `pub mod
 ### Phase 1: scaffold
 
 - **Real reads and computations.** The parts that need no authority now do their work: branch and commit lists, write sets, a candidate preview, equality by meaning, workflow digests, template checks, live commits, store sorting and page text. Each is untested, and no product path reaches it.
-- **The hosted plan has two sides.** ctl owns the contract and the adapter's routing, modelled on `ctl/crates/ci/src/platform_executor.rs`. Platform owns an HTTP client with its own copy of the wire names. It links no ctl crate. `forgectl-hosted-plan` listens (`ctl-hosted-plan-adapter`, built after the pass). The client speaks every call of the contract. Nothing builds the client or starts the program.
+- **The hosted plan has two sides.** ctl owns the contract and the adapter's routing, modelled on `ctl/crates/ci/src/platform_executor.rs`. Platform owns an HTTP client with its own copy of the wire names. It links no ctl crate. `forgectl-hosted-plan` listens (`ctl-hosted-plan-adapter`, built after the pass). The client speaks every call of the contract. Platform builds one client for each project its forge configuration names. An operator starts the program.
 - **The reuse receipt belongs to flowd.** Its payload names the new request, the run it reuses and the matched fingerprint. Signing refuses.
 - **The queue has an actor.** `system:forge-queue` files, the entering agent is on the usage row, and the tenant pays. The billing call refuses.
 
@@ -76,7 +76,7 @@ These refuse on every call:
 - **FastEnv:** `require_ci_parity`, `step_reads`. `require_reflink` refuses every probe answer but yes.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, and `ForgeJobs::plan` for a job that must count as Docker CI.
 - **ctl:** `QueuePolicy::Batched` and flowd's `RequestReuse`.
-- **Platform:** every `Unbuilt` method, `job_mounts`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
+- **Platform:** every `Unbuilt` method, `job_mounts`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser with no grant.
 
 Known limits of the code that does work:
 
@@ -114,7 +114,7 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 | No CI parity proof, no reflink observed inside a job, no complete step read record                                                                                                                                                                                                                  | FastEnv      |
 | No caller supplies a job host to a Melt flow. No route serves the drawn page                                                                                                                                                                                                                        | Melt         |
 | melt-flow has no named consumer (`melt/crates/melt-flow/Cargo.toml`)                                                                                                                                                                                                                                | owner        |
-| The hook, the queue's billing, the browser's project role, the routes, the catalog rows and a storage price                                                                                                                                                                                         | Platform     |
+| The hook, the queue's billing and a storage price                                                                                                                                                                                                                                                   | Platform     |
 | The canon edits of the plan's section 7                                                                                                                                                                                                                                                             | each feature |
 
 ## Retained versus throwaway
