@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Deserialize;
+
 use super::members::Command;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
@@ -11,8 +13,11 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 // Approach: `PlanStore` is the one seam. The plan of record is forgectl's store, reached through an adapter
 //           program ctl owns (`ctl-hosted-plan-adapter`). `plan_client::HostedPlanClient` is this side of that
 //           HTTP contract. Platform keeps no plan of its own.
-// Status: the shapes and the template check are implemented in the isolated library, untested, not wired. No
-//         ticket can be read or written: `flow::Unbuilt` refuses, and no adapter program exists for the client.
+//           A criterion is ticked with evidence, by forgectl's checklist commands and nothing else. An agent
+//           asks for a withdrawal. Only the owner drops a ticket.
+// Status: implemented in the isolated library, compile only, untested, not wired. ctl's program
+//         `forgectl-hosted-plan` answers the client. Nothing starts it or builds a client, so `flow::Unbuilt`
+//         refuses every ticket call.
 /// The six states. Most are derived, not set by hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TicketState {
@@ -163,6 +168,30 @@ pub struct Ticket {
     pub state: TicketState,
     /// The revision this was read at. A write names it, and a stale one is refused.
     pub revision: String,
+    /// The open request that the owner drop this ticket. The ticket is still open, and so is what depends on it.
+    pub withdrawal: Option<Withdrawal>,
+}
+
+/// An agent's request that the owner drop a ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Withdrawal {
+    pub member: String,
+    pub reason: String,
+    /// Unix seconds.
+    pub requested_at: u64,
+}
+
+/// One acceptance criterion of a ticket. `group` and `item` name it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Criterion {
+    pub group: String,
+    pub item: String,
+    pub text: String,
+    pub done: bool,
+    pub completed_by: Option<String>,
+    pub completed_at: Option<u64>,
+    /// What proves it. ctl records it and checks none of it.
+    pub evidence: Option<String>,
 }
 
 /// The hosted plan of a project. Every write takes a `Command`, so a browser can make none.
@@ -177,6 +206,40 @@ pub trait PlanStore {
     ) -> Result<Ticket, ForgeError>;
     fn close(&self, by: &Command, project: &ProjectRef, ticket: &Ticket) -> Result<(), ForgeError>;
     fn read(&self, project: &ProjectRef, id: &str) -> Result<Ticket, ForgeError>;
+    fn criteria(&self, project: &ProjectRef, id: &str) -> Result<Vec<Criterion>, ForgeError>;
+    /// Tick `criterion`. `evidence` says what proves it, and a blank one is refused.
+    fn complete_criterion(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        criterion: &Criterion,
+        evidence: &str,
+    ) -> Result<Ticket, ForgeError>;
+    fn reopen_criterion(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        criterion: &Criterion,
+    ) -> Result<Ticket, ForgeError>;
+    /// Attach or replace what proves `criterion`. It ticks nothing.
+    fn set_criterion_evidence(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        criterion: &Criterion,
+        evidence: &str,
+    ) -> Result<Ticket, ForgeError>;
+    /// Take the ticket out of the queue, give up its claim, and ask the owner to drop it.
+    fn request_withdrawal(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        reason: &str,
+    ) -> Result<Ticket, ForgeError>;
     /// Every ticket that is not merged and not closed.
     fn open_tickets(&self, project: &ProjectRef) -> Result<Vec<Ticket>, ForgeError>;
 }

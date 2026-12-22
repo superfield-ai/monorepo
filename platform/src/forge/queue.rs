@@ -1,5 +1,6 @@
 //! The merge queue, with Sharp as the engine that composes a candidate (forge plan §4.5).
 
+use serde::Deserialize;
 use sharp::forge as sharp_forge;
 use uuid::Uuid;
 
@@ -14,13 +15,43 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
 //         plus this one.
 // Approach: forgectl owns the queue (owner decision, 13 October 2026), so `MergeQueue` is a seam over the hosted
 //           plan's queue calls (`plan_client`). Platform keeps the order it is told and computes with it.
-// Status: `line_through` and `filing_for` are implemented in the isolated library, untested, not wired. No
-//         queue can be read or written: `flow::Unbuilt` refuses, and no adapter program exists for the client.
+//           ctl also composes the candidate and lands it, on a pass in flowd's own ledger. Platform lands
+//           nothing without a protected receipt either (decision 2), so `admit` takes a `ProtectedGreen` too.
+// Status: implemented in the isolated library, compile only, untested, not wired. ctl's program
+//         `forgectl-hosted-plan` answers the client. Nothing starts it or builds a client, so `flow::Unbuilt`
+//         refuses. `admit` cannot be called: `ProtectedGreen` has no value.
 //         `QueuePolicy` has one value because batching arrives after the serial queue.
 /// A project's queue policy. Serial only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueuePolicy {
-    Serial,
+    Serial {
+        /// The most flowd runs a split of a failed candidate spends. `None` until the project sets it.
+        split_budget: Option<u32>,
+    },
+}
+
+/// The candidate ctl's queue holds for one ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueuedCandidate {
+    /// The name ctl runs it under.
+    pub name: String,
+    pub trunk_oid: String,
+    pub candidate_oid: String,
+    /// The tickets in it, in order.
+    pub tickets: Vec<String>,
+    /// `green`, `red` or `untested`, as ctl last recorded it. A display copy: it proves nothing here.
+    pub verdict: String,
+    pub landed: bool,
+}
+
+/// What a composition did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composed {
+    pub candidate: Option<QueuedCandidate>,
+    /// Tickets that left the line with a question.
+    pub parked: Vec<String>,
+    /// Tickets whose branch moved. Their agents enter them again.
+    pub moved: Vec<String>,
 }
 
 /// One ticket waiting in the queue.
@@ -59,9 +90,10 @@ pub fn filing_for(tenant: Uuid, entry: &QueueEntry) -> Result<QueueFiling, Forge
 //           answer is a blob the agent pushed, kept by term so the next ticket that meets the same term does not
 //           ask again (`sharp-forge-server-resolutions`).
 // Status: `CandidateForecast::possible_questions` is implemented in the isolated library, untested, not wired.
-//         It lists text conflicts, which Sharp's ladder may still settle. `park` and `answer` refuse.
+//         It lists text conflicts, which Sharp's ladder may still settle. `park`, `answer` and `question` are
+//         implemented in `plan_client`, compile only, untested, not wired.
 /// A conflict that needs an answer from one ticket's agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Question {
     pub ticket: String,
     /// Sharp's term id.
@@ -91,6 +123,35 @@ pub trait MergeQueue {
         question: &Question,
         resolution_blob_oid: &str,
     ) -> Result<(), ForgeError>;
+    /// The open question of a parked ticket.
+    fn question(&self, project: &ProjectRef, ticket: &str) -> Result<Option<Question>, ForgeError>;
+    /// Compose trunk, the tickets ahead of `ticket`, then it. The queue asks, and no agent does.
+    fn compose(&self, project: &ProjectRef, ticket: &str) -> Result<Composed, ForgeError>;
+    fn candidate(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+    ) -> Result<Option<QueuedCandidate>, ForgeError>;
+    /// Land exactly `candidate_oid`, by compare-and-swap. It takes two proofs: a protected receipt here, and a pass
+    /// for this commit in flowd's ledger, which ctl reads for itself.
+    fn admit(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        green: ProtectedGreen,
+    ) -> Result<Landed, ForgeError>;
+    fn policy(&self, project: &ProjectRef) -> Result<QueuePolicy, ForgeError>;
+    /// Set the project's policy. The first split budget needs `lock_out_older_forgectl`: a `forgectl` too old to
+    /// know the setting then refuses to save the plan.
+    fn set_policy(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        policy: QueuePolicy,
+        lock_out_older_forgectl: bool,
+    ) -> Result<QueuePolicy, ForgeError>;
 }
 
 // Plan: platform-forge-serial-queue (forge plan §4.5 "Gap: composing", §4.0; decisions 8 and 9); it waits on
@@ -128,7 +189,7 @@ pub struct Candidate {
 }
 
 /// Trunk after a landing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Landed {
     pub trunk_oid: String,
     pub tickets: Vec<String>,
@@ -300,15 +361,6 @@ impl MergeEngine for SharpEngine {
         // a compare-and-swap of trunk from `candidate.trunk_oid`.
         match green {}
     }
-}
-
-/// Set a project's queue policy. Always refused: the serial queue is the only policy.
-pub fn set_policy(
-    _by: &Command,
-    _project: &ProjectRef,
-    _policy: QueuePolicy,
-) -> Result<(), ForgeError> {
-    Err(unbuilt())
 }
 
 /// The refusal every unbuilt queue call gives.

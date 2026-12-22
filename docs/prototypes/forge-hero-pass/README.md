@@ -19,7 +19,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 | Melt     | `melt/crates/melt-runtime/src/forge_jobs.rs`  | Forge jobs in Melt's words, so Platform names no FastEnv type                                                               |
 | Melt     | `melt/crates/melt-flow/src/run_port.rs`       | A run port for command steps, which declines                                                                                |
 | Melt     | `melt/crates/melt-ui/src/read_only_page.rs`   | The read-only page model, its Chord spec and its text form                                                                  |
-| ctl      | `ctl/crates/core/src/hosted_plan.rs`          | The hosted plan contract, ticket reads, the serial head                                                                     |
+| ctl      | `ctl/crates/core/src/hosted_plan.rs`          | The hosted plan contract, its checks and its reads                                                                          |
 | ctl      | `ctl/crates/ci/src/hosted_plan_adapter.rs`    | The HTTP answer and the loopback listener. The program is `forgectl-hosted-plan` (`ctl/crates/hosted-plan`)                 |
 | ctl      | `ctl/crates/flowd-protocol/src/forge_host.rs` | Workflow registration and the reuse receipt                                                                                 |
 | ctl      | `ctl/crates/rustc-cache/src/live_refs.rs`     | Entries sorted by reference, and who may write the store                                                                    |
@@ -34,7 +34,7 @@ Pre-existing code changed in three small ways. Ten library roots gained `pub mod
 ### Phase 1: scaffold
 
 - **Real reads and computations.** The parts that need no authority now do their work: branch and commit lists, write sets, a candidate preview, equality by meaning, workflow digests, template checks, live commits, store sorting and page text. Each is untested, and no product path reaches it.
-- **The hosted plan has two sides.** ctl owns the contract and the adapter's routing, modelled on `ctl/crates/ci/src/platform_executor.rs`. Platform owns an HTTP client with its own copy of the wire names. It links no ctl crate. `forgectl-hosted-plan` listens (`ctl-hosted-plan-adapter`, built after the pass). Nothing builds the client.
+- **The hosted plan has two sides.** ctl owns the contract and the adapter's routing, modelled on `ctl/crates/ci/src/platform_executor.rs`. Platform owns an HTTP client with its own copy of the wire names. It links no ctl crate. `forgectl-hosted-plan` listens (`ctl-hosted-plan-adapter`, built after the pass). The client speaks every call of the contract. Nothing builds the client or starts the program.
 - **The reuse receipt belongs to flowd.** Its payload names the new request, the run it reuses and the matched fingerprint. Signing refuses.
 - **The queue has an actor.** `system:forge-queue` files, the entering agent is on the usage row, and the tenant pays. The billing call refuses.
 
@@ -59,7 +59,7 @@ Removed from the first pass, because a settled choice or the code made it wrong:
 
 `platform::forge::flow::walk` asks the seams in the order of section 4.9. `platform/examples/forge_flow_review.rs` builds it with the two real readers, `GitCodeReader` and `SharpEngine`. Every other seam is `Unbuilt`. The example was compiled and never run. It always exits 2.
 
-Each record of a walk is one of four things: work a seam did, a named refusal, an assumed value, or a step that was not reached. An assumed value gets its own record beside the refusal it stands in for. Work on an assumed value is marked. The pages receive seam answers only, never an assumed value or a forecast. No assumption can stand in for a green, so landing is never reached.
+Each record of a walk is one of four things: work a seam did, a named refusal, an assumed value, or a step that was not reached. An assumed value gets its own record beside the refusal it stands in for. Work on an assumed value is marked. The pages receive seam answers only, never an assumed value or a forecast. No assumption can stand in for a green, so landing is never reached. The walk asks ctl's queue for the candidate first, and Platform's own engine when that queue refuses. ctl's admission also reads flowd's ledger for itself.
 
 The walk reaches FastEnv through Melt. It does not reach ctl in code, or `melt_flow::run_port`, because Platform links neither. The example prints both gaps.
 
@@ -67,7 +67,7 @@ The walk reaches FastEnv through Melt. It does not reach ctl in code, or `melt_f
 
 These have no value, so what needs them cannot run:
 
-- `ci::ProtectedGreen`. `MergeEngine::land` and `RefMover::QueueLanding` need it.
+- `ci::ProtectedGreen`. `MergeEngine::land`, `MergeQueue::admit` and `RefMover::QueueLanding` need it.
 - `ci_memory::ProtectedReuse` in Platform, and `forge_host::SignedReuse` in ctl.
 
 These refuse on every call:
@@ -75,8 +75,8 @@ These refuse on every call:
 - **Sharp:** `compose_candidate`, `require_plain_push_merge`, `require_server_resolutions`, `select_from_commit`, `require_load_test`, and every verb but `symbol-selection` in the default build.
 - **FastEnv:** `require_ci_parity`, `require_reflink`, `step_reads`.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, `JobRunPort::run`.
-- **ctl:** `require_shared_records`, `QueuePolicy::Batched`, `register_workflow`, `sign_reuse`, `free_by_reference`.
-- **Platform:** every `Unbuilt` method, `SharpEngine::compose`, `job_mounts`, `set_policy`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
+- **ctl:** `QueuePolicy::Batched`, `register_workflow`, `sign_reuse`, `free_by_reference`.
+- **Platform:** every `Unbuilt` method, `SharpEngine::compose`, `job_mounts`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
 
 Known limits of the code that does work:
 
@@ -98,12 +98,17 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 
 **Sharp's merge equality drops trailing commas.** By reading, `(1,)` and `(1)` compare equal in `ast_equivalence::ast_equal`. The compile gate stands behind it there. The new call does not reuse it.
 
+**An unshared plan can lose a queued ticket.** Two `forgectl queue-add` commands that run at once can both report success, and one ticket is gone. `local_rule` merges `merge_queue` as one whole value at `ctl/crates/core/src/plan/sidecar.rs:1005`, so the last writer wins. This was found by reading, not by running. A plan with shared records keeps one file per ticket and does not have this path. The fix is outside this pass.
+
+**A split budget locks out an older `forgectl`.** `plan.yaml` moves to format version 9 when a project sets one. A `forgectl` that does not know it reads the plan and refuses to save it. The hosted call needs an explicit opt-in.
+
 ## Blockers, by owner
 
 | Blocker                                                                                                                      | Owner        |
 | ---------------------------------------------------------------------------------------------------------------------------- | ------------ |
 | The merge verbs sit behind a feature flag. No batch compose, no server-kept resolutions, no selection from a bare repository | Sharp        |
 | Nothing of the hosted plan and its queue is tested. Shared records are opt-in. The batched policy refuses                    | ctl          |
+| Two `queue-add` commands at once can lose a ticket on an unshared plan (`ctl/crates/core/src/plan/sidecar.rs:1005`)          | ctl          |
 | No call registers a workflow or resolves a manifest digest. No reuse receipt is signed or verified                           | ctl          |
 | `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                                    | ctl, owner   |
 | No CI parity proof, no proven reflink between two volumes, no step read record                                               | FastEnv      |

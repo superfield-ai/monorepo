@@ -10,8 +10,8 @@
 //! - `501` names what ctl has not built.
 //! - Any other `4xx` is a definite refusal that changed nothing. Its body has `retryable`: `409 lost_write` says
 //!   another writer saved first, and the same call sent again may succeed. `409 stale_revision` wants a new read.
-//! - ctl also answers `compose-candidate`, `read-candidate`, `admit-candidate` and `read-question`. This client sends
-//!   none of them yet.
+//! - `admit-candidate` lands a commit only when flowd's own ledger holds its pass. ctl reads the ledger, and nothing
+//!   this client sends can stand in for it.
 //! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
 //!   same command with the same key. This client never retries.
 
@@ -26,8 +26,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::members::Command;
-use super::queue::{MergeQueue, Question, QueueEntry};
-use super::tickets::{OpenTicket, PlanStore, Ticket, TicketState};
+use super::ci::ProtectedGreen;
+use super::queue::{
+    Composed, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
+};
+use super::tickets::{Criterion, OpenTicket, PlanStore, Ticket, TicketState, Withdrawal};
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
 /// The contract's name. A copy of `forge_core::hosted_plan::HOSTED_PLAN_SCHEMA`.
@@ -41,7 +44,7 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 // Approach: one client implements both `PlanStore` and `MergeQueue`. The base URL must be an http loopback
 //           address, because the client sends no credential. A write's `call_id` is the agent and the command's
 //           own idempotency key, so a repeat is the same call.
-// Status: implemented in the isolated library, untested, not wired. Nothing builds one, and no setting names a base
+// Status: implemented in the isolated library, compile only, untested, not wired. Nothing builds one, and no setting names a base
 //         URL. ctl's program `forgectl-hosted-plan` answers it (`ctl/crates/hosted-plan`).
 /// The client. It holds no policy.
 pub struct HostedPlanClient {
@@ -56,6 +59,32 @@ struct WireTicket {
     title: String,
     state: String,
     revision: String,
+    #[serde(default)]
+    withdrawal: Option<Withdrawal>,
+}
+
+/// The part of a `read-ticket` reply that lists the criteria.
+#[derive(Deserialize)]
+struct WireCriteria {
+    criteria: Vec<Criterion>,
+}
+
+#[derive(Deserialize)]
+struct WirePolicy {
+    policy: String,
+    #[serde(default)]
+    split_budget: Option<u32>,
+}
+
+impl WirePolicy {
+    fn policy(self) -> Result<QueuePolicy, ForgeError> {
+        match self.policy.as_str() {
+            "serial" => Ok(QueuePolicy::Serial {
+                split_budget: self.split_budget,
+            }),
+            other => Err(unreadable(format!("unknown queue policy {other:?}"))),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -76,6 +105,7 @@ impl WireTicket {
             title: self.title,
             state,
             revision: self.revision,
+            withdrawal: self.withdrawal,
         })
     }
 }
@@ -193,6 +223,11 @@ impl HostedPlanClient {
     }
 }
 
+/// The ticket of a `ticket` reply.
+fn ticket_in(reply: &Value) -> Result<Ticket, ForgeError> {
+    part::<WireTicket>(reply, "ticket", "ticket")?.ticket()
+}
+
 /// The field `name` of a reply of kind `kind`.
 fn part<T: DeserializeOwned>(reply: &Value, kind: &str, name: &str) -> Result<T, ForgeError> {
     if reply["reply"] != kind {
@@ -222,7 +257,7 @@ impl PlanStore for HostedPlanClient {
                 "member": by.agent_id().to_string(),
             }),
         )?;
-        part::<WireTicket>(&reply, "ticket", "ticket")?.ticket()
+        ticket_in(&reply)
     }
 
     fn edit(
@@ -243,7 +278,7 @@ impl PlanStore for HostedPlanClient {
                 "member": by.agent_id().to_string(),
             }),
         )?;
-        part::<WireTicket>(&reply, "ticket", "ticket")?.ticket()
+        ticket_in(&reply)
     }
 
     fn close(&self, by: &Command, project: &ProjectRef, ticket: &Ticket) -> Result<(), ForgeError> {
@@ -262,7 +297,103 @@ impl PlanStore for HostedPlanClient {
 
     fn read(&self, project: &ProjectRef, id: &str) -> Result<Ticket, ForgeError> {
         let reply = self.read_call(project, json!({ "call": "read-ticket", "ticket": id }))?;
-        part::<WireTicket>(&reply, "ticket", "ticket")?.ticket()
+        ticket_in(&reply)
+    }
+
+    fn criteria(&self, project: &ProjectRef, id: &str) -> Result<Vec<Criterion>, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-ticket", "ticket": id }))?;
+        Ok(part::<WireCriteria>(&reply, "ticket", "ticket")?.criteria)
+    }
+
+    fn complete_criterion(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        criterion: &Criterion,
+        evidence: &str,
+    ) -> Result<Ticket, ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "complete-criterion",
+                "ticket": ticket.id,
+                "revision": ticket.revision,
+                "group": criterion.group,
+                "item": criterion.item,
+                "evidence": evidence,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        ticket_in(&reply)
+    }
+
+    fn reopen_criterion(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        criterion: &Criterion,
+    ) -> Result<Ticket, ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "reopen-criterion",
+                "ticket": ticket.id,
+                "revision": ticket.revision,
+                "group": criterion.group,
+                "item": criterion.item,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        ticket_in(&reply)
+    }
+
+    fn set_criterion_evidence(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        criterion: &Criterion,
+        evidence: &str,
+    ) -> Result<Ticket, ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "set-criterion-evidence",
+                "ticket": ticket.id,
+                "revision": ticket.revision,
+                "group": criterion.group,
+                "item": criterion.item,
+                "evidence": evidence,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        ticket_in(&reply)
+    }
+
+    fn request_withdrawal(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &Ticket,
+        reason: &str,
+    ) -> Result<Ticket, ForgeError> {
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "request-withdrawal",
+                "ticket": ticket.id,
+                "revision": ticket.revision,
+                "reason": reason,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        ticket_in(&reply)
     }
 
     fn open_tickets(&self, project: &ProjectRef) -> Result<Vec<Ticket>, ForgeError> {
@@ -362,5 +493,88 @@ impl MergeQueue for HostedPlanClient {
             }),
         )?;
         done(&reply)
+    }
+
+    fn question(&self, project: &ProjectRef, ticket: &str) -> Result<Option<Question>, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-question", "ticket": ticket }))?;
+        part(&reply, "question", "question")
+    }
+
+    fn compose(&self, project: &ProjectRef, ticket: &str) -> Result<Composed, ForgeError> {
+        // ctl answers this from the line as it is, so a repeat needs no id of its own.
+        let reply = self.call(
+            &format!("compose-{}", Uuid::new_v4()),
+            project,
+            true,
+            json!({ "call": "compose-candidate", "ticket": ticket }),
+        )?;
+        Ok(Composed {
+            candidate: part(&reply, "candidate", "candidate")?,
+            parked: part(&reply, "candidate", "parked")?,
+            moved: part(&reply, "candidate", "moved")?,
+        })
+    }
+
+    fn candidate(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+    ) -> Result<Option<QueuedCandidate>, ForgeError> {
+        let reply = self.read_call(
+            project,
+            json!({ "call": "read-candidate", "ticket": ticket }),
+        )?;
+        part(&reply, "candidate", "candidate")
+    }
+
+    fn admit(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        _green: ProtectedGreen,
+    ) -> Result<Landed, ForgeError> {
+        // The receipt is not sent: ctl trusts no word of a caller about a green.
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "admit-candidate",
+                "ticket": ticket,
+                "candidate_oid": candidate_oid,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        Ok(Landed {
+            trunk_oid: part(&reply, "landed", "trunk_oid")?,
+            tickets: part(&reply, "landed", "tickets")?,
+        })
+    }
+
+    fn policy(&self, project: &ProjectRef) -> Result<QueuePolicy, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-queue-policy" }))?;
+        part::<WirePolicy>(&reply, "queue-policy", "policy")?.policy()
+    }
+
+    fn set_policy(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        policy: QueuePolicy,
+        lock_out_older_forgectl: bool,
+    ) -> Result<QueuePolicy, ForgeError> {
+        let QueuePolicy::Serial { split_budget } = policy;
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "set-queue-policy",
+                "policy": { "policy": "serial", "split_budget": split_budget },
+                "lock_out_older_forgectl": lock_out_older_forgectl,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        part::<WirePolicy>(&reply, "queue-policy", "policy")?.policy()
     }
 }

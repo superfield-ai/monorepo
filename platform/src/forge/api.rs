@@ -217,7 +217,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "queue.set_policy",
         "queue",
         "/v1/projects/:id/queue/policy",
-        "queue::set_policy",
+        "queue::MergeQueue::set_policy",
     ),
     // Cache.
     read(

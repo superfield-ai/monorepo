@@ -31,7 +31,7 @@ const DISCONNECTED: &[Disconnected] = &[
     Disconnected {
         owner: "ctl",
         seam: "forge_core::hosted_plan, forge_ci::hosted_plan_adapter",
-        reason: "Platform links no ctl crate. forge::plan_client speaks their HTTP contract, and no program answers it",
+        reason: "Platform links no ctl crate. forge::plan_client speaks their HTTP contract, and nothing starts forgectl-hosted-plan, which answers it",
     },
     Disconnected {
         owner: "ctl",
