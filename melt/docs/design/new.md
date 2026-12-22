@@ -31,7 +31,7 @@ How the melt version moves. Through `melt/v0.1.0` melt crates inherited `version
 
 ## The CI image
 
-`--ci forgectl` writes `ci.image` into `.forgectl.yaml`: the Melt consumer CI image recorded for the pinned tag in `consumer-ci.md`. A rev pin, or a tag with no recorded image, gets no `ci.image`, a comment naming `consumer-ci.md`, and a warning from `melt new`. The image holds the toolchain, yq, cargo-deny, the melt CLI at the tag and a cargo cache of the tag's melt sources, so the app's gate runs with no network. It also writes `ci.capabilities: ['docker_api']` and `ci.oci_registry.images` for the images testpg and testmail pin, read from their constants (`consumer-ci.md`, "Database and mail tests").
+`--ci forgectl` writes `ci.image` into `.forgectl.yaml`: the Melt consumer CI image recorded for the pinned tag in `consumer-ci.md`. A rev pin, or a tag with no recorded image, gets no `ci.image`, a comment naming `consumer-ci.md`, and a warning from `melt new`. The image holds the toolchain, yq, cargo-deny, the melt CLI at the tag and a cargo cache of the tag's melt sources, so the app's gate runs with no network. It also writes `ci.capabilities: ['docker_api']` and `ci.oci_registry.images` for the images testpg pins, read from its constants (`consumer-ci.md`, "Database tests").
 
 ## The CI gate
 

@@ -1,7 +1,7 @@
 //! Run a test service as a plain process of the invoking user, with no root, no namespaces, and no admin setup.
 //!
 //! A stock host does not let an ordinary binary make a user namespace, so the launcher cannot run there. The test
-//! services (Postgres, Greenmail) need none of it. This module takes the pinned image from the user's cache, unpacks
+//! services (Postgres) need none of it. This module takes the pinned image from the user's cache, unpacks
 //! its layers into one directory (`Image`), and points every program in it at the image's own dynamic loader and
 //! libraries (`retarget::tree`), so the host's libc is never mixed in, also in a program that another one starts. Each service gets a run
 //! directory of its own, and its process joins a child of the user's delegated cgroup subtree (`user@<uid>.service`
@@ -804,7 +804,7 @@ impl Drop for Proc {
     fn drop(&mut self) {
         // Ask first. `SIGINT` is Postgres's fast shutdown: it ends the sessions, flushes, and removes its System V
         // shared memory segment. A `SIGKILL` leaves that segment behind, and about a hundred test runs fill the
-        // host's limit (4096) so that `initdb` fails. Greenmail's JVM runs its shutdown hooks on `SIGINT` too.
+        // host's limit (4096) so that `initdb` fails.
         let _ = sys::kill(self.child.id() as i32, libc::SIGINT);
         let deadline = std::time::Instant::now() + STOP_GRACE;
         while std::time::Instant::now() < deadline {

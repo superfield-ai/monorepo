@@ -204,13 +204,12 @@ pub fn consumer_ci_image(melt: &MeltSource) -> Option<String> {
     consumer_ci_image_in(CONSUMER_CI_DOC, melt)
 }
 
-/// The images melt's test helpers pull: testpg's Postgres and pgvector pins, and testmail's GreenMail pin. A CI job
+/// The images melt's test helpers pull: testpg's Postgres and pgvector pins. A CI job
 /// has no egress, so these come from the node registry, which only a `docker_api` run reaches
-/// (`docs/design/consumer-ci.md`, "Database and mail tests"). The constants are the pins; nothing here copies them.
+/// (`docs/design/consumer-ci.md`, "Database tests"). The constants are the pins; nothing here copies them.
 pub const TEST_SERVICE_IMAGES: &[&str] = &[
     melt_runtime::testpg::IMAGE,
     melt_runtime::testpg::PGVECTOR_IMAGE,
-    melt_runtime::testmail::IMAGE,
 ];
 
 /// The node registry's name for a digest-pinned reference: the repository and tag a person reads, with the registry
@@ -228,12 +227,12 @@ pub fn node_registry_name(image: &str) -> String {
     name.strip_prefix("library/").unwrap_or(name).to_string()
 }
 
-/// The `ci:` lines that let testpg and testmail run in forgectl CI: the `docker_api` capability, so flowd starts the
+/// The `ci:` lines that let testpg run in forgectl CI: the `docker_api` capability, so flowd starts the
 /// run's registry and sets `FORGE_OCI_REGISTRY`, and `oci_registry.images`, so a node that lacks a pin refuses the run
 /// by name before it starts.
 fn test_service_registry_config(images: &[&str]) -> String {
     let mut out = String::from(
-        "  # testpg and testmail pull their pinned images from the node registry, which flowd starts only for a\n  # docker_api run. The node owner also grants it: capability_grants: [{capability: docker_api, step: ci,\n  # project: <this app>}] in flowd's config. See melt/docs/design/consumer-ci.md.\n  capabilities: ['docker_api']\n  oci_registry:\n    images:\n",
+        "  # testpg pulls its pinned images from the node registry, which flowd starts only for a\n  # docker_api run. The node owner also grants it: capability_grants: [{capability: docker_api, step: ci,\n  # project: <this app>}] in flowd's config. See melt/docs/design/consumer-ci.md.\n  capabilities: ['docker_api']\n  oci_registry:\n    images:\n",
     );
     for image in images {
         out.push_str(&format!("      - '{}'\n", node_registry_name(image)));
@@ -1255,7 +1254,7 @@ mod tests {
     }
 
     /// `consumer-ci-db-tests-need-docker-api`: `melt new --ci forgectl` asks for `docker_api` and lists, under
-    /// `ci.oci_registry.images`, the node names of exactly the images testpg and testmail pin.
+    /// `ci.oci_registry.images`, the node names of exactly the images testpg pins.
     #[test]
     fn forgectl_mode_scaffolds_docker_api_and_the_test_service_images() {
         let root = scratch("forgectl-docker-api").join("demo");
@@ -1283,7 +1282,6 @@ mod tests {
         let pinned: Vec<String> = [
             melt_runtime::testpg::IMAGE,
             melt_runtime::testpg::PGVECTOR_IMAGE,
-            melt_runtime::testmail::IMAGE,
         ]
         .iter()
         .map(|i| node_registry_name(i))
@@ -1310,9 +1308,9 @@ mod tests {
         );
         assert_eq!(
             node_registry_name(&format!(
-                "registry-1.docker.io/greenmail/standalone:2.1.3@sha256:{hex}"
+                "registry-1.docker.io/example/server:2.1.3@sha256:{hex}"
             )),
-            "greenmail/standalone:2.1.3"
+            "example/server:2.1.3"
         );
         assert_eq!(
             node_registry_name("pgvector/pgvector:pg16"),

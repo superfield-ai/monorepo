@@ -294,7 +294,7 @@ impl ServiceDecl {
 pub const MONOREPO_CI_PROFILE: &str = "monorepo-ci";
 
 /// The authority a monorepo CI job holds for its service fixtures: one read-write delegable scratch grant at
-/// `base`, memory and pids ceilings for two fixtures, and exactly one level below the job.
+/// `base`, memory and pids ceilings for the fixtures, and exactly one level below the job.
 pub fn monorepo_job_policy(base: &Path) -> ParentPolicy {
     ParentPolicy {
         incarnation: "job".into(),
@@ -314,10 +314,10 @@ pub fn monorepo_job_policy(base: &Path) -> ParentPolicy {
     }
 }
 
-/// The monorepo CI profile: the Postgres fixture (`testpg`, image pin `postgres:16`) and the mail fixture
-/// (`testmail`, image pin `greenmail/standalone:2.1.3`) of `.forgectl.yaml`, as loopback child scopes of the job
-/// with no further delegation. The commands are the caller's: ctl does not decide what binary a fixture runs.
-pub fn monorepo_ci_profile(base: &Path, postgres: &[&str], mail: &[&str]) -> Vec<ServiceDecl> {
+/// The monorepo CI profile: the Postgres fixture (`testpg`, image pin `postgres:16`) of `.forgectl.yaml`, as a
+/// loopback child scope of the job with no further delegation. The command is the caller's: ctl does not decide what
+/// binary a fixture runs.
+pub fn monorepo_ci_profile(base: &Path, postgres: &[&str]) -> Vec<ServiceDecl> {
     let mut pg = ServiceDecl::new("testpg", ServiceKind::Postgres, postgres, "");
     pg.root = base.join("testpg");
     pg.memory_bytes = 2 << 30;
@@ -329,11 +329,7 @@ pub fn monorepo_ci_profile(base: &Path, postgres: &[&str], mail: &[&str]) -> Vec
         access: NestAccess::ReadWrite,
         delegable: false,
     });
-    let mut ml = ServiceDecl::new("testmail", ServiceKind::Mail, mail, "");
-    ml.root = base.join("testmail");
-    ml.memory_bytes = 512 << 20;
-    ml.pids = 128;
-    vec![pg, ml]
+    vec![pg]
 }
 
 fn unsupported(field: &str, reason: &str) -> NestRefusal {
