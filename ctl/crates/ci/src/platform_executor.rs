@@ -77,6 +77,7 @@ pub struct Pin {
     pub workflow_version: String,
     /// The caller takes a `flowd.reuse-receipt.v1` in place of a run (`params.accept_reuse_receipt`). Off unless
     /// the operation says so, because a verifier that does not know the schema refuses the receipt.
+    /// flowd refuses to issue one today, so the operation runs.
     #[serde(default)]
     pub accept_reuse_receipt: bool,
     pub tool_version: String,

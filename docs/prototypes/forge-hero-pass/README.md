@@ -75,7 +75,7 @@ These refuse on every call:
 - **Sharp:** `compose_candidate`, `require_plain_push_merge`, `require_server_resolutions`, `select_from_commit`, `require_load_test`, and every verb but `symbol-selection` in the default build.
 - **FastEnv:** `require_ci_parity`, `require_reflink`, `step_reads`.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, `JobRunPort::run`.
-- **ctl:** the adapter's `Unbuilt`, `require_shared_records`, `require_wired_split`.
+- **ctl:** the adapter's `Unbuilt`, `require_shared_records`, `require_wired_split`, and flowd's `RequestReuse`.
 - **Platform:** every `Unbuilt` method, `SharpEngine::compose`, `job_mounts`, `set_policy`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
 
 Known limits of the code that does work:

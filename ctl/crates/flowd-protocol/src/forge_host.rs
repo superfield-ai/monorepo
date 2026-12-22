@@ -92,9 +92,11 @@ pub struct ResolvedWorkflow {
 //           it reuses and the fingerprint that matched. One receipt still makes one green, and the hosted service
 //           only verifies. A reuse names an execution receipt and never another reuse, so a result is always one
 //           step from a real run.
-// Status: implemented, compile only, untested (Hero Pass mode), for a whole request on an identical source tree (`forge_flowd::check_reuse`). Off until an operator
-//         writes a `check_reuse` entry and the caller asks. A narrower fingerprint, by meaning or by files read,
-//         waits for a record of what a step reads. The hosted verifier knows no such schema and refuses it.
+// Status: implemented in shadow only, compile only, untested (Hero Pass mode) (`forge_flowd::check_reuse`). Off until
+//         an operator writes a `check_reuse` entry. Every step still runs, and flowd logs what a reuse would have
+//         done. Nothing signs this receipt: `RequestReuse` is a named refusal until the owner approves enforcement
+//         after two weeks of clean shadow. The operator's step list is needed and is not enough. flowd cannot see
+//         flake audits, so each decision is to run. The hosted verifier knows no such schema and refuses it.
 /// The schema of a reuse receipt. It is not `flowd.execution-receipt.v2`, and no verifier of that schema reads it.
 pub const REUSE_RECEIPT_SCHEMA: &str = "flowd.reuse-receipt.v1";
 /// What the signature covers before the canonical payload: the schema and a NUL byte.

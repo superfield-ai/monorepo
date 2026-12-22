@@ -532,6 +532,7 @@ pub struct ResolveWorkflowResponse {
 /// Ask flowd to answer a request with an earlier run's result
 /// (flowd-reuse-receipt). The caller names no run and no fingerprint. An empty
 /// receipt means the request must run, for the reasons in `rerun_because`.
+/// flowd refuses this call by name today: reuse is in shadow only.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RequestReuseRequest {
     #[prost(string, tag = "1")]

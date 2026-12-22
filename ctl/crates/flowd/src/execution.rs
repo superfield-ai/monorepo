@@ -368,12 +368,8 @@ impl AttemptEngine {
         self
     }
 
-    pub(crate) fn install_profile(&self) -> forge_flowd_protocol::InstallProfile {
-        self.install_profile
-    }
-
     /// Take the operator's `workflow_registration` and `check_reuse` entries. Without one, no call registers a
-    /// workflow, and every request runs.
+    /// workflow, and no reuse is predicted.
     pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
         self.registration_grants = policy.workflow_registration.clone();
         self.workflow_secret_grants = policy.workflow_secrets.clone();
@@ -466,7 +462,7 @@ impl AttemptEngine {
     /// Reserve the project's one execution slot. The reservation is
     /// in-memory; the durable record written later is what survives a
     /// restart (`reconcile`).
-    pub(crate) fn reserve_slot(
+    fn reserve_slot(
         &self,
         project_id: &str,
         execution_id: OperationId,
@@ -626,7 +622,7 @@ impl AttemptEngine {
 
     /// Verify that the immutable source object exists in the registered
     /// repository (fetching first when needed) and return its object format.
-    pub(crate) fn resolve_source(
+    fn resolve_source(
         &self,
         project: &RegisteredProject,
         oid: &str,
@@ -1580,6 +1576,7 @@ impl ExecutionBackend for AttemptEngine {
             }
             Some(GateStepResult::OutputLimit(msg)) => {
                 record.steps[next_index].status = AttemptStepStatus::Failed;
+                self.shadow_end(intent.execution_id, &step.step_id, false);
                 self.stop(
                     &mut record,
                     StopCause::OutputLimitExceeded,
@@ -1616,6 +1613,7 @@ impl ExecutionBackend for AttemptEngine {
             AttemptStepStatus::Failed
         };
         record.steps[next_index].status = step_status;
+        self.shadow_end(intent.execution_id, &step.step_id, passed);
         // Each completed step extends the lease.
         record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
 
@@ -1925,7 +1923,7 @@ impl AttemptEngine {
         // first step. A record with no log is stopped at reconcile.
         self.start_gate_log(&record)?;
         self.save(&record)?;
-        self.record_fingerprint(project, &record);
+        self.shadow_begin(project, &record);
 
         // Preparation succeeded; the attempt accepts the first required
         // step.

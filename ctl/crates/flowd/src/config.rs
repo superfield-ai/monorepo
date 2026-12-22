@@ -503,8 +503,8 @@ pub struct PolicyConfig {
     /// The secrets a registered workflow version may be handed, per version. Absent, it gets none.
     #[serde(default)]
     pub workflow_secrets: Vec<crate::workflow_versions::WorkflowSecretGrant>,
-    /// The steps whose results protected flowd may reuse, per project
-    /// ([`crate::check_reuse`]). Absent, every request runs.
+    /// The steps whose reuse flowd predicts in shadow, per project
+    /// ([`crate::check_reuse`]). Every step runs with or without it.
     #[serde(default)]
     pub check_reuse: Vec<crate::check_reuse::ReuseGrant>,
 }
