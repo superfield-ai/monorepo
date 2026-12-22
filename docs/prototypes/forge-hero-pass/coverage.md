@@ -19,10 +19,10 @@ Each feature has one standing:
 | -------- | ----------- | ----- | ------- | ------------ | ----- |
 | Platform | 1           | 8     | 3       | 1            | 13    |
 | Sharp    | 1           | 3     | 4       | 0            | 8     |
-| ctl      | 0           | 6     | 2       | 2            | 10    |
+| ctl      | 1           | 5     | 2       | 2            | 10    |
 | FastEnv  | 0           | 1     | 2       | 0            | 3     |
 | Melt     | 0           | 1     | 2       | 0            | 3     |
-| All      | 2           | 19    | 13      | 3            | 37    |
+| All      | 3           | 18    | 13      | 3            | 37    |
 
 ### Platform
 
@@ -68,7 +68,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | `flowd-workflow-registration-by-call`        | Mixed        | `ctl/crates/flowd-protocol/src/forge_host.rs`: `check_registration`, `register_workflow`                                                                   | The check of a registration against its file is implemented. Registering refuses                                   |
 | `flowd-fastenv-sandbox-parity`               | No code seam | Breadcrumb in `ctl/crates/sandbox/src/backend.rs`                                                                                                          | Omitted as code. A backend already exists. The missing part is a parity proof, which needs runs                    |
 | `rustc-cache-warm-from-landed-candidate`     | Mixed        | `ctl/crates/rustc-cache/src/live_refs.rs`: `BuildSource`, `may_write_store`                                                                                | The write rule of today is computed. A landed candidate is refused. The wrapper does not ask                       |
-| `rustc-cache-free-by-reference`              | Mixed        | `ctl/crates/rustc-cache/src/live_refs.rs`: `stored_keys`, `sort_by_reference`, `free_by_reference`                                                         | Sorting entries by supplied uses is implemented. Freeing refuses. No build records its commit                      |
+| `rustc-cache-free-by-reference`              | Implemented  | `ctl/crates/rustc-cache/src/live_refs.rs`: `free_by_reference`. `ctl/crates/rustc-cache/src/uses.rs`. `forge-rustc-cache free` and `record-uses`           | Implemented, compile only, untested. Off unless a caller runs `free` by name. Platform does not call it yet        |
 | `flowd-reuse-receipt`                        | Mixed        | `ctl/crates/flowd-protocol/src/forge_host.rs`: `ReuseReceiptPayload`, `obstacles`, `sign_reuse`, `SignedReuse`                                             | The payload and the obstacles to a reuse are implemented. Signing refuses. `SignedReuse` has no value              |
 | `ctl-failed-batch-split-wired`               | Refuses      | `ctl/crates/core/src/hosted_plan.rs`: `require_wired_split`. Breadcrumb in `ctl/crates/core/src/lanes.rs`                                                  | The split exists there and has no caller                                                                           |
 

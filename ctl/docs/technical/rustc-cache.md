@@ -400,6 +400,64 @@ store, three target dirs at different paths):
 - Leftover `tmp/` directories older than an hour are removed by the same
   pass.
 
+## Freed by reference (`rustc-cache-free-by-reference`)
+
+Owner decision, 22 December 2026, recorded in
+`docs/prototypes/forge-prototype-plan.md` section 3: Platform is the customer,
+and a gap in a component is a requirement on that component (decision 11).
+Section 4.7 of that plan asks that an entry no live commit uses is freed, and
+never by age. How the store does it, below, is an engineering choice of 22
+December 2026.
+
+The size budget above stays the outer limit, unchanged, for every store. A
+pass that frees by reference is a separate call. The wrapper never runs it, so
+a store nobody calls it on behaves as before.
+
+**What is recorded.** Whoever starts a build sets `FORGE_RUSTC_CACHE_COMMIT`
+to the full commit id. The wrapper then records each entry the build stored or
+restored under that commit, in `uses/` beside `entries/`. With the variable
+unset or malformed, the use is unknown.
+
+**When a record is believed.** A record holds the last-use time its last
+recorded use left on the entry's `meta.json`. It counts only while the entry
+still carries that exact time. A wrapper older than this feature moves the time
+on every hit and records nothing, so its hit makes the entry's use unknown.
+Such a wrapper reads and writes the store as before: `uses/` is outside
+`entries/`, and no entry's files changed. An entry whose use was ever unknown
+stays so until it is stored again. That includes every entry of a store that
+existed before this feature.
+
+**The call.**
+
+```sh
+forge-rustc-cache record-uses --store S --job-store DIR --commit COMMIT
+forge-rustc-cache free --store S --trunk COMMIT \
+    [--ticket C]... [--candidate C]... [--never-built C]...
+```
+
+- `free` removes an entry when all its uses are known and none is a live
+  commit's. It prints how many entries it freed, and how many it kept as live
+  and as unknown. An entry with an unknown use leaves only by the budget.
+- `free` refuses the whole pass, and frees nothing, when trunk is not named,
+  when a live commit is not a full id, or when a live commit has no recorded
+  build. What an unrecorded commit uses is unknown. `--never-built` is the
+  caller's statement that no build of that commit ever ran.
+- A job that reads the store through `FORGE_RUSTC_CACHE_READ_ONLY_DIR` cannot
+  write its uses there. It lists them in its own store. `record-uses` copies
+  them in, once the job is over and before its store is removed. The caller
+  names the commit. The job supplies only keys, so it can keep an entry and
+  can never free one.
+
+**Limits.**
+
+- The caller records every job of a commit. A job whose uses were never
+  copied is invisible to `free`, once another job of the commit was recorded.
+- A record costs one short line per commit, and it is not pruned.
+- An older wrapper's hit that lands between this wrapper's read of the time and
+  its write, a few microseconds, is not seen.
+- A wrong answer costs a compile, never a wrong artifact. A reader that found
+  an entry just before it was freed fails its restore and compiles.
+
 ## Hits and misses per build
 
 Every event line carries a fourth field, the id of the cargo process that

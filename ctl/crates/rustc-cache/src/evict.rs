@@ -135,7 +135,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-fn remove_tree(dir: &Path) {
+pub(crate) fn remove_tree(dir: &Path) {
     // File by file, in name order, so the pause point above is deterministic.
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
@@ -162,6 +162,25 @@ fn remove_tree(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Take `entry` out of `entries/`. The rename is the removal: after it no
+/// reader can find the entry. Returns the directory left to delete.
+pub(crate) fn take_out(store: &Path, entry: &Entry, why: &str, n: usize) -> Option<PathBuf> {
+    let tmp = store.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
+    let gone = tmp.join(format!("{why}-{}-{n}", std::process::id()));
+    std::fs::rename(&entry.dir, &gone).ok().map(|()| gone)
+}
+
+/// Drop the record of an entry the budget removed. A record that outlives
+/// its entry is harmless: no later entry carries its time.
+fn forget(store: &Path, entry: &Entry) {
+    if let Some(key) = entry.dir.file_name().and_then(|k| k.to_str()) {
+        if key.is_char_boundary(2) {
+            crate::uses::forget(store, key);
+        }
+    }
+}
+
 /// Evict least recently used entries until the store fits `budget`.
 pub fn evict(store: &Path, budget: u64) -> Report {
     let tmp = store.join("tmp");
@@ -182,8 +201,8 @@ pub fn evict(store: &Path, budget: u64) -> Report {
     // whatever the budget, so a later build stores it again read-only.
     let (bad, all): (Vec<Entry>, Vec<Entry>) = entries(store).into_iter().partition(|e| e.writable);
     for (n, e) in bad.iter().enumerate() {
-        let gone = tmp.join(format!("writable-{}-{n}", std::process::id()));
-        if std::fs::rename(&e.dir, &gone).is_ok() {
+        if let Some(gone) = take_out(store, e, "writable", n) {
+            forget(store, e);
             remove_tree(&gone);
             report.removed += 1;
             report.removed_writable += 1;
@@ -196,9 +215,8 @@ pub fn evict(store: &Path, budget: u64) -> Report {
             report.kept_entries = (all.len() - n) as u64;
             break;
         }
-        let gone = tmp.join(format!("evict-{}-{n}", std::process::id()));
-        // The rename is the eviction: after it no reader can find the entry.
-        if std::fs::rename(&e.dir, &gone).is_ok() {
+        if let Some(gone) = take_out(store, e, "evict", n) {
+            forget(store, e);
             remove_tree(&gone);
             report.removed += 1;
             report.freed_bytes += e.bytes;

@@ -193,6 +193,20 @@ impl Store {
         meta: &Meta,
         source: &dyn Fn(&str) -> Option<PathBuf>,
     ) -> std::io::Result<u64> {
+        self.insert_stamped(key, out_dir, meta, source, None)
+    }
+
+    /// [`Store::insert`], with the entry's last-use time set to `stamp`
+    /// before the entry is visible (`rustc-cache-free-by-reference`): any use
+    /// after that moves the time, so a use nobody recorded shows.
+    pub fn insert_stamped(
+        &self,
+        key: &str,
+        out_dir: &Path,
+        meta: &Meta,
+        source: &dyn Fn(&str) -> Option<PathBuf>,
+        stamp: Option<std::time::SystemTime>,
+    ) -> std::io::Result<u64> {
         let tmp_root = self.root.join("tmp");
         std::fs::create_dir_all(&tmp_root)?;
         let tmp = tmp_root.join(format!(
@@ -227,6 +241,9 @@ impl Store {
                 set_readonly(&to)?;
             }
             std::fs::write(tmp.join(META), serde_json::to_vec(meta).unwrap_or_default())?;
+            if let Some(stamp) = stamp {
+                std::fs::File::open(tmp.join(META))?.set_modified(stamp)?;
+            }
             let dest = self.entry_dir(key);
             std::fs::create_dir_all(dest.parent().expect("entry has a parent"))?;
             match std::fs::rename(&tmp, &dest) {
