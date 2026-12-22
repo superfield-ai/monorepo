@@ -294,6 +294,10 @@ pub struct Submission {
     /// (`ci_runs.rs`). Required for CI, and refused for every other kind.
     #[serde(default)]
     pub workflow_digest: Option<String>,
+    /// A CI request's registered workflow, in place of `workflow_digest`. The worker resolves the digest from it. Only a
+    /// host with the forge on takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_version: Option<String>,
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -322,6 +326,15 @@ impl Submission {
         if !self.kind.param_holds(&self.param) {
             return Err(format!("invalid_{}", self.kind.param()));
         }
+        if let Some(version) = &self.workflow_version {
+            // One of the two names the workflow, never both.
+            return match (self.kind, &self.workflow_digest) {
+                (Kind::Ci, None) if crate::ci_runs::valid_workflow_digest(version) => Ok(()),
+                (Kind::Ci, None) => Err("invalid_workflow_version".into()),
+                (Kind::Ci, Some(_)) => Err("workflow_named_twice".into()),
+                _ => Err("unknown_field".into()),
+            };
+        }
         match (self.kind, &self.workflow_digest) {
             (Kind::Ci, Some(w)) if crate::ci_runs::valid_workflow_digest(w) => {}
             (Kind::Ci, _) => return Err("invalid_workflow_digest".into()),
@@ -342,7 +355,10 @@ impl Submission {
             self.param
         ));
         // A CI request's workflow is part of what a retry must repeat. Other kinds' digests are unchanged.
-        if let Some(w) = &self.workflow_digest {
+        // A registered workflow is what the caller named, and the digest resolved from it is not.
+        if let Some(version) = &self.workflow_version {
+            hasher.update(format!("\nversion:{version}"));
+        } else if let Some(w) = &self.workflow_digest {
             hasher.update(format!("\n{w}"));
         }
         hex::encode(hasher.finalize())
@@ -553,6 +569,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         matches!(name, "repository" | "commit_sha")
             || name == kind.param()
             || (kind == Kind::Ci && name == crate::ci_runs::WORKFLOW_FIELD)
+            || (kind == Kind::Ci && api.forge && name == crate::ci_runs::WORKFLOW_VERSION_FIELD)
             || (trust_body_tenant && matches!(name, "tenant" | "tenant_id"))
     };
     if fields.keys().any(|k| !known(k)) {
@@ -570,7 +587,12 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         None
     };
     let workflow_digest = text(crate::ci_runs::WORKFLOW_FIELD);
-    if kind == Kind::Ci && workflow_digest.is_none() {
+    let workflow_version = text(crate::ci_runs::WORKFLOW_VERSION_FIELD);
+    // A field that is there and is not text is a mistake, never an absent one.
+    if fields.contains_key(crate::ci_runs::WORKFLOW_VERSION_FIELD) && workflow_version.is_none() {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_workflow_version");
+    }
+    if kind == Kind::Ci && workflow_digest.is_none() && workflow_version.is_none() {
         return refuse(StatusCode::BAD_REQUEST, "missing_field");
     }
     let submission = Submission {
@@ -581,6 +603,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         commit_sha,
         param,
         workflow_digest,
+        workflow_version,
         origin,
         caller_scopes,
         tenant_override,
@@ -1124,15 +1147,92 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
     result.unwrap_or_else(|e| e)
 }
 
+// Plan: platform-forge-ci-lists (docs/prototypes/forge-prototype-plan.md §4.3 "Gap: two digests"), over
+//       flowd-workflow-registration-by-call
+// Intent: an agent files a run for a commit and a registered workflow, and the run pins what flowd will sign.
+// Approach: the ordinary admission takes a `workflow_version` in place of the digest. flowd resolves the manifest digest
+//           of this commit before the admission starts, so no database connection is held during that call. The
+//           request then pins both, and the receipt check is the one every CI request has. A retry finds its record by
+//           the version it named and resolves nothing.
+// Status: implemented, compile only, untested. While the forge is off the field is an unknown one, as before.
+/// The digest a run of `sub`'s registered workflow pins. `None` when the admission will answer without one: a retry, or a
+/// request it refuses for a reason of its own.
+fn resolve_workflow(
+    forge: &superfield_platform::forge::config::ForgeConfig,
+    pool: &melt_pg::Pool,
+    root: &Path,
+    sub: &Submission,
+    version: &str,
+) -> Result<Option<String>, Answer> {
+    use superfield_platform::forge::workflows::{WorkflowDigest, WorkflowRegistry};
+    use superfield_platform::forge::ProjectRef;
+    let (tenant, project) = {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = match &sub.tenant_override {
+            Some(t) if defeat::on(Hook::TrustBodyTenant) => t.clone(),
+            _ => dave::tenant(&mut c, &sub.agent)?,
+        };
+        let repo = root
+            .join("repos")
+            .join(&tenant)
+            .join(format!("{}.git", sub.repository));
+        if by_key(&mut c, &tenant, &sub.idempotency_key, &sub.digest())?.is_some()
+            || !repository_exists(&mut c, &tenant, &sub.repository)?
+            || !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)?
+            || !holds_commit(&repo, &sub.commit_sha)
+        {
+            return Ok(None);
+        }
+        let found = c
+            .query(
+                "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
+                &[Some(&tenant), Some(&sub.repository)],
+            )
+            .map_err(dave::pg)?;
+        (tenant, found.rows.first().and_then(|row| row[0].clone()))
+    };
+    // flowd resolves a commit of the one repository the project's plan service holds.
+    let Some(project) = project.filter(|id| forge.governs(id, &sub.repository)) else {
+        return Err((409, json!({ "error": "forge_repository_not_configured" })));
+    };
+    let id = |text: &str| uuid::Uuid::parse_str(text).map_err(dave::pg);
+    let project = ProjectRef {
+        tenant: id(&tenant)?,
+        project: id(&project)?,
+    };
+    let version = WorkflowDigest::parse(version)
+        .ok_or_else(|| dave::fail(400, "invalid_workflow_version"))?;
+    let resolved = forge
+        .plan(&project)
+        .and_then(|plan| plan.resolve(&project, &version, &sub.commit_sha))
+        .map_err(crate::forge_worker::refusal)?;
+    // A receipt under another policy is refused at the end, so a run that could only end so never starts.
+    if resolved.policy_version != sub.kind.policy_version() {
+        return Err((
+            409,
+            json!({ "error": "forge_workflow_policy_mismatch", "policy_version": resolved.policy_version,
+                    "required": sub.kind.policy_version() }),
+        ));
+    }
+    Ok(Some(resolved.manifest.as_str().to_string()))
+}
+
 /// Record the request, or answer the record a retry of it finds. Refuses a SHA the tenant's remote does not reach.
 async fn submit_op(
     config: &Config,
     pool: &melt_pg::Pool,
-    sub: Submission,
+    mut sub: Submission,
 ) -> Result<Answer, Answer> {
     let (pool, root) = (pool.clone(), config.root.clone());
     let blueprint = config.blueprint.clone();
+    let forge = config.forge.clone();
     dave::blocking(move || {
+        if let Some(version) = sub.workflow_version.clone() {
+            let Some(forge) = &forge else {
+                return Err((400, json!({ "error": "unknown_field" })));
+            };
+            sub.workflow_digest = resolve_workflow(forge, &pool, &root, &sub, &version)?;
+        }
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         // The tenant comes from the authenticated agent. Only an armed defeat hook takes it from the body.
         let tenant = match &sub.tenant_override {
@@ -1175,6 +1275,11 @@ async fn submit_op(
             .join(format!("{}.git", sub.repository));
         if !holds_commit(&repo, &sub.commit_sha) {
             return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
+        }
+
+        // The checks above answered differently a moment ago, so the workflow was never resolved. Nothing is recorded.
+        if sub.workflow_version.is_some() && sub.workflow_digest.is_none() {
+            return Err((409, json!({ "error": "forge_workflow_not_resolved", "retryable": true })));
         }
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -1288,6 +1393,14 @@ async fn submit_op(
             if let Some(w) = &sub.workflow_digest {
                 params.insert(crate::ci_runs::WORKFLOW_FIELD.into(), w.as_str().into());
                 params.insert("sandbox".into(), crate::ci_runs::SANDBOX.into());
+            }
+            // The flowd adapter runs this version (`ctl/crates/ci/src/platform_executor.rs`), and flowd's receipt must
+            // still name the digest above.
+            if let Some(version) = &sub.workflow_version {
+                params.insert(
+                    crate::ci_runs::WORKFLOW_VERSION_FIELD.into(),
+                    version.as_str().into(),
+                );
             }
             let params = Value::Object(params).to_string();
 
@@ -2886,6 +2999,7 @@ mod tests {
             commit_sha: SHA.into(),
             param: param.into(),
             workflow_digest: (kind == Kind::Ci).then(|| format!("sha256:{}", "a".repeat(64))),
+            workflow_version: None,
             tenant_override: None,
             origin: "http://localhost".into(),
             caller_scopes: vec!["agent:self".into()],
