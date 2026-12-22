@@ -14,6 +14,16 @@ Choice:
 - The IMAP conformance rules the adapter met are `n/a`.
 Alternatives: keeping the `imap` feature off by default, an example crate, or a deprecation period (not taken: IMAP is not Melt's concern, and the adapter had no caller in the repository).
 
+## 2026-12-22: a melt-flow batch reply names stop reasons, and a refused submission is typed text with no provider message
+
+Status: engineering choice inside the strategy, for feature `melt-flow-reply-names-stop-reason-and-batch-refusal`. It changes no direction. Source: a carbonext report of 16 December 2026. The rules are in [design/flow.md](design/flow.md).
+Choice:
+- Each succeeded and refused entry of a many-item reply has `stop_reason`, written from the typed `StopReason`.
+- A batch submission that ends `Failed` answers `BatchRefused`: the code `batch_refused: `, the step id, the error kind, the HTTP status and the client's own description. `BatchRefused::parse` reads it back.
+- A response that does not decode is not `BatchRefused`, because the provider may hold the batch and single calls would pay twice.
+- The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
+Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
+
 ## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
 
 Status: owner decision of 15 December 2026, for feature `docs-fastenv-isolation-not-separate-accounts`. It changes direction. The owner's words, relayed by the carbonext session with the owner's approval: "Drop separate accounts permanently from the carbonext design, and ensure we are not actively recommending it in ~/superfield/monorepo in blueprint or in melt. I think this is overzealous. There is a case for a certain amount of user separation, but not on every named service by default. Fastenv should be providing the majority of the isolation benefits, not the Linux OS." The rules are in [design/deploy.md](design/deploy.md), "Isolation between workloads", "The one-account model" and "Separate accounts".
@@ -1883,3 +1893,22 @@ Choice:
 - Step 2, Melt's own key code is retired onto CCSD: the key service, key files, key splitting, leases and the lease socket. It is staged and not scheduled. Field encryption (`melt-data`), chunked content and replica credentials use that code today, so each moves only when CCSD serves its need, with its own decision entry. Until then that code stays as built.
 - What changes with step 1, in the same features: the `ccsd` row and comments of `scripts/product-deps.toml` (`melt-cli` links the CCSD crates, and no other Melt crate links `ccsd-core`), `design/deploy.md` ("The CCSD socket pattern", "Storing the passwords"), `architecture.md` (the `melt-cred` rows) and the `melt-cred` row of the buy-versus-build table.
 Alternatives: linking `ccsd-core` into Melt processes (not taken: it removes the process and user boundary CCSD's design rests on). Keeping two separately built products with a version table (not taken: the owner's words). Shipping the CCSD programs as files beside `melt` (not taken: the user would still place and manage them). Retiring Melt's key code in the same step (not taken: three built consumers depend on it).
+
+
+## 2026-12-22: a release build of `melt runbook attest` refuses `MELT_RUNBOOK_DEFEAT_INSECURE_AUTH` by name
+
+Status: built, from a security finding on the carbonext staging release runbook (feature `melt-runbook-attest-refuses-insecure-auth-bypass`). The variable skipped the operator proof in every build, production gates included. That contradicted `design/runbooks.md`, Attestation.
+Choice:
+- With the variable set to `1`, a release build exits 3 and names it, in every environment, even with a valid proof. Nothing is attested.
+- `MELT_ENV=prod` refuses it in every build.
+- A test build off prod keeps the bypass, for the defeat tests.
+Alternatives: a release build ignoring the variable (not taken: a stale export of a security setting would stay hidden). Removing the bypass from test builds (not taken: the defeat tests show what the proof guards against).
+
+## 2026-12-21: Many reads keep one audit transaction for each entry
+
+Status: owner decision of 21 December 2026, after security and confidentiality concerns about batched audit entries. Built in feature `melt-data-registry-reads-many-entities-in-one-call`.
+Choice:
+- Blueprint DATA-D-010 is followed as written, with no exception. Each audit entry is saved on its own, in its own transaction. No two entries share a transaction.
+- This must not cost one database round trip for each entry. The inserts travel together in one trip, through `melt_pg::Connection::query_pipelined`.
+- All entries are committed before any property is fetched.
+Alternatives: one multi-row insert or one transaction for all entries (not taken: the concerns above). Deferred or asynchronous audit writes (not taken: the entry must exist before the access).

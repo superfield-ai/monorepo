@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TOKEN: &str = "dev-loop-token";
 const TENANT: &str = "loop-dev";
@@ -509,7 +509,8 @@ fn the_crate_exporter_round_trips_into_the_receiver() {
         attributes: json!({}),
         resource: json!({ "service.name": "exporter" }),
     })));
-    assert!(exporter.flush(Duration::from_secs(5)));
+    // Returns as soon as the queue drains. The bound only has to outlast a loaded host.
+    assert!(exporter.flush(Duration::from_secs(30)));
     let stats = exporter.stats();
     assert_eq!(
         (stats.written_spans, stats.written_logs, stats.rejected),
@@ -611,7 +612,7 @@ fn four_stalled_connections_do_not_block_a_fifth_valid_upload() {
     // Let every worker take one of them.
     std::thread::sleep(Duration::from_millis(100));
     let body = traces(vec![span(vec![0xab; 16], vec![0x01; 8], "after-stall")]).encode_to_vec();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let reply = post(&server, TRACES_PATH, &authed(PROTOBUF), &body);
     let waited = started.elapsed();
     assert_eq!(reply.status, 200);
@@ -859,7 +860,12 @@ fn a_store_outage_is_a_retryable_refusal() {
         attributes: json!({}),
         resource: json!({}),
     }));
-    exporter.flush(Duration::from_millis(300));
+    assert!(!exporter.flush(Duration::from_millis(300)));
+    // The first attempt can outlast that wait on a loaded host, so wait for its failure.
+    let end = Instant::now() + Duration::from_secs(30);
+    while exporter.stats().flush_errors == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let stats = exporter.stats();
     assert_eq!(
         (stats.written_logs, stats.rejected, stats.dropped),

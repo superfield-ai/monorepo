@@ -10,19 +10,19 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ccsd_core::binding::BindingIntent;
-use ccsd_core::broker_supervisor::{launch_path, Programs, Supervisor, Target, WorkloadBroker};
-use ccsd_core::daemon::{BoundSession, Daemon};
-use ccsd_core::fastenv_watch;
-use ccsd_core::http_adapter::HttpAdapter;
-use ccsd_core::monitor_supervisor::{
+use crate::binding::BindingIntent;
+use crate::broker_supervisor::{launch_path, Programs, Supervisor, Target, WorkloadBroker};
+use crate::daemon::{BoundSession, Daemon};
+use crate::fastenv_watch;
+use crate::http_adapter::HttpAdapter;
+use crate::monitor_supervisor::{
     launch_path as monitor_launch_path, MonitorSpec, MonitorSupervisor,
 };
-use ccsd_core::platform::{check_store_dir, Host};
-use ccsd_core::proxy_workload::ProxyWorkload;
-use ccsd_core::rotation_timer::RotationTimer;
-use ccsd_core::runtime::{system_clock, Config as RuntimeConfig, Refusal, Runtime, State};
-use ccsd_core::shipper::{sibling_bin, ShipperSupervisor};
+use crate::platform::{check_store_dir, Host};
+use crate::proxy_workload::ProxyWorkload;
+use crate::rotation_timer::RotationTimer;
+use crate::runtime::{system_clock, Config as RuntimeConfig, Refusal, Runtime, State};
+use crate::shipper::{sibling_bin, ShipperSupervisor};
 
 use super::args::*;
 use super::stop::{self, Stop};
@@ -108,7 +108,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
         let k = s.kek_dir.clone().expect("parse names the KEK directory");
         // The way out is one way: once the software KEK is erased, the store
         // opens under --seal-service only.
-        if !ccsd_core::seal::SoftwareSeal::exists(&k) {
+        if !crate::seal::SoftwareSeal::exists(&k) {
             return Err(format!(
                 "--migrate-from-software-kek: {} holds no software KEK: it was erased or never \
                  made. Start the store with --seal-service",
@@ -157,7 +157,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
         };
-        cfg.sync_caps = ccsd_core::runtime::SyncCaps {
+        cfg.sync_caps = crate::runtime::SyncCaps {
             vault_entries: cap("CCSD_TEST_SYNC_VAULT_CAP"),
             set_entries: cap("CCSD_TEST_SYNC_MAX_ENTRIES"),
             set_bytes: cap("CCSD_TEST_SYNC_MAX_BYTES"),
@@ -177,13 +177,13 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     }
     cfg.fencing = s.fencing;
     if let Some((sock, key, hardened, seed)) = s.checkpoint {
-        let mut remote = ccsd_core::checkpoint::RemoteCheckpointStore::new(&sock);
+        let mut remote = crate::checkpoint::RemoteCheckpointStore::new(&sock);
         if let Some(p) = seed {
             remote = remote.with_publisher(std::sync::Arc::new(
-                ccsd_core::checkpoint::load_publisher_signer(&p)?,
+                crate::checkpoint::load_publisher_signer(&p)?,
             ));
         }
-        cfg.checkpoint = Some(ccsd_core::checkpoint::CheckpointSetup {
+        cfg.checkpoint = Some(crate::checkpoint::CheckpointSetup {
             store: std::sync::Arc::new(remote),
             verifier_key: key,
             hardened,
@@ -361,10 +361,10 @@ pub(crate) fn run(args: Args) -> ExitCode {
     let remote = args
         .remote_identity
         .as_deref()
-        .map(|p| ccsd_core::identity_gateway::GatewayConfig::load(std::path::Path::new(p)));
+        .map(|p| crate::identity_gateway::GatewayConfig::load(std::path::Path::new(p)));
     eprintln!(
         "ccsd: {}",
-        ccsd_core::identity_gateway::status_line(remote.as_ref())
+        crate::identity_gateway::status_line(remote.as_ref())
     );
     // Every supervised broker must be startable before the store is touched.
     let mut program = None;
@@ -485,7 +485,7 @@ pub(crate) fn run(args: Args) -> ExitCode {
     let socket_path = args.daemon.socket_path.clone();
     let typed_sign = match args.typed_sign.as_deref() {
         None => None,
-        Some(file) => match ccsd_core::typed_sign::TypedSigner::from_file(file) {
+        Some(file) => match crate::typed_sign::TypedSigner::from_file(file) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("ccsd: --typed-sign {file:?}: {e}");

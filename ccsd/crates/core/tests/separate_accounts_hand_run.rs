@@ -143,7 +143,7 @@ fn as_uid_thread<T: Send + 'static>(uid: u32, f: impl FnOnce() -> T + Send + 'st
 /// One request frame as the calling thread's UID.
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).expect("connect to core");
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut request_id = [0u8; 16];
     getrandom::fill(&mut request_id).unwrap();
     write_frame(

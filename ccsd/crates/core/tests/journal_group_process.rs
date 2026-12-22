@@ -60,6 +60,10 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Ends a hung test. No assertion depends on its length, so it is far past
+/// what a busy host needs. A child that exits ends the start wait at once.
+const HANG: Duration = Duration::from_secs(600);
+
 fn private_dir() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -67,7 +71,7 @@ fn private_dir() -> tempfile::TempDir {
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = Instant::now() + HANG;
     while !done() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -125,7 +129,7 @@ impl Ccsd {
             stderr,
         };
         assert!(
-            rx.recv_timeout(Duration::from_secs(30)).is_ok(),
+            rx.recv_timeout(HANG).is_ok(),
             "ccsd did not start: {}",
             ccsd.stderr.lock().unwrap()
         );
@@ -134,7 +138,7 @@ impl Ccsd {
 
     fn connect(&self) -> UnixStream {
         let c = UnixStream::connect(&self.socket).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        c.set_read_timeout(Some(HANG)).unwrap();
         c
     }
 }

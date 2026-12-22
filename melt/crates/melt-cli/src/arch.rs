@@ -392,6 +392,7 @@ mod tests {
             &crate::new::MeltSource::default(),
             true,
             crate::new::CiMode::Github,
+            crate::new::TEST_HOST_DIR,
         )
         .unwrap();
         assert!(!root.join("crates/web").exists());

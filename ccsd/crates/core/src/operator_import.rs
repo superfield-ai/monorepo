@@ -42,7 +42,7 @@
 //! newlines kept, because a PEM key or a key file has several lines. From a
 //! pipe the binary hands [`read_all`] file descriptor 0 itself, because std's
 //! buffered standard input keeps a copy that nothing zeroizes. At a terminal it
-//! hands it what is typed up to Ctrl-D (`bin/ccsd-ctl/secret_prompt.rs`).
+//! hands it what is typed up to Ctrl-D (`programs/ccsd_ctl/secret_prompt.rs`).
 //! Encoding the frame (`ccsd_protocol`) still makes copies that are freed
 //! without being zeroized.
 

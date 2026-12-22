@@ -287,6 +287,140 @@ fn get_in_tx_reads_the_callers_uncommitted_entity_and_audits_the_read_directly()
     assert!(env.audit_rows("create").is_empty());
 }
 
+/// Insert the caller's own row in `tx`.
+fn own_row(tx: &mut melt_pg::Transaction<'_>, doc: &str) -> Result<(), DataError> {
+    tx.query(
+        "insert into documents (id, entity_id, title) values ($1::uuid, $1::uuid, 'mine')",
+        &[Some(doc)],
+    )?;
+    Ok(())
+}
+
+fn own_rows(env: &Env, doc: &str) -> i64 {
+    env.app_admin_count(
+        "select count(*)::text from documents where id = $1::uuid",
+        &[Some(doc)],
+    )
+}
+
+#[test]
+fn get_many_in_tx_reads_the_uncommitted_entity_and_its_entry_survives_the_rollback() {
+    let env = Env::new();
+    let mut app = env.app();
+    let result = app.transaction(|tx| -> Result<(), DataError> {
+        let id = env
+            .reg
+            .create_in_tx(tx, &who(), "content", &json!({"body": "draft"}), None)?;
+        let got = env.reg.get_many_in_tx(tx, &who(), &[&id])?;
+        let entity = got[0].as_ref().unwrap().as_ref().expect("visible in tx");
+        assert_eq!(entity.properties, json!({"body": "draft"}));
+        tx.query("select 1 / 0", &[])?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    let reads = env.audit_rows("read");
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert_eq!(reads[0][3].as_deref(), Some("allowed"));
+    assert!(reads[0][5].is_none(), "written directly, not staged");
+}
+
+#[test]
+fn a_failed_app_statement_in_get_many_in_tx_keeps_the_callers_transaction_from_committing() {
+    let env = Env::new();
+    let id = env
+        .reg
+        .create(&who(), "content", &json!({"body": "x"}), None)
+        .unwrap();
+    Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap()
+    .batch_execute(&format!(
+        "REVOKE SELECT ON entities FROM {role};
+         GRANT SELECT (id, type, tenant_id) ON entities TO {role}",
+        role = env.pg.name("app_rw")
+    ))
+    .unwrap();
+
+    let doc = uuid_v4();
+    let mut app = env.app();
+    let result = app.transaction(|tx| -> Result<(), DataError> {
+        own_row(tx, &doc)?;
+        let refused = env.reg.get_many_in_tx(tx, &who(), &[&id]);
+        assert!(matches!(refused, Err(DataError::Pg(_))), "{refused:?}");
+        Ok(())
+    });
+    assert!(result.is_err(), "Ok from the closure must not commit");
+    assert_eq!(own_rows(&env, &doc), 0);
+}
+
+#[test]
+fn a_refusal_that_runs_no_failing_statement_leaves_the_callers_transaction_usable() {
+    let env = Env::new();
+    let id = env
+        .reg
+        .create(&who(), "content", &json!({"body": "x"}), None)
+        .unwrap();
+    let mut unreachable = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
+    unreachable.port = 1;
+    let blind = Registry::new(
+        Pool::new(
+            opts(
+                &env.pg,
+                &env.pg.name("app_rw"),
+                "pw",
+                &env.pg.name("superfield_app"),
+            ),
+            1,
+        ),
+        Arc::new(AuditLog::new(
+            Pool::new(unreachable, 1),
+            Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap()),
+        )),
+    );
+    let mut app = env.app();
+    let commits = |app: &mut Connection, call: &dyn Fn(&mut melt_pg::Transaction<'_>)| {
+        let doc = uuid_v4();
+        app.transaction(|tx| -> Result<(), DataError> {
+            own_row(tx, &doc)?;
+            call(tx);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(own_rows(&env, &doc), 1);
+    };
+
+    commits(&mut app, &|tx| {
+        let refused = env.reg.get_many_in_tx(tx, &who(), &["not-a-uuid"]);
+        assert!(matches!(refused, Err(DataError::BadInput(_))));
+    });
+    commits(&mut app, &|tx| {
+        let refused = blind.get_many_in_tx(tx, &who(), &[&id]);
+        assert!(matches!(refused, Err(DataError::AuditUnavailable(_))));
+    });
+    Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap()
+    .query("update entities set properties = jsonb_set(properties, '{body}', '\"plain\"') where id = $1::uuid", &[Some(&id)])
+    .unwrap();
+    commits(&mut app, &|tx| {
+        let got = env.reg.get_many_in_tx(tx, &who(), &[&id]).unwrap();
+        assert!(matches!(got[0], Err(DataError::Corrupt(_))), "{got:?}");
+    });
+}
+
 fn uuid_v4() -> String {
     uuid::Uuid::new_v4().to_string()
 }

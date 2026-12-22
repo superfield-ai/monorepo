@@ -1,0 +1,5 @@
+status 2
+stdout 0
+stderr 133
+ccsd-mcp: unknown argument "--no-such-argument"
+usage: ccsd-mcp --enable-mcp --core-socket PATH --mcp-uid UID [--core-timeout-ms MS]

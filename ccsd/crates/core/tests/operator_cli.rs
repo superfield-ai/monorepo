@@ -206,7 +206,7 @@ fn bound_ids(o: &Output) -> ([u8; 16], [u8; 16]) {
 /// One request frame from this process, whose UID is the peer core sees.
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut request_id = [0u8; 16];
     getrandom::fill(&mut request_id).unwrap();
     write_frame(
@@ -422,7 +422,7 @@ fn a_policy_apply_with_a_bad_signature_is_refused() {
     let (sock_dir, store) = (private_dir(), private_dir());
     let ccsd = started(sock_dir.path(), store.path(), true);
     let mut s = UnixStream::connect(&ccsd.socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     // [1, 32, request_id, [h'010203', []]]
     let mut payload = vec![0x84, 0x01, 0x18, 0x20, 0x50];
     payload.extend_from_slice(&[7u8; 16]);
@@ -703,7 +703,7 @@ fn the_scaffold_guide_policy_compiles() {
     assert!(checked.status.success(), "{out}{err}");
     assert!(out.starts_with("policy epoch 1 compiles"), "{out}");
     // The guide uses the command for both operator steps.
-    assert!(guide.contains("ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock policy apply"));
+    assert!(guide.contains("ccsd-ctl --socket __HOST_DIR__/ccsd/core.sock policy apply"));
     assert!(guide.contains("session keep --workload seed"));
     assert!(guide.contains("session keep --workload server"));
     // The admin password reaches CCSD through the shipped import, with the
@@ -1273,7 +1273,7 @@ fn defeat_run_a_guide_command_without_the_socket_fails_the_secret_store_check() 
     let ccsd = started(sock_dir.path(), store.path(), true);
     let guide = scaffold_guide();
     // Remove `--socket PATH` from the `secret store` line only.
-    let socket = "--socket /var/lib/ccsd/__NAME__/core.sock ";
+    let socket = "--socket __HOST_DIR__/ccsd/core.sock ";
     let defeated: String = guide
         .lines()
         .map(|l| {

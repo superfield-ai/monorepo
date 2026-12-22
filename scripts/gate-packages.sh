@@ -6,11 +6,14 @@
 #
 # Run it from the root of the worktree under test, with a clean tree. It runs, in order:
 #   1. bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh fast. A failure stops the job.
-#   2. bash scripts/ci-image-hand-run.sh cargo test --no-fail-fast -p <a> -p <b> ... -- --exact <skip args>, for
-#      every named package outside ctl/.
+#   2. bash scripts/ci-image-hand-run.sh cargo test --no-fail-fast -p <a> -p <b> ... --
+#      --test-threads=<n> --exact <skip args>, for every named package outside ctl/.
 #   3. the same command for the named ctl packages, as the `ci` lane of scripts/ci-gates.sh runs them.
 # The skip args are the rows the lane never starts: FORGE_DOCKER_API_CHILD=1 sh ci/not-run-in-ci.sh --skip-args.
 # Steps 2 and 3 both run, so the log lists every failure.
+#
+# <n> caps how many tests each test binary runs at once. It is 4, or GATE_PACKAGES_TEST_THREADS when that is set:
+# a positive integer, else the job is refused (exit 2) before anything runs. Every test still runs.
 #
 # Name at least one package: a job with none is refused (exit 2) before anything runs.
 #
@@ -60,6 +63,10 @@ while [ $# -gt 0 ]; do
 done
 
 [ $# -gt 0 ] || die "name at least one package"
+threads=${GATE_PACKAGES_TEST_THREADS:-4}
+case "$threads" in
+  *[!0-9]* | 0*) die "GATE_PACKAGES_TEST_THREADS must be a positive integer, not '$threads'" ;;
+esac
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git worktree"
 cd "$root" || die "cannot enter $root"
@@ -185,7 +192,7 @@ package_run() {
   local label=$1 why a args=()
   shift
   for a in "$@"; do args+=(-p "$a"); done
-  hand_run packages cargo test --no-fail-fast "${args[@]}" -- --exact "${skip_args[@]}"
+  hand_run packages cargo test --no-fail-fast "${args[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
   case "$ending" in
     pass) ran+="$* " ;;
     fail)
