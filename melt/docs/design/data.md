@@ -80,7 +80,29 @@ A data move (`melt_data::moves`) may seal existing plaintext rows as encrypted e
 
 `crates/melt-data/tests/audit.rs` covers `AuditStager` on real Postgres: a committed entry drains once with every field unchanged, a rollback leaves no outbox row, and a justification is refused with no row written.
 
-## The master seed and a redeploy with live services
+## The schema migration
+
+Built in feature `melt-schema-migration-converges-by-catalog-compare`. Code: `crates/melt-data/src/converge/`. The rule is "Database migration policy" in `docs/engineering-strategy.md`.
+
+**The schema file** (`db/schema.json`) holds `version`, `include` and `statements`. A statement is a `CREATE` of a table, index, view, function, procedure, trigger or sequence, or a `GRANT` on one of them. Validation refuses `ALTER`, `DROP`, data statements, `CONCURRENTLY`, and every other object kind, before any connection. Names are unqualified.
+
+**A run** is one transaction under the advisory lock. It builds the wanted schema (the framework tables, the includes, the file) in the scratch schema `melt_wanted_schema`, reads the Postgres catalog of the scratch and of the live schema, runs the difference against the live schema, drops the scratch schema and records the version. Postgres parses the file. A failed or killed run rolls back, so no scratch schema remains. A converged database gets no statement. A deadlock or a serialization failure runs the whole transaction again, up to 5 attempts, with pauses of 200, 400, 800 and 1600 ms.
+
+**What it compares:** tables, columns (type, collation, nullability, default, identity, generated), constraints, indexes, triggers, functions, views, sequences and grants. It compares only objects the connected admin role owns in its current schema, and nothing an extension owns. It refuses a file that writes outside that schema, or that makes a partitioned or unlogged table, storage parameters, inheritance, row level security, a type, a rule or a policy.
+
+**What it never does.** It does not change a column's type, collation, identity or generation expression. It does not drop a table or column that holds data. It does not fail over a rule the rows do not meet: the new column stays nullable, and a changed constraint or index keeps its old definition. Each of these is one line of the report.
+
+**What it removes.** A constraint, index or trigger the file does not name on a table it does name, and a view or function it does not name. A table or column it does not name, when empty. A sequence it does not name is left, because its value is state.
+
+**Grants.** A grant is removed only from a role the file grants to now or granted to before (`schema_grantees`), and never below the database's default privileges for that role. So the grants `melt init-host` and a move's migration role make to other roles stay. A role that both the file and a per-table grant outside it name keeps only what the file says.
+
+**The report.** `melt migrate schema` prints a `left:` line for each thing it left. `melt migrate status` runs the comparison without a statement against the live schema, prints `pending:` lines for what a run would try and the `left:` lines, and rolls back. A rule other than `NOT NULL` that the rows do not meet shows there as pending.
+
+**Old names.** For one release `melt migrate seed` runs `schema`, and `db/seed.json` is read when `db/schema.json` is absent. Both print a warning. A file with `ALTER` statements or drop objects is refused: the object belongs in its `CREATE`.
+
+Tests, on real Postgres, in `crates/melt-data/tests/converge.rs`. The released schemas it starts from are in `tests/fixtures/released_schemas.json`, written from the DDL constants of each `melt/v*` tag.
+
+## The compiled statement program and a redeploy with live services
 
 Built in feature `melt-data-seed-retries-a-deadlock-with-live-services`. Code: `crates/melt-data/src/seed.rs`. The rule is "Database migration policy" in `docs/engineering-strategy.md`.
 

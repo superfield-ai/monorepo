@@ -43,7 +43,6 @@ pub const SUPPORT_DDL: &[&str] = &[
         status        TEXT NOT NULL CHECK (status IN ('open', 'completed', 'cancelled')),
         grant_id      UUID
     )",
-    "ALTER TABLE recovery_requests ADD COLUMN IF NOT EXISTS recipient_key TEXT NOT NULL DEFAULT ''",
     "CREATE UNIQUE INDEX IF NOT EXISTS recovery_requests_one_open ON recovery_requests (user_id) WHERE status = 'open'",
     "CREATE TABLE IF NOT EXISTS recovery_approvals (
         request_id  UUID NOT NULL REFERENCES recovery_requests (id),

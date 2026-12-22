@@ -224,7 +224,8 @@ fn main() -> ExitCode {
             let env = |k: &str| std::env::var(k).ok();
             let read =
                 |p: &str| std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"));
-            match migrate_cmd::cli(&args[1..], &env, &read) {
+            let warn = |w: &str| eprintln!("{w}");
+            match migrate_cmd::cli(&args[1..], &env, &read, &warn) {
                 Ok(text) => {
                     print!("{text}");
                     ExitCode::SUCCESS

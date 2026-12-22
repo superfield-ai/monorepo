@@ -49,7 +49,6 @@ pub const RECOVERY_DDL: &[&str] = &[
         expires_at    BIGINT NOT NULL,
         used          BOOLEAN NOT NULL DEFAULT false
     )",
-    "ALTER TABLE recovery_grants ADD COLUMN IF NOT EXISTS recipient_key TEXT",
 ];
 
 pub fn apply(admin: &mut melt_pg::Connection) -> Result<(), PgError> {

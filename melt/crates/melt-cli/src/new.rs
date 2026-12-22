@@ -85,7 +85,7 @@ const CONSUMER_CI_DOC: &str = include_str!("../../../docs/design/consumer-ci.md"
 /// The markers around the image table in `CONSUMER_CI_DOC`. `ci/publish-consumer-image.sh` writes rows between them.
 const IMAGES_BEGIN: &str = "<!-- consumer-ci-images:begin -->";
 const IMAGES_END: &str = "<!-- consumer-ci-images:end -->";
-/// The full deploy spec: initdb, postgres, seed, server and worker, ordered by `after`. `__NAME__` is the app name.
+/// The full deploy spec: initdb, postgres, schema, server and worker, ordered by `after`. `__NAME__` is the app name.
 const DEPLOY_SPEC: &str = include_str!("../templates/deploy.yaml");
 /// Step 1 of the first deploy: the database alone, with the same initdb and postgres entries as `DEPLOY_SPEC`.
 const DEPLOY_DATABASE: &str = include_str!("../templates/deploy-database.yaml");
@@ -1388,9 +1388,9 @@ mod tests {
     /// What the scaffold promises about order, as (runs first, runs later). Each pair must hold in the order
     /// `melt deploy` derives, and must be fixed by `after` edges rather than by where a workload is listed.
     const PROMISED_ORDER: [(&str, &str); 4] = [
-        ("initdb", "seed"),
-        ("postgres", "seed"),
-        ("seed", "server"),
+        ("initdb", "schema"),
+        ("postgres", "schema"),
+        ("schema", "server"),
         ("server", "worker"),
     ];
 
@@ -1462,7 +1462,7 @@ mod tests {
         assert_eq!(spec.release, "demo-1");
         let mut names: Vec<&str> = workloads(&spec).map(|w| w.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, ["initdb", "postgres", "seed", "server", "worker"]);
+        assert_eq!(names, ["initdb", "postgres", "schema", "server", "worker"]);
         // The app name replaces every placeholder.
         let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
         assert!(!text.contains("__NAME__"));
@@ -1482,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn the_deploy_spec_runs_the_database_then_seed_then_server_then_worker() {
+    fn the_deploy_spec_runs_the_database_then_schema_then_server_then_worker() {
         let (root, spec) = generated_spec("deploy-order");
         assert_eq!(order_violations(&spec), Vec::<String>::new());
         let order: Vec<&str> = spec
@@ -1491,7 +1491,7 @@ mod tests {
             .into_iter()
             .map(|s| step_name(&spec, s))
             .collect();
-        assert_eq!(order, ["initdb", "postgres", "seed", "server", "worker"]);
+        assert_eq!(order, ["initdb", "postgres", "schema", "server", "worker"]);
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -1635,7 +1635,7 @@ mod tests {
             );
             assert!(postgres.secrets.is_empty(), "{:?}", postgres.secrets);
         }
-        assert_eq!(with_db, [("seed", "postgres"), ("server", "app_rw")]);
+        assert_eq!(with_db, [("schema", "postgres"), ("server", "app_rw")]);
         let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
         assert!(!text.contains("MELT_DB_PASSWORD_FILE"), "{text}");
         let guide = fs::read_to_string(root.join("docs/deploy.md")).unwrap();

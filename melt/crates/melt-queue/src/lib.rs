@@ -39,6 +39,10 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
+// Columns of `task_queue`: `created_by` is the person a task acts for (TQ-P-006), null when none. `traceparent` is
+// the W3C trace context of the span that enqueued the task. `parks` counts claims that ended in a park
+// (`Queue::park`), and `attempts` still counts every claim, so it stays the fence. `failures` is the failure budget:
+// claims in a row that ended in a failure or an expired claim since the task was enqueued or last parked.
 pub const QUEUE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS task_queue (
         id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -59,9 +63,12 @@ pub const QUEUE_DDL: &[&str] = &[
         last_error       TEXT,
         created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-        completed_at     TIMESTAMPTZ
+        completed_at     TIMESTAMPTZ,
+        created_by       TEXT,
+        traceparent      TEXT,
+        parks            INTEGER NOT NULL DEFAULT 0 CHECK (parks >= 0),
+        failures         INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)
     )",
-    "ALTER TABLE task_queue DROP CONSTRAINT IF EXISTS task_queue_idempotency_key_key",
     "CREATE UNIQUE INDEX IF NOT EXISTS task_queue_agent_idempotency ON task_queue (agent_type, idempotency_key)",
     "CREATE INDEX IF NOT EXISTS task_queue_pending ON task_queue (agent_type, priority, created_at) WHERE status = 'pending'",
     "CREATE INDEX IF NOT EXISTS task_queue_claimed ON task_queue (claim_expires_at) WHERE status IN ('claimed', 'running', 'submitting')",
@@ -78,25 +85,8 @@ pub const QUEUE_DDL: &[&str] = &[
     "CREATE OR REPLACE TRIGGER task_queue_notify_trg AFTER INSERT OR UPDATE OF status ON task_queue FOR EACH ROW EXECUTE FUNCTION task_queue_notify()",
     registry::REGISTRY_DDL,
     registry::REGISTRY_INDEX_DDL,
-    // The person a task acts for (TQ-P-006): a schedule's, an enqueuer's, or a parent task's. Null when no person
-    // caused the task. Added, not created,
-    // so a database that already holds task_queue gains it on the next apply.
-    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS created_by TEXT",
-    // The W3C `traceparent` of the span that enqueued the task: a request span, the schedule sweep's span, or a
-    // parent task's. The worker starts its task span as that span's child, so one trace runs from the request or
-    // schedule through the queue to the worker. Null when the enqueuer had no span or sent a malformed one.
-    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS traceparent TEXT",
     schedules::SCHEDULE_DDL,
     schedules::SCHEDULE_INDEX_DDL,
-    // How many claims of this task ended in a park (`Queue::park`). `attempts` still counts every claim, so it
-    // stays the fence. Added, not created, so a database that already holds task_queue gains it on the next apply,
-    // at 0 for every row.
-    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS parks INTEGER NOT NULL DEFAULT 0 CHECK (parks >= 0)",
-    // The failure budget: how many claims in a row ended in a failure (`Queue::fail`) or an expired claim
-    // (`Queue::sweep`) since the task was enqueued or last parked. A park resets it to 0. The dead check and the
-    // backoff read it. Added, not created, at 0 for every existing row: the seed never rewrites row data, so a task
-    // in flight when the column arrives starts a fresh budget of `max_attempts` failures.
-    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)",
     // The dead-task notice: one row per task that went dead, written in the same transaction as the dead
     // transition by `Queue::fail` and `Queue::sweep`. A product reads it only through `Queue::take_dead_tasks` or
     // `Queue::take_dead_tasks_in`, never `task_queue` itself. The primary key makes a second notice for a task
@@ -113,7 +103,8 @@ pub const QUEUE_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS task_dead_notices_untaken ON task_dead_notices (agent_type, dead_at, task_id) WHERE taken_at IS NULL",
 ];
 
-/// Layer-two DDL. Run as the admin in the app database. The app role gets the default table privileges from
+/// Layer-two DDL, to create the tables. An existing database is brought up to date by the schema migration
+/// (`melt_data::converge`, the `melt-queue` include). Run as the admin in the app database. The app role gets the default table privileges from
 /// `melt_data::init`. The trigger function runs as its owner, so no extra grant is needed.
 pub fn apply(admin: &mut Connection) -> Result<(), PgError> {
     for sql in QUEUE_DDL {

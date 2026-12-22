@@ -5041,9 +5041,11 @@ dependencies = [
 name = "melt-data"
 version = "0.5.0"
 dependencies = [
+ "melt-auth",
  "melt-core",
  "melt-cred",
  "melt-pg",
+ "melt-queue",
  "melt-runtime",
  "serde_json",
  "uuid",
