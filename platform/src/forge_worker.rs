@@ -1,0 +1,1194 @@
+//! The Git worker's side of the forge: every `forge.*` operation (`docs/prototypes/forge-prototype-plan.md` §4.10).
+//!
+//! The edge authenticated the caller and checked its scope (`forge_routes.rs`). This side decides what the caller may
+//! reach, because the repositories and the database are here:
+//! - **Tenant.** An agent's tenant is looked up now. A browser must still be paired, by the check the billing page
+//!   uses. A project or a repository of another tenant answers exactly as a missing one, `404 not_found`.
+//! - **Role.** A browser reads a project only with a grant for it (`forge::config`). Without one the project answers as
+//!   a missing one. A browser commands nothing: `members::Command` cannot be made for one.
+//! - **Plan service.** Tickets, the queue and questions are ctl's. This module calls the project's plan service and
+//!   keeps no copy. No database connection is held during a call.
+//! - **Audit.** A command's audit row is written before the plan service is called. A command that cannot be recorded
+//!   is not sent.
+//!
+//! The library (`superfield_platform::forge`) is the one copy of the forge's rules. This module holds only what needs
+//! the executable: the database, the audit log and the answers' JSON.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use melt_core::ActorKind;
+use melt_pg::PgError;
+use melt_quic::Call;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use superfield_platform::forge::build_cache::BuildStore;
+use superfield_platform::forge::ci::{ManifestDigest, RunRef, RunRow, RunView};
+use superfield_platform::forge::code::{
+    CodeReader, CommitRow, GitCodeReader, Listing, MAX_ROWS, SHORT_ID_LEN,
+};
+use superfield_platform::forge::config::ForgeConfig;
+use superfield_platform::forge::flow::UNBUILT;
+use superfield_platform::forge::members::{require_project_reader, Command, Member};
+use superfield_platform::forge::pages::{self, Nav, PageRows};
+use superfield_platform::forge::queue::{
+    MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
+};
+use superfield_platform::forge::tickets::{
+    overlaps, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, WriteSet,
+};
+use superfield_platform::forge::workflows::WorkflowRegistry;
+use superfield_platform::forge::{ForgeError, ProjectRef, RepoRef, ReposRoot};
+use uuid::Uuid;
+
+use crate::dave::{self, Answer};
+use crate::registry::{uuid_shape, AuditRow};
+use crate::worker::Config;
+
+/// The largest operation the edge sends: a ticket's six fields of 64 KiB, and their JSON escapes.
+pub const MAX_OP: usize = 1024 * 1024;
+/// The rows of a list when the caller names no limit.
+const DEFAULT_ROWS: usize = 50;
+/// The most tickets one read asks the plan service or Git about, one call each.
+const MAX_FAN_OUT: usize = 40;
+/// The most paths one answer lists.
+const MAX_PATHS: usize = 2000;
+
+// Plan: platform-forge-branch-and-commit-lists, platform-forge-ci-lists, platform-forge-tickets,
+//       platform-forge-serial-queue, platform-forge-questions, platform-forge-pages,
+//       platform-forge-project-reader-role (forge plan §4.1, §4.3, §4.4, §4.5, §4.8, §4.10)
+// Intent: agents read and command a project's code, tickets and queue by API, and a paired browser reads the same rows.
+// Approach: `answer` is one match on the operation's id, the id `forge::api::OPERATIONS` gives it. Workflows and the
+//           build store go through `UNBUILT`, which refuses by name. A later feature replaces `UNBUILT` in its own arm.
+// Status: implemented, compile only, untested. Off until `PLATFORM_FORGE_CONFIG` is set. The queue's own steps
+//         (compose, park, admit) have no caller here.
+struct Forge {
+    config: Arc<ForgeConfig>,
+    pool: melt_pg::Pool,
+    code: GitCodeReader,
+    engine: SharpEngine,
+}
+
+/// Who asks: the principal the edge authenticated, with the tenant the database gives it now.
+struct Who {
+    tenant: Uuid,
+    /// The agent, or `None` for a browser.
+    agent: Option<Uuid>,
+    /// The browser's pairing address, or `None` for an agent.
+    address: Option<String>,
+}
+
+/// The worker's side of every forge operation.
+pub async fn worker_op(config: &Config, forge: &Arc<ForgeConfig>, mut call: Call) {
+    let Ok(body) = call.read_body(MAX_OP).await else {
+        return;
+    };
+    let op = call.head.op.clone();
+    let (status, doc) = match (
+        config.billing.clone(),
+        config.audit.is_some(),
+        serde_json::from_slice::<Value>(&body),
+    ) {
+        (Some(ledger), true, Ok(input)) => {
+            let repos = ReposRoot(config.root.join("repos"));
+            let forge = Forge {
+                config: forge.clone(),
+                pool: ledger.pool.clone(),
+                code: GitCodeReader {
+                    repos: repos.clone(),
+                },
+                engine: SharpEngine { repos },
+            };
+            // Every step blocks: the database, `git`, Sharp and the plan service.
+            dave::blocking(move || forge.answer(op.strip_prefix("forge.").unwrap_or(""), &input))
+                .await
+                .unwrap_or_else(|refusal| refusal)
+        }
+        (_, _, Err(_)) => dave::fail(400, "bad_request"),
+        // Without a database there is no tenant to answer for and no audit log.
+        _ => dave::fail(503, "forge_unavailable"),
+    };
+    let _ = call.respond(status, doc.to_string().as_bytes()).await;
+}
+
+// ---- Refusals ----
+
+/// A forge error as an answer. What a failure says about this host stays in the log.
+fn refusal(e: ForgeError) -> Answer {
+    match e {
+        ForgeError::Unsupported(u) => (
+            501,
+            json!({ "error": u.code, "owner": u.owner.as_str(), "waits_on": u.waits_on,
+                "detail": u.detail.as_deref().map(scrubbed) }),
+        ),
+        ForgeError::Refused {
+            status,
+            code,
+            detail,
+            retryable,
+        } => (
+            status,
+            json!({ "error": code, "detail": scrubbed(&detail), "retryable": retryable }),
+        ),
+        ForgeError::Failed { code, detail } => {
+            let (status, shown, retryable) = match code {
+                "forge_unknown_branch" => (404, "the repository has no such branch".into(), false),
+                "forge_no_default_branch" => {
+                    (404, "the repository has no default branch".into(), false)
+                }
+                "forge_unknown_project" | "forge_not_a_project_reader" => {
+                    return dave::not_found();
+                }
+                "forge_invalid_branch"
+                | "forge_invalid_repository"
+                | "forge_invalid_idempotency_key" => (400, clip(&detail, 300), false),
+                "forge_stale_cursor" | "forge_branch_moved" => (409, detail, false),
+                "forge_ticket_fields_invalid" => (422, clip(&detail, 2000), false),
+                "forge_plan_unreachable" => {
+                    eprintln!("forge: {code}: {detail}");
+                    (503, "the plan service gave no answer".into(), true)
+                }
+                "forge_plan_outcome_unknown" => {
+                    eprintln!("forge: {code}: {detail}");
+                    let why = "the command may have taken effect. Send it again with the same Idempotency-Key";
+                    (502, why.into(), true)
+                }
+                _ => {
+                    eprintln!("forge: {code}: {detail}");
+                    (500, "see the server's log".into(), false)
+                }
+            };
+            (
+                status,
+                json!({ "error": code, "detail": shown, "retryable": retryable }),
+            )
+        }
+    }
+}
+
+/// The refusal of a seam that is not built. An answer from one would be a mistake, so it refuses too.
+fn unbuilt<T>(answer: Result<T, ForgeError>) -> Answer {
+    match answer {
+        Err(e) => refusal(e),
+        Ok(_) => dave::fail(501, "forge_seam_unbuilt"),
+    }
+}
+
+/// `e` with nothing in it about this host, for a page to print.
+fn printable(e: ForgeError) -> ForgeError {
+    match e {
+        ForgeError::Failed { code, detail } => {
+            let (_, doc) = refusal(ForgeError::Failed { code, detail });
+            ForgeError::failed(code, doc["detail"].as_str().unwrap_or("not found"))
+        }
+        ForgeError::Refused {
+            status,
+            code,
+            detail,
+            retryable,
+        } => ForgeError::Refused {
+            status,
+            code,
+            detail: scrubbed(&detail),
+            retryable,
+        },
+        e => e,
+    }
+}
+
+/// What another program said, with no path or secret of this host in it.
+fn scrubbed(text: &str) -> String {
+    clip(&crate::requests::scrub_secrets_and_paths(text), 1000)
+}
+
+fn clip(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn invalid(detail: impl std::fmt::Display) -> Answer {
+    (
+        400,
+        json!({ "error": "invalid_body", "detail": detail.to_string() }),
+    )
+}
+
+// ---- The operation's input ----
+
+fn text<'a>(input: &'a Value, key: &str) -> &'a str {
+    input[key].as_str().unwrap_or("")
+}
+
+/// The cursor and the row limit of a list.
+fn paging(input: &Value) -> (Option<&str>, usize) {
+    let limit = input["limit"]
+        .as_u64()
+        .map_or(DEFAULT_ROWS, |n| usize::try_from(n).unwrap_or(MAX_ROWS));
+    (input["after"].as_str(), limit.clamp(1, MAX_ROWS))
+}
+
+/// The page of `items` after the one named `after`. `key` names an item. The items are in their final order.
+fn page_of<T>(
+    items: Vec<T>,
+    after: Option<&str>,
+    limit: usize,
+    key: impl Fn(&T) -> &str,
+) -> Result<Listing<T>, ForgeError> {
+    let start = match after {
+        None => 0,
+        Some(after) => {
+            let at = items.iter().position(|item| key(item) == after);
+            at.ok_or_else(|| {
+                ForgeError::failed("forge_stale_cursor", "read the list again from its start")
+            })? + 1
+        }
+    };
+    let more = items.len() > start + limit;
+    let rows: Vec<T> = items.into_iter().skip(start).take(limit).collect();
+    let next = rows.last().filter(|_| more).map(|row| key(row).to_string());
+    Ok(Listing { rows, next })
+}
+
+fn short(oid: &str) -> String {
+    oid.chars().take(SHORT_ID_LEN).collect()
+}
+
+/// A command's body. An unknown field is refused, because a dropped field is a lost write nobody hears about.
+fn body<T: DeserializeOwned>(input: &Value) -> Result<T, Answer> {
+    serde_json::from_value(input["body"].clone()).map_err(invalid)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenBody {
+    ticket: String,
+    branch: String,
+    fields: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditBody {
+    revision: String,
+    fields: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AtBody {
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CriterionBody {
+    revision: String,
+    group: String,
+    item: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceBody {
+    revision: String,
+    group: String,
+    item: String,
+    evidence: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawalBody {
+    revision: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnterBody {
+    ticket: String,
+    /// The full object id the agent means. A branch that moved since is refused.
+    head_oid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerBody {
+    term: String,
+    /// The object id of the blob that settles the conflict.
+    resolution_blob: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyBody {
+    policy: String,
+    #[serde(default)]
+    split_budget: Option<u32>,
+    #[serde(default)]
+    lock_out_older_forgectl: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoBody {}
+
+// ---- Answers' JSON ----
+
+fn commit_json(row: &CommitRow) -> Value {
+    json!({ "short_id": row.short_id, "subject": row.subject })
+}
+
+fn ticket_json(ticket: &Ticket) -> Value {
+    json!({
+        "id": ticket.id,
+        "title": clip(&ticket.title, 300),
+        "branch": ticket.branch,
+        "state": ticket.state.as_str(),
+        "revision": ticket.revision,
+        "withdrawal": ticket.withdrawal.as_ref().map(|w| json!({
+            "member": w.member, "reason": clip(&w.reason, 1000), "requested_at": w.requested_at,
+        })),
+    })
+}
+
+fn question_json(q: &Question) -> Value {
+    json!({ "ticket": q.ticket, "term": q.term, "path": q.path })
+}
+
+fn policy_json(policy: QueuePolicy) -> Value {
+    let QueuePolicy::Serial { split_budget } = policy;
+    json!({ "policy": "serial", "split_budget": split_budget })
+}
+
+fn run_json(run: &RunRow) -> Value {
+    let mut doc = json!({
+        "request_id": run.run.request_id.to_string(),
+        "commit": commit_json(&run.commit),
+        "workflow_digest": run.manifest.as_ref().map(ManifestDigest::as_str),
+        "result": run.view.as_str(),
+    });
+    match &run.view {
+        RunView::Failed { summary } => doc["summary"] = summary.as_str().into(),
+        RunView::GreenByReceipt { receipt_digest } => {
+            doc["receipt_digest"] = receipt_digest.as_str().into();
+        }
+        _ => {}
+    }
+    doc
+}
+
+impl Forge {
+    // ---- Who asks, and what it may reach ----
+
+    fn connection(&self) -> Result<melt_pg::Pooled, Answer> {
+        self.pool.get(Duration::from_secs(5)).map_err(dave::pg)
+    }
+
+    /// The principal, with the tenant the database gives it now. A retired agent or a revoked browser has none.
+    fn who(&self, caller: &Value) -> Result<Who, Answer> {
+        let mut c = self.connection()?;
+        let (tenant, agent, address) = match caller["kind"].as_str() {
+            Some("member") => {
+                let agent = text(caller, "agent");
+                if uuid_shape(agent).is_none() {
+                    return Err(dave::fail(400, "bad_request"));
+                }
+                (
+                    dave::tenant(&mut c, agent)?,
+                    Uuid::parse_str(agent).ok(),
+                    None,
+                )
+            }
+            Some("browser") => {
+                let address = text(caller, "address");
+                let scopes: Vec<String> = caller["scopes"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tenant = crate::api_catalog::browser_tenant(&mut c, address, &scopes)?;
+                (tenant, None, Some(address.to_string()))
+            }
+            _ => return Err(dave::fail(400, "bad_request")),
+        };
+        let tenant = Uuid::parse_str(&tenant).map_err(dave::pg)?;
+        Ok(Who {
+            tenant,
+            agent,
+            address,
+        })
+    }
+
+    /// The caller as a member, for one project.
+    fn member(&self, who: &Who, project: &ProjectRef) -> Result<Member, Answer> {
+        match (who.agent, &who.address) {
+            (Some(agent_id), _) => Ok(Member::Agent {
+                agent_id,
+                tenant: who.tenant,
+            }),
+            (None, Some(address)) => Ok(Member::Browser {
+                tenant: who.tenant,
+                role: self.config.browser_role(project, address),
+            }),
+            (None, None) => Err(dave::not_found()),
+        }
+    }
+
+    /// The project `id`, when it is the caller's tenant's and the caller may read it.
+    fn project(&self, who: &Who, id: &str) -> Result<(ProjectRef, Member), Answer> {
+        if uuid_shape(id).is_none() {
+            return Err(dave::not_found());
+        }
+        let found = self
+            .connection()?
+            .query(
+                "select 1 from projects where project_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(id), Some(&who.tenant.to_string())],
+            )
+            .map_err(dave::pg)?;
+        if found.rows.is_empty() {
+            return Err(dave::not_found());
+        }
+        let project = ProjectRef {
+            tenant: who.tenant,
+            project: Uuid::parse_str(id).map_err(|_| dave::not_found())?,
+        };
+        let member = self.member(who, &project)?;
+        require_project_reader(&member, &project).map_err(refusal)?;
+        Ok((project, member))
+    }
+
+    /// The names of a project's repositories.
+    fn repositories(&self, project: &ProjectRef) -> Result<Vec<String>, Answer> {
+        let r = self
+            .connection()?
+            .query(
+                "select name from repos where project_id = $1::uuid and tenant_id = $2::uuid order by name",
+                &[
+                    Some(&project.project.to_string()),
+                    Some(&project.tenant.to_string()),
+                ],
+            )
+            .map_err(dave::pg)?;
+        Ok(r.rows
+            .into_iter()
+            .filter_map(|row| row[0].clone())
+            .collect())
+    }
+
+    /// The repository a path names. An agent reads any of its tenant's. A browser reads one that belongs to a project
+    /// it was granted.
+    fn repository(&self, who: &Who, owner: &str, name: &str) -> Result<RepoRef, Answer> {
+        let tenant = who.tenant.to_string();
+        if !owner.eq_ignore_ascii_case(&tenant) || !crate::wire::valid_repo_name(name) {
+            return Err(dave::not_found());
+        }
+        let found = self
+            .connection()?
+            .query(
+                "select project_id::text from repos where owner = $1 and name = $2 and tenant_id = $1::uuid",
+                &[Some(&tenant), Some(name)],
+            )
+            .map_err(dave::pg)?;
+        let row = found.rows.first().ok_or_else(dave::not_found)?;
+        if who.agent.is_none() {
+            self.project(who, row[0].as_deref().ok_or_else(dave::not_found)?)?;
+        }
+        Ok(RepoRef {
+            tenant: who.tenant,
+            name: name.to_string(),
+        })
+    }
+
+    /// The repository a project's tickets are about. The configuration names it, and it must still be the project's.
+    fn ticket_repository(&self, project: &ProjectRef) -> Result<RepoRef, Answer> {
+        let name = self.config.repository(project).map_err(refusal)?;
+        if !self.repositories(project)?.iter().any(|r| r == name) {
+            return Err(dave::fail(409, "forge_ticket_repository_not_in_project"));
+        }
+        Ok(RepoRef {
+            tenant: project.tenant,
+            name: name.to_string(),
+        })
+    }
+
+    /// Record one command, before anything it asks for happens.
+    fn record(
+        &self,
+        op: &str,
+        by: &Command,
+        project: &ProjectRef,
+        input: &Value,
+    ) -> Result<(), Answer> {
+        let row = AuditRow {
+            action: format!("forge.{op}"),
+            actor_id: format!("agent:{}", by.agent_id()),
+            actor_kind: ActorKind::Agent,
+            resource_type: "project".to_string(),
+            resource_id: project.project.to_string(),
+            detail: Some(json!({
+                "tenant_id": project.tenant.to_string(),
+                "ticket": input["ticket"].as_str().or(input["body"]["ticket"].as_str()).map(|t| clip(t, 256)),
+                "idempotency_key": by.key(),
+                "recorded": "before the plan service was asked",
+            })),
+        };
+        self.connection()?
+            .transaction::<_, PgError>(|tx| row.write(tx))
+            .map_err(dave::pg)
+    }
+
+    // ---- Every operation ----
+
+    fn answer(&self, op: &str, input: &Value) -> Result<Answer, Answer> {
+        let who = self.who(&input["caller"])?;
+        let project = text(input, "project");
+        match op {
+            "page" => self.page(&who, input),
+            "code.branches" => {
+                let repo = self.repository(&who, text(input, "owner"), text(input, "name"))?;
+                let (after, limit) = paging(input);
+                let list = self.code.branches(&repo, after, limit).map_err(refusal)?;
+                let rows: Vec<Value> = list
+                    .rows
+                    .iter()
+                    .map(|b| json!({ "name": b.name, "head": commit_json(&b.head) }))
+                    .collect();
+                Ok((200, json!({ "branches": rows, "next": list.next })))
+            }
+            "code.commits" => {
+                let repo = self.repository(&who, text(input, "owner"), text(input, "name"))?;
+                let (after, limit) = paging(input);
+                let branch = text(input, "branch");
+                let list = self
+                    .code
+                    .commits(&repo, branch, after, limit)
+                    .map_err(refusal)?;
+                let rows: Vec<Value> = list.rows.iter().map(commit_json).collect();
+                Ok((
+                    200,
+                    json!({ "branch": branch, "commits": rows, "next": list.next }),
+                ))
+            }
+            "ci.runs" => {
+                let (project, _) = self.project(&who, project)?;
+                let (after, limit) = paging(input);
+                let list = self.runs(&project, after, limit)?;
+                let rows: Vec<Value> = list.rows.iter().map(run_json).collect();
+                Ok((200, json!({ "runs": rows, "next": list.next })))
+            }
+            // The build store belongs to a tenant and not to a project, so no project grant opens it to a browser.
+            "cache.stats" => {
+                who.agent.ok_or_else(dave::not_found)?;
+                Err(unbuilt(UNBUILT.stats(who.tenant)))
+            }
+            "cache.set_budget" => {
+                let agent_id = who.agent.ok_or_else(dave::not_found)?;
+                let member = Member::Agent {
+                    agent_id,
+                    tenant: who.tenant,
+                };
+                let by = Command::new(&member, text(input, "key")).map_err(refusal)?;
+                Err(unbuilt(UNBUILT.set_budget(&by, 0)))
+            }
+            _ => {
+                let (project, member) = self.project(&who, project)?;
+                if input.get("key").is_some() {
+                    self.command(op, &project, &member, input)
+                } else {
+                    self.read(op, &project, input)
+                }
+            }
+        }
+    }
+
+    // ---- Reads of one project ----
+
+    fn read(&self, op: &str, project: &ProjectRef, input: &Value) -> Result<Answer, Answer> {
+        let ticket = text(input, "ticket");
+        let (after, limit) = paging(input);
+        let doc = match op {
+            "workflows.list" | "workflows.read" => {
+                return Err(unbuilt(UNBUILT.list(project)));
+            }
+            "tickets.list" => {
+                let list = self.tickets(project, after, limit).map_err(refusal)?;
+                let rows: Vec<Value> = list.rows.iter().map(ticket_json).collect();
+                json!({ "tickets": rows, "next": list.next })
+            }
+            "tickets.read" => {
+                let detail = self
+                    .config
+                    .plan(project)
+                    .and_then(|plan| plan.detail(project, ticket))
+                    .map_err(refusal)?;
+                let mut doc = ticket_json(&detail.ticket);
+                doc["fields"] = json!(detail.fields);
+                doc["criteria"] = detail
+                    .criteria
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "group": c.group, "item": c.item, "text": c.text, "done": c.done,
+                            "completed_by": c.completed_by, "completed_at": c.completed_at,
+                            "evidence": c.evidence,
+                        })
+                    })
+                    .collect();
+                json!({ "ticket": doc })
+            }
+            "tickets.write_set" => {
+                let repo = self.ticket_repository(project)?;
+                let ticket = self
+                    .config
+                    .plan(project)
+                    .and_then(|plan| plan.read(project, ticket))
+                    .map_err(refusal)?;
+                let (base, head, set) = self.write_set(&repo, &ticket.branch).map_err(refusal)?;
+                json!({
+                    "ticket": ticket.id,
+                    "trunk": short(&base),
+                    "head": short(&head),
+                    "level": "path",
+                    "paths": set.paths.iter().take(MAX_PATHS).collect::<Vec<_>>(),
+                    "path_count": set.paths.len(),
+                })
+            }
+            "tickets.overlaps" => self.overlaps(project, ticket)?,
+            "queue.read" => {
+                let plan = self.config.plan(project).map_err(refusal)?;
+                let line = plan.line(project).map_err(refusal)?;
+                let policy = plan.policy(project).map_err(refusal)?;
+                let place: BTreeMap<String, usize> = line
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.ticket.clone(), i + 1))
+                    .collect();
+                let list = page_of(line, after, limit, |e| &e.ticket).map_err(refusal)?;
+                let rows: Vec<Value> = list
+                    .rows
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "position": place.get(&e.ticket), "ticket": e.ticket, "branch": e.branch,
+                            "head": short(&e.head_oid), "entered_by": e.entered_by.map(|id| id.to_string()),
+                        })
+                    })
+                    .collect();
+                json!({ "policy": policy_json(policy), "entries": rows, "next": list.next })
+            }
+            "queue.candidate" => {
+                let found = self
+                    .config
+                    .plan(project)
+                    .and_then(|plan| plan.candidate(project, ticket))
+                    .map_err(refusal)?;
+                // ctl's verdict is what ctl recorded. It is not a green: only a protected receipt makes one.
+                json!({ "candidate": found.map(|c| json!({
+                    "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
+                    "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
+                    "green_by_receipt": false,
+                })) })
+            }
+            "queue.questions" => {
+                let list = self.questions(project, after).map_err(refusal)?;
+                let rows: Vec<Value> = list.rows.iter().map(question_json).collect();
+                json!({ "questions": rows, "next": list.next })
+            }
+            "queue.question" => {
+                let found = self
+                    .config
+                    .plan(project)
+                    .and_then(|plan| plan.question(project, ticket))
+                    .map_err(refusal)?;
+                json!({ "question": found.as_ref().map(question_json) })
+            }
+            _ => return Err(dave::fail(404, "unknown_operation")),
+        };
+        Ok((200, doc))
+    }
+
+    /// A project's open tickets, by id. A cursor is an id, and it need not be an open ticket any more.
+    fn tickets(
+        &self,
+        project: &ProjectRef,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Listing<Ticket>, ForgeError> {
+        let mut open = self.config.plan(project)?.open_tickets(project)?;
+        open.retain(|t| after.is_none_or(|after| t.id.as_str() > after));
+        open.sort_by(|a, b| a.id.cmp(&b.id));
+        page_of(open, None, limit, |t| &t.id)
+    }
+
+    /// The open questions of a project. The plan service answers for one ticket at a time, so each page asks about
+    /// some of the open tickets that wait outside the line. `next` names the last one asked about, so a page may be
+    /// empty and still not be the last.
+    fn questions(
+        &self,
+        project: &ProjectRef,
+        after: Option<&str>,
+    ) -> Result<Listing<Question>, ForgeError> {
+        let plan = self.config.plan(project)?;
+        let in_line: BTreeSet<String> = plan.line(project)?.into_iter().map(|e| e.ticket).collect();
+        let mut open = plan.open_tickets(project)?;
+        open.retain(|t| {
+            !in_line.contains(&t.id) && after.is_none_or(|after| t.id.as_str() > after)
+        });
+        open.sort_by(|a, b| a.id.cmp(&b.id));
+        let asked = page_of(open, None, MAX_FAN_OUT, |t| &t.id)?;
+        let mut rows = Vec::new();
+        for ticket in &asked.rows {
+            rows.extend(plan.question(project, &ticket.id)?);
+        }
+        Ok(Listing {
+            rows,
+            next: asked.next,
+        })
+    }
+
+    /// Trunk, the branch's head, and the paths the branch changes since it left trunk.
+    fn write_set(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<(String, String, WriteSet), ForgeError> {
+        let trunk = self.code.trunk(repo)?.oid;
+        let head = self.code.head_oid(repo, branch)?;
+        let set = self.engine.write_set(repo, &trunk, &head)?;
+        Ok((trunk, head, set))
+    }
+
+    /// The other open tickets that write what `ticket` writes. A ticket that could not be compared is named, so
+    /// silence is never read as independence.
+    fn overlaps(&self, project: &ProjectRef, ticket: &str) -> Result<Value, Answer> {
+        let repo = self.ticket_repository(project)?;
+        let plan = self.config.plan(project).map_err(refusal)?;
+        let mine = plan.read(project, ticket).map_err(refusal)?;
+        let mut others = plan.open_tickets(project).map_err(refusal)?;
+        others.retain(|t| t.id != mine.id);
+        others.sort_by(|a, b| a.id.cmp(&b.id));
+        let (_, _, set) = self.write_set(&repo, &mine.branch).map_err(refusal)?;
+        let (mut compared, mut not_compared) = (Vec::new(), Vec::new());
+        for (i, other) in others.into_iter().enumerate() {
+            if i >= MAX_FAN_OUT {
+                not_compared.push(other.id);
+                continue;
+            }
+            match self.write_set(&repo, &other.branch) {
+                Ok((_, _, theirs)) => compared.push((other.id, theirs)),
+                // Its branch is not on the remote, or Git could not read it.
+                Err(_) => not_compared.push(other.id),
+            }
+        }
+        let found: Vec<Value> = overlaps(&set, &compared)
+            .into_iter()
+            .map(|o| {
+                json!({
+                    "ticket": o.other_ticket, "path_count": o.paths.len(),
+                    "paths": o.paths.iter().take(MAX_PATHS / MAX_FAN_OUT).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "ticket": mine.id, "level": "path", "overlaps": found,
+            "compared": compared.len(), "not_compared": not_compared,
+        }))
+    }
+
+    /// A project's CI runs, newest first. Green needs the receipt Platform verified and stored for this very commit
+    /// and workflow. A success with none is `unknown`.
+    fn runs(
+        &self,
+        project: &ProjectRef,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Listing<RunRow>, Answer> {
+        if after.is_some_and(|id| uuid_shape(id).is_none()) {
+            return Err(refusal(ForgeError::failed(
+                "forge_stale_cursor",
+                "read the list again from its start",
+            )));
+        }
+        let take = (limit + 1).to_string();
+        let r = self
+            .connection()?
+            .query(
+                "select r.request_id::text, r.repository, r.commit_sha, r.params->>'workflow_digest', r.status,
+                        c.receipt_digest, s.summary
+                 from service_requests r
+                 left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
+                     and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
+                 left join service_request_results s on s.request_id = r.request_id and s.tenant_id = r.tenant_id
+                 where r.tenant_id = $1::uuid and r.project_id = $2::uuid and r.kind = 'ci'
+                   and ($3::uuid is null or (r.created_at, r.request_id) <
+                       (select p.created_at, p.request_id from service_requests p
+                        where p.request_id = $3::uuid and p.tenant_id = $1::uuid and p.project_id = $2::uuid))
+                 order by r.created_at desc, r.request_id desc limit $4::bigint",
+                &[
+                    Some(&project.tenant.to_string()),
+                    Some(&project.project.to_string()),
+                    after,
+                    Some(&take),
+                ],
+            )
+            .map_err(dave::pg)?;
+        let mut rows = r.rows;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        // Each repository is asked once for the subjects of its commits.
+        let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in &rows {
+            if let (Some(repo), Some(oid)) = (&row[1], &row[2]) {
+                wanted.entry(repo.clone()).or_default().push(oid.clone());
+            }
+        }
+        let mut commits: BTreeMap<String, CommitRow> = BTreeMap::new();
+        for (name, oids) in wanted {
+            let repo = RepoRef {
+                tenant: project.tenant,
+                name,
+            };
+            commits.extend(self.code.commit_rows(&repo, &oids).map_err(refusal)?);
+        }
+        let mut out = Vec::new();
+        for row in rows {
+            let field = |i: usize| row[i].clone().unwrap_or_default();
+            let (id, oid) = (field(0), field(2));
+            let request_id = Uuid::parse_str(&id).map_err(dave::pg)?;
+            let summary = |what: &str| match row[6].as_deref() {
+                Some(text) if !text.is_empty() => clip(text, 200),
+                _ => what.to_string(),
+            };
+            let view = match (field(4).as_str(), &row[5]) {
+                ("queued", _) => RunView::Queued,
+                ("running", _) => RunView::Running,
+                ("succeeded", Some(digest)) => RunView::GreenByReceipt {
+                    receipt_digest: digest.clone(),
+                },
+                ("failed", _) => RunView::Failed {
+                    summary: summary("failed"),
+                },
+                ("expired", _) => RunView::Failed {
+                    summary: summary("expired"),
+                },
+                ("canceled", _) => RunView::Canceled,
+                ("cancel_pending" | "cleanup_pending", _) => RunView::Canceling,
+                _ => RunView::Unknown,
+            };
+            let commit = commits.get(&oid).cloned().unwrap_or(CommitRow {
+                short_id: short(&oid),
+                subject: "(commit not in the repository)".to_string(),
+            });
+            out.push(RunRow {
+                run: RunRef { request_id },
+                commit,
+                manifest: row[3].as_deref().and_then(ManifestDigest::parse),
+                view,
+            });
+        }
+        let next = out
+            .last()
+            .filter(|_| more)
+            .map(|run| run.run.request_id.to_string());
+        Ok(Listing { rows: out, next })
+    }
+
+    // ---- Commands ----
+
+    /// One command of one agent. The plan service keeps the call's id, so the same key with the same body is the same
+    /// command, and with another body it is refused.
+    fn command(
+        &self,
+        op: &str,
+        project: &ProjectRef,
+        member: &Member,
+        input: &Value,
+    ) -> Result<Answer, Answer> {
+        let by = Command::new(member, text(input, "key")).map_err(refusal)?;
+        let ticket = text(input, "ticket");
+        // What is not built refuses before anything is recorded.
+        match op {
+            "workflows.register" => return Err(unbuilt(UNBUILT.list(project))),
+            "tickets.apply_template" => {
+                return Err((
+                    501,
+                    json!({
+                        "error": "forge_ticket_templates_unbuilt", "owner": "platform",
+                        "waits_on": "platform-forge-tickets",
+                        "detail": "no project stores a template, and every ticket is checked against the default one",
+                    }),
+                ))
+            }
+            _ => {}
+        }
+        let plan = self.config.plan(project).map_err(refusal)?;
+        let at = |revision| TicketAt {
+            id: ticket,
+            revision,
+        };
+        let done = || (200, json!({ "ok": true }));
+        let changed = |t: Ticket| (200, json!({ "ticket": ticket_json(&t) }));
+        let answer = match op {
+            "tickets.open" => {
+                let b: OpenBody = body(input)?;
+                fields_ok(Template::default_fields().check(&b.fields))?;
+                // A ticket is for a branch that was pushed.
+                let repo = self.ticket_repository(project)?;
+                self.code.head_oid(&repo, &b.branch).map_err(refusal)?;
+                self.record(op, &by, project, input)?;
+                let open = OpenTicket {
+                    project: *project,
+                    id: b.ticket,
+                    branch: b.branch,
+                    fields: b.fields,
+                };
+                let opened = plan.open(&by, &open).map_err(refusal)?;
+                (201, json!({ "ticket": ticket_json(&opened) }))
+            }
+            "tickets.edit" => {
+                let b: EditBody = body(input)?;
+                fields_ok(Template::default_fields().check_named(&b.fields))?;
+                self.record(op, &by, project, input)?;
+                changed(
+                    plan.edit(&by, project, at(&b.revision), &b.fields)
+                        .map_err(refusal)?,
+                )
+            }
+            "tickets.close" => {
+                let b: AtBody = body(input)?;
+                self.record(op, &by, project, input)?;
+                plan.close(&by, project, at(&b.revision)).map_err(refusal)?;
+                done()
+            }
+            "tickets.complete_criterion" | "tickets.set_criterion_evidence" => {
+                let b: EvidenceBody = body(input)?;
+                let criterion = CriterionAt {
+                    group: &b.group,
+                    item: &b.item,
+                };
+                self.record(op, &by, project, input)?;
+                let at = at(&b.revision);
+                changed(
+                    if op == "tickets.complete_criterion" {
+                        plan.complete_criterion(&by, project, at, criterion, &b.evidence)
+                    } else {
+                        plan.set_criterion_evidence(&by, project, at, criterion, &b.evidence)
+                    }
+                    .map_err(refusal)?,
+                )
+            }
+            "tickets.reopen_criterion" => {
+                let b: CriterionBody = body(input)?;
+                let criterion = CriterionAt {
+                    group: &b.group,
+                    item: &b.item,
+                };
+                self.record(op, &by, project, input)?;
+                changed(
+                    plan.reopen_criterion(&by, project, at(&b.revision), criterion)
+                        .map_err(refusal)?,
+                )
+            }
+            "tickets.request_withdrawal" => {
+                let b: WithdrawalBody = body(input)?;
+                self.record(op, &by, project, input)?;
+                changed(
+                    plan.request_withdrawal(&by, project, at(&b.revision), &b.reason)
+                        .map_err(refusal)?,
+                )
+            }
+            "queue.enter" => {
+                let b: EnterBody = body(input)?;
+                // The queue takes the commit the agent means, as the Superfield remote holds it.
+                let repo = self.ticket_repository(project)?;
+                let branch = plan.read(project, &b.ticket).map_err(refusal)?.branch;
+                let head = self.code.head_oid(&repo, &branch).map_err(refusal)?;
+                if !head.eq_ignore_ascii_case(&b.head_oid) {
+                    let why = format!("{branch} is at {}, not at the commit named", short(&head));
+                    return Err(refusal(ForgeError::failed("forge_branch_moved", why)));
+                }
+                self.record(op, &by, project, input)?;
+                let position = plan
+                    .enter(&by, project, &b.ticket, &head)
+                    .map_err(refusal)?;
+                (200, json!({ "ticket": b.ticket, "position": position }))
+            }
+            "queue.leave" => {
+                let NoBody {} = body(input)?;
+                self.record(op, &by, project, input)?;
+                plan.leave(&by, project, ticket).map_err(refusal)?;
+                done()
+            }
+            "queue.answer" => {
+                let b: AnswerBody = body(input)?;
+                let oid = &b.resolution_blob;
+                if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(invalid("resolution_blob is not a full object id"));
+                }
+                self.record(op, &by, project, input)?;
+                plan.answer(&by, project, ticket, &b.term, oid)
+                    .map_err(refusal)?;
+                done()
+            }
+            "queue.set_policy" => {
+                let b: PolicyBody = body(input)?;
+                if b.policy != "serial" {
+                    return Err(invalid("the only policy is serial"));
+                }
+                self.record(op, &by, project, input)?;
+                let policy = QueuePolicy::Serial {
+                    split_budget: b.split_budget,
+                };
+                let set = plan
+                    .set_policy(&by, project, policy, b.lock_out_older_forgectl)
+                    .map_err(refusal)?;
+                (200, json!({ "policy": policy_json(set) }))
+            }
+            _ => return Err(dave::fail(404, "unknown_operation")),
+        };
+        Ok(answer)
+    }
+
+    // ---- The pages ----
+
+    /// One page for a paired browser with the project reader role. Each read keeps its own answer, so a plan service
+    /// that is down prints as unavailable and the rest of the page still shows.
+    fn page(&self, who: &Who, input: &Value) -> Result<Answer, Answer> {
+        // A page is for a person. An agent reads the API.
+        who.address.as_ref().ok_or_else(dave::not_found)?;
+        let model = pages::page(text(input, "page")).ok_or_else(dave::not_found)?;
+        let (project, _) = self.project(who, text(input, "project"))?;
+        let query = |key: &str| input["query"][key].as_str().filter(|v| !v.is_empty());
+        let mut rows = PageRows::default();
+        let mut nav = Nav {
+            project: project.project,
+            ..Nav::default()
+        };
+        let after = query("after");
+        // The rows of a list, and a link to what follows them.
+        fn shown<T>(
+            nav: &mut Nav,
+            label: &'static str,
+            prefix: &str,
+            answer: Result<Listing<T>, ForgeError>,
+        ) -> Result<Vec<T>, ForgeError> {
+            let list = answer.map_err(printable)?;
+            if let Some(next) = &list.next {
+                nav.more
+                    .push((label, format!("{prefix}={}", pages::encode(next))));
+            }
+            Ok(list.rows)
+        }
+        match model.id {
+            "code" => {
+                nav.repositories = self.repositories(&project)?;
+                let name = match query("repository") {
+                    Some(name) => {
+                        let known = nav.repositories.iter().find(|r| *r == name);
+                        Some(known.ok_or_else(dave::not_found)?.clone())
+                    }
+                    None => nav.repositories.first().cloned(),
+                };
+                if let Some(name) = name {
+                    let repo = RepoRef {
+                        tenant: project.tenant,
+                        name: name.clone(),
+                    };
+                    let here = format!("repository={}", pages::encode(&name));
+                    let branches = self.code.branches(&repo, after, DEFAULT_ROWS);
+                    rows.branches = Some(shown(
+                        &mut nav,
+                        "more branches",
+                        &format!("{here}&after"),
+                        branches,
+                    ));
+                    // Trunk, until the reader opens another branch.
+                    let branch = match query("branch") {
+                        Some(branch) => Ok(branch.to_string()),
+                        None => self.code.trunk(&repo).map(|t| {
+                            let name = t.ref_name.strip_prefix("refs/heads/");
+                            name.unwrap_or(&t.ref_name).to_string()
+                        }),
+                    };
+                    let commits = branch.and_then(|branch| {
+                        nav.branch = Some(branch.clone());
+                        self.code
+                            .commits(&repo, &branch, query("commits_after"), DEFAULT_ROWS)
+                    });
+                    let prefix = format!(
+                        "{here}&branch={}&commits_after",
+                        pages::encode(nav.branch.as_deref().unwrap_or(""))
+                    );
+                    rows.commits = Some(shown(&mut nav, "more commits", &prefix, commits));
+                    nav.repository = Some(name);
+                }
+            }
+            "ci" => {
+                rows.workflows = Some(UNBUILT.list(&project));
+                let runs = self.runs(&project, after, DEFAULT_ROWS)?;
+                rows.runs = Some(shown(&mut nav, "more runs", "after", Ok(runs)));
+            }
+            "tickets" => {
+                let list = self.tickets(&project, after, MAX_ROWS);
+                rows.tickets = Some(shown(&mut nav, "more tickets", "after", list));
+            }
+            _ => {
+                let line = self
+                    .config
+                    .plan(&project)
+                    .and_then(|plan| plan.line(&project))
+                    .and_then(|line: Vec<QueueEntry>| {
+                        page_of(line, after, MAX_ROWS, |e| &e.ticket)
+                    });
+                rows.line = Some(shown(&mut nav, "more waiting tickets", "after", line));
+                let questions = self.questions(&project, query("questions_after"));
+                rows.questions = Some(shown(
+                    &mut nav,
+                    "more questions",
+                    "questions_after",
+                    questions,
+                ));
+                rows.store = Some(UNBUILT.stats(project.tenant));
+            }
+        }
+        let html = pages::html(model, &rows, &nav).map_err(refusal)?;
+        Ok((200, json!({ "html": html })))
+    }
+}
+
+fn fields_ok(errors: Vec<String>) -> Result<(), Answer> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(refusal(ForgeError::failed(
+        "forge_ticket_fields_invalid",
+        errors.join("; "),
+    )))
+}
+
+/// Whether a browser's catalog lists the forge reads: it is a reader of at least one of the tenant's projects.
+pub(crate) fn catalog_shows_reads(
+    c: &mut melt_pg::Connection,
+    forge: &ForgeConfig,
+    tenant: &str,
+    address: &str,
+) -> Result<bool, Answer> {
+    for project in forge.projects_read_by(address) {
+        let found = c
+            .query(
+                "select 1 from projects where project_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&project.to_string()), Some(tenant)],
+            )
+            .map_err(dave::pg)?;
+        if !found.rows.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

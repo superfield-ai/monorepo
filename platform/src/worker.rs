@@ -56,6 +56,9 @@ pub struct Config {
     pub blueprint: Option<Arc<crate::blueprint::Release>>,
     /// The customer deployment executor, for the application list, health and removal calls (`live_traffic.rs`).
     pub deploys: Option<Arc<crate::deploy_executor::DeployExecutor>>,
+    /// The forge's configuration, from `PLATFORM_FORGE_CONFIG`. `None` while the forge is off, and every `forge.*`
+    /// operation is then an unknown one (`forge_worker.rs`).
+    pub forge: Option<Arc<superfield_platform::forge::config::ForgeConfig>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -175,9 +178,14 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "dataset.get" | "model.train" | "model.get" => {
             crate::eula::worker_op(&config, call).await
         }
-        _ => {
-            let _ = call.respond(404, b"unknown operation").await;
-        }
+        op => match &config.forge {
+            Some(forge) if op.starts_with("forge.") => {
+                crate::forge_worker::worker_op(&config, forge, call).await
+            }
+            _ => {
+                let _ = call.respond(404, b"unknown operation").await;
+            }
+        },
     }
 }
 

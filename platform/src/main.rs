@@ -25,6 +25,8 @@ mod edge;
 mod engine_promotion;
 mod eula;
 mod executor;
+mod forge_routes;
+mod forge_worker;
 mod git_audit;
 mod keys;
 mod listen;
@@ -63,6 +65,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use melt_quic::{Client, Identity, Trust};
+// The forge is the library's code. The executable never declares it as a module, so it cannot make the proofs the
+// library keeps private (`forge/mod.rs`).
+use superfield_platform::forge::config::ForgeConfig;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -363,6 +368,8 @@ async fn run_worker() -> BoxResult<()> {
         dispatcher,
         blueprint: blueprint_release,
         deploys,
+        // A bad file stops the worker, so the API refuses to start.
+        forge: ForgeConfig::from_env()?.map(Arc::new),
     };
     // Dave's expired messages are deleted on a schedule, audited (`conversation_retention.rs`).
     if let (Some(d), Some(_)) = (&config.dave, &config.billing) {
@@ -403,6 +410,8 @@ async fn run_api() -> BoxResult<()> {
     // The open onboarding routes are rate limited per source, and the push rate per tenant.
     let open_rate = quota::OpenRouteRate::from_env()?;
     let push_rate = quota::PushRate::from_env()?;
+    // The forge is off unless its file is named. The file is checked whole here, so a bad one stops the API at startup.
+    let forge = ForgeConfig::from_env()?.is_some();
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
     // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
@@ -537,6 +546,12 @@ async fn run_api() -> BoxResult<()> {
     .chain(quota::WORKER_ENV)
     // The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
     .chain(ci_runs::WORKER_ENV.iter().copied())
+    // The forge's one setting. The worker reads the same file.
+    .chain(
+        superfield_platform::forge::config::WORKER_ENV
+            .iter()
+            .copied(),
+    )
     // The armed defeat hooks. Empty in the shipped build (`defeat.rs`).
     .chain(defeat::WORKER_ENV.iter().copied())
     {
@@ -613,6 +628,7 @@ async fn run_api() -> BoxResult<()> {
         push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
         bootstrap: token.clone(),
+        forge,
     });
     let mut server = edge::server(api, &token, authenticator, audit, open_rate.limiter())
         .map_err(|e| format!("PLATFORM_PUBLIC_ORIGIN: {e}"))?;
