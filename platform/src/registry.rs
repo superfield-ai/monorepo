@@ -745,6 +745,23 @@ impl Registry {
         })
     }
 
+    /// Every project of the tenant that owns a repository. The forge asks before a push (`worker.rs`). It asks for the
+    /// tenant's projects and not for the one the repository is attached to, because an agent may attach a repository
+    /// elsewhere, and that must not lift the trunk rule.
+    pub fn projects_beside(&self, owner: &str, name: &str) -> Result<Vec<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select p.project_id::text from repos r join projects p on p.tenant_id = r.tenant_id
+                 where r.owner = $1 and r.name = $2",
+                &[Some(owner), Some(name)],
+            )?;
+            Ok(r.rows
+                .into_iter()
+                .filter_map(|row| row[0].clone())
+                .collect())
+        })
+    }
+
     /// The protected refs the repository's owner named, in name order. The default branch is not stored here.
     pub fn protected_refs(&self, owner: &str, name: &str) -> Result<Vec<String>, PgError> {
         self.with(|c| {

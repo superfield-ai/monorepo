@@ -2,23 +2,35 @@
 
 use uuid::Uuid;
 
-use super::{Component, ForgeError, Unsupported};
+use super::{Component, ForgeError, ProjectRef, Unsupported};
 
 // Plan: platform-forge-project-reader-role (forge plan §4.4 "Roles", §4.8 "Gap"; decisions 6 and 10)
 // Intent: a team member is an enrolled agent or a human in a paired browser. An agent commands. A browser reads,
 //         with no exception.
 // Approach: every forge command takes a `Command`, and only `Command::new` makes one, so the rule is one function
-//           and not a habit. The browser's project reader role would join `pairing.rs` beside `billing`, and the
-//           browser catalog would then hold project rows.
-// Status: the command rule is implemented in the isolated library, untested, not wired. A `Member` is an
-//         unverified description: the real principal comes from `edge.rs` and `pairing.rs`, which this library
-//         does not link. `require_project_reader` refuses every browser, because the role does not exist
-//         (PRD P15).
-/// A browser's role. `Billing` exists today. `ProjectReader` is the new read-only role.
+//           and not a habit. A browser reads a project with a `ReaderGrant`, whose one maker is the forge
+//           configuration (`config::ForgeConfig::browser_role`). `billing` never implies it.
+// Status: implemented, compile only, untested. `src/forge_worker.rs` makes a `Member` from the principal the edge
+//         authenticated, after it checks in the database that a browser is still paired. The grants are a list in the
+//         configuration file. No table holds them, and no API adds or removes one.
+/// Proof that the operator granted one browser the reader role on one project. Only the forge configuration makes
+/// one, and no other crate can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderGrant {
+    project: Uuid,
+}
+
+impl ReaderGrant {
+    pub(super) fn new(project: Uuid) -> ReaderGrant {
+        ReaderGrant { project }
+    }
+}
+
+/// A browser's role. Neither one can command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserRole {
     Billing,
-    ProjectReader,
+    ProjectReader(ReaderGrant),
 }
 
 /// A team member, as a forge seam is told about them. Never authority by itself.
@@ -86,16 +98,23 @@ impl Command {
     }
 }
 
-/// Whether `member` may read project rows. An agent may. A browser is refused: no project role exists yet.
-pub fn require_project_reader(member: &Member) -> Result<(), ForgeError> {
-    match member {
-        Member::Agent { .. } => Ok(()),
-        Member::Browser { .. } => Err(Unsupported::new(
-            "forge_browser_project_role_unbuilt",
-            Component::Platform,
-            "platform-forge-project-reader-role",
-        )
-        .into()),
+/// Whether `member` may read the rows of `project`. An agent may read its own tenant's. A browser needs a grant for
+/// exactly this project.
+pub fn require_project_reader(member: &Member, project: &ProjectRef) -> Result<(), ForgeError> {
+    let granted = match member {
+        Member::Agent { .. } => true,
+        Member::Browser { role, .. } => match role {
+            BrowserRole::Billing => false,
+            BrowserRole::ProjectReader(grant) => grant.project == project.project,
+        },
+    };
+    if granted && member.tenant() == project.tenant {
+        Ok(())
+    } else {
+        Err(ForgeError::failed(
+            "forge_not_a_project_reader",
+            "this caller may not read the project",
+        ))
     }
 }
 

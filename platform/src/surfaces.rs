@@ -1483,6 +1483,7 @@ fn who(config: &Handles, c: &mut Connection, caller: &Value) -> Result<Who, Answ
                 tenant: tenant.clone(),
                 scopes,
                 dave: config.dave,
+                forge: config.forge,
                 projects,
             })?;
             Ok(Who {
@@ -1501,6 +1502,7 @@ fn who(config: &Handles, c: &mut Connection, caller: &Value) -> Result<Who, Answ
                 tenant: tenant.clone(),
                 scopes: Default::default(),
                 dave: false,
+                forge: false,
                 projects: Vec::new(),
             })?;
             Ok(Who {
@@ -1604,6 +1606,7 @@ async fn handle(config: &Config, op: &str, input: Value) -> Answer {
     };
     let config = Handles {
         dave: config.dave.is_some(),
+        forge: config.forge.is_some(),
         registry: config.registry.clone(),
         challenges: config.challenges.clone(),
         audit: config.audit.clone(),
@@ -2106,6 +2109,7 @@ fn audience_catalog(
             tenant: tenant.to_string(),
             scopes: session_scopes(),
             dave: config.dave,
+            forge: config.forge,
             projects: api_catalog::tenant_projects(c, tenant)?,
         }),
         "browser" => derive_catalog(&Policy {
@@ -2113,6 +2117,8 @@ fn audience_catalog(
             tenant: tenant.to_string(),
             scopes: Default::default(),
             dave: false,
+            // A generated surface shows no forge row to a browser yet, here and where a surface is served.
+            forge: false,
             projects: Vec::new(),
         }),
         _ => Err(refuse_with(422, "audience_not_servable", audience)),
@@ -2466,6 +2472,8 @@ fn action_op(config: &Handles, c: &mut Connection, input: &Value) -> Result<Answ
 /// The worker's handles a blocking step needs, cloned out of [`Config`] so the step owns them.
 struct Handles {
     dave: bool,
+    /// Whether the forge is on, so a member's catalog here is the one `GET /v1/catalog` gives.
+    forge: bool,
     registry: Option<Arc<crate::registry::Registry>>,
     challenges: Option<Arc<melt_auth::challenge::ChallengeStore>>,
     audit: Option<Arc<melt_data::audit::AuditLog>>,

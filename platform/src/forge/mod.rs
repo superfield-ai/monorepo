@@ -1,18 +1,24 @@
 //! The forge: seams for the products of `docs/prototypes/forge-prototype-plan.md` section 4, and the one flow of
 //! its section 4.9 wired through them.
 //!
-//! Hero Pass candidate (`docs/prototypes/forge-hero-pass/README.md`). It compiles and it has never run. This
-//! library is not the Platform executable: `main.rs` declares its own modules and uses none of these. No route,
-//! worker operation, catalog row, table or hook is registered here.
+//! It compiles and it has never run. The Platform executable reaches this one copy through the library crate, never
+//! as a module of its own: the API's side is `src/forge_routes.rs` and the Git worker's side is
+//! `src/forge_worker.rs`. Both do nothing unless `PLATFORM_FORGE_CONFIG` names a configuration ([`config`]). No
+//! table belongs to the forge. The `pre-receive` hook (`src/refs.rs`) asks [`code::trunk_rule`] for a repository the
+//! configuration names.
+//!
+//! The executable is another crate, so a private constructor here is one the executable cannot call. That is why
+//! [`members::ReaderGrant`] and [`ci::ProtectedGreen`] live here, and the receipt verifier with them
+//! (`crate::ci_receipt`).
 //!
 //! Two kinds of code live here, and each block's `Status` says which it is.
 //!
 //! - **Reads and computations**, implemented and untested: branches and commits from a bare repository, write
 //!   sets and overlaps, a text forecast of a candidate, workflow digests, template checks, liveness sets, and
 //!   pages drawn as text from rows a caller supplies.
-//! - **Named refusals.** Every seam that would touch authority, billing, isolation, a receipt or a ref refuses
-//!   with an [`Unsupported`] that names the owning component and the feature it waits on, or cannot be reached
-//!   because it takes a proof type with no value.
+//! - **Named refusals.** A seam with a missing piece refuses with an [`Unsupported`] that names the owning component
+//!   and the feature it waits on. A landing takes a proof that only a verified protected receipt makes, and a reuse
+//!   takes a proof type with no value.
 //!
 //! Each block names its feature of the plan document's section 6. Those ids are not filed in the plan store.
 //!
@@ -31,6 +37,7 @@
 //! | `platform-forge-ci-memory` | [`ci_memory`] |
 //! | `platform-forge-build-store` | [`build_cache`] |
 //! | `platform-forge-pages` | [`pages`] |
+//! | the runtime setting of all of them | [`config`] |
 //!
 //! [`api`] lists the operations of plan section 4.10, and [`flow`] joins the seams.
 
@@ -44,6 +51,7 @@ pub mod build_cache;
 pub mod ci;
 pub mod ci_memory;
 pub mod code;
+pub mod config;
 pub mod flow;
 pub mod members;
 pub mod pages;
@@ -126,6 +134,14 @@ pub enum ForgeError {
     /// The code is there and this call failed: a bad name, a missing branch, an unreadable repository. `code` is
     /// stable, and `detail` is for a reader.
     Failed { code: &'static str, detail: String },
+    /// The plan service answered and refused. It changed nothing. `status` and `code` are its own.
+    Refused {
+        status: u16,
+        code: String,
+        detail: String,
+        /// Whether the same call, sent again unchanged, may succeed.
+        retryable: bool,
+    },
 }
 
 impl ForgeError {
@@ -148,6 +164,7 @@ impl fmt::Display for ForgeError {
         match self {
             ForgeError::Unsupported(u) => u.fmt(f),
             ForgeError::Failed { code, detail } => write!(f, "{code}: {detail}"),
+            ForgeError::Refused { code, detail, .. } => write!(f, "{code}: {detail}"),
         }
     }
 }

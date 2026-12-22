@@ -2,6 +2,7 @@
 
 use melt_ui::read_only_page::{EntityModel, FieldModel, ReadOnlyPageModel, ViewContent, ViewModel};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::api::{self, Effect};
 use super::build_cache::StoreStats;
@@ -18,9 +19,9 @@ use super::{Component, ForgeError, Unsupported};
 // Approach: each page is a `melt_ui::read_only_page::ReadOnlyPageModel`: catalog entities, their fields and table
 //           views. The model has no action type, so a page cannot hold a control that changes state. `text` draws a
 //           fixed page from rows a caller supplies. `domain_spec` hands the same model to Melt as a Chord spec.
-// Status: `text` and `domain_spec` are implemented in the isolated library, untested, not wired. No route serves a
-//         page. `generated` refuses: `surfaces.rs` publishes no surface whose entities are outside the catalog, and
-//         the browser catalog still holds no project data.
+// Status: `text`, `html` and `domain_spec` are implemented, compile only, untested. `src/forge_worker.rs` fills the
+//         rows and `src/forge_routes.rs` serves the page at `/projects/<id>/<page>` when the forge is on. `generated`
+//         refuses: no generated surface has drawn one of these pages.
 const fn field(name: &'static str, label: &'static str) -> FieldModel {
     FieldModel { name, label }
 }
@@ -146,7 +147,7 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
         },
         EntityModel {
             name: "Question",
-            read_operation: "queue.question",
+            read_operation: "queue.questions",
             fields: &[
                 field("ticket", "ticket"),
                 field("path", "path"),
@@ -295,9 +296,140 @@ pub fn text(page: &ReadOnlyPageModel, data: &PageRows) -> Result<String, ForgeEr
         .map_err(|e| ForgeError::failed("forge_page_model_invalid", e))
 }
 
+/// Where a page's links lead. A link is a GET and nothing else.
+#[derive(Debug, Clone, Default)]
+pub struct Nav {
+    pub project: Uuid,
+    /// The project's repositories. Only CODE lists them.
+    pub repositories: Vec<String>,
+    /// The repository and the branch CODE shows.
+    pub repository: Option<String>,
+    pub branch: Option<String>,
+    /// Links to the next part of a list: what to call it, and the query that reads it.
+    pub more: Vec<(&'static str, String)>,
+}
+
+/// The page with this id.
+pub fn page(id: &str) -> Option<&'static ReadOnlyPageModel> {
+    PAGES.into_iter().find(|p| p.id == id)
+}
+
+/// `text` for HTML content or a quoted attribute. A control or direction character becomes U+FFFD, as in a page's cells.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => out.push(char::REPLACEMENT_CHARACTER),
+            c if c.is_control() => out.push(char::REPLACEMENT_CHARACTER),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` as one query value or path segment.
+pub fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn link(href: &str, label: &str) -> String {
+    format!("<a href=\"{}\">{}</a>", escape(href), escape(label))
+}
+
+/// One page as an HTML document: [`text`] in one `pre`, black on white, with links and nothing else. It holds no form,
+/// no button and no script. Every value from a repository, a ticket or an error is escaped.
+pub fn html(page: &ReadOnlyPageModel, data: &PageRows, nav: &Nav) -> Result<String, ForgeError> {
+    let body = text(page, data)?;
+    let base = format!("/projects/{}", nav.project);
+    let mut out = String::new();
+    let tabs: Vec<String> = PAGES
+        .iter()
+        .map(|p| {
+            if p.id == page.id {
+                escape(p.title)
+            } else {
+                link(&format!("{base}/{}", p.id), p.title)
+            }
+        })
+        .collect();
+    out.push_str(&tabs.join("  "));
+    out.push_str("\n\n");
+    if page.id == CODE.id {
+        let of_repository = |name: &str| format!("{base}/code?repository={}", encode(name));
+        let names: Vec<String> = nav
+            .repositories
+            .iter()
+            .map(|name| link(&of_repository(name), name))
+            .collect();
+        out.push_str(&format!("repositories  {}\n", names.join("  ")));
+        if let Some(name) = &nav.repository {
+            out.push_str(&format!("repository    {}\n", escape(name)));
+        }
+        if let Some(branch) = &nav.branch {
+            out.push_str(&format!("branch        {}\n", escape(branch)));
+        }
+        out.push('\n');
+    }
+    // A branch's row leads to its commits. The rows of a view follow its title and its header line, in order. A title
+    // starts at the margin and a row never does, so a row cannot pass for a title.
+    let branches = match (&data.branches, &nav.repository) {
+        (Some(Ok(rows)), Some(name)) => Some((rows, name)),
+        _ => None,
+    };
+    let mut row_of_branches: Option<usize> = None;
+    for line in body.lines() {
+        if !line.starts_with(' ') {
+            row_of_branches = (page.id == CODE.id && line == "branches").then_some(0);
+        } else if let (Some(n), Some((rows, name))) = (row_of_branches, branches) {
+            row_of_branches = Some(n + 1);
+            if let Some(row) = n.checked_sub(1).and_then(|i| rows.get(i)) {
+                let href = format!(
+                    "{base}/code?repository={}&branch={}",
+                    encode(name),
+                    encode(&row.name)
+                );
+                out.push_str(&format!("  {}\n", link(&href, line.trim_start())));
+                continue;
+            }
+        }
+        out.push_str(&escape(line));
+        out.push('\n');
+    }
+    for (label, query) in &nav.more {
+        out.push_str(&format!(
+            "\n{}\n",
+            link(&format!("{base}/{}?{query}", page.id), label)
+        ));
+    }
+    Ok(format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n<title>{}</title>\n\
+         <style>html {{ background: #fff; color: #000; }} pre {{ font: 14px/1.4 monospace; margin: 1rem; }} \
+         a {{ color: #000; }}</style>\n</head>\n<body>\n<pre>{out}</pre>\n</body>\n</html>\n",
+        escape(page.title)
+    ))
+}
+
 /// Everything wrong with the page models as data: a broken reference inside a model, an entity whose read is not
 /// in `api::OPERATIONS`, or one whose read is a command. An empty answer says the table and the models agree. It
-/// says nothing about a route, which does not exist.
+/// says nothing about what a route answers.
 pub fn model_errors() -> Vec<String> {
     let mut errors = Vec::new();
     for page in PAGES {
@@ -335,8 +467,8 @@ pub fn generated(page: &ReadOnlyPageModel) -> Result<Value, ForgeError> {
     Err(Unsupported::new(
         "forge_generated_pages_unbuilt",
         Component::Platform,
-        "platform-forge-project-reader-role and platform-forge-pages",
+        "platform-forge-pages",
     )
-    .because("the spec is well formed, and the browser catalog holds none of its entities")
+    .because("the spec is well formed, and no generated surface is published for it")
     .into())
 }

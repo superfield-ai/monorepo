@@ -103,6 +103,8 @@ pub struct Api {
     /// The bootstrap token `auth_layer` admits to `POST /v1/tokens`. `mint_token` checks it again, so a request
     /// that reaches the handler past the layer still mints nothing without it.
     pub bootstrap: String,
+    /// Whether `PLATFORM_FORGE_CONFIG` turned the forge on. Off, no forge route exists (`forge_routes.rs`).
+    pub forge: bool,
 }
 
 /// Write the denied audit row for a request the edge refused. It does nothing without an audit log. The write
@@ -163,6 +165,7 @@ pub fn auth_layer(
     bootstrap: &str,
     authenticator: Arc<Authenticator>,
     audit: Option<Arc<AuditLog>>,
+    forge: bool,
 ) -> Middleware {
     let bootstrap = bootstrap.to_string();
     let tokens = bearer_auth(authenticator, None);
@@ -171,6 +174,8 @@ pub fn auth_layer(
     // never reaches `mint_token` through the ordinary-token arm below (melt/docs/design/http.md, "One path reading").
     Arc::new(move |req: Request, next: Next| match req.path() {
         path if is_open(path) => next.run(req),
+        // A forge read or page checks its own caller, because a browser holds a cookie and no bearer.
+        _ if forge && crate::forge_routes::checks_its_caller(&req) => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
                 next.run(req)
@@ -395,13 +400,14 @@ pub fn server(
     open_limiter: melt_auth::ratelimit::RateLimiter,
 ) -> Result<melt_http::Server, melt_http::InvalidOrigin> {
     let origin = melt_http::origin_check(&api.origin)?;
+    let forge = api.forge;
     Ok(melt_http::Server::new(router(api))
         .layer(origin)
         .layer(melt_http::rate_limit_paths(
             Arc::new(open_limiter),
             RATE_LIMITED_OPEN_ROUTES,
         ))
-        .layer(auth_layer(bootstrap, authenticator, audit)))
+        .layer(auth_layer(bootstrap, authenticator, audit, forge)))
 }
 
 pub fn router(api: Arc<Api>) -> Router {
@@ -729,7 +735,9 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/git/*path", move |req| git(c.clone(), req))
         .get("/:address", move |req| pairing_page(f.clone(), req));
     let router = crate::live_traffic::routes(router, &lt);
-    crate::deploy_operator::routes(router, &lt)
+    let router = crate::deploy_operator::routes(router, &lt);
+    // Nothing is added while the forge is off.
+    crate::forge_routes::routes(router, &lt)
 }
 
 fn bytes_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response {
@@ -2298,6 +2306,72 @@ fn refused_page(status: StatusCode) -> Response {
         "Checking that this is the browser you paired with."
     };
     let auto = status == StatusCode::UNAUTHORIZED;
+    proof_page(
+        status,
+        &ProofPage {
+            title: "Superfield billing",
+            line,
+            button: "\n<button id=\"prove\" type=\"button\">Prove this browser</button>",
+            refused: "This browser cannot open this billing page. Open it in the browser you paired with.",
+            no_role: "This browser does not hold the billing role. Open this page in the browser you paired with.",
+            listen: "\n  document.getElementById(\"prove\").addEventListener(\"click\", function () { prove().catch(function (e) { document.getElementById(\"status\").textContent = e.message; }); });",
+            auto,
+        },
+    )
+}
+
+// Plan: platform-forge-project-reader-role (forge plan §4.8; owner decision 6)
+// Intent: a person who opens a forge page proves which paired browser this is, and does nothing else.
+// Approach: the billing page's proof, with no button: the script proves the installation key by itself and reloads.
+// Status: implemented, compile only, untested. It is served in place of a forge page and is not one. The session it
+//         makes is the one the billing page uses. The project reader role is checked on each request.
+/// The answer to a forge page opened with no live browser session (401) or by a browser no agent is paired with (403).
+pub(crate) fn forge_proof_page(status: StatusCode) -> Response {
+    let auto = status == StatusCode::UNAUTHORIZED;
+    let refused = "This browser is not paired. Open this page in the browser you paired with.";
+    proof_page(
+        status,
+        &ProofPage {
+            title: "Superfield",
+            line: if auto {
+                "Checking that this is the browser you paired with."
+            } else {
+                refused
+            },
+            button: "",
+            refused,
+            no_role: refused,
+            listen: "",
+            auto,
+        },
+    )
+}
+
+/// The words and the controls of one proof page. Every field is text of this file and is not escaped.
+struct ProofPage {
+    title: &'static str,
+    line: &'static str,
+    button: &'static str,
+    /// Shown when the browser gets no challenge.
+    refused: &'static str,
+    /// Shown when its proof makes no session.
+    no_role: &'static str,
+    listen: &'static str,
+    /// Prove at once, without a click.
+    auto: bool,
+}
+
+/// A page whose script proves this browser's installation key and reloads once it holds a session.
+fn proof_page(status: StatusCode, page: &ProofPage) -> Response {
+    let ProofPage {
+        title,
+        line,
+        button,
+        refused,
+        no_role,
+        listen,
+        auto,
+    } = page;
     html(
         status,
         format!(
@@ -2307,12 +2381,11 @@ fn refused_page(status: StatusCode) -> Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Superfield billing</title>
+<title>{title}</title>
 <style>body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }}</style>
 </head>
 <body>
-<p id="status">{line}</p>
-<button id="prove" type="button">Prove this browser</button>
+<p id="status">{line}</p>{button}
 <script>
 (function () {{
   var N = BigInt("0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
@@ -2357,13 +2430,12 @@ fn refused_page(status: StatusCode) -> Response {
     if (!pair) {{ status.textContent = "This browser has no Superfield key. Open this page in the browser you paired with."; return; }}
     var publicKey = b64url(await crypto.subtle.exportKey("raw", pair.publicKey));
     var c = await post("/v1/browser-sessions/challenges", {{ public_key: publicKey }});
-    if (!c.ok) {{ status.textContent = "This browser cannot open this billing page. Open it in the browser you paired with."; return; }}
+    if (!c.ok) {{ status.textContent = "{refused}"; return; }}
     c = await c.json();
     var sig = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, pair.privateKey, unb64url(c.message));
     var s = await post("/v1/browser-sessions", {{ challenge_id: c.challenge_id, public_key: publicKey, signature: b64url(lowS(sig)) }});
-    if (s.ok) {{ location.reload(); }} else {{ status.textContent = "This browser does not hold the billing role. Open this page in the browser you paired with."; }}
-  }}
-  document.getElementById("prove").addEventListener("click", function () {{ prove().catch(function (e) {{ document.getElementById("status").textContent = e.message; }}); }});
+    if (s.ok) {{ location.reload(); }} else {{ status.textContent = "{no_role}"; }}
+  }}{listen}
   if ({auto}) {{ prove().catch(function (e) {{ document.getElementById("status").textContent = e.message; }}); }}
 }})();
 </script>

@@ -134,7 +134,10 @@ impl JobCache {
         if job.id != self.job_id {
             return Err(vec![ForgeError::failed(
                 "forge_cache_of_another_job",
-                format!("the cache is registered for {}, not {}", self.job_id, job.id),
+                format!(
+                    "the cache is registered for {}, not {}",
+                    self.job_id, job.id
+                ),
             )]);
         }
         ForgeJobs::new(jobs)
@@ -173,7 +176,7 @@ pub fn start(jobs: &NativeJobs, planned: &PlannedForgeJob) -> Result<JobStart, F
 // Approach: the figures are the output of `forge-rustc-cache stats`, run as a program. Freeing is by reference:
 //           Platform supplies the live commits, and the wrapper's store decides. A unit such as `gb-month` would
 //           join `billing.rs`.
-// Status: `StoreStats::parse` and `live_commits` are implemented in the isolated library, untested, not wired.
+// Status: `StoreStats::parse` and `live_commits` are implemented in the library, untested, not wired.
 //         `BuildStore` and `require_storage_price` refuse: no store exists on a host, and billing has no storage
 //         price. The wrapper records no ticket, so bytes per ticket have no source.
 /// What the API reports about a tenant's store. A display copy.

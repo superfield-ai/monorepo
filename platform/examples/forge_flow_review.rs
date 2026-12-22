@@ -31,7 +31,7 @@ const DISCONNECTED: &[Disconnected] = &[
     Disconnected {
         owner: "ctl",
         seam: "forge_core::hosted_plan, forge_ci::hosted_plan_adapter",
-        reason: "Platform links no ctl crate. forge::plan_client speaks their HTTP contract, and nothing starts forgectl-hosted-plan, which answers it",
+        reason: "Platform links no ctl crate. forge::plan_client speaks their HTTP contract, and this walk names no forgectl-hosted-plan program to answer it",
     },
     Disconnected {
         owner: "ctl",
@@ -120,16 +120,16 @@ fn main() {
         println!("\n[{id}]\n{text}");
     }
 
-    let proposed = api::OPERATIONS
+    let refused = api::OPERATIONS
         .iter()
-        .filter(|op| op.standing == Standing::Proposed)
+        .filter(|op| op.standing == Standing::Refused)
         .count();
     let browser_commands = api::OPERATIONS
         .iter()
         .filter(|op| op.effect == Effect::Command && api::offered_to_browser(op))
         .count();
     println!(
-        "{} operations, {proposed} proposed, {browser_commands} commands offered to a browser",
+        "{} operations, {refused} refused, {browser_commands} commands offered to a browser",
         api::OPERATIONS.len()
     );
     for error in pages::model_errors() {

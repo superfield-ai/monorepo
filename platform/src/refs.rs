@@ -9,16 +9,24 @@
 //! A repository's protected refs are its default branch, read from its `HEAD`, and the refs its owner named
 //! through the API. The worker reads the named refs from the registry and passes them to the hook in
 //! `PLATFORM_PROTECTED_REFS`. The hook itself needs no database.
+//!
+//! A repository the forge is on for gets one more rule: a push never moves its default branch, because only the merge
+//! queue does (`forge::code::trunk_rule`). The worker decides whether the forge is on and says so in
+//! `PLATFORM_FORGE_TRUNK_RULE`. With the variable absent, the rules are the two above and nothing else.
 
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use superfield_platform::forge::code::{trunk_rule, RefMover};
+
 /// The hook runs the program this names.
 pub const HOOK_EXE_ENV: &str = "PLATFORM_HOOK_EXE";
 /// The named protected refs, one per line.
 pub const PROTECTED_ENV: &str = "PLATFORM_PROTECTED_REFS";
+/// Set to `1` when the forge is on for the repository, and absent otherwise.
+pub const FORGE_TRUNK_ENV: &str = "PLATFORM_FORGE_TRUNK_RULE";
 /// A repository's owner may name at most this many protected refs.
 pub const MAX_NAMED: usize = 100;
 /// The longest ref name the API accepts.
@@ -62,15 +70,24 @@ pub fn hook_installed(root: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The environment `git-http-backend` needs so that `receive-pack` runs the hook with these named refs.
-pub fn hook_env(root: &Path, named: &[String]) -> std::io::Result<Vec<(&'static str, OsString)>> {
-    Ok(vec![
+/// The environment `git-http-backend` needs so that `receive-pack` runs the hook with these named refs. `forge` is
+/// whether the forge is on for the repository.
+pub fn hook_env(
+    root: &Path,
+    named: &[String],
+    forge: bool,
+) -> std::io::Result<Vec<(&'static str, OsString)>> {
+    let mut env = vec![
         ("GIT_CONFIG_COUNT", "1".into()),
         ("GIT_CONFIG_KEY_0", "core.hooksPath".into()),
         ("GIT_CONFIG_VALUE_0", hooks_dir(root).into()),
         (HOOK_EXE_ENV, std::env::current_exe()?.into()),
         (PROTECTED_ENV, named.join("\n").into()),
-    ])
+    ];
+    if forge {
+        env.push((FORGE_TRUNK_ENV, "1".into()));
+    }
+    Ok(env)
 }
 
 /// Whether the API accepts `name` as a ref to protect: a full name under `refs/` that Git itself accepts.
@@ -134,12 +151,6 @@ fn is_zero(oid: &str) -> bool {
     oid.bytes().all(|b| b == b'0')
 }
 
-// Plan: platform-forge-trunk-rule (docs/prototypes/forge-prototype-plan.md §4.1 "Trunk rule" and "Gap")
-// Intent: only a queue landing moves trunk, so a push to the default branch is refused even as a fast-forward.
-// Approach: the check below would ask `forge::code::trunk_rule` (`src/forge/code.rs`, isolated library) for the
-//           default branch, and gain a refusal for it beside `Delete` and `Force`.
-// Status: not wired. The rule is written in the isolated library, and this hook is unchanged: a fast-forward push
-//         to a protected ref still lands ("Protected refs", rule 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     Delete(String),
@@ -176,6 +187,47 @@ pub fn refusals(
             }
         })
         .collect()
+}
+
+// Plan: platform-forge-trunk-rule (docs/prototypes/forge-prototype-plan.md §4.1 "Trunk rule" and "Gap")
+// Intent: only a queue landing moves trunk, so a push to the default branch is refused even as a fast-forward. The
+//         push that creates a trunk the repository does not have yet still lands.
+// Approach: `run_hook` asks `forge::code::trunk_rule` (library) for each update, beside `refusals`. It also refuses
+//           Sharp's own refs. `prepare_plain_push` tells Git to hide them, and a repository made before the forge was
+//           on may lack that setting.
+// Status: implemented, compile only, untested. It adds nothing unless the worker set `FORGE_TRUNK_ENV`.
+/// Every reason the forge refuses these updates. `exists` answers whether the repository holds a ref now.
+fn forge_refusals(updates: &[Update], trunk: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for u in updates {
+        // Git checks `old` again when it applies the update, so a trunk that appears meanwhile is not moved.
+        let creates = is_zero(&u.old) && !is_zero(&u.new) && !exists(&u.name);
+        if let Err(code) = trunk_rule(trunk, &u.name, RefMover::Push { creates }) {
+            out.push(format!(
+                "refusing to move trunk {}: {code}. Push a branch, open a ticket for it and enter the queue",
+                u.name
+            ));
+        }
+        if sharp::forge::is_sharp_ref(&u.name) {
+            out.push(format!(
+                "refusing to write {}: only the merge engine writes its own refs",
+                u.name
+            ));
+        }
+    }
+    out
+}
+
+/// Whether the repository in the working directory holds the ref `name`. A doubt answers true, which refuses.
+fn ref_exists(name: &str) -> bool {
+    let status = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", "--", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // 1 is the answer "no such ref". Any other failure is no answer.
+    !status.is_ok_and(|s| s.code() == Some(1))
 }
 
 /// The repository's own `hooks/pre-receive`, if it has one. `core.hooksPath` hides it from Git, so this hook
@@ -215,6 +267,19 @@ pub fn run_hook() -> i32 {
         eprintln!("refusing the push: the default branch could not be read");
         return 1;
     };
+    let forge = match std::env::var_os(FORGE_TRUNK_ENV) {
+        None => false,
+        Some(v) if v == "1" => true,
+        Some(_) => {
+            eprintln!("refusing the push: {FORGE_TRUNK_ENV} is not a value this hook knows");
+            return 1;
+        }
+    };
+    let by_forge = if forge {
+        forge_refusals(&updates, &default, ref_exists)
+    } else {
+        Vec::new()
+    };
     let mut protected = vec![default];
     protected.extend(
         std::env::var(PROTECTED_ENV)
@@ -235,7 +300,10 @@ pub fn run_hook() -> i32 {
     for r in &refused {
         eprintln!("{r}");
     }
-    if refused.is_empty() {
+    for r in &by_forge {
+        eprintln!("{r}");
+    }
+    if refused.is_empty() && by_forge.is_empty() {
         repo_hook(&input)
     } else {
         eprintln!("the push changed no ref");

@@ -86,6 +86,19 @@ This is Platform policy, decided for the `platform-protected-refs` feature. The 
 
 Git itself refuses to delete the branch that `HEAD` names. Platform does not rely on that default.
 
+### The forge, off by default
+
+Prototype, 22 December 2026. The code compiles and is untested. The plan is `docs/prototypes/forge-prototype-plan.md`.
+
+`PLATFORM_FORGE_CONFIG` names a JSON file that turns the forge on. Without it no forge route exists, the catalog is unchanged, and every forge path answers as an unknown one. The API and the worker both check the whole file at start. A bad file stops them. A change needs a restart. `platform/src/forge/config.rs` documents the fields.
+
+- **One copy.** The forge's rules are the library crate, `superfield_platform::forge`. The executable links it and never declares it as a module. A proof type with a private constructor in the library is one the executable cannot make.
+- **The split.** The edge authenticates the caller, checks its scope and asks the worker (`src/forge_routes.rs`). The worker resolves the tenant and reads the repositories, the database and the plan service (`src/forge_worker.rs`). The edge reads no repository.
+- **The routes.** `src/forge/api.rs` is the one table. The routes and the catalog rows both come from it. A command takes an agent's session and an `Idempotency-Key`. An operation that is not built answers 501 with the feature it waits on.
+- **The plan service.** ctl owns tickets, the queue and questions. The file gives each project the loopback address of its own `forgectl-hosted-plan`. Platform does not start that program, because it needs a checkout with a plan store. Its checkout must hold the branches pushed to the Superfield remote.
+- **Project readers.** The file lists, for each project, the pairing addresses of the browsers that may read it. The worker checks on every request that the browser is still paired and that the project is its tenant's. The `billing` role alone reads no project. The file holds the grants because the forge may not change the schema while it is off.
+- **The pages.** `/projects/<project id>/<code, ci, tickets or queue>` is text with links. It holds no form, no script and no action.
+
 ### Edge listener and TLS
 
 This is Platform policy, decided for the `platform-git-tls-edge` feature. One listener serves the API edge and Git ingress together. Platform writes no TLS. melt-http serves it through rustls.

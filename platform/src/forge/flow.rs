@@ -1,20 +1,20 @@
 //! The one flow (forge plan §4.9), wired through every seam of this module.
 //!
 //! Throwaway synthesis. [`walk`] asks each seam in the order the plan gives and records what it answered. It is
-//! not a request handler, and nothing in the Platform executable calls it. Each record is one of four things: real
+//! not a request handler, and nothing in the Platform executable calls it. The executable uses only [`UNBUILT`], for the
+//! refusal of each seam that has no implementation. Each record is one of four things: real
 //! work a seam did, a named refusal, a value a reviewer assumed in place of a refused answer, or a step that could
 //! not be reached. Work done on an assumed value is marked, because it proves nothing about the real one.
 //!
-//! A walk can never end in a landing: step 8 needs a [`super::ci::ProtectedGreen`], which has no value.
+//! A walk with [`Unbuilt`] seams can never end in a landing: step 8 needs a [`super::ci::ProtectedGreen`], and only a
+//! verified protected receipt makes one.
 
 use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
 use super::build_cache::{self, BuildStore, StoreStats};
-use super::ci::{
-    self, CiRuns, ManifestDigest, ProtectedGreen, RunCaller, RunRef, RunRequest, RunRow,
-};
+use super::ci::{self, CiRuns, ProtectedGreen, RunCaller, RunRef, RunRequest, RunRow};
 use super::ci_memory::{self, ChangeRange, Check, CheckPlan};
 use super::code::{self, CodeReader, GitCodeReader, RefMover, Trunk};
 use super::members::{self, BrowserRole, Command, Member};
@@ -23,8 +23,14 @@ use super::queue::{
     self, Candidate, Composed, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy,
     QueuedCandidate,
 };
-use super::tickets::{self, Criterion, OpenTicket, PlanStore, Template, Ticket, TicketState, WriteSet};
-use super::workflows::{self, RegisteredWorkflow, WorkflowDigest, WorkflowRegistry};
+use super::tickets::{
+    self, Criterion, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, TicketDetail,
+    TicketState, WriteSet,
+};
+use super::workflows::{
+    self, HeldWorkflow, RegisteredWorkflow, ResolvedWorkflow, WorkflowDigest, WorkflowList,
+    WorkflowRegistry,
+};
 use super::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use melt_runtime::forge_jobs::ForgeJobRole;
 
@@ -46,26 +52,27 @@ impl WorkflowRegistry for Unbuilt {
         &self,
         _: &Command,
         _: &RegisteredWorkflow,
-    ) -> Result<RegisteredWorkflow, ForgeError> {
+        _: &str,
+    ) -> Result<HeldWorkflow, ForgeError> {
         Err(workflows::unbuilt())
     }
-    fn list(&self, _: &ProjectRef) -> Result<Vec<RegisteredWorkflow>, ForgeError> {
+    fn list(&self, _: &ProjectRef) -> Result<WorkflowList, ForgeError> {
         Err(workflows::unbuilt())
     }
-    fn read(&self, _: &ProjectRef, _: &WorkflowDigest) -> Result<RegisteredWorkflow, ForgeError> {
+    fn read(&self, _: &ProjectRef, _: &WorkflowDigest) -> Result<HeldWorkflow, ForgeError> {
+        Err(workflows::unbuilt())
+    }
+    fn resolve(
+        &self,
+        _: &ProjectRef,
+        _: &WorkflowDigest,
+        _: &str,
+    ) -> Result<ResolvedWorkflow, ForgeError> {
         Err(workflows::unbuilt())
     }
 }
 
 impl CiRuns for Unbuilt {
-    fn manifest_digest(
-        &self,
-        _: &RepoRef,
-        _: &str,
-        _: &WorkflowDigest,
-    ) -> Result<ManifestDigest, ForgeError> {
-        Err(ci::no_manifest())
-    }
     fn file(&self, request: &RunRequest) -> Result<RunRef, ForgeError> {
         if let RunCaller::Queue(filing) = &request.caller {
             members::require_queue_run_billing(filing)?;
@@ -88,12 +95,12 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
+        _: TicketAt<'_>,
         _: &BTreeMap<String, String>,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
-    fn close(&self, _: &Command, _: &ProjectRef, _: &Ticket) -> Result<(), ForgeError> {
+    fn close(&self, _: &Command, _: &ProjectRef, _: TicketAt<'_>) -> Result<(), ForgeError> {
         Err(tickets::unbuilt())
     }
     fn read(&self, _: &ProjectRef, _: &str) -> Result<Ticket, ForgeError> {
@@ -102,12 +109,15 @@ impl PlanStore for Unbuilt {
     fn criteria(&self, _: &ProjectRef, _: &str) -> Result<Vec<Criterion>, ForgeError> {
         Err(tickets::unbuilt())
     }
+    fn detail(&self, _: &ProjectRef, _: &str) -> Result<TicketDetail, ForgeError> {
+        Err(tickets::unbuilt())
+    }
     fn complete_criterion(
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
-        _: &Criterion,
+        _: TicketAt<'_>,
+        _: CriterionAt<'_>,
         _: &str,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
@@ -116,8 +126,8 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
-        _: &Criterion,
+        _: TicketAt<'_>,
+        _: CriterionAt<'_>,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
@@ -125,8 +135,8 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
-        _: &Criterion,
+        _: TicketAt<'_>,
+        _: CriterionAt<'_>,
         _: &str,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
@@ -135,7 +145,7 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
+        _: TicketAt<'_>,
         _: &str,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
@@ -158,7 +168,14 @@ impl MergeQueue for Unbuilt {
     fn park(&self, _: &ProjectRef, _: &Question) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
-    fn answer(&self, _: &Command, _: &ProjectRef, _: &Question, _: &str) -> Result<(), ForgeError> {
+    fn answer(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
     fn question(&self, _: &ProjectRef, _: &str) -> Result<Option<Question>, ForgeError> {
@@ -176,9 +193,9 @@ impl MergeQueue for Unbuilt {
         _: &ProjectRef,
         _: &str,
         _: &str,
-        green: ProtectedGreen,
+        _: &ProtectedGreen,
     ) -> Result<Landed, ForgeError> {
-        match green {}
+        Err(queue::unbuilt())
     }
     fn policy(&self, _: &ProjectRef) -> Result<QueuePolicy, ForgeError> {
         Err(queue::unbuilt())
@@ -427,8 +444,14 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
 
     // 1. An agent pushes a branch with plain Git. The push itself is Git ingress, which exists. Here the forge
     //    only reads what was pushed.
-    let branches = seams.code.branches(&input.repo, code::MAX_ROWS);
-    let commits = seams.code.commits(&input.repo, &input.branch, 20);
+    let branches = seams
+        .code
+        .branches(&input.repo, None, code::MAX_ROWS)
+        .map(|listing| listing.rows);
+    let commits = seams
+        .code
+        .commits(&input.repo, &input.branch, None, 20)
+        .map(|listing| listing.rows);
     t.ask(
         Step::Push,
         "code::CodeReader::branches",
@@ -476,9 +499,10 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
         (trunk, what)
     });
     let pushed_ref = format!("refs/heads/{}", input.branch);
-    let rule = match code::trunk_rule(&trunk.value.ref_name, &pushed_ref, &RefMover::Push) {
+    let push = RefMover::Push { creates: false };
+    let rule = match code::trunk_rule(&trunk.value.ref_name, &pushed_ref, push) {
         Ok(()) => format!("a push to {pushed_ref} is outside the rule"),
-        Err(why) => format!("the rule would refuse a push to {pushed_ref}: {why}. No hook asks it"),
+        Err(why) => format!("the hook refuses a push to {pushed_ref}: {why}"),
     };
     t.work(Step::Push, "code::trunk_rule", trunk.assumed, rule);
 
@@ -591,22 +615,27 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
 
     // 4. The agent files a CI run for its commit, on a registered workflow.
     let registered = seams.workflows.read(&input.project, &input.workflow.digest);
-    rows.workflows = Some(seams.workflows.list(&input.project));
+    rows.workflows = Some(
+        seams
+            .workflows
+            .list(&input.project)
+            .map(|list| list.workflows.into_iter().map(|w| w.workflow).collect()),
+    );
     t.ask(
         Step::FileRun,
         "workflows::WorkflowRegistry::read",
         false,
         registered,
-        |w| format!("{} is {}", w.name, w.digest.as_str()),
+        |w| format!("{} is {}", w.workflow.name, w.workflow.digest.as_str()),
     );
     t.ask(
         Step::FileRun,
-        "ci::CiRuns::manifest_digest",
+        "workflows::WorkflowRegistry::resolve",
         head.assumed,
         seams
-            .runs
-            .manifest_digest(&input.repo, &head.value, &input.workflow.digest),
-        |d| format!("the run would pin {}", d.as_str()),
+            .workflows
+            .resolve(&input.project, &input.workflow.digest, &head.value),
+        |r| format!("the run would pin {}", r.manifest.as_str()),
     );
     let run_of = |commit_oid: &str, caller: RunCaller| {
         seams.runs.file(&RunRequest {
@@ -845,7 +874,7 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                         seams.runs.protected_green(&run, &oid),
                         |_| "a protected receipt is stored".to_string(),
                     );
-                    if let Some(green) = green.filter(|_| by_ctl) {
+                    if let Some(green) = green.as_ref().filter(|_| by_ctl) {
                         let admitted = command("land").and_then(|by| {
                             let id = &ticket.value.id;
                             seams.queue.admit(&by, &input.project, id, &oid, green)
@@ -862,7 +891,7 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                             Step::Land,
                             "queue::MergeEngine::land",
                             line.assumed,
-                            seams.engine.land(&input.repo, &candidate, green),
+                            seams.engine.land(&input.repo, &candidate, &green),
                             |landed| format!("trunk moved to {}", landed.trunk_oid),
                         );
                     }
@@ -967,13 +996,14 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
     //    The pages show answers only. An assumed value or a forecast never reaches a page.
     let human = Member::Browser {
         tenant,
-        role: BrowserRole::ProjectReader,
+        // Only the forge configuration grants the reader role (`config.rs`), and this walk has none.
+        role: BrowserRole::Billing,
     };
     t.ask(
         Step::Pages,
         "members::require_project_reader",
         false,
-        members::require_project_reader(&human),
+        members::require_project_reader(&human, &input.project),
         |()| "the browser may read this project".to_string(),
     );
     t.work(
