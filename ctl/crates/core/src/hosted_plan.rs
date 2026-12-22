@@ -27,8 +27,6 @@ pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
 pub enum HostedPlanUnsupported {
     /// Batch and queue records live in a node-local sidecar a second writer never sees (`db_batch.rs`).
     RecordsAreNodeLocal,
-    /// `lanes::split_failed_batch` is written and has no caller.
-    SplitNotWired,
     /// The queue policy asks for batching, and the serial queue comes first.
     BatchingAfterSerial,
 }
@@ -37,7 +35,6 @@ impl HostedPlanUnsupported {
     pub fn code(&self) -> &'static str {
         match self {
             HostedPlanUnsupported::RecordsAreNodeLocal => "hosted-plan-records-node-local",
-            HostedPlanUnsupported::SplitNotWired => "hosted-plan-split-not-wired",
             HostedPlanUnsupported::BatchingAfterSerial => "hosted-plan-batching-after-serial",
         }
     }
@@ -48,9 +45,6 @@ impl fmt::Display for HostedPlanUnsupported {
         let why = match self {
             HostedPlanUnsupported::RecordsAreNodeLocal => {
                 "batch and queue records are node-local, so a second writer never sees them"
-            }
-            HostedPlanUnsupported::SplitNotWired => {
-                "the split of a failed batch is written and not wired, so a person composes the smaller batch"
             }
             HostedPlanUnsupported::BatchingAfterSerial => {
                 "the queue is serial first, and batching arrives after it"
@@ -755,13 +749,4 @@ pub fn candidate_of(db: &Database, name: &str) -> Option<HostedCandidate> {
         verdict: batch.verdict_label().to_string(),
         landed: batch.state == crate::batches::BatchState::Landed,
     })
-}
-
-// Plan: ctl-failed-batch-split-wired (forge plan §4.5 "Gap: splitting")
-// Intent: a failed batch splits by itself, and each split is checked again.
-// Approach: the queue calls `lanes::split_failed_batch` with the project's split budget.
-// Status: refuses. The split is written in `lanes.rs` and has no caller.
-/// Whether a failed batch is split by the queue itself. Always refused.
-pub fn require_wired_split() -> Result<(), HostedPlanUnsupported> {
-    Err(HostedPlanUnsupported::SplitNotWired)
 }

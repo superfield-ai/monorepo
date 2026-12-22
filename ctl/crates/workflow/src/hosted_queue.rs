@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use forge_core::batches::FLOWD_SOURCE;
 use forge_core::batches::{batch_branch, BatchEvidence, BatchMember, BatchRecord, BatchState};
 use forge_core::hosted_plan::{HostedPlanError, HostedState};
+use forge_core::lanes::{split_failed_batch, Fault, SplitOutcome, Verdict};
 use forge_core::{hosted_plan, Database, ParkedTicket, QueueEntry, TermAnswer};
 
+use crate::batch::BatchRunError;
 use crate::ledger_adopt::{ledger_project, line_is_partial};
 
 type Outcome<T> = Result<T, HostedPlanError>;
@@ -561,24 +563,7 @@ pub fn compose(
             done.name = Some(name);
             return Ok(done);
         }
-        let request = CandidateRequest {
-            repo: dir.to_path_buf(),
-            trunk_ref: format!("refs/heads/{trunk}"),
-            trunk_oid: trunk_oid.clone(),
-            members: taken
-                .iter()
-                .map(|e| CandidateMember {
-                    ticket: e.feature_id.clone(),
-                    branch_ref: format!("refs/heads/{}", e.branch),
-                    head_oid: e.branch_sha.clone(),
-                })
-                .collect(),
-            answers: db
-                .answers
-                .values()
-                .map(|a| (a.term.clone(), a.resolution_blob.clone()))
-                .collect(),
-        };
+        let request = request_for(db, dir, &trunk, &trunk_oid, &taken);
         let report = composer
             .compose(&request)
             .and_then(|report| check_report(&request, &report).map(|()| report))
@@ -615,6 +600,34 @@ pub fn compose(
         db.put_batch(record);
         done.name = Some(name);
         return Ok(done);
+    }
+}
+
+/// The request that merges `taken` onto `trunk_oid`, with every answer the plan keeps.
+fn request_for(
+    db: &Database,
+    dir: &Path,
+    trunk: &str,
+    trunk_oid: &str,
+    taken: &[QueueEntry],
+) -> CandidateRequest {
+    CandidateRequest {
+        repo: dir.to_path_buf(),
+        trunk_ref: format!("refs/heads/{trunk}"),
+        trunk_oid: trunk_oid.to_string(),
+        members: taken
+            .iter()
+            .map(|e| CandidateMember {
+                ticket: e.feature_id.clone(),
+                branch_ref: format!("refs/heads/{}", e.branch),
+                head_oid: e.branch_sha.clone(),
+            })
+            .collect(),
+        answers: db
+            .answers
+            .values()
+            .map(|a| (a.term.clone(), a.resolution_blob.clone()))
+            .collect(),
     }
 }
 
@@ -766,4 +779,129 @@ pub fn still_in_line(db: &Database, record: &BatchRecord) -> bool {
             true
         })
     })
+}
+
+// --- The split ---
+
+/// Split the failed candidate of `ticket` within `budget` fresh flowd runs (`ctl-failed-batch-split-wired`).
+///
+/// [`split_failed_batch`] chooses each subset. Each one is composed on the same trunk and run through
+/// [`crate::batch::run_ci_batch`], so flowd's ledger holds its verdict. A subset that is a prefix of the candidate is
+/// the candidate of its last ticket and is stored as that, so what passed can be admitted with no other run. A ticket
+/// the split finds at fault leaves the line. One it could not judge stays. Nothing lands here.
+///
+/// The caller saves `db` once. The runs are long, so another writer may be first to a record, and that save is
+/// refused by name.
+pub fn split_failed(
+    db: &mut Database,
+    composer: &dyn CandidateComposer,
+    ticket: &str,
+    budget: u32,
+    options: crate::CiOptions,
+    dir: &Path,
+    now: u64,
+) -> Outcome<SplitOutcome> {
+    hosted_plan::require_shared_records(db)?;
+    let name = candidate_name(ticket);
+    let Some(failed) = db
+        .batch(&name)
+        .filter(|b| b.state == BatchState::Composed)
+        .cloned()
+    else {
+        return refused("no_candidate", format!("{ticket} has no candidate"));
+    };
+    let red = failed.evidence.as_ref().is_some_and(|e| {
+        e.verdict == "fail" && e.source == FLOWD_SOURCE && e.sha == failed.tip_commit
+    });
+    if !red {
+        return refused(
+            "candidate_not_red",
+            format!("flowd recorded no failed run of {name}; there is nothing to split"),
+        );
+    }
+    if !still_in_line(db, &failed) {
+        return refused(
+            "line_changed",
+            format!("a ticket of this candidate left the line or moved; compose {ticket} again"),
+        );
+    }
+    if let Some(why) = crate::batch::batch_run_refusal(db, &name) {
+        return refused("candidate_not_ready", why);
+    }
+    let ids = failed.member_ids();
+    let outcome = split_failed_batch(&ids, budget, |subset| {
+        match run_subset(db, composer, &failed, subset, options, dir, now) {
+            Ok(verdict) => verdict,
+            Err(why) => {
+                eprintln!("queue-split: {} is not judged: {why}", subset.join(", "));
+                Verdict::Unresolved
+            }
+        }
+    });
+    for fault in &outcome.faults {
+        if let Fault::Interaction { member, .. } | Fault::Individual { member } = fault {
+            db.queue_remove(member);
+            drop_candidate(db, member, dir);
+        }
+    }
+    Ok(outcome)
+}
+
+/// Compose `subset` of the failed candidate on its trunk and run it. Only a verdict flowd gave this very commit
+/// counts. Everything else is unresolved.
+fn run_subset(
+    db: &mut Database,
+    composer: &dyn CandidateComposer,
+    failed: &BatchRecord,
+    subset: &[String],
+    options: crate::CiOptions,
+    dir: &Path,
+    now: u64,
+) -> Result<Verdict, String> {
+    let ids = failed.member_ids();
+    let last = subset.last().ok_or("the subset is empty")?;
+    let prefix = ids.starts_with(subset);
+    let name = if prefix {
+        candidate_name(last)
+    } else {
+        format!("queue-split-{last}")
+    };
+    if db.features.contains_key(&name) {
+        return Err(format!("{name} is a ticket"));
+    }
+    let taken: Vec<QueueEntry> = db
+        .merge_queue
+        .iter()
+        .filter(|e| subset.contains(&e.feature_id))
+        .cloned()
+        .collect();
+    let trunk = db.effective_default_branch().to_string();
+    let request = request_for(db, dir, &trunk, &failed.expected_trunk, &taken);
+    let report = composer.compose(&request)?;
+    check_report(&request, &report)?;
+    if let Some((id, _)) = report
+        .members
+        .iter()
+        .find(|(_, outcome)| *outcome != MemberOutcome::Merged)
+    {
+        return Err(format!("{id} does not merge in this subset"));
+    }
+    let candidate = report.candidate_oid.ok_or("nothing merged")?;
+    let record =
+        record_of(db, &name, &request, &taken, &candidate, dir, now).map_err(|e| e.to_string())?;
+    db.put_batch(record);
+    let ran = crate::batch::run_ci_batch(db, &name, options);
+    let evidence = db.batch(&name).and_then(|b| b.evidence.clone());
+    if !prefix {
+        db.batches.remove(&name);
+        let _ = git(dir, &["branch", "-D", &batch_branch(&name)]);
+    }
+    match evidence.filter(|e| e.source == FLOWD_SOURCE && e.sha == candidate) {
+        Some(e) if e.verdict == "pass" => Ok(Verdict::Pass),
+        Some(e) if e.verdict == "fail" => Ok(Verdict::Fail),
+        _ => Err(match ran {
+            Ok(said) => format!("the run left no verdict: {said}"),
+            Err(BatchRunError::Refused(why) | BatchRunError::Failed(why)) => why,
+        }),
+    }
 }

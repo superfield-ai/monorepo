@@ -75,7 +75,7 @@ These refuse on every call:
 - **Sharp:** `compose_candidate`, `require_plain_push_merge`, `require_server_resolutions`, `select_from_commit`, `require_load_test`, and every verb but `symbol-selection` in the default build.
 - **FastEnv:** `require_ci_parity`, `require_reflink`, `step_reads`.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, `JobRunPort::run`.
-- **ctl:** `require_shared_records`, `require_wired_split`, `register_workflow`, `sign_reuse`, `free_by_reference`.
+- **ctl:** `require_shared_records`, `QueuePolicy::Batched`, `register_workflow`, `sign_reuse`, `free_by_reference`.
 - **Platform:** every `Unbuilt` method, `SharpEngine::compose`, `job_mounts`, `set_policy`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
 
 Known limits of the code that does work:
@@ -103,7 +103,7 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 | Blocker                                                                                                                      | Owner        |
 | ---------------------------------------------------------------------------------------------------------------------------- | ------------ |
 | The merge verbs sit behind a feature flag. No batch compose, no server-kept resolutions, no selection from a bare repository | Sharp        |
-| Batch and queue records are node-local. The failed-batch split has no caller                                                 | ctl          |
+| Nothing of the hosted plan and its queue is tested. Shared records are opt-in. The batched policy refuses                    | ctl          |
 | No call registers a workflow or resolves a manifest digest. No reuse receipt is signed or verified                           | ctl          |
 | `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                                    | ctl, owner   |
 | No CI parity proof, no proven reflink between two volumes, no step read record                                               | FastEnv      |

@@ -19,10 +19,10 @@ Each feature has one standing:
 | -------- | ----------- | ----- | ------- | ------------ | ----- |
 | Platform | 1           | 8     | 3       | 1            | 13    |
 | Sharp    | 1           | 3     | 4       | 0            | 8     |
-| ctl      | 3           | 4     | 1       | 2            | 10    |
+| ctl      | 4           | 4     | 0       | 2            | 10    |
 | FastEnv  | 0           | 1     | 2       | 0            | 3     |
 | Melt     | 0           | 1     | 2       | 0            | 3     |
-| All      | 5           | 17    | 12      | 3            | 37    |
+| All      | 6           | 17    | 11      | 3            | 37    |
 
 ### Platform
 
@@ -70,7 +70,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | `rustc-cache-warm-from-landed-candidate`     | Mixed        | `ctl/crates/rustc-cache/src/live_refs.rs`: `BuildSource`, `may_write_store`                                                                                                       | The write rule of today is computed. A landed candidate is refused. The wrapper does not ask                                                                                                           |
 | `rustc-cache-free-by-reference`              | Mixed        | `ctl/crates/rustc-cache/src/live_refs.rs`: `stored_keys`, `sort_by_reference`, `free_by_reference`                                                                                | Sorting entries by supplied uses is implemented. Freeing refuses. No build records its commit                                                                                                          |
 | `flowd-reuse-receipt`                        | Mixed        | `ctl/crates/flowd-protocol/src/forge_host.rs`: `ReuseReceiptPayload`, `obstacles`, `sign_reuse`, `SignedReuse`                                                                    | The payload and the obstacles to a reuse are implemented. Signing refuses. `SignedReuse` has no value                                                                                                  |
-| `ctl-failed-batch-split-wired`               | Refuses      | `ctl/crates/core/src/hosted_plan.rs`: `require_wired_split`. Breadcrumb in `ctl/crates/core/src/lanes.rs`                                                                         | The split exists there and has no caller                                                                                                                                                               |
+| `ctl-failed-batch-split-wired`               | Implemented  | `ctl/crates/workflow/src/hosted_queue.rs`: `split_failed`. `forgectl queue-split`                                                                                                 | Implemented, compile only, untested. A red candidate is split through fresh flowd runs within a budget. A person or a runner starts it. The hosted policy `Batched` still refuses                      |
 
 ### FastEnv
 

@@ -29,6 +29,10 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   enter, leave, park, answer, compose a candidate and admit it. The candidate
   is the batch `queue-<ticket>`, so `run-ci --batch` tests it. Only a pass in
   flowd's run ledger admits it. It needs a plan with shared records. Untested.
+- `forgectl queue-split <TICKET> --budget <N>` is a new command
+  (`ctl-failed-batch-split-wired`). It splits the failed candidate of a hosted
+  queue through fresh flowd runs. The ticket at fault leaves the queue, and
+  nothing lands. Untested.
 
 ## 0.25.0
 
