@@ -1880,6 +1880,16 @@ Choice:
 - What changes with step 1, in the same features: the `ccsd` row and comments of `scripts/product-deps.toml` (`melt-cli` links the CCSD crates, and no other Melt crate links `ccsd-core`), `design/deploy.md` ("The CCSD socket pattern", "Storing the passwords"), `architecture.md` (the `melt-cred` rows) and the `melt-cred` row of the buy-versus-build table.
 Alternatives: linking `ccsd-core` into Melt processes (not taken: it removes the process and user boundary CCSD's design rests on). Keeping two separately built products with a version table (not taken: the owner's words). Shipping the CCSD programs as files beside `melt` (not taken: the user would still place and manage them). Retiring Melt's key code in the same step (not taken: three built consumers depend on it).
 
+
+## 2026-12-22: a release build of `melt runbook attest` refuses `MELT_RUNBOOK_DEFEAT_INSECURE_AUTH` by name
+
+Status: built, from a security finding on the carbonext staging release runbook (feature `melt-runbook-attest-refuses-insecure-auth-bypass`). The variable skipped the operator proof in every build, production gates included. That contradicted `design/runbooks.md`, Attestation.
+Choice:
+- With the variable set to `1`, a release build exits 3 and names it, in every environment, even with a valid proof. Nothing is attested.
+- `MELT_ENV=prod` refuses it in every build.
+- A test build off prod keeps the bypass, for the defeat tests.
+Alternatives: a release build ignoring the variable (not taken: a stale export of a security setting would stay hidden). Removing the bypass from test builds (not taken: the defeat tests show what the proof guards against).
+
 ## 2026-12-21: Many reads keep one audit transaction for each entry
 
 Status: owner decision of 21 December 2026, after security and confidentiality concerns about batched audit entries. Built in feature `melt-data-registry-reads-many-entities-in-one-call`.
