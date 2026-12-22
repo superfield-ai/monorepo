@@ -105,7 +105,7 @@ pub struct ResolvedWorkflow {
 //         Signing (`forge_flowd::reuse_enforce`) needs `mode: enforce`, which loads only with the owner's approval
 //         record and that same clean sample in flowd's own shadow log. No such record exists, so `RequestReuse` is a
 //         named refusal. flowd cannot see flake audits unless the operator names a file that lists them, and an
-//         unseen audit means run. The hosted verifier knows no such schema and refuses it.
+//         unseen audit means run. Platform takes it only for a project configured for it, and never to land.
 /// The schema of a reuse receipt. It is not `flowd.execution-receipt.v2`, and no verifier of that schema reads it.
 pub const REUSE_RECEIPT_SCHEMA: &str = "flowd.reuse-receipt.v1";
 /// What the signature covers before the canonical payload: the schema and a NUL byte.

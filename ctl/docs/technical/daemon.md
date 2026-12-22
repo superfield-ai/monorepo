@@ -671,9 +671,26 @@ named refusal:
 No approval exists, so nothing can turn it on today. In that mode each request
 checks every precondition again, and one unknown means that the gate runs. A
 reuse covers the whole gate or nothing. The signed `flowd.reuse-receipt.v1`
-names the source run and the fingerprint, and Platform does not accept it yet.
+names the source run and the fingerprint. Platform takes it only for a project
+with `reuse_decided_in`, only when it holds the source run's own receipt, and
+never to land.
 Open flake audits are unknown to flowd unless `flake_audits` names a file that
 lists them, no older than one hour. Nothing writes that file today.
+
+**`attempt_readers`** lets a named session read a project's attempts without
+having begun them (`crates/flowd/src/attempt_readers.rs`). Absent, only the
+session that began an attempt reads it.
+
+```yaml
+attempt_readers:
+  - project_id: acme
+    sessions: [forge-plan]
+```
+
+It opens `GetExecution` and nothing else, and the session still needs the action
+`operation.read`. It is how `forgectl-hosted-plan` reads the attempt it admits
+on without the session that runs the attempts. Implemented, compile only,
+untested.
 
 ## 6. Run step: the exact sequence
 
@@ -1296,12 +1313,21 @@ relies on that account being closed: nobody logs in as it, and only root's
 units start processes as it. Whether a closed account meets the owner's rule is
 the owner's to say. It has not been asked.
 
-**Its receipts still say `developer`.** `install_profile` in the receipt has no
-value for this profile yet. Until it has one, and until Platform opts in to it
-key by key, no verifier accepts these receipts for a protected gate. flowd
-records its own verdict as an event of each attempt:
-`{"protection": "protected-closed-account", "held": ..., "because": ...}`. This
-flowd's own gate is a developer gate, and it signs no reuse receipt.
+**Its receipts name it.** `install_profile` says `protected-closed-account`
+when every check held up to the signature, and `developer` when one did not. It
+never says `protected`, because the two promise different things. No verifier
+takes it by default:
+
+- Platform takes it from the one key that `PLATFORM_CI_CLOSED_ACCOUNT_KEY`
+  names. Without that setting it is `receipt_profile_not_accepted`.
+- `forgectl-hosted-plan` takes it from the one key that
+  `--landing-closed-account-key` names.
+- This flowd's own gate takes a receipt of this profile or a stronger one, and
+  no developer receipt.
+
+flowd also records its verdict as an event of each attempt:
+`{"protection": "protected-closed-account", "held": ..., "because": ...}`. It
+signs no reuse receipt under this profile.
 
 **The declaration.** `closed_account: {trusted_units: [...]}`. It names each
 system unit that may run processes as the account, `flowd.service` among them.

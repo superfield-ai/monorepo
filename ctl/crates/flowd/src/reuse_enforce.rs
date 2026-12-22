@@ -24,8 +24,9 @@
 //! that chapter, so an operator must not list one, and a gate that holds one is never reused whole.
 //!
 //! Status: implemented, compile only, untested (Hero Pass mode). A reuse covers a whole request or nothing. Running
-//! some steps and reusing others needs a receipt that states both, and none exists. The hosted verifier does not
-//! know this receipt and refuses it.
+//! some steps and reusing others needs a receipt that states both, and none exists. Platform
+//! takes this receipt only for a project whose configuration says where the owner decided it, and never to land
+//! (`platform/src/ci_receipt.rs`). Any other verifier refuses it.
 
 use crate::check_reuse::{newest_json, ReuseGrant, ReuseMode, ShadowRecord, ENFORCE_REFUSED};
 use crate::execution::AttemptEngine;
