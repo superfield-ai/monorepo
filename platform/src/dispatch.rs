@@ -679,7 +679,14 @@ impl Dispatcher {
         ) else {
             return Outcome::failed("ci_receipt_refused: request_unbound", String::new());
         };
-        match ci_runs::verify(receipt, &binding, &self.ci_keys, ci_runs::now_secs()) {
+        // Only a request that admission pinned for it takes a reuse. For any other one `verify` refuses that schema.
+        let takes_reuse = d.params[ci_runs::REUSE_FIELD].as_bool() == Some(true);
+        let now = ci_runs::now_secs();
+        let verified = match receipt.filter(|r| takes_reuse && ci_runs::is_reuse(r)) {
+            Some(reuse) => ci_runs::verify_reuse(reuse, &binding, &self.ci_keys, now),
+            None => ci_runs::verify(receipt, &binding, &self.ci_keys, now),
+        };
+        match verified {
             Ok(v) => Outcome {
                 ci_receipt: Some(v),
                 ..outcome
@@ -744,15 +751,17 @@ impl Dispatcher {
             }
             // A CI receipt makes one request green. One already used by another request fails this one, and
             // nothing the executor sent is published.
-            let replayed;
-            let outcome = match &outcome.ci_receipt {
-                Some(v) if !ci_runs::record(c, &d.tenant, &d.request_id, v)? => {
-                    replayed =
-                        Outcome::failed("ci_receipt_refused: receipt_replayed", String::new());
-                    &replayed
-                }
-                _ => outcome,
+            let refusal = match &outcome.ci_receipt {
+                Some(v) => ci_runs::record(c, &d.tenant, &d.request_id, v)?,
+                None => None,
             };
+            let refused = refusal
+                .map(|why| Outcome::failed(&format!("ci_receipt_refused: {why}"), String::new()));
+            let outcome = refused.as_ref().unwrap_or(outcome);
+            let reused = outcome
+                .ci_receipt
+                .as_ref()
+                .is_some_and(|v| v.reused.is_some());
             let mut names = Vec::new();
             for (name, mime, bytes, sha) in &outcome.artifacts {
                 requests::store_artifact(
@@ -782,6 +791,8 @@ impl Dispatcher {
                 30,
             );
             let last_error = match recorded {
+                // Nothing ran, so nothing is billed (`billing.md`, "A reused result"). The reservation is released below.
+                Ok(_) if outcome.status == "succeeded" && reused => None,
                 Ok(_) if outcome.status == "succeeded" => {
                     // A finished run is billed once, under the usage identity admission pinned.
                     requests::record_completion_usage(c, &d.request_id)?;

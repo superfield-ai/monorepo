@@ -7,7 +7,9 @@ use serde::Deserialize;
 use sharp::forge as sharp_forge;
 use sharp_forge::{ChangedKind, Equivalence, SourceLanguage};
 
+use super::ci::StoredGreen;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
+use crate::ci_receipt::{verify_reuse, Binding, TrustedKeys};
 
 // Plan: platform-forge-ci-memory (forge plan §4.6; working defaults 3 and 4); it waits on flowd-reuse-receipt,
 //       sharp-forge-select-from-commit and fastenv-step-read-record
@@ -16,11 +18,14 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 //           that names the run it reuses. What Platform can do is forecast, for a reader and for an estimate:
 //           which files differ by meaning (`sharp::forge::equal_by_meaning`, for compiled Rust tests only), and
 //           which of them the check could see. The forecast is computed from the same commits, and it is never sent to flowd as a claim.
-// Status: implemented, compile only, untested. `src/forge_worker.rs` serves `change_effect`, `reached_tests` and flowd's
-//         shadow predictions as `ci.memory`. It also serves `forecast` for the build of trunk, from the read record of
-//         `trunk_build`, when the operator turned that on. No other check has a record or a forecast, because no reply
-//         says whether a step is a `cargo test`. `plan_check` has no caller but `flow::walk`. `plan_check` always answers `Rerun`: `ProtectedReuse` has no
-//         value, because no reuse receipt exists. Nothing here reaches a run, so every check still runs.
+//           The decision reaches Platform in one form only: a reuse receipt that answered a request. `ProtectedReuse` is
+//           made from it, by the verifier, as `ProtectedGreen` is made from a run's receipt.
+// Status: implemented, compile only, untested. `src/forge_worker.rs` serves `change_effect`, `reached_tests`, flowd's
+//         predictions and a `ProtectedReuse` of the head commit as `ci.memory`. It also serves `forecast` for the build of
+//         trunk, from the read record of `trunk_build`, when the operator turned that on. No other check has a record or a
+//         forecast, because no reply says whether a step is a `cargo test`. `plan_check` has no caller but `flow::walk`.
+//         No reuse receipt exists today: flowd signs one only after the owner approved a clean shadow sample, and Platform
+//         asks for one only for a project with `reuse_decided_in`. Until both hold, every check still runs.
 /// What kind of check a workflow step is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
@@ -66,9 +71,59 @@ impl Forecast {
     }
 }
 
-/// A reuse protected flowd signed for this request. It has no value in this build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtectedReuse {}
+/// A reuse protected flowd signed for one request. Only [`ProtectedReuse::prove`] makes one. It says that no check ran for
+/// that request, and it lands nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedReuse {
+    commit_oid: String,
+    reused_execution: String,
+    reused_commit: String,
+}
+
+impl ProtectedReuse {
+    /// Verify the reuse receipt Platform stored for a request, with the keys trusted now. The dispatcher checked before
+    /// that Platform holds the reused run's own receipt (`ci_runs.rs`, `record`).
+    pub fn prove(
+        project: &ProjectRef,
+        stored: &StoredGreen<'_>,
+        keys: &TrustedKeys,
+        now: u64,
+    ) -> Result<ProtectedReuse, ForgeError> {
+        let refuse = |why: &str| ForgeError::failed("forge_no_protected_reuse", why);
+        let project_id = project.project.to_string();
+        let binding = Binding {
+            project_id: &project_id,
+            commit_sha: stored.commit_oid,
+            workflow_digest: stored.manifest,
+            policy_version: stored.policy_version,
+        };
+        let verified = verify_reuse(stored.receipt, &binding, keys, now).map_err(refuse)?;
+        if verified.digest != stored.receipt_digest {
+            return Err(refuse("receipt_is_not_the_stored_one"));
+        }
+        let from = verified.reused.ok_or_else(|| refuse("receipt_malformed"))?;
+        Ok(ProtectedReuse {
+            commit_oid: verified.source_oid,
+            reused_execution: from.execution_id,
+            reused_commit: from.source_oid,
+        })
+    }
+
+    /// The commit whose checks did not run.
+    pub fn commit_oid(&self) -> &str {
+        &self.commit_oid
+    }
+
+    /// flowd's attempt whose result stands for them.
+    pub fn reused_execution(&self) -> &str {
+        &self.reused_execution
+    }
+
+    /// The commit that attempt tested.
+    pub fn reused_commit(&self) -> &str {
+        &self.reused_commit
+    }
+}
 
 /// What happens to one check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,16 +301,17 @@ pub fn forecast(
     Ok(out)
 }
 
-// Plan: platform-forge-ci-memory; the other side is flowd-reuse-receipt, in shadow (forge plan §4.6: "It starts in
-//       shadow: the check still runs, and flowd compares")
+// Plan: platform-forge-ci-memory; the other side is flowd-reuse-receipt (forge plan §4.6: "It starts in shadow: the check
+//       still runs, and flowd compares")
 // Intent: a reader sees what flowd would have reused, beside what Sharp says of the change.
 // Approach: Platform keeps its own copy of `forge_flowd_protocol::forge_host::ReusePredictions`, because it links no ctl
-//           crate. An answer that is not shadow, or that does not say every check still runs, is refused whole.
+//           crate. The answer says `shadow` and that every check still runs, or `enforce` and that it need not. Any other
+//           pair is refused whole. Each run in the log is an attempt that began, so each of its checks ran in both modes.
 // Status: implemented, compile only, untested. `forge_worker.rs` serves it as `ci.memory` when the forge is on.
-/// The schema of flowd's shadow log.
+/// The schema of flowd's log.
 const PREDICTIONS_SCHEMA: &str = "flowd.reuse-predictions.v1";
 
-/// flowd's shadow log of one project, newest run first. It is never evidence.
+/// flowd's log of what it predicted for one project, newest run first. It is never evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Predictions {
     schema: String,
@@ -298,21 +354,34 @@ pub struct EarlierRun {
 }
 
 impl Predictions {
-    /// Refuse anything but a shadow log of this project in which every check ran.
-    pub(super) fn require_shadow_of(&self, project: &ProjectRef) -> Result<(), ForgeError> {
+    /// Refuse anything but a log of this project in which every logged check ran.
+    pub(super) fn require_log_of(&self, project: &ProjectRef) -> Result<(), ForgeError> {
         let ran = |c: &PredictedCheck| c.decision == "run";
+        let known_mode = matches!(
+            (self.mode.as_str(), self.every_check_still_runs),
+            ("shadow", true) | ("enforce", false)
+        );
         let holds = self.schema == PREDICTIONS_SCHEMA
             && self.project_id == project.project.to_string()
-            && self.mode == "shadow"
-            && self.every_check_still_runs
+            && known_mode
             && self.runs.iter().all(|r| r.checks.iter().all(ran));
         if holds {
             return Ok(());
         }
         Err(ForgeError::failed(
             "forge_plan_reply_unreadable",
-            "the predictions are not a shadow log of this project",
+            "the predictions are not a log of this project in a known mode",
         ))
+    }
+
+    /// `shadow` or `enforce`.
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    /// Whether flowd may answer a request with an earlier result.
+    pub fn enforces(&self) -> bool {
+        self.mode == "enforce"
     }
 
     /// The newest run flowd decided for this commit.
@@ -321,8 +390,12 @@ impl Predictions {
     }
 }
 
-/// Plan one check. Always `Rerun`.
-pub fn plan_check(check: &Check, range: &ChangeRange) -> CheckPlan {
+/// Plan one check. It reruns, unless protected flowd's own reuse of this very commit is proven. A reuse covers every
+/// check of a request or none, so one proof answers for each of them.
+pub fn plan_check(check: &Check, range: &ChangeRange, reuse: Option<ProtectedReuse>) -> CheckPlan {
+    if let Some(reuse) = reuse.filter(|r| r.commit_oid == range.head_oid) {
+        return CheckPlan::Reuse(reuse);
+    }
     CheckPlan::Rerun {
         why: Unsupported::new(
             "forge_memory_no_reuse_receipt",

@@ -7,7 +7,7 @@ use super::code::CommitRow;
 use super::members::QueueFiling;
 use super::workflows::{is_sha256, ResolvedWorkflow, WorkflowDigest};
 use super::{Component, ForgeError, ProjectRef, RepoRef, Unsupported};
-use crate::ci_receipt::{verify, Binding, TrustedKeys};
+use crate::ci_receipt::{is_reuse, verify, Binding, TrustedKeys};
 
 // Plan: platform-forge-serial-queue and platform-forge-queue-actor-and-billing (forge plan §4.3 "What starts a
 //       run"; decision 2; §4.10 CI)
@@ -87,6 +87,11 @@ pub enum RunView {
     GreenByReceipt {
         receipt_digest: String,
     },
+    /// Green, and no check ran for it: protected flowd let the run `reused_execution` stand. It lands nothing.
+    GreenByReuse {
+        receipt_digest: String,
+        reused_execution: String,
+    },
 }
 
 impl RunView {
@@ -100,6 +105,7 @@ impl RunView {
             RunView::Canceling => "canceling",
             RunView::Unknown => "unknown",
             RunView::GreenByReceipt { .. } => "green",
+            RunView::GreenByReuse { .. } => "reused",
         }
     }
 }
@@ -167,6 +173,10 @@ impl ProtectedGreen {
         now: u64,
     ) -> Result<ProtectedGreen, ForgeError> {
         let refuse = |why: &str| Err(ForgeError::failed("forge_no_protected_green", why));
+        // Trunk needs a run of the candidate itself. ctl reads that very attempt from flowd, and a reuse has none.
+        if is_reuse(stored.receipt) {
+            return refuse("a_reused_result_lands_nothing");
+        }
         if stored.commit_oid != resolved.commit_oid {
             return refuse("run_of_another_commit");
         }

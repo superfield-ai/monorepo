@@ -940,8 +940,14 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 head_oid: head.value.clone(),
             };
             for check in &input.checks {
-                match ci_memory::plan_check(check, &range) {
-                    CheckPlan::Reuse(reuse) => match reuse {},
+                // The walk files no request, so flowd answered none with a reuse.
+                match ci_memory::plan_check(check, &range, None) {
+                    CheckPlan::Reuse(reuse) => t.work(
+                        Step::Candidate,
+                        "ci_memory::plan_check",
+                        false,
+                        format!("attempt {} stands for it", reuse.reused_execution()),
+                    ),
                     CheckPlan::Rerun { why, forecast } => {
                         t.ask(
                             Step::Candidate,

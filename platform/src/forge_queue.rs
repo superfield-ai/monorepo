@@ -154,8 +154,8 @@ fn step(
 }
 
 /// flowd's attempt of the failed request `request`, from the `attempt.json` its report left. `None` while another run of the
-/// same commit is waiting, running or green: that one may still land the candidate. An error when the report left no
-/// attempt, because then nobody can ask flowd what happened.
+/// same commit is waiting, running or green: that one may still land the candidate. A reused result lands nothing, so it is
+/// no such run. An error when the report left no attempt, because then nobody can ask flowd what happened.
 fn failed_attempt(
     pool: &melt_pg::Pool,
     admitter: &Admitter,
@@ -172,7 +172,10 @@ fn failed_attempt(
         .query(
             "select 1 from service_requests
              where tenant_id = $1::uuid and project_id = $2::uuid and kind = 'ci' and commit_sha = $3
-               and request_id <> $4::uuid and status not in ('failed', 'expired', 'canceled') limit 1",
+               and request_id <> $4::uuid and status not in ('failed', 'expired', 'canceled')
+               and not exists (select 1 from ci_receipts c
+                   where c.request_id = service_requests.request_id and c.reused_execution_id is not null)
+             limit 1",
             &[Some(&tenant), Some(&id), Some(commit), Some(request)],
         )
         .map_err(|e| e.to_string())?;

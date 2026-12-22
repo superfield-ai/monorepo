@@ -393,7 +393,7 @@ impl HostedPlanClient {
     pub fn predictions(&self, project: &ProjectRef) -> Result<Predictions, ForgeError> {
         let reply = self.read_call(project, json!({ "call": "read-reuse-predictions" }))?;
         let found: Predictions = part(&reply, "reuse-predictions", "predictions")?;
-        found.require_shadow_of(project)?;
+        found.require_log_of(project)?;
         Ok(found)
     }
 }

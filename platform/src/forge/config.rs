@@ -66,6 +66,11 @@
 //! `parks_failed_runs` needs `runs_queue`. A ticket at the head whose run failed then leaves the line, when flowd itself
 //! tells the plan service that a check failed. Without it such a ticket keeps the head until its agent acts.
 //!
+//! `reuse_decided_in` says where the owner's decision is written that a reused result may stand for a run in this project.
+//! Platform then takes flowd's reuse receipt (`flowd.reuse-receipt.v1`) for a member's run of the pinned gate. flowd
+//! needs its own approval record before it signs one. Without the field every such run runs. The queue's run and a
+//! landing never take one. No such decision exists today (`docs/engineering-strategy.md`, "Enforce stays off").
+//!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
 //!
@@ -316,6 +321,9 @@ struct FileProject {
     /// Whether a failed run takes its ticket out of the line.
     #[serde(default)]
     parks_failed_runs: bool,
+    /// Where the owner's decision is written that a reused result may stand for a run. Off without it.
+    #[serde(default)]
+    reuse_decided_in: Option<String>,
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
@@ -332,6 +340,7 @@ struct ProjectConfig {
     landing_workflow: Option<WorkflowDigest>,
     runs_queue: bool,
     parks_failed_runs: bool,
+    takes_reuse: bool,
     readers: Vec<String>,
     fills_build_store: bool,
 }
@@ -441,6 +450,15 @@ impl ForgeConfig {
                     "project {id} parks failed runs, so it needs runs_queue"
                 ));
             }
+            if entry
+                .reuse_decided_in
+                .as_ref()
+                .is_some_and(|at| at.trim().is_empty())
+            {
+                return Err(format!(
+                    "project {id}: reuse_decided_in must say where the owner's decision is written"
+                ));
+            }
             if entry.fills_build_store && (build_store.is_none() || plan.is_none()) {
                 // The plan service names the open tickets, and without them nothing may be freed.
                 return Err(format!(
@@ -453,6 +471,7 @@ impl ForgeConfig {
                 landing_workflow,
                 runs_queue: entry.runs_queue,
                 parks_failed_runs: entry.parks_failed_runs,
+                takes_reuse: entry.reuse_decided_in.is_some(),
                 readers: entry.readers,
                 fills_build_store: entry.fills_build_store,
             };
@@ -494,6 +513,15 @@ impl ForgeConfig {
         self.projects
             .get(&project.project)
             .is_some_and(|p| p.parks_failed_runs)
+    }
+
+    /// Whether a member's run in `repository` of the project `project`, a UUID in text, may be answered with a result that
+    /// flowd reuses. The caller read both from the database, for one tenant.
+    pub fn takes_reuse(&self, project: &str, repository: &str) -> bool {
+        Uuid::parse_str(project)
+            .ok()
+            .and_then(|id| self.projects.get(&id))
+            .is_some_and(|p| p.takes_reuse && p.repository == repository)
     }
 
     /// The projects whose trunk fills their tenant's build store.

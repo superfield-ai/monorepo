@@ -1451,8 +1451,6 @@ pub(crate) fn admit(
                 version.as_str().into(),
             );
         }
-        let params = Value::Object(params).to_string();
-
         let project_id: Option<String> = c
             .query(
                 "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
@@ -1462,6 +1460,21 @@ pub(crate) fn admit(
             .rows
             .first()
             .and_then(|row| row[0].clone());
+
+        // A member's run of the pinned gate may be answered with an earlier result, when the project's configuration says
+        // where the owner decided that. The queue's run never is: a landing needs a run of the candidate itself.
+        if sub.kind == Kind::Ci
+            && queue.is_none()
+            && sub.workflow_version.is_none()
+            && forge.as_ref().is_some_and(|forge| {
+                project_id
+                    .as_deref()
+                    .is_some_and(|id| forge.takes_reuse(id, &sub.repository))
+            })
+        {
+            params.insert(crate::ci_runs::REUSE_FIELD.into(), true.into());
+        }
+        let params = Value::Object(params).to_string();
 
         // Materialize or durably pin an authorized immutable source snapshot before accepting executable work.
         // The concurrency quota above bounds how many live requests hold one. A request that ends by a cancel

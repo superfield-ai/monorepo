@@ -14,7 +14,12 @@ use sha2::{Digest, Sha256};
 // Intent: a proof of green is a type only a verification of a protected receipt can make.
 // Approach: the executable is another crate. So the verifier sits in this library beside the proof's private
 //           constructor. It moved here from `ci_runs.rs` with no check changed.
-// Status: implemented, compile only, untested here. The verifier's unit tests stay in `ci_runs.rs`.
+//           Two things beyond that verifier are here, and each needs an operator's own setting. A receipt of a
+//           `protected-closed-account` install counts from the one key `PLATFORM_CI_CLOSED_ACCOUNT_KEY` names
+//           (flowd-protected-install-on-hosted-platform). A reuse receipt counts for a request that was admitted with
+//           `accept_reuse_receipt` (flowd-reuse-receipt), and it never lands anything.
+// Status: implemented, compile only, untested here. The verifier's unit tests stay in `ci_runs.rs`. No host signs either
+//         of the two today.
 /// The receipt schema Platform verifies: flowd's context string and payload version.
 pub const RECEIPT_SCHEMA: &str = "flowd.execution-receipt.v2";
 /// The bytes before the canonical payload in the signed message.
@@ -25,6 +30,12 @@ pub const RECEIPT_ALGORITHM: &str = "ed25519";
 pub const CANON_VERSION: u32 = 1;
 /// The install profile a green receipt must name.
 pub const PROTECTED: &str = "protected";
+/// flowd's closed-account profile (`ctl/docs/technical/daemon.md` section 9.5). It counts for one named key only.
+pub const CLOSED_ACCOUNT: &str = "protected-closed-account";
+/// The schema of flowd's receipt for a reused result (`forge_flowd_protocol::forge_host::ReuseReceiptPayload`).
+pub const REUSE_SCHEMA: &str = "flowd.reuse-receipt.v1";
+/// The bytes before the canonical payload in a reuse receipt's signed message.
+const REUSE_DOMAIN_PREFIX: &[u8] = b"flowd.reuse-receipt.v1\0";
 /// The Git object format Superfield repositories use.
 pub const OBJECT_FORMAT: &str = "sha1";
 /// The oldest receipt Platform accepts, in seconds since it was created.
@@ -33,6 +44,8 @@ pub const FRESHNESS_SECS: u64 = 24 * 60 * 60;
 pub const FUTURE_SKEW_SECS: u64 = 300;
 /// The setting that names the trusted receipt keys.
 pub const KEYS_ENV: &str = "PLATFORM_CI_RECEIPT_KEYS";
+/// The setting that names the one key of [`KEYS_ENV`] whose closed-account receipts count as well. Unset, none do.
+pub const CLOSED_ACCOUNT_KEY_ENV: &str = "PLATFORM_CI_CLOSED_ACCOUNT_KEY";
 /// The largest integer the restricted canonical layer accepts (2^53 - 1).
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -104,6 +117,50 @@ struct Receipt {
     manifest: Option<Value>,
 }
 
+/// The signed payload of a reuse receipt. Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReusePayload {
+    schema: String,
+    algorithm: String,
+    canon_version: u32,
+    issuer: String,
+    key_id: String,
+    project_id: String,
+    execution_id: String,
+    attempt_id: String,
+    source_oid: String,
+    object_format: String,
+    manifest_digest: String,
+    policy_version: String,
+    install_profile: String,
+    required_step_ids: Vec<String>,
+    fingerprint: String,
+    reused: ReusedRun,
+    outcome: String,
+    created_at: u64,
+}
+
+/// The run a reuse stands on, as flowd signed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReusedRun {
+    pub receipt_digest: String,
+    pub key_id: String,
+    pub execution_id: String,
+    pub attempt_id: String,
+    pub source_oid: String,
+    pub manifest_digest: String,
+    pub finished_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReuseReceipt {
+    payload: ReusePayload,
+    signature: String,
+}
+
 /// RFC 8785 canonical JSON of `value`, restricted to what a receipt holds: objects with ASCII keys, arrays,
 /// strings, booleans, null, and integers within 2^53 - 1. Anything else is refused.
 pub fn canonical(value: &Value, out: &mut String) -> Result<(), &'static str> {
@@ -160,7 +217,7 @@ pub fn canonical(value: &Value, out: &mut String) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn canonical_payload(p: &Payload) -> Result<String, &'static str> {
+fn canonical_payload(p: &impl Serialize) -> Result<String, &'static str> {
     let value = serde_json::to_value(p).map_err(|_| "unencodable")?;
     let mut out = String::new();
     canonical(&value, &mut out)?;
@@ -173,6 +230,8 @@ fn canonical_payload(p: &Payload) -> Result<String, &'static str> {
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeys {
     keys: Vec<(String, Vec<u8>)>,
+    /// The key id whose closed-account receipts count.
+    closed_account: Option<String>,
 }
 
 impl TrustedKeys {
@@ -201,7 +260,21 @@ impl TrustedKeys {
             }
             keys.push((id.to_string(), bytes));
         }
-        Ok(TrustedKeys { keys })
+        Ok(TrustedKeys {
+            keys,
+            closed_account: None,
+        })
+    }
+
+    /// The same keys, taking the closed-account profile from `key_id` as well. It must be one of them.
+    pub fn with_closed_account(mut self, key_id: &str) -> Result<TrustedKeys, String> {
+        if self.get(key_id).is_none() {
+            return Err(format!(
+                "{CLOSED_ACCOUNT_KEY_ENV} names {key_id:?}, which {KEYS_ENV} does not name"
+            ));
+        }
+        self.closed_account = Some(key_id.to_string());
+        Ok(self)
     }
 
     /// Whether no key is trusted. Every receipt is then refused.
@@ -209,11 +282,17 @@ impl TrustedKeys {
         self.keys.is_empty()
     }
 
-    /// The keys from `PLATFORM_CI_RECEIPT_KEYS`, or none when it is unset. A bad setting stops the worker.
+    /// The keys from `PLATFORM_CI_RECEIPT_KEYS`, or none when it is unset, and the one that
+    /// `PLATFORM_CI_CLOSED_ACCOUNT_KEY` names. A bad setting stops the worker.
     pub fn from_env() -> Result<TrustedKeys, String> {
-        match std::env::var(KEYS_ENV) {
-            Err(_) => Ok(TrustedKeys::default()),
-            Ok(v) => TrustedKeys::parse(&v),
+        let keys = match std::env::var(KEYS_ENV) {
+            Err(_) => TrustedKeys::default(),
+            Ok(v) => TrustedKeys::parse(&v)?,
+        };
+        match std::env::var(CLOSED_ACCOUNT_KEY_ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(keys),
+            Err(e) => Err(format!("{CLOSED_ACCOUNT_KEY_ENV}: {e}")),
+            Ok(id) => keys.with_closed_account(id.trim()),
         }
     }
 
@@ -237,6 +316,35 @@ pub struct Binding<'a> {
     pub policy_version: &'a str,
 }
 
+/// The signature of `canonical` after `domain`, under `public_key`.
+fn check_signature(
+    public_key: &[u8],
+    domain: &[u8],
+    canonical: &str,
+    signature: &str,
+) -> Result<(), &'static str> {
+    let signature = hex::decode(signature)
+        .ok()
+        .filter(|s| s.len() == 64)
+        .ok_or("receipt_bad_signature")?;
+    let mut message = Vec::with_capacity(domain.len() + canonical.len());
+    message.extend_from_slice(domain);
+    message.extend_from_slice(canonical.as_bytes());
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&message, &signature)
+        .map_err(|_| "receipt_bad_signature")
+}
+
+fn check_fresh(created_at: u64, now: u64) -> Result<(), &'static str> {
+    if created_at > now.saturating_add(FUTURE_SKEW_SECS) {
+        return Err("receipt_from_the_future");
+    }
+    if now > created_at.saturating_add(FRESHNESS_SECS) {
+        return Err("receipt_stale");
+    }
+    Ok(())
+}
+
 /// A receipt that passed every check, with what it establishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
@@ -251,10 +359,13 @@ pub struct Verified {
     pub source_oid: String,
     pub manifest_digest: String,
     pub policy_version: String,
+    /// Empty for a reuse receipt, which names none.
     pub execution_profile: String,
     pub created_at: u64,
     /// The payload and signature, as stored.
     pub receipt: Value,
+    /// The run whose result stands for this request. `None` when the request ran.
+    pub reused: Option<ReusedRun>,
 }
 
 /// Verify `receipt` against what admission pinned. Answers the refusal reason on failure. `now` is in seconds since
@@ -284,27 +395,17 @@ pub fn verify(
     };
     // 3. The signature, before any field is believed.
     let canonical = canonical_payload(p).map_err(|_| "receipt_malformed")?;
-    let signature = hex::decode(&r.signature)
-        .ok()
-        .filter(|s| s.len() == 64)
-        .ok_or("receipt_bad_signature")?;
-    let mut message = Vec::with_capacity(RECEIPT_DOMAIN_PREFIX.len() + canonical.len());
-    message.extend_from_slice(RECEIPT_DOMAIN_PREFIX);
-    message.extend_from_slice(canonical.as_bytes());
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&message, &signature)
-        .map_err(|_| "receipt_bad_signature")?;
-    // 4. Only a protected install's receipt counts. A developer receipt verifies and is still refused.
-    if p.install_profile != PROTECTED {
-        return Err("receipt_developer_profile");
+    check_signature(public_key, RECEIPT_DOMAIN_PREFIX, &canonical, &r.signature)?;
+    // 4. Only a protected install's receipt counts. A developer receipt verifies and is still refused. A closed-account
+    //    receipt is refused too, unless the operator named this very key for it.
+    match p.install_profile.as_str() {
+        PROTECTED => {}
+        CLOSED_ACCOUNT if keys.closed_account.as_deref() == Some(p.key_id.as_str()) => {}
+        CLOSED_ACCOUNT => return Err("receipt_profile_not_accepted"),
+        _ => return Err("receipt_developer_profile"),
     }
     // 5. Freshness.
-    if p.created_at > now.saturating_add(FUTURE_SKEW_SECS) {
-        return Err("receipt_from_the_future");
-    }
-    if now > p.created_at.saturating_add(FRESHNESS_SECS) {
-        return Err("receipt_stale");
-    }
+    check_fresh(p.created_at, now)?;
     // 6. The bindings admission pinned.
     if p.project_id != binding.project_id {
         return Err("receipt_wrong_project");
@@ -347,6 +448,92 @@ pub fn verify(
         execution_profile: p.execution_profile.clone(),
         created_at: p.created_at,
         receipt: json!({ "payload": serde_json::to_value(p).unwrap_or(Value::Null), "signature": r.signature }),
+        reused: None,
+    })
+}
+
+/// Whether `receipt` says it is a reuse receipt. It proves nothing.
+pub fn is_reuse(receipt: &Value) -> bool {
+    receipt["payload"]["schema"].as_str() == Some(REUSE_SCHEMA)
+}
+
+/// Verify a reuse receipt against what admission pinned, in the order of [`verify`]. The caller has to know that the
+/// request was admitted with `accept_reuse_receipt`, and that the run it reuses made another request of the same
+/// project green (`ci_runs.rs`, `record`). Only a `protected` install's reuse counts, whatever
+/// [`CLOSED_ACCOUNT_KEY_ENV`] says, because flowd signs none under the closed-account profile.
+pub fn verify_reuse(
+    receipt: &Value,
+    binding: &Binding,
+    keys: &TrustedKeys,
+    now: u64,
+) -> Result<Verified, &'static str> {
+    let r: ReuseReceipt =
+        serde_json::from_value(receipt.clone()).map_err(|_| "receipt_malformed")?;
+    let p = &r.payload;
+    if p.schema != REUSE_SCHEMA
+        || p.algorithm != RECEIPT_ALGORITHM
+        || p.canon_version != CANON_VERSION
+    {
+        return Err("receipt_unsupported_version");
+    }
+    let public_key = keys.get(&p.key_id).ok_or("receipt_untrusted_key")?;
+    let canonical = canonical_payload(p).map_err(|_| "receipt_malformed")?;
+    check_signature(public_key, REUSE_DOMAIN_PREFIX, &canonical, &r.signature)?;
+    match p.install_profile.as_str() {
+        PROTECTED => {}
+        CLOSED_ACCOUNT => return Err("receipt_profile_not_accepted"),
+        _ => return Err("receipt_developer_profile"),
+    }
+    check_fresh(p.created_at, now)?;
+    if p.project_id != binding.project_id {
+        return Err("receipt_wrong_project");
+    }
+    if p.source_oid != binding.commit_sha || p.object_format != OBJECT_FORMAT {
+        return Err("receipt_wrong_commit");
+    }
+    if p.manifest_digest != binding.workflow_digest {
+        return Err("receipt_wrong_workflow");
+    }
+    if p.policy_version != binding.policy_version {
+        return Err("receipt_wrong_policy");
+    }
+    // It never says that a step ran, and it stands on one earlier run under the same key.
+    let from = &p.reused;
+    if p.outcome != "reused" || p.required_step_ids.is_empty() || p.fingerprint.is_empty() {
+        return Err("receipt_not_succeeded");
+    }
+    if from.key_id != p.key_id
+        || from.finished_at > p.created_at
+        || from.attempt_id == p.attempt_id
+        || [
+            &p.attempt_id,
+            &p.execution_id,
+            &from.attempt_id,
+            &from.execution_id,
+        ]
+        .iter()
+        .any(|id| !valid_operation_id(id))
+    {
+        return Err("receipt_malformed");
+    }
+    Ok(Verified {
+        digest: format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(canonical.as_bytes()))
+        ),
+        key_id: p.key_id.clone(),
+        issuer: p.issuer.clone(),
+        install_profile: p.install_profile.clone(),
+        execution_id: p.execution_id.clone(),
+        attempt_id: p.attempt_id.clone(),
+        project_id: p.project_id.clone(),
+        source_oid: p.source_oid.clone(),
+        manifest_digest: p.manifest_digest.clone(),
+        policy_version: p.policy_version.clone(),
+        execution_profile: String::new(),
+        created_at: p.created_at,
+        receipt: json!({ "payload": serde_json::to_value(p).unwrap_or(Value::Null), "signature": r.signature }),
+        reused: Some(from.clone()),
     })
 }
 

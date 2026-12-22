@@ -16,21 +16,30 @@
 //!   signs with). The unit tests pin flowd's own golden vector, so a drift in either side fails here.
 //! - Checks run in a fixed order. The versions first. Then the key: an unknown key id is refused before its
 //!   signature is examined. Then the signature, before any field is believed. Then the install profile: only
-//!   `protected` counts. Then freshness, the project, the commit, the workflow digest, the policy version, and a
+//!   `protected` counts, and `protected-closed-account` from the one key `PLATFORM_CI_CLOSED_ACCOUNT_KEY` names. Then
+//!   freshness, the project, the commit, the workflow digest, the policy version, and a
 //!   whole successful attempt with cleanup confirmed.
 //! - One receipt makes one request green. Its attempt ID and digest are unique across every tenant, so a receipt
 //!   replayed onto another request is refused, even one for the same commit and workflow.
+//! - A reuse receipt (`flowd.reuse-receipt.v1`) counts only for a request admitted with [`REUSE_FIELD`], and only when
+//!   the run it names made another request of this project green here. It is stored beside that run's ids, it bills
+//!   nothing, and it never lands a candidate (`forge/ci.rs`). No request has the field unless the project's forge
+//!   configuration says where the owner decided it.
 //! - A refused receipt fails the request with `ci_receipt_refused: <reason>`. Nothing the executor sent is
 //!   published, and nothing is billed.
 //! - A CI result comes only through the dispatcher. No customer route uploads an artifact or publishes a result.
 //!
 //! The trusted receipt keys come from `PLATFORM_CI_RECEIPT_KEYS`, a comma-separated list of `<key_id>:<hex public
-//! key>`. They name which flowd installations Platform trusts. No setting relaxes a check: a trusted key's
-//! developer receipt is still refused.
+//! key>`. They name which flowd installations Platform trusts. No setting makes a developer receipt count. One setting,
+//! `PLATFORM_CI_CLOSED_ACCOUNT_KEY`, takes flowd's closed-account profile from one of those keys. Unset, that profile is
+//! `receipt_profile_not_accepted`.
 
 use melt_pg::Connection;
 use serde_json::{json, Value};
-pub use superfield_platform::ci_receipt::{verify, Binding, TrustedKeys, Verified, KEYS_ENV};
+pub use superfield_platform::ci_receipt::{
+    is_reuse, verify, verify_reuse, Binding, TrustedKeys, Verified, CLOSED_ACCOUNT_KEY_ENV,
+    KEYS_ENV,
+};
 
 use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
@@ -42,8 +51,11 @@ pub const SANDBOX: &str = "docker";
 pub const WORKFLOW_FIELD: &str = "workflow_digest";
 /// The body field that names a registered workflow in place of a digest. Known only while the forge is on.
 pub const WORKFLOW_VERSION_FIELD: &str = "workflow_version";
+/// The pinned parameter that takes a reuse receipt in place of a run. ctl's flowd adapter reads it from the operation, and
+/// the dispatcher reads it back when the report comes.
+pub const REUSE_FIELD: &str = "accept_reuse_receipt";
 /// The settings the API hands its worker for CI.
-pub const WORKER_ENV: &[&str] = &[KEYS_ENV];
+pub const WORKER_ENV: &[&str] = &[KEYS_ENV, CLOSED_ACCOUNT_KEY_ENV];
 /// One verified receipt per green CI request. The attempt ID and the receipt digest are unique, so a receipt never
 /// makes two requests green.
 pub const DDL: &[&str] = &["create table if not exists ci_receipts (
@@ -54,7 +66,7 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
         execution_id text not null,
         key_id text not null,
         issuer text not null,
-        install_profile text not null check (install_profile = 'protected'),
+        install_profile text not null,
         project_id text not null,
         source_oid text not null check (source_oid ~ '^[0-9a-f]{40}$'),
         manifest_digest text not null,
@@ -63,7 +75,34 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
         receipt_created_at bigint not null,
         receipt jsonb not null,
         verified_at timestamptz not null default now()
-    )"];
+    )",
+    // A database seeded before version 38 holds a check that knows `protected` alone.
+    "do $$
+    begin
+        if exists (select 1 from pg_constraint where conname = 'ci_receipts_install_profile_check'
+                and conrelid = 'ci_receipts'::regclass
+                and pg_get_constraintdef(oid) not like '%closed-account%') then
+            alter table ci_receipts drop constraint ci_receipts_install_profile_check;
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'ci_receipts_install_profile_check'
+                and conrelid = 'ci_receipts'::regclass) then
+            alter table ci_receipts add constraint ci_receipts_install_profile_check
+                check (install_profile in ('protected', 'protected-closed-account'));
+        end if;
+    end $$",
+    // The run a reuse receipt stands on. Both are null for a request that ran. A reuse names no execution profile.
+    "alter table ci_receipts alter column execution_profile drop not null",
+    "alter table ci_receipts add column if not exists reused_receipt_digest text",
+    "alter table ci_receipts add column if not exists reused_execution_id text",
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'ci_receipts_ran_or_reused'
+                and conrelid = 'ci_receipts'::regclass) then
+            alter table ci_receipts add constraint ci_receipts_ran_or_reused
+                check ((reused_receipt_digest is null) = (reused_execution_id is null)
+                    and (execution_profile is null) = (reused_receipt_digest is not null));
+        end if;
+    end $$"];
 
 /// A workflow digest: `sha256:` and 64 lowercase hex digits.
 pub fn valid_workflow_digest(text: &str) -> bool {
@@ -100,21 +139,49 @@ pub fn now_secs() -> u64 {
 // ---- Storage and the public view ----
 
 /// Record `v` as the receipt that makes `request_id` green. Runs inside the dispatcher's result transaction.
-/// Answers `false` when the receipt already made another request green: a replay.
+/// Answers the refusal when it cannot: the receipt already made another request green (a replay), or it reuses a run
+/// that made no request of this project green here.
 pub fn record(
     c: &mut Connection,
     tenant: &str,
     request_id: &str,
     v: &Verified,
-) -> Result<bool, Answer> {
+) -> Result<Option<&'static str>, Answer> {
+    if let Some(from) = &v.reused {
+        // flowd says which run it reuses. Platform holds that run's own verified receipt, or the reuse does not count. The
+        // row must be a run's and not another reuse's, so a result is always one step from a real run.
+        let source = c
+            .query(
+                "select 1 from ci_receipts
+                 where receipt_digest = $1 and tenant_id = $2::uuid and project_id = $3 and key_id = $4
+                   and execution_id = $5 and attempt_id = $6 and source_oid = $7 and manifest_digest = $8
+                   and install_profile = 'protected' and reused_receipt_digest is null",
+                &[
+                    Some(&from.receipt_digest),
+                    Some(tenant),
+                    Some(&v.project_id),
+                    Some(&from.key_id),
+                    Some(&from.execution_id),
+                    Some(&from.attempt_id),
+                    Some(&from.source_oid),
+                    Some(&from.manifest_digest),
+                ],
+            )
+            .map_err(dave::pg)?;
+        if source.rows.is_empty() {
+            return Ok(Some("receipt_reuse_source_unknown"));
+        }
+    }
+    let reused = v.reused.as_ref();
     let created = v.created_at.to_string();
     let receipt = v.receipt.to_string();
     let r = c
         .query(
             "insert into ci_receipts (request_id, tenant_id, receipt_digest, attempt_id, execution_id, key_id, issuer,
                 install_profile, project_id, source_oid, manifest_digest, policy_version, execution_profile,
-                receipt_created_at, receipt)
-             values ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::jsonb)
+                receipt_created_at, receipt, reused_receipt_digest, reused_execution_id)
+             values ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::jsonb,
+                $16, $17)
              on conflict do nothing
              returning 1",
             &[
@@ -130,13 +197,15 @@ pub fn record(
                 Some(&v.source_oid),
                 Some(&v.manifest_digest),
                 Some(&v.policy_version),
-                Some(&v.execution_profile),
+                reused.is_none().then_some(v.execution_profile.as_str()),
                 Some(&created),
                 Some(&receipt),
+                reused.map(|r| r.receipt_digest.as_str()),
+                reused.map(|r| r.execution_id.as_str()),
             ],
         )
         .map_err(dave::pg)?;
-    Ok(!r.rows.is_empty())
+    Ok(r.rows.is_empty().then_some("receipt_replayed"))
 }
 
 /// The CI view of a request: whether it is green, what it is bound to, and the receipt that made it green.
@@ -149,13 +218,14 @@ pub fn doc(
     let r = c
         .query(
             "select receipt_digest, key_id, issuer, install_profile, execution_id, attempt_id, project_id, source_oid,
-                    manifest_digest, policy_version, execution_profile, receipt_created_at::text, verified_at::text
+                    manifest_digest, policy_version, execution_profile, receipt_created_at::text, verified_at::text,
+                    reused_receipt_digest, reused_execution_id
              from ci_receipts where request_id = $1::uuid",
             &[Some(request_id)],
         )
         .map_err(dave::pg)?;
     let receipt = r.rows.first().map(|row| {
-        json!({
+        let mut doc = json!({
             "digest": row[0],
             "key_id": row[1],
             "issuer": row[2],
@@ -169,7 +239,12 @@ pub fn doc(
             "execution_profile": row[10],
             "created_at": row[11].as_deref().and_then(|s| s.parse::<u64>().ok()),
             "verified_at": row[12],
-        })
+        });
+        // The checks did not run for this request. flowd let an earlier run's result stand.
+        if row[13].is_some() {
+            doc["reused"] = json!({ "receipt_digest": row[13], "execution_id": row[14] });
+        }
+        doc
     });
     // Green needs a succeeded request and its verified receipt. Only the defeat hook takes a success claim alone.
     let green =

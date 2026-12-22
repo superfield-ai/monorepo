@@ -30,7 +30,7 @@ use superfield_platform::forge::build_cache::{
 use superfield_platform::forge::ci::{
     BegunLanding, ManifestDigest, ProtectedGreen, RunRef, RunRow, RunView, StoredGreen,
 };
-use superfield_platform::forge::ci_memory::{self, ChangeRange, PredictedRun};
+use superfield_platform::forge::ci_memory::{self, ChangeRange, PredictedRun, ProtectedReuse};
 use superfield_platform::forge::code::{
     CodeReader, CommitRow, GitCodeReader, Listing, MAX_ROWS, SHORT_ID_LEN,
 };
@@ -443,6 +443,13 @@ fn run_json(run: &RunRow) -> Value {
         RunView::Failed { summary } => doc["summary"] = summary.as_str().into(),
         RunView::GreenByReceipt { receipt_digest } => {
             doc["receipt_digest"] = receipt_digest.as_str().into();
+        }
+        RunView::GreenByReuse {
+            receipt_digest,
+            reused_execution,
+        } => {
+            doc["receipt_digest"] = receipt_digest.as_str().into();
+            doc["reused_execution_id"] = reused_execution.as_str().into();
         }
         _ => {}
     }
@@ -928,8 +935,9 @@ impl Forge {
         Ok((page, list.more))
     }
 
-    /// What a ticket's change affects. Sharp reads the two commits, and flowd's shadow log says what it would have
-    /// reused. Neither lets a check skip, and the answer says so.
+    /// What a ticket's change affects. Sharp reads the two commits, and flowd's log says what it would have reused.
+    /// Neither lets a check skip. Only a reuse receipt that protected flowd signed for a request does, and the answer
+    /// says whether one can be asked for and whether the head commit has one.
     fn memory(&self, who: &Who, project: &ProjectRef, ticket: &str) -> Result<Value, Answer> {
         let repo = self.ticket_repository(project)?;
         let plan = self.config.plan(project).map_err(refusal)?;
@@ -960,12 +968,20 @@ impl Forge {
             // A selection compiles the change, so a browser's read never starts one.
             json!({ "available": false, "why": { "error": "forge_symbol_selection_not_run" } })
         };
+        let takes_reuse = self
+            .config
+            .takes_reuse(&project.project.to_string(), &repo.name);
+        // Both sides have to be on. An unreadable log is no word that flowd enforces.
+        let mut reuse_is_on = false;
         let flowd = match plan.predictions(project) {
-            Ok(p) => json!({
-                "available": true, "mode": "shadow",
-                "run": p.of_commit(&range.head_oid).map(prediction_json),
-                "older_runs_left_out": p.more, "unreadable": p.unreadable,
-            }),
+            Ok(p) => {
+                reuse_is_on = takes_reuse && p.enforces();
+                json!({
+                    "available": true, "mode": p.mode(),
+                    "run": p.of_commit(&range.head_oid).map(prediction_json),
+                    "older_runs_left_out": p.more, "unreadable": p.unreadable,
+                })
+            }
             Err(e) => unavailable(e),
         };
         let some = |paths: &[String]| paths.iter().take(MAX_PATHS).cloned().collect::<Vec<_>>();
@@ -973,13 +989,25 @@ impl Forge {
             "ticket": ticket.id,
             "base": short(&range.base_oid),
             "head": short(&range.head_oid),
-            "every_check_still_runs": true,
+            "every_check_still_runs": !reuse_is_on,
             "changed": some(&effect.changed), "changed_count": effect.changed.len(),
             "equal_for_compiled_rust_tests": some(&effect.equal_by_meaning),
             "equal_count": effect.equal_by_meaning.len(),
             "rust_tests_reached": tests,
             "flowd_predictions": flowd,
         });
+        // Only a project that takes reuse receipts says anything about one.
+        if takes_reuse {
+            doc["reused"] = match self.reuse_of(project, &repo, &range.head_oid)? {
+                None => Value::Null,
+                Some(Ok(reuse)) => json!({
+                    "commit": short(reuse.commit_oid()),
+                    "execution_id": reuse.reused_execution(),
+                    "tested_commit": short(reuse.reused_commit()),
+                }),
+                Some(Err(e)) => unavailable(e),
+            };
+        }
         // Only a host that records builds says anything about them.
         if let Some(reads) = self.config.trunk_build_reads(project) {
             doc["trunk_build"] = match reads.last(project.tenant) {
@@ -1004,6 +1032,45 @@ impl Forge {
             };
         }
         Ok(doc)
+    }
+
+    /// The newest reuse that answered a run of `oid`, verified again. `None` when each run of it ran.
+    fn reuse_of(
+        &self,
+        project: &ProjectRef,
+        repo: &RepoRef,
+        oid: &str,
+    ) -> Result<Option<Result<ProtectedReuse, ForgeError>>, Answer> {
+        let found = self
+            .connection()?
+            .query(
+                "select r.request_id::text
+                 from service_requests r
+                 join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
+                 where r.tenant_id = $1::uuid and r.project_id = $2::uuid and r.repository = $3 and r.kind = 'ci'
+                   and r.commit_sha = $4 and r.status = 'succeeded' and c.reused_execution_id is not null
+                 order by r.created_at desc, r.request_id desc limit 1",
+                &[
+                    Some(&project.tenant.to_string()),
+                    Some(&project.project.to_string()),
+                    Some(&repo.name),
+                    Some(oid),
+                ],
+            )
+            .map_err(dave::pg)?;
+        let Some(id) = found.rows.first().and_then(|row| row[0].clone()) else {
+            return Ok(None);
+        };
+        let run = RunRef {
+            request_id: Uuid::parse_str(&id).map_err(dave::pg)?,
+        };
+        let row = self.green_row(project, repo, &id)?;
+        Ok(Some(ProtectedReuse::prove(
+            project,
+            &row.stored(run),
+            &receipt_keys()?,
+            crate::ci_runs::now_secs(),
+        )))
     }
 
     /// A project's open tickets, by id. A cursor is an id, and it need not be an open ticket any more.
@@ -1113,7 +1180,7 @@ impl Forge {
             .connection()?
             .query(
                 "select r.request_id::text, r.repository, r.commit_sha, r.params->>'workflow_digest', r.status,
-                        c.receipt_digest, s.summary, r.params->>'workflow_version'
+                        c.receipt_digest, s.summary, r.params->>'workflow_version', c.reused_execution_id
                  from service_requests r
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
@@ -1161,8 +1228,14 @@ impl Forge {
             let view = match (field(4).as_str(), &row[5]) {
                 ("queued", _) => RunView::Queued,
                 ("running", _) => RunView::Running,
-                ("succeeded", Some(digest)) => RunView::GreenByReceipt {
-                    receipt_digest: digest.clone(),
+                ("succeeded", Some(digest)) => match &row[8] {
+                    None => RunView::GreenByReceipt {
+                        receipt_digest: digest.clone(),
+                    },
+                    Some(attempt) => RunView::GreenByReuse {
+                        receipt_digest: digest.clone(),
+                        reused_execution: attempt.clone(),
+                    },
                 },
                 ("failed", _) => RunView::Failed {
                     summary: summary("failed"),
@@ -1241,7 +1314,8 @@ impl Forge {
     }
 
     /// The CI runs of this project on one commit, newest first, at most twenty. `receipt_stored` is true when Platform
-    /// verified and stored a receipt for this very commit and the run's own workflow digest.
+    /// verified and stored a receipt for this very commit and the run's own workflow digest. A reused result is not one:
+    /// it lands nothing.
     fn candidate_runs(&self, project: &ProjectRef, oid: &str) -> Result<Vec<Value>, Answer> {
         let r = self
             .connection()?
@@ -1250,6 +1324,7 @@ impl Forge {
                  from service_requests r
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
+                     and c.reused_execution_id is null
                  where r.tenant_id = $1::uuid and r.project_id = $2::uuid and r.kind = 'ci' and r.commit_sha = $3
                  order by r.created_at desc, r.request_id desc limit 20",
                 &[
