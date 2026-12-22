@@ -147,6 +147,7 @@
 pub mod git;
 pub(crate) mod lock;
 pub mod merge_driver;
+pub mod note;
 pub mod paths;
 pub(crate) mod repair;
 pub mod results;
@@ -154,6 +155,7 @@ pub mod schema;
 pub mod sidecar;
 pub mod yaml;
 
+pub use note::{find_noted_commit, CommitNote};
 pub(crate) use paths::is_live_checkout;
 pub use paths::{bootstrap, Bootstrapped, PLAN_BRANCH};
 pub use sidecar::{

@@ -108,7 +108,7 @@ writing.
 | redb, sled | Embedded KV, no remote story (sled stale since 2024). Out. |
 | Automerge / Loro / yrs + iroh | Merge plans, cannot express exclusivity. Out as store; pattern relevant. |
 | **Git as the substrate** | Every clone is a full replica; the only single-master thing is the trunk ref, which is exactly the serialization wanted. Prior art: Fossil, Radicle, git-bug, Beads. **Chosen.** |
-| `forgectl serve` daemon | Fastest status, trivial coordination, but a new server per repo per host and contradicts the README's "no server." Out. |
+| `forgectl serve` daemon | Fastest status, trivial coordination, but a new server per repo per host and contradicts the README's "no server." Out. (22 December 2026: `forgectl-hosted-plan` is a different thing, see "What this does not change".) |
 
 ### Prior art: Radicle collaborative objects
 
@@ -593,6 +593,14 @@ claim/lease work, the re-verify-at-merge and configuration-digest halves of
   build coordinator. Communication with flowd uses gRPC over server-authenticated
   TLS (`docs/flowd-transports.md` §11). The isomorphic, coordinator-free node model
   remains fully preserved.
+  *Amended 2026-12-22 (`ctl-hosted-plan-adapter`):* Platform owns the hosted forge
+  and is ctl's customer (Owner decision, 22 December 2026, recorded in
+  `docs/prototypes/forge-prototype-plan.md` section 3). The engineering choice that
+  follows: a node that serves a hosted project may run `forgectl-hosted-plan`, one
+  loopback HTTP program for one project's plan. It is optional. It holds no state of
+  its own, because every answer is read from the plan store and every write is an
+  ordinary save under the store's lock and compare-and-swap. A node without it is
+  unchanged. "`forgectl serve` … Out" above still stands for a status daemon per repo.
 
 ## Phasing
 

@@ -1,0 +1,58 @@
+//! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
+//!
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>]`
+//!
+//! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
+//! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use forge_ci::hosted_plan_adapter::{parse_listen, serve};
+use forge_hosted_plan::StoreService;
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("forgectl-hosted-plan: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let (mut listen, mut project, mut repo, mut db) = (None, None, None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let slot = match a.as_str() {
+            "--listen" => &mut listen,
+            "--project" => &mut project,
+            "--repo" => &mut repo,
+            "--db" => &mut db,
+            other => return Err(format!("unknown argument {other}")),
+        };
+        *slot = Some(args.next().ok_or(format!("{a} needs a value"))?);
+    }
+    // Before anything is opened: an address that is not loopback is refused whatever else is wrong.
+    let addr = parse_listen(&listen.ok_or("--listen <loopback addr:port> is required")?)?;
+    let project = project.ok_or("--project <id> is required")?;
+    let repo = PathBuf::from(repo.ok_or("--repo <checkout> is required")?);
+    // Relative to where the caller stands, not to the checkout.
+    let db = db
+        .map(|db| std::path::absolute(&db).map_err(|e| format!("--db {db}: {e}")))
+        .transpose()?;
+    std::env::set_current_dir(&repo).map_err(|e| format!("--repo {}: {e}", repo.display()))?;
+    let service = StoreService::open(&project, db)?;
+    let store = service.store().display().to_string();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind {addr}: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        eprintln!("forgectl-hosted-plan: listening on {addr}, project {project}, plan {store}");
+        serve(Arc::new(service), listener).await;
+        Ok(())
+    })
+}

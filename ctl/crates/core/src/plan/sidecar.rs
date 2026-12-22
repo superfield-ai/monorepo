@@ -1095,6 +1095,8 @@ pub struct StoreState {
     /// retry of the same in-memory change is refused again. A session that
     /// has to go on reloads from the disk instead.
     pub bound_refused: bool,
+    /// What the next plan commit says about itself. See [`super::note`].
+    pub note: Option<super::note::CommitNote>,
 }
 
 /// The archived entities a save must leave exactly where it found them, by

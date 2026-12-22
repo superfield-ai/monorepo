@@ -605,7 +605,9 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // A bound entity this save did not change is still part of the set that
     // lands together: an audit edited meanwhile refuses the save too.
     before.recheck_bound(store, &state.baseline, &state.bound);
-    if before.contests_any(&state.bound) {
+    // A noted commit names one caller's whole change, so half of it must not land under that name.
+    let noted = state.note.is_some() && !before.contested.is_empty();
+    if noted || before.contests_any(&state.bound) {
         // Before any file and any sidecar: what depends on a bound entity, an
         // archive move or a cached merge commit, must not land without it.
         // The binding stays, so a retry of this same in-memory change is
@@ -632,7 +634,10 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // stops half way through is entitled to undo *this* and nothing else —
     // the file it never got to is not its to put back, however sure it is
     // about what used to be in it. See [`reconcile`].
-    let mut published = Published::default();
+    let mut published = Published {
+        note: state.note.clone(),
+        ..Published::default()
+    };
     if !state.bound.is_empty() {
         // What the held-back sidecar write will need if it dies after the plan
         // commit: the next load restores it from this record.
@@ -646,6 +651,9 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
             store, &published, &desired, &before, state, failure,
         ));
     }
+
+    // Said once: the next save of this database is another change.
+    state.note = None;
 
     // Pin what this save filed things under, so that the *next* save of this
     // same database resolves the same dates rather than re-running a ladder
@@ -785,6 +793,8 @@ pub(super) struct Published {
     pub(super) writes: Vec<(PathBuf, String)>,
     /// Store-relative paths this save removed from the checkout.
     pub(super) deletes: Vec<PathBuf>,
+    /// What the caller asked this commit to say about itself.
+    pub(super) note: Option<super::note::CommitNote>,
 }
 
 impl Published {

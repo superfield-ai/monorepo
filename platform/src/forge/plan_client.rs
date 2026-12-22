@@ -8,7 +8,8 @@
 //! **The contract.** `POST <base>/plan/calls` with a request that carries a `call_id`.
 //! - `200` carries the reply. It must name the same schema and the same `call_id`, or the outcome is unknown.
 //! - `501` names what ctl has not built.
-//! - Any other `4xx` is a definite refusal that changed nothing.
+//! - Any other `4xx` is a definite refusal that changed nothing. Its body has `retryable`: `409 lost_write` says
+//!   another writer saved first, and the same call sent again may succeed. `409 stale_revision` wants a new read.
 //! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
 //!   same command with the same key. This client never retries.
 
@@ -38,8 +39,8 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 // Approach: one client implements both `PlanStore` and `MergeQueue`. The base URL must be an http loopback
 //           address, because the client sends no credential. A write's `call_id` is the agent and the command's
 //           own idempotency key, so a repeat is the same call.
-// Status: implemented in the isolated library, untested, not wired. Nothing builds one, no setting names a base
-//         URL, and no adapter program exists to answer it.
+// Status: implemented in the isolated library, untested, not wired. Nothing builds one, and no setting names a base
+//         URL. ctl's program `forgectl-hosted-plan` answers it (`ctl/crates/hosted-plan`).
 /// The client. It holds no policy.
 pub struct HostedPlanClient {
     base: String,

@@ -1,0 +1,24 @@
+[package]
+name = "forge-hosted-plan"
+version = "0.25.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "forgectl-hosted-plan"
+path = "src/main.rs"
+
+[dependencies]
+# A hosted write is a forgectl command: the same function the CLI dispatches, so the plan has one set of rules.
+forgectl = { path = "../.." }
+forge-core = { path = "../core" }
+forge-git = { path = "../git" }
+# The route and the listener (`forge_ci::hosted_plan_adapter`).
+forge-ci = { path = "../ci" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+
+[dev-dependencies]
+# The tests put a real in-process flowd behind the gate that `force-close` asks. Dev-only, as in forgectl.
+forge-flowd = { path = "../flowd" }
+libc = "0.2"

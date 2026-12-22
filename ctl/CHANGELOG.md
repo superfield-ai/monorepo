@@ -15,6 +15,11 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   pushed unless a pattern names it. An older forgectl refuses a
   `.forgectl.yaml` that sets the key, so install this release before a repo
   sets it.
+- `forgectl-hosted-plan` is a new program (`ctl-hosted-plan-adapter`). It serves
+  one project's plan to a hosted forge over loopback HTTP, through forgectl's
+  own commands. Its plan commits carry the trailers `Hosted-Call`,
+  `Hosted-Digest`, `Hosted-Member` and `Hosted-Result`. A member can close only
+  a ticket whose branch is on trunk. `forgectl` itself behaves as before.
 
 ## 0.25.0
 

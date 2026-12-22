@@ -1,9 +1,9 @@
-//! The hosted plan contract: what a hosted forge asks of the plan store and the merge queue. Hero Pass candidate
-//! (`docs/prototypes/forge-hero-pass/README.md`).
+//! The hosted plan contract: what a hosted forge asks of the plan store and the merge queue
+//! (`ctl-hosted-plan-adapter`, `docs/prototypes/forge-prototype-plan.md` section 6).
 //!
-//! No forgectl verb, no workctl path and no flowd handler reads this module. It opens no store, takes no lock
-//! and writes nothing. The HTTP side is `forge_ci::hosted_plan_adapter`, which holds these shapes behind a
-//! routing function and has no listener. A hosted service may not link a ctl crate
+//! This module is the wire shapes, their checks and the reads. It opens no store, takes no lock and writes
+//! nothing. The HTTP side is `forge_ci::hosted_plan_adapter`. The program that opens a store and writes it is
+//! `forgectl-hosted-plan` (`crates/hosted-plan`). A hosted service may not link a ctl crate
 //! (`scripts/product-deps.toml`), so it keeps its own copy of the wire shapes, as Platform does for flowd
 //! receipts.
 //!
@@ -25,8 +25,6 @@ pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
 /// Why ctl cannot serve a hosted forge today.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostedPlanUnsupported {
-    /// The adapter program is not built, so no hosted call reaches a plan store.
-    NoWayIn,
     /// Batch and queue records live in a node-local sidecar a second writer never sees (`db_batch.rs`).
     RecordsAreNodeLocal,
     /// `lanes::split_failed_batch` is written and has no caller.
@@ -38,7 +36,6 @@ pub enum HostedPlanUnsupported {
 impl HostedPlanUnsupported {
     pub fn code(&self) -> &'static str {
         match self {
-            HostedPlanUnsupported::NoWayIn => "hosted-plan-no-way-in",
             HostedPlanUnsupported::RecordsAreNodeLocal => "hosted-plan-records-node-local",
             HostedPlanUnsupported::SplitNotWired => "hosted-plan-split-not-wired",
             HostedPlanUnsupported::BatchingAfterSerial => "hosted-plan-batching-after-serial",
@@ -49,9 +46,6 @@ impl HostedPlanUnsupported {
 impl fmt::Display for HostedPlanUnsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let why = match self {
-            HostedPlanUnsupported::NoWayIn => {
-                "no adapter program opens a plan store for a hosted service"
-            }
             HostedPlanUnsupported::RecordsAreNodeLocal => {
                 "batch and queue records are node-local, so a second writer never sees them"
             }
@@ -68,15 +62,79 @@ impl fmt::Display for HostedPlanUnsupported {
 
 impl std::error::Error for HostedPlanUnsupported {}
 
-/// Why one call got no reply.
+/// Why one call got no reply. Every variant but [`Failed`](Self::Failed) changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostedPlanError {
     Unsupported(HostedPlanUnsupported),
     /// The call is malformed. The text names the field.
     Invalid(String),
+    /// The program serves another project's plan.
+    UnknownProject(String),
     UnknownTicket(String),
     /// The ticket was closed as wontfix, which is none of the six states.
     ClosedTicket(String),
+    /// The write named a revision that is no longer the ticket's.
+    StaleRevision {
+        ticket: String,
+        current: String,
+    },
+    /// Another writer saved first. The same call sent again is the whole fix.
+    LostWrite(String),
+    /// An earlier call used this `call_id` with another body.
+    CallIdReused(String),
+    /// A rule of the plan refused the call. `code` is stable.
+    Refused {
+        code: &'static str,
+        detail: String,
+        retryable: bool,
+    },
+    /// The caller may not do this at all.
+    Forbidden {
+        code: &'static str,
+        detail: String,
+    },
+    /// The store, the disk or git failed. Whether the call took effect is unknown.
+    Failed(String),
+}
+
+impl HostedPlanError {
+    /// A plain refusal that a repeat does not fix.
+    pub fn refused(code: &'static str, detail: impl Into<String>) -> Self {
+        HostedPlanError::Refused {
+            code,
+            detail: detail.into(),
+            retryable: false,
+        }
+    }
+
+    /// The stable name of the refusal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            HostedPlanError::Unsupported(u) => u.code(),
+            HostedPlanError::Invalid(_) => "invalid_call",
+            HostedPlanError::UnknownProject(_) => "unknown_project",
+            HostedPlanError::UnknownTicket(_) => "unknown_ticket",
+            HostedPlanError::ClosedTicket(_) => "closed_ticket",
+            HostedPlanError::StaleRevision { .. } => "stale_revision",
+            HostedPlanError::LostWrite(_) => "lost_write",
+            HostedPlanError::CallIdReused(_) => "call_id_reused",
+            HostedPlanError::Refused { code, .. } | HostedPlanError::Forbidden { code, .. } => code,
+            HostedPlanError::Failed(_) => "plan_store_failed",
+        }
+    }
+
+    /// Whether the same call, sent again unchanged, may succeed.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            HostedPlanError::LostWrite(_)
+                | HostedPlanError::Failed(_)
+                | HostedPlanError::Refused {
+                    retryable: true,
+                    ..
+                }
+        )
+    }
 }
 
 impl fmt::Display for HostedPlanError {
@@ -84,8 +142,26 @@ impl fmt::Display for HostedPlanError {
         match self {
             HostedPlanError::Unsupported(u) => u.fmt(f),
             HostedPlanError::Invalid(why) => write!(f, "invalid call: {why}"),
+            HostedPlanError::UnknownProject(id) => write!(f, "this program serves no project {id}"),
             HostedPlanError::UnknownTicket(id) => write!(f, "no ticket {id}"),
             HostedPlanError::ClosedTicket(id) => write!(f, "ticket {id} is closed"),
+            HostedPlanError::StaleRevision { ticket, current } => write!(
+                f,
+                "ticket {ticket} is at revision {current}; read it again before writing"
+            ),
+            HostedPlanError::LostWrite(why) => {
+                write!(
+                    f,
+                    "another writer saved first, send the same call again: {why}"
+                )
+            }
+            HostedPlanError::CallIdReused(id) => {
+                write!(f, "call_id {id} already named another call")
+            }
+            HostedPlanError::Refused { detail, .. } | HostedPlanError::Forbidden { detail, .. } => {
+                f.write_str(detail)
+            }
+            HostedPlanError::Failed(why) => write!(f, "the plan store failed: {why}"),
         }
     }
 }
@@ -104,8 +180,8 @@ impl From<HostedPlanUnsupported> for HostedPlanError {
 //           `flowd_platform_executor` does for flowd, and this module is its contract. Every request carries a
 //           `call_id`, so a repeat after a lost reply is the same call. A write names the revision it read.
 //           Who asked is a name the service authenticated: this store records it and never checks it.
-// Status: the shapes, `check` and `read` are implemented and untested. `read` projects a plan already in memory
-//         and is called by nothing. Every write refuses with `NoWayIn`, and so does the adapter.
+// Status: implemented, compile only, untested. `forgectl-hosted-plan` serves it (`crates/hosted-plan`), and nothing
+//         starts that program. A ticket's `close` is `force-close --merged` only.
 /// The six states a feature moves through. Most are derived, not set by hand (`ctl/docs/prd.md`, P1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -221,8 +297,96 @@ pub struct HostedTicket {
     /// The first line of the feature's problem. forgectl holds no separate title.
     pub title: String,
     pub state: HostedState,
-    /// A digest of the whole record. A write names the one it read, and a stale one is refused.
+    /// A digest of what this contract can show or change about the ticket, so a sync, a claim or a CI verdict
+    /// does not move it. A write names the one it read, and a stale one is refused.
     pub revision: String,
+    /// The template's fields by name, in the reply to `read-ticket` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, String>>,
+}
+
+/// The fields a hosted ticket may carry: the ones a feature holds. A list is one item per line.
+pub const TICKET_FIELDS: [&str; 6] = [
+    "problem",
+    "criteria",
+    "test_plan",
+    "handoff",
+    "risk",
+    "touchpoints",
+];
+
+/// The longest `call_id` or `member`.
+const MAX_NAME: usize = 256;
+
+/// The fields of one write, read out of the wire's strings. `None` means the call did not name the field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TicketFields {
+    pub problem: Option<String>,
+    pub criteria: Option<Vec<String>>,
+    pub test_plan: Option<Vec<String>>,
+    pub handoff: Option<String>,
+    pub risk: Option<u8>,
+    pub touchpoints: Option<Vec<String>>,
+}
+
+impl TicketFields {
+    /// An unknown name is refused: a dropped field is a lost write nobody hears about.
+    pub fn parse(fields: &BTreeMap<String, String>) -> Result<TicketFields, HostedPlanError> {
+        let lines = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let mut out = TicketFields::default();
+        for (name, value) in fields {
+            match name.as_str() {
+                "problem" if value.trim().is_empty() => {
+                    return Err(HostedPlanError::Invalid(
+                        "the field problem is blank".into(),
+                    ))
+                }
+                "problem" => out.problem = Some(value.trim().to_string()),
+                "criteria" => out.criteria = Some(lines(value)),
+                "test_plan" => out.test_plan = Some(lines(value)),
+                "handoff" => out.handoff = Some(value.trim_end().to_string()),
+                "touchpoints" => out.touchpoints = Some(lines(value)),
+                "risk" => {
+                    let risk = value.trim().parse::<u8>().ok();
+                    match risk.filter(|r| (1..=10).contains(r)) {
+                        Some(risk) => out.risk = Some(risk),
+                        None => {
+                            return Err(HostedPlanError::Invalid(format!(
+                                "the field risk is {value:?}, not a number from 1 to 10"
+                            )))
+                        }
+                    }
+                }
+                other => {
+                    return Err(HostedPlanError::Invalid(format!(
+                        "the plan holds no field {other:?}; it holds {}",
+                        TICKET_FIELDS.join(", ")
+                    )))
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn of(feature: &Feature) -> BTreeMap<String, String> {
+        [
+            ("problem", feature.problem.clone()),
+            ("criteria", feature.acceptance_criteria.join("\n")),
+            ("test_plan", feature.test_plan.join("\n")),
+            ("handoff", feature.agent_handoff.clone()),
+            ("risk", feature.risk.to_string()),
+            ("touchpoints", feature.expected_touchpoints.join("\n")),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
+    }
 }
 
 /// One ticket in the line.
@@ -265,12 +429,18 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
         validate_entity_id(field, value).map_err(HostedPlanError::Invalid)
     };
     id("call", &request.call_id)?;
+    if request.call_id.len() > MAX_NAME {
+        return invalid(format!("call_id is over {MAX_NAME} bytes"));
+    }
     id("project", &request.project)?;
     let named = |field: &str, value: &str| {
         if value.trim().is_empty() || value.chars().any(char::is_control) {
             return Err(HostedPlanError::Invalid(format!(
                 "{field} is empty or not one line"
             )));
+        }
+        if value.len() > 4096 || (field == "member" && value.len() > MAX_NAME) {
+            return Err(HostedPlanError::Invalid(format!("{field} is too long")));
         }
         Ok(())
     };
@@ -281,19 +451,30 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
             ticket,
             branch,
             member,
-            ..
+            fields,
         } => {
             id("ticket", ticket)?;
             named("branch", branch)?;
+            if TicketFields::parse(fields)?.problem.is_none() {
+                return invalid("the field problem is missing".into());
+            }
             named("member", member)
         }
         HostedPlanCall::EditTicket {
             ticket,
             revision,
             member,
-            ..
+            fields,
+        } => {
+            id("ticket", ticket)?;
+            named("revision", revision)?;
+            if fields.is_empty() {
+                return invalid("the edit names no field".into());
+            }
+            TicketFields::parse(fields)?;
+            named("member", member)
         }
-        | HostedPlanCall::CloseTicket {
+        HostedPlanCall::CloseTicket {
             ticket,
             revision,
             member,
@@ -341,11 +522,22 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
     }
 }
 
-fn ticket_of(feature: &Feature, state: HostedState) -> Result<HostedTicket, HostedPlanError> {
-    // Through a `Value`, so the keys are sorted and the digest does not depend on field order.
-    let record = serde_json::to_value(feature)
-        .map_err(|e| HostedPlanError::Invalid(format!("feature {}: {e}", feature.id)))?;
-    Ok(HostedTicket {
+/// The ticket as the contract shows it. `None` for a feature that is wontfix.
+pub fn ticket_of(feature: &Feature) -> Option<HostedTicket> {
+    let state = HostedState::of(feature.status)?;
+    // The lists stay lists here, so two items never read as one item with a line break in it.
+    let record = serde_json::json!({
+        "id": feature.id,
+        "branch": feature.branch_name,
+        "problem": feature.problem,
+        "criteria": feature.acceptance_criteria,
+        "test_plan": feature.test_plan,
+        "handoff": feature.agent_handoff,
+        "risk": feature.risk,
+        "touchpoints": feature.expected_touchpoints,
+        "merged": state == HostedState::Merged,
+    });
+    Some(HostedTicket {
         id: feature.id.clone(),
         branch: feature.branch_name.clone(),
         title: feature
@@ -357,35 +549,43 @@ fn ticket_of(feature: &Feature, state: HostedState) -> Result<HostedTicket, Host
             .to_string(),
         state,
         revision: format!("sha256:{}", digest_lines([record.to_string()])),
+        fields: None,
     })
 }
 
-/// Answer a read from a plan already in memory. A write is refused: it needs the store's lock and its
-/// compare-and-swap. The queue it reports is this node's own, so a second node may hold another one
+/// The ticket `id` of `db`, or why there is none. An archived ticket is a stub until the caller thaws it.
+pub fn find<'a>(
+    db: &'a Database,
+    id: &str,
+) -> Result<(&'a Feature, HostedTicket), HostedPlanError> {
+    let feature = db
+        .features
+        .get(id)
+        .ok_or_else(|| HostedPlanError::UnknownTicket(id.to_string()))?;
+    let ticket = ticket_of(feature).ok_or_else(|| HostedPlanError::ClosedTicket(id.to_string()))?;
+    Ok((feature, ticket))
+}
+
+/// Answer a read from a plan already in memory. A write is not a read, and is refused as one: it needs the
+/// store's lock and its compare-and-swap. The queue it reports is this node's own, so a second node may hold another one
 /// ([`require_shared_records`]).
 pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, HostedPlanError> {
     match call {
         HostedPlanCall::ListTickets {} => {
             let mut tickets = Vec::new();
             for feature in db.features.values() {
-                match HostedState::of(feature.status) {
-                    None | Some(HostedState::Merged) => {}
-                    Some(state) => tickets.push(ticket_of(feature, state)?),
+                match ticket_of(feature) {
+                    Some(ticket) if ticket.state != HostedState::Merged => tickets.push(ticket),
+                    _ => {}
                 }
             }
             tickets.sort_by(|a, b| a.id.cmp(&b.id));
             Ok(HostedPlanReply::Tickets { tickets })
         }
         HostedPlanCall::ReadTicket { ticket } => {
-            let feature = db
-                .features
-                .get(ticket)
-                .ok_or_else(|| HostedPlanError::UnknownTicket(ticket.clone()))?;
-            let state = HostedState::of(feature.status)
-                .ok_or_else(|| HostedPlanError::ClosedTicket(ticket.clone()))?;
-            Ok(HostedPlanReply::Ticket {
-                ticket: ticket_of(feature, state)?,
-            })
+            let (feature, mut ticket) = find(db, ticket)?;
+            ticket.fields = Some(TicketFields::of(feature));
+            Ok(HostedPlanReply::Ticket { ticket })
         }
         HostedPlanCall::ReadQueue {} => Ok(HostedPlanReply::Queue {
             entries: db
@@ -399,7 +599,7 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
                 })
                 .collect(),
         }),
-        _ => Err(HostedPlanUnsupported::NoWayIn.into()),
+        _ => Err(HostedPlanError::Invalid("the call is not a read".into())),
     }
 }
 

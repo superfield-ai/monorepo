@@ -20,7 +20,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 | Melt     | `melt/crates/melt-flow/src/run_port.rs`       | A run port for command steps, which declines                                                                                |
 | Melt     | `melt/crates/melt-ui/src/read_only_page.rs`   | The read-only page model, its Chord spec and its text form                                                                  |
 | ctl      | `ctl/crates/core/src/hosted_plan.rs`          | The hosted plan contract, ticket reads, the serial head                                                                     |
-| ctl      | `ctl/crates/ci/src/hosted_plan_adapter.rs`    | The HTTP answer of the adapter as a pure function. No listener                                                              |
+| ctl      | `ctl/crates/ci/src/hosted_plan_adapter.rs`    | The HTTP answer and the loopback listener. The program is `forgectl-hosted-plan` (`ctl/crates/hosted-plan`)                 |
 | ctl      | `ctl/crates/flowd-protocol/src/forge_host.rs` | Workflow registration and the reuse receipt                                                                                 |
 | ctl      | `ctl/crates/rustc-cache/src/live_refs.rs`     | Entries sorted by reference, and who may write the store                                                                    |
 | Platform | `platform/src/forge/`                         | `code`, `workflows`, `ci`, `members`, `tickets`, `plan_client`, `queue`, `ci_memory`, `build_cache`, `pages`, `api`, `flow` |
@@ -34,7 +34,7 @@ Pre-existing code changed in three small ways. Ten library roots gained `pub mod
 ### Phase 1: scaffold
 
 - **Real reads and computations.** The parts that need no authority now do their work: branch and commit lists, write sets, a candidate preview, equality by meaning, workflow digests, template checks, live commits, store sorting and page text. Each is untested, and no product path reaches it.
-- **The hosted plan has two sides.** ctl owns the contract and the adapter's routing, modelled on `ctl/crates/ci/src/platform_executor.rs`. Platform owns an HTTP client with its own copy of the wire names. It links no ctl crate. Nothing builds the client, and no program listens.
+- **The hosted plan has two sides.** ctl owns the contract and the adapter's routing, modelled on `ctl/crates/ci/src/platform_executor.rs`. Platform owns an HTTP client with its own copy of the wire names. It links no ctl crate. `forgectl-hosted-plan` listens (`ctl-hosted-plan-adapter`, built after the pass). Nothing builds the client.
 - **The reuse receipt belongs to flowd.** Its payload names the new request, the run it reuses and the matched fingerprint. Signing refuses.
 - **The queue has an actor.** `system:forge-queue` files, the entering agent is on the usage row, and the tenant pays. The billing call refuses.
 
@@ -75,7 +75,7 @@ These refuse on every call:
 - **Sharp:** `compose_candidate`, `require_plain_push_merge`, `require_server_resolutions`, `select_from_commit`, `require_load_test`, and every verb but `symbol-selection` in the default build.
 - **FastEnv:** `require_ci_parity`, `require_reflink`, `step_reads`.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, `JobRunPort::run`.
-- **ctl:** the adapter's `Unbuilt`, `require_shared_records`, `require_wired_split`, `register_workflow`, `sign_reuse`, `free_by_reference`.
+- **ctl:** `require_shared_records`, `require_wired_split`, `register_workflow`, `sign_reuse`, `free_by_reference`.
 - **Platform:** every `Unbuilt` method, `SharpEngine::compose`, `job_mounts`, `set_policy`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
 
 Known limits of the code that does work:
@@ -103,7 +103,7 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 | Blocker                                                                                                                      | Owner        |
 | ---------------------------------------------------------------------------------------------------------------------------- | ------------ |
 | The merge verbs sit behind a feature flag. No batch compose, no server-kept resolutions, no selection from a bare repository | Sharp        |
-| No program serves the plan. Batch and queue records are node-local. The failed-batch split has no caller                     | ctl          |
+| Batch and queue records are node-local. The failed-batch split has no caller                                                 | ctl          |
 | No call registers a workflow or resolves a manifest digest. No reuse receipt is signed or verified                           | ctl          |
 | `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                                    | ctl, owner   |
 | No CI parity proof, no proven reflink between two volumes, no step read record                                               | FastEnv      |
