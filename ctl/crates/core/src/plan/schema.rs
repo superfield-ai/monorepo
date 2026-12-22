@@ -122,6 +122,13 @@ pub const FORCE_CLOSE_FORMAT_VERSION: u32 = 8;
 pub const FORCE_CLOSE_FORMAT_MARKER: &str =
     "8 upgrade forgectl past 0.23.0: force-closed, not damaged";
 
+/// The version of a `plan.yaml` that carries `queue_split_budget`, and of no other file
+/// (`ctl-failed-batch-split-wired`). A plan that never sets one keeps [`PLAN_FORMAT_VERSION`] and its bytes.
+///
+/// A build that does not know the key would ignore it and drop it at its next save. It reads this number as a newer
+/// file instead: it loads the plan, and refuses every save by the file's name until it is upgraded.
+pub const QUEUE_POLICY_FORMAT_VERSION: u32 = 9;
+
 /// What every textual `format_version` carries after its number.
 const FORMAT_MARKER_PHRASE: &str = " upgrade forgectl ";
 
@@ -194,6 +201,10 @@ pub struct PlanFile {
     pub format_version: u32,
     pub ci_command: String,
     pub default_branch: String,
+    /// The most flowd runs a split of a failed candidate may spend. Absent until someone sets it. See
+    /// [`QUEUE_POLICY_FORMAT_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_split_budget: Option<u32>,
 }
 
 /// The `plan.yaml` ancestor: every key optional, because a v0 file predates
@@ -212,6 +223,7 @@ impl From<PlanFileV0> for PlanFile {
             format_version: PLAN_FORMAT_VERSION,
             ci_command: v0.ci_command,
             default_branch: v0.default_branch,
+            queue_split_budget: None,
         }
     }
 }
@@ -219,9 +231,13 @@ impl From<PlanFileV0> for PlanFile {
 impl PlanFile {
     pub fn from_database(db: &Database) -> Self {
         PlanFile {
-            format_version: PLAN_FORMAT_VERSION,
+            format_version: match db.queue_split_budget {
+                Some(_) => QUEUE_POLICY_FORMAT_VERSION,
+                None => PLAN_FORMAT_VERSION,
+            },
             ci_command: db.ci_command.clone(),
             default_branch: db.default_branch.clone(),
+            queue_split_budget: db.queue_split_budget,
         }
     }
 
@@ -235,6 +251,7 @@ impl PlanFile {
     pub fn apply(&self, db: &mut Database) {
         db.ci_command = self.ci_command.clone();
         db.default_branch = self.default_branch.clone();
+        db.queue_split_budget = self.queue_split_budget;
     }
 }
 
@@ -1395,7 +1412,7 @@ fn declared_version(text: &str) -> u32 {
 }
 
 pub fn read_plan_file(text: &str) -> Result<FileRead<PlanFile>, String> {
-    read_versioned::<PlanFile, PlanFileV0>(text)
+    read_versioned_up_to::<PlanFile, PlanFileV0>(text, QUEUE_POLICY_FORMAT_VERSION)
 }
 
 pub fn read_feature_file(text: &str) -> Result<FileRead<FeatureFileV1>, String> {

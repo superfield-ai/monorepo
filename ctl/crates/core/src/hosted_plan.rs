@@ -280,6 +280,15 @@ pub enum HostedPlanCall {
         member: String,
     },
     ReadQueue {},
+    ReadQueuePolicy {},
+    /// Set the project's queue policy. A serial policy with no split budget is the default and takes the setting out.
+    SetQueuePolicy {
+        policy: QueuePolicy,
+        /// Has to be true to store a split budget: every `forgectl` too old to know it then refuses to save this plan.
+        #[serde(default)]
+        lock_out_older_forgectl: bool,
+        member: String,
+    },
     QueueEnter {
         ticket: String,
         branch_sha: String,
@@ -332,6 +341,7 @@ impl HostedPlanCall {
                 | HostedPlanCall::ReadQuestion { .. }
                 | HostedPlanCall::ReadTicket { .. }
                 | HostedPlanCall::ReadQueue {}
+                | HostedPlanCall::ReadQueuePolicy {}
         )
     }
 }
@@ -567,6 +577,9 @@ pub enum HostedPlanReply {
     Queue {
         entries: Vec<HostedQueueEntry>,
     },
+    QueuePolicy {
+        policy: QueuePolicy,
+    },
     QueuePosition {
         position: usize,
     },
@@ -620,7 +633,18 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
         Ok(())
     };
     match &request.call {
-        HostedPlanCall::ListTickets {} | HostedPlanCall::ReadQueue {} => Ok(()),
+        HostedPlanCall::ListTickets {}
+        | HostedPlanCall::ReadQueue {}
+        | HostedPlanCall::ReadQueuePolicy {} => Ok(()),
+        HostedPlanCall::SetQueuePolicy { policy, member, .. } => {
+            if let QueuePolicy::Serial {
+                split_budget: Some(0),
+            } = policy
+            {
+                return invalid("split_budget is 0, and a split needs at least one run".into());
+            }
+            named("member", member)
+        }
         HostedPlanCall::ReadTicket { ticket }
         | HostedPlanCall::ReadCandidate { ticket }
         | HostedPlanCall::ReadQuestion { ticket }
@@ -845,6 +869,9 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
                 })
                 .collect(),
         }),
+        HostedPlanCall::ReadQueuePolicy {} => Ok(HostedPlanReply::QueuePolicy {
+            policy: QueuePolicy::of(db),
+        }),
         HostedPlanCall::ReadCandidate { ticket } => {
             find(db, ticket)?;
             Ok(HostedPlanReply::Candidate {
@@ -888,13 +915,17 @@ pub fn require_shared_records(db: &Database) -> Result<(), HostedPlanUnsupported
 // Approach: a candidate is trunk plus the tickets ahead plus the ticket. `forge_workflow::hosted_queue` composes it
 //           through a trait, stores it as a batch record and lands it through the batch path. Only flowd's run
 //           ledger makes one green.
-// Status: implemented for `Serial`, compile only, untested. `Batched` refuses.
+// Status: implemented for `Serial`, compile only, untested. `Batched` refuses. The split budget is set per project by
+//         `set-queue-policy`, and `forgectl queue-split` reads it.
 /// A project's queue policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(tag = "policy", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum QueuePolicy {
     /// One ticket at a time: trunk plus the tickets ahead plus it.
-    Serial,
+    Serial {
+        /// The most flowd runs `forgectl queue-split` spends when nobody names a number. `None` until it is set.
+        split_budget: Option<u32>,
+    },
     Batched {
         max_batch: u32,
         longest_wait_secs: u64,
@@ -903,10 +934,17 @@ pub enum QueuePolicy {
 }
 
 impl QueuePolicy {
+    /// The policy of `db`'s project. Its one stored setting is the split budget in `plan.yaml`.
+    pub fn of(db: &Database) -> QueuePolicy {
+        QueuePolicy::Serial {
+            split_budget: db.queue_split_budget,
+        }
+    }
+
     /// Refuse a policy the queue does not run yet.
     pub fn require_built(self) -> Result<(), HostedPlanUnsupported> {
         match self {
-            QueuePolicy::Serial => Ok(()),
+            QueuePolicy::Serial { .. } => Ok(()),
             QueuePolicy::Batched { .. } => Err(HostedPlanUnsupported::BatchingAfterSerial),
         }
     }

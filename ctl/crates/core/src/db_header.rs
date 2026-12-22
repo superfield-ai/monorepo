@@ -113,6 +113,11 @@ pub struct Database {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub answers: HashMap<String, crate::types::TermAnswer>,
 
+    /// The most flowd runs a split of a failed candidate may spend, set per project. It lives in `plan.yaml`
+    /// ([`crate::plan::schema::QUEUE_POLICY_FORMAT_VERSION`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_split_budget: Option<u32>,
+
     /// What the plan store looked like when this database was loaded.
     ///
     /// Holds the text of every file the load read, so a save can diff its

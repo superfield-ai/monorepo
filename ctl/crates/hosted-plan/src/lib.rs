@@ -13,9 +13,10 @@ use forge_ci::hosted_plan_adapter::PlanService;
 use forge_core::config::{Config, Overrides};
 use forge_core::exit::EXIT_CAPABILITY;
 use forge_core::hosted_plan::{
-    self, HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanRequest, HostedState,
-    HostedTicket, HostedWithdrawal, TicketFields,
+    self, HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanRequest,
+    HostedPlanUnsupported, HostedState, HostedTicket, HostedWithdrawal, QueuePolicy, TicketFields,
 };
+use forge_core::plan::schema::QUEUE_POLICY_FORMAT_VERSION;
 use forge_core::plan::{find_noted_commit, CommitNote, SaveOutcome};
 use forge_core::{claim_state, ClaimState, Database, FeatureKind, FeatureStatus};
 use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
@@ -256,6 +257,20 @@ fn apply(
                 member: member.clone(),
             })
         }
+        HostedPlanCall::SetQueuePolicy {
+            policy,
+            lock_out_older_forgectl,
+            member,
+        } => {
+            set_queue_policy(db, *policy, *lock_out_older_forgectl)?;
+            Ok(Done {
+                reply: HostedPlanReply::QueuePolicy {
+                    policy: QueuePolicy::of(db),
+                },
+                subject: "set-queue-policy".into(),
+                member: member.clone(),
+            })
+        }
         HostedPlanCall::RequestWithdrawal {
             ticket,
             revision,
@@ -324,6 +339,29 @@ fn apply(
             queue_call(db, composer, call)
         }
     }
+}
+
+/// Store the policy in `plan.yaml`. The first split budget raises that file's format version, which shuts out every
+/// `forgectl` that does not know it, so it needs `lock_out`.
+fn set_queue_policy(
+    db: &mut Database,
+    policy: QueuePolicy,
+    lock_out: bool,
+) -> Result<(), HostedPlanError> {
+    policy.require_built()?;
+    let QueuePolicy::Serial { split_budget } = policy else {
+        return Err(HostedPlanUnsupported::BatchingAfterSerial.into());
+    };
+    if split_budget.is_some() && db.queue_split_budget.is_none() && !lock_out {
+        return Err(HostedPlanError::refused(
+            "older_forgectl_locked_out",
+            format!(
+                "a split budget raises plan.yaml to format version {QUEUE_POLICY_FORMAT_VERSION}: every forgectl without that version, 0.25.0 and older included, still reads this plan and refuses to save it. Send lock_out_older_forgectl: true to accept that"
+            ),
+        ));
+    }
+    db.queue_split_budget = split_budget;
+    Ok(())
 }
 
 /// Take `id` out of the line, give up its claim and note the request on its handoff. The status is left to

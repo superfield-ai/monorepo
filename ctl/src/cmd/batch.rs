@@ -36,9 +36,10 @@ pub enum BatchCommands {
     /// fault is known. That ticket leaves the queue. Nothing lands.
     QueueSplit {
         ticket: String,
-        /// The most flowd runs to spend.
+        /// The most flowd runs to spend. Without it, the project's split budget
+        /// applies. A project that has none needs this flag.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        budget: u32,
+        budget: Option<u32>,
         /// Let each run go on after its first failure.
         #[arg(long)]
         no_fail_fast: bool,
@@ -119,6 +120,12 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
             no_fail_fast,
         } => {
             use forge_workflow::hosted_queue::{split_failed, PlainGit};
+            let Some(budget) = budget.or(db.queue_split_budget) else {
+                eprintln!(
+                    "queue-split: no_split_budget: this project sets no split budget. Pass --budget <N>."
+                );
+                return CommandOutcome::refused();
+            };
             let options = forge_workflow::CiOptions { no_fail_fast };
             let dir = rules::repo_dir(db).map_or_else(|| PathBuf::from("."), PathBuf::from);
             match split_failed(db, &PlainGit, &ticket, budget, options, &dir, now) {

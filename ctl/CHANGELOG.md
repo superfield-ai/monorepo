@@ -43,6 +43,12 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   queue, gives up its claim and notes the reason on its handoff. The ticket
   stays open, and `list-tickets` shows the request. Only the owner drops work,
   with `force-close --wontfix`. Untested.
+- A project may store a split budget (`ctl-failed-batch-split-wired`). The
+  hosted call `set-queue-policy` writes `queue_split_budget` to `plan.yaml`,
+  and `queue-split` uses it when `--budget` is left out. The key raises that
+  one file to format version 9, so an older `forgectl` still reads the plan and
+  refuses to save it. The call needs `lock_out_older_forgectl`. A plan that
+  never sets it keeps its bytes. Untested.
 
 ## 0.25.0
 
