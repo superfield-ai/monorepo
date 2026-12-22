@@ -135,7 +135,7 @@ fn main() {
     for error in pages::model_errors() {
         println!("page model: {error}");
     }
-    if let Err(e) = build_cache::require_storage_price() {
+    if let Err(e) = build_cache::require_storage_price(None) {
         println!("billing: REFUSED {e}");
     }
     for d in DISCONNECTED {

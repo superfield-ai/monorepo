@@ -123,8 +123,9 @@ pub fn require_project_reader(member: &Member, project: &ProjectRef) -> Result<(
 // Approach: the queue files as the system actor `system:forge-queue`. In a serial queue each candidate belongs to
 //           one ticket, so the usage row names the agent that entered that ticket. The tenant pays, since a tenant
 //           has one balance. Every usage row then still names an agent (`platform/docs/billing.md`).
-// Status: `QueueFiling` only describes who would be named. `require_queue_run_billing` always refuses: no request
-//         has a system actor as its requester today, and `billing.rs` writes no row for one.
+// Status: implemented, compile only, untested. The filed request stores the entering agent as its agent, so the
+//         ledger's own path bills the tenant and names that agent (`src/requests.rs`, `record_completion_usage`).
+//         `src/billing.rs`, `audit_queue_filing`, records the system actor. Nothing files a queue run yet.
 /// The system actor a queue run is filed by. It is not a member and holds no session.
 pub const FORGE_QUEUE_ACTOR: &str = "system:forge-queue";
 
@@ -142,18 +143,41 @@ impl QueueFiling {
     }
 }
 
-/// Whether a queue run can be metered. Always refused.
+/// Whether a queue run names a tenant to bill and an agent for the usage row. The database check, that the agent is a
+/// live agent of that tenant, is `src/billing.rs`, `audit_queue_filing`.
 pub fn require_queue_run_billing(filing: &QueueFiling) -> Result<(), ForgeError> {
-    Err(Unsupported::new(
-        "forge_queue_run_billing_unbuilt",
-        Component::Platform,
-        "platform-forge-queue-actor-and-billing",
-    )
-    .because(format!(
-        "{} cannot file a request, so no usage row can name agent {} for tenant {}",
-        filing.filed_by(),
-        filing.entered_by,
-        filing.tenant
+    if filing.tenant.is_nil() || filing.entered_by.is_nil() {
+        return Err(ForgeError::failed(
+            "forge_queue_run_names_nobody",
+            format!(
+                "{} files a run for a tenant and an agent",
+                filing.filed_by()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// How every idempotency key of a queue run starts. A member's own request may not use it.
+pub const QUEUE_KEY_PREFIX: &str = "system:forge-queue:";
+
+/// The idempotency key of the queue's run of one workflow on one candidate, so a retry files no second run and bills
+/// no second unit. `workflow_digest` is `sha256:` and 64 hex digits.
+pub fn queue_run_key(candidate_oid: &str, workflow_digest: &str) -> Result<String, ForgeError> {
+    let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let digest = workflow_digest.strip_prefix("sha256:").unwrap_or("");
+    if !matches!(candidate_oid.len(), 40 | 64) || !hex(candidate_oid) {
+        return Err(ForgeError::failed("forge_invalid_candidate", candidate_oid));
+    }
+    if digest.len() != 64 || !hex(digest) {
+        return Err(ForgeError::failed(
+            "forge_invalid_workflow_digest",
+            workflow_digest,
+        ));
+    }
+    // A request's key holds at most 128 characters. 40 hex digits of the digest still name one workflow.
+    Ok(format!(
+        "{QUEUE_KEY_PREFIX}{candidate_oid}:{}",
+        &digest[..40]
     ))
-    .into())
 }

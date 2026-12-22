@@ -9,25 +9,36 @@
 //! {
 //!   "plan_timeout_secs": 30,
 //!   "symbol_selection": false,
+//!   "build_store": {
+//!     "program": "/opt/superfield/bin/forge-rustc-cache",
+//!     "root": "/srv/platform-build-store",
+//!     "max_budget_bytes": 34359738368,
+//!     "sweep_secs": 3600
+//!   },
 //!   "projects": [
 //!     {
 //!       "project": "3f0c2b1e-8a43-4f6e-9f57-0c6b7f1f2a10",
 //!       "repository": "app",
 //!       "plan": "http://127.0.0.1:7071",
 //!       "landing_workflow": "sha256:<the version whose green lands a candidate>",
-//!       "readers": ["<the pairing address of a paired browser>"]
+//!       "readers": ["<the pairing address of a paired browser>"],
+//!       "fills_build_store": true
 //!     }
 //!   ]
 //! }
 //! ```
+//!
+//! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
+//! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::build_store::StoreSettings;
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
 use super::workflows::WorkflowDigest;
@@ -42,6 +53,9 @@ pub const WORKER_ENV: &[&str] = &[CONFIG_ENV];
 const DEFAULT_PLAN_TIMEOUT_SECS: u64 = 30;
 /// The longest a file may ask for.
 const MAX_PLAN_TIMEOUT_SECS: u64 = 300;
+/// The time between two sweeps of the build stores when the file does not say. It is also the longest a file may ask
+/// for, because the storage meter samples once an hour and bills no hour it missed.
+const DEFAULT_SWEEP_SECS: u64 = 3600;
 /// The largest file.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// The length of a pairing address (`pairing.rs`, `ADDRESS_LEN`).
@@ -68,6 +82,48 @@ struct File {
     symbol_selection: bool,
     #[serde(default)]
     projects: Vec<FileProject>,
+    #[serde(default)]
+    build_store: Option<FileBuildStore>,
+}
+
+/// The stores of compiled crates on this host (`build_store.rs`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBuildStore {
+    /// The absolute path of ctl's `forge-rustc-cache`.
+    program: PathBuf,
+    /// An absolute directory that exists. No job may reach it.
+    root: PathBuf,
+    /// The most bytes one tenant's store may be set to hold.
+    max_budget_bytes: u64,
+    #[serde(default)]
+    sweep_secs: Option<u64>,
+}
+
+impl FileBuildStore {
+    fn checked(self) -> Result<StoreSettings, String> {
+        if !self.program.is_absolute() || !self.program.is_file() {
+            return Err("build_store.program must be the absolute path of a file".to_string());
+        }
+        if !self.root.is_absolute() || !self.root.is_dir() {
+            return Err("build_store.root must be an absolute directory that exists".to_string());
+        }
+        if self.max_budget_bytes == 0 {
+            return Err("build_store.max_budget_bytes must be over 0".to_string());
+        }
+        let sweep = self.sweep_secs.unwrap_or(DEFAULT_SWEEP_SECS);
+        if !(60..=DEFAULT_SWEEP_SECS).contains(&sweep) {
+            return Err(format!(
+                "build_store.sweep_secs must be 60 to {DEFAULT_SWEEP_SECS}"
+            ));
+        }
+        Ok(StoreSettings {
+            program: self.program,
+            root: self.root,
+            max_budget_bytes: self.max_budget_bytes,
+            sweep_every: Duration::from_secs(sweep),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,6 +143,9 @@ struct FileProject {
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
+    /// Whether the trunk of this project's repository fills the tenant's build store.
+    #[serde(default)]
+    fills_build_store: bool,
 }
 
 /// What the file says about one project.
@@ -96,6 +155,7 @@ struct ProjectConfig {
     plan: Option<HostedPlanClient>,
     landing_workflow: Option<WorkflowDigest>,
     readers: Vec<String>,
+    fills_build_store: bool,
 }
 
 /// The forge's configuration. Holding one means the forge is on. It says nothing about a tenant: a project's tenant
@@ -104,6 +164,7 @@ struct ProjectConfig {
 pub struct ForgeConfig {
     symbol_selection: bool,
     projects: BTreeMap<Uuid, ProjectConfig>,
+    build_store: Option<StoreSettings>,
 }
 
 impl ForgeConfig {
@@ -137,6 +198,7 @@ impl ForgeConfig {
                 "plan_timeout_secs must be 1 to {MAX_PLAN_TIMEOUT_SECS}"
             ));
         }
+        let build_store = file.build_store.map(FileBuildStore::checked).transpose()?;
         let mut projects = BTreeMap::new();
         let mut services = BTreeMap::new();
         for entry in file.projects {
@@ -174,11 +236,18 @@ impl ForgeConfig {
                     format!("project {id}: landing_workflow is not a workflow version")
                 })?),
             };
+            if entry.fills_build_store && (build_store.is_none() || plan.is_none()) {
+                // The plan service names the open tickets, and without them nothing may be freed.
+                return Err(format!(
+                    "project {id} fills the build store, so it needs build_store and a plan"
+                ));
+            }
             let config = ProjectConfig {
                 repository: entry.repository,
                 plan,
                 landing_workflow,
                 readers: entry.readers,
+                fills_build_store: entry.fills_build_store,
             };
             if projects.insert(id, config).is_some() {
                 return Err(format!("project {id} appears twice"));
@@ -187,7 +256,23 @@ impl ForgeConfig {
         Ok(ForgeConfig {
             symbol_selection: file.symbol_selection,
             projects,
+            build_store,
         })
+    }
+
+    /// The build stores of this host. Without the setting every store call refuses.
+    pub fn build_store(&self) -> Result<&StoreSettings, ForgeError> {
+        self.build_store
+            .as_ref()
+            .ok_or_else(super::build_cache::unbuilt)
+    }
+
+    /// The projects whose trunk fills their tenant's build store.
+    pub fn build_store_projects(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.projects
+            .iter()
+            .filter(|(_, p)| p.fills_build_store)
+            .map(|(id, _)| *id)
     }
 
     /// The plan service of a project. The caller has already found the project in its own tenant.

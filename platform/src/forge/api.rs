@@ -382,23 +382,23 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "Set the project's queue policy. Needs an Idempotency-Key header.",
     ),
     // Cache.
-    refused(read(
+    read(
         "cache.stats",
         "cache",
         "/v1/cache",
         "build_cache::BuildStore::stats",
         None,
-        "What the tenant's build store holds.",
-    )),
-    refused(command(
+        "What the tenant's build store holds, and what each ticket added to it.",
+    ),
+    command(
         "cache.set_budget",
         "cache",
         "/v1/cache/budget",
         "build_cache::BuildStore::set_budget",
         None,
-        None,
-        "Set the size of the tenant's build store.",
-    )),
+        Some("forge.cache.budget"),
+        "Set the size of the tenant's build store. Needs an Idempotency-Key header.",
+    ),
 ];
 
 /// The operation with this id.

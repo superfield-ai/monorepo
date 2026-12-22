@@ -708,6 +708,10 @@ fn request_schema(name: &str) -> Value {
                     "lock_out_older_forgectl": { "type": "boolean" } }),
             &["policy"],
         ),
+        "forge.cache.budget" => object(
+            json!({ "bytes": { "type": "integer", "minimum": 1 } }),
+            &["bytes"],
+        ),
         _ => json!({}),
     }
 }

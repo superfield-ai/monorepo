@@ -26,6 +26,7 @@ mod engine_promotion;
 mod eula;
 mod executor;
 mod forge_routes;
+mod forge_store;
 mod forge_worker;
 mod git_audit;
 mod keys;
@@ -379,6 +380,10 @@ async fn run_worker() -> BoxResult<()> {
             conversation_retention::sweep_interval()
                 .map_err(|e| format!("worker refuses to start: {e}"))?,
         );
+    }
+    // The build stores are metered and freed on a schedule, when the forge's file has any (`forge_store.rs`).
+    if let (Some(forge), Some(ledger)) = (&config.forge, &config.billing) {
+        forge_store::spawn_sweep(ledger.pool.clone(), forge.clone(), config.root.join("repos"));
     }
     worker::run(config, &bundle).await
 }

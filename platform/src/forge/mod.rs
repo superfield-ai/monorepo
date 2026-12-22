@@ -35,7 +35,7 @@
 //! | `platform-forge-queue-actor-and-billing`, `platform-forge-project-reader-role` | [`members`] |
 //! | `platform-forge-serial-queue`, `platform-forge-questions` | [`queue`], [`plan_client`] |
 //! | `platform-forge-ci-memory` | [`ci_memory`] |
-//! | `platform-forge-build-store` | [`build_cache`] |
+//! | `platform-forge-build-store` | [`build_cache`], [`build_store`] |
 //! | `platform-forge-pages` | [`pages`] |
 //! | the runtime setting of all of them | [`config`] |
 //!
@@ -48,6 +48,7 @@ use uuid::Uuid;
 
 pub mod api;
 pub mod build_cache;
+pub mod build_store;
 pub mod ci;
 pub mod ci_memory;
 pub mod code;

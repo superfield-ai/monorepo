@@ -24,7 +24,9 @@ use melt_quic::Call;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use superfield_platform::forge::build_cache::BuildStore;
+use superfield_platform::forge::build_cache::{
+    require_storage_price, BuildStore, STORAGE_SERVICE, STORAGE_UNIT,
+};
 use superfield_platform::forge::ci::{
     ManifestDigest, ProtectedGreen, RunRef, RunRow, RunView, StoredGreen,
 };
@@ -33,7 +35,6 @@ use superfield_platform::forge::code::{
     CodeReader, CommitRow, GitCodeReader, Listing, MAX_ROWS, SHORT_ID_LEN,
 };
 use superfield_platform::forge::config::ForgeConfig;
-use superfield_platform::forge::flow::UNBUILT;
 use superfield_platform::forge::members::{require_project_reader, Command, Member};
 use superfield_platform::forge::pages::{self, Nav, PageRows};
 use superfield_platform::forge::queue::{
@@ -65,8 +66,8 @@ const MAX_PATHS: usize = 2000;
 //       platform-forge-ci-memory, platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions,
 //       platform-forge-pages, platform-forge-project-reader-role (forge plan §4.1 to §4.6, §4.8, §4.10)
 // Intent: agents read and command a project's code, tickets and queue by API, and a paired browser reads the same rows.
-// Approach: `answer` is one match on the operation's id, the id `forge::api::OPERATIONS` gives it. The
-//           build store goes through `UNBUILT`, which refuses by name. A later feature replaces `UNBUILT` in its own arm.
+// Approach: `answer` is one match on the operation's id, the id `forge::api::OPERATIONS` gives it. The build store is the
+//           one the configuration names, and it refuses by name without one.
 // Status: implemented, compile only, untested. Off until `PLATFORM_FORGE_CONFIG` is set. The queue's own steps
 //         compose and park have no caller here. `queue.land` admits, and only behind a `ProtectedGreen`.
 struct Forge {
@@ -158,6 +159,8 @@ pub(crate) fn refusal(e: ForgeError) -> Answer {
                 | "forge_candidate_not_on_superfield_remote" => (409, detail, false),
                 "forge_unknown_workflow" => (404, detail, false),
                 "forge_invalid_workflow" => (422, clip(&detail, 300), false),
+                "forge_build_store_not_opened" => (409, detail, true),
+                "forge_build_store_budget_invalid" => (422, detail, false),
                 "forge_ticket_fields_invalid" => (422, clip(&detail, 2000), false),
                 "forge_plan_unreachable" => {
                     eprintln!("forge: {code}: {detail}");
@@ -178,14 +181,6 @@ pub(crate) fn refusal(e: ForgeError) -> Answer {
                 json!({ "error": code, "detail": shown, "retryable": retryable }),
             )
         }
-    }
-}
-
-/// The refusal of a seam that is not built. An answer from one would be a mistake, so it refuses too.
-fn unbuilt<T>(answer: Result<T, ForgeError>) -> Answer {
-    match answer {
-        Err(e) => refusal(e),
-        Ok(_) => dave::fail(501, "forge_seam_unbuilt"),
     }
 }
 
@@ -360,6 +355,12 @@ struct PolicyBody {
     split_budget: Option<u32>,
     #[serde(default)]
     lock_out_older_forgectl: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheBudgetBody {
+    bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -643,11 +644,7 @@ impl Forge {
                 let rows: Vec<Value> = list.rows.iter().map(run_json).collect();
                 Ok((200, json!({ "runs": rows, "next": list.next })))
             }
-            // The build store belongs to a tenant and not to a project, so no project grant opens it to a browser.
-            "cache.stats" => {
-                who.agent.ok_or_else(dave::not_found)?;
-                Err(unbuilt(UNBUILT.stats(who.tenant)))
-            }
+            "cache.stats" => self.cache_stats(&who),
             "cache.set_budget" => {
                 let agent_id = who.agent.ok_or_else(dave::not_found)?;
                 let member = Member::Agent {
@@ -655,7 +652,7 @@ impl Forge {
                     tenant: who.tenant,
                 };
                 let by = Command::new(&member, text(input, "key")).map_err(refusal)?;
-                Err(unbuilt(UNBUILT.set_budget(&by, 0)))
+                self.set_cache_budget(&by, input)
             }
             _ => {
                 let (project, member) = self.project(&who, project)?;
@@ -666,6 +663,72 @@ impl Forge {
                 }
             }
         }
+    }
+
+    // ---- The tenant's build store ----
+
+    /// What the tenant's store holds. The store belongs to the tenant and not to one project, so a browser that reads
+    /// any of the tenant's projects reads its size, as the QUEUE page shows it. Tickets of projects it may not read
+    /// are named to agents only.
+    fn cache_stats(&self, who: &Who) -> Result<Answer, Answer> {
+        let mut c = self.connection()?;
+        if let Some(address) = &who.address {
+            if !catalog_shows_reads(&mut c, &self.config, &who.tenant.to_string(), address)? {
+                return Err(dave::not_found());
+            }
+        }
+        let priced = crate::billing::version_pricing(&mut c, STORAGE_SERVICE, STORAGE_UNIT)
+            .map_err(dave::pg)?;
+        drop(c);
+        let stats = self
+            .config
+            .build_store()
+            .and_then(|store| store.stats(who.tenant))
+            .map_err(refusal)?;
+        let mut doc = json!({
+            "entries": stats.entries,
+            "bytes": stats.bytes,
+            "hits": stats.hits,
+            "misses": stats.misses,
+            "hit_percent": stats.hit_percent(),
+            // Whether the bytes are metered. The refusal names the price that is missing.
+            "metering": {
+                "service": STORAGE_SERVICE,
+                "unit": STORAGE_UNIT,
+                "refused": require_storage_price(priced).err().map(|e| e.to_string()),
+            },
+        });
+        if who.agent.is_some() {
+            doc["bytes_added_by_ticket"] = json!(stats.bytes_added_by_ticket);
+        }
+        Ok((200, json!({ "cache": doc })))
+    }
+
+    /// Set the size of the tenant's store. The audit row is written first, as for every command.
+    fn set_cache_budget(&self, by: &Command, input: &Value) -> Result<Answer, Answer> {
+        let CacheBudgetBody { bytes } = body(input)?;
+        let store = self.config.build_store().map_err(refusal)?;
+        let row = AuditRow {
+            action: "forge.cache.set_budget".to_string(),
+            actor_id: format!("agent:{}", by.agent_id()),
+            actor_kind: ActorKind::Agent,
+            resource_type: "tenant".to_string(),
+            resource_id: by.tenant().to_string(),
+            detail: Some(json!({
+                "tenant_id": by.tenant().to_string(),
+                "bytes": bytes,
+                "idempotency_key": by.key(),
+                "recorded": "before the budget was written",
+            })),
+        };
+        self.connection()?
+            .transaction::<_, PgError>(|tx| row.write(tx))
+            .map_err(dave::pg)?;
+        store.set_budget(by, bytes).map_err(refusal)?;
+        Ok((
+            200,
+            json!({ "budget_bytes": bytes, "applies": "when a landed build next warms the store" }),
+        ))
     }
 
     // ---- Reads of one project ----
@@ -1465,7 +1528,9 @@ impl Forge {
                     "questions_after",
                     questions,
                 ));
-                rows.store = Some(UNBUILT.stats(project.tenant));
+                let store = self.config.build_store();
+                let stats = store.and_then(|store| store.stats(project.tenant));
+                rows.store = Some(stats.map_err(printable));
             }
         }
         let html = pages::html(model, &rows, &nav).map_err(refusal)?;
