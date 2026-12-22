@@ -339,6 +339,30 @@ fn drained(s: &Stack, secs: u64) -> (u64, u64) {
     })
 }
 
+/// The longest a catch-up may go without one more record acknowledged.
+const STUCK: Duration = Duration::from_secs(180);
+
+/// Waits until core has acknowledged its head, however long the backlog takes
+/// on a loaded host. It fails only if no further record is acknowledged for
+/// [`STUCK`].
+fn drained_while_advancing(s: &Stack) -> (u64, u64) {
+    let (mut best, mut since) = (0, Instant::now());
+    loop {
+        let (ack, head, ..) = s.status();
+        if head > 0 && ack == head {
+            return (ack, head);
+        }
+        if ack > best {
+            (best, since) = (ack, Instant::now());
+        }
+        assert!(
+            since.elapsed() < STUCK,
+            "the catch-up stuck at acknowledged {ack} of head {head}"
+        );
+        std::thread::sleep(SAMPLE);
+    }
+}
+
 #[test]
 fn a_load_of_records_ships_with_receipt_lag_under_the_threshold() {
     let records = knob("CCSD_LOAD_RECORDS", DEFAULT_RECORDS);
@@ -496,7 +520,14 @@ fn a_stalled_verifier_denies_and_the_next_receipt_lifts_it() {
         host_load()
     );
     assert_eq!(s.prepare(), 3, "granting resumes on the next receipt");
-    s.caught_up();
+    // The whole stall's backlog is behind: more than the short harness wait.
+    let (ack, head) = drained_while_advancing(&s);
+    println!(
+        "load: stalled verifier caught up {:.2}s after resume, ack={ack} head={head} \
+         host_load=[{}]",
+        resumed.elapsed().as_secs_f64(),
+        host_load()
+    );
     assert!(!s.log().contains("panicked"));
 }
 
