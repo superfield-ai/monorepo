@@ -72,7 +72,7 @@ These have no value, so what needs them cannot run:
 
 These refuse on every call:
 
-- **Sharp:** `compose_candidate`, `require_plain_push_merge`, `require_server_resolutions`, `select_from_commit`, `require_load_test`, and every verb but `symbol-selection` in the default build.
+- **Sharp:** `require_load_test`. The other Sharp seams this snapshot listed are implemented since, compile only, untested. [coverage.md](coverage.md) has their standing.
 - **FastEnv:** `require_ci_parity`, `require_reflink`, `step_reads`.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, `JobRunPort::run`.
 - **ctl:** the adapter's `Unbuilt`, `require_shared_records`, `require_wired_split`, `register_workflow`, `sign_reuse`, `free_by_reference`.

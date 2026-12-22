@@ -92,7 +92,7 @@ fn commit(repo: &Repo, oid: &str) -> Result<gitlib::Commit, ForgeError> {
     Ok(gitlib::read_commit(repo, id)?)
 }
 
-// Plan: sharp-forge-plain-push-merge (forge plan §5 Sharp; decision 9; §4.9 step 3)
+// Plan: sharp-forge-plain-push-merge (forge plan section 5 Sharp; decision 9; section 4.9 step 3)
 // Intent: agents push with plain Git and never install Sharp, so every merge verb works on refs Sharp did not
 //         move.
 // Approach: the verbs read commits and trees. A missing trailer, note or operation is normal. What Sharp does
@@ -605,7 +605,7 @@ fn branch_target(repo: &Repo, name: &str) -> Result<Option<ObjectId>, ForgeError
     Ok(gitlib::ref_target(repo, name)?)
 }
 
-// Plan: sharp-forge-server-resolutions (forge plan §5 Sharp, §4.5)
+// Plan: sharp-forge-server-resolutions (forge plan section 5 Sharp, section 4.5)
 // Intent: a conflict answered once stays answered for every later ticket that meets the same term.
 // Approach: the forge has one bare repository per project, and Sharp runs beside it. So the memo that
 //           `projection_git` keeps in that repository is the server's store: every ticket of the repository
@@ -701,7 +701,7 @@ pub enum Equivalence {
     Different,
 }
 
-// Plan: sharp-forge-equal-by-meaning (forge plan §5 Sharp, §4.6 step 1; taxonomy A7)
+// Plan: sharp-forge-equal-by-meaning (forge plan section 5 Sharp, section 4.6 step 1; taxonomy A7)
 // Intent: CI memory asks whether two versions of one source file differ by meaning at all.
 // Approach: parse both with the Rust grammar, drop whitespace and plain comments, and compare what is left
 //           (`meaning.rs`). The rule is stricter than `ast_equivalence::ast_equal` on purpose: that one serves a
@@ -859,7 +859,7 @@ pub fn select_from_commit(
 
 // ── The gate and its cost ───────────────────────────────────────────────────
 
-// Plan: sharp-forge-typescript-gate (forge plan §5 Sharp)
+// Plan: sharp-forge-typescript-gate (forge plan section 5 Sharp)
 // Intent: a consumer knows which languages the merge gate proves compilation for.
 // Approach: `land::detect_gate` runs `tsc --noEmit` for a root `tsconfig.json` with no root `Cargo.toml`, in a
 //           landing and in a candidate. `require_compile_gate` names that command for one tree. Every TypeScript
