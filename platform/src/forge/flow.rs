@@ -873,7 +873,7 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 }
             };
             // 8. A green candidate lands by compare-and-swap. Only a protected receipt makes it green, and ctl's
-            //    admission asks flowd's ledger again. The verdict ctl shows is for a reader and lands nothing.
+            //    admission asks flowd again, for itself. The verdict ctl shows is for a reader and lands nothing.
             if by_ctl {
                 t.ask(
                     Step::Land,
