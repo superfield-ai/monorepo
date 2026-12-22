@@ -494,6 +494,7 @@ fn test_configuration_and_deployment_isolation() {
         uid_authority: Default::default(),
         deployment_profile: Some("isolated_local".to_string()),
         profile: None,
+        closed_account: None,
         execution_profiles: vec![],
         authority_reserve: Default::default(),
         control_plane: Default::default(),
