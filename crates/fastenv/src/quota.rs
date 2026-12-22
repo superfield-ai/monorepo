@@ -21,6 +21,7 @@
 pub mod admission;
 pub mod bounded_scratch;
 pub mod durable;
+pub mod projects;
 pub mod volume;
 
 pub use bounded_scratch::{

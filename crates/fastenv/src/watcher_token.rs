@@ -854,8 +854,8 @@ fn register_volume_impl(
     if req.inode_budget > policy.max_inodes {
         return Err(refuse("inode_budget", VOLUME_INODES_ABOVE_CEILING));
     }
-    // Deleted on the owner's request, so `unregister-volume` can remove it. Observed, because this host
-    // proves no hard disk bound.
+    // Deleted on the owner's request, so `unregister-volume` can remove it. Observed: the registration
+    // itself never fails for a missing project, and only a write is refused (`give_project`).
     let new = NewVolume {
         id: req.id.clone(),
         owner: req.principal.clone(),
@@ -884,6 +884,20 @@ fn register_volume_impl(
             && v.shared_readonly
             && new.shared_readonly
     };
+    // With hard disk classes, a volume that gets no project keeps its registration and is never written by a job:
+    // the prepare refuses it by name (`wire_server::admit_hard_disk`). A repeated registration tries again.
+    let give_project = |id: &str| {
+        let Some(pool) = &server.config().project_pool else {
+            return;
+        };
+        let dir = volumes.data_dir(id);
+        if pool.bound_of(&dir).is_ok() {
+            return;
+        }
+        if let Err(why) = pool.assign(&dir, req.byte_budget, req.inode_budget) {
+            tracing::warn!(volume = %id, %why, "the volume has no hard disk bound, so no job may write it");
+        }
+    };
     match volumes.create(
         new.clone(),
         server.ledger(),
@@ -892,6 +906,7 @@ fn register_volume_impl(
     ) {
         Ok(rec) => {
             tracing::info!(principal = %req.principal, volume = %rec.id, "registered a volume");
+            give_project(&rec.id);
             Ok(Registered {
                 id: rec.id.clone(),
                 data_dir: volumes.data_dir(&rec.id),
@@ -901,11 +916,14 @@ fn register_volume_impl(
         // An identical shared read-only record is the same registration again: accepted, and nothing
         // is reserved a second time. Anything else under the id is `already-exists`.
         Err(VolumeError::Exists(id)) => match volumes.get(&id) {
-            Some(v) if existing(&v) => Ok(Registered {
-                id: id.clone(),
-                data_dir: volumes.data_dir(&id),
-                created: false,
-            }),
+            Some(v) if existing(&v) => {
+                give_project(&id);
+                Ok(Registered {
+                    id: id.clone(),
+                    data_dir: volumes.data_dir(&id),
+                    created: false,
+                })
+            }
             _ => Err(VolumeError::Exists(id).refusal()),
         },
         Err(e) => Err(e.refusal()),

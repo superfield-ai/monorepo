@@ -92,6 +92,25 @@ pub struct OperatorConfig {
     /// bound. Absent: the server advertises `native-worker` only.
     #[serde(default)]
     pub profile_evidence: Option<PathBuf>,
+    /// What a CI job needs beyond a service (feature `fastenv-ci-parity-with-docker`). Absent: a mount point
+    /// must be in the image, and disk is only observed.
+    #[serde(default)]
+    pub ci: Option<CiConfig>,
+}
+
+/// The `ci` section. Each part is off until it is written.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CiConfig {
+    /// Make a mount point or a delivered file's place that the pinned image lacks, outside the pinned tree
+    /// (`launcher::mount_points`). Needs `images`.
+    #[serde(default)]
+    pub make_mount_points: bool,
+    /// Project ids the operator gave hard limits on the volume filesystem (`quota::projects`). The server then
+    /// declares a hard disk bound, and refuses every job that could write a place without one. Needs `images`
+    /// and `volumes`. The open is refused when a limit is not proven.
+    #[serde(default)]
+    pub hard_disk: Option<Vec<crate::quota::projects::ProjectClass>>,
 }
 
 /// What one recorded controller's token may do, written by the operator. Every field but `ops` may be left
@@ -407,6 +426,18 @@ impl OperatorConfig {
         if let Some(v) = &self.volumes {
             abs("volumes.dir", &v.dir)?;
         }
+        if let Some(ci) = &self.ci {
+            if ci.make_mount_points && self.images.is_none() {
+                return refuse("operator config: ci.make_mount_points needs images");
+            }
+            if let Some(classes) = &ci.hard_disk {
+                if self.images.is_none() || self.volumes.is_none() {
+                    return refuse("operator config: ci.hard_disk needs images and volumes");
+                }
+                crate::quota::projects::check_classes(classes)
+                    .map_err(|e| OpenRefusal(format!("operator config: ci.hard_disk: {e}")))?;
+            }
+        }
         if let Some(r) = &self.relay {
             crate::relay::Declarations::load(r.clone())
                 .map_err(|e| OpenRefusal(format!("operator config: relay: {e}")))?;
@@ -608,6 +639,7 @@ pub fn launcher_for(cfg: &OperatorConfig) -> NsHold {
             read_only: true,
         })
         .collect();
+    h.make_mount_points = cfg.ci.as_ref().is_some_and(|ci| ci.make_mount_points);
     h
 }
 
@@ -773,6 +805,12 @@ pub fn server_config(
         let volumes =
             Volumes::open(&v.dir).map_err(|e| OpenRefusal(format!("volumes.dir: {e}")))?;
         c.volumes = Some(Arc::new(volumes));
+        if let Some(classes) = cfg.ci.as_ref().and_then(|ci| ci.hard_disk.clone()) {
+            let pool = crate::quota::projects::ProjectPool::open(&v.dir.join("data"), classes)
+                .map_err(|e| OpenRefusal(format!("ci.hard_disk: {e}")))?;
+            c.project_pool = Some(Arc::new(pool));
+            c.storage = crate::quota::admission::StorageCapability::Hard;
+        }
     }
     if let Some(cap) = &cfg.capture {
         c.capture = Some(capture_for(cap, &c.grant_node)?);

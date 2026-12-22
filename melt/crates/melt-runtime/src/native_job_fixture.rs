@@ -335,6 +335,7 @@ fn caps_of(g: &Inner) -> Capabilities {
         incarnation_root_pid: false,
         launch_env: false,
         map_user: true,
+        makes_mount_points: false,
     }
 }
 

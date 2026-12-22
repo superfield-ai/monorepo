@@ -99,9 +99,7 @@ impl StepReadRecorder {
             }
             File::from(OwnedFd::from_raw_fd(fd))
         };
-        let wake = stop
-            .try_clone()
-            .map_err(|e| refuse("no stop signal", &e))?;
+        let wake = stop.try_clone().map_err(|e| refuse("no stop signal", &e))?;
         let thread = std::thread::Builder::new()
             .name("step-reads".to_string())
             .spawn(move || {
@@ -191,9 +189,8 @@ impl Watcher {
                 )));
             }
             let dir = source.join(&rel);
-            let gone = |e: &io::Error| {
-                e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty()
-            };
+            let gone =
+                |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty();
             match self.add_watch(&dir, &rel) {
                 Ok(()) => {}
                 Err(e) if gone(&e) => {
