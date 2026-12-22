@@ -19,6 +19,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,7 +64,7 @@ impl Outcome {
     }
 }
 
-/// Where run events go. [`FileSink`] writes one JSON line per event to a file, for offline use. With a database,
+/// Where run events go. [`FileSink`] writes one whole JSON line per event to a file, for offline use. With a database,
 /// `crate::pg` has [`crate::pg::PgEventSink`] for the `runbook_events` table and [`crate::pg::EpisodesSink`] for
 /// anomaly's `episodes`, and [`Tee`] writes to both.
 pub trait EventSink {
@@ -87,13 +88,32 @@ pub struct FileSink(pub PathBuf);
 
 impl EventSink for FileSink {
     fn emit(&mut self, event: &serde_json::Value) -> Result<(), String> {
+        // Formatting a `Value` straight into a `File` is many small writes, so the line is built first.
+        let line = format!("{event}\n");
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.0)
             .map_err(|e| e.to_string())?;
-        writeln!(f, "{event}").map_err(|e| e.to_string())?;
+        // One `write_all` can still take several writes. The lock keeps other writers out until the file closes.
+        lock_exclusive(&f).map_err(|e| e.to_string())?;
+        f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_data().map_err(|e| e.to_string())
+    }
+}
+
+/// Waits for an exclusive `flock` on `f`. Closing the file releases it. `File::lock` needs a newer Rust than the
+/// workspace's minimum.
+fn lock_exclusive(f: &std::fs::File) -> std::io::Result<()> {
+    loop {
+        // SAFETY: `flock` takes only a descriptor, and `f` keeps it open for the call.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
 }
 

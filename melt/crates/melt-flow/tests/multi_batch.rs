@@ -20,20 +20,20 @@ use forge_flow::{
     SendingLog, Start,
 };
 use forge_flow_model::event_log::{decode_line, Entry, LogRecord};
-use forge_flow_model::reduce::{AttemptKey, Command, Event};
+use forge_flow_model::reduce::{AttemptKey, Command, Event, Verdict};
 use forge_flow_model::spend::Spend;
 use forge_flow_model::strategy::Strategy;
 use forge_flow_model::types::FlowStep;
 use melt_flow::prompt_port::{
-    attempt_tag, BuildError, HeldBatches, InferencePromptPort, PendingHandle, RequestBuilder,
-    RequestNotSent, StepRequest,
+    attempt_tag, BatchRefused, BuildError, HeldBatches, InferencePromptPort, PendingHandle,
+    RequestBuilder, RequestNotSent, StepRequest,
 };
 // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
     ApiKey, BatchRecord, ClientConfig, CredentialError, CredentialSource, InferenceClient,
     InferenceRequest, Rates, ReferenceProvider, RetryPolicy, StaticKey,
 };
-use melt_test::model::ModelDouble;
+use melt_test::model::{ModelDouble, Reply};
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
@@ -380,8 +380,8 @@ fn check_per_item(reply: PortReply) -> Result<(), String> {
         return Err(format!("{} entries in {text}", map.len()));
     }
     let want = json!({
-        "a-ok": {"status": "succeeded", "text": format!("answer {}", w("a-ok"))},
-        "b-refused": {"status": "refused", "text": "I cannot help with that."},
+        "a-ok": {"status": "succeeded", "text": format!("answer {}", w("a-ok")), "stop_reason": "end_turn"},
+        "b-refused": {"status": "refused", "text": "I cannot help with that.", "stop_reason": "refused"},
         "c-err": {"status": "errored", "error_type": "overloaded_error"},
         "d-missing": {"status": "missing"},
     });
@@ -1410,5 +1410,179 @@ fn a_build_error_maps_to_its_reply_by_variant() {
         other => panic!("another build failure is Failed, got {other:?}"),
     }
     assert_eq!(rig.double.count(), 0, "no provider request");
+    rig.stop();
+}
+
+// ---- stop reasons, refused submissions and provider messages -----------------------------------------------
+
+/// Stands for anything a provider's error message can echo.
+const MARKER: &str = "PLANTED-PROVIDER-MESSAGE-7f3a";
+
+/// The provider's error body, as it answers a refused request and an errored item.
+fn provider_error() -> Value {
+    json!({"type": "error", "error": {"type": "invalid_request_error", "message": MARKER}})
+}
+
+/// Each entry of a finished reply names its item's stop reason, and names none when the provider gave none.
+fn check_stop_reasons(reply: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(reply).map_err(|e| e.to_string())?;
+    let want = [
+        ("end", Some("end_turn")),
+        ("max", Some("max_tokens")),
+        ("no", Some("refused")),
+        ("other", Some("pause_turn")),
+        ("none", None),
+    ];
+    for (id, word) in want {
+        if v[id].is_null() || v[id].get("stop_reason").and_then(Value::as_str) != word {
+            return Err(format!("{id} should stop with {word:?}: {}", v[id]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn items_name_each_stop_reason() {
+    let rig = Rig::new();
+    rig.double.with(|s| {
+        for (id, stop) in [
+            ("end", json!("end_turn")),
+            ("max", json!("max_tokens")),
+            ("no", json!("refusal")),
+            ("other", json!("pause_turn")),
+            ("none", Value::Null),
+        ] {
+            let mut answer = message("text", "", 1, 1);
+            answer["stop_reason"] = stop;
+            s.item_results
+                .insert(w(id), json!({"type": "succeeded", "message": answer}));
+        }
+    });
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let prompt = "end,max,no,other,none";
+    let handle = pending(ask(&mut port, "i1", prompt, None)).unwrap();
+    let (reply, _, _) = finished(ask(&mut port, "i1", prompt, Some(&handle))).expect("ended");
+    check_stop_reasons(&reply).expect("each entry names its stop reason");
+
+    // Defeat run: the same reply with no stop reason, as the port wrote it before, is detected.
+    let mut bare: Value = serde_json::from_str(&reply).unwrap();
+    for entry in bare.as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("stop_reason");
+    }
+    check_stop_reasons(&bare.to_string()).expect_err("a reply with no stop reason is detected");
+    rig.stop();
+}
+
+/// The marker is in no text of a run: no reply, no logged event, no span.
+fn check_no_marker(seen: &[String]) -> Result<(), String> {
+    match seen.iter().find(|text| text.contains(MARKER)) {
+        Some(text) => Err(format!("the provider's message leaked: {text}")),
+        None => Ok(()),
+    }
+}
+
+/// The reply of the one finished step on the log.
+fn step_reply(log: &CrashLog) -> String {
+    log.records
+        .iter()
+        .find_map(|r| match &r.entry {
+            Entry::Event(Event::StepFinished { reply, .. }) => Some(reply.clone()),
+            _ => None,
+        })
+        .expect("a step finished")
+}
+
+/// Everything a run shows: the step's reply, the flow's end, every logged event and every span.
+fn shown(log: &CrashLog, ended: &Ended, spans: &Spans) -> Vec<String> {
+    let mut seen = vec![step_reply(log), format!("{ended:?}")];
+    seen.extend(log.records.iter().map(|r| format!("{:?}", r.entry)));
+    seen.extend(spans.lock().unwrap().iter().map(|s| format!("{s:?}")));
+    seen
+}
+
+/// A refused submission reads as the step id, the kind and the status.
+fn check_refused(reason: &str) -> Result<(), String> {
+    let got = BatchRefused::parse(reason).ok_or_else(|| format!("not batch_refused: {reason}"))?;
+    if (got.step.as_str(), got.kind.as_str(), got.status) != ("i1", "inference.rejected", Some(400))
+    {
+        return Err(format!("read as {got:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_submission_is_a_typed_failure_with_no_provider_message() {
+    let rig = Rig::new();
+    rig.double
+        .push_batch_create(Reply::json(400, provider_error()));
+    let (client, spans) = rig.client();
+    let mut log = CrashLog::default();
+    let ended = claim_on(&rig, &client, &*builder(), &mut log, &start()).expect("the flow ends");
+    assert!(
+        log.records.iter().any(|r| matches!(
+            &r.entry,
+            Entry::Event(Event::StepFinished {
+                verdict: Verdict::Failed,
+                ..
+            })
+        )),
+        "the step is Failed"
+    );
+    check_refused(&step_reply(&log)).expect("the app can read the refusal");
+    check_no_marker(&shown(&log, &ended, &spans)).expect("no provider message");
+    assert_eq!(rig.posts(), 1);
+
+    // Defeat runs: the client's free text is not the typed error, and a reason that carries the message is detected.
+    check_refused("request rejected with 400").expect_err("free text is detected");
+    check_no_marker(&[provider_error().to_string()]).expect_err("a leaked message is detected");
+    rig.stop();
+}
+
+/// A batch the builder's own check refuses is the same typed error, with no HTTP status.
+#[test]
+fn a_batch_that_fails_the_request_check_is_refused_with_no_status() {
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let held = HeldBatches::default();
+    let empty_model: Box<RequestBuilder> = Box::new(|_: &FlowStep, _: &str| {
+        Ok(StepRequest::Items(vec![(
+            "a".to_string(),
+            InferenceRequest::new("", "text", 64),
+        )]))
+    });
+    let mut port = InferencePromptPort::new(&client, &*empty_model, &rig.port_rt, &held);
+    let PortReply::Failed { reason } = ask(&mut port, "i1", "a", None) else {
+        panic!("expected Failed");
+    };
+    let got = BatchRefused::parse(&reason).expect("typed");
+    assert_eq!(
+        (got.kind.as_str(), got.status),
+        ("inference.invalid_request", None),
+        "{reason}"
+    );
+    assert_eq!(rig.double.count(), 0, "nothing was sent");
+    rig.stop();
+}
+
+#[test]
+fn an_errored_item_keeps_its_type_and_no_provider_message() {
+    let rig = Rig::new();
+    rig.double.with(|s| {
+        s.item_results.insert(
+            w("b"),
+            json!({"type": "errored", "error": provider_error()}),
+        );
+    });
+    let (client, spans) = rig.client();
+    let mut log = CrashLog::default();
+    let build = builder();
+    claim_on(&rig, &client, &*build, &mut log, &start()).expect("submitted");
+    let ended = claim_on(&rig, &client, &*build, &mut log, &start()).expect("the batch ends");
+    let v: Value = serde_json::from_str(&step_reply(&log)).unwrap();
+    assert_eq!(v["b"]["status"], "errored");
+    assert_eq!(v["b"]["error_type"], "invalid_request_error");
+    check_no_marker(&shown(&log, &ended, &spans)).expect("no provider message");
     rig.stop();
 }

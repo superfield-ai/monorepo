@@ -1,0 +1,6 @@
+status 2
+stdout 0
+stderr 1050
+ccsd: unknown argument "--no-such-argument"
+usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) --seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64] [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] [--proxy-bin PATH] [--fastenv FILE ...] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] [--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file F] [--checkpoint-hardened]] [--mcp-peer UID ...]] [--typed-sign FILE] [--remote-identity FILE]
+   or: ccsd --socket PATH --allow-uid UID ... --store DIR --store-id HEX32 --migrate-from-software-kek KEKDIR [--seal-service-uid UID] [--seal-service-key HEX64] [--admin UID ...] [--responder UID ...]

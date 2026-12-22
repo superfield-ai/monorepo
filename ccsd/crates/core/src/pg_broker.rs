@@ -53,7 +53,7 @@
 //! does not zeroize them. The `BrokerSecret` itself is zeroized on drop.
 //!
 //! Two authorities decide connections. [`WireCore`] is the production one:
-//! the `ccsd-pg-broker` process (`src/bin/ccsd-pg-broker.rs`), running as the
+//! the `ccsd-pg-broker` process (`src/programs/ccsd_pg_broker.rs`), running as the
 //! configured broker UID, asks core over core's socket with wire types 61 to
 //! 64. Core takes the broker's identity from the socket's kernel peer UID and
 //! refuses any peer that is not the configured broker UID, so only that
@@ -1043,6 +1043,8 @@ struct RelayDefeat {
     /// Await each reauthorization inside the relay loop, so no byte moves
     /// while it is in flight.
     reauthorize_inline: bool,
+    /// Time the first poll from the relay's start, not from the window's.
+    first_poll_from_relay_start: bool,
 }
 
 impl Shared {
@@ -1184,6 +1186,14 @@ impl PgBroker {
     #[cfg(test)]
     pub(crate) fn defeat_reauthorize_inline(mut self) -> PgBroker {
         self.shared.relay_defeat.reauthorize_inline = true;
+        self
+    }
+
+    /// Test-only defeat: count the first poll from when the relay starts, so
+    /// a slow setup puts it past the window's end.
+    #[cfg(test)]
+    pub(crate) fn defeat_first_poll_from_relay_start(mut self) -> PgBroker {
+        self.shared.relay_defeat.first_poll_from_relay_start = true;
         self
     }
 
@@ -2077,7 +2087,14 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
         tokio::pin!(copy);
         let ends = tokio::time::sleep_until(window.ends);
         tokio::pin!(ends);
-        let mut next_at = Instant::now() + every;
+        // Counted from when the broker asked, as the window is and as every
+        // later poll is. A slow setup then leaves the poll, and the retries
+        // of a miss, inside the window. A time already past polls at once.
+        let mut next_at = window.asked + every;
+        #[cfg(test)]
+        if defeat.first_poll_from_relay_start {
+            next_at = Instant::now() + every;
+        }
         let mut call: Option<Call> = None;
         let mut asked = Instant::now();
         let mut last_ok = Instant::now();
