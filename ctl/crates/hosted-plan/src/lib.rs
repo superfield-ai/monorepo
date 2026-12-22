@@ -14,7 +14,7 @@ use forge_core::config::{Config, Overrides};
 use forge_core::exit::EXIT_CAPABILITY;
 use forge_core::hosted_plan::{
     self, HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanRequest, HostedState,
-    TicketFields,
+    HostedTicket, TicketFields,
 };
 use forge_core::plan::{find_noted_commit, CommitNote, SaveOutcome};
 use forge_core::{Database, FeatureKind, FeatureStatus};
@@ -256,6 +256,58 @@ fn apply(
                 member: member.clone(),
             })
         }
+        HostedPlanCall::CompleteCriterion {
+            ticket,
+            revision,
+            group,
+            item,
+            evidence,
+            member,
+        } => {
+            criteria_at_revision(db, ticket, revision)?;
+            let command = Commands::CompleteChecklistItem {
+                feature_id: ticket.clone(),
+                group_id: group.clone(),
+                item_id: item.clone(),
+                evidence: Some(evidence.clone()),
+            };
+            run(db, command, member)?;
+            answered(db, "complete-criterion", ticket, member)
+        }
+        HostedPlanCall::ReopenCriterion {
+            ticket,
+            revision,
+            group,
+            item,
+            member,
+        } => {
+            criteria_at_revision(db, ticket, revision)?;
+            let command = Commands::ReopenChecklistItem {
+                feature_id: ticket.clone(),
+                group_id: group.clone(),
+                item_id: item.clone(),
+            };
+            run(db, command, member)?;
+            answered(db, "reopen-criterion", ticket, member)
+        }
+        HostedPlanCall::SetCriterionEvidence {
+            ticket,
+            revision,
+            group,
+            item,
+            evidence,
+            member,
+        } => {
+            criteria_at_revision(db, ticket, revision)?;
+            let command = Commands::SetChecklistEvidence {
+                feature_id: ticket.clone(),
+                group_id: group.clone(),
+                item_id: item.clone(),
+                evidence: evidence.clone(),
+            };
+            run(db, command, member)?;
+            answered(db, "set-criterion-evidence", ticket, member)
+        }
         read if read.is_read() => Err(HostedPlanError::Invalid("the call is a read".into())),
         _ => {
             hosted_plan::require_shared_records(db)?;
@@ -316,10 +368,29 @@ fn at_revision(db: &mut Database, id: &str, revision: &str) -> Result<(), Hosted
             format!("ticket {id} is merged"),
         ));
     }
+    same_revision(&ticket, revision)
+}
+
+/// [`at_revision`] for a write to the criteria. A ticket merged with open criteria still takes one: its last tick is
+/// what completes it.
+fn criteria_at_revision(
+    db: &mut Database,
+    id: &str,
+    revision: &str,
+) -> Result<(), HostedPlanError> {
+    db.thaw_feature(id).map_err(HostedPlanError::Failed)?;
+    let (feature, ticket) = hosted_plan::find(db, id)?;
+    if feature.status == FeatureStatus::MergedPendingCriteria {
+        return same_revision(&ticket, revision);
+    }
+    at_revision(db, id, revision)
+}
+
+fn same_revision(ticket: &HostedTicket, revision: &str) -> Result<(), HostedPlanError> {
     if ticket.revision != revision {
         return Err(HostedPlanError::StaleRevision {
-            ticket: id.to_string(),
-            current: ticket.revision,
+            ticket: ticket.id.clone(),
+            current: ticket.revision.clone(),
         });
     }
     Ok(())

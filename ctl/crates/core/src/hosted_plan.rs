@@ -175,7 +175,8 @@ impl From<HostedPlanUnsupported> for HostedPlanError {
 //           `call_id`, so a repeat after a lost reply is the same call. A write names the revision it read.
 //           Who asked is a name the service authenticated: this store records it and never checks it.
 // Status: implemented, compile only, untested. `forgectl-hosted-plan` serves it (`crates/hosted-plan`), and nothing
-//         starts that program. A ticket's `close` is `force-close --merged` only.
+//         starts that program. A ticket's `close` is `force-close --merged` only. A criterion is ticked by
+//         `complete-checklist-item`, with evidence.
 /// The six states a feature moves through. Most are derived, not set by hand (`ctl/docs/prd.md`, P1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -244,6 +245,32 @@ pub enum HostedPlanCall {
         revision: String,
         member: String,
     },
+    /// Tick one acceptance criterion, with what proves it. No other call ticks one.
+    CompleteCriterion {
+        ticket: String,
+        revision: String,
+        group: String,
+        item: String,
+        evidence: String,
+        member: String,
+    },
+    /// Put a ticked criterion back to open. In an ordered group the later ones open with it.
+    ReopenCriterion {
+        ticket: String,
+        revision: String,
+        group: String,
+        item: String,
+        member: String,
+    },
+    /// Attach or replace what proves a criterion. It ticks nothing.
+    SetCriterionEvidence {
+        ticket: String,
+        revision: String,
+        group: String,
+        item: String,
+        evidence: String,
+        member: String,
+    },
     ReadQueue {},
     QueueEnter {
         ticket: String,
@@ -310,12 +337,45 @@ pub struct HostedTicket {
     /// The first line of the feature's problem. forgectl holds no separate title.
     pub title: String,
     pub state: HostedState,
-    /// A digest of what this contract can show or change about the ticket, so a sync, a claim or a CI verdict
-    /// does not move it. A write names the one it read, and a stale one is refused.
+    /// A digest of the ticket's text, so a sync, a claim, a tick or a CI verdict does not move it. A write names the one it read, and a stale one is refused.
     pub revision: String,
     /// The template's fields by name, in the reply to `read-ticket` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, String>>,
+    /// The ticket's criteria, in the reply to `read-ticket` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criteria: Option<Vec<HostedCriterion>>,
+}
+
+/// One acceptance criterion. `group` and `item` name it in a write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedCriterion {
+    pub group: String,
+    pub item: String,
+    pub text: String,
+    pub done: bool,
+    pub completed_by: Option<String>,
+    pub completed_at: Option<u64>,
+    pub evidence: Option<String>,
+}
+
+fn criteria_of(feature: &Feature) -> Vec<HostedCriterion> {
+    let mut criteria = Vec::new();
+    for group in feature.effective_checklist() {
+        for item in group.items {
+            criteria.push(HostedCriterion {
+                group: group.id.clone(),
+                done: item.is_complete(),
+                item: item.id,
+                text: item.text,
+                completed_by: item.completed_by,
+                completed_at: item.completed_at,
+                evidence: item.evidence,
+            });
+        }
+    }
+    criteria
 }
 
 /// The fields a hosted ticket may carry: the ones a feature holds. A list is one item per line.
@@ -555,6 +615,42 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
             named("revision", revision)?;
             named("member", member)
         }
+        HostedPlanCall::CompleteCriterion {
+            ticket,
+            revision,
+            group,
+            item,
+            evidence,
+            member,
+        }
+        | HostedPlanCall::SetCriterionEvidence {
+            ticket,
+            revision,
+            group,
+            item,
+            evidence,
+            member,
+        } => {
+            id("ticket", ticket)?;
+            named("revision", revision)?;
+            named("group", group)?;
+            named("item", item)?;
+            named("evidence", evidence)?;
+            named("member", member)
+        }
+        HostedPlanCall::ReopenCriterion {
+            ticket,
+            revision,
+            group,
+            item,
+            member,
+        } => {
+            id("ticket", ticket)?;
+            named("revision", revision)?;
+            named("group", group)?;
+            named("item", item)?;
+            named("member", member)
+        }
         HostedPlanCall::QueueEnter {
             ticket,
             branch_sha,
@@ -597,12 +693,19 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
 /// The ticket as the contract shows it. `None` for a feature that is wontfix.
 pub fn ticket_of(feature: &Feature) -> Option<HostedTicket> {
     let state = HostedState::of(feature.status)?;
+    // The ids and texts of the criteria, never their ticks: a tick names a criterion by id, so a caller that read
+    // other criteria has to be refused, and two ticks do not refuse each other.
+    let checklist: Vec<_> = criteria_of(feature)
+        .into_iter()
+        .map(|c| (c.group, c.item, c.text))
+        .collect();
     // The lists stay lists here, so two items never read as one item with a line break in it.
     let record = serde_json::json!({
         "id": feature.id,
         "branch": feature.branch_name,
         "problem": feature.problem,
         "criteria": feature.acceptance_criteria,
+        "checklist": checklist,
         "test_plan": feature.test_plan,
         "handoff": feature.agent_handoff,
         "risk": feature.risk,
@@ -622,6 +725,7 @@ pub fn ticket_of(feature: &Feature) -> Option<HostedTicket> {
         state,
         revision: format!("sha256:{}", digest_lines([record.to_string()])),
         fields: None,
+        criteria: None,
     })
 }
 
@@ -657,6 +761,7 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
         HostedPlanCall::ReadTicket { ticket } => {
             let (feature, mut ticket) = find(db, ticket)?;
             ticket.fields = Some(TicketFields::of(feature));
+            ticket.criteria = Some(criteria_of(feature));
             Ok(HostedPlanReply::Ticket { ticket })
         }
         HostedPlanCall::ReadQueue {} => Ok(HostedPlanReply::Queue {

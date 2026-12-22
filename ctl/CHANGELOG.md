@@ -33,6 +33,11 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   (`ctl-failed-batch-split-wired`). It splits the failed candidate of a hosted
   queue through fresh flowd runs. The ticket at fault leaves the queue, and
   nothing lands. Untested.
+- `forgectl-hosted-plan` ticks acceptance criteria
+  (`ctl-hosted-plan-adapter`): `complete-criterion`, `reopen-criterion` and
+  `set-criterion-evidence`. They run the checklist commands of `forgectl`. The
+  hosted call needs evidence and the revision it read. `read-ticket` lists the
+  criteria. Untested.
 
 ## 0.25.0
 
