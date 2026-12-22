@@ -34,7 +34,7 @@
 //! short-circuits before the oracle, which precedes the hook gate, which
 //! precedes `clean_ok`.
 
-use crate::ast_equivalence::ast_equal;
+use crate::ast_equivalence::{ast_equal, only_reformatted};
 use crate::error::SharpError;
 use crate::file_rename::detect_file_renames;
 use crate::oracle::{
@@ -377,8 +377,10 @@ pub fn try_structural_merge(path: &str, base: &str, a: &str, b: &str) -> Option<
     None
 }
 
-/// Returns the semantic side's content if exactly one of A/B is a
-/// whitespace-equivalent reformat of base. Mirrors the TS
+/// The merge when one of A/B changes no code against base: only whitespace or
+/// plain comments (taxonomy A7). A pure reformat gives way to the other side. A
+/// comment edit is applied to the other side's text, so both edits are kept. Any
+/// doubt about where a comment goes is `Ok(None)`: a comment is never dropped. Mirrors the TS
 /// `tryWhitespaceEquivalent`. Only Rust source is parseable here (the TS path
 /// runs out-of-process); other extensions return `Ok(None)`.
 pub(crate) fn try_whitespace_equivalent(
@@ -390,15 +392,25 @@ pub(crate) fn try_whitespace_equivalent(
     if !is_rust_path(path) {
         return Ok(None);
     }
-    let a_is_reformat = ast_equal(base, a)?;
-    let b_is_reformat = ast_equal(base, b)?;
-    if a_is_reformat && !b_is_reformat {
-        return Ok(Some(b.to_string()));
+    let beside = |trivia: &str, code: &str| -> Result<Option<String>, SharpError> {
+        if only_reformatted(base, trivia)? {
+            return Ok(Some(code.to_string()));
+        }
+        Ok(crate::textmerge::splice_comments(base, trivia, code))
+    };
+    match (ast_equal(base, a)?, ast_equal(base, b)?) {
+        (true, false) => beside(a, b),
+        (false, true) => beside(b, a),
+        // Neither side changed code. A pure reformat gives way to a comment edit.
+        (true, true) => Ok(
+            match (only_reformatted(base, a)?, only_reformatted(base, b)?) {
+                (true, false) => Some(b.to_string()),
+                (false, true) => Some(a.to_string()),
+                _ => None,
+            },
+        ),
+        (false, false) => Ok(None),
     }
-    if b_is_reformat && !a_is_reformat {
-        return Ok(Some(a.to_string()));
-    }
-    Ok(None)
 }
 
 fn is_rust_path(path: &str) -> bool {

@@ -3,7 +3,10 @@
 //! An `Equal` lets CI skip a check, so this file spends most of its cases on what must not be `Equal`. The last
 //! test asks the compiler itself: every pair called equal gives the same program output.
 
-use sharp::forge::{equal_by_meaning, Equivalence, ForgeUnsupported, SourceLanguage};
+#[path = "support/pushed.rs"]
+mod pushed;
+
+use sharp::forge::{self, equal_by_meaning, Equivalence, ForgeUnsupported, SourceLanguage};
 
 fn ask(old: &str, new: &str) -> Result<Equivalence, ForgeUnsupported> {
     let there = equal_by_meaning(SourceLanguage::Rust, old, new);
@@ -212,5 +215,76 @@ fn rustc_agrees_with_every_equal() {
     for (i, v) in variants.iter().enumerate().skip(1) {
         assert_eq!(ask(program, v), Ok(Equivalence::Equal), "{v}");
         assert_eq!(run(i, v), expected);
+    }
+}
+
+// ── The merge ladder treats a comment the same way (taxonomy A7) ────────────
+
+#[test]
+fn a_comment_edit_beside_a_code_edit_merges_with_both_sides() {
+    let base = "// total\npub fn total(x: u32) -> u32 {\n    x\n}\n";
+    let p = pushed::Pushed::new(&[("a.rs", base)]);
+    forge::prepare_plain_push(&p.bare()).unwrap();
+    p.branch(
+        "words",
+        "main",
+        &[("a.rs", &base.replace("// total", "// total with tax"))],
+    );
+    p.branch(
+        "code",
+        "main",
+        &[("a.rs", &base.replace("(x: u32)", "(x: u32, y: u32)"))],
+    );
+    p.branch(
+        "other",
+        "main",
+        &[("a.rs", &base.replace("// total", "// sum"))],
+    );
+    let compose = |branches: &[&str]| {
+        let request = forge::CandidateRequest {
+            repo: p.bare(),
+            trunk_ref: pushed::MAIN.into(),
+            trunk_oid: p.tip(pushed::MAIN).unwrap(),
+            members: branches
+                .iter()
+                .map(|b| forge::CandidateMember {
+                    ticket: b.to_string(),
+                    branch_ref: format!("refs/heads/{b}"),
+                    head_oid: p.tip(&format!("refs/heads/{b}")).unwrap(),
+                })
+                .collect(),
+        };
+        forge::compose_candidate(&request, &sharp::cargo_check::HostCheck).unwrap()
+    };
+    let both = base
+        .replace("// total", "// total with tax")
+        .replace("(x: u32)", "(x: u32, y: u32)");
+    for order in [["words", "code"], ["code", "words"]] {
+        let c = compose(&order).candidate_oid.expect("both merge");
+        assert_eq!(p.show(&c, "a.rs"), both);
+    }
+    // Two texts for one comment: a person's words are not dropped in silence.
+    let r = compose(&["words", "other"]);
+    assert!(matches!(
+        r.members[1].1,
+        forge::MemberOutcome::Question { .. }
+    ));
+}
+
+/// The rung itself, where the comment touches the changed token and a line or token merge declines.
+#[test]
+fn a_comment_edit_touching_the_changed_token_keeps_both_sides() {
+    let merged =
+        |base: &str, words: &str, code: &str| sharp::textmerge::splice_comments(base, words, code);
+    let base = "// old\nfn f() {\n    g(1); // one\n}\n";
+    let code = "// old\npub fn f() {\n    g(2); // one\n}\n";
+    let words = base.replace("old", "new").replace("// one", "// first");
+    let both = code.replace("old", "new").replace("// one", "// first");
+    assert_eq!(merged(base, &words, code), Some(both));
+    let gone = base.replace(" // one", "");
+    assert_eq!(merged(base, &gone, code), Some(code.replace(" // one", "")));
+    // The code side rewrote or removed the same comment: nobody's words are dropped in silence.
+    for other in [code.replace("old", "other"), code.replace("// old\n", "")] {
+        assert_eq!(merged(base, &words, &other), None, "{other}");
     }
 }

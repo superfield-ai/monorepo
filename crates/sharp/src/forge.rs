@@ -707,7 +707,8 @@ pub enum Equivalence {
 //           (`meaning.rs`). The rule is stricter than `ast_equivalence::ast_equal` on purpose: that one serves a
 //           merge the compile gate checks, and this one lets a check be skipped. So every doubt is a refusal.
 // Status: implemented, compile only, untested. TypeScript is a refusal: Sharp links no grammar
-//         for it. The merge ladder is unchanged: `ast_equal` still counts a comment, so A7 is not converged there.
+//         for it. The merge ladder follows A7 on its own: `tier1::try_whitespace_equivalent` applies a comment-only
+//         edit to the other side's text (`textmerge::splice_comments`), and a doubt stays a conflict.
 /// Compare two versions of one source file by meaning. Whitespace and plain comments do not count (owner
 /// decision, 14 October 2026, taxonomy A7). A caller treats every refusal as "rerun the check".
 ///

@@ -95,7 +95,7 @@ fn spacing_counts(before: &Token, token: &Token) -> bool {
     before.text == "'" || (operator(before) && operator(token))
 }
 
-fn is_doc_comment(text: &str) -> bool {
+pub(crate) fn is_doc_comment(text: &str) -> bool {
     (text.starts_with("///") && !text.starts_with("////"))
         || text.starts_with("//!")
         || text.starts_with("/*!")
